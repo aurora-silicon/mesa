@@ -16,6 +16,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
 #include "util/rwlock.h"
+#include "util/rb_tree.h"
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -196,6 +197,13 @@ struct hk_device {
     * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
     * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
    simple_mtx_t image_va_binds_lock;
+   /* Direct allocations by VA, including descriptor targets.
+    * Protected by image_va_binds_lock. */
+   struct rb_tree cover_inputs;
+   /* Sticky across queues and recordings, including cached shaders. */
+   uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
+   bool cover_physical_writes;
+   bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed
@@ -821,7 +829,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host-flush compute command at the end of the submission,
  * hk_sync_host_flush() / hk_sync_defer_host_flush()).
  *
- * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * Needed on G17P, M5, and G18G (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
  * command completion alone does not reliably write GPU caches back for the
  * host when render and compute share a queue.
  *
@@ -834,11 +842,13 @@ static inline bool
 hk_cdm_host_flush_needed(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
+          agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
 }
 
-/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
- * grounded standalone strong flush, so its stream is left as it is. */
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. Chips without
+ * AGX_RECORD_CDM_STANDALONE_FLUSH leave their stream as is. */
 static inline bool
 hk_cdm_flush_recorded(const struct hk_device *dev)
 {
@@ -872,7 +882,8 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
 static inline bool
 hk_cdm_visible_completion(const struct hk_device *dev)
 {
-   return agx_chip_g17_m5(dev->dev.chip) &&
+   return (agx_chip_g17_m5(dev->dev.chip) ||
+           agx_chip_is_agx3d(dev->dev.chip)) &&
           (dev->dev.params.features &
            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
 }

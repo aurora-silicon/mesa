@@ -40,6 +40,7 @@ test_zls_depth_only(void)
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
       {AGX_CHIP_G17P, 0, true},
       {AGX_CHIP_G17S, 0, true},
+      {AGX_CHIP_G18G, 0, true},
    };
    static const struct {
       bool eligible, no_depth, stencil, color, writes_memory;
@@ -536,8 +537,10 @@ main(void)
       assert(!hk_queue_sibling_compute_supported(&qdev, true));
    }
 
-   /* Serialized AGX2 queues have exact_prior == false and never open siblings;
-    * chips without INDEPENDENT_QUEUES (other than legacy G17P) stay off. */
+   /* Legacy serialized AGX2 queues have exact_prior == false and never open
+    * siblings (aurora_v2 AGX2 queues pass exact_prior == true and open
+    * siblings); chips without INDEPENDENT_QUEUES (other than legacy G17P) stay
+    * off. */
    struct agx_device g16_no_indep = {
       .chip = AGX_CHIP_G16G,
       .params.features = DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
@@ -767,20 +770,18 @@ main(void)
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
-   /* sparseResidency2Samples / sparseResidency4Samples are qualified on AGX2,
-    * native AGX3 (G15/G16/G17P), and M5 (G17G/G17S/G17C/G17D); G18G stays off
-    * until sparse MSAA residency is qualified on its hardware. */
+   /* sparseResidency2Samples / sparseResidency4Samples are qualified on all
+    * admitted GPUs (AGX2, native AGX3, M5, and G18G). */
    static const enum agx_chip sparse_msaa_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
-      AGX_CHIP_G17D,
+      AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_on); ++i)
       assert(agx_chip_has_sparse_residency_msaa(sparse_msaa_on[i]));
 
    assert(!agx_chip_has_sparse_residency_msaa(AGX_CHIP_G15P));
-   assert(!agx_chip_has_sparse_residency_msaa(AGX_CHIP_G18G));
 
    /* stippledBresenhamLines and extendedDynamicState3LineStippleEnable are
     * enabled on native AGX3 (G15/G16/G17P), M5 (G17G/S/C/D), G18G (M6), and

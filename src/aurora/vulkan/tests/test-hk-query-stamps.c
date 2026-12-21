@@ -738,10 +738,10 @@ check_copy_agx2_bounds(void)
 }
 
 static void
-check_victim_not_ready(void)
+check_victim_not_ready_for_chip(enum agx_chip chip)
 {
    struct query_test_env env;
-   query_test_env_init(&env, AGX_CHIP_G17S);
+   query_test_env_init(&env, chip);
 
    uint64_t slot = LIBAGX_QUERY_UNAVAILABLE;
    struct hk_query_pool pool;
@@ -753,8 +753,8 @@ check_victim_not_ready(void)
    pool.query_stride = 8;
    pool.bo_map = &slot;
 
-   /* On M5 with all queues idle, an unavailable query fails as a recovery
-    * victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
+   /* On HAL300 (M5 and G18G) with all queues idle, an unavailable query fails
+    * as a recovery victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
     * vkGetQueryPoolResults must return VK_NOT_READY, not VK_SUCCESS. */
    uint64_t out[2] = {0x5555555555555555ull, 0x5555555555555555ull};
    VkResult res = hk_GetQueryPoolResults(
@@ -802,6 +802,13 @@ check_victim_not_ready(void)
    assert(out2[2] == 0x1234ull && out2[3] == 1);
 
    query_test_env_fini(&env);
+}
+
+static void
+check_victim_not_ready(void)
+{
+   check_victim_not_ready_for_chip(AGX_CHIP_G17S);
+   check_victim_not_ready_for_chip(AGX_CHIP_G18G);
 }
 
 static void
@@ -4283,9 +4290,6 @@ check_host_qreset_concurrent_get_results(void)
 static void
 check_host_qcopy_robust_index_unshatter(void)
 {
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
-
    struct hk_device dev = {
       .dev.chip = AGX_CHIP_G17P,
       .dev.params.features = UINT64_C(0x3597a6809dc07),
@@ -4359,9 +4363,9 @@ check_host_qcopy_robust_index_unshatter(void)
 
    /* 2. Non-deferrable heap CB (uses_heap=true, promoted post_gfx with
     *    heap_reset_only=false and non-overlapping LIBAGX_IMM_WRITE_HEAP_RESET)
-    *    allows host_qcopy under HK_ROBUST_IDX_UNSHATTER=1, rejects under =0,
-    *    still rejects when heap_reset_only=true (#2212 invariant!), and still
-    *    catches WAW dst overlap on LIBAGX_IMM_WRITE_HEAP_RESET. */
+    *    allows host_qcopy, still rejects when heap_reset_only=true (#2212
+    *    invariant!), and still catches WAW dst overlap on
+    *    LIBAGX_IMM_WRITE_HEAP_RESET. */
    {
       struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
       struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
@@ -4424,15 +4428,6 @@ check_host_qcopy_robust_index_unshatter(void)
       assert(!strip_mask[0] && fb_reasons[0] == HK_HOST_QCOPY_FB_SAME_WAW);
       imm_ptr->address = 0x400000;
 
-      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy cmd->uses_heap refusal. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
-                                             4, &op_cnt) == 0);
-      assert(!strip_mask[0] && op_cnt == 0);
-
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
       assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
                                              4, &op_cnt) == 1);
 
@@ -5569,6 +5564,31 @@ check_host_ts_alias_and_hazards(void)
          (int64_t)os_time_get_absolute_timeout(2000000000ull);
       assert(drmSyncobjWait(-1, &victim_fence.syncobj, 1, victim_dl, 0, NULL) ==
              0);
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+      assert(victim_dst[0] == 0 && victim_dst[1] == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* 4f. Same survivable GPU recovery victim path on G18G (HAL300). */
+      env_sig.dev.dev.chip = AGX_CHIP_G18G;
+      victim_dst[0] = UINT64_C(0xdeadbeefdeadbeef);
+      victim_dst[1] = UINT64_C(0xdeadbeefdeadbeef);
+      struct vk_drm_syncobj g18_victim_fence = {
+         .base = {.type = &host_qcopy_test_sync_type, .flags = 0},
+         .syncobj = 23,
+      };
+      struct vk_sync_signal g18_victim_sig = {
+         .sync = &g18_victim_fence.base,
+         .signal_value = 0,
+      };
+      assert(hk_host_qcopy_enqueue_direct(&env_sig.dev, &q_sig, 14, 0,
+                                          &victim_op, 1, 1, 1,
+                                          &g18_victim_sig) == VK_SUCCESS);
+      victim_dl = (int64_t)os_time_get_absolute_timeout(2000000000ull);
+      assert(drmSyncobjWait(-1, &g18_victim_fence.syncobj, 1, victim_dl, 0,
+                            NULL) == 0);
       hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
       assert(victim_dst[0] == 0 && victim_dst[1] == 0);
       assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);

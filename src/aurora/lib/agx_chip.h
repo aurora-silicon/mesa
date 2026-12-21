@@ -188,10 +188,9 @@ enum agx_chip_record {
     * (flags 5, 0x60001560) and the terminator, with no launch: the bare
     * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
     * which carries unordered start stamps and the render packer's overflow
-    * stamps. Hardware results on G17P (J616C, mesa#2119) and on the M5
-    * parts, whose unordered start stamps have always used ts_carrier_bo. On
-    * G15S that command never completes: the compute pipe makes no
-    * completion-stamp progress and the kernel fail-stops the GPU
+    * stamps. Hardware results on G17P (J616C, mesa#2119), the M5 parts, and
+    * G18G (J873g). On G15S that command never completes: the compute pipe
+    * makes no completion-stamp progress and the kernel fail-stops the GPU
     * (mesa#2233). The other native chips have no result with it, so their
     * carriers keep a launch and the render packer gives them no overflow
     * stamps. */
@@ -221,9 +220,10 @@ enum agx_chip_record {
     AGX_RECORD_CDM_BARRIER_ONLY_COMMAND)
 
 /* G18G has the records its J873 native captures contain plus the direct 8-byte
- * HAL300 VDM stream link verified on J873g hardware. The tessellate codec
- * still refuses it because no capture contains that record, and the rest stay
- * as their lists stood before this table (see each codec). */
+ * HAL300 VDM stream link and standalone strong CDM flush (flags=5) verified on
+ * J873g hardware. The tessellate codec still refuses it because no capture
+ * contains that record, and the rest stay as their lists stood before this
+ * table (see each codec). */
 #define AGX_RECORDS_G18G                                                       \
    (AGX_RECORD_VDM_STATE | AGX_RECORD_VDM_PPP_STATE | AGX_RECORD_VDM_BARRIER | \
     AGX_RECORD_VDM_STREAM_LINK | AGX_RECORD_VDM_STREAM_TERMINATE |             \
@@ -231,7 +231,9 @@ enum agx_chip_record {
     AGX_RECORD_PPP_HAL300_DEPTH_STENCIL |                                      \
     AGX_RECORD_PPP_HAL300_DEPTH_BIAS_SCISSOR | AGX_RECORD_CDM_LAUNCH |         \
     AGX_RECORD_CDM_INDIRECT_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH_36 |       \
-    AGX_RECORD_CDM_BARRIER | AGX_RECORD_HAL300_NATIVE_CAPTURE)
+    AGX_RECORD_CDM_BARRIER | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |             \
+    AGX_RECORD_CDM_STANDALONE_FLUSH | AGX_RECORD_CDM_BARRIER_ONLY_COMMAND |    \
+    AGX_RECORD_HAL300_NATIVE_CAPTURE)
 
 /* Per-chip behaviour that is not a generation axis. Each bit is read by the
  * one predicate below that is named after it, which documents it. */
@@ -431,7 +433,10 @@ enum agx_chip_quirk {
      AGX_QUIRKS_M5 | AGX_QUIRK_GL_THROUGH_ZINK | AGX_QUIRK_MULTI_DIE,          \
      __VA_ARGS__)                                   \
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
-     AGX_RECORDS_G18G, AGX_QUIRK_M5_PATHS, __VA_ARGS__)
+     AGX_RECORDS_G18G,                                                         \
+     AGX_QUIRK_M5_PATHS | AGX_QUIRK_VA_TAGGED_CACHES |                         \
+        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS,                                       \
+     __VA_ARGS__)
 
 enum agx_chip {
 #define AGX_CHIP_ENUM(chip, ...) AGX_CHIP_##chip,
@@ -926,13 +931,15 @@ agx_chip_g17_m5(enum agx_chip chip)
 }
 
 /* Admitted single-die AGX3 chips: all AGX3B (M3/M4/A18 Pro) and single-die
- * AGX3C (M5 G17G/S/C), excluding multi-die G17D and bring-up AGX3D (G18G). */
+ * HAL300 chips (M5 G17G/S/C and M6 G18G), excluding multi-die G17D. */
 static inline bool
 agx_chip_is_agx3_single_die(enum agx_chip chip)
 {
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
    return agx_chip_native_agx3(chip) ||
-          (agx_chip_g17_m5(chip) &&
-           !(agx_chip_info(chip)->quirks & AGX_QUIRK_MULTI_DIE));
+          (info->path == AGX_CHIP_PATH_HAL300 &&
+           !(info->quirks & AGX_QUIRK_MULTI_DIE));
 }
 
 /* The flag word the AGX2 CDM barrier record carries when every bit is set:
@@ -1396,16 +1403,13 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes sparseResidency2Samples and sparseResidency4Samples.
- * AGX2, native AGX3 (G15/G16/G17P, AGX3B), and M5 (G17G/G17S/G17C/G17D, AGX3C)
- * handle multisampled sparse tile addressing, SSTT residency maps, and sparse
- * multisample fetches. G18G stays off until sparse MSAA residency is qualified
- * on its hardware. */
+ * All admitted GPUs (AGX2, native AGX3, M5 AGX3C, and G18G AGX3D) handle
+ * multisampled sparse tile addressing, SSTT residency maps, and sparse
+ * multisample fetches. */
 static inline bool
 agx_chip_has_sparse_residency_msaa(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip) ||
-          (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
-           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether the Borealis graphics path supplies the depth/stencil feedback-loop
@@ -1755,6 +1759,17 @@ agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 }
 
 /*
+ * Whether Gen10 sampler descriptors defer RGBA4 OPAQUE_BLACK border emulation
+ * via alternate heap slots and nir_intrinsic_hk_border_sampler_agx selection.
+ * Shared across all Gen10 descriptor parts (G17G/S/C/D and G18G).
+ */
+static inline bool
+agx_chip_gen10_deferred_border_sampler(enum agx_chip chip)
+{
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/*
  * Whether the Apple9 imageblock applies: up to 128 bytes a sample in a full
  * 32 KiB (32768-byte) tile, or 48 KiB where the kernel admits it
  * (AGX_NATIVE_TILE_BUFFER_48K_BYTES). Apple's Metal feature set tables give
@@ -2048,15 +2063,15 @@ agx_chip_has_unified_image_layouts(enum agx_chip chip)
  * (VK_KHR_dynamic_rendering_local_read and in-subpass self-dependencies) in
  * on-chip tile memory via the monolithic local-read pixel-class protocol.
  *
- * Selected directly by ISA encoding: all AGX3B (M3 / M4 / A18 Pro) and AGX3C
- * (M5) GPUs share the monolithic AGX3B/AGX3C pixel-class tilebuffer protocol.
- * AGX2 and AGX3D (G18G, no AGX3D local-read encoder) remain on the DRAM
- * fallback path.
+ * Selected directly by ISA encoding: AGX3B (M3 / M4 / A18 Pro), AGX3C (M5),
+ * and AGX3D (G18G, transcoded from AGX3C) all share the monolithic
+ * pixel-class tilebuffer protocol. AGX2 uses its own tilebuffer path.
  */
 static inline bool
 agx_chip_local_read_tilebuffer(enum agx_chip chip)
 {
-   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
+   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+   return agx_isa_is_agx3(enc) || enc == AGX_ISA_ENCODING_AGX3D;
 }
 
 /*
@@ -2158,15 +2173,13 @@ agx_chip_gen9_depth_compression(enum agx_chip chip)
 }
 
 /* Compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE 2D scanout (in both Gallium
- * and Borealis) is enabled on all admitted Gen9 (native AGX3) chips and
- * M5 (Gen10, non-AGX3D) chips. */
+ * and Borealis) is enabled on all admitted Gen9 (native AGX3) and Gen10
+ * (M5 and G18G) chips. */
 static inline bool
 agx_chip_gen9_interchange(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) ||
-          (agx_chip_descriptor_generation(chip) ==
-              AGX_DESCRIPTOR_GENERATION_10 &&
-           !agx_chip_is_agx3d(chip));
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* The G18G render-submit ABI validates that packed ZLS depth_dimensions match
@@ -2211,19 +2224,20 @@ agx_chip_cdm_batched_indirect(enum agx_chip chip)
 /* Pure compute-stream SSBO dependencies (no VA aliasing, no prior image
  * writes, no open graphics/transfer/AS work) stay coherent under the weak
  * 0x60000160 CDM ordering record while deferring strong visibility flushes on
- * single-die AGX3B/AGX3C chips. Dual-die G17D and G18G keep immediate strong
- * flushes. */
+ * single-die AGX3B/AGX3C chips. Dual-die G17D and G18G (where weak flag-free
+ * CDM chains do not provide write visibility and hang CDM; agx3_cmdstream.h)
+ * keep immediate strong flushes. */
 static inline bool
 agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip);
+   return agx_chip_is_agx3_single_die(chip) && !agx_chip_is_agx3d(chip);
 }
 
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
  * barrier word (hk_sync_stream_created()). Enabled on all single-die
- * AGX3B/AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C); dual-die G17D and
- * bring-up AGX3D G18G keep unconditional USC invalidates. */
+ * AGX3B/AGX3C/AGX3D chips (G15G/S/C, G16G, G17P, G17G/S/C, G18G); dual-die
+ * G17D keeps unconditional USC invalidates. */
 static inline bool
 agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 {
@@ -2266,12 +2280,12 @@ agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no
  * shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true) on
- * native AGX3B and M5 AGX3C chips. Classic-submission chips (G15G/S/C and
+ * AGX3 path chips (G15/G16/G17/G18). Classic-submission chips (G15G/S/C and
  * G16G) additionally require DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
 static inline bool
 agx_chip_zls_depth_only(enum agx_chip chip)
 {
-   return agx_chip_agx3bc_path(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* API counts include position. AGX3 path chips carry 128 API output components

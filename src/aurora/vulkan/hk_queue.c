@@ -26,6 +26,7 @@
 #include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_compute_pair.h"
 #include "hk_compute_pair_interval.h"
@@ -1040,7 +1041,7 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 
 static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       struct drm_asahi_cmd_render *c)
+                       const struct hk_bg_eot *bg, struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1140,9 +1141,9 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
        cs->g17p_mesh_output)
       c->flags |= DRM_ASAHI_RENDER_MESH_OUTPUT;
 
-   if (agx_chip_g17_m5(dev->dev.chip))
-      c->flags |= hk_m5_shader_write_class_flags(dev->dev.params.features,
-                                                cs->m5_shader_writes_memory);
+   c->flags |= hk_m5_shader_write_class_flags(
+      dev->dev.params.features,
+      cs->m5_shader_writes_memory || (cs->sync.kind & HK_SYNC_GFX_MEM));
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
        !agx_chip_native_hal200(dev->dev.chip)) {
@@ -1185,14 +1186,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    c->isp_merge_upper_x = fui(tan_60 / c->width_px);
    c->isp_merge_upper_y = fui(tan_60 / c->height_px);
 
-   c->bg.usc = cs->cr.bg.main.usc | 4;
+   c->bg.usc = bg->usc | 4;
    c->eot.usc = cs->cr.eot.main.usc | 4;
    c->partial_bg.usc = cs->cr.bg.partial.usc | 4;
    c->partial_eot.usc = cs->cr.eot.partial.usc | 4;
 
    hk_drm_render_resource_specs_pack(
       &(struct hk_drm_render_resource_specs){
-         .bg = cs->cr.bg.main.rsrc_spec,
+         .bg = bg->rsrc_spec,
          .eot = cs->cr.eot.main.rsrc_spec,
          .partial_bg = cs->cr.bg.partial.rsrc_spec,
          .partial_eot = cs->cr.eot.partial.rsrc_spec,
@@ -1212,11 +1213,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only a render that is its whole API pass: the streams hk splits one
-    * pass into carry no barrier between them and rely on the kernel's
-    * attachment ordering. */
+   /* Only a render that is its whole API pass with a complete, untruncated
+    * fragment attachment list: the streams hk splits one pass into carry no
+    * barrier between them, and prefix narrowing relies on the attachment list
+    * covering every written attachment. */
    if (cs->cr.whole_attachments && cs->g17p_pass_begins &&
        cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       cs->fragment_attachments.complete &&
+       cs->fragment_attachments.count <= dev->dev.params.max_attachments &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS))
       c->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 
@@ -2132,6 +2136,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       return;
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
+   hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;
@@ -3195,7 +3200,7 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
 }
 
 /* Whether every queue on dev has drained its GPU submissions and every other
- * queue's host-qcopy worker is idle. Used on M5 (agx_chip_g17_m5) to detect
+ * queue's host-qcopy worker is idle. Used on HAL300 (M5 and G18G) to detect
  * survivable GPU recovery victims that completed with error without writing
  * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
 static bool
@@ -3242,7 +3247,7 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
-   const bool victims = dev && agx_chip_g17_m5(dev->dev.chip);
+   const bool victims = dev && agx_chip_hal300_path(dev->dev.chip);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -3260,10 +3265,11 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
          if (unlikely(!avail && wait && dev)) {
             /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
-             * the device is lost, or the worker is shutting down. On M5, also
-             * detect survivable GPU recovery victims (matching
-             * hk_query_wait_for_available()) so a victim command that never
-             * writes its timestamp cannot permanently deadlock the worker. */
+             * the device is lost, or the worker is shutting down. On HAL300
+             * (M5 and G18G), also detect survivable GPU recovery victims
+             * (matching hk_query_wait_for_available()) so a victim command that
+             * never writes its timestamp cannot permanently deadlock the
+             * worker. */
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
@@ -3724,12 +3730,11 @@ hk_host_qcopy_select_streams_ex(struct hk_cmd_buffer *const *cmds,
 
    unsigned idx = 0;
    bool any_candidate = false;
-   const bool unshatter = hk_robust_idx_unshatter_enabled();
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = cmds[i];
       if (!cmd)
          continue;
-      if (cmd->state.uses_events || (!unshatter && cmd->uses_heap)) {
+      if (cmd->state.uses_events) {
          memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
          if (unlikely(streams != streams_stack))
             free(streams);
@@ -5599,7 +5604,8 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (hk_drm_compute_command_g18_pack_priors(
+   if (dcs->g18_compute_resources.version &&
+       hk_drm_compute_command_g18_pack_priors(
           dev->dev.params.features, &cmd.legacy,
           queue->sync.exact_prior ? cmd.prior_vdm : 0,
           queue->sync.exact_prior ? cmd.prior_cdm : 0,
@@ -8160,7 +8166,8 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (hk_drm_compute_command_g18_pack_priors(
+            if (cs->g18_compute_resources.version &&
+                hk_drm_compute_command_g18_pack_priors(
                    dev->dev.params.features, &cmd.legacy,
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
@@ -8242,7 +8249,29 @@ check_ts_aliases:
                                          cs->render_resources.size);
             }
             struct drm_asahi_cmd_render_with_prior cmd;
-            if (!asahi_fill_vdm_command(dev, cs, &cmd.legacy)) {
+            const char *cover_miss = NULL;
+            struct hk_cover_detail detail;
+            struct hk_cover_order order = {.queue = queue};
+            if (unlikely(anatomy && dev->cover_notes)) {
+               detail.text[0] = 0;
+               order.detail = &detail;
+            }
+            if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
+                         cs->cmd == cmdbuf && !cs->stream_owner)) {
+               /* Segments can trim or renumber command buffers. Compare
+                * original indices, using the first occurrence on replay. */
+               const struct vk_queue_submit *orig = queue->cover_submit;
+               for (unsigned j = 0; j < orig->command_buffer_count; ++j) {
+                  if (orig->command_buffers[j] == &cmdbuf->vk) {
+                     order.pending = queue->cover_pending;
+                     order.cmd_index = j;
+                     break;
+                  }
+               }
+            }
+            const struct hk_bg_eot *bg = hk_cover_background_ordered(
+               cs, queue->cover_inputs_ready, order, &cover_miss);
+            if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -8270,6 +8299,11 @@ check_ts_aliases:
                    DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0);
             }
 
+            const bool g18_render_scratch =
+               agx_chip_is_agx3d(dev->dev.chip) &&
+               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
+                cs->g18_render_resources.fragment_scratch_bytes != 0u);
+
             /* Prefer DRM_ASAHI_RENDER_FRAGMENT_BARRIERS over staged render
              * prefixes whenever the vertex half needs no render prefix and the
              * compute prefix is unchanged: both describe identical ordering,
@@ -8288,20 +8322,22 @@ check_ts_aliases:
                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
                 sync->prior[HK_SYNC_VDM] != 0);
 
-            /* M5: the vertex half's own render and compute prefixes, when
-             * they are narrower than the whole render's, so its tiling can
-             * overlap the fragment work of the renders only its fragment
-             * half depends on. Supersedes the single-subqueue forms below. */
+            /* HAL300 (M5 and G18G without G18_RESOURCES scratch payload): the
+             * vertex half's own render and compute prefixes, when they are
+             * narrower than the whole render's, so its tiling can overlap the
+             * fragment/compute work only its fragment half depends on.
+             * Supersedes the single-subqueue forms below. */
             const bool m5_staged_v2 =
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior && !m5_frag_barriers_only &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
+               !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                sync->ta_split;
             const bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
-               agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
-               queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
@@ -8402,7 +8438,8 @@ check_ts_aliases:
                           sizeof(struct drm_asahi_cmd_render_with_prior) + 16);
             const bool stage_cdm =
                !stage_prefixes && !m5_staged_v2 &&
-               agx_chip_g17_m5(dev->dev.chip) && queue->sync.exact_prior &&
+               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS) &&
                sync->ta_split &&
@@ -8413,7 +8450,8 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size);
+                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss,
+                                       order.detail);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);
@@ -8424,10 +8462,6 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
-            const bool g18_render_scratch =
-               agx_chip_is_agx3d(dev->dev.chip) &&
-               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
-                cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource
@@ -8441,7 +8475,7 @@ check_ts_aliases:
                g18_res.fragment_registers_16 =
                   MAX2(g18_res.fragment_registers_16, 1u);
                const struct hk_bg_eot tile_progs[4] = {
-                  cs->cr.bg.main,
+                  *bg,
                   cs->cr.eot.main,
                   cs->cr.bg.partial,
                   cs->cr.eot.partial,
@@ -11178,7 +11212,9 @@ hk_pack_shader_overlap_safe(const struct hk_shader *s)
 static bool
 hk_cdm_downgrade_strong_to_weak(struct hk_device *dev, struct hk_cs *cs)
 {
-   if (!hk_cdm_flush_recorded(dev))
+   /* G18G (AGX3D) hangs the CDM when launches are chained by a flag-free
+    * (flags=0) weak barrier, so keep strong flags=5 barriers in place. */
+   if (!hk_cdm_flush_recorded(dev) || agx_chip_is_agx3d(dev->dev.chip))
       return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
@@ -15383,7 +15419,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
           * packed render packets into one shared BO so multiple member CBs pay
           * one CDM kick and one trailing visibility flush instead of one per
           * member CB. */
-         if (hk_robust_idx_batch_enabled() && dev->dev.ops.bo_alloc) {
+         if (dev->dev.ops.bo_alloc) {
             uint8_t pre_term[HK_PACK_CDM_TERMINATE_MAX];
             const size_t pre_term_sz =
                hk_pack_cdm_terminate(dev->dev.chip, pre_term);
@@ -16207,7 +16243,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
 static bool
 hk_cmd_is_barrierless_empty(const struct hk_cmd_buffer *cmd)
 {
-   if (!hk_pack_is_empty_bridge(cmd) || cmd->sync.att_barrier_vdm)
+   if (!hk_pack_is_empty_bridge(cmd) || cmd->sync.att_barrier_vdm ||
+       cmd->sync.cdm_ro_img_barrier_count)
       return false;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -16803,8 +16840,25 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
+   /* The same host-event and semaphore checks that protect lazy twins
+    * exclude late host writes to draw inputs. Keep the original LOAD if
+    * this submission (including any segment) could wait for such a write.
+    * Never patch the recording: simultaneous submissions share it. */
+   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   struct hk_cover_shadow *pending_copies = NULL;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
+      for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
+         hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
+                                 i, queue->cover_inputs_ready, &pending_copies, queue);
+   }
+   queue->cover_submit = submit;
+   queue->cover_pending = pending_copies;
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->cover_pending = NULL;
+   queue->cover_submit = NULL;
+   hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
+   queue->cover_inputs_ready = false;
    queue->waits_known_internal_active = false;
    queue->waits_known_internal_waits = NULL;
    queue->waits_known_internal_wait_count = 0;
@@ -17126,14 +17180,17 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
    queue->sync.serialize =
+      !dev->dev.aurora_v2 &&
       agx_chip_command_stream_generation(dev->dev.chip) ==
-      AGX_CS_GENERATION_AGX2;
-   /* A serialized queue orders every command after both engines' complete
-    * prefixes, earlier submissions included. The legacy header encodes that
-    * exactly (a zero barrier names every earlier command), so exact prior
-    * ordinals carry no information there. They only make the kernel resolve
-    * a historical dependency per engine for every command, which costs
-    * single-submission latency on G13 and G14. Keep upstream's payload. */
+         AGX_CS_GENERATION_AGX2;
+   /* A legacy serialized queue orders every command after both engines'
+    * complete prefixes, earlier submissions included. The legacy header
+    * encodes that exactly (a zero barrier names every earlier command), so
+    * exact prior ordinals carry no information there. They only make the
+    * kernel resolve a historical dependency per engine for every command,
+    * which costs single-submission latency on legacy drm/asahi G13 and G14.
+    * On drm/aurora (aurora_v2), AGX2 runs non-serialized with exact prior
+    * ordinals and sibling compute queues. */
    queue->sync.stage_overlap =
       queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
