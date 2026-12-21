@@ -1076,6 +1076,33 @@ hk_atomic_store_patch_span(uint8_t *dst, const uint8_t *src, size_t size,
       util_flush_range_no_fence(dst, size);
 }
 
+static inline bool
+hk_lod_bias_mask_newly_triggered(uint8_t trigger_mask, uint8_t target,
+                                 uint8_t prev_patched)
+{
+   return (target & trigger_mask) != 0 &&
+          (prev_patched & trigger_mask) == 0;
+}
+
+static inline bool
+hk_lazy_twin_site_needs_lod_bias(const struct hk_lazy_twin_site *site,
+                                 uint8_t target_lod_bias,
+                                 uint8_t prev_patched_lod_bias)
+{
+   if (site->kind == HK_LAZY_TWIN_SITE_FS2CS &&
+       (site->fs2cs.vs_lod_bias_trigger_mask |
+        site->fs2cs.fs_lod_bias_trigger_mask) != 0) {
+      return hk_lod_bias_mask_newly_triggered(
+                site->fs2cs.vs_lod_bias_trigger_mask, target_lod_bias,
+                prev_patched_lod_bias) ||
+             hk_lod_bias_mask_newly_triggered(
+                site->fs2cs.fs_lod_bias_trigger_mask, target_lod_bias,
+                prev_patched_lod_bias);
+   }
+   return hk_lod_bias_mask_newly_triggered(
+      site->lod_bias_trigger_mask, target_lod_bias, prev_patched_lod_bias);
+}
+
 VkResult
 hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 {
@@ -1153,8 +1180,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          site_need_minmax ||
          __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE);
       const bool site_need_lod_bias =
-         ((target_lod_bias & site->lod_bias_trigger_mask) &
-          ~prev_patched_lod_bias) != 0;
+         hk_lazy_twin_site_needs_lod_bias(site, target_lod_bias,
+                                          prev_patched_lod_bias);
       const bool site_need_long_texel =
          site->needs_long_texel && long_texel_active && !prev_patched_long_texel;
       const uint32_t site_target_min_lod =
@@ -1442,6 +1469,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_clear(&cmd->meta_push_saves);
+   hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
 }
@@ -1472,6 +1500,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->copy_regions);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
+   hk_as_build_pending_fini(&cmd->as_build_pending);
    if (cmd->m5_pushed_images)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
@@ -1524,6 +1553,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_as_build_pending_init(&cmd->as_build_pending);
    hk_g17p_storage_cmd_init(&cmd->g17p_storage);
    list_inithead(&cmd->alias_link);
 
@@ -1584,8 +1614,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
 
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+      hk_as_build_pending_fini(&cmd->as_build_pending);
+   }
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 
@@ -3540,6 +3572,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   hk_as_build_pending_drain(cmd);
+
    if (cmd->sync.in_pass)
       hk_fs2cs_flush_pending(cmd);
 
@@ -3823,10 +3857,55 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
           : 0);
+   bool buffer_only_with_images = false;
+   if (cmd->state.cs.cdm_stream_has_images &&
+       pDependencyInfo->memoryBarrierCount == 0 &&
+       pDependencyInfo->bufferMemoryBarrierCount > 0 &&
+       (dev->host_alias.dynamic
+           ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
+           : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
+       (dev->host_alias.dynamic ||
+        !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+          dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+          dev->vk.enabled_extensions.EXT_descriptor_buffer))) {
+      /* Optimal image writes in this open CDM stream cannot legally alias a
+       * VkBuffer without an UNDEFINED layout transition. A pure
+       * VkBufferMemoryBarrier2 (plus any batched image barriers carrying no
+       * availability or visibility work) therefore does not publish prior
+       * optimal image writes. Keep cdm_stream_has_images set so any later
+       * VkImageMemoryBarrier2, VkMemoryBarrier2, or stream close flushes them,
+       * and mark linear_img_deferred_ro_tex so late linear-image/buffer alias
+       * creation patches this weak barrier site to strong. */
+      const VkAccessFlags2 image_read_only_access =
+         VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+         VK_ACCESS_2_INDEX_READ_BIT |
+         VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+         VK_ACCESS_2_UNIFORM_READ_BIT |
+         VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_SHADER_READ_BIT |
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+         VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_TRANSFER_READ_BIT |
+         VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+      bool images_have_no_mem_work = true;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b =
+            &pDependencyInfo->pImageMemoryBarriers[i];
+         if ((b->srcAccessMask & ~image_read_only_access) != 0 ||
+             b->dstAccessMask != 0) {
+            images_have_no_mem_work = false;
+            break;
+         }
+      }
+      buffer_only_with_images = images_have_no_mem_work;
+   }
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
-      !cmd->state.cs.cdm_stream_has_images &&
+      (!cmd->state.cs.cdm_stream_has_images || buffer_only_with_images) &&
       !cmd->copy_pending.batch.count &&
       !cmd->tiled_upload_pending.count &&
       (!cs || !cs->imm_writes.size) &&
@@ -3859,8 +3938,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR, a pure compute-stream
        * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
-       * accesses, and no VA aliasing), or when testing ordering-only compute
-       * barriers. Pure
+       * accesses or buffer-only barrier with no live linear shader images, and
+       * no VA aliasing), or when testing ordering-only compute barriers. Pure
        * execution/WAR barriers have no write availability or read visibility
        * accesses even under VA aliasing, so they need neither memory scope now
        * nor a later alias patch site. */
@@ -3902,6 +3981,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (covers_indirect)
             cs->pending_indirect_arg_flush = true;
       }
+      if (pure_ssbo_weak && buffer_only_with_images && !no_cache_flush &&
+          dev->host_alias.dynamic)
+         cmd->linear_img_deferred_ro_tex = true;
       if (!no_cache_flush)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&

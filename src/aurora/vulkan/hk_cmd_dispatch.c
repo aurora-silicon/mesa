@@ -2597,7 +2597,7 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
    const bool meta_blocks =
       cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.writes_images || s->info.reads_texel_buffers)
+       s->info.reads_texel_buffers)
       return true;
 
    /* Ray traversal reads acceleration-structure memory through the RT unit,
@@ -2605,23 +2605,26 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
     * CDM stream without a strong visibility flush. When no unflushed AS build
     * ran in the open stream, ray-query shaders only consume previously flushed
     * AS data plus coherent SSBO/UBO inputs, so they need not flush unless they
-    * also read images/textures below. */
+    * also access images/textures below. */
    if (s->b.info.uses_ray_traversal) {
       if (cmd->state.cs.cdm_stream_has_as_build ||
           cmd->state.as_build_recording)
          return true;
    }
 
-   const bool reads_any_texture =
-      s->info.reads_images || s->b.info.texture_state_count != 0 ||
+   const bool accesses_any_image =
+      s->info.writes_images || s->info.reads_images ||
+      s->b.info.texture_state_count != 0 ||
       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
       s->b.info.uses_txf || (linked && linked->b.uses_txf);
-   if (!reads_any_texture)
+   if (!accesses_any_image)
       return false;
 
-   /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
-    * via a VkBuffer SSBO store; only linear shader images can share memory
-    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF. */
+   /* Optimal 1D/2D/3D/Cube texture reads and storage-image writes cannot
+    * legally alias a VkBuffer SSBO without an UNDEFINED layout transition
+    * (which always forces a strong flush). Only live linear shader images can
+    * share memory layout with a buffer without going through
+    * GLSL_SAMPLER_DIM_BUF (already caught by reads_texel_buffers above). */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0)
@@ -10182,6 +10185,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                    __ATOMIC_ACQUIRE) !=
                       cmd->g17p_storage.checked_view_gen))) ||
                 cmd->tiled_upload_pending.count ||
+                cmd->as_build_pending.infos.size != 0 ||
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||
