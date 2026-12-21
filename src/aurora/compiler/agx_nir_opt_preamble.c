@@ -315,6 +315,7 @@ struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
    bool traces_rays;
+   float loop_branch_cost;
 };
 
 static bool
@@ -420,7 +421,7 @@ execution_weight(nir_block *block, const void *data)
          weight *= 8.0f;
          past_loop = true;
       } else if (is_branch(wctx->branches, node)) {
-         weight /= (in_loop && !past_loop) ? 2.0f : 8.0f;
+         weight /= (in_loop && !past_loop) ? wctx->loop_branch_cost : 8.0f;
       }
    }
    return MIN2(weight, 64.0f);
@@ -2205,7 +2206,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
     * encoding's. */
    const bool agx3b = g17p && !agx3c;
    struct set *branches = NULL;
-   struct preamble_weight_ctx weight_ctx = {0};
+   struct preamble_weight_ctx weight_ctx = {.loop_branch_cost = 2.0f};
    if (agx3b) {
       nir_divergence_analysis(nir);
       nir_metadata_require(nir_shader_get_entrypoint(nir),
@@ -2270,6 +2271,17 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
          weight_ctx.traces_rays = traces_rays(nir);
+
+         /* Prefer the uniforms feeding the inner fog walk, where a
+          * dependent load can drain the loop. In the composite pass,
+          * leave room for shared values above the conditional samples.
+          */
+         const struct agx_shader_profile *profile = agx_shader_profile(nir);
+         if (profile->kind == AGX_PROFILE_FOG)
+            weight_ctx.loop_branch_cost = 0.25f;
+         else if (profile->remat == AGX_REMAT_COMPOSITE)
+            weight_ctx.loop_branch_cost = 4.0f;
+
          options.cb_data = &weight_ctx;
       }
    }
