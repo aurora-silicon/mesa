@@ -20,6 +20,7 @@ enum agx_profile_kind {
    AGX_PROFILE_FOG,
    AGX_PROFILE_RAY3,
    AGX_PROFILE_RAY4,
+   AGX_PROFILE_SHADOW,
 };
 
 enum agx_profile_remat {
@@ -40,6 +41,10 @@ struct agx_shader_profile {
    uint8_t ranges, sectors;
    /* Scheduling weights in issue slots, and the weight of the critical path. */
    uint8_t special, simple, priority;
+   uint8_t pair_limit, sample_fill;
+   bool pairs_only;
+   bool volume_shadow, skin_shadow;
+   bool keep_order, guard_descriptor;
 };
 
 const struct agx_shader_profile *agx_shader_profile(const nir_shader *nir);

@@ -9301,9 +9301,257 @@ schedule_chains(agx_instr **ops, unsigned n, unsigned *latency,
    }
 }
 
+/* The geometry shaders issue three adjacent samples with the same
+ * coordinates. Move independent arithmetic ahead of the first real
+ * consumer within the same straight-line run. */
+static void
+fill_geometry_samples(agx_context *ctx, unsigned limit)
+{
+   agx_foreach_block(ctx, block) {
+      agx_instr *samples[3];
+      unsigned n = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && n < 3 &&
+             I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL) {
+            samples[n++] = I;
+            if (n == 3)
+               break;
+         } else {
+            n = 0;
+         }
+      }
+      if (n != 3)
+         continue;
+
+      BITSET_WORD *late =
+         rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+      if (!late)
+         continue;
+      for (unsigned i = 0; i < n; ++i)
+         BITSET_SET(late, samples[i]->dest[0].value);
+
+      struct list_head *p = samples[2]->link.next;
+      agx_instr *first = NULL;
+      unsigned moved = 0;
+      while (p != &block->instructions && moved < limit) {
+         agx_instr *I = list_entry(p, agx_instr, link);
+         p = p->next;
+         if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+             I->agx3_tex_coord_start)
+            break;
+         switch (I->op) {
+         case AGX_OPCODE_MOV_IMM:
+         case AGX_OPCODE_INTERP_AGX3:
+         case AGX_OPCODE_PERSP_MUL_AGX3:
+         case AGX_OPCODE_FMUL:
+         case AGX_OPCODE_FCMPSEL:
+         case AGX_OPCODE_FFMA:
+         case AGX_OPCODE_FADD:
+         case AGX_OPCODE_RSQRT:
+         case AGX_OPCODE_SPLIT:
+         case AGX_OPCODE_COLLECT:
+         case AGX_OPCODE_MOV:
+            break;
+         default:
+            goto done;
+         }
+         bool depends = false;
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type != AGX_INDEX_NULL &&
+                (I->dest[d].type != AGX_INDEX_NORMAL || I->dest[d].memory))
+               goto done;
+         }
+         agx_foreach_src(I, s) {
+            agx_index x = I->src[s];
+            if (x.type == AGX_INDEX_NORMAL && !x.memory)
+               depends |= BITSET_TEST(late, x.value);
+            else if (x.type != AGX_INDEX_NULL && x.type != AGX_INDEX_IMMEDIATE &&
+                     x.type != AGX_INDEX_UNIFORM)
+               goto done;
+         }
+         if (depends) {
+            agx_foreach_ssa_dest(I, d)
+               BITSET_SET(late, I->dest[d].value);
+            if (!first && I->op != AGX_OPCODE_SPLIT)
+               first = I;
+         } else if (first) {
+            list_del(&I->link);
+            list_addtail(&I->link, &first->link);
+            moved++;
+         }
+      }
+   done:
+      ralloc_free(late);
+   }
+   agx_validate(ctx, "geometry sample distance");
+}
+
+/* Start independent descriptor reads before waiting on either result.
+ * Only reorder a straight-line prefix of SSA math and noncoherent reads.
+ * Retain order within each set, including all dependent address math. */
+static void
+start_shadow_reads(agx_context *ctx)
+{
+   agx_foreach_block(ctx, block) {
+      agx_instr *ops[64];
+      uint64_t deps[64], loads = 0, early = 0, roots = 0;
+      unsigned n = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (n == ARRAY_SIZE(ops))
+            break;
+         switch (I->op) {
+         case AGX_OPCODE_DEVICE_LOAD:
+            if (I->coherent)
+               goto finish;
+            break;
+         case AGX_OPCODE_GET_SR:
+            if (I->sr != AGX_SR_VERTEX_ID && I->sr != AGX_SR_INSTANCE_ID)
+               goto finish;
+            break;
+         case AGX_OPCODE_IMAD:
+         case AGX_OPCODE_IADD:
+         case AGX_OPCODE_ICMPSEL:
+         case AGX_OPCODE_SPLIT:
+         case AGX_OPCODE_COLLECT:
+         case AGX_OPCODE_MOV:
+         case AGX_OPCODE_MOV_IMM:
+            break;
+         default:
+            goto finish;
+         }
+
+         agx_foreach_dest(I, d) {
+            agx_index x = I->dest[d];
+            if (x.type != AGX_INDEX_NULL &&
+                (x.type != AGX_INDEX_NORMAL || x.memory))
+               goto finish;
+         }
+         uint64_t slice = BITFIELD64_BIT(n);
+         agx_foreach_src(I, s) {
+            agx_index x = I->src[s];
+            if (x.type == AGX_INDEX_NORMAL && !x.memory) {
+               for (unsigned i = 0; i < n; ++i) {
+                  agx_foreach_ssa_dest(ops[i], d) {
+                     if (ops[i]->dest[d].value == x.value)
+                        slice |= deps[i];
+                  }
+               }
+            } else if (x.type != AGX_INDEX_NULL && x.type != AGX_INDEX_UNIFORM &&
+                       x.type != AGX_INDEX_IMMEDIATE) {
+               goto finish;
+            }
+         }
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            if (!(slice & loads))
+               roots |= slice;
+            else {
+               for (unsigned i = 0; i < n; ++i) {
+                  if (slice & loads & roots & BITFIELD64_BIT(i))
+                     early |= deps[i];
+               }
+            }
+            loads |= BITFIELD64_BIT(n);
+         }
+         ops[n] = I;
+         deps[n++] = slice;
+      }
+   finish:
+      if (!early)
+         continue;
+      struct list_head *head = ops[0]->link.prev;
+      for (unsigned i = n; i-- > 0;) {
+         if (early & BITFIELD64_BIT(i)) {
+            list_del(&ops[i]->link);
+            list_add(&ops[i]->link, head);
+         }
+      }
+   }
+   agx_validate(ctx, "early vertex reads");
+}
+
+/* Group the two independent mask reads before their conversions.
+ * Preserve texture order, coordinate staging and the enclosing branch. */
+static void
+start_mask_samples(agx_context *ctx)
+{
+   agx_foreach_block(ctx, block) {
+      agx_instr *ops[16];
+      unsigned n = 0, samples = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (n == ARRAY_SIZE(ops))
+            break;
+         switch (I->op) {
+         case AGX_OPCODE_TEXTURE_SAMPLE:
+            samples++;
+            break;
+         case AGX_OPCODE_INTERP_AGX3:
+         case AGX_OPCODE_PERSP_MUL_AGX3:
+         case AGX_OPCODE_FADD:
+         case AGX_OPCODE_FFMA:
+         case AGX_OPCODE_FLOOR:
+         case AGX_OPCODE_SPLIT:
+         case AGX_OPCODE_CONVERT:
+            if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+                I->agx3_tex_coord_start)
+               goto skip;
+            break;
+         default:
+            goto skip;
+         }
+         agx_foreach_dest(I, d) {
+            agx_index x = I->dest[d];
+            if (x.type != AGX_INDEX_NULL &&
+                (x.type != AGX_INDEX_NORMAL || x.memory))
+               goto skip;
+         }
+         agx_foreach_src(I, s) {
+            agx_index x = I->src[s];
+            if (x.type == AGX_INDEX_NORMAL && !x.memory) {
+               if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+                  for (unsigned i = 0; i < n; ++i) {
+                     agx_foreach_ssa_dest(ops[i], d) {
+                        if (x.value == ops[i]->dest[d].value)
+                           goto skip;
+                     }
+                  }
+               }
+            } else if (x.type != AGX_INDEX_NULL && x.type != AGX_INDEX_UNIFORM &&
+                       x.type != AGX_INDEX_IMMEDIATE) {
+               goto skip;
+            }
+         }
+         ops[n++] = I;
+         if (samples == 2)
+            break;
+      }
+      if (samples == 2) {
+         struct list_head *pos = ops[0]->link.prev;
+         for (unsigned i = 0; i < n; ++i) {
+            if (ops[i]->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               list_del(&ops[i]->link);
+               list_add(&ops[i]->link, pos);
+               pos = &ops[i]->link;
+            }
+         }
+      }
+   skip:;
+   }
+   agx_validate(ctx, "shadow mask sample distance");
+}
+
 void
 agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
 {
+   if (profile->kind == AGX_PROFILE_SHADOW && !profile->keep_order) {
+      if (ctx->stage == MESA_SHADER_VERTEX)
+         start_shadow_reads(ctx);
+      else if (ctx->stage == MESA_SHADER_FRAGMENT)
+         start_mask_samples(ctx);
+   }
+
+   if (profile->sample_fill)
+      fill_geometry_samples(ctx, profile->sample_fill);
+
    /* Fill the wait after adjacent texture samples with independent
     * interpolation. Leave all texture operations in issue order. */
    if (profile->kind == AGX_PROFILE_TRANSPARENT) {
@@ -9532,7 +9780,10 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
             }
             /* Short regions and isolated special functions do not
              * provide enough independent work to hide the latency. */
-            if (n >= 28 && rcp >= 2)
+            bool short_run = profile->kind == AGX_PROFILE_TRANSPARENT;
+            bool shadow = profile->kind == AGX_PROFILE_SHADOW;
+            if (shadow ? n >= 12
+                       : n >= (short_run ? 12 : 28) && rcp >= (short_run ? 1 : 2))
                schedule_chains(ops, n, latency, profile->priority, next);
             if (finish)
                break;
