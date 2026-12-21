@@ -103,6 +103,81 @@ mma8_desc(enum agx3_matrix_input_type input, uint16_t dest, uint16_t a,
    return d;
 }
 
+/* The operand-type code the float forms carry in fields 10/21 (GEMM16)
+ * and 26/43 (matmad8x8): F16=1, F32=2, BF16=4. */
+uint64_t
+input_type_code(enum agx3_matrix_input_type t)
+{
+   switch (t) {
+   case AGX3_MATRIX_INPUT_F16:
+      return 1;
+   case AGX3_MATRIX_INPUT_F32:
+      return 2;
+   case AGX3_MATRIX_INPUT_BF16:
+      return 4;
+   default:
+      return 0;
+   }
+}
+
+/* The encode->decode contract per descriptor: after the table accepts
+ * the bytes as the expected form, every descriptor member must land in
+ * the decoded field vector - so a dropped flag or wait bit, a flipped
+ * sign, or a swapped operand register fails here, not only on form. */
+void
+check_gemm16_fields(const uint64_t *fields,
+                    const struct agx3_matrix_gemm16_desc *d)
+{
+   CHECK(fields[0] == d->dest);
+   CHECK(fields[8] == d->a);
+   CHECK(fields[19] == d->b);
+   CHECK(fields[7] == (d->zero_accumulator ? 1 : 0));
+   CHECK(fields[10] == input_type_code(d->input_type));
+   CHECK(fields[21] == input_type_code(d->b_input_type));
+   CHECK(fields[15] == (d->transpose_a ? 1 : 0));
+   CHECK(fields[26] == (d->transpose_b ? 1 : 0));
+   for (unsigned i = 0; i < 8; ++i)
+      CHECK(fields[33 + i] == ((d->wait_mask >> i) & 1));
+}
+
+void
+check_igemm_fields(const uint64_t *fields,
+                   const struct agx3_matrix_gemm16_desc *d)
+{
+   CHECK(fields[0] == d->dest);
+   CHECK(fields[8] == d->a);
+   CHECK(fields[19] == d->b);
+   CHECK(fields[7] == (d->zero_accumulator ? 1 : 0));
+   CHECK(fields[12] == (d->input_type == AGX3_MATRIX_INPUT_S8 ? 1 : 0));
+   CHECK(fields[23] == (d->b_input_type == AGX3_MATRIX_INPUT_S8 ? 1 : 0));
+   CHECK(fields[15] == (d->transpose_a ? 1 : 0));
+   CHECK(fields[26] == (d->transpose_b ? 1 : 0));
+   for (unsigned i = 0; i < 8; ++i)
+      CHECK(fields[32 + i] == ((d->wait_mask >> i) & 1));
+}
+
+void
+check_mma8_fields(const uint64_t *fields,
+                  const struct agx3_matrix_mma8_desc *d)
+{
+   CHECK(fields[2] == d->dest);
+   CHECK(fields[18] == d->a);
+   CHECK(fields[35] == d->b);
+   CHECK(fields[52] == (d->c_zero ? 0 : d->c));
+   CHECK(fields[59] == (d->c_zero ? 1 : 2));
+   CHECK(fields[26] == input_type_code(d->input_type));
+   CHECK(fields[43] == input_type_code(d->input_type));
+   CHECK(fields[11] == (d->dest_cache ? 1 : 0));
+   CHECK(fields[27] == (d->cache[0] ? 1 : 0));
+   CHECK(fields[44] == (d->cache[1] ? 1 : 0));
+   CHECK(fields[61] == (d->cache[2] ? 1 : 0));
+   CHECK(fields[29] == (d->discard[0] ? 1 : 0));
+   CHECK(fields[46] == (d->discard[1] ? 1 : 0));
+   CHECK(fields[63] == (d->discard[2] ? 1 : 0));
+   for (unsigned i = 0; i < 6; ++i)
+      CHECK(fields[69 + i] == ((d->wait_mask >> i) & 1));
+}
+
 } /* namespace */
 
 int
@@ -163,6 +238,7 @@ main()
          int32_t form = agx3_decode(&agx3c_table, e.data, e.length,
                                     AGX3_MN_fGeMM16x16x16, fields);
          CHECK_MSG(form >= 0, "encoded bytes did not decode as fGeMM16x16x16: " + e.hex());
+         check_gemm16_fields(fields, &d);
 
          int32_t wrong = agx3_decode(&agx3c_table, e.data, e.length,
                                      AGX3_MN_iGeMM16x16x16, fields);
@@ -200,6 +276,7 @@ main()
          int32_t form = agx3_decode(&agx3c_table, e.data, e.length,
                                     AGX3_MN_iGeMM16x16x16, fields);
          CHECK_MSG(form >= 0, "int8 bytes did not decode as iGeMM16x16x16: " + e.hex());
+         check_igemm_fields(fields, &d);
 
          int32_t wrong = agx3_decode(&agx3c_table, e.data, e.length,
                                      AGX3_MN_fGeMM16x16x16, fields);
@@ -234,10 +311,11 @@ main()
       CHECK_MSG(plain.hex() != wide.hex(),
                 "f16_accumulate did not change the encoded bytes: " + plain.hex());
 
+      CHECK(wide.length == 12);
       uint64_t fields[AGX3_MAX_FIELDS] = {0};
       int32_t form = agx3_decode(&agx3b_table, wide.data, wide.length,
-                                 AGX3_MN_NONE, fields);
-      CHECK_MSG(form >= 0, "f16-accumulated bytes did not decode on AGX3B: " + wide.hex());
+                                 AGX3_MN_f16matmad8x8, fields);
+      CHECK_MSG(form >= 0, "f16-accumulated bytes did not decode as f16matmad8x8: " + wide.hex());
 
       /* The contracts survive the wider accumulate: misaligned c still
        * refuses, and the wait ceiling is still six bits on AGX3B. */
@@ -296,9 +374,11 @@ main()
       CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &good, e.data, &e.length));
    }
 
-   /* c_zero must be encoded differently from multiply-accumulate. */
+   /* c_zero must be encoded differently from multiply-accumulate on the
+    * same c register: both decode as f32matmad8x8 and only the
+    * accumulate field differs (2 = accumulate, 1 = zero). */
    {
-      auto with_c = mma8_desc(AGX3_MATRIX_INPUT_F32, 0, 2, 4, 8);
+      auto with_c = mma8_desc(AGX3_MATRIX_INPUT_F32, 0, 2, 4, 0);
       auto zero_c = mma8_desc(AGX3_MATRIX_INPUT_F32, 0, 2, 4, 0);
       zero_c.c_zero = true;
 
@@ -306,10 +386,19 @@ main()
       CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &with_c, a.data, &a.length));
       CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &zero_c, b.data, &b.length));
       CHECK(a.hex() != b.hex());
+
+      uint64_t fa[AGX3_MAX_FIELDS] = {0}, fb[AGX3_MAX_FIELDS] = {0};
+      CHECK(agx3_decode(&agx3b_table, a.data, a.length,
+                        AGX3_MN_f32matmad8x8, fa) >= 0);
+      CHECK(agx3_decode(&agx3b_table, b.data, b.length,
+                        AGX3_MN_f32matmad8x8, fb) >= 0);
+      CHECK(fa[59] == 2);
+      CHECK(fb[59] == 1);
    }
 
-   /* Round-trip: 8x8 matmad bytes must decode through the AGX3B compose
-    * table. */
+   /* Round-trip: 8x8 matmad bytes must be exactly 12 bytes and decode as
+    * f32matmad8x8 (f32 accumulate) through the AGX3B compose table, with
+    * every descriptor member landing in the decoded fields. */
    {
       struct Case {
          enum agx3_matrix_input_type input;
@@ -330,12 +419,13 @@ main()
 
          Bytes e;
          CHECK(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &d, e.data, &e.length));
-         CHECK(e.length > 0);
+         CHECK(e.length == 12);
 
          uint64_t fields[AGX3_MAX_FIELDS] = {0};
          int32_t form = agx3_decode(&agx3b_table, e.data, e.length,
-                                    AGX3_MN_NONE, fields);
-         CHECK_MSG(form >= 0, "encoded bytes did not decode on AGX3B: " + e.hex());
+                                    AGX3_MN_f32matmad8x8, fields);
+         CHECK_MSG(form >= 0, "encoded bytes did not decode as f32matmad8x8: " + e.hex());
+         check_mma8_fields(fields, &d);
       }
    }
 
