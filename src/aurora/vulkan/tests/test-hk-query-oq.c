@@ -325,6 +325,15 @@ hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 }
 
 void
+hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
+                                  struct hk_robust_index_batch *batch)
+{
+   (void)batch;
+   if (cmd->used_gfx)
+      cmd->state.gfx.render.deferred_color_mask = 0;
+}
+
+void
 hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why)
 {
    (void)why;
@@ -2727,6 +2736,38 @@ test_inline_kept_across_pass_merge_barrier(void)
    }
 }
 
+static void
+test_undo_merge_rendering_restores_sync(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add(cmd, false);
+   render->sync.att_exact = true;
+   render->sync.att_bloom = 0x1234ull;
+   render->sync.usc_inval_elided = true;
+
+   const struct hk_sync_stream saved_sync = render->sync;
+   struct hk_cs *saved_last_non_exact = cmd->sync.last_non_exact_gfx_vdm;
+
+   hk_sync_merge_rendering(cmd, render);
+   T("merge_rendering marks in_pass and clears att_exact",
+     cmd->sync.in_pass && cmd->sync.pass_vdm == render &&
+        !render->sync.att_exact &&
+        cmd->sync.last_non_exact_gfx_vdm == render);
+
+   /* Simulate usc_inval being restored during merge: undo must not re-mark
+    * usc_inval_elided=true after the hardware word was already patched. */
+   render->sync.usc_inval_elided = false;
+   render->sync.att_bloom |= 0x5678ull;
+
+   hk_sync_undo_merge_rendering(cmd, render, &saved_sync, saved_last_non_exact);
+   T("undo_merge_rendering restores sync state and closes in_pass",
+     !cmd->sync.in_pass && cmd->sync.pass_vdm == NULL &&
+        render->sync.att_exact && render->sync.att_bloom == 0x1234ull &&
+        !render->sync.usc_inval_elided &&
+        cmd->sync.last_non_exact_gfx_vdm == saved_last_non_exact &&
+        cmd->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut == NULL);
+}
+
 int
 main(void)
 {
@@ -2761,6 +2802,7 @@ main(void)
    test_oq_query_range_and_event_poll_guards();
    test_wait_events_in_renderpass();
    test_inline_kept_across_pass_merge_barrier();
+   test_undo_merge_rendering_restores_sync();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

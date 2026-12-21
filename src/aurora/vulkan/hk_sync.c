@@ -7653,6 +7653,38 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             const struct hk_sync_stream *saved_sync,
+                             struct hk_cs *saved_last_non_exact_gfx_vdm)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   const bool usc_still_elided = cs->sync.usc_inval_elided;
+   cs->sync = *saved_sync;
+   if (!usc_still_elided)
+      cs->sync.usc_inval_elided = false;
+
+   st->last_non_exact_gfx_vdm = saved_last_non_exact_gfx_vdm;
+   st->pass_fp_count = 0;
+   st->pass_fp_exact = false;
+   memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+   st->pass_tile_wait_frag = NULL;
+   st->pass_att_wait = NULL;
+   st->pass_tile_first = st->pass_tile_last = NULL;
+   if (unlikely(st->pass_req_mask)) {
+      memset(st->pass_req, 0, sizeof(st->pass_req));
+      st->pass_req_mask = 0;
+   }
+   st->pass_cdm_img_bloom = 0;
+   st->in_pass = false;
+   st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
+   st->resume_pending = false;
+   st->heap_pass = false;
+   flush_pass_heap_slot(st);
+   st->epoch++;
+}
+
+void
 hk_sync_heap_used(struct hk_cmd_buffer *cmd)
 {
    if (unlikely(cmd->state.oq_pending_render))
