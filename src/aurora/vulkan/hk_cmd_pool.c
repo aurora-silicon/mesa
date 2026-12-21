@@ -878,6 +878,7 @@ hk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
       return;
 
    hk_device_quiesce_cmd_pool_submissions(device, &pool->vk);
+   pool->submissions_quiesced = true;
    vk_command_pool_finish(&pool->vk);
    hk_cmd_pool_destroy_bos(pool);
    if (p_atomic_dec_return(&device->num_cmd_pools) == 0)
@@ -927,7 +928,9 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    }
    assert(list_is_empty(&pool->dirty_cmds));
 
+   pool->submissions_quiesced = true;
    vk_command_pool_trim(&pool->vk, 0);
+   pool->submissions_quiesced = false;
    hk_cmd_pool_destroy_bos(pool);
    hk_device_drain_cmd_bos(dev);
 

@@ -38,6 +38,33 @@ static int submit_release;
 static int submit_finished;
 static int submit_calls;
 static int oom_once;
+static int cmd_pool_quiesce_calls;
+static int cmd_buf_quiesce_calls;
+
+bool __real_vk_queue_quiesce_pending_cmd_pool(struct vk_queue *queue,
+                                              const struct vk_command_pool *pool);
+bool __wrap_vk_queue_quiesce_pending_cmd_pool(struct vk_queue *queue,
+                                              const struct vk_command_pool *pool);
+bool __real_vk_queue_quiesce_pending_cmd_buffer(
+   struct vk_queue *queue, const struct vk_command_buffer *cmd);
+bool __wrap_vk_queue_quiesce_pending_cmd_buffer(
+   struct vk_queue *queue, const struct vk_command_buffer *cmd);
+
+bool
+__wrap_vk_queue_quiesce_pending_cmd_pool(struct vk_queue *queue,
+                                         const struct vk_command_pool *pool)
+{
+   p_atomic_inc(&cmd_pool_quiesce_calls);
+   return __real_vk_queue_quiesce_pending_cmd_pool(queue, pool);
+}
+
+bool
+__wrap_vk_queue_quiesce_pending_cmd_buffer(struct vk_queue *queue,
+                                           const struct vk_command_buffer *cmd)
+{
+   p_atomic_inc(&cmd_buf_quiesce_calls);
+   return __real_vk_queue_quiesce_pending_cmd_buffer(queue, cmd);
+}
 
 struct test_sync {
    struct vk_sync base;
@@ -712,6 +739,167 @@ test_submitted_head_freed_cmd_pool_no_uaf(void)
    printf("submitted_head_freed_cmd_pool_no_uaf: PASS\n");
 }
 
+/* Case 10: Pool destruction and RELEASE_RESOURCES pool reset perform one
+ * pool-wide quiesce across device queues without repeating per-buffer scans in
+ * hk_destroy_cmd_buffer(), while preserving parked-submission protection and
+ * per-buffer quiesce for individual resets/trims. */
+static void
+test_cmd_pool_destroy_and_reset_quiesce_once(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   e.dev->vk.dispatch_table.AllocateCommandBuffers =
+      vk_common_AllocateCommandBuffers;
+   wait_entered = submit_calls = 0;
+
+   VkDevice dev_h = hk_device_to_handle(e.dev);
+   CHECK(vk_queue_enable_submit_thread(&e.qB.vk) == VK_SUCCESS);
+
+   VkCommandPoolCreateInfo pci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   VkCommandPool other_pool = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(dev_h, &pci, NULL, &other_pool) == VK_SUCCESS);
+   VkCommandBufferAllocateInfo other_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = other_pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer other_cb = VK_NULL_HANDLE;
+   CHECK(vk_common_AllocateCommandBuffers(dev_h, &other_ai, &other_cb) ==
+         VK_SUCCESS);
+
+   /* Park an unrelated submission on threaded qB so every quiesce scans qB. */
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkCommandBufferSubmitInfo other_cbsi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = other_cb,
+   };
+   VkSubmitInfo2 park_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &other_cbsi,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &park_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   await_flag(&wait_entered);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(dev_h, &pci, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cbs[16];
+   VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = ARRAY_SIZE(cbs),
+   };
+   CHECK(vk_common_AllocateCommandBuffers(dev_h, &cbai, cbs) == VK_SUCCESS);
+
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(cbs); i++) {
+      CHECK(hk_BeginCommandBuffer(cbs[i], &bi) == VK_SUCCESS);
+      CHECK(hk_EndCommandBuffer(cbs[i]) == VK_SUCCESS);
+   }
+
+   /* Recycle half into free_command_buffers, leaving 8 live + 8 recycled. */
+   vk_common_FreeCommandBuffers(dev_h, pool, 8, &cbs[8]);
+
+   p_atomic_set(&cmd_pool_quiesce_calls, 0);
+   p_atomic_set(&cmd_buf_quiesce_calls, 0);
+   CHECK(hk_ResetCommandPool(dev_h, pool,
+                             VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&cmd_pool_quiesce_calls) == 2);
+   CHECK(p_atomic_read(&cmd_buf_quiesce_calls) == 0);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* After pool reset returns, individual reset and trim still quiesce per CB. */
+   CHECK(hk_BeginCommandBuffer(cbs[0], &bi) == VK_SUCCESS);
+   CHECK(hk_EndCommandBuffer(cbs[0]) == VK_SUCCESS);
+   p_atomic_set(&cmd_pool_quiesce_calls, 0);
+   p_atomic_set(&cmd_buf_quiesce_calls, 0);
+   CHECK(vk_common_ResetCommandBuffer(cbs[0], 0) == VK_SUCCESS);
+   CHECK(p_atomic_read(&cmd_pool_quiesce_calls) == 0);
+   CHECK(p_atomic_read(&cmd_buf_quiesce_calls) == 2);
+
+   vk_common_FreeCommandBuffers(dev_h, pool, 1, &cbs[0]);
+   p_atomic_set(&cmd_pool_quiesce_calls, 0);
+   p_atomic_set(&cmd_buf_quiesce_calls, 0);
+   hk_TrimCommandPool(dev_h, pool, 0);
+   CHECK(p_atomic_read(&cmd_pool_quiesce_calls) == 0);
+   CHECK(p_atomic_read(&cmd_buf_quiesce_calls) == 2);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Pool destroy with both live and recycled CBs scans once, not N+1 times. */
+   VkCommandBuffer extra[8];
+   VkCommandBufferAllocateInfo extra_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = ARRAY_SIZE(extra),
+   };
+   CHECK(vk_common_AllocateCommandBuffers(dev_h, &extra_ai, extra) ==
+         VK_SUCCESS);
+   vk_common_FreeCommandBuffers(dev_h, pool, 4, &extra[4]);
+
+   p_atomic_set(&cmd_pool_quiesce_calls, 0);
+   p_atomic_set(&cmd_buf_quiesce_calls, 0);
+   hk_DestroyCommandPool(dev_h, pool, NULL);
+   CHECK(p_atomic_read(&cmd_pool_quiesce_calls) == 2);
+   CHECK(p_atomic_read(&cmd_buf_quiesce_calls) == 0);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Parked submission referencing one CB in a multi-CB pool is still quiesced
+    * and drained by the single pool-wide check before any CB is freed. */
+   VkCommandPool pool2 = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(dev_h, &pci, NULL, &pool2) == VK_SUCCESS);
+   VkCommandBuffer cbs2[8];
+   VkCommandBufferAllocateInfo cbai2 = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool2,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = ARRAY_SIZE(cbs2),
+   };
+   CHECK(vk_common_AllocateCommandBuffers(dev_h, &cbai2, cbs2) == VK_SUCCESS);
+   VkCommandBufferSubmitInfo cbs2_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cbs2[5],
+   };
+   VkSubmitInfo2 parked2 = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &cbs2_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &parked2,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+
+   p_atomic_set(&cmd_pool_quiesce_calls, 0);
+   p_atomic_set(&cmd_buf_quiesce_calls, 0);
+   hk_DestroyCommandPool(dev_h, pool2, NULL);
+   CHECK(p_atomic_read(&cmd_pool_quiesce_calls) == 2);
+   CHECK(p_atomic_read(&cmd_buf_quiesce_calls) == 0);
+   CHECK(vk_device_is_lost_no_report(&e.dev->vk));
+   mtx_lock(&e.qB.vk.submit.mutex);
+   CHECK(list_is_empty(&e.qB.vk.submit.submits));
+   mtx_unlock(&e.qB.vk.submit.mutex);
+
+   hk_DestroyCommandPool(dev_h, other_pool, NULL);
+   env_finish(&e);
+   printf("cmd_pool_destroy_and_reset_quiesce_once: PASS\n");
+}
+
 int
 main(void)
 {
@@ -727,6 +915,7 @@ main(void)
    test_unrelated_semaphore_destroy_preserves_parked_submit();
    test_uninitialized_queue_list_safe();
    test_submitted_head_freed_cmd_pool_no_uaf();
+   test_cmd_pool_destroy_and_reset_quiesce_once();
 
    cnd_destroy(&cond);
    mtx_destroy(&lock);
