@@ -1064,29 +1064,39 @@ agx_select_best_modifier(const struct agx_resource *pres)
       return DRM_FORMAT_MOD_INVALID;
 }
 
+static bool
+agx_needs_gen9_compressed_meta_init(const struct agx_device *dev,
+                                    const struct ail_layout *layout)
+{
+   return agx_chip_descriptor_generation(dev->chip) ==
+             AGX_DESCRIPTOR_GENERATION_9 &&
+          layout->compressed && layout->metadata_offset_B > 0 &&
+          layout->size_B > layout->metadata_offset_B;
+}
+
 /* On Gen9 (G15/G16/G17P), zeroed compression metadata (0x00) does not decode
  * as zero; for 4-byte colour formats such as RGBA8, the texture unit decodes
  * 0x00 metadata as the #FF00FF error sentinel. Recycled BOs from the BO cache
- * can likewise hold 0x00 or mismatched-format metadata from a prior owner.
+ * can likewise hold 0x00 or mismatched-format metadata AND stale non-zero
+ * compressed body bytes from a prior owner.
  *
  * Initialize the contiguous metadata region [metadata_offset_B .. size_B) of
  * every newly allocated or discarded Gen9 compressed resource to the format's
- * uncompressed subtile mode (ail_subtile_uncompressed_mode()). Untouched tiles
- * then read cleanly from the body buffer (zeros on a fresh kernel BO) instead
- * of decoding invalid metadata, while any subsequent render-pass EOT store,
- * fast clear, or compressed PBE upload recompresses written tiles normally.
- * Gen10 (M5/G18G) decodes zeroed metadata as zero natively, so it needs no
- * initialization.
+ * uncompressed subtile mode (ail_subtile_uncompressed_mode()). Callers also
+ * pass AGX_BO_ZERO_ON_REUSE so recycled cached BOs have their body cleared
+ * before reuse while fresh kernel-zeroed BOs skip redundant CPU body zeroing.
+ * Untouched tiles then read clean zeros from the body buffer instead of
+ * decoding invalid metadata or stale compressed bitstream bytes, while any
+ * subsequent render-pass EOT store, fast clear, or compressed PBE upload
+ * recompresses written tiles normally. Gen10 (M5/G18G) decodes zeroed
+ * metadata as zero natively, so it needs no initialization.
  */
 static void
 agx_init_gen9_compressed_metadata(const struct agx_device *dev,
                                   const struct ail_layout *layout,
                                   struct agx_bo *bo)
 {
-   if (agx_chip_descriptor_generation(dev->chip) !=
-          AGX_DESCRIPTOR_GENERATION_9 ||
-       !layout->compressed || !layout->metadata_offset_B ||
-       layout->size_B <= layout->metadata_offset_B || !bo ||
+   if (!agx_needs_gen9_compressed_meta_init(dev, layout) || !bo ||
        layout->size_B > bo->size)
       return;
 
@@ -1207,6 +1217,12 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    /* Create buffers that might be shared with the SHAREABLE flag */
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       create_flags |= AGX_BO_SHAREABLE;
+
+   /* Gen9 uncompressed metadata reads untouched tiles from the body buffer;
+    * zero recycled cached BOs so stale compressed bytes cannot leak through,
+    * while fresh kernel BOs remain zeroed without extra CPU work. */
+   if (agx_needs_gen9_compressed_meta_init(dev, &nresource->layout))
+      create_flags |= AGX_BO_ZERO_ON_REUSE;
 
    nresource->bo =
       agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
@@ -1339,8 +1355,12 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
     * in the future. This accelerates the later copies, since otherwise the copy
     * involves reading uncached memory.
     */
-   if (needs_copy)
+   if (needs_copy) {
       flags |= AGX_BO_WRITEBACK;
+      flags &= ~AGX_BO_ZERO_ON_REUSE;
+   } else if (agx_needs_gen9_compressed_meta_init(dev, &rsrc->layout)) {
+      flags |= AGX_BO_ZERO_ON_REUSE;
+   }
 
    struct agx_bo *new_ = agx_bo_create(dev, size, 0, flags, old->label);
 
@@ -1374,18 +1394,20 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
  * complete. This may require syncing batches.
  */
 /*
- * A writer on another context is not in this context's writer table. That is
- * the window-system case: the EGL context renders a GBM surface buffer and
- * flushes it at eglSwapBuffers, and gbm_bo_map() maps it through the GBM
- * device's own context, which then read the buffer before the GPU had
- * written it (gbm-scanout-test read black on the M5 Pro unless the client
- * called glFinish first). Wait for the syncobj the writing submission left
- * on the BO (agx_batch_submit records it for every BO a batch writes), and
- * for the implicit fences of an exported BO, which also cover writers in
- * other processes.
+ * A writer or reader on another context is not in this context's tracking
+ * tables. That is the window-system case: an EGL context renders a GBM surface
+ * buffer and flushes it at eglSwapBuffers before gbm_bo_map() reads it through
+ * the GBM device's own context, or a Wayland compositor samples a client's
+ * shared dmabuf (attaching a DMA_BUF_SYNC_READ fence) before the client maps
+ * it for CPU write. Wait for the syncobj the writing submission left on the BO
+ * (agx_batch_submit records it for every BO a batch writes), and for the
+ * implicit fences of an exported BO via DMA_BUF_IOCTL_SYNC using
+ * DMA_BUF_SYNC_RW for CPU writes (waiting on both foreign writers and in-flight
+ * foreign readers) and DMA_BUF_SYNC_READ for CPU reads (writers only).
  */
 static void
-agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
+agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
+                        bool write)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_bo *bos[2] = {rsrc->bo,
@@ -1408,11 +1430,12 @@ agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
       }
 
       if ((bo->flags & AGX_BO_SHARED) && bo->prime_fd >= 0) {
+         const uint64_t rw = write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
          struct dma_buf_sync sync = {
-            .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            .flags = DMA_BUF_SYNC_START | rw,
          };
          if (!drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync)) {
-            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            sync.flags = DMA_BUF_SYNC_END | rw;
             drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync);
          }
       }
@@ -1471,10 +1494,10 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
    const bool ignore_valid =
       (usage & TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED) != 0;
 
-   /* Before the validity test: a write on another context need not have
-    * marked the level valid here. */
+   /* Before the validity test: a write or read on another context need not
+    * have marked the level valid here. */
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
-      agx_sync_foreign_writer(ctx, rsrc);
+      agx_sync_foreign_access(ctx, rsrc, (usage & PIPE_MAP_WRITE) != 0);
 
    /* If the level has not been written, we may freely do CPU access (writes),
     * even if other levels are being written by the GPU. This lets us write some

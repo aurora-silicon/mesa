@@ -592,8 +592,17 @@ restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
 }
 
 static void
-clear_block_live(BITSET_WORD *live, const agx_block *block)
+clear_block_live(BITSET_WORD *live, const agx_block *block, unsigned alloc)
 {
+   /* This scratch set is empty on entry to each block walk. For the
+    * sets of up to 1 KiB, reset it without revisiting all the
+    * instructions and live-out values. Keep sparse clears for large shaders.
+    */
+   if (alloc <= 8192) {
+      memset(live, 0, BITSET_BYTES(alloc));
+      return;
+   }
+
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_CLEAR(live, v);
    agx_foreach_instr_in_block(block, I) {
@@ -635,7 +644,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       sched_liveness_update_dense(s->live, I);
    }
 
-   clear_block_live(s->live, block);
+   clear_block_live(s->live, block, ctx->alloc);
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_SET(s->live, v);
 
@@ -782,7 +791,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          ? stack_schedule
          : malloc(nr_dag * sizeof(struct sched_node *));
    if (!schedule) {
-      clear_block_live(s->live, block);
+      clear_block_live(s->live, block, ctx->alloc);
       return;
    }
    unsigned nr_ins = 0;
@@ -800,7 +809,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       sched_apply_instr(s, node->instr);
    }
 
-   clear_block_live(s->live, block);
+   clear_block_live(s->live, block, ctx->alloc);
 
    if (out_peak)
       *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
@@ -858,7 +867,7 @@ block_remat_excess(const agx_context *ctx, const agx_block *block,
       if (cur > budget)
          excess += (int64_t)(cur - budget);
    }
-   clear_block_live(live, block);
+   clear_block_live(live, block, ctx->alloc);
    return excess;
 }
 
@@ -1784,7 +1793,7 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
       sched_liveness_update_dense(live, I);
       max_demand = MAX2(max_demand, live_after);
    }
-   clear_block_live(live, block);
+   clear_block_live(live, block, ctx->alloc);
    return max_demand;
 }
 
@@ -5340,7 +5349,7 @@ agx_ilp_schedule(agx_context *ctx)
                   12, 8, 6, 4, 3, 2, 1,
                };
                const bool m5_load_loop =
-                  m5_compute && !ctx->key->dev.emit_agx3d &&
+                  m5_compute &&
                   in_loop[block->index] && device_loads > 4;
                const bool agx3b_load_loop =
                   agx3b_compute && in_loop[block->index] && device_loads > 4;
@@ -5669,6 +5678,36 @@ agx_ilp_schedule(agx_context *ctx)
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                }
+               signed g18_wide_ra_cap = 0;
+               signed g18_block_ra_peak = 0;
+               if (m5_load_loop && ctx->key->dev.emit_agx3d && ra_size16 &&
+                   program_peak >= 0 && program_ra_peak >= 0 &&
+                   device_load_cap > 0) {
+                  g18_block_ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  const signed eff_ra_peak =
+                     MAX2(program_ra_peak, g18_block_ra_peak);
+                  if (program_peak <= AGX_ILP_AGX3B_MAX_HALVES &&
+                      eff_ra_peak <= AGX_ILP_AGX3B_MAX_HALVES) {
+                     const signed occ_step_top =
+                        (signed)agx_occupancy_for_register_count(program_peak)
+                           .max_registers;
+                     const signed ra_step_top =
+                        (signed)agx_occupancy_for_register_count(eff_ra_peak)
+                           .max_registers;
+                     unsigned cap_level = ctx->sampled_cap_level;
+                     const unsigned g18_sampled_cap =
+                        agx_sampled_compute_cap_for_ctx(ctx, &cap_level);
+                     signed step_top = MIN2(occ_step_top, ra_step_top);
+                     if (g18_sampled_cap > 0)
+                        step_top = MIN2(step_top, (signed)g18_sampled_cap);
+                     if (eff_ra_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= step_top) {
+                        g18_wide_ra_cap =
+                           MIN2(step_top - AGX_ILP_M5_OCCUPANCY_MARGIN,
+                                MIN2(device_load_cap, g18_static_compute_cap));
+                     }
+                  }
+               }
                for (unsigned w = 0;
                     w < nwindows && !scheduled && !skip_load_windows; ++w) {
                   if (windows[w] <= 1)
@@ -5680,22 +5719,36 @@ agx_ilp_schedule(agx_context *ctx)
                        (windows[w] > 4 && !wide_flat)))
                      continue;
 
+                  const bool g18_wide =
+                     m5_load_loop && ctx->key->dev.emit_agx3d && windows[w] > 4;
+                  if (g18_wide && g18_wide_ra_cap <= g18_block_ra_peak)
+                     continue;
+
                   const bool occ_cap = windows[w] > 4 || small_loop_loads;
                   signed w_growth =
                      occ_cap ? MIN2(load_growth, MAX2(step_cap - peak, 0))
                              : load_growth;
+                  if (g18_wide) {
+                     w_growth = MIN2(
+                        w_growth, MAX2(g18_wide_ra_cap - g18_block_ra_peak, 0));
+                  }
                   if (m5_matmad_ra_cap > 0) {
                      w_growth = MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
                   }
                   if (occ_cap && w_growth <= 0)
                      continue;
+                  const signed w_hard_cap =
+                     g18_wide ? g18_wide_ra_cap : cs_hard_cap;
+                  const uint8_t *w_cap_sizes =
+                     g18_wide ? ra_size16 : cs_cap_sizes;
+                  const bool w_strict_ra = g18_wide ? true : cs_strict_ra;
                   for (unsigned pass = 0; pass < 2 && !scheduled; ++pass) {
                      scheduled = ilp_schedule_block(
                         ctx, block, memctx, native_uniforms, alu_latency,
-                        16 * alu_latency, w_growth, cs_hard_cap, cs_cap_sizes,
+                        16 * alu_latency, w_growth, w_hard_cap, w_cap_sizes,
                         false, true, AGX_ILP_FS_SAMPLE_HALVES, windows[w],
                         false, true, true, false, false, pass == 0, chained,
-                        false, false, cs_strict_ra, false, &dag_state);
+                        false, false, w_strict_ra, false, &dag_state);
                   }
                }
                if (scheduled && m5_matmad_ra_cap > 12) {
