@@ -16967,6 +16967,113 @@ hk_device_quiesce_lost_submissions(struct hk_device *dev)
    }
 }
 
+void
+hk_device_quiesce_sync_submissions(struct hk_device *dev,
+                                   const struct vk_sync *permanent,
+                                   const struct vk_sync *temporary)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sync(queue, permanent, temporary))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_cmd_pool_submissions(struct hk_device *dev,
+                                       const struct vk_command_pool *pool)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_cmd_pool(queue, pool))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_cmd_buffer_submissions(struct hk_device *dev,
+                                         const struct vk_command_buffer *cmd)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_cmd_buffer(queue, cmd))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_buffer_submissions(struct hk_device *dev, VkBuffer buffer)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_buffer(queue, buffer))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_image_submissions(struct hk_device *dev, VkImage image)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_image(queue, image))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
+void
+hk_device_quiesce_memory_submissions(struct hk_device *dev,
+                                     VkDeviceMemory memory)
+{
+   if (vk_device_is_lost_no_report(&dev->vk)) {
+      hk_device_quiesce_lost_submissions(dev);
+      return;
+   }
+
+   bool quiesced = false;
+   vk_foreach_queue(queue, &dev->vk) {
+      if (vk_queue_quiesce_pending_sparse_memory(queue, memory))
+         quiesced = true;
+   }
+   if (unlikely(quiesced))
+      hk_device_quiesce_lost_submissions(dev);
+}
+
 /* A pending host submission also retains raw semaphore/fence sync pointers.
  * Join or cancel that host work before freeing the sync implementation. */
 VKAPI_ATTR void VKAPI_CALL
@@ -16975,8 +17082,8 @@ hk_DestroySemaphore(VkDevice _device, VkSemaphore semaphore,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (semaphore != VK_NULL_HANDLE) {
-      hk_device_quiesce_lost_submissions(dev);
       VK_FROM_HANDLE(vk_semaphore, sem, semaphore);
+      hk_device_quiesce_sync_submissions(dev, &sem->permanent, sem->temporary);
       hk_gpu_waits_forget_destroyed(dev, &sem->permanent, sem->temporary);
    }
    vk_common_DestroySemaphore(_device, semaphore, pAllocator);
@@ -16988,8 +17095,8 @@ hk_DestroyFence(VkDevice _device, VkFence fence,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (fence != VK_NULL_HANDLE) {
-      hk_device_quiesce_lost_submissions(dev);
       VK_FROM_HANDLE(vk_fence, vkf, fence);
+      hk_device_quiesce_sync_submissions(dev, &vkf->permanent, vkf->temporary);
       hk_gpu_waits_forget_destroyed(dev, &vkf->permanent, vkf->temporary);
    }
    vk_common_DestroyFence(_device, fence, pAllocator);

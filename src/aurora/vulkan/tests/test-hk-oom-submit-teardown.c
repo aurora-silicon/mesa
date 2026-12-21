@@ -1,0 +1,640 @@
+/* SPDX-License-Identifier: MIT
+ * Exercise error-path teardown after retryable VK_ERROR_OUT_OF_DEVICE_MEMORY
+ * when another queue still holds a parked deferred or threaded wait-before-
+ * signal submission on a non-lost device.
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "c11/threads.h"
+#include "hk_buffer.h"
+#include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
+#include "hk_device.h"
+#include "hk_device_memory.h"
+#include "hk_entrypoints.h"
+#include "hk_image.h"
+#include "hk_physical_device.h"
+#include "hk_queue.h"
+#include "vk_alloc.h"
+#include "vk_common_entrypoints.h"
+#include "vk_fence.h"
+#include "vk_semaphore.h"
+
+#define CHECK(x)                                                               \
+   do {                                                                        \
+      if (!(x)) {                                                              \
+         fprintf(stderr, "line %d: %s\n", __LINE__, #x);                       \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
+static mtx_t lock;
+static cnd_t cond;
+static int wait_entered;
+static int submit_entered;
+static int submit_release;
+static int submit_finished;
+static int submit_calls;
+static int oom_once;
+
+struct test_sync {
+   struct vk_sync base;
+   uint64_t value;
+   unsigned marker;
+};
+
+static void
+set_flag(int *flag)
+{
+   mtx_lock(&lock);
+   p_atomic_set(flag, 1);
+   cnd_broadcast(&cond);
+   mtx_unlock(&lock);
+}
+
+static void
+await_flag(int *flag)
+{
+   mtx_lock(&lock);
+   while (!p_atomic_read(flag))
+      CHECK(cnd_wait(&cond, &lock) == thrd_success);
+   mtx_unlock(&lock);
+}
+
+static VkResult
+sync_init(struct vk_device *dev, struct vk_sync *sync, uint64_t initial_value)
+{
+   struct test_sync *ts = (struct test_sync *)sync;
+   ts->value = initial_value;
+   ts->marker = 0x51a7c0deu;
+   return VK_SUCCESS;
+}
+
+static void
+sync_finish(struct vk_device *dev, struct vk_sync *sync)
+{
+   struct test_sync *ts = (struct test_sync *)sync;
+   ts->marker = 0xdeadbeefu;
+}
+
+static VkResult
+sync_signal(struct vk_device *dev, struct vk_sync *sync, uint64_t value)
+{
+   struct test_sync *ts = (struct test_sync *)sync;
+   CHECK(ts->marker == 0x51a7c0deu);
+   if (sync->flags & VK_SYNC_IS_TIMELINE) {
+      uint64_t cur = p_atomic_read(&ts->value);
+      while (value > cur) {
+         uint64_t prev = p_atomic_cmpxchg(&ts->value, cur, value);
+         if (prev == cur)
+            break;
+         cur = prev;
+      }
+   } else {
+      p_atomic_set(&ts->value, 1);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+sync_reset(struct vk_device *dev, struct vk_sync *sync)
+{
+   struct test_sync *ts = (struct test_sync *)sync;
+   CHECK(ts->marker == 0x51a7c0deu);
+   p_atomic_set(&ts->value, 0);
+   return VK_SUCCESS;
+}
+
+static VkResult
+sync_get_value(struct vk_device *dev, struct vk_sync *sync, uint64_t *value)
+{
+   struct test_sync *ts = (struct test_sync *)sync;
+   CHECK(ts->marker == 0x51a7c0deu);
+   *value = p_atomic_read(&ts->value);
+   return VK_SUCCESS;
+}
+
+static VkResult
+sync_wait_many(struct vk_device *dev, uint32_t wait_count,
+               const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags,
+               uint64_t abs_timeout_ns)
+{
+   for (uint32_t i = 0; i < wait_count; i++) {
+      struct test_sync *ts = (struct test_sync *)waits[i].sync;
+      CHECK(ts->marker == 0x51a7c0deu);
+      uint64_t cur = p_atomic_read(&ts->value);
+      bool done = (waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
+                     ? (cur >= waits[i].wait_value)
+                     : (cur != 0);
+      if (!done) {
+         if (abs_timeout_ns != 0) {
+            set_flag(&wait_entered);
+            const struct timespec ts_sleep = {.tv_nsec = 2000000};
+            thrd_sleep(&ts_sleep, NULL);
+         }
+         return VK_TIMEOUT;
+      }
+   }
+   return VK_SUCCESS;
+}
+
+static const struct vk_sync_type sync_type = {
+   .size = sizeof(struct test_sync),
+   .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
+               VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
+               VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET |
+               VK_SYNC_FEATURE_CPU_SIGNAL | VK_SYNC_FEATURE_WAIT_PENDING,
+   .init = sync_init,
+   .finish = sync_finish,
+   .signal = sync_signal,
+   .reset = sync_reset,
+   .get_value = sync_get_value,
+   .wait_many = sync_wait_many,
+};
+
+static VkResult
+driver_submit_oom_or_ok(struct vk_queue *q, struct vk_queue_submit *s)
+{
+   p_atomic_inc(&submit_calls);
+   if (p_atomic_xchg(&oom_once, 0))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   for (uint32_t i = 0; i < s->signal_count; i++) {
+      if (s->signals[i].sync != NULL) {
+         CHECK(vk_sync_signal(q->base.device, s->signals[i].sync,
+                              s->signals[i].signal_value) == VK_SUCCESS);
+      }
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+driver_submit_gated(struct vk_queue *q, struct vk_queue_submit *s)
+{
+   (void)q;
+   (void)s;
+   p_atomic_inc(&submit_calls);
+   set_flag(&submit_entered);
+   await_flag(&submit_release);
+   p_atomic_set(&submit_finished, 1);
+   return VK_SUCCESS;
+}
+
+struct env {
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   struct hk_queue qA;
+   struct hk_queue qB;
+   struct vk_semaphore *sem;
+   struct vk_fence *fence;
+};
+
+static void
+env_init(struct env *e, enum vk_queue_submit_mode submit_mode)
+{
+   memset(e, 0, sizeof(*e));
+   e->pdev = calloc(1, sizeof(*e->pdev));
+   e->dev = calloc(1, sizeof(*e->dev));
+   CHECK(e->pdev && e->dev);
+
+   static const struct vk_sync_type *const sync_types[] = {
+      &sync_type,
+      NULL,
+   };
+   e->pdev->vk.supported_sync_types = sync_types;
+
+   struct vk_device *vk_dev = &e->dev->vk;
+   vk_object_base_init(vk_dev, &vk_dev->base, VK_OBJECT_TYPE_DEVICE);
+   vk_dev->alloc = *vk_default_allocator();
+   vk_dev->physical = &e->pdev->vk;
+   vk_dev->_lost.reported = true;
+   vk_dev->submit_mode = submit_mode;
+   vk_dev->timeline_mode = VK_DEVICE_TIMELINE_MODE_ASSISTED;
+   vk_dev->command_buffer_ops = &hk_cmd_buffer_ops;
+   vk_dev->dispatch_table.QueueWaitIdle = hk_QueueWaitIdle;
+   vk_dev->dispatch_table.DestroySemaphore = hk_DestroySemaphore;
+   vk_dev->dispatch_table.DestroyFence = hk_DestroyFence;
+   CHECK(vk_device_queue_list_init(vk_dev) == VK_SUCCESS);
+
+   e->dev->dev.fd = -1;
+   e->dev->dev.chip = AGX_CHIP_G15C;
+   hk_device_init_cmd_bos(e->dev);
+
+   VkDeviceQueueCreateInfo qi = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 2,
+   };
+   CHECK(vk_queue_init(&e->qA.vk, vk_dev, &qi, 0) == VK_SUCCESS);
+   CHECK(vk_queue_init(&e->qB.vk, vk_dev, &qi, 1) == VK_SUCCESS);
+   e->qA.vk.driver_submit = driver_submit_oom_or_ok;
+   e->qB.vk.driver_submit = driver_submit_oom_or_ok;
+
+   VkSemaphoreTypeCreateInfo tci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+      .initialValue = 0,
+   };
+   VkSemaphoreCreateInfo sci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &tci,
+   };
+   VkSemaphore sem_h = VK_NULL_HANDLE;
+   CHECK(vk_common_CreateSemaphore(hk_device_to_handle(e->dev), &sci, NULL,
+                                   &sem_h) == VK_SUCCESS);
+   e->sem = vk_semaphore_from_handle(sem_h);
+
+   VkFenceCreateInfo fci = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   };
+   VkFence fence_h = VK_NULL_HANDLE;
+   CHECK(vk_common_CreateFence(hk_device_to_handle(e->dev), &fci, NULL,
+                               &fence_h) == VK_SUCCESS);
+   e->fence = vk_fence_from_handle(fence_h);
+}
+
+static void
+env_finish(struct env *e)
+{
+   if (e->sem) {
+      hk_DestroySemaphore(hk_device_to_handle(e->dev),
+                          vk_semaphore_to_handle(e->sem), NULL);
+      e->sem = NULL;
+   }
+   if (e->fence) {
+      hk_DestroyFence(hk_device_to_handle(e->dev),
+                      vk_fence_to_handle(e->fence), NULL);
+      e->fence = NULL;
+   }
+   vk_queue_finish(&e->qB.vk);
+   vk_queue_finish(&e->qA.vk);
+   hk_device_finish_cmd_bos(e->dev);
+   vk_device_queue_list_finish(&e->dev->vk);
+   vk_object_base_finish(&e->dev->vk.base);
+   free(e->dev);
+   free(e->pdev);
+}
+
+/* Case 1: Queue B parks an inline deferred wait-before-signal on private
+ * timeline semaphore S; Queue A then returns retryable OUT_OF_DEVICE_MEMORY
+ * (device is NOT lost). Error-path teardown destroys S and then calls
+ * vkDeviceWaitIdle() + queue/device teardown. Must not UAF S or assert. */
+static void
+test_deferred_oom_semaphore_destroy_then_wait_idle(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(e.qB.vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 1);
+
+   /* Signaling queue hits retryable OOM (device stays non-lost). */
+   p_atomic_set(&oom_once, 1);
+   VkSemaphoreSubmitInfo sig_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 sig_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .signalSemaphoreInfoCount = 1,
+      .pSignalSemaphoreInfos = &sig_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qA.vk), 1, &sig_submit,
+                                VK_NULL_HANDLE) ==
+         VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Error-path teardown destroys S, then DeviceWaitIdle + queue teardown. */
+   hk_DestroySemaphore(hk_device_to_handle(e.dev),
+                       vk_semaphore_to_handle(e.sem), NULL);
+   e.sem = NULL;
+
+   VkResult idle_res = hk_DeviceWaitIdle(hk_device_to_handle(e.dev));
+   CHECK(idle_res == VK_ERROR_DEVICE_LOST);
+   CHECK(vk_queue_is_empty(&e.qB.vk));
+
+   env_finish(&e);
+   printf("deferred_oom_semaphore_destroy_then_wait_idle: PASS\n");
+}
+
+/* Case 2: Same retryable OOM unwind when Queue B has escalated to THREADED
+ * mode and its submit worker is actively polling S. */
+static void
+test_threaded_oom_semaphore_destroy(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(vk_queue_enable_submit_thread(&e.qB.vk) == VK_SUCCESS);
+   await_flag(&wait_entered);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Destroy S while qB worker is actively polling it. */
+   hk_DestroySemaphore(hk_device_to_handle(e.dev),
+                       vk_semaphore_to_handle(e.sem), NULL);
+   e.sem = NULL;
+   CHECK(vk_queue_is_empty(&e.qB.vk));
+   CHECK(vk_device_is_lost_no_report(&e.dev->vk));
+
+   env_finish(&e);
+   printf("threaded_oom_semaphore_destroy: PASS\n");
+}
+
+/* Case 3: Command pool destruction while a parked wait-before-signal
+ * submission still holds a command buffer from that pool on a non-lost device.
+ */
+static void
+test_deferred_oom_cmd_pool_destroy(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkCommandPoolCreateInfo pci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0,
+   };
+   VkCommandPool pool_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(hk_device_to_handle(e.dev), &pci, NULL,
+                              &pool_h) == VK_SUCCESS);
+
+   VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool_h,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb_h = VK_NULL_HANDLE;
+   CHECK(vk_common_AllocateCommandBuffers(hk_device_to_handle(e.dev), &cbai,
+                                          &cb_h) == VK_SUCCESS);
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkCommandBufferSubmitInfo cb_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cb_h,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &cb_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 1);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Unwind destroys command pool first while S is still alive. */
+   hk_DestroyCommandPool(hk_device_to_handle(e.dev), pool_h, NULL);
+   CHECK(vk_queue_is_empty(&e.qB.vk));
+   CHECK(vk_device_is_lost_no_report(&e.dev->vk));
+
+   env_finish(&e);
+   printf("deferred_oom_cmd_pool_destroy: PASS\n");
+}
+
+/* Case 4: Direct queue/device teardown while a parked deferred submission is
+ * still queued on a non-lost device (without destroying S beforehand). */
+static void
+test_direct_finish_with_parked_deferred(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                vk_fence_to_handle(e.fence)) == VK_SUCCESS);
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 1);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Tear down queues directly while S and fence are still alive. */
+   vk_queue_finish(&e.qB.vk);
+   vk_queue_finish(&e.qA.vk);
+   CHECK(p_atomic_read(&e.dev->vk.deferred_submit_count) == 0);
+
+   hk_DestroySemaphore(hk_device_to_handle(e.dev),
+                       vk_semaphore_to_handle(e.sem), NULL);
+   hk_DestroyFence(hk_device_to_handle(e.dev),
+                   vk_fence_to_handle(e.fence), NULL);
+   hk_device_finish_cmd_bos(e.dev);
+   vk_device_queue_list_finish(&e.dev->vk);
+   vk_object_base_finish(&e.dev->vk.base);
+   free(e.dev);
+   free(e.pdev);
+   printf("direct_finish_with_parked_deferred: PASS\n");
+}
+
+/* Case 5: vk_queue_stop_submissions on a THREADED queue blocked on an
+ * unsatisfied wait exits cleanly instead of hanging vkDestroyDevice. */
+static void
+test_stop_submissions_threaded_unsatisfied(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(vk_queue_enable_submit_thread(&e.qB.vk) == VK_SUCCESS);
+   await_flag(&wait_entered);
+
+   vk_queue_stop_submissions(&e.qB.vk);
+   CHECK(e.qB.vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
+   CHECK(vk_queue_is_empty(&e.qB.vk));
+
+   env_finish(&e);
+   printf("stop_submissions_threaded_unsatisfied: PASS\n");
+}
+
+struct stop_args {
+   struct vk_queue *queue;
+   int done;
+};
+
+static int
+stop_thread_fn(void *data)
+{
+   struct stop_args *args = data;
+   vk_queue_stop_submissions(args->queue);
+   p_atomic_set(&args->done, 1);
+   return 0;
+}
+
+/* Case 6: vk_queue_stop_submissions waits for an in-flight driver_submit to
+ * finish before returning, without falsely losing a healthy device. */
+static void
+test_stop_submissions_joins_inflight_driver_submit(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED);
+   submit_entered = submit_release = submit_finished = submit_calls = 0;
+   e.qB.vk.driver_submit = driver_submit_gated;
+
+   VkSubmitInfo2 submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   await_flag(&submit_entered);
+
+   struct stop_args args = {.queue = &e.qB.vk, .done = 0};
+   thrd_t thr;
+   CHECK(thrd_create(&thr, stop_thread_fn, &args) == thrd_success);
+
+   const struct timespec delay = {.tv_nsec = 80000000};
+   thrd_sleep(&delay, NULL);
+   CHECK(!p_atomic_read(&args.done));
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   set_flag(&submit_release);
+   CHECK(thrd_join(thr, NULL) == thrd_success);
+   CHECK(p_atomic_read(&submit_finished) == 1);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+   CHECK(e.qB.vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
+
+   env_finish(&e);
+   printf("stop_submissions_joins_inflight_driver_submit: PASS\n");
+}
+
+/* Case 7 (negative): Destroying an unrelated semaphore while Queue B holds a
+ * parked wait-before-signal on S must NOT disturb Queue B or lose the device.
+ */
+static void
+test_unrelated_semaphore_destroy_preserves_parked_submit(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_calls = 0;
+
+   VkSemaphoreTypeCreateInfo tci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+      .initialValue = 0,
+   };
+   VkSemaphoreCreateInfo sci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &tci,
+   };
+   VkSemaphore other_sem = VK_NULL_HANDLE;
+   CHECK(vk_common_CreateSemaphore(hk_device_to_handle(e.dev), &sci, NULL,
+                                   &other_sem) == VK_SUCCESS);
+
+   VkSemaphoreSubmitInfo wait_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qB.vk), 1, &wait_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 1);
+
+   /* Destroy unrelated semaphore: must not touch qB or lose the device. */
+   hk_DestroySemaphore(hk_device_to_handle(e.dev), other_sem, NULL);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 1);
+
+   /* Now signal S on qA: qB flushes cleanly! */
+   VkSemaphoreSubmitInfo sig_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(e.sem),
+      .value = 1,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   VkSubmitInfo2 sig_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .signalSemaphoreInfoCount = 1,
+      .pSignalSemaphoreInfos = &sig_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qA.vk), 1, &sig_submit,
+                                VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+   CHECK(p_atomic_read(&e.qB.vk.submit.deferred_count) == 0);
+   CHECK(p_atomic_read(&submit_calls) == 2);
+
+   env_finish(&e);
+   printf("unrelated_semaphore_destroy_preserves_parked_submit: PASS\n");
+}
+
+int
+main(void)
+{
+   CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
+   CHECK(cnd_init(&cond) == thrd_success);
+
+   test_deferred_oom_semaphore_destroy_then_wait_idle();
+   test_threaded_oom_semaphore_destroy();
+   test_deferred_oom_cmd_pool_destroy();
+   test_direct_finish_with_parked_deferred();
+   test_stop_submissions_threaded_unsatisfied();
+   test_stop_submissions_joins_inflight_driver_submit();
+   test_unrelated_semaphore_destroy_preserves_parked_submit();
+
+   cnd_destroy(&cond);
+   mtx_destroy(&lock);
+   return 0;
+}

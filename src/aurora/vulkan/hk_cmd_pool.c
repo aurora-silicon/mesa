@@ -877,6 +877,7 @@ hk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    if (!pool)
       return;
 
+   hk_device_quiesce_cmd_pool_submissions(device, &pool->vk);
    vk_command_pool_finish(&pool->vk);
    hk_cmd_pool_destroy_bos(pool);
    if (p_atomic_dec_return(&device->num_cmd_pools) == 0)
@@ -896,7 +897,7 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    const VkCommandBufferResetFlags cb_flags =
       release_resources ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_cmd_pool_submissions(dev, &pool->vk);
 
    bool reaped = false;
    if (!release_resources) {
