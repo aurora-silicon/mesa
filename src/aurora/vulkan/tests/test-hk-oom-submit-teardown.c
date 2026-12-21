@@ -172,9 +172,13 @@ driver_submit_oom_or_ok(struct vk_queue *q, struct vk_queue_submit *s)
 static VkResult
 driver_submit_gated(struct vk_queue *q, struct vk_queue_submit *s)
 {
-   (void)q;
-   (void)s;
    p_atomic_inc(&submit_calls);
+   for (uint32_t i = 0; i < s->signal_count; i++) {
+      if (s->signals[i].sync != NULL) {
+         CHECK(vk_sync_signal(q->base.device, s->signals[i].sync,
+                              s->signals[i].signal_value) == VK_SUCCESS);
+      }
+   }
    set_flag(&submit_entered);
    await_flag(&submit_release);
    p_atomic_set(&submit_finished, 1);
@@ -620,6 +624,94 @@ test_unrelated_semaphore_destroy_preserves_parked_submit(void)
    printf("unrelated_semaphore_destroy_preserves_parked_submit: PASS\n");
 }
 
+/* Case 8: Mock/partial devices that zero-initialize struct hk_device without
+ * initializing dev->vk.queues must safely no-op in quiesce helpers. */
+static void
+test_uninitialized_queue_list_safe(void)
+{
+   struct hk_device dev = {0};
+   hk_device_quiesce_lost_submissions(&dev);
+   hk_device_quiesce_sync_submissions(&dev, NULL, NULL);
+   hk_device_quiesce_cmd_pool_submissions(&dev, NULL);
+   hk_device_quiesce_cmd_buffer_submissions(&dev, NULL);
+   hk_device_quiesce_buffer_submissions(&dev, VK_NULL_HANDLE);
+   hk_device_quiesce_image_submissions(&dev, VK_NULL_HANDLE);
+   hk_device_quiesce_memory_submissions(&dev, VK_NULL_HANDLE);
+   p_atomic_set(&dev.vk._lost.lost, 1);
+   hk_device_quiesce_lost_submissions(&dev);
+   hk_device_quiesce_sync_submissions(&dev, NULL, NULL);
+   printf("uninitialized_queue_list_safe: PASS\n");
+}
+
+/* Case 9: Threaded queue Q completes signalling the fence for pool A while its
+ * submitted entry is still at the head of Q's submit list (head_waits_completed
+ * == 1). The app observes the fence, destroys pool A (freeing cbA), and then
+ * destroys an unrelated pool B. Quiesce must skip the already-submitted head
+ * before calling match(), so cbA->pool is never dereferenced. */
+static void
+test_submitted_head_freed_cmd_pool_no_uaf(void)
+{
+   struct env e;
+   env_init(&e, VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND);
+   wait_entered = submit_entered = submit_release = submit_finished = 0;
+   submit_calls = 0;
+
+   CHECK(vk_queue_enable_submit_thread(&e.qA.vk) == VK_SUCCESS);
+   e.qA.vk.driver_submit = driver_submit_gated;
+
+   VkCommandPoolCreateInfo pci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0,
+   };
+   VkCommandPool poolA = VK_NULL_HANDLE, poolB = VK_NULL_HANDLE;
+   CHECK(hk_CreateCommandPool(hk_device_to_handle(e.dev), &pci, NULL,
+                              &poolA) == VK_SUCCESS);
+   CHECK(hk_CreateCommandPool(hk_device_to_handle(e.dev), &pci, NULL,
+                              &poolB) == VK_SUCCESS);
+
+   VkCommandBufferAllocateInfo cbaiA = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = poolA,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cbA = VK_NULL_HANDLE;
+   CHECK(vk_common_AllocateCommandBuffers(hk_device_to_handle(e.dev), &cbaiA,
+                                          &cbA) == VK_SUCCESS);
+
+   VkCommandBufferSubmitInfo cb_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cbA,
+   };
+   VkSubmitInfo2 sig_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .commandBufferInfoCount = 1,
+      .pCommandBufferInfos = &cb_info,
+   };
+   CHECK(vk_common_QueueSubmit2(vk_queue_to_handle(&e.qA.vk), 1, &sig_submit,
+                                vk_fence_to_handle(e.fence)) == VK_SUCCESS);
+
+   await_flag(&submit_entered);
+   CHECK(p_atomic_read(&e.qA.vk.submit.head_waits_completed) == 1);
+
+   /* Legal: fence is signalled, destroy pool A (frees cbA). */
+   VkFence f_h = vk_fence_to_handle(e.fence);
+   CHECK(vk_common_WaitForFences(hk_device_to_handle(e.dev), 1, &f_h, VK_TRUE,
+                                 UINT64_MAX) == VK_SUCCESS);
+   hk_DestroyCommandPool(hk_device_to_handle(e.dev), poolA, NULL);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   /* Destroy unrelated pool B while qA's completed head still points to freed
+    * cbA: must skip submitted head without dereferencing cbA->pool. */
+   hk_DestroyCommandPool(hk_device_to_handle(e.dev), poolB, NULL);
+   CHECK(!vk_device_is_lost_no_report(&e.dev->vk));
+
+   set_flag(&submit_release);
+   env_finish(&e);
+   CHECK(p_atomic_read(&submit_finished) == 1);
+   printf("submitted_head_freed_cmd_pool_no_uaf: PASS\n");
+}
+
 int
 main(void)
 {
@@ -633,6 +725,8 @@ main(void)
    test_stop_submissions_threaded_unsatisfied();
    test_stop_submissions_joins_inflight_driver_submit();
    test_unrelated_semaphore_destroy_preserves_parked_submit();
+   test_uninitialized_queue_list_safe();
+   test_submitted_head_freed_cmd_pool_no_uaf();
 
    cnd_destroy(&cond);
    mtx_destroy(&lock);

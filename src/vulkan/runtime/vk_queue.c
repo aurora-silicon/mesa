@@ -950,13 +950,18 @@ vk_queue_quiesce_pending_matching(struct vk_queue *queue,
    bool is_head = true;
    list_for_each_entry(struct vk_queue_submit, submit,
                        &queue->submit.submits, link) {
-      if (match(submit, target)) {
-         if (!(queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
-               is_head &&
-               p_atomic_read(&queue->submit.head_waits_completed))) {
-            found_unsubmitted = true;
-            break;
-         }
+      /* Once the worker has finished waiting on the head submit, driver_submit
+       * may already have signalled completion and the application may legally
+       * have destroyed its command buffers/pools. Never dereference head
+       * submit objects once head_waits_completed is set.
+       */
+      const bool submitted =
+         is_head &&
+         queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+         p_atomic_read(&queue->submit.head_waits_completed);
+      if (!submitted && match(submit, target)) {
+         found_unsubmitted = true;
+         break;
       }
       is_head = false;
    }

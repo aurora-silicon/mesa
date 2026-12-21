@@ -16919,6 +16919,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 void
 hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns)
 {
+   if (!dev->vk.queues.next)
+      return;
+
    const uint64_t deadline = os_time_get_absolute_timeout(timeout_ns);
    const int64_t abs_timeout = (int64_t)MIN2(deadline, (uint64_t)INT64_MAX);
    bool warned = false;
@@ -16953,7 +16956,7 @@ hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns)
 void
 hk_device_quiesce_lost_submissions(struct hk_device *dev)
 {
-   if (!vk_device_is_lost_no_report(&dev->vk))
+   if (!vk_device_is_lost_no_report(&dev->vk) || !dev->vk.queues.next)
       return;
 
    /* GPU storage remains pinned separately. This protects host object data
@@ -16972,6 +16975,8 @@ hk_device_quiesce_sync_submissions(struct hk_device *dev,
                                    const struct vk_sync *permanent,
                                    const struct vk_sync *temporary)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
@@ -16990,6 +16995,8 @@ void
 hk_device_quiesce_cmd_pool_submissions(struct hk_device *dev,
                                        const struct vk_command_pool *pool)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
@@ -17008,6 +17015,8 @@ void
 hk_device_quiesce_cmd_buffer_submissions(struct hk_device *dev,
                                          const struct vk_command_buffer *cmd)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
@@ -17025,6 +17034,8 @@ hk_device_quiesce_cmd_buffer_submissions(struct hk_device *dev,
 void
 hk_device_quiesce_buffer_submissions(struct hk_device *dev, VkBuffer buffer)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
@@ -17042,6 +17053,8 @@ hk_device_quiesce_buffer_submissions(struct hk_device *dev, VkBuffer buffer)
 void
 hk_device_quiesce_image_submissions(struct hk_device *dev, VkImage image)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
@@ -17060,6 +17073,8 @@ void
 hk_device_quiesce_memory_submissions(struct hk_device *dev,
                                      VkDeviceMemory memory)
 {
+   if (!dev->vk.queues.next)
+      return;
    if (vk_device_is_lost_no_report(&dev->vk)) {
       hk_device_quiesce_lost_submissions(dev);
       return;
