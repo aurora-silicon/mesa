@@ -6533,12 +6533,9 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          cs->sync.alias_image_render = true;
       }
 
-      struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
-         hk_g17p_bg_eot_cache_get(cmd, info, false);
-      VkRenderingAttachmentInfo bg_main_color_atts[HK_MAX_RTS];
-      VkRenderingInfo bg_main_info = *info;
-      struct hk_g17p_bg_eot_cache_entry *bg_main_cache = bg_eot_cache;
       if (need_boundary_color_clear) {
+         VkRenderingAttachmentInfo bg_main_color_atts[HK_MAX_RTS];
+         VkRenderingInfo bg_main_info = *info;
          assert(info->colorAttachmentCount <= HK_MAX_RTS);
          memcpy(bg_main_color_atts, info->pColorAttachments,
                 info->colorAttachmentCount * sizeof(bg_main_color_atts[0]));
@@ -6547,10 +6544,18 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             bg_main_color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
          }
          bg_main_info.pColorAttachments = bg_main_color_atts;
-         bg_main_cache = hk_g17p_bg_eot_cache_get(cmd, &bg_main_info, false);
+         struct hk_g17p_bg_eot_cache_entry *bg_main_cache =
+            hk_g17p_bg_eot_cache_get(cmd, &bg_main_info, false);
+         render->cr.bg.main = hk_build_bg_eot(cmd, &bg_main_info, false, false,
+                                              false, bg_main_cache);
       }
-      render->cr.bg.main =
-         hk_build_bg_eot(cmd, &bg_main_info, false, false, false, bg_main_cache);
+      struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+         !vk_command_buffer_has_error(&cmd->vk)
+            ? hk_g17p_bg_eot_cache_get(cmd, info, false)
+            : NULL;
+      if (!need_boundary_color_clear && !vk_command_buffer_has_error(&cmd->vk))
+         render->cr.bg.main =
+            hk_build_bg_eot(cmd, info, false, false, false, bg_eot_cache);
       if (!vk_command_buffer_has_error(&cmd->vk))
          render->cr.bg.partial =
             hk_build_bg_eot(cmd, info, false, true, false, bg_eot_cache);
@@ -6569,7 +6574,6 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       render->bg_clear_fill_rt = 0;
       if (render->active_color_mask) {
          const bool allow_clear_fill =
-            !need_boundary_color_clear &&
             agx_chip_isa(dev->dev.chip) == AGX_ISA_AGX3 &&
             render->cr.whole_attachments &&
             !agx_tilebuffer_spills(&render->tilebuffer);
