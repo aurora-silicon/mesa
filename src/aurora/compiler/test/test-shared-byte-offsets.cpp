@@ -4364,3 +4364,75 @@ TEST(WrappedCoordinates, PreambleOnlyForPrivateCompleteThresholds)
       ralloc_free(b.shader);
    }
 }
+
+TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
+{
+   enum Case { Direct, HalfOverlap, Shared, WrongPixel, Missing, ExtraUse,
+               NoConvert, DifferentScale };
+   for (unsigned trial = Direct; trial <= DifferentScale; ++trial) {
+      SCOPED_TRACE(trial);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "pixel_transform");
+      nir_function *p = nir_function_create(b.shader, "preamble");
+      b.impl->preamble = p;
+      p->is_preamble = true;
+      nir_function_impl *impl = nir_function_impl_create(p);
+      nir_builder pb = nir_builder_at(nir_before_impl(impl));
+      nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 4);
+      nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 8);
+      nir_store_preamble(&pb, nir_imm_float(&pb, 7), .base = 10);
+      nir_store_preamble(&pb, nir_imm_float(&pb, 9), .base = 12);
+      if (trial != Missing)
+         nir_store_preamble(&pb, nir_imm_vec2(&pb, 5, 4), .base = 16);
+      nir_store_preamble(&pb, nir_imm_float16(&pb, 1), .base = 20);
+
+      nir_def *mode = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *on = nir_ine_imm(&b, mode, 0);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+      nir_def *pixel = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *x = nir_fadd_imm(&b, nir_u2f32(&b, pixel),
+                                trial == WrongPixel ? 0.25f : 0.5f);
+      nir_def *scale = nir_imm_float(&b, 2.0f);
+      auto arm = [&](nir_def *limit) {
+         nir_def *diff = nir_fadd(&b, x, nir_fneg(&b, limit));
+         return nir_fmul(&b, nir_bcsel(&b, nir_fge(&b, x, limit), diff, x),
+                         scale);
+      };
+      nir_def *left = arm(nir_load_preamble(&b, 1, 32, .base = 10));
+      nir_def *right = arm(nir_load_preamble(&b, 1, 32, .base = 12));
+      nir_def *coord = nir_bcsel(&b, on, nir_bcsel(&b, cond, left, right), x);
+      nir_def *use = nir_fabs(&b, coord);
+      nir_def *raw = nir_load_preamble(&b, 2, 32, .base = 16);
+      nir_def *output[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *flag = nir_load_preamble(&b, 1, 16, .base = 20);
+         nir_def *test = nir_fneu_imm(&b, flag, 0.0f);
+         nir_def *add = nir_fadd(&b, nir_channel(&b, raw, 0), coord);
+         nir_def *adj = nir_bcsel(&b, test, add, coord);
+         nir_def *half = nir_fmul_imm(&b, adj,
+                                      trial == DifferentScale ? 0.25f : 0.5f);
+         nir_def *v = nir_bcsel(&b, on, half, coord);
+         output[i] = trial == NoConvert ? nir_fabs(&b, v) : nir_f2i32(&b, v);
+      }
+      if (trial == HalfOverlap)
+         nir_load_preamble(&b, 1, 16, .base = 5);
+      if (trial == Shared)
+         nir_fabs(&b, mode);
+      if (trial == ExtraUse)
+         nir_b2i32(&b, on);
+
+      nir_opt_copy_prop(b.shader);
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_fold_coord_mode(b.shader));
+      auto source = nir_src_as_alu(nir_def_as_alu(use)->src[0].src);
+      ASSERT_NE(source, nullptr);
+      EXPECT_EQ(source->op, trial == Direct ? nir_op_fmul : nir_op_bcsel);
+      for (auto *o : output) {
+         auto s = nir_src_as_alu(nir_def_as_alu(o)->src[0].src);
+         ASSERT_NE(s, nullptr);
+         EXPECT_EQ(s->op, trial == Direct ? nir_op_fmul : nir_op_bcsel);
+      }
+      nir_validate_shader(b.shader, "affine pixel map");
+      ralloc_free(b.shader);
+   }
+}
