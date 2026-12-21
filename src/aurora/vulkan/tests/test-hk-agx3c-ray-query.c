@@ -932,10 +932,9 @@ check_triangle_only_early_continue(const struct hk_m5_rt_hw_config *hw,
 
    const bool expect_tri_only = (mode <= 2);
    CHECK(saw_skip_aabb == expect_tri_only);
-   if (expect_tri_only)
-      CHECK(full_cand_loads == 0);
-   else
-      CHECK(full_cand_loads > 0);
+   /* M5 HW RT cand_in_scs handles both triangle-only and AABB queries without
+    * eager full-candidate 4-component SCS loads. */
+   CHECK(full_cand_loads == 0);
    ralloc_free(b.shader);
    return true;
 }
