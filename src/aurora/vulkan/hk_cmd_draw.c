@@ -6303,11 +6303,14 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    }
 
    struct agx_tilebuffer_layout added_color_tib = {0};
+   uint8_t added_color_clear_mask = 0;
+   bool need_boundary_color_clear = false;
    if (color_added) {
       if (prev->color_att_count != 0 || prev->tilebuffer.nr_samples != 1 ||
           prev->tilebuffer.layered || prev->cr.layers != 1 ||
           !prev->cr.whole_attachments || agx_tilebuffer_spills(&prev->tilebuffer) ||
           cs->m5_ppp_no_color_non_general_varyings ||
+          cs->m5_shader_writes_memory ||
           m->any_image_transition || color_att_src ||
           hk_sync_xfer_pending(&cmd->sync)) {
          hk_frame_anatomy_note(dev, "pass-merge end: color-add state");
@@ -6368,7 +6371,17 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                return false;
             }
          }
+         if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            added_color_clear_mask |= BITFIELD_BIT(i);
          vk_formats[i] = iview->vk.format;
+      }
+
+      why = hk_pass_merge_color_add_boundary_clear(
+         dev->dev.chip, cs->m5_no_color_hsr_skips_bg, added_color_clear_mask,
+         cmd->state.conditional.active, &need_boundary_color_clear);
+      if (why) {
+         hk_frame_anatomy_note(dev, "pass-merge end: color-add %s", why);
+         return false;
       }
 
       added_color_tib = hk_tilebuffer_layout(
@@ -6522,8 +6535,22 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
 
       struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
          hk_g17p_bg_eot_cache_get(cmd, info, false);
+      VkRenderingAttachmentInfo bg_main_color_atts[HK_MAX_RTS];
+      VkRenderingInfo bg_main_info = *info;
+      struct hk_g17p_bg_eot_cache_entry *bg_main_cache = bg_eot_cache;
+      if (need_boundary_color_clear) {
+         assert(info->colorAttachmentCount <= HK_MAX_RTS);
+         memcpy(bg_main_color_atts, info->pColorAttachments,
+                info->colorAttachmentCount * sizeof(bg_main_color_atts[0]));
+         u_foreach_bit(i, added_color_clear_mask) {
+            bg_main_color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            bg_main_color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         }
+         bg_main_info.pColorAttachments = bg_main_color_atts;
+         bg_main_cache = hk_g17p_bg_eot_cache_get(cmd, &bg_main_info, false);
+      }
       render->cr.bg.main =
-         hk_build_bg_eot(cmd, info, false, false, false, bg_eot_cache);
+         hk_build_bg_eot(cmd, &bg_main_info, false, false, false, bg_main_cache);
       if (!vk_command_buffer_has_error(&cmd->vk))
          render->cr.bg.partial =
             hk_build_bg_eot(cmd, info, false, true, false, bg_eot_cache);
@@ -6542,6 +6569,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       render->bg_clear_fill_rt = 0;
       if (render->active_color_mask) {
          const bool allow_clear_fill =
+            !need_boundary_color_clear &&
             agx_chip_isa(dev->dev.chip) == AGX_ISA_AGX3 &&
             render->cr.whole_attachments &&
             !agx_tilebuffer_spills(&render->tilebuffer);
@@ -6601,7 +6629,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                cs->tile_resources.secondary_bytes, programs[p]->staging_storage_B);
          }
       }
-      if (added_color_clear_stored) {
+      if (added_color_clear_stored && !need_boundary_color_clear) {
          render->empty_tiles_other = true;
          cs->cr.process_empty_tiles = true;
       }
@@ -6874,11 +6902,34 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    }
 
    hk_frame_anatomy_note(
-      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s",
+      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s%s",
       render->cr.width, render->cr.height, cs->stats.cmds,
       ordered ? " ordered" : "", subset.is_subset ? " subset" : "",
-      color_added ? " color-added" : "");
+      color_added ? " color-added" : "",
+      need_boundary_color_clear ? " boundary-clear" : "");
    perf_debug(cmd, "Continuing the previous render pass instance");
+
+   if (need_boundary_color_clear) {
+      VkClearAttachment clear_att[HK_MAX_RTS];
+      uint32_t clear_count = 0;
+      u_foreach_bit(i, added_color_clear_mask) {
+         clear_att[clear_count++] = (VkClearAttachment){
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .colorAttachment = i,
+            .clearValue = info->pColorAttachments[i].clearValue,
+         };
+      }
+      const VkClearRect clear_rect = {
+         .rect = render->area,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      cmd->in_begin_rendering_clear = true;
+      hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
+                             clear_att, 1, &clear_rect);
+      cmd->in_begin_rendering_clear = false;
+   }
+
    return true;
 }
 
@@ -18265,7 +18316,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.vertex_varying_components = hw_vs->info.uvs.user_size;
       fields.fragment_varying_components =
          color_varying ? hw_vs->info.uvs.user_size : 0;
-      if (fields.no_color_attachment && !fields.general_varyings &&
+      if (fields.no_color_attachment && !general_varyings &&
           fields.fragment_varying_components)
          cs->m5_ppp_no_color_non_general_varyings = true;
       fields.interpolation =
@@ -20716,8 +20767,14 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
 
    agx_unpack(NULL, &linked_fs->b.fragment_control, FRAGMENT_CONTROL, fc);
    const uint8_t linked_pass = fc.pass_type;
+   const bool tag_write_disable = fc.tag_write_disable;
    if (agx_chip_isa(dev->dev.chip) != AGX_ISA_AGX3) {
       gfx->effective_fragment_pass_type = linked_pass;
+      if (gfx->render.color_att_count == 0 && !hk_rast_discard(cmd) &&
+          !tag_write_disable &&
+          (linked_pass == AGX_PASS_TYPE_OPAQUE ||
+           linked_pass == AGX_PASS_TYPE_PUNCH_THROUGH))
+         cs->m5_no_color_hsr_skips_bg = true;
       return;
    }
 
@@ -20727,7 +20784,6 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
    if (fs)
       fs = hk_linked_shader_source((struct hk_shader *)fs, linked_fs);
 
-   const bool tag_write_disable = fc.tag_write_disable;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    const bool depth_write = hk_render_has_active_depth(&gfx->render) &&
@@ -20753,6 +20809,12 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
       hk_rast_discard(cmd), cmd->in_clear_attachments,
       promote_pt_for_full_quads || order_mrt, color_written,
       preserved_color_mask, &cs->opaque_color_written);
+
+   if (gfx->render.color_att_count == 0 && !hk_rast_discard(cmd) &&
+       !tag_write_disable &&
+       (gfx->effective_fragment_pass_type == AGX_PASS_TYPE_OPAQUE ||
+        gfx->effective_fragment_pass_type == AGX_PASS_TYPE_PUNCH_THROUGH))
+      cs->m5_no_color_hsr_skips_bg = true;
 
    if (!hk_rast_discard(cmd) && !tag_write_disable &&
        !cmd->in_begin_rendering_clear)

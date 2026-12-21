@@ -646,19 +646,98 @@ main(void)
       CHECK(res.active_color_mask == 1);
       CHECK(res.active_depth && res.active_stencil);
 
-      /* DONT_CARE and NONE are also accepted. */
+      /* DONT_CARE with STORE is accepted, but DONT_CARE + STORE_OP_NONE
+       * (background-load no_store_wa) and LOAD_OP_NONE are refused. */
       next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
       CHECK(res.color_added && res.active_color_mask == 1);
 
+      next.color[0].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
+      next.color[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
       next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_NONE;
-      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
-      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
 
       /* LOAD_OP_LOAD on a newly added colour target is refused. */
       next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
       next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      /* Ordered continuation with colour-add in GENERAL layout must drop
+       * layout_proof even when Pass 1 depth/stencil was attachment-only,
+       * so bound descriptor sets/buffers are refused. */
+      {
+         struct hk_pass_merge_pass_desc gen_next = next;
+         gen_next.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+         bool lp = true;
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, true, false, &lp) !=
+               NULL);
+         CHECK(!lp);
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, true, &lp) !=
+               NULL);
+         CHECK(!lp);
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, false, &lp) ==
+               NULL);
+         CHECK(!lp);
+
+         /* Attachment-only added colour keeps layout_proof. */
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &next, true, true, false, &lp) == NULL);
+         CHECK(lp);
+
+         /* Aliasable added colour is refused when att_available. */
+         gen_next.color[0].aliasable = true;
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, false, &lp) !=
+               NULL);
+      }
+
+      /* Depth-only OPAQUE/PUNCH_THROUGH draws with tag writes enabled can
+       * hide the tile BG shader: AGX3 uses an ordered translucent boundary
+       * clear draw when conditional rendering is inactive; non-AGX3 or active
+       * conditional rendering refuses LOAD_OP_CLEAR colour-add; DONT_CARE and
+       * streams without HSR BG-skip draws need no boundary clear. */
+      {
+         bool need_clear = false;
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G15G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G16G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17P, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G18G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+
+         /* Conditional rendering or AGX2 classic PPP (G13/G14) refuses. */
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17P, true, 0x1, true, &need_clear) != NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G14G, true, 0x1, false, &need_clear) != NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, true, 0x1, false, &need_clear) != NULL);
+         CHECK(!need_clear);
+
+         /* No BG-skip draws or DONT_CARE (clear mask 0) needs no boundary clear. */
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, false, 0x1, false, &need_clear) == NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, true, 0x0, true, &need_clear) == NULL);
+         CHECK(!need_clear);
+      }
 
       /* AGX3C, AGX3D, and AGX2 accept colour-adding policy; unknown chips refuse. */
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17G, &prev, &next, &res) ==

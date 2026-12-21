@@ -3088,6 +3088,13 @@ struct hk_cs {
     * to add colour attachments. */
    bool m5_ppp_no_color_non_general_varyings;
 
+   /* A draw in this depth/stencil-only stream kept tag writes enabled with an
+    * OPAQUE or PUNCH_THROUGH pass type, allowing the ISP to skip the tile
+    * background shader on covered pixels. Adding LOAD_OP_CLEAR colour
+    * attachments via colour-add continuation must clear them with an ordered
+    * translucent boundary draw (AGX3) or refuse the merge. */
+   bool m5_no_color_hsr_skips_bg;
+
    /* AGX3: fragment IOTO SPECLM sample_size_B baked into draws emitted so far
     * in this control stream. A colour-adding continuation with prior draws must
     * match this value so no single render command mixes SPECLM imageblock
@@ -8584,7 +8591,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
-   if (cs->m5_read_img_view_bloom != UINT64_MAX &&
+   if (cmd->state.gfx.render.color_att_count == 0 &&
+       cs->m5_read_img_view_bloom != UINT64_MAX &&
        (pre_raster_complex ||
         (hw_vs && hw_vs->info.reads_images) ||
         (fs && fs->info.reads_images))) {
