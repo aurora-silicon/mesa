@@ -30280,6 +30280,40 @@ static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected);
 
+/* On AGX3C compute/vertex shaders, expanding the general preamble uniform cap
+ * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
+ * spilling shaders an extra preamble promotion can occasionally add spills at
+ * unchanged occupancy. Roll back to the 480-half cap when the 504-half compile
+ * regresses occupancy, or keeps the same occupancy while adding spills or
+ * scratch bytes. */
+bool
+agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
+                                       const struct agx_shader_info *expanded)
+{
+   if (!base || !expanded)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned expanded_threads =
+      agx_occupancy_for_register_count(expanded->nr_gprs).max_threads;
+   if (expanded_threads < base_threads)
+      return true;
+   if (expanded_threads > base_threads)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned expanded_spills = agx_spill_ops(&expanded->stats);
+   if (expanded_spills > base_spills ||
+       expanded->ra_spill_ops > base->ra_spill_ops)
+      return true;
+   if (expanded_spills < base_spills ||
+       expanded->ra_spill_ops < base->ra_spill_ops)
+      return false;
+
+   return agx_effective_scratch_B(expanded) > agx_effective_scratch_B(base);
+}
+
 bool
 agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
                                const struct agx_shader_info *coarse)
@@ -30352,6 +30386,14 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       agx_nir_has_bounds_agx(nir);
    nir_shader *pre_coarse_clone =
       maybe_coarse_rollback ? nir_shader_clone(NULL, nir) : NULL;
+   const bool maybe_preamble_480_rollback =
+      !key->fast_compile && !post_opt_skip && !key->secondary &&
+      !key->no_preamble && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_VERTEX) &&
+      (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
+   nir_shader *pre_preamble_480_clone =
+      maybe_preamble_480_rollback ? nir_shader_clone(NULL, nir) : NULL;
    const struct agx_shader_key saved_key = *key;
    const size_t blob_start =
       pre_preamble_blob ? pre_preamble_blob->size : 0;
@@ -30377,6 +30419,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       nir->options = &agx3_options;
    } else if (!agx_run_nir_prelude(nir, key, pre_preamble_optimized, &state,
                                    &agx3_options)) {
+      ralloc_free(pre_preamble_480_clone);
       ralloc_free(pre_coarse_clone);
       return false;
    }
@@ -30596,6 +30639,64 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       blob_finish(&base_blob);
    }
 
+   /* When the expanded 504-half AGX3C general preamble budget still leaves a
+    * spilling shader (above the 480-half threshold), compare against the
+    * legacy 480-half cap and roll back if the wider budget added spills at
+    * unchanged occupancy or lost occupancy. */
+   if (pre_preamble_480_clone && ok &&
+       (!cprog_rejected || !*cprog_rejected) &&
+       out->info.push_count > 448u &&
+       (out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
+        agx_spill_ops(&out->info.stats) > 0)) {
+      struct agx_shader_key base_key = saved_key;
+      base_key.max_preamble_uniforms = 480u;
+      struct agx_shader_part base_out = {0};
+      struct blob base_blob;
+      blob_init(&base_blob);
+      nir_shader *base_post_opt = NULL;
+      unsigned base_widest = 0;
+      bool base_shifted = false;
+      bool base_cprog_rejected = false;
+
+      const bool base_ok = agx_compile_shader_nir_core(
+         pre_preamble_480_clone, &base_key, &base_out,
+         pre_preamble_blob ? &base_blob : NULL,
+         post_opt_nir_out ? &base_post_opt : NULL, pre_preamble_optimized,
+         false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
+         m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
+         shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
+         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo);
+
+      if (base_ok && !base_cprog_rejected &&
+          agx_agx3c_preamble_480_should_rollback(&base_out.info, &out->info)) {
+         free(out->binary);
+         *out = base_out;
+         *key = base_key;
+         if (m5_unroll_widest)
+            *m5_unroll_widest = base_widest;
+         if (shifted_index_fired)
+            *shifted_index_fired = base_shifted;
+         if (post_opt_nir_out) {
+            ralloc_free(*post_opt_nir_out);
+            *post_opt_nir_out = base_post_opt;
+            base_post_opt = NULL;
+         }
+         if (pre_preamble_blob) {
+            pre_preamble_blob->size = blob_start;
+            blob_write_bytes(pre_preamble_blob, base_blob.data, base_blob.size);
+         }
+         nir_shader_replace(nir, pre_preamble_480_clone);
+         pre_preamble_480_clone = NULL;
+      } else {
+         if (base_out.binary && base_out.binary != out->binary)
+            free(base_out.binary);
+      }
+
+      ralloc_free(base_post_opt);
+      blob_finish(&base_blob);
+   }
+
+   ralloc_free(pre_preamble_480_clone);
    ralloc_free(pre_coarse_clone);
    return ok;
 }

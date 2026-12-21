@@ -611,3 +611,63 @@ TEST_F(PreamblePriority, Agx3cComputeExpandsTo504AndReservesHotConstants)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(PreamblePriority, AGX3CPreamble480RollbackHeuristic)
+{
+   struct agx_shader_info base = {};
+   struct agx_shader_info expanded = {};
+
+   /* Unchanged occupancy (248 halves -> 384 threads) with added spills: roll back */
+   base.nr_gprs = 248;
+   base.stats.spills = 113;
+   base.stats.fills = 197;
+   base.ra_spill_ops = 310;
+   base.scratch_size = 64;
+
+   expanded = base;
+   expanded.stats.spills = 120;
+   expanded.stats.fills = 192;
+   expanded.ra_spill_ops = 312;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy (136 halves -> 768 threads) with added spills: roll back */
+   base = {};
+   base.nr_gprs = 136;
+   base.stats.spills = 22;
+   base.stats.fills = 23;
+   base.ra_spill_ops = 45;
+   base.scratch_size = 24;
+
+   expanded = base;
+   expanded.stats.spills = 25;
+   expanded.stats.fills = 26;
+   expanded.ra_spill_ops = 51;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Improved occupancy tier keeps expanded 504 budget even if spills exist */
+   base = {};
+   base.nr_gprs = 160;
+   base.stats.spills = 10;
+   base.stats.fills = 10;
+   base.ra_spill_ops = 20;
+
+   expanded = base;
+   expanded.nr_gprs = 144;
+   expanded.stats.spills = 12;
+   expanded.stats.fills = 12;
+   expanded.ra_spill_ops = 24;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy with fewer spills keeps expanded 504 budget */
+   base = {};
+   base.nr_gprs = 184;
+   base.stats.spills = 20;
+   base.stats.fills = 20;
+   base.ra_spill_ops = 40;
+
+   expanded = base;
+   expanded.stats.spills = 16;
+   expanded.stats.fills = 16;
+   expanded.ra_spill_ops = 32;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+}
