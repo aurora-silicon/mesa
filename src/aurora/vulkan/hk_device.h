@@ -212,11 +212,27 @@ struct hk_device {
     * aliasing. */
    uint64_t image_va_alias_gen;
 
-   /* Atomic 0->1 sticky flag set once the device creates any linear shader
-    * image (VK_IMAGE_TILING_LINEAR or DRM_FORMAT_MOD_LINEAR with SAMPLED or
-    * STORAGE usage). While 0, optimal 1D/2D/3D/Cube texture reads cannot
-    * legally observe bytes written via a VkBuffer SSBO store. */
-   uint32_t had_linear_shader_image;
+   /* Atomic count of active linear-shader-image / buffer memory aliases:
+    * - +1 per private VkDeviceMemory with BOTH bound_buffers > 0 AND
+    *   bound_linear_shader_images > 0 (tracked under linear_alias_lock);
+    * - +1 per live linear shader image backed by sparse, external, or
+    *   untracked memory.
+    * While 0, optimal 1D/2D/3D/Cube texture reads and storage image writes
+    * cannot legally alias a VkBuffer SSBO without an UNDEFINED layout
+    * transition, and unaliased linear shader images on separate allocations
+    * also cannot alias any VkBuffer. On any 0 -> 1 transition, previously
+    * recorded command buffers that relied on this (linear_img_deferred_ro_tex)
+    * are patched to strong flushes. */
+   uint32_t live_linear_image_buffer_aliases;
+   simple_mtx_t linear_alias_lock;
+
+   /* Multi-queue packed-atomic submission coordination: serializes kernel
+    * submissions that carry packed global atomics against other non-emulated
+    * queues via GPU timeline waits so single-active-queue bursts can merge CDM
+    * streams while concurrent multi-queue execution stays coherent. */
+   simple_mtx_t pack_atomics_lock;
+   bool pack_atomics_lock_init;
+   int32_t packed_atomics_live;
 
    /* Monotonic counter incremented atomically whenever a GPU-readable buffer
     * or an image aliases an hk_device_memory that also backs a
