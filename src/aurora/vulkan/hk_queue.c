@@ -8730,9 +8730,11 @@ check_ts_aliases:
         agx_chip_submission_model(dev->dev.chip) ==
            AGX_SUBMISSION_MODEL_CLASSIC &&
         !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL));
+   bool pack_atomics_wrlock = false;
    if (multi_queue_atomic_guard) {
-      simple_mtx_lock(&dev->pack_atomics_lock);
       if (packed_atomics) {
+         u_rwlock_wrlock(&dev->pack_atomics_lock);
+         pack_atomics_wrlock = true;
          bool retry_unpacked = false;
          struct hk_queue *as = dev->host_as.queue;
          for (int pass = 0; pass < 2 && !retry_unpacked; ++pass) {
@@ -8788,7 +8790,7 @@ check_ts_aliases:
             }
          }
          if (retry_unpacked) {
-            simple_mtx_unlock(&dev->pack_atomics_lock);
+            u_rwlock_wrunlock(&dev->pack_atomics_lock);
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
@@ -8809,8 +8811,16 @@ check_ts_aliases:
             *untouched = true;
             return VK_SUCCESS;
          }
-      } else if (p_atomic_read(&dev->packed_atomics_live)) {
-         bool any_live = queue->drm.packed_atomic_point != 0;
+      } else {
+         u_rwlock_rdlock(&dev->pack_atomics_lock);
+         if (unlikely(p_atomic_read(&dev->packed_atomics_live))) {
+            u_rwlock_rdunlock(&dev->pack_atomics_lock);
+            u_rwlock_wrlock(&dev->pack_atomics_lock);
+            pack_atomics_wrlock = true;
+         }
+         if (unlikely(pack_atomics_wrlock &&
+                      p_atomic_read(&dev->packed_atomics_live))) {
+            bool any_live = queue->drm.packed_atomic_point != 0;
          struct hk_queue *as = dev->host_as.queue;
          if (as && as != queue && !vk_queue_is_emulated(&as->vk) &&
              as->drm.packed_atomic_point) {
@@ -8848,8 +8858,9 @@ check_ts_aliases:
                }
             }
          }
-         if (!any_live)
-            p_atomic_set(&dev->packed_atomics_live, 0);
+            if (!any_live)
+               p_atomic_set(&dev->packed_atomics_live, 0);
+         }
       }
    }
 
@@ -8977,13 +8988,16 @@ check_ts_aliases:
       if (result == VK_SUCCESS) {
          p_atomic_set(&queue->drm.submitted_timeline_value,
                       queue->drm.timeline_value);
-         queue->drm.has_pending_ext_wait = !waits_gpu_internal;
+         p_atomic_set(&queue->drm.has_pending_ext_wait, !waits_gpu_internal);
          if (packed_atomics) {
             queue->drm.packed_atomic_point = queue->drm.timeline_value;
             p_atomic_set(&dev->packed_atomics_live, 1);
          }
       }
-      simple_mtx_unlock(&dev->pack_atomics_lock);
+      if (pack_atomics_wrlock)
+         u_rwlock_wrunlock(&dev->pack_atomics_lock);
+      else
+         u_rwlock_rdunlock(&dev->pack_atomics_lock);
    }
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {

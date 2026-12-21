@@ -223,6 +223,10 @@ struct hk_device {
     * also cannot alias any VkBuffer. On any 0 -> 1 transition, previously
     * recorded command buffers that relied on this (linear_img_deferred_ro_tex)
     * are patched to strong flushes. */
+   /* Sticky 0->1 flag set once any linear shader image is created; consulted
+    * when !dev->host_alias.dynamic (where post-record buffer binds cannot patch
+    * previously recorded weak barriers). */
+   uint32_t had_linear_shader_image;
    uint32_t live_linear_image_buffer_aliases;
    simple_mtx_t linear_alias_lock;
 
@@ -230,7 +234,10 @@ struct hk_device {
     * submissions that carry packed global atomics against other non-emulated
     * queues via GPU timeline waits so single-active-queue bursts can merge CDM
     * streams while concurrent multi-queue execution stays coherent. */
-   simple_mtx_t pack_atomics_lock;
+   /* Reader-writer lock serializing packed-atomic submits (wrlock) against
+    * concurrent non-packed submits on other queues (rdlock when no packed chain
+    * is live, avoiding cross-queue mutex serialization on the common path). */
+   struct u_rwlock pack_atomics_lock;
    bool pack_atomics_lock_init;
    int32_t packed_atomics_live;
 

@@ -1227,7 +1227,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
    simple_mtx_init(&dev->linear_alias_lock, mtx_plain);
-   simple_mtx_init(&dev->pack_atomics_lock, mtx_plain);
+   u_rwlock_init(&dev->pack_atomics_lock);
    dev->pack_atomics_lock_init = true;
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
@@ -1941,7 +1941,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->image_va_binds_lock);
    simple_mtx_destroy(&dev->linear_alias_lock);
    if (dev->pack_atomics_lock_init)
-      simple_mtx_destroy(&dev->pack_atomics_lock);
+      u_rwlock_destroy(&dev->pack_atomics_lock);
    u_rwlock_destroy(&dev->host_alias.patch_lock);
    simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);

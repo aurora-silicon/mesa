@@ -1604,6 +1604,7 @@ hk_device_memory_note_linear_image_create(struct hk_device *dev,
    if (!dev || !image)
       return;
    image->is_linear_shader_image = true;
+   p_atomic_set(&dev->had_linear_shader_image, 1);
    if (!conservative_untracked)
       return;
 

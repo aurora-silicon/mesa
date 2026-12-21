@@ -5163,6 +5163,25 @@ test_agx3_linear_image_buffer_alias_tracking(void)
    hk_device_memory_note_linear_image_destroy(&f.dev, &lin_img);
    assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
 
+   /* 6. Without host_alias.dynamic, post-record buffer binds cannot patch
+    *    recorded weak barriers, so creating any linear shader image must keep
+    *    the sticky flush decision at record time even while live aliases == 0. */
+   f.dev.host_alias.dynamic = false;
+   f.dev.had_linear_shader_image = 0;
+   f.dev.live_linear_image_buffer_aliases = 0;
+   f.cmd.linear_img_deferred_ro_tex = false;
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+   struct hk_image non_dyn_lin = {0};
+   struct hk_device_memory mem_nondyn = {0};
+   hk_device_memory_init_linear_alias(&mem_nondyn);
+   hk_device_memory_note_linear_image_create(&f.dev, &non_dyn_lin, false);
+   hk_device_memory_note_linear_image_bind(&f.dev, &mem_nondyn, &non_dyn_lin, 0);
+   assert(p_atomic_read(&f.dev.had_linear_shader_image) == 1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+   hk_device_memory_note_linear_image_destroy(&f.dev, &non_dyn_lin);
+   hk_device_memory_note_free_linear_alias(&f.dev, &mem_nondyn);
+
    util_dynarray_fini(&f.cmd.alias_sites);
    simple_mtx_destroy(&f.dev.linear_alias_lock);
    u_rwlock_destroy(&f.dev.host_alias.patch_lock);
