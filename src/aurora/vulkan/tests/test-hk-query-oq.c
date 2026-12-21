@@ -2647,6 +2647,86 @@ test_wait_events_in_renderpass(void)
    }
 }
 
+static void
+test_inline_kept_across_pass_merge_barrier(void)
+{
+   /* A non-stamp pipeline barrier keeps inline OQ availability staged when
+    * pass-merge candidacy still owns the same render stream. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render = add_inline_render(cmd, 1);
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = render;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, false);
+      T("pass-merge barrier keeps inline OQ staged on candidate render",
+        cmd->state.oq_pending_render == render && render->oq_pending_count == 1 &&
+           cs_allocs == 0);
+
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      T("non-stamp sync_barrier keeps inline OQ staged on candidate render",
+        cmd->state.oq_pending_render == render && render->oq_pending_count == 1 &&
+           cs_allocs == 0);
+
+      /* A barrier naming HK_SYNC_STAMP in src_kinds must still flush it. */
+      hk_sync_barrier(cmd, HK_SYNC_STAMP, HK_SYNC_COMPUTE);
+      T("stamp-source sync_barrier flushes inline OQ even with pass_merge.valid",
+        cmd->state.oq_pending_render == NULL && render->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+
+   /* Without a matching pass-merge candidate, pipeline barrier flushes OQ. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render = add_inline_render(cmd, 1);
+      cmd->pass_merge.valid = false;
+      cmd->pass_merge.cs = render;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, false);
+      T("pipeline barrier flushes inline OQ when pass_merge is invalid",
+        cmd->state.oq_pending_render == NULL && render->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+
+   /* Candidate naming a different stream also flushes inline OQ. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *render1 = add_inline_render(cmd, 1);
+      struct hk_cs *render2 = add(cmd, false);
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = render2;
+
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      T("barrier flushes inline OQ when pass_merge names a different render",
+        cmd->state.oq_pending_render == NULL && render1->oq_pending_count == 0 &&
+           cs_allocs == 1);
+   }
+}
+
 int
 main(void)
 {
@@ -2680,6 +2760,7 @@ main(void)
    test_event_stream_rotation_tracking();
    test_oq_query_range_and_event_poll_guards();
    test_wait_events_in_renderpass();
+   test_inline_kept_across_pass_merge_barrier();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
