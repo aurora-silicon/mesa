@@ -77,6 +77,14 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No AGX3C AS builds are queued here. */
+void
+hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
  * open a graphics or pre-graphics stream through it. */
 void
