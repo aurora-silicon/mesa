@@ -167,70 +167,87 @@ only_constant_add(nir_def *def, unsigned *src)
    return nir_scalar_is_const(c) ? add : NULL;
 }
 
-/* Which byte of *word the unsigned value v is, or -1. */
+/*
+ * Which byte of *word the unsigned value v is, or -1. Shaders reach the bytes
+ * of a word in many ways, so follow v through shifts, masks, extracts and size
+ * changes to the word that all of them read.
+ */
 static int
 match_byte(nir_scalar v, nir_scalar *word)
 {
-   v = nir_scalar_chase_movs(v);
-   if (!nir_scalar_is_alu(v))
-      return -1;
+   /* The value is this field of v, zero-extended. */
+   unsigned bit = 0, width = v.def->bit_size;
 
-   const nir_op op = nir_scalar_alu_op(v);
-   if (op != nir_op_iand && op != nir_op_ushr && op != nir_op_ubfe &&
-       op != nir_op_ubitfield_extract)
-      return -1;
+   for (;;) {
+      v = nir_scalar_chase_movs(v);
+      if (!nir_scalar_is_alu(v) ||
+          nir_op_infos[nir_scalar_alu_op(v)].input_sizes[0] != 0)
+         break;
 
-   nir_scalar x = nir_scalar_chase_alu_src(v, 0);
-   nir_scalar c = nir_scalar_chase_alu_src(v, 1);
-   if (op == nir_op_iand && nir_scalar_is_const(x)) {
-      nir_scalar t = x;
-      x = c;
-      c = t;
-   }
-   if (!nir_scalar_is_const(c))
-      return -1;
+      const nir_op op = nir_scalar_alu_op(v);
+      unsigned first = 0, size = v.def->bit_size;
+      nir_scalar x = nir_scalar_chase_alu_src(v, 0);
 
-   uint64_t bit = nir_scalar_as_uint(c);
-   if (op == nir_op_iand) {
-      if (bit != 0xff)
-         return -1;
+      switch (op) {
+      case nir_op_u2u8:
+      case nir_op_u2u16:
+      case nir_op_u2u32:
+         size = MIN2(size, x.def->bit_size);
+         break;
+      case nir_op_unpack_32_2x16_split_x:
+         break;
+      case nir_op_unpack_32_2x16_split_y:
+         first = 16;
+         break;
+      case nir_op_iand:
+      case nir_op_ushr:
+      case nir_op_ubfe:
+      case nir_op_ubitfield_extract:
+      case nir_op_extract_u8:
+      case nir_op_extract_u16: {
+         nir_scalar c = nir_scalar_chase_alu_src(v, 1);
+         if (op == nir_op_iand && nir_scalar_is_const(x))
+            SWAP(x, c);
+         if (!nir_scalar_is_const(c))
+            goto done;
 
-      /* The low byte of a shifted word or of one of its halves */
-      bit = 0;
-      if (nir_scalar_is_alu(x) &&
-          (nir_scalar_alu_op(x) == nir_op_ushr ||
-           nir_scalar_alu_op(x) == nir_op_extract_u16)) {
-         nir_scalar k = nir_scalar_chase_alu_src(x, 1);
-         if (nir_scalar_is_const(k)) {
-            bit = nir_scalar_as_uint(k);
-            if (nir_scalar_alu_op(x) == nir_op_extract_u16)
-               bit *= 16;
-            x = nir_scalar_chase_alu_src(x, 0);
+         const uint64_t k = nir_scalar_as_uint(c);
+         if (op == nir_op_iand) {
+            /* Only a mask that keeps the low bits of the field */
+            const uint64_t mask = (k >> bit) & BITFIELD64_MASK(width);
+            if (!mask || (mask & (mask + 1)))
+               goto done;
+            size = bit + util_last_bit64(mask);
+         } else if (op == nir_op_ushr) {
+            first = k & (size - 1);
+            size -= first;
+         } else if (op == nir_op_extract_u8 || op == nir_op_extract_u16) {
+            size = op == nir_op_extract_u8 ? 8 : 16;
+            first = k * size;
+         } else {
+            nir_scalar w = nir_scalar_chase_alu_src(v, 2);
+            if (!nir_scalar_is_const(w) || k >= 32 ||
+                nir_scalar_as_uint(w) > 32 - k)
+               goto done;
+            first = k;
+            size = nir_scalar_as_uint(w);
          }
+         break;
       }
-   } else if (op == nir_op_ushr) {
-      if (bit != v.def->bit_size - 8)
+      default:
+         goto done;
+      }
+
+      if (bit >= size)
          return -1;
-   } else {
-      nir_scalar width = nir_scalar_chase_alu_src(v, 2);
-      if (!nir_scalar_is_const(width) || nir_scalar_as_uint(width) != 8)
-         return -1;
+      width = MIN2(width, size - bit);
+      bit += first;
+      v = x;
    }
 
-   if ((bit & 7) || bit + 8 > x.def->bit_size)
-      return -1;
-
-   *word = nir_scalar_chase_movs(x);
-
-   /* The other byte may be read from the half before it was widened. */
-   if (bit < 16 && nir_scalar_is_alu(*word) &&
-       nir_scalar_alu_op(*word) == nir_op_u2u32) {
-      nir_scalar half =
-         nir_scalar_chase_movs(nir_scalar_chase_alu_src(*word, 0));
-      if (half.def->bit_size == 16)
-         *word = half;
-   }
-   return bit / 8;
+done:
+   *word = v;
+   return width == 8 && bit % 8 == 0 ? bit / 8 : -1;
 }
 
 static int
@@ -443,7 +460,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
          add = NULL;
    }
 
-   if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && keep_byte(ctx, instr, add != NULL))
+   if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && f.native_u8_byte &&
+       keep_byte(ctx, instr, add != NULL))
       return false;
 
    b->cursor = nir_before_instr(&alu->instr);

@@ -556,7 +556,7 @@ TEST(BitfieldU2F, KeepCheapBytes)
    }
 }
 
-enum byte_source { WORD, CONVERTED_FLOAT, WIDENED_HALF };
+enum byte_source { WORD, CONVERTED_FLOAT, WIDENED_HALF, UNPACKED_HALF };
 
 /* Conversions in an AGX3B program that converts this set of bytes */
 static void
@@ -574,10 +574,12 @@ count_agx3b_conversions(unsigned set, float add, enum byte_source source,
    for (unsigned i = 0; i < 4; ++i) {
       if (!(set & (1u << i)))
          continue;
-      nir_def *byte = source != WIDENED_HALF
-                         ? nir_ubitfield_extract_imm(&b, q, 8 * i, 8)
-                      : i == 0 ? nir_iand_imm(&b, q, 0xff)
-                               : nir_ushr_imm(&b, q, 8);
+      nir_def *byte =
+         source < WIDENED_HALF ? nir_ubitfield_extract_imm(&b, q, 8 * i, 8)
+         : i == 0              ? nir_iand_imm(&b, q, 0xff)
+         : source == WIDENED_HALF
+            ? nir_ushr_imm(&b, q, 8)
+            : nir_ushr_imm(&b, nir_unpack_32_2x16_split_x(&b, q), 8);
       nir_def *f = nir_u2f32(&b, byte);
       if (add)
          f = nir_fadd_imm(&b, f, add);
@@ -628,6 +630,8 @@ TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
       {0xf, 0.0f, WORD, 0, 2},
       {0x3, 0.0f, WIDENED_HALF, 0,
        1}, /* a pair, one byte read before widening */
+      {0x3, 0.0f, UNPACKED_HALF, 0,
+       1}, /* a pair, one byte read from the word */
    };
    for (const auto &c : cases) {
       SCOPED_TRACE(testing::Message() << "bytes " << c.set << " add " << c.add
