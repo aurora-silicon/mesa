@@ -29748,7 +29748,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * 64-instruction window can extend live ranges just enough to cross an
     * occupancy cliff. After trying narrower windows, give spill-free
     * programs one full-window trial constrained by register demand. */
-   if (hoist_window == AGX_HOIST_WINDOW && compiled && (m5_main || g18g_main) &&
+   if (hoist_window == AGX_HOIST_WINDOW && compiled && agx3_main &&
        nir->info.stage == MESA_SHADER_VERTEX &&
        (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
            max_threads_hoist ||
@@ -29775,7 +29775,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if ((!volume && (!m5_main || !winner.vs.count)) || !target ||
+            if ((!volume && (!(m5_main || agx3b_main) || !winner.vs.count)) || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -31216,7 +31216,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * against 640 to 768, so insist on eliminating scratch and substantially
     * improving both overlap and issue distance.
     */
-   if (m5_main && m5_compute && retry_remat && m5_hoist &&
+   if ((m5_main || agx3b_main) && m5_compute && retry_remat && m5_hoist &&
        !out->uses_ray_traversal && !agx_nir_has_loop(nir) &&
        out->nr_gprs > 128 && out->nr_gprs <= 160 &&
        out->ra_spill_ops >= 8 && !out->spill_base_B &&
