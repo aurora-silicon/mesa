@@ -22636,8 +22636,9 @@ agx_pack_gate_allows(const struct agx_pack_gate *gate, const agx_context *ctx,
    if (gate->max_gprs && nr_gprs > gate->max_gprs)
       return false;
 
-   const unsigned cand_scratch =
-      MAX2(out->scratch_size, out->agx3_spectpr_scratch_size);
+   /* Ignore agx3_spectpr_scratch_size here: it is the fixed 16-byte AGX3B
+    * returned-atomic ABI slot, not allocator-created spill scratch. */
+   const unsigned cand_scratch = out->scratch_size;
    if (gate->require_zero_spills && cand_scratch > 0)
       return false;
    if (gate->require_no_more_spills && cand_scratch > gate->cur_scratch)
@@ -29025,11 +29026,13 @@ agx_compile_function_with_rt_budget_retries(
    return compiled;
 }
 
+/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
+ * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
+ * shaders with returned atomics remain eligible for occupancy retries. */
 static unsigned
 agx_effective_scratch_B(const struct agx_shader_info *info)
 {
-   return MAX2(info->stats.scratch,
-               MAX2(info->scratch_size, info->agx3_spectpr_scratch_size));
+   return MAX2(info->stats.scratch, info->scratch_size);
 }
 
 bool
