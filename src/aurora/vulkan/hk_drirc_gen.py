@@ -97,6 +97,10 @@ def declare_options():
           "Tighter bounds are not implemented: a draw that needs them fails "
           "its command buffer",
           c_name="identity_depth_bounds"),
+        B("hk_force_nan_preserve_min_max", False,
+          "Treat FMin/FMax/FClamp like NMin/NMax/NClamp, which return the "
+          "other operand for a NaN",
+          c_name="force_nan_preserve_min_max"),
     ]
 
     debug_options = []
@@ -105,6 +109,10 @@ def declare_options():
         drirc_gen.DrircInt("hk_submit_batch_size", 0, 0, 64,
           "Maximum GPU commands per kernel submission "
           "(0 uses the driver default)", c_name="submit_batch_size"),
+        B("hk_assume_lod_bias", False,
+          "Compile shaders for samplers with a LOD bias from the start "
+          "instead of after the application creates the first one",
+          c_name="assume_lod_bias"),
     ]
 
     drirc_gen.add_common_vk_options(debug_options, features_options, misc_options,

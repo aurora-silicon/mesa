@@ -1888,6 +1888,11 @@ if with_tests and ld_args_gc_sections.length() > 0
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi'], timeout : 120)
+    test('hk_as_refused_bounds', executable('hk_as_refused_bounds_test',
+      files('tests/test-hk-as-refused-bounds.c'), hk_bvh_spv,
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
+      suite : ['asahi'], timeout : 120)
     test('hk_soft_bvh', executable('hk_soft_bvh_test',
       files('tests/test-hk-soft-bvh.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
@@ -2014,6 +2019,7 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=vk_common_GetPipelineKeyKHR',
         '-Wl,--wrap=hk_rt_inlining_fits',
         '-Wl,--wrap=hk_compile_shader',
+        '-Wl,--wrap=hk_build_lod_bias_twin',
         '-Wl,--wrap=hk_api_shader_destroy',
         '-Wl,--wrap=ralloc_free',
       ],
@@ -3230,6 +3236,19 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
+  hk_conservative_xfb_test = executable('hk_conservative_xfb_test',
+    files('tests/test-hk-conservative-xfb.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g16g', 'g17p']
+    test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
+      args : [chip], timeout : 60, suite : ['asahi'])
+  endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),
     hk_entrypoints[0],
