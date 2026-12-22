@@ -1639,7 +1639,8 @@ test_primitive_id(void)
 }
 
 /* Issue #3676: without tessellation, every triangle that is emitted for one of
- * the draw has the index of that triangle in its instance. */
+ * the draw has the index of that triangle in its instance. That also holds if
+ * the added geometry shader only captures. */
 static void
 test_primitive_id_of_draw(void)
 {
@@ -1658,15 +1659,16 @@ test_primitive_id_of_draw(void)
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-      for (unsigned test = 0; test < 2 * 2; ++test) {
-         const bool xfb = test % 2, read = test / 2;
+      for (unsigned test = 0; test < 3 * 2; ++test) {
+         const bool xfb = test % 3 != 0, read = test / 3;
+         const bool conservative = test % 3 != 2;
          struct sim_draw draw = {
             .topology = cases[i].topology,
             .verts = verts,
             .count = cases[i].count,
             .instances = cases[i].instances,
             .vs = captured_stage,
-            .conservative = true,
+            .conservative = conservative,
             .capture = xfb,
             .flat = ~UINT64_C(0),
             .primitive_id = read,
@@ -1690,7 +1692,7 @@ test_primitive_id_of_draw(void)
                CHECK(r->tri[t][v].prim == (prims - 1) % cases[i].prims);
          }
          CHECK(prims == cases[i].prims * cases[i].instances);
-         CHECK(r->tris > prims);
+         CHECK(conservative ? r->tris > prims : r->tris == prims);
       }
    }
 }

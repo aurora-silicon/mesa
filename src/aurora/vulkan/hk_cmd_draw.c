@@ -25380,8 +25380,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
              ? 2
              : 0),
-      .primitive_id =
-         conservative && hk_added_gs_writes_primitive_id(gfx, last_sw),
+      .primitive_id = hk_added_gs_writes_primitive_id(gfx, last_sw),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
