@@ -2717,7 +2717,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
    const bool reuse = group && group->reuse;
    if (reuse) {
       if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
-          !stage_coordinates || !banks || !(plain_bank || (m5 && array_bank)))
+          !stage_coordinates || !banks || !(plain_bank || array_bank))
          return false;
       staging_coord = group->coord;
       if (array) {
@@ -17893,7 +17893,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   next_cached_fetch = agx3_m5_next_fetch(
                      block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only, enc == AGX_ISA_ENCODING_AGX3C);
+                     same_op_only);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
