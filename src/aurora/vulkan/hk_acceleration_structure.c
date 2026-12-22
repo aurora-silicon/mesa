@@ -3780,6 +3780,19 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
+   /* Sort instances by 64-bit Morton keys: placed across a world-sized box,
+    * they share cells at 8 bits per axis, and the sort leaves those in arbitrary
+    * order. A build small enough for the fused leaf and Morton pass, which has
+    * 32-bit keys only, has few to share. Updates do not sort. */
+   if (dev->g17p_native_as &&
+       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
+      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
+         state->config.packed_u64_keys = true;
+      else
+         state->config.u64_keys = true;
+   }
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 }
