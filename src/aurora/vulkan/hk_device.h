@@ -387,6 +387,16 @@ struct hk_device {
       uint32_t stopping;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
+      /* The same for shaders loaded in Tier 0, see hk_tier1_recover(). There
+       * can be hundreds as soon as a program starts. New shaders must not wait
+       * behind them: once pending_jobs is at its limit, the application's
+       * thread compiles Tier 1. */
+      struct util_queue recover_queue;
+      uint32_t recover_jobs;
+      uint64_t recover_bytes;
+      /* A replay without the queue, which exits as soon as it has created its
+       * pipelines: build a missing Tier 1 while loading the shader. */
+      bool replay;
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
@@ -557,6 +567,20 @@ struct hk_device {
     * backends within one multi-raygen pipeline. */
    struct util_queue rt_compile_queue;
    bool rt_compile_queue_ok;
+
+   /* Large compute shaders whose LOD-bias twin is built ahead of recording
+    * (hk_twin_prebuild_start()). The feeder's one thread hands the builds to
+    * rt_compile_queue, which blocks when full, so that both kinds of compile
+    * share its limit on workers and memory. */
+   struct {
+      simple_mtx_t lock;
+      /* hk_twin_prebuild::link, largest first: no bias needs a twin yet. */
+      struct list_head waiting;
+      struct util_queue feeder;
+      uint32_t min_code_B;
+      bool stopping;
+      bool ok;
+   } twin_prebuild;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 

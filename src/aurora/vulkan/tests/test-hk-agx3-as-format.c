@@ -12,6 +12,7 @@
 #include "hk_agx3_as_layout.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_device.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compile.h"
@@ -504,6 +505,11 @@ check_m5_updateable_hploc_config(void)
              (expect_tlas_build && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
       assert(m5_build_config_probe.u64_keys ==
              (expect_tlas_build && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      /* Only top-level H-PLOC builds use one Morton cell size for all axes. */
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
+             (expect_tlas_build &&
+              cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
    }
 
    /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
@@ -1186,8 +1192,10 @@ check_m5_plan_spirv_and_compile(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct hk_instance instance = {0};
       struct hk_physical_device pdev = {0};
       pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+      pdev.vk.instance = &instance.vk;
       pdev.dev.chip = chips[c];
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
