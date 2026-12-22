@@ -113,6 +113,10 @@ static const uint32_t agx3_gen1_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
 };
 
+static const uint32_t agx3_gen1_leaf_morton_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
+};
+
 static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_gen1_plan.spv.h"
 };
@@ -3990,6 +3994,8 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .encode = hk_encode,
    .build_leaves = hk_gen1_build_leaves_batched,
    .allow_fused_leaf_morton = true,
+   .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
+   .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
 };
 
 /* PLOC merges clusters in rounds that workgroups wait on each other to
