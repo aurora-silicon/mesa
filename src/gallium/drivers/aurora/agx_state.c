@@ -1945,6 +1945,7 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       return;
 
    struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
 
    /* On chips without in-place decompression (AGX3), reallocate any
     * compressed render target that this framebuffer's tilebuffer layout will
@@ -14353,6 +14354,9 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          agx_chip_native_agx3(dev->chip) && store && !partial_render &&
          batch->tilebuffer_layout.nr_samples > 1 && batch->key.resolve &&
          batch->g17p_resolve_preserve,
+      .resolve_mask = batch->agx2_late_resolve && store && !partial_render
+                         ? BITFIELD_BIT(0)
+                         : 0,
    };
 
    bool needs_textures_for_spilled_rts =
@@ -14891,8 +14895,11 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          agx_usc_uniform(&b, 4 + (8 * rt), 8, batch->uploaded_clear_color[rt]);
          uniforms = MAX2(uniforms, 4 + (8 * rt) + 8);
       } else if (key.op[rt] == AGX_EOT_STORE) {
-         struct pipe_image_view view =
-            image_view_for_surface(&batch->key.cbufs[rt]);
+         struct pipe_surface surf = batch->key.cbufs[rt];
+         if (key.resolve_mask & BITFIELD_BIT(rt))
+            surf.texture = batch->key.resolve;
+
+         struct pipe_image_view view = image_view_for_surface(&surf);
          struct agx_ptr pbe =
             agx_pool_alloc_aligned(&batch->pool, descriptor_size, 256);
 
@@ -22294,6 +22301,8 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    if (subrect) {
       batch->elided_load_mask = cleared;
       batch->elided_tile_box = sub_box;
+   } else if (cleared & PIPE_CLEAR_COLOR0) {
+      batch->rt0_covered = true;
    }
    if (elide & PIPE_CLEAR_COLOR0)
       batch->g17p_resolve_reload = false;
@@ -22565,6 +22574,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
    struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -23406,6 +23416,7 @@ static void
 agx_texture_barrier(struct pipe_context *pipe, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
 
    /* Framebuffer fetch is coherent, so barriers are a no-op. */
    if (flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER)
@@ -23838,6 +23849,8 @@ static void
 agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
+
    if (unlikely(!ctx->compute_blitter.active &&
                 !agx_render_condition_check(ctx)))
       return;

@@ -459,6 +459,9 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    struct agx_device *dev = agx_device(pscreen);
    struct pipe_resource *cur = pt;
 
+   if (ctx)
+      agx_finish_late_resolve(agx_context(threaded_context_unwrap_sync(ctx)));
+
    /* Even though asahi doesn't support multi-planar formats, we
     * can get here through GBM, which does. Walk the list of planes
     * to find the right one.
@@ -1833,6 +1836,10 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    const bool off_driver_thread =
       usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE);
 
+   /* Buffers cannot alias a resolve, and may be mapped off the driver thread */
+   if (resource->target != PIPE_BUFFER && !off_driver_thread)
+      agx_finish_late_resolve(ctx);
+
    if (!off_driver_thread && agx_stage_buffer_write(ctx, rsrc, usage, box)) {
       /* Match the destination's alignment within 16 bytes so the copy can
        * be vectorized.
@@ -2065,6 +2072,7 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    }
 
    usage |= PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+   agx_finish_late_resolve(agx_context(pctx));
    agx_prepare_for_map(agx_context(pctx), rsrc, level, usage, box, false);
 
    for (unsigned z = 0; z < box->depth; ++z) {
@@ -2086,6 +2094,10 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
    struct pipe_resource *prsrc = transfer->resource;
    struct agx_resource *rsrc = (struct agx_resource *)prsrc;
    unsigned usage = transfer->usage;
+
+   if (prsrc->target != PIPE_BUFFER &&
+       !(usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE)))
+      agx_finish_late_resolve(agx_context(pctx));
 
    if (trans->staging.rsrc && prsrc->target == PIPE_BUFFER) {
       /* A staged buffer write, see agx_stage_buffer_write */
@@ -2165,6 +2177,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
           const union pipe_color_union *color, double depth, unsigned stencil)
 {
    struct agx_context *ctx = agx_context(pctx);
+
+   agx_finish_late_resolve(ctx);
 
    /* G17G clears a layer at a time, as it draws (agx_g17g_bind_layer). */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
@@ -2367,6 +2381,8 @@ static void
 agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 {
    struct agx_resource *rsrc = agx_resource(pres);
+
+   agx_finish_late_resolve(agx_context(pctx));
 
    /* Imported AVD Interchange planes keep their shared dma-buf in
     * rsrc->interchange.src_bo while rsrc->bo is a private linear decode
@@ -2720,7 +2736,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    /* A direct resolve also writes a different image: loaded or cleared
     * samples in tiles without geometry must reach that destination even if
     * the multisample source attachment was subsequently invalidated. */
-   if ((batch->clear & batch->resolve) ||
+   if ((batch->clear & batch->resolve) || batch->agx2_late_resolve ||
        (agx_chip_native_agx3(dev->chip) && batch->key.resolve &&
         ((batch->load | batch->clear) & PIPE_CLEAR_COLOR0)))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
@@ -2764,6 +2780,8 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   agx_finish_late_resolve(ctx);
 
    agx_flush_all(ctx, "Gallium flush");
 
@@ -2978,7 +2996,9 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    struct asahi_bg_eot pipeline_background_partial =
       agx_build_bg_eot(batch, false, true);
 
-   bool has_discarded_rt = false;
+   /* A late resolve still stores and reloads the samples when the tiler heap
+    * fills up, so its partial program always differs from the final one. */
+   bool has_discarded_rt = batch->agx2_late_resolve;
    if (!agx_chip_hal300_path(dev->chip)) {
       for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
          const uint32_t rt_bit = PIPE_CLEAR_COLOR0 << rt;
@@ -3322,6 +3342,8 @@ agx_destroy_context(struct pipe_context *pctx)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(pctx->screen);
 
+   agx_finish_late_resolve(ctx);
+
    p_atomic_dec(&pctx->screen->num_contexts);
 
    /* Batch state needs to be freed on completion, and we don't want to yank
@@ -3412,6 +3434,8 @@ agx_invalidate_resource(struct pipe_context *pctx,
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(resource);
+
+   agx_late_resolve_invalidate(ctx, resource);
 
    /* Handle the glInvalidateFramebuffer case, including batches whose
     * ctx->batch pointer was cleared after attaching a direct MSAA resolve.
@@ -3504,6 +3528,7 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                    int clear_value_size)
 {
    assert(clear_value_size > 0);
+   agx_finish_late_resolve(agx_context(pipe));
    if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size)) {
       union pipe_color_union color;
       bool aligned_16 = util_is_aligned(offset, 16) && util_is_aligned(size, 16);
