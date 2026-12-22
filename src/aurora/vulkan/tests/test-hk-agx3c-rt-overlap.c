@@ -207,6 +207,8 @@ test_trace_rays_select_flush(void)
    struct hk_cmd_buffer *cmd = f.cmd;
    const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
    f.cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   list_addtail(&f.cs.node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.cs, true);
 
    struct agx_precompiled_shader select = {
       .b.workgroup = {1, 1, 1},
@@ -306,6 +308,8 @@ test_trace_rays_select_flush(void)
    cmd->rt.pipeline = NULL;
    for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k)
       free(kernels[k].shader);
+   hk_sync_forget_stream(cmd, &f.cs);
+   list_del(&f.cs.node);
    fixture_fini(&f);
 }
 
