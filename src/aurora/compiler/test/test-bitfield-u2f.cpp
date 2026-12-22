@@ -516,26 +516,33 @@ byte_of(nir_builder *b, nir_def *x, unsigned i, unsigned form)
    return i & 1 ? nir_ubfe_imm(b, x, 8 * i, 8) : nir_iand_imm(b, half, 0xff);
 }
 
-/* AGX3B keeps byte 2 and both bytes of a half, and lowers a lone byte 0 or 1.
- * Every set of bytes, in every form. */
+/* AGX3B keeps byte 2 and both bytes of a half. It lowers a lone byte 1, and a
+ * lone byte 0 if a constant is added or the word was a float. Every set of
+ * bytes, in every form. */
 TEST(BitfieldU2F, KeepCheapBytes)
 {
    for (unsigned form = 0; form < 3; ++form) {
-      for (unsigned set = 1; set < 16; ++set) {
+      for (unsigned set = 0; set < 64; ++set) {
          SCOPED_TRACE(testing::Message() << "form " << form << " set " << set);
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_COMPUTE, &agx_nir_options, "cheap bytes");
          nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
          /* The same bytes of another word don't count as neighbours. */
          nir_def *other = agx_test_load_preamble(&b, 1, 32, 2);
+         const bool from_float = set & 32;
+         if (from_float) {
+            x = nir_f2i32(&b, x);
+            other = nir_f2u32(&b, other);
+         }
+         const bool add = set & 16;
          unsigned kept = 0;
          for (unsigned i = 0; i < 4; ++i) {
-            const bool converted = set & (1u << i);
-            const bool neighbour = set & (1u << (i ^ 1));
-            nir_mov(&b,
-                    nir_u2f32(&b, byte_of(&b, converted ? x : other, i, form)));
-            const bool same_word = converted == neighbour;
-            kept += i >= 2 || same_word;
+            const bool in_x = set & (1u << i);
+            const bool neighbour_in_x = set & (1u << (i ^ 1));
+            nir_def *f = nir_u2f32(&b, byte_of(&b, in_x ? x : other, i, form));
+            nir_mov(&b, add ? nir_fadd_imm(&b, f, 0.5) : f);
+            kept += i >= 2 || in_x == neighbour_in_x ||
+                    (i == 0 && !add && !from_float);
          }
          agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_CHEAP);
          EXPECT_EQ(count(b.shader, nir_op_u2f32), kept);
@@ -547,17 +554,23 @@ TEST(BitfieldU2F, KeepCheapBytes)
 
 /* Conversions in an AGX3B program that converts this set of bytes */
 static void
-count_agx3b_conversions(unsigned set, unsigned *int2flt, unsigned *normflt)
+count_agx3b_conversions(unsigned set, float add, bool from_float,
+                        unsigned *int2flt, unsigned *normflt)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "bytes");
    nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *q = nir_load_global(&b, 1, 32, addr);
+   if (from_float)
+      q = nir_f2i32(&b, q);
    for (unsigned i = 0; i < 4; ++i) {
-      if (set & (1u << i))
-         nir_store_global(
-            &b, nir_u2f32(&b, nir_ubitfield_extract_imm(&b, q, 8 * i, 8)),
-            nir_iadd_imm(&b, addr, 16 + 4 * i), .align_mul = 4);
+      if (!(set & (1u << i)))
+         continue;
+      nir_def *f = nir_u2f32(&b, nir_ubitfield_extract_imm(&b, q, 8 * i, 8));
+      if (add)
+         f = nir_fadd_imm(&b, f, add);
+      nir_store_global(&b, f, nir_iadd_imm(&b, addr, 16 + 4 * i),
+                       .align_mul = 4);
    }
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
@@ -588,17 +601,24 @@ count_agx3b_conversions(unsigned set, unsigned *int2flt, unsigned *normflt)
 TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
 {
    const struct {
-      unsigned set, int2flt, normflt;
+      unsigned set;
+      float add;
+      bool from_float;
+      unsigned int2flt, normflt;
    } cases[] = {
-      {0x1, 0, 0},                           /* alone: through the mantissa */
-      {0x2, 0, 0}, {0x4, 1, 0}, {0x5, 1, 0}, /* two halves */
-      {0x3, 0, 1},                           /* pairs */
-      {0xf, 0, 2},
+      {0x1, 0.0f, false, 1, 0}, /* alone */
+      {0x1, 0.5f, false, 0, 0}, /* the add takes the bias */
+      {0x1, 0.0f, true, 0, 0},  /* a second conversion would wait */
+      {0x2, 0.0f, false, 0, 0}, {0x4, 0.0f, false, 1, 0},
+      {0x5, 0.0f, false, 2, 0}, /* two halves */
+      {0x3, 0.0f, false, 0, 1}, /* pairs */
+      {0xf, 0.0f, false, 0, 2},
    };
    for (const auto &c : cases) {
-      SCOPED_TRACE(testing::Message() << "bytes " << c.set);
+      SCOPED_TRACE(testing::Message() << "bytes " << c.set << " add " << c.add
+                                      << " from float " << c.from_float);
       unsigned int2flt = ~0u, normflt = ~0u;
-      count_agx3b_conversions(c.set, &int2flt, &normflt);
+      count_agx3b_conversions(c.set, c.add, c.from_float, &int2flt, &normflt);
       EXPECT_EQ(int2flt, c.int2flt);
       EXPECT_EQ(normflt, c.normflt);
    }

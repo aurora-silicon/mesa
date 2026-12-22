@@ -266,20 +266,34 @@ struct bitfield_u2f_ctx {
    enum agx_keep_u8 keep_u8;
 };
 
+/* Whether a float-to-integer conversion makes this value. */
+static bool
+is_float_to_int(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   return op == nir_op_f2i32 || op == nir_op_f2u32;
+}
+
 /*
- * On AGX3B, extracts and conversions are slow, and/or/fadd are fast. The slow
- * instructions with the conversion kept and with it lowered:
+ * Whether converting a byte directly is faster on AGX3B, where extracts and
+ * conversions are slow and and/or/fadd are fast. Time of the lowered form
+ * against the conversion, in compute loops on G15G and G16G:
  *
- *    both bytes of a half   1 normflt      0, but six fast ones: keep
- *    byte 2                 1 conversion   1 extract, plus or/fadd: keep
- *    byte 0 alone           1 conversion   0: lower
- *    byte 1 alone           1 of each      0: lower
+ *    both bytes of a half      +31%   they share one normflt
+ *    byte 2                    +19%   bit 23 is not in the mantissa, so the
+ *                                     lowered form needs an extract
+ *    byte 1 alone              -17%   the conversion needs an extract
+ *    byte 0 alone              +10%
+ *       plus a constant         -3%   the fadd takes the bias
+ *       of a converted float   -22%   no conversion waits for another
  *
- * Byte 2 needs the extract because bit 23 is not in the mantissa. Byte 3 is
- * never lowered.
+ * Byte 3 is never lowered.
  */
 static bool
-keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr)
+keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, bool folds_into_add)
 {
    nir_scalar word;
    const int byte = match_byte_to_float(instr, &word);
@@ -288,7 +302,10 @@ keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr)
 
    const uintptr_t converted =
       (uintptr_t)_mesa_hash_table_u64_search(ctx->bytes, word_key(word));
-   return byte == 2 || (converted & BITFIELD_BIT(byte ^ 1));
+   if (converted & BITFIELD_BIT(byte ^ 1))
+      return true;
+
+   return byte == 2 || (byte == 0 && !folds_into_add && !is_float_to_int(word));
 }
 
 static bool
@@ -318,9 +335,6 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    if (ctx->keep_u8 == AGX_KEEP_U8_ALL && f.native_u8_byte)
       return false;
 
-   if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && keep_byte(ctx, instr))
-      return false;
-
    const float bias = (float)(1u << (23 - f.shift));
    unsigned s = 0;
    nir_alu_instr *add = only_constant_add(&alu->def, &s);
@@ -336,6 +350,9 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       if ((k - av) + (nb - bv) != 0 || (double)(float)folded != folded)
          add = NULL;
    }
+
+   if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && keep_byte(ctx, instr, add != NULL))
+      return false;
 
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *x = nir_mov_scalar(b, f.x);
