@@ -28797,6 +28797,28 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
               current->innermost_loop_ra_spill_ops);
 }
 
+/* The budget to try after `budget`, which the kernel kept or not, or 0 when the
+ * steps end. Start from the budget the kernel has, as kept. */
+unsigned
+agx_m5_rt_next_step_up_budget(unsigned budget, bool kept)
+{
+   static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+
+   if (budget == AGX_M5_RT_STEP_UP_MID_BUDGET)
+      return 0;
+   if (!kept)
+      return budget == AGX_M5_RT_STEP_UP_MISS_BUDGET
+                ? AGX_M5_RT_STEP_UP_MID_BUDGET
+                : 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
+      if (step_up[i] < budget)
+         return step_up[i];
+   }
+
+   return 0;
+}
+
 bool
 agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                  const struct agx_shader_info *trial,
@@ -29750,13 +29772,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       rt_budget, &selected_budget, &winner, &snap);
    if (compiled && retry_rt_budgets &&
        selected_budget == rt_default_budget) {
-      static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
-      for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
-         if (step_up[i] >= selected_budget)
-            continue;
+      bool kept = true;
+      for (unsigned step = agx_m5_rt_next_step_up_budget(selected_budget, true);
+           step != 0; step = agx_m5_rt_next_step_up_budget(step, kept)) {
          if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
-             agx_occupancy_for_register_count(step_up[i]).max_threads) {
-            selected_budget = step_up[i];
+             agx_occupancy_for_register_count(step).max_threads) {
+            if (kept)
+               selected_budget = step;
             continue;
          }
          struct util_dynarray trial = {0};
@@ -29775,10 +29797,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned trial_hoist_dist = 0;
          bool ok = agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_DENSE, step_up[i], opt_select_shifted_half,
+            AGX_SAMPLED_CAP_DENSE, step, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
             0, 0, 0, 0, &trial_hoist_dist, NULL, &snap, NULL);
-         if (ok && agx_m5_rt_step_up_worthwhile(out, &info)) {
+         kept = ok && agx_m5_rt_step_up_worthwhile(out, &info);
+         if (kept) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -29787,13 +29810,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
             hoist_max_dist = trial_hoist_dist;
-            selected_budget = step_up[i];
+            selected_budget = step;
          } else {
             util_dynarray_fini(&trial);
             char *buf = agx_refusal_buffer(false);
             if (buf)
                memcpy(buf, refusal, strlen(refusal) + 1);
-            break;
          }
       }
    }

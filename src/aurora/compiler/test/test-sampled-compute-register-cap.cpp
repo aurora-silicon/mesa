@@ -1520,6 +1520,28 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
       &agx3b_wide, &narrow, AGX_AGX3B_RT_REGISTER_BUDGET));
 }
 
+TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)
+{
+   EXPECT_EQ(
+      agx_occupancy_for_register_count(AGX_M5_RT_STEP_UP_MID_BUDGET).max_threads,
+      768u);
+
+   /* Every step is kept */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(160, true), 144u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, true), 128u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, true), 112u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, true), 104u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, true), 0u);
+
+   /* A miss ends the steps, except that 136 comes after 128 */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, false), 136u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, true), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, false), 0u);
+}
+
 TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
 {
    agx_shader_info info = {};
