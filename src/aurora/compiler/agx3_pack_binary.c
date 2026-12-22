@@ -16383,11 +16383,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned carriers_seen = agx3_native_stats.wait_carriers;
    bool last_in_loop = false;
 
-   /* Traversal also writes fixed staging words outside the bank allocator. */
+   /* Traversal also writes fixed staging words outside the bank allocator.
+    * It cannot reach a kept bank: a bank is kept only up to its next reader
+    * in the block, and m5_preserves_staging() ends that search at a traversal
+    * instruction. */
    const bool use_stage_cache =
       (enc == AGX_ISA_ENCODING_AGX3B ||
        (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
-      !ctx->is_preamble && !has_ray_traversal && !resource_count &&
+      !ctx->is_preamble && !resource_count &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
    agx_foreach_block(ctx, block)
@@ -19728,8 +19731,26 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             uint8_t bytes[16], len;
             if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_dests || slot)
                AGX3_REFUSE(I);
-            if (wait && !agx3_retire_slots_noop(emission, enc, wait))
+            if (I->op == AGX_OPCODE_CONTINUE_RAY_GEN1 && I->imm > 1)
                AGX3_REFUSE(I);
+            const unsigned stage_base =
+               I->op == AGX_OPCODE_CONTINUE_RAY_GEN1 && I->imm == 0 ? 4 : 0;
+            const unsigned stage_span =
+               I->op == AGX_OPCODE_INTERSECT_RAY_GEN1 ? 4 : 2;
+            agx3_staging_release(&staging_banks, outstanding_here);
+            const uint16_t retire =
+               wait | agx3_staging_conflicts(&staging_banks, stage_base,
+                                             stage_span);
+            if (retire) {
+               if (!agx3_retire_slots_noop(emission, enc, retire))
+                  AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~retire;
+               agx3_r0_inflight &= (uint16_t)~retire;
+               r0_waited = 0;
+               image_write_slots &= (uint16_t)~retire;
+               local_read_load_only_slots &= (uint16_t)~retire;
+               agx3_staging_forget(&staging_banks, retire);
+            }
             if (I->op == AGX_OPCODE_INTERSECT_RAY_GEN1) {
                agx_index bvh=I->src[0], request=I->src[1];
                bvh.kill=bvh.cache=bvh.discard=false;
@@ -19875,8 +19896,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 * alone do not provide these staging operands. Keep publication
                 * fused with its consumer so texture staging cannot intervene.
                 */
-               if (wait && !agx3_retire_slots_noop(emission, enc, wait))
-                  AGX3_REFUSE(I);
+               agx3_staging_release(&staging_banks, outstanding_here);
+               const uint16_t retire =
+                  wait | agx3_staging_conflicts(&staging_banks, 0, 6);
+               if (retire) {
+                  if (!agx3_retire_slots_noop(emission, enc, retire))
+                     AGX3_REFUSE(I);
+                  outstanding &= (uint16_t)~retire;
+                  agx3_r0_inflight &= (uint16_t)~retire;
+                  r0_waited = 0;
+                  image_write_slots &= (uint16_t)~retire;
+                  local_read_load_only_slots &= (uint16_t)~retire;
+                  agx3_staging_forget(&staging_banks, retire);
+               }
                for (unsigned w = 0; w < 3; ++w) {
                   agx_index word = I->src[2 + w];
                   if (!agx3_src_is_register(word) || word.size != AGX_SIZE_32 ||
@@ -19914,8 +19946,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                /* Native query main +0x658 stages SR59 at half8 before
                 * continue_ray consumes it. Staging0/2/4 belongs to the
                 * initial intersection and cannot identify a continuation. */
-               if (wait && !agx3_retire_slots_noop(emission, enc, wait))
-                  AGX3_REFUSE(I);
+               agx3_staging_release(&staging_banks, outstanding_here);
+               const uint16_t retire =
+                  wait | agx3_staging_conflicts(&staging_banks, 8, 2);
+               if (retire) {
+                  if (!agx3_retire_slots_noop(emission, enc, retire))
+                     AGX3_REFUSE(I);
+                  outstanding &= (uint16_t)~retire;
+                  agx3_r0_inflight &= (uint16_t)~retire;
+                  r0_waited = 0;
+                  image_write_slots &= (uint16_t)~retire;
+                  local_read_load_only_slots &= (uint16_t)~retire;
+                  agx3_staging_forget(&staging_banks, retire);
+               }
                wait = 0;
                uint8_t copy[AGX3_STAGE_MAX_LENGTH], copy_len;
                if (!agx3_stage_copy_liveness(enc, 8, resident_id.value,

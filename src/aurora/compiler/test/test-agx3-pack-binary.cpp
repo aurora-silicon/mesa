@@ -8893,6 +8893,160 @@ TEST_F(AGX3PackBinary, ArrayFetchReuseBoundaries)
    }
 }
 
+/* A traversal entry writes its launch words at halves 0 and 2, over the
+ * coordinates of the fetches before it. Fetches on either side still share
+ * their coordinates, and none keeps a bank across the entry. */
+TEST_F(AGX3PackBinary, RayTraversalKeepsFetchReuseOnEitherSide)
+{
+   for (auto chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      const auto enc = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      m5_array_fetch(b, 32, 16);
+      m5_array_fetch(b, 40, 20);
+      agx_intersect_ray_gen1(b, agx_uniform(0, AGX_SIZE_64),
+                             agx_uniform(4, AGX_SIZE_64),
+                             agx_register(16, AGX_SIZE_32),
+                             agx_register(18, AGX_SIZE_32), 0);
+      m5_array_fetch(b, 48, 24);
+      m5_array_fetch(b, 56, 28);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_tex_ops(enc, code.data(), code.size());
+      ASSERT_EQ(ops.size(), 4u);
+      for (unsigned i = 0; i < ops.size(); ++i) {
+         EXPECT_EQ(ops[i].kill, i & 1);
+         EXPECT_EQ(ops[i].coord, ops[i & ~1u].coord);
+         EXPECT_EQ(ops[i].layer_packs, !(i & 1));
+      }
+      EXPECT_EQ(agx3_native_stats.staging_copies, 6u);
+      /* Launch writes staging halves 0..3: retire both in-flight readers of
+       * bank 0 before the launch word copies overwrite their coordinates. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+      const uint16_t expected_wait =
+         (1u << (ops[0].slot - 1)) | (1u << (ops[1].slot - 1));
+      uint8_t carrier[AGX3_ALU_MAX_LENGTH];
+      uint8_t carrier_len = 0;
+      ASSERT_TRUE(
+         agx3_alu_band_identity_wait(enc, 0, expected_wait, carrier,
+                                     &carrier_len));
+      ASSERT_LE(ops[1].end + carrier_len, code.size());
+      EXPECT_EQ(memcmp(code.data() + ops[1].end, carrier, carrier_len), 0);
+   }
+}
+
+TEST_F(AGX3PackBinary, RayTraversalContinueRetiresStagingConflicts)
+{
+   for (auto chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      for (unsigned mode : {0u, 1u}) {
+         SCOPED_TRACE(testing::Message() << chip << " mode=" << mode);
+         const auto enc = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = chip;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         m5_array_fetch(b, 32, 16);
+         m5_array_fetch(b, 40, 20);
+         agx_continue_ray_gen1(b, agx_register(16, AGX_SIZE_32), mode);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const auto ops = decode_tex_ops(enc, code.data(), code.size());
+         ASSERT_EQ(ops.size(), 2u);
+         EXPECT_EQ(ops[0].coord, 0u);
+         EXPECT_EQ(ops[1].coord, 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+         const uint16_t expected_wait =
+            (1u << (ops[0].slot - 1)) | (1u << (ops[1].slot - 1));
+         uint8_t carrier[AGX3_ALU_MAX_LENGTH];
+         uint8_t carrier_len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, expected_wait,
+                                                 carrier, &carrier_len));
+         ASSERT_LE(ops[1].end + carrier_len, code.size());
+         EXPECT_EQ(memcmp(code.data() + ops[1].end, carrier, carrier_len), 0);
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, M5RayTraversalKeepsFetchReuseAndRetiresStagingConflicts)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+
+   /* Entry writes halves 0..5: retire both fetches reading bank 0. */
+   {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      m5_array_fetch(b, 32, 16);
+      m5_array_fetch(b, 40, 20);
+      agx_intersect_ray_m5(b, agx_register(64, AGX_SIZE_64),
+                           agx_uniform(0, AGX_SIZE_64),
+                           agx_register(16, AGX_SIZE_32),
+                           agx_register(18, AGX_SIZE_32),
+                           agx_register(20, AGX_SIZE_32));
+      m5_array_fetch(b, 48, 24);
+      m5_array_fetch(b, 56, 28);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_tex_ops(enc, code.data(), code.size());
+      ASSERT_EQ(ops.size(), 4u);
+      for (unsigned i = 0; i < ops.size(); ++i) {
+         EXPECT_EQ(ops[i].kill, i & 1);
+         EXPECT_EQ(ops[i].coord, ops[i & ~1u].coord);
+      }
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+      const uint16_t expected_wait =
+         (1u << (ops[0].slot - 1)) | (1u << (ops[1].slot - 1));
+      uint8_t carrier[AGX3_ALU_MAX_LENGTH];
+      uint8_t carrier_len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, expected_wait, carrier,
+                                              &carrier_len));
+      ASSERT_LE(ops[1].end + carrier_len, code.size());
+      EXPECT_EQ(memcmp(code.data() + ops[1].end, carrier, carrier_len), 0);
+   }
+
+   /* Continue writes halves 8..9: zero waits when only bank 0 (0..7) is live,
+    * and retires bank 1 (8..15) when a second fetch occupies bank 1. */
+   for (bool occupy_bank1 : {false, true}) {
+      SCOPED_TRACE(occupy_bank1);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      m5_array_fetch(b, 32, 16);
+      if (occupy_bank1) {
+         agx_instr *f1 = m5_array_fetch(b, 40, 20);
+         f1->src[0].value = 12;
+      }
+      agx_continue_ray_m5(b, agx_register(16, AGX_SIZE_32));
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_tex_ops(enc, code.data(), code.size());
+      ASSERT_EQ(ops.size(), occupy_bank1 ? 2u : 1u);
+      if (!occupy_bank1) {
+         EXPECT_EQ(ops[0].coord, 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      } else {
+         EXPECT_EQ(ops[0].coord, 0u);
+         EXPECT_EQ(ops[1].coord, 8u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+         const uint16_t expected_wait = 1u << (ops[1].slot - 1);
+         uint8_t carrier[AGX3_ALU_MAX_LENGTH];
+         uint8_t carrier_len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, expected_wait,
+                                                 carrier, &carrier_len));
+         ASSERT_LE(ops[1].end + carrier_len, code.size());
+         EXPECT_EQ(memcmp(code.data() + ops[1].end, carrier, carrier_len), 0);
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, M5MultiBankFetchCacheFourCorners)
 {
    const unsigned xs[4] = {8, 10, 10, 8};
