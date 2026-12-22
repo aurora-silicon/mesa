@@ -1821,6 +1821,8 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 }
 
 bool agx_remat_high_pressure_chains(agx_context *ctx);
+unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,

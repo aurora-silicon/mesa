@@ -28566,6 +28566,25 @@ agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
    return MAX2(2u, MIN2(32u, base->stats.native / 512u));
 }
 
+/*
+ * How many extra scoreboard waits a trial may add outside loops for the spills
+ * it removes: a wait there costs less than four stack accesses. A saving too
+ * small to count still buys one.
+ */
+unsigned
+agx_spill_saving_wait_slack(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+
+   if (cand_spills < base_spills)
+      return MAX2(1u, (base_spills - cand_spills) / 4u);
+
+   return cand_spills == base_spills &&
+          agx_effective_scratch_B(cand) < agx_effective_scratch_B(base);
+}
+
 bool
 agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                             const struct agx_shader_info *cand)
@@ -28604,7 +28623,8 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
    const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
    const unsigned native_slack = MAX2(8u, base->stats.native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
-   const unsigned cf_drain_slack = improved_spills ? 1u : 0u;
+
+   const unsigned cf_drain_slack = agx_spill_saving_wait_slack(base, cand);
 
    if (cand->stats.instrs > base->stats.instrs + air_slack ||
        cand->stats.native > base->stats.native + native_slack ||
@@ -30143,8 +30163,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              (!m5_fragment ||
               info.stats.texture_operations == out->stats.texture_operations) &&
              info.stats.texture_operations <= out->stats.texture_operations) {
-            const unsigned carrier_slack = agx3b_main ? 2u : 0u;
+            unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
+               /* The carrier count does not say which carriers are in loops, so
+                * only straight-line shaders trade spills for them. */
+               if (!agx_nir_has_loop(cand_nir))
+                  carrier_slack = MAX2(carrier_slack,
+                                       agx_spill_saving_wait_slack(out, &info));
+
                take = agx_m5_sampled_sched_better(out, &info) &&
                       info.stats.carriers <= out->stats.carriers + carrier_slack;
             } else {

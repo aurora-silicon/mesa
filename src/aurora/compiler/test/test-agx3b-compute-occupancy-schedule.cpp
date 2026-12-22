@@ -2078,6 +2078,65 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep
    EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
 }
 
+/* A trial may add a control-flow drain outside loops for every four stack
+ * accesses it saves, and one for any smaller saving. A drain in a loop is never
+ * worth it.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingsPayForStraightLineDrains)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.stats.instrs = base.stats.native = 3700;
+   base.stats.spills = 20;
+   base.stats.fills = 23;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   cand.stats.spills = 15;
+   cand.stats.fills = 14;
+   cand.scratch_size = 60;
+   cand.stats.cf_drains = 3;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 4;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 1;
+   cand.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.loop_cf_drains = 0;
+   cand.stats.spills = 20;
+   cand.stats.fills = 22;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+   cand.stats.cf_drains = 2;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingWaitSlack)
+{
+   struct agx_shader_info base = {};
+   base.stats.spills = 21;
+   base.stats.fills = 25;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+
+   cand.scratch_size = 76;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.fills = 24;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.spills = cand.stats.fills = 1;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+   cand.stats.spills = cand.stats.fills = 0;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+
+   /* More stack accesses never buy a wait, whatever the frame size. */
+   cand.stats.fills = 47;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+}
+
 /* AGX3B occupancy lifting steps beyond 2 tiers while each trial remains clean,
  * and allows bounded scoreboard wait-carrier slack (1 per 512 native
  * instructions, clamped to [2, 32]) only when spills, scratch, loop drains and
