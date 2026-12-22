@@ -4,7 +4,7 @@ set -euo pipefail
 # The C occupancy table and its C++ callers must be optimized together.
 # Clang and non-LTO builds both missed the GCC 16 regression in Mesa #2747.
 export CC=gcc CXX=g++
-export CFLAGS="-O2 -flto=auto -ffat-lto-objects"
+export CFLAGS="-O2 -flto=auto"
 export CXXFLAGS="$CFLAGS -D_GLIBCXX_ASSERTIONS"
 export LDFLAGS="-flto=auto"
 
