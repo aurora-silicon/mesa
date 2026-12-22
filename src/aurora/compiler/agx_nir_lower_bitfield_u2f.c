@@ -188,9 +188,14 @@ sums_are_exact(uint32_t max, double a)
    return a / unit == trunc(a / unit) && (max + fabs(a)) / unit <= 0x1p24;
 }
 
-/* Given v = biased - bias, exactly, fold the bias into v * k or fma(v, k, c). v
- * * k + c and biased * k + (c - bias * k) are the same real number, rounded
- * once. */
+/*
+ * Given v = biased - bias, exactly, fold the bias into a multiply or fused
+ * multiply-add of v:
+ *
+ *    fma(v, k, c) = fma(biased, k, c - bias * k)
+ *
+ * Both round the same real number once if the new constant is exact.
+ */
 static bool
 fold_bias_into_mul(nir_builder *b, nir_src *use, nir_def *v, nir_def *biased,
                    float bias)
