@@ -9597,11 +9597,13 @@ hk_primitive_msaa_enable(enum agx_object_type object_type,
           conservative_rast;
 }
 
-/* Whether a Bresenham line is wider than 1 pixel once its width is rounded to
- * whole pixels. The hardware picks the columns of such a line differently, see
- * libagx_line_stipple_col_exits(). */
+/* Whether the hardware treats a Bresenham line as wider than 1 pixel.
+ * agx_pack_line_width() sends the width in 1/16 px steps (1.0 px -> 15), and
+ * the hardware switches from the diamond-exit rule to the column-center rule
+ * at the first packed step above 1.0 px; see libagx_line_stipple_col_exits().
+ */
 static inline bool
 hk_line_is_wide(float width)
 {
-   return width >= 1.5f;
+   return agx_pack_line_width(width) > 15;
 }

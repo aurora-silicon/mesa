@@ -512,13 +512,18 @@ test_line_record_start(void)
    assert(!failures);
 }
 
-/* Bresenham lines round their width, so 1.5 is the first wide one. */
+/* Hardware switches to the wide-line column rule above packed 1.0 px (15). */
 static void
 test_line_is_wide(void)
 {
+   assert(!hk_line_is_wide(1.0f));
+   assert(!hk_line_is_wide(1.03f));
+   assert(hk_line_is_wide(1.0625f));
+   assert(hk_line_is_wide(1.25f));
+   assert(hk_line_is_wide(1.4375f));
    for (unsigned sixteenths = 16; sixteenths <= 256; ++sixteenths) {
       const float width = sixteenths / 16.0f;
-      assert(hk_line_is_wide(width) == (lroundf(width) > 1));
+      assert(hk_line_is_wide(width) == (sixteenths > 16));
    }
 }
 
