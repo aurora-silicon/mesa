@@ -33,6 +33,7 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_compute_program_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "util/u_debug.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -515,13 +516,54 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t group_count_addr =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
    if (!group_count_addr)
       return;
 
+   /* A native AGX3 launch takes its grid in threads, so an indirect dispatch
+    * needs a helper launch to multiply the group counts. The setup kernel has
+    * them at hand and writes that block itself. */
+   if (agx_chip_native_agx3(dev->dev.chip) && !pipeline->global_stack_stride) {
+      const struct agx_ptr geometry =
+         hk_pool_alloc(cmd, AGX3_G17P_INDIRECT_GEOMETRY_SIZE,
+                       AGX3_G17P_INDIRECT_GEOMETRY_ALIGNMENT);
+      if (!geometry.cpu)
+         return;
+
+      static_assert(HK_RT_WORKGROUP_SIZE_X == 32 &&
+                       HK_RT_WORKGROUP_SIZE_Y == 1 &&
+                       HK_RT_WORKGROUP_SIZE_Z == 1,
+                    "libagx_trace_rays_indirect_setup() writes this size");
+
+      /* As in hk_g17p_prepare_indirect_helper(): never launchable unless the
+       * kernel ran. */
+      memset(geometry.cpu, 0, AGX3_G17P_INDIRECT_GEOMETRY_SIZE);
+
+      libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_NONE,
+                                       record_dims_addr, group_count_addr,
+                                       geometry.gpu, dims_addr);
+
+      /* The CDM fetches the block itself, which on G15 needs the wide
+       * visibility flush (agx_chip_indirect_geometry_flush()). Make the tail
+       * of the setup launch the flush this chip has. */
+      struct hk_cs *cs = cmd->current_cs.cs;
+      if (!cs || vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_cdm_cache_flush(dev, cs);
+
+      hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr, 0,
+                           group_count_addr,
+                           agx_grid_indirect_local(geometry.gpu));
+      return;
+   }
+
    libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                    record_dims_addr, group_count_addr,
+                                    record_dims_addr, group_count_addr, 0,
                                     dims_addr);
 
    if (pipeline->global_stack_stride) {

@@ -5048,14 +5048,18 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
-         /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
-          * validated Gen1 resident window under an explicit diagnostic. */
+         /* The six-u32 geometry block is private to this launch: the trace's
+          * own setup kernel publishes it (INDIRECT_LOCAL), or the shared
+          * native indirect helper does from the group counts of a kernel the
+          * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
+          * Admit only RT's 32x1x1 profile and the validated Gen1 resident
+          * window under an explicit diagnostic. */
          valid = valid &&
             dev->gen1_rq_instances &&
             (rq_compact ? dev->gen1_rq_compact_state != NULL
                         : dev->gen1_rq_candidates) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+            (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
+             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&

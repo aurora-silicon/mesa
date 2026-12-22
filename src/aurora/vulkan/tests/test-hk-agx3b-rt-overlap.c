@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -358,7 +359,11 @@ test_batched_indirect(enum agx_chip chip, uint64_t features)
    fixture_fini(&f);
 }
 
-/* Give the device its precompiled kernels, for vkCmdTraceRays*(). */
+/* What vkCmdTraceRays*() need in addition: the precompiled kernels of the
+ * device, and a stream the sync tracker knows. A barrier only names the open
+ * stream if hk_sync_stream_created() registered it. Otherwise the barrier
+ * resolves to earlier submissions, and hk_sync_check_cs() gives the next trace
+ * a stream of its own. */
 static void
 programs_init(struct fixture *f)
 {
@@ -374,12 +379,19 @@ programs_init(struct fixture *f)
          dev->chip == AGX_CHIP_G17P ? libagx_g17p : libagx_g16g;
    }
    agx_bg_eot_init(&f->dev.bg_eot, dev);
-   f->cs.sync.kind = HK_SYNC_COMPUTE;
+
+   list_addtail(&f->cs.node, &f->cmd->control_streams);
+   hk_sync_stream_created(f->cmd, &f->cs, &f->cmd->current_cs.cs, true);
+   assert(f->cs.sync.kind & HK_SYNC_COMPUTE);
 }
 
 static void
 programs_fini(struct fixture *f)
 {
+   /* The driver kept to that stream, which it does not own. */
+   assert(f->cmd->current_cs.cs == &f->cs);
+   assert(list_is_singular(&f->cmd->control_streams));
+   list_del(&f->cs.node);
    hk_g17p_compute_program_cache_finish(&f->dev);
    agx_bg_eot_cleanup(&f->dev.bg_eot);
 }
@@ -506,6 +518,135 @@ test_single_kick(enum agx_chip chip, uint64_t features, bool writes_images,
    fixture_fini(&f);
 }
 
+/* The arguments of the only indirect setup launch that reads the size of the
+ * trace at in_dims. */
+static struct libagx_trace_rays_indirect_setup_args
+find_setup_args(const struct fixture *f, uint64_t in_dims)
+{
+   const struct hk_uploader *uploader = &f->cmd->uploader.main;
+   struct libagx_trace_rays_indirect_setup_args args, found = {0};
+   for (uint32_t i = 0; i + sizeof(args) <= uploader->offset; i += 4) {
+      memcpy(&args, (const uint8_t *)uploader->map + i, sizeof(args));
+      if (args.in_dims == in_dims) {
+         assert(!found.in_dims);
+         found = args;
+      }
+   }
+   assert(found.in_dims == in_dims);
+   return found;
+}
+
+/* An indirect trace of a pipeline with one ray generation group: the setup
+ * launch, whose tail is the flush the CDM needs to fetch what it wrote, and a
+ * launch that reads its size from there. No grid helper runs in between. */
+static void
+test_indirect_trace(enum agx_chip chip, uint64_t features, bool native_rq)
+{
+   static struct fixture f;
+   fixture_init(&f, chip, features);
+   programs_init(&f);
+
+   struct agx_bo *rq_state = NULL;
+   struct agx_va as_table = {.addr = 0x7000000};
+   if (native_rq) {
+      rq_state = __wrap_agx_bo_create(&f.dev.dev, 4096, 4096, 0, "RQ state");
+      f.dev.gen1_native_rq = true;
+      f.dev.gen1_rq_instances = true;
+      f.dev.gen1_rq_candidates = true;
+      f.dev.gen1_rq_state = rq_state;
+      f.dev.gen1_as_table_pages.va = &as_table;
+   }
+
+   struct hk_rt_kernel kernel = {.shader = create_raygen(&f, false)};
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = 1,
+      .kernels = &kernel,
+   };
+   f.cmd->rt.pipeline = &pipeline;
+
+   const unsigned setup_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const unsigned trace_words = AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE / 4;
+   assert(setup_words == 11 && trace_words == 7);
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x40000,
+      .stride = 64,
+      .size = 64,
+   };
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(f.cmd);
+
+   /* The size alone is in application memory, then the whole record. */
+   for (unsigned whole_record = 0; whole_record < 2; ++whole_record) {
+      const uint64_t indirect = whole_record ? 0x234567000ull : 0x123456000ull;
+      const uint32_t *words = f.cs.current;
+      uint64_t in_dims = indirect;
+      if (whole_record) {
+         in_dims += HK_RT_CMD_WIDTH;
+         hk_CmdTraceRaysIndirect2KHR(cb, indirect);
+      } else {
+         hk_CmdTraceRaysIndirectKHR(cb, &sbt, &sbt, &sbt, &sbt, indirect);
+      }
+      assert(!vk_command_buffer_has_error(&f.cmd->vk));
+      assert(f.cs.gen1_native_rq == native_rq);
+      assert(!f.cs.pending_indirect.size);
+
+      const uint32_t *trace = words + setup_words;
+      assert(f.cs.current == trace + trace_words);
+      assert(trace[-1] == strong_word(chip));
+      assert(trace[trace_words - 1] == weak_word);
+      assert(f.cs.weak_barrier_end == f.cs.current);
+      assert(!f.cs.app_dispatch_end);
+      assert(!f.cmd->state.cs.cdm_stream_has_images);
+
+      const struct libagx_trace_rays_indirect_setup_args args =
+         find_setup_args(&f, in_dims);
+      assert(args.out_groups == f.cmd->rt.descriptors.root.cs.group_count_addr);
+      if (whole_record) {
+         assert(!args.out_record_dims);
+      } else {
+         const VkTraceRaysIndirectCommand2KHR *record =
+            bo_map(args.out_record_dims - HK_RT_CMD_WIDTH);
+         assert(record->raygenShaderRecordAddress == sbt.deviceAddress);
+      }
+
+      /* The launch reads the block of its setup, which launches nothing until
+       * that has run. */
+      const uint64_t geometry = ((uint64_t)trace[4] << 32) | trace[5];
+      assert(geometry == args.out_geometry);
+      const uint8_t zero[AGX3_G17P_INDIRECT_GEOMETRY_SIZE] = {0};
+      assert(!memcmp(bo_map(geometry), zero, sizeof(zero)));
+
+      /* A buffer barrier after it stays the weak tail, and the next dispatch
+       * does not drop that. */
+      const uint32_t *end = f.cs.current;
+      app_barrier(&f);
+      assert(f.cs.current == end && end[-1] == weak_word);
+      assert(dispatch_delta_B(&f, false, 0, 0) ==
+             AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
+   }
+
+   /* The launch of a pipeline with a global stack has a fixed size. */
+   struct agx_va stack_va = {.addr = 0x8000000};
+   struct agx_bo stack = {.va = &stack_va, .size = 1 << 30};
+   pipeline.global_stack_stride = 64;
+   f.cs.rt_global_stack_bo = &stack;
+   const uint32_t *words = f.cs.current;
+   hk_CmdTraceRaysIndirect2KHR(cb, 0x345678000ull);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.current == words + 2 * setup_words);
+   assert(words[setup_words - 1] == strong_word(chip));
+   assert(words[2 * setup_words - 1] == weak_word);
+   assert(!find_setup_args(&f, 0x345678000ull + HK_RT_CMD_WIDTH).out_geometry);
+   f.cs.rt_global_stack_bo = NULL;
+
+   f.cmd->rt.pipeline = NULL;
+   free(kernel.shader);
+   programs_fini(&f);
+   if (native_rq)
+      __wrap_agx_bo_unreference(&f.dev.dev, rq_state);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -527,6 +668,9 @@ main(void)
       for (unsigned j = 0; j < 4; ++j) {
          test_single_kick(devices[i].chip, devices[i].features, j & 1, j & 2);
       }
+      test_indirect_trace(devices[i].chip, devices[i].features, false);
+      if (agx_chip_native_hal200(devices[i].chip))
+         test_indirect_trace(devices[i].chip, devices[i].features, true);
    }
 
    printf("hk_agx3b_rt_overlap: all checks passed\n");
