@@ -2,6 +2,7 @@
 #include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_gen1_ray_query.h"
+#include "agx_nir_rq_loops.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/spirv.h"
@@ -2274,6 +2275,287 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
    printf("Gen1_WAVE6K_LOOP_FUSION_AND_GUARDED_AS_HOIST_PASS\n");
 }
 
+/* Classify the loops of a shader as a lowering does: every Proceed has to agree.
+ * The latch of a rotated loop is a `while (proceed) {}` loop of its own, so it
+ * can pass alone where the first Proceed is observed. */
+static void
+check_proceed_loops(nir_function_impl *impl, unsigned proceeds, bool empty,
+                    bool ignores_aabbs)
+{
+   unsigned count = 0;
+   bool all_empty = true, all_ignore_aabbs = true;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_rq_proceed)
+            continue;
+         const bool is_empty = agx_nir_rq_proceed_loop_is_empty(intr);
+         all_empty &= is_empty;
+         all_ignore_aabbs &=
+            is_empty || agx_nir_rq_proceed_loop_is_triangle_only(intr);
+         count++;
+      }
+   }
+   CHECK(count == proceeds);
+   CHECK(all_empty == empty);
+   CHECK(all_ignore_aabbs == ignores_aabbs);
+}
+
+/* Lower for the candidate layout and count the loads of candidate records. */
+static unsigned
+lower_and_count_candidate_loads(nir_builder *b)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(b->shader, &layout));
+   nir_validate_shader(b->shader, "candidate layout");
+   unsigned loads = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         loads += intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                  (nir_intrinsic_base(intr) == 1920 ||
+                   nir_intrinsic_base(intr) == 1936);
+      }
+   }
+   return loads;
+}
+
+static nir_def *
+loop_test_query(nir_builder *b, const struct glsl_type *type)
+{
+   nir_variable *q = nir_local_variable_create(b->impl, type, "q");
+   q->data.ray_query = true;
+   nir_deref_instr *deref = nir_build_deref_var(b, q);
+   if (glsl_type_is_array(type))
+      deref = nir_build_deref_array_imm(b, deref, 0);
+   nir_rq_initialize(b, &deref->def, nir_imm_int64(b, 0x10002000000ull),
+                     nir_imm_int(b, 0), nir_imm_int(b, 255),
+                     nir_imm_vec3(b, 0, 0, -1), nir_imm_float(b, 0),
+                     nir_imm_vec3(b, 0, 0, 1), nir_imm_float(b, 10));
+   return &deref->def;
+}
+
+static nir_def *
+loop_test_candidate_type(nir_builder *b, nir_def *rq)
+{
+   return nir_rq_load(b, 1, 32, rq, .committed = false,
+      .ray_query_value = nir_ray_query_value_intersection_type);
+}
+
+static void
+loop_test_store(nir_builder *b, nir_def *value, unsigned slot)
+{
+   nir_store_global(b, value, nir_imm_int64(b, 0x10003090000ull + 4 * slot),
+                    .align_mul = 4, .write_mask = 1);
+}
+
+/* Loops with the first Proceed rotated out in front, as dxil-spirv emits them:
+ * `if (proceed) { do { ... } while (proceed); }`. The first five modes are
+ * those of check_unrotate_proceed_loops() in hk_agx3c_ray_query. */
+enum rotated_mode {
+   ROTATED_EMPTY,
+   ROTATED_TRIANGLE_ONLY,
+   ROTATED_ELSE_STORE,
+   ROTATED_EMPTY_LIVE_PHI,
+   ROTATED_TRIANGLE_LIVE_PHI,
+   ROTATED_EMPTY_COMPARE, /* conditions compare with zero */
+   ROTATED_LATCH_OTHER_QUERY,
+   ROTATED_ARRAY,
+   ROTATED_CONTINUE_CONSTRUCT,
+   ROTATED_BODY_COUNTER,
+   ROTATED_MODES,
+};
+
+static void
+rotated_proceed_loop(enum rotated_mode mode)
+{
+   nir_builder b = make_wave6e_builder("rotated proceed loop");
+   nir_def *rq = loop_test_query(&b, mode == ROTATED_ARRAY
+      ? glsl_array_type(glsl_uint64_t_type(), 2, 0) : glsl_uint64_t_type());
+   nir_def *other = mode == ROTATED_LATCH_OTHER_QUERY
+      ? loop_test_query(&b, glsl_uint64_t_type()) : NULL;
+   nir_variable *count =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "count");
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 1);
+   nir_def *yes = nir_imm_int(&b, 1), *no = nir_imm_int(&b, 0);
+
+   nir_def *p0 = nir_rq_proceed(&b, 1, rq);
+   if (mode == ROTATED_EMPTY_COMPARE)
+      p0 = nir_ine(&b, p0, nir_imm_false(&b));
+   nir_push_if(&b, p0);
+   nir_loop *loop = nir_push_loop(&b);
+   if (mode == ROTATED_CONTINUE_CONSTRUCT)
+      nir_loop_add_continue_construct(loop);
+   if (mode == ROTATED_TRIANGLE_ONLY || mode == ROTATED_ELSE_STORE ||
+       mode == ROTATED_TRIANGLE_LIVE_PHI) {
+      nir_push_if(&b, nir_ieq_imm(&b, loop_test_candidate_type(&b, rq), 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_rq_terminate(&b, rq);
+      nir_pop_if(&b, NULL);
+   }
+   if (mode == ROTATED_BODY_COUNTER)
+      nir_store_var(&b, count, nir_iadd_imm(&b, nir_load_var(&b, count), 1), 1);
+   nir_def *p1 = nir_rq_proceed(&b, 1, other ? other : rq);
+   if (mode == ROTATED_EMPTY_COMPARE) {
+      nir_break_if(&b, nir_ieq(&b, nir_imm_false(&b), p1));
+   } else {
+      nir_push_if(&b, p1);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, loop);
+   if (mode == ROTATED_ELSE_STORE) {
+      nir_push_else(&b, NULL);
+      loop_test_store(&b, yes, 1);
+   }
+   nir_pop_if(&b, NULL);
+   if (mode == ROTATED_EMPTY_LIVE_PHI || mode == ROTATED_TRIANGLE_LIVE_PHI)
+      loop_test_store(&b, nir_if_phi(&b, yes, no), 1);
+   loop_test_store(&b, nir_load_var(&b, count), 2);
+   loop_test_store(&b, nir_rq_load(&b, 1, 32, rq, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_type), 0);
+
+   /* Most passes, the ray query lowering included, want continue constructs
+    * lowered first. The classification still has to refuse one. */
+   if (mode == ROTATED_CONTINUE_CONSTRUCT) {
+      check_proceed_loops(b.impl, 2, false, false);
+      ralloc_free(b.shader);
+      return;
+   }
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "rotated proceed loop");
+
+   const bool empty = mode == ROTATED_EMPTY || mode == ROTATED_EMPTY_COMPARE;
+   check_proceed_loops(b.impl, 2, empty, empty || mode == ROTATED_TRIANGLE_ONLY);
+   CHECK((lower_and_count_candidate_loads(&b) == 0) == empty);
+   ralloc_free(b.shader);
+}
+
+/* `while (proceed)` loops that only look at triangles. The first five modes are
+ * those of check_triangle_only_early_continue() in hk_agx3c_ray_query. */
+enum triangle_loop_mode {
+   TRIANGLE_CONTINUE_NOT_TRIANGLE, /* `continue` unless a triangle, break */
+   TRIANGLE_CONTINUE_AABB,         /* `continue` for an AABB */
+   TRIANGLE_EMPTY_ELSE,            /* `if (triangle) { ... }` */
+   TRIANGLE_COUNT_ALL,             /* counts ahead of the type check */
+   TRIANGLE_AABB_STORE,            /* stores for an AABB */
+   TRIANGLE_COUNT_ALL_EMPTY_ELSE,
+   TRIANGLE_COUNT_AFTER_CHECK,
+   TRIANGLE_OTHER_ELEMENT,         /* checks the type of another query */
+   TRIANGLE_LOOP_MODES,
+};
+
+static bool
+triangle_loop_expected(enum triangle_loop_mode mode)
+{
+   return mode <= TRIANGLE_EMPTY_ELSE;
+}
+
+static nir_builder
+build_triangle_loop(enum triangle_loop_mode mode)
+{
+   nir_builder b = make_wave6e_builder("triangle only proceed loop");
+   nir_def *rq = loop_test_query(&b, mode == TRIANGLE_OTHER_ELEMENT
+      ? glsl_array_type(glsl_uint64_t_type(), 2, 0) : glsl_uint64_t_type());
+   nir_def *checked = rq;
+   if (mode == TRIANGLE_OTHER_ELEMENT) {
+      nir_deref_instr *array =
+         nir_deref_instr_parent(nir_def_as_deref(rq));
+      checked = &nir_build_deref_array_imm(&b, array, 1)->def;
+   }
+   nir_variable *hits =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "hits");
+   nir_store_var(&b, hits, nir_imm_int(&b, 0), 1);
+   const bool early_continue = mode <= TRIANGLE_CONTINUE_AABB ||
+      mode == TRIANGLE_COUNT_ALL || mode == TRIANGLE_AABB_STORE;
+
+   nir_loop *loop = nir_push_loop(&b);
+   if (early_continue)
+      nir_loop_add_continue_construct(loop);
+   nir_push_if(&b, nir_rq_proceed(&b, 1, rq));
+   if (mode == TRIANGLE_COUNT_ALL || mode == TRIANGLE_COUNT_ALL_EMPTY_ELSE)
+      nir_store_var(&b, hits, nir_iadd_imm(&b, nir_load_var(&b, hits), 1), 1);
+   nir_def *type = loop_test_candidate_type(&b, checked);
+   if (early_continue) {
+      nir_push_if(&b, mode == TRIANGLE_CONTINUE_AABB ? nir_ieq_imm(&b, type, 1)
+                                                     : nir_ine_imm(&b, type, 0));
+      if (mode == TRIANGLE_AABB_STORE)
+         loop_test_store(&b, nir_imm_int(&b, 1), 1);
+      nir_jump(&b, nir_jump_continue);
+      nir_pop_if(&b, NULL);
+   } else {
+      nir_push_if(&b, nir_ieq_imm(&b, type, 0));
+   }
+   nir_def *t = nir_rq_load(&b, 1, 32, rq, .committed = false,
+      .ray_query_value = nir_ray_query_value_intersection_t);
+   if (mode != TRIANGLE_COUNT_ALL && mode != TRIANGLE_COUNT_ALL_EMPTY_ELSE &&
+       mode != TRIANGLE_COUNT_AFTER_CHECK)
+      nir_store_var(&b, hits, nir_iadd_imm(&b, nir_load_var(&b, hits), 1), 1);
+   nir_push_if(&b, nir_flt_imm(&b, t, 5.0f));
+   nir_rq_confirm_intersection(&b, rq);
+   nir_pop_if(&b, NULL);
+   if (mode == TRIANGLE_CONTINUE_NOT_TRIANGLE) {
+      nir_push_if(&b, nir_flt_imm(&b, t, 1.0f));
+      nir_rq_terminate(&b, rq);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+   }
+   if (!early_continue)
+      nir_pop_if(&b, NULL);
+   if (mode == TRIANGLE_COUNT_AFTER_CHECK)
+      nir_store_var(&b, hits, nir_iadd_imm(&b, nir_load_var(&b, hits), 1), 1);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   if (early_continue)
+      nir_push_continue(&b, loop);
+   nir_pop_loop(&b, loop);
+
+   loop_test_store(&b, nir_load_var(&b, hits), 2);
+   loop_test_store(&b, nir_rq_load(&b, 1, 32, rq, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_type), 0);
+
+   NIR_PASS(_, b.shader, nir_lower_continue_constructs);
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "triangle only proceed loop");
+   return b;
+}
+
+static void
+proceed_loop_shapes(void)
+{
+   for (enum rotated_mode mode = 0; mode < ROTATED_MODES; ++mode)
+      rotated_proceed_loop(mode);
+   for (enum triangle_loop_mode mode = 0; mode < TRIANGLE_LOOP_MODES; ++mode) {
+      nir_builder b = build_triangle_loop(mode);
+      check_proceed_loops(b.impl, 1, false, triangle_loop_expected(mode));
+      ralloc_free(b.shader);
+   }
+
+   /* A single Proceed is no loop, whether or not its result is used. */
+   nir_builder b = make_wave6e_builder("standalone proceed");
+   nir_def *rq = loop_test_query(&b, glsl_uint64_t_type());
+   (void)nir_rq_proceed(&b, 1, rq);
+   check_proceed_loops(b.impl, 1, false, false);
+   ralloc_free(b.shader);
+   printf("Gen1_PROCEED_LOOP_SHAPES_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -2308,6 +2590,7 @@ int main(void) {
  wave6f_initial_commit_defer_and_wto();
  wave6h_candidate_loop_single_bottom_break();
  wave6k_loop_fusion_and_guarded_as_hoist();
+ proceed_loop_shapes();
  glsl_type_singleton_decref();
  return 0;
 }

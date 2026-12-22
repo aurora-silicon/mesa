@@ -30,7 +30,49 @@ enum rq_test_kind {
    RQ_SINGLE_STEP_PROCEED,
    RQ_MIXED_TWO_QUERIES,
    RQ_REINITIALIZED,
+   /* `if (proceed) { do { ... } while (proceed); }`, as dxil-spirv emits it. */
+   RQ_ROTATED_EMPTY,
+   RQ_ROTATED_EMPTY_COMPARE,
+   RQ_ROTATED_ELSE_STORE,
+   RQ_ROTATED_LIVE_PHI,
+   RQ_ROTATED_LATCH_OTHER_QUERY,
+   RQ_ROTATED_ALPHA_TEST,
 };
+
+static void
+build_rotated_loop(nir_builder *b, enum rq_test_kind kind, nir_def *rq,
+                   nir_def *other)
+{
+   nir_def *entered = nir_imm_int(b, 1), *skipped = nir_imm_int(b, 0);
+   nir_def *first = nir_rq_proceed(b, 1, rq);
+   if (kind == RQ_ROTATED_EMPTY_COMPARE)
+      first = nir_ine(b, first, nir_imm_false(b));
+   nir_push_if(b, first);
+   nir_push_loop(b);
+   if (kind == RQ_ROTATED_ALPHA_TEST) {
+      nir_def *type = nir_rq_load(b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_push_if(b, nir_ieq_imm(b, type, 0));
+      nir_rq_confirm_intersection(b, rq);
+      nir_pop_if(b, NULL);
+   }
+   nir_def *next =
+      nir_rq_proceed(b, 1, kind == RQ_ROTATED_LATCH_OTHER_QUERY ? other : rq);
+   nir_break_if(b, kind == RQ_ROTATED_EMPTY_COMPARE
+                      ? nir_ieq(b, nir_imm_false(b), next) : nir_inot(b, next));
+   nir_pop_loop(b, NULL);
+   if (kind == RQ_ROTATED_ELSE_STORE) {
+      nir_push_else(b, NULL);
+      nir_store_global(b, skipped, nir_imm_int64(b, 0x200000200ull),
+                       .align_mul = 4, .write_mask = 1);
+   }
+   nir_pop_if(b, NULL);
+   if (kind == RQ_ROTATED_LIVE_PHI) {
+      nir_def *phi = nir_if_phi(b, entered, skipped);
+      nir_store_global(b, phi, nir_imm_int64(b, 0x200000200ull),
+                       .align_mul = 4, .write_mask = 1);
+   }
+}
 
 static nir_shader *
 build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags,
@@ -70,6 +112,16 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    if (kind == RQ_SINGLE_STEP_PROCEED || kind == RQ_REINITIALIZED) {
       (void)nir_rq_proceed(&b, 1, &qd->def);
+   } else if (kind >= RQ_ROTATED_EMPTY) {
+      nir_def *other = NULL;
+      if (kind == RQ_ROTATED_LATCH_OTHER_QUERY) {
+         nir_variable *q2 =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "rq2");
+         q2->data.ray_query = true;
+         other = &nir_build_deref_var(&b, q2)->def;
+         nir_rq_initialize(&b, other, as, flags, mask, origin, tmin, dir, tmax);
+      }
+      build_rotated_loop(&b, kind, &qd->def, other);
    } else {
       nir_push_loop(&b);
       nir_def *more = nir_rq_proceed(&b, 1, &qd->def);
@@ -419,6 +471,18 @@ main(void)
    check_compact_lowering(RQ_EMPTY_LOOP, 0x100u, 0x40000122u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0x2u, 0x9122u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0xc0u, 0x40009122u, false, false);
+
+   /* The same loops with the first Proceed rotated out in front. A shader that
+    * can tell if the loop was entered observes candidates. */
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x0u, 0x0122u, true, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x1u, 0x4922u, false, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x4u | 0x200u, 0x0122u, true, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0xc0u, 0x40009122u, false, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY_COMPARE, 0x0u, 0x0122u, true, false);
+   check_candidate_fallback(RQ_ROTATED_ELSE_STORE, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_LIVE_PHI, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_LATCH_OTHER_QUERY, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_ALPHA_TEST, 0x0u, false);
 
    check_compact_runtime_bodies();
    puts("agx3b_compact_rq: PASS");

@@ -1,6 +1,7 @@
 #include "agx_nir_gen1_ray_query.h"
 #include "agx_nir.h"
 #include "agx_nir_ray_query.h"
+#include "agx_nir_rq_loops.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -51,31 +52,6 @@ struct gen1_rq_state {
    unsigned first_slot;
 };
 
-static bool
-gen1_instr_is_pure_between_init_and_proceed(nir_instr *instr, nir_variable *var)
-{
-   switch (instr->type) {
-   case nir_instr_type_alu:
-   case nir_instr_type_load_const:
-   case nir_instr_type_undef:
-   case nir_instr_type_deref:
-      return true;
-   case nir_instr_type_intrinsic: {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (nir_intrinsic_is_ray_query(intr->intrinsic)) {
-         nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-         if (d && nir_deref_instr_get_variable(d) == var)
-            return false;
-      }
-      unsigned flags = nir_intrinsic_infos[intr->intrinsic].flags;
-      return (flags & NIR_INTRINSIC_CAN_ELIMINATE) &&
-             (flags & NIR_INTRINSIC_CAN_REORDER);
-   }
-   default:
-      return false;
-   }
-}
-
 /* Return true when `rq_initialize(var)` is unconditionally and immediately
  * followed by `rq_proceed(var)` (either in the same block or as the first
  * side-effecting instruction in the header of the immediately following loop),
@@ -94,7 +70,7 @@ gen1_init_immediately_followed_by_proceed(nir_intrinsic_instr *init,
                return true;
          }
       }
-      if (!gen1_instr_is_pure_between_init_and_proceed(i, var))
+      if (!agx_nir_rq_instr_is_pure(i, var))
          return false;
    }
    nir_cf_node *next = nir_cf_node_next(&b->cf_node);
@@ -117,7 +93,7 @@ gen1_init_immediately_followed_by_proceed(nir_intrinsic_instr *init,
                return true;
          }
       }
-      if (!gen1_instr_is_pure_between_init_and_proceed(i, var))
+      if (!agx_nir_rq_instr_is_pure(i, var))
          return false;
    }
    return false;
@@ -179,7 +155,7 @@ gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
 {
    nir_block *preheader = init->instr.block;
    for (nir_instr *i = nir_instr_next(&init->instr); i; i = nir_instr_next(i)) {
-      if (!gen1_instr_is_pure_between_init_and_proceed(i, var))
+      if (!agx_nir_rq_instr_is_pure(i, var))
          return NULL;
    }
    nir_cf_node *next = nir_cf_node_next(&preheader->cf_node);
@@ -224,7 +200,7 @@ gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
             }
          }
       }
-      if (!gen1_instr_is_pure_between_init_and_proceed(i, var))
+      if (!agx_nir_rq_instr_is_pure(i, var))
          return NULL;
    }
    if (!proceed)
@@ -315,94 +291,6 @@ gen1_rq_guard_proceed_loop(nir_builder *b, nir_loop *loop,
       }
    }
    util_dynarray_fini(&ext_phis);
-}
-
-/* Return true when `proceed`'s boolean result only drives an empty
- * `while (rayQueryProceedEXT(q)) {}` loop with no side effects in the header
- * or body. A standalone `rayQueryProceedEXT(q)` with an unused result returns
- * false because Vulkan allows inspecting committed hit state after a single
- * step before calling Terminate. */
-static bool
-gen1_is_empty_proceed_loop(nir_intrinsic_instr *proceed)
-{
-   nir_block *blk = proceed->instr.block;
-   if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
-      return false;
-   nir_loop *loop = nir_cf_node_as_loop(blk->cf_node.parent);
-   if (nir_loop_has_continue_construct(loop) || nir_loop_first_block(loop) != blk)
-      return false;
-
-   nir_cf_node *next = nir_cf_node_next(&blk->cf_node);
-   if (!next || next->type != nir_cf_node_if)
-      return false;
-
-   for (nir_cf_node *after = nir_cf_node_next(next); after;
-        after = nir_cf_node_next(after)) {
-      if (after->type != nir_cf_node_block ||
-          !exec_list_is_empty(&nir_cf_node_as_block(after)->instr_list))
-         return false;
-   }
-
-   nir_def *cond_def = &proceed->def;
-   bool invert = false;
-   nir_foreach_instr(instr, blk) {
-      if (instr == &proceed->instr || instr->type == nir_instr_type_deref)
-         continue;
-      if (instr->type == nir_instr_type_alu) {
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (cond_def == &proceed->def) {
-            if (alu->op == nir_op_inot && alu->src[0].src.ssa == &proceed->def) {
-               cond_def = &alu->def;
-               invert = true;
-               continue;
-            }
-            if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
-                ((alu->src[0].src.ssa == &proceed->def &&
-                  nir_src_is_const(alu->src[1].src) &&
-                  nir_src_as_uint(alu->src[1].src) == 0) ||
-                 (alu->src[1].src.ssa == &proceed->def &&
-                  nir_src_is_const(alu->src[0].src) &&
-                  nir_src_as_uint(alu->src[0].src) == 0))) {
-               cond_def = &alu->def;
-               invert = (alu->op == nir_op_ieq);
-               continue;
-            }
-         }
-      }
-      return false;
-   }
-
-   nir_if *nif = nir_cf_node_as_if(next);
-   if (nif->condition.ssa != cond_def)
-      return false;
-
-   if (cond_def == &proceed->def) {
-      if (!list_is_singular(&proceed->def.uses))
-         return false;
-   } else {
-      if (!list_is_singular(&proceed->def.uses) ||
-          !list_is_singular(&cond_def->uses))
-         return false;
-   }
-
-   struct exec_list *cont_list = invert ? &nif->else_list : &nif->then_list;
-   struct exec_list *exit_list = invert ? &nif->then_list : &nif->else_list;
-   if (!exec_list_is_singular(cont_list) || !exec_list_is_singular(exit_list))
-      return false;
-   nir_cf_node *cont_n =
-      exec_node_data(nir_cf_node, exec_list_get_head(cont_list), node);
-   nir_cf_node *exit_n =
-      exec_node_data(nir_cf_node, exec_list_get_head(exit_list), node);
-   if (cont_n->type != nir_cf_node_block || exit_n->type != nir_cf_node_block)
-      return false;
-   if (!exec_list_is_empty(&nir_cf_node_as_block(cont_n)->instr_list))
-      return false;
-   nir_block *exit_b = nir_cf_node_as_block(exit_n);
-   if (!exec_list_is_singular(&exit_b->instr_list))
-      return false;
-   nir_instr *j = nir_block_first_instr(exit_b);
-   return j->type == nir_instr_type_jump &&
-          nir_instr_as_jump(j)->type == nir_jump_break;
 }
 
 static const struct glsl_type *
@@ -2294,7 +2182,7 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                   all_no_candidates = false;
                break;
             case nir_intrinsic_rq_proceed:
-               if (!gen1_is_empty_proceed_loop(intr))
+               if (!agx_nir_rq_proceed_loop_is_empty(intr))
                   proceed_observable = true;
                break;
             case nir_intrinsic_rq_load:
@@ -2959,7 +2847,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             state->uses_candidates = true;
          break;
       case nir_intrinsic_rq_proceed:
-         if (!gen1_is_empty_proceed_loop(intr))
+         if (!agx_nir_rq_proceed_loop_is_empty(intr))
             state->proceed_observable = true;
          break;
       default:
