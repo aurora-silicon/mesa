@@ -367,23 +367,33 @@ line_stipple_in_diamond(float u, float v, float cu)
    return fabs(u - cu) + fabs(v - floor(v) - 0.5f) < 0.5f;
 }
 
-/* Whether a line draws a fragment in a column by the diamond-exit rule. u is
- * the major coordinate and v the minor one. Also used by the native mesh
- * shader lowering (agx_nir_mesh_line_stipple_record()).
+/* Whether a line draws fragments in a column. u is the major coordinate and v
+ * the minor one. Also used by the native mesh shader lowering
+ * (agx_nir_mesh_line_stipple_record()).
  *
- * v changes no faster than u, so a line only gets closer to the diamonds of a
- * column until it passes the column's center, and only leaves them after that.
- * It is in a diamond of the column if it starts in one or passes the center,
- * and exits it unless it ends in one.
+ * The hardware draws a line wider than 1 pixel in the columns with their center
+ * between the ends of the line, including a center at the lower end but not at
+ * the upper one, whichever way the line goes. v has no part in it, and neither
+ * has the half pixel that Vulkan moves lines of even width by.
+ *
+ * At width 1 it uses the diamond-exit rule. v changes no faster than u, so a
+ * line only gets closer to the diamonds of a column until it passes the
+ * column's center, and only leaves them after that. It is in a diamond of the
+ * column if it starts in one or passes the center, and exits it unless it ends
+ * in one.
  *
  * Exactly on a pixel edge, a line passes the center where two diamonds touch
  * and is in neither. Vulkan moves such a line by a tiny amount, which puts it
  * in one of them, and the hardware draws the fragment too.
  */
 bool
-libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col)
+libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col,
+                              bool wide)
 {
    float cu = (float)col + 0.5f;
+   if (wide)
+      return (u0 <= cu) != (u1 <= cu);
+
    bool passes = u0 < u1 ? (u0 <= cu && cu < u1) : (u0 >= cu && cu > u1);
    return (passes || line_stipple_in_diamond(u0, v0, cu)) &&
           !line_stipple_in_diamond(u1, v1, cu);
@@ -394,10 +404,9 @@ libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col)
  * Not static, so that tests can evaluate it. */
 uint2
 libagx_line_stipple_segment_record(float4 p0, float4 p1,
-                                   uint32_t depth_clip_flags,
-                                   bool even_line_width, float vp_scale_x,
-                                   float vp_scale_y, float vp_trans_x,
-                                   float vp_trans_y)
+                                   uint32_t depth_clip_flags, bool wide,
+                                   float vp_scale_x, float vp_scale_y,
+                                   float vp_trans_x, float vp_trans_y)
 {
    float4 d = p1 - p0;
    float t0 = 0.0f, t1 = 1.0f;
@@ -445,29 +454,22 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
    float u1 = is_y_major ? y1 : x1;
    float v1 = is_y_major ? x1 : y1;
 
-   /* Vulkan §27.6.1.2: even-width Bresenham lines shift the minor coordinate
-    * by -0.5 before applying the diamond-exit rule. */
-   if (even_line_width) {
-      v0 -= 0.5f;
-      v1 -= 0.5f;
-   }
-
    int dir = (u1 > u0) ? 1 : -1;
    int i0 = (int)floor(u0);
    int i1 = (int)floor(u1);
 
    int start_c;
-   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0, wide))
       start_c = i0;
-   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir, wide))
       start_c = i0 + dir;
    else
       return (uint2)((uint)i0, is_y_major ? 1u : 0u);
 
    int end_c;
-   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide))
       end_c = i1;
-   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir, wide))
       end_c = i1 - dir;
    else
       return (uint2)((uint)start_c, is_y_major ? 1u : 0u);
@@ -587,7 +589,7 @@ libagx_line_stipple_setup(
    bool is_adj = (flags & 2u) != 0u;
    bool orig_restart = (flags & 4u) != 0u;
    uint32_t depth_clip_flags = (flags >> 3) & 3u;
-   bool even_line_width = (flags & 32u) != 0u;
+   bool wide = (flags & 32u) != 0u;
    bool unrolled_list = !is_strip || orig_restart;
    uint period = stipple_period ? stipple_period : 16u;
 
@@ -609,8 +611,8 @@ libagx_line_stipple_setup(
       float4 p1 = out_buf[poly_tcs_in_offs_el(gv1, VARYING_SLOT_POS, vs_outputs)];
 
       uint2 rec = libagx_line_stipple_segment_record(
-         p0, p1, depth_clip_flags, even_line_width, vp_scale_x, vp_scale_y,
-         vp_trans_x, vp_trans_y);
+         p0, p1, depth_clip_flags, wide, vp_scale_x, vp_scale_y, vp_trans_x,
+         vp_trans_y);
       if (!is_strip)
          rec.y &= 1u;
       records[p] = rec;
