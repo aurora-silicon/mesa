@@ -685,6 +685,21 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
 
+/* Graphics stages in front of rasterization. As a first scope they include no
+ * fragment work. */
+#define HK_SYNC_PRE_RASTER_STAGES                                              \
+   (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                                     \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
+
 static uint16_t
 stage_kinds(VkPipelineStageFlags2 stages, bool dst)
 {
@@ -907,6 +922,64 @@ hk_sync_dependency_has_host_access(const VkDependencyInfo *info)
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a barrier continues a dependency chain from cs, an open compute
+ * stream, to compute work that may read memory other than through shader
+ * loads: a descriptor buffer, or anything (MEMORY_READ). An earlier barrier of
+ * the chain made the writes available, so this one need not name them or the
+ * stages that wrote them. */
+static bool
+barrier_chains_cdm_fetch(const struct hk_cmd_buffer *cmd,
+                         const struct hk_cs *cs,
+                         VkPipelineStageFlags2 src_stages,
+                         VkPipelineStageFlags2 dst_stages,
+                         VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 fetch_access =
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+      VK_ACCESS_2_MEMORY_READ_BIT;
+   if (!(dst_access & fetch_access) ||
+       !(hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE))
+      return false;
+
+   /* What an earlier barrier made only fragment work wait for is not in the
+    * first scope of a barrier that starts before rasterization. */
+   uint16_t kinds = full_kinds(hk_sync_kinds_src(src_stages));
+   if (!(src_stages & ~HK_SYNC_PRE_RASTER_STAGES))
+      kinds &= ~HK_SYNC_GFX_FRAG;
+
+   u_foreach_bit(k, kinds) {
+      const struct hk_cs *cut = cmd->sync.req[k][HK_SYNC_CDM].cut;
+      if (cut && cut->sync.seq >= cs->sync.seq)
+         return true;
+   }
+
+   return false;
+}
+
+/* Image barriers do not count: they make only the image visible. */
+bool
+hk_sync_dependency_chains_cdm_fetch(const struct hk_cmd_buffer *cmd,
+                                    const VkDependencyInfo *info,
+                                    const struct hk_cs *cs)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (barrier_chains_cdm_fetch(cmd, cs, b->srcStageMask, b->dstStageMask,
+                                   b->dstAccessMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (barrier_chains_cdm_fetch(cmd, cs, b->srcStageMask, b->dstStageMask,
+                                   b->dstAccessMask))
          return true;
    }
 

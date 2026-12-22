@@ -3838,6 +3838,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!defer_att)
       hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
+   /* A chain such as COPY -> FRAGMENT then FRAGMENT -> COMPUTE starts at this
+    * stream even though its last barrier names only graphics stages. Shaders
+    * that use only buffers may skip a flush the stream still owes, but the
+    * fetch of their descriptors may not. */
+   const bool chains_fetch =
+      cs && cs->pending_gfx_chain &&
+      hk_sync_dependency_chains_cdm_fetch(cmd, pDependencyInfo, cs);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
@@ -4075,8 +4082,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
    } else if (cs &&
-              (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                            (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
+              ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                             (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
+               chains_fetch) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
@@ -4094,6 +4102,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
+
+   if (cs && (cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush) &&
+       (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+       (dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)))
+      cs->pending_gfx_chain = true;
+
    /* The dependency was dealt with in the stream above: it is flushed or
     * pending_att_flush stands for it. */
    if (cs && cs == cmd->current_cs.cs &&

@@ -1364,6 +1364,14 @@ void hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
 
+/* Whether a memory or buffer barrier of the dependency continues a dependency
+ * chain from cs, an open compute stream, to compute work that may read memory
+ * other than through shader loads, such as descriptor buffers. Ask before the
+ * dependency itself is recorded. */
+bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cmd_buffer *cmd,
+                                         const VkDependencyInfo *info,
+                                         const struct hk_cs *cs);
+
 /* The first synchronization scopes, as kinds, of the barriers of a dependency
  * that perform a device-to-host domain operation. Zero when none does, or
  * when their first scopes hold no device work. */
