@@ -8,6 +8,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/agx3c_as_metadata.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 
 #define VK_OK(expr) do { \
@@ -35,6 +37,12 @@ static const uint32_t plan_pairs_spv[] = {
 static const uint32_t plan_fused_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused.spv.h"
 };
+static const uint32_t node_spv[] = {
+#include "bvh/hk_agx3c_legacy_leaf.spv.h"
+};
+static const uint32_t envelope_spv[] = {
+#include "bvh/hk_agx3c_legacy_envelope.spv.h"
+};
 
 enum { ARENA_BYTES = 32 * 1024 * 1024 };
 enum planner { PLAN, PLAN_PAIRS, PLAN_FUSED, PLAN_COUNT };
@@ -49,10 +57,11 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT];
+   VkPipeline plan[PLAN_COUNT], node, envelope;
    uint8_t *map;
    uint64_t address;
    size_t used;
+   bool can_encode;
 };
 
 static uint64_t
@@ -153,6 +162,11 @@ select_device(struct context *ctx, uint32_t *family)
          if (queues[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
             *family = q;
             ctx->physical = devices[i];
+            /* Encoding reduces over the eight lanes of a node. */
+            const VkSubgroupFeatureFlags encode =
+               VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            ctx->can_encode = subgroup.subgroupSize >= 8 &&
+                              (subgroup.supportedOperations & encode) == encode;
             printf("Executing AGX3C build SPIR-V on %s (subgroupSize=%u)\n",
                    props.properties.deviceName, subgroup.subgroupSize);
             break;
@@ -289,6 +303,9 @@ init(struct context *ctx)
       make_pipeline(ctx, plan_pairs_spv, sizeof(plan_pairs_spv));
    ctx->plan[PLAN_FUSED] =
       make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
+   ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
+   if (ctx->can_encode)
+      ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
    return true;
 }
 
@@ -297,6 +314,8 @@ fini(struct context *ctx)
 {
    for (unsigned i = 0; i < PLAN_COUNT; ++i)
       vkDestroyPipeline(ctx->device, ctx->plan[i], NULL);
+   vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
+   vkDestroyPipeline(ctx->device, ctx->node, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkUnmapMemory(ctx->device, ctx->memory);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
@@ -613,6 +632,31 @@ binary_collapse(uint32_t flags)
 }
 
 static void
+begin(struct context *ctx, VkPipeline pipeline)
+{
+   VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
+   const VkCommandBufferBeginInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &info));
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+}
+
+static void
+submit(struct context *ctx)
+{
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &info, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+static void
 run(struct context *ctx, struct plan *p)
 {
    /* As hk_m5_schedule_plan(). */
@@ -638,14 +682,7 @@ run(struct context *ctx, struct plan *p)
       }
    }
 
-   VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
-   const VkCommandBufferBeginInfo begin = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-   };
-   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
-   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                     ctx->plan[p->planner]);
+   begin(ctx, ctx->plan[p->planner]);
    for (uint32_t i = 0; i < phases; ++i) {
       struct hk_agx3_plan_args push = p->args;
       push.phase = phase[i];
@@ -673,14 +710,7 @@ run(struct context *ctx, struct plan *p)
                               VK_PIPELINE_STAGE_HOST_BIT,
                            0, 1, &barrier, 0, NULL, 0, NULL);
    }
-   VK_OK(vkEndCommandBuffer(ctx->cmd));
-   const VkSubmitInfo submit = {
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-      .commandBufferCount = 1,
-      .pCommandBuffers = &ctx->cmd,
-   };
-   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
-   VK_OK(vkQueueWaitIdle(ctx->queue));
+   submit(ctx);
 }
 
 /* Plan the tree into scratch full of garbage, as a build's is. */
@@ -932,6 +962,188 @@ check_failures(struct context *ctx, enum planner planner, uint32_t flags)
    free_tree(&t);
 }
 
+/* The words of a nonempty image outside its nodes, given 12 for the area sum
+ * of its bounds. */
+static void
+check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id)
+{
+   enum { END_SLOT = 9, LEAVES = 5, PRIMITIVES = 4, NODES = 3, DEPTH = 2 };
+   const bool instances = type == INSTANCES;
+   const uint32_t tail = END_SLOT * 64, pointers = tail + LEAVES * 64;
+   const uint32_t descriptor = instances ? pointers + LEAVES * 16 : tail;
+   const uint32_t size = descriptor + 184;
+   const uint32_t bytes = size + LIBAGX_M5_AS_METADATA_BYTES + 64;
+
+   ctx->used = 0;
+   uint64_t image_gpu, job_gpu, bounds_gpu, status_gpu;
+   uint32_t *image = alloc_arena(ctx, bytes, 1024, &image_gpu);
+   struct hk_agx3_envelope_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+   struct vk_ir_node *bounds = alloc_arena(ctx, sizeof(*bounds), 64, &bounds_gpu);
+   uint32_t *status = alloc_arena(ctx, 64, 64, &status_gpu);
+   uint32_t want[512];
+   assert(bytes <= sizeof(want));
+   memset(image, 0xee, bytes);
+   memset(want, 0xee, sizeof(want));
+   *status = NONE;
+   bounds->aabb = (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}};
+   const uint32_t opaque_build_word = 0x12345678;
+   *job = (struct hk_agx3_envelope_job){
+      .bounds = bounds_gpu, .output_bvh = image_gpu, .end_slot = END_SLOT,
+      .primitive_count = PRIMITIVES, .node_count = NODES, .depth = DEPTH,
+      .opaque_build_word = opaque_build_word, .resource_id = resource_id,
+      .geometry_type = type, .leaf_bound = LEAVES,
+   };
+
+   uint32_t *h = &want[64 / 4], *d = &want[descriptor / 4];
+   const uint32_t image_lo = image_gpu, image_hi = image_gpu >> 32;
+   const uint32_t pointer_table = instances ? pointers : tail;
+   const uint32_t header[32] = {
+      instances ? 0x8300f032 : 0x2300f032, 0x08000000, size, 0,
+      0xbf800000, 0x40000000, 0x40400000, /* -1, 2, 3 */
+      0x3f800000, 0x40800000, 0x40a00000, /* 1, 4, 5 */
+      tail, 0, descriptor, 0, descriptor, 0, pointer_table, 0, tail, 0,
+      image_lo, image_hi, tail, 0, 1, 0, 0, 0,
+      resource_id ? resource_id : 1, 0,
+      instances ? 0x41d00000 : opaque_build_word, 0x01000000,
+   };
+   const uint32_t inverse = 0x3daaaaab; /* 1 / 12 */
+   const uint32_t leaf_type = type == AABBS ? 4 : 2;
+   const uint32_t blas[46] = {
+      PRIMITIVES, PRIMITIVES, 0, 0, NODES, DEPTH, 1, 0, 1, 0, 0, 0, 0, 0x3f800000,
+      0, 0, leaf_type, 1, 0, 0, leaf_type, 10, 0, 0, 0, 0, 0, inverse, 0x01000000,
+      0x01000000, 0x101, 0x10000, 0x10000, 0x00ff0001, 0x02000000, 0x01000005,
+      0x03000000, 1, 0, 0x3f800000, 0, 0, 0, 0, 0, 0,
+   };
+   const uint32_t tlas[46] = {
+      PRIMITIVES, 0, 0, PRIMITIVES, NODES, DEPTH, 0, PRIMITIVES, 1, 0, 0, 0, 0,
+      0x3f800000, 0, 0, 8, 0, 0, 0, 8, 18, 0, 6, 1, 1, 1, inverse, 0x01000000, 0,
+      0x100, 0x10000, 0x10000, 0x00ff0001, 0x02000000, 5, 0x03000002, 1, 0,
+      0x3f800000, 0, 0, 0, 0, 0, 0,
+   };
+   memcpy(h, header, sizeof(header));
+   memcpy(d, instances ? tlas : blas, sizeof(blas));
+   const struct libagx_m5_as_metadata metadata = {4096, 512};
+   memcpy(&want[size / 4], &metadata, sizeof(metadata));
+
+   const struct hk_m5_envelope_args push = {
+      .jobs = job_gpu, .status = status_gpu, .job_count = 1,
+      .retained_offset = metadata.retained_offset,
+      .retained_bytes = metadata.retained_bytes,
+   };
+   begin(ctx, ctx->envelope);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(push), &push);
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   submit(ctx);
+   assert(*status == 0);
+   for (uint32_t i = 0; i < bytes / 4; ++i) {
+      if (image[i] != want[i])
+         fprintf(stderr, "envelope word %u: %08x, not %08x\n", i, image[i], want[i]);
+      assert(image[i] == want[i]);
+   }
+}
+
+static float
+random_float(uint32_t seed, int scale)
+{
+   return ldexpf((float)(int32_t)hash(seed) / 0x1p31f, scale);
+}
+
+/* Inner nodes over boxes of every size a root exponent can express. Child
+ * bounds are the division by the root's step, rounded outwards. */
+static void
+check_root_bounds(struct context *ctx)
+{
+   enum { JOBS = 4096 };
+   ctx->used = 0;
+   uint64_t boxes_gpu, jobs_gpu, nodes_gpu, status_gpu, state_gpu;
+   struct vk_ir_node *boxes = alloc_arena(ctx, JOBS * 8 * sizeof(*boxes), 64, &boxes_gpu);
+   struct hk_agx3_leaf_job *jobs = alloc_arena(ctx, JOBS * sizeof(*jobs), 64, &jobs_gpu);
+   uint64_t *nodes = alloc_arena(ctx, JOBS * 64, 64, &nodes_gpu);
+   uint32_t *status = alloc_arena(ctx, JOBS * 4, 64, &status_gpu);
+   struct hk_agx3_plan_state *state =
+      alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+   memset(nodes, 0xee, JOBS * 64);
+   memset(status, 0xff, JOBS * 4);
+   /* A build bounds the encoding by its plan's job count. */
+   *state = (struct hk_agx3_plan_state){.job_count = JOBS};
+   for (uint32_t j = 0; j < JOBS; ++j) {
+      const int scale = (int)(j % 200) - 80;
+      jobs[j] = (struct hk_agx3_leaf_job){
+         .intermediate_bvh = boxes_gpu, .output_bvh = nodes_gpu, .root_slot = j,
+         .child_slot = 0x23456 + j, .child_count = 1 + hash(j) % 8,
+         .node_kind = HK_AGX3_NODE_INNER,
+      };
+      for (uint32_t c = 0; c < 8; ++c) {
+         struct vk_aabb *box = &boxes[j * 8 + c].aabb;
+         float lo[3], hi[3];
+         for (unsigned a = 0; a < 3; ++a) {
+            const uint32_t seed = (j * 8 + c) * 6 + a;
+            lo[a] = random_float(seed, scale);
+            hi[a] = lo[a] + fabsf(random_float(seed + 3, scale - (int)(j % 9)));
+         }
+         memcpy(&box->min, lo, sizeof(lo));
+         memcpy(&box->max, hi, sizeof(hi));
+         jobs[j].triangle_offsets[c] = (j * 8 + c) * sizeof(*boxes);
+      }
+   }
+
+   const struct hk_agx3_leaf_args push = {
+      .jobs = jobs_gpu, .status = status_gpu, .job_count = JOBS,
+      .counts = state_gpu,
+   };
+   begin(ctx, ctx->node);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(push), &push);
+   vkCmdDispatch(ctx->cmd, JOBS / HK_AGX3_NODE_JOBS_PER_GROUP, 1, 1);
+   submit(ctx);
+
+   for (uint32_t j = 0; j < JOBS; ++j) {
+      const uint64_t *root = &nodes[j * 8];
+      const uint32_t count = jobs[j].child_count, slot = jobs[j].child_slot;
+      assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+      const uint32_t exponent[3] = {
+         (root[0] >> 8) & 255, (root[4] >> 8) & 255, root[4] & 255,
+      };
+      float base[3], step[3];
+      for (unsigned a = 0; a < 3; ++a) {
+         const uint32_t bits = (uint32_t)(root[a + 1] & 0xffff) << 16;
+         memcpy(&base[a], &bits, sizeof(bits));
+         assert(exponent[a] >= 1 && exponent[a] <= 249);
+         step[a] = ldexpf(1.0f, (int)exponent[a] - 127);
+      }
+      for (uint32_t t = 0; t < 8; ++t) {
+         uint32_t word = t == 0   ? 0xa0 | exponent[0] << 8
+                         : t <= 3 ? root[t] & 0xffff
+                         : t == 4 ? exponent[1] << 8 | exponent[2]
+                         : t == 5 ? slot >> 16
+                         : t == 6 ? slot & 0xffff
+                                  : 0x1f00 | (count == 8 ? 0 : count);
+         uint32_t high = 0;
+         if (t < count) {
+            const struct vk_aabb *box = &boxes[j * 8 + t].aabb;
+            const float lo[3] = {box->min.x, box->min.y, box->min.z};
+            const float hi[3] = {box->max.x, box->max.y, box->max.z};
+            uint32_t qlo[3], qhi[3];
+            for (unsigned a = 0; a < 3; ++a) {
+               qlo[a] = floorf((lo[a] - base[a]) / step[a]);
+               qhi[a] = ceilf((hi[a] - base[a]) / step[a]);
+               while (qlo[a] && base[a] + qlo[a] * step[a] > lo[a])
+                  --qlo[a];
+               while (qhi[a] < 127 && base[a] + qhi[a] * step[a] < hi[a])
+                  ++qhi[a];
+               assert(qlo[a] <= qhi[a] && qhi[a] <= 127);
+               assert(base[a] + qlo[a] * step[a] <= lo[a]);
+               assert(base[a] + qhi[a] * step[a] >= hi[a]);
+            }
+            word |= HK_AGX3_M5_ROOT_BOUNDS_LO(qhi);
+            high = HK_AGX3_M5_ROOT_BOUNDS_HI(qlo, qhi);
+         }
+         assert(root[t] == (word | (uint64_t)high << 32));
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -966,7 +1178,17 @@ main(void)
       check_failures(&ctx, planner, FAST_BUILD);
    }
 
-   printf("hk_agx3c_build: all plans match the model\n");
+   check_envelope(&ctx, TRIANGLES, 0);
+   check_envelope(&ctx, TRIANGLES, 9);
+   check_envelope(&ctx, AABBS, 9);
+   check_envelope(&ctx, INSTANCES, 9);
+   if (ctx.can_encode)
+      check_root_bounds(&ctx);
+   else
+      printf("Skipping node encoding: no subgroup of eight lanes with "
+             "clustered and shuffle operations\n");
+
+   printf("hk_agx3c_build: all plans and images match the model\n");
    fini(&ctx);
    return 0;
 }
