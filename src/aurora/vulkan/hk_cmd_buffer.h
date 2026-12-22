@@ -4854,14 +4854,43 @@ struct hk_as_build_va_interval {
    bool write;
 };
 
+struct hk_query_pool;
+struct hk_buffer;
+
+struct hk_as_pending_prop_write {
+   VkAccelerationStructureKHR as;
+   VkQueryType query_type;
+   struct hk_query_pool *pool;
+   uint32_t query;
+};
+
+struct hk_as_pending_qcopy {
+   struct hk_query_pool *pool;
+   uint32_t first_query;
+   uint32_t query_count;
+   struct hk_buffer *dst_buffer;
+   VkDeviceSize dst_offset;
+   VkDeviceSize stride;
+   VkQueryResultFlags flags;
+   uint64_t dst_start;
+   uint64_t dst_end;
+};
+
 struct hk_as_build_pending {
    struct util_dynarray infos;
    struct util_dynarray geoms;
    struct util_dynarray ranges;
    struct util_dynarray geom_offsets;
    struct util_dynarray intervals;
+   struct util_dynarray prop_writes;
+   struct util_dynarray qcopies;
    VkAccelerationStructureTypeKHR type;
    bool has_type;
+   bool had_kept_barrier;
+   VkPipelineStageFlags2 kept_src_stages;
+   VkAccessFlags2 kept_src_access;
+   VkPipelineStageFlags2 kept_dst_stages;
+   VkAccessFlags2 kept_dst_access;
 };
 
 static inline void
@@ -4872,8 +4901,15 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->ranges = UTIL_DYNARRAY_INIT;
    p->geom_offsets = UTIL_DYNARRAY_INIT;
    p->intervals = UTIL_DYNARRAY_INIT;
+   p->prop_writes = UTIL_DYNARRAY_INIT;
+   p->qcopies = UTIL_DYNARRAY_INIT;
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
+   p->had_kept_barrier = false;
+   p->kept_src_stages = 0;
+   p->kept_src_access = 0;
+   p->kept_dst_stages = 0;
+   p->kept_dst_access = 0;
 }
 
 static inline void
@@ -4884,7 +4920,14 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    util_dynarray_clear(&p->ranges);
    util_dynarray_clear(&p->geom_offsets);
    util_dynarray_clear(&p->intervals);
+   util_dynarray_clear(&p->prop_writes);
+   util_dynarray_clear(&p->qcopies);
    p->has_type = false;
+   p->had_kept_barrier = false;
+   p->kept_src_stages = 0;
+   p->kept_src_access = 0;
+   p->kept_dst_stages = 0;
+   p->kept_dst_access = 0;
 }
 
 static inline void
@@ -4895,6 +4938,8 @@ hk_as_build_pending_fini(struct hk_as_build_pending *p)
    util_dynarray_fini(&p->ranges);
    util_dynarray_fini(&p->geom_offsets);
    util_dynarray_fini(&p->intervals);
+   util_dynarray_fini(&p->prop_writes);
+   util_dynarray_fini(&p->qcopies);
    hk_as_build_pending_init(p);
 }
 
@@ -6586,6 +6631,18 @@ void hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why);
 void hk_copy_pending_flush(struct hk_cmd_buffer *cmd);
 void hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd);
 void hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd);
+bool hk_as_build_pending_barrier_keeps(const struct hk_cmd_buffer *cmd,
+                                       const VkDependencyInfo *dep);
+void hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
+                                           const VkDependencyInfo *dep);
+bool hk_as_build_pending_try_queue_prop_writes(
+   struct hk_cmd_buffer *cmd, uint32_t count,
+   const VkAccelerationStructureKHR *pAccelerationStructures,
+   VkQueryType queryType, struct hk_query_pool *pool, uint32_t firstQuery);
+bool hk_as_build_pending_try_queue_qcopy(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags);
 
 static inline void
 hk_copy_pending_drain_buffers(struct hk_cmd_buffer *cmd)

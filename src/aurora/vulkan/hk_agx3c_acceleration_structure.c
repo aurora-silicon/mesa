@@ -27,6 +27,7 @@
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
+#include "hk_query_pool.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
@@ -2922,15 +2923,358 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
    if (range_ptrs != stack_range_ptrs)
       free(range_ptrs);
 
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.prop_writes.size) {
+      const uint32_t prop_count = util_dynarray_num_elements(
+         &local.prop_writes, struct hk_as_pending_prop_write);
+      hk_cmd_write_as_properties_batch(cmd, local.prop_writes.data, prop_count);
+   }
+
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.qcopies.size) {
+      const uint32_t qcopy_count =
+         util_dynarray_num_elements(&local.qcopies, struct hk_as_pending_qcopy);
+      const struct hk_as_pending_qcopy *qcopies = local.qcopies.data;
+      for (uint32_t i = 0; i < qcopy_count; ++i) {
+         hk_cmd_copy_query_pool_results_immediate(
+            cmd, qcopies[i].pool, qcopies[i].first_query,
+            qcopies[i].query_count, qcopies[i].dst_buffer,
+            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+   }
+
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.had_kept_barrier) {
+      const VkMemoryBarrier2 mem_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = local.kept_src_stages,
+         .srcAccessMask = local.kept_src_access,
+         .dstStageMask = local.kept_dst_stages,
+         .dstAccessMask = local.kept_dst_access,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+   }
+
    /* Return backing storage for reuse on subsequent batches to avoid
     * steady-state malloc churn. */
    if (!p->infos.capacity && !p->geoms.capacity && !p->ranges.capacity &&
-       !p->geom_offsets.capacity && !p->intervals.capacity) {
+       !p->geom_offsets.capacity && !p->intervals.capacity &&
+       !p->prop_writes.capacity && !p->qcopies.capacity) {
       hk_as_build_pending_clear(&local);
       *p = local;
    } else {
       hk_as_build_pending_fini(&local);
    }
+}
+
+static bool
+hk_as_build_barrier_entry_keeps(bool has_qcopies,
+                                VkPipelineStageFlags2 src_stage,
+                                VkAccessFlags2 src_access,
+                                VkPipelineStageFlags2 dst_stage,
+                                VkAccessFlags2 dst_access)
+{
+   (void)src_access;
+   const VkPipelineStageFlags2 as_stages =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+   const VkPipelineStageFlags2 copy_stages =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
+
+   if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
+      return false;
+
+   /* Post-build barrier making AS build writes visible to AS reads
+    * (e.g. CmdWriteAccelerationStructuresPropertiesKHR or a subsequent TLAS
+    * build, which will drain on type/interval change). */
+   if (!(src_stage & ~as_stages) &&
+       !(dst_access & ~VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
+      return true;
+
+   /* Execution-only post-query-copy barrier (COPY/TRANSFER -> AS_BUILD with
+    * dstAccessMask == 0) once at least one AS query copy is pending. */
+   if (has_qcopies && dst_access == 0)
+      return true;
+
+   return false;
+}
+
+bool
+hk_as_build_pending_barrier_keeps(const struct hk_cmd_buffer *cmd,
+                                  const VkDependencyInfo *dep)
+{
+   if (!cmd->as_build_pending.infos.size || cmd->sync.in_pass ||
+       cmd->copy_pending.batch.count || cmd->tiled_upload_pending.count ||
+       dep->pNext || dep->imageMemoryBarrierCount ||
+       (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0))
+      return false;
+
+   const bool has_qcopies = cmd->as_build_pending.qcopies.size != 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext ||
+          !hk_as_build_barrier_entry_keeps(has_qcopies, b->srcStageMask,
+                                           b->srcAccessMask, b->dstStageMask,
+                                           b->dstAccessMask))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext || b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          !hk_as_build_barrier_entry_keeps(has_qcopies, b->srcStageMask,
+                                           b->srcAccessMask, b->dstStageMask,
+                                           b->dstAccessMask))
+         return false;
+   }
+   return true;
+}
+
+void
+hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
+                                      const VkDependencyInfo *dep)
+{
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   p->had_kept_barrier = true;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      p->kept_src_stages |= b->srcStageMask;
+      p->kept_src_access |= b->srcAccessMask;
+      p->kept_dst_stages |= b->dstStageMask;
+      p->kept_dst_access |= b->dstAccessMask;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      p->kept_src_stages |= b->srcStageMask;
+      p->kept_src_access |= b->srcAccessMask;
+      p->kept_dst_stages |= b->dstStageMask;
+      p->kept_dst_access |= b->dstAccessMask;
+   }
+}
+
+bool
+hk_as_build_pending_try_queue_prop_writes(
+   struct hk_cmd_buffer *cmd, uint32_t count,
+   const VkAccelerationStructureKHR *pAccelerationStructures,
+   VkQueryType queryType, struct hk_query_pool *pool, uint32_t firstQuery)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   if ((!dev->m5_native_as && !dev->g17p_native_as) ||
+       !p->infos.size || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
+       !count || count > HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   const uint32_t pending_props = util_dynarray_num_elements(
+      &p->prop_writes, struct hk_as_pending_prop_write);
+   if (pending_props + count > HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   /* Do not overwrite or race with a query slot already queued in this batch. */
+   const uint32_t end_query = firstQuery + count;
+   const struct hk_as_pending_prop_write *existing_props = p->prop_writes.data;
+   for (uint32_t i = 0; i < pending_props; ++i) {
+      if (existing_props[i].pool == pool &&
+          existing_props[i].query >= firstQuery &&
+          existing_props[i].query < end_query)
+         return false;
+   }
+   const uint32_t pending_qcopies =
+      util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   const struct hk_as_pending_qcopy *existing_qcopies = p->qcopies.data;
+   for (uint32_t i = 0; i < pending_qcopies; ++i) {
+      if (existing_qcopies[i].pool == pool &&
+          existing_qcopies[i].first_query < end_query &&
+          firstQuery <
+             existing_qcopies[i].first_query + existing_qcopies[i].query_count)
+         return false;
+   }
+
+   /* Record read intervals for each queried AS so any later build that writes
+    * to one of these ASes flushes first. */
+   struct hk_as_build_va_interval stack_iv[64];
+   struct hk_as_build_va_interval *iv =
+      count <= ARRAY_SIZE(stack_iv) ? stack_iv : malloc(count * sizeof(*iv));
+   if (!iv)
+      return false;
+   for (uint32_t i = 0; i < count; ++i) {
+      VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
+      const uint64_t va = as ? vk_acceleration_structure_get_va(as) : 0;
+      uint64_t end = 0;
+      if (!as || !va || !as->size || __builtin_add_overflow(va, as->size, &end)) {
+         if (iv != stack_iv)
+            free(iv);
+         return false;
+      }
+      iv[i] = (struct hk_as_build_va_interval){
+         .start = va,
+         .end = end,
+         .write = false,
+      };
+   }
+
+   const unsigned saved_props = p->prop_writes.size;
+   const unsigned saved_intervals = p->intervals.size;
+   struct hk_as_pending_prop_write *dst = util_dynarray_grow(
+      &p->prop_writes, struct hk_as_pending_prop_write, count);
+   struct hk_as_build_va_interval *dst_iv =
+      util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval, count);
+   if (!dst || !dst_iv) {
+      p->prop_writes.size = saved_props;
+      p->intervals.size = saved_intervals;
+      if (iv != stack_iv)
+         free(iv);
+      return false;
+   }
+
+   for (uint32_t i = 0; i < count; ++i) {
+      dst[i] = (struct hk_as_pending_prop_write){
+         .as = pAccelerationStructures[i],
+         .query_type = queryType,
+         .pool = pool,
+         .query = firstQuery + i,
+      };
+   }
+   memcpy(dst_iv, iv, count * sizeof(*iv));
+   if (iv != stack_iv)
+      free(iv);
+   return true;
+}
+
+bool
+hk_as_build_pending_try_queue_qcopy(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   if ((!dev->m5_native_as && !dev->g17p_native_as) ||
+       !p->infos.size || !p->prop_writes.size ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
+       !queryCount || !dst_buffer ||
+       firstQuery > pool->vk.query_count ||
+       queryCount > pool->vk.query_count - firstQuery)
+      return false;
+
+   /* Validate destination span without mutating command buffer error state. */
+   const unsigned word_size = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+   const uint64_t tuple_size =
+      word_size * (1u + !!(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+   if (dstOffset > dst_buffer->vk.size ||
+       tuple_size > dst_buffer->vk.size - dstOffset ||
+       (queryCount > 1 &&
+        stride > (dst_buffer->vk.size - dstOffset - tuple_size) /
+                    (queryCount - 1)))
+      return false;
+
+   const uint64_t dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset);
+   const uint64_t dst_span_size =
+      (uint64_t)(queryCount - 1) * stride + tuple_size;
+   uint64_t dst_end = 0;
+   if (!dst_addr || !dst_span_size ||
+       __builtin_add_overflow(dst_addr, dst_span_size, &dst_end))
+      return false;
+
+   /* Only defer copies whose entire query range is produced by pending
+    * prop_writes in this batch. Fast-path the common trailing match. */
+   const uint32_t pending_props = util_dynarray_num_elements(
+      &p->prop_writes, struct hk_as_pending_prop_write);
+   const struct hk_as_pending_prop_write *props = p->prop_writes.data;
+   if (queryCount == 1 && props[pending_props - 1].pool == pool &&
+       props[pending_props - 1].query == firstQuery) {
+      /* Fast-path matched. */
+   } else {
+      for (uint32_t q = 0; q < queryCount; ++q) {
+         bool found = false;
+         for (uint32_t i = pending_props; i > 0; --i) {
+            if (props[i - 1].pool == pool &&
+                props[i - 1].query == firstQuery + q) {
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            return false;
+      }
+   }
+
+   const struct hk_as_build_va_interval dst_iv = {
+      .start = dst_addr,
+      .end = dst_end,
+      .write = true,
+   };
+   if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1))
+      return false;
+
+   /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
+   const uint32_t pending_qcopies =
+      util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   if (pending_qcopies) {
+      struct hk_as_pending_qcopy *prev =
+         &((struct hk_as_pending_qcopy *)p->qcopies.data)[pending_qcopies - 1];
+      uint64_t expected_offset = 0;
+      if (prev->pool == pool && prev->dst_buffer == dst_buffer &&
+          prev->stride == stride && prev->flags == flags &&
+          prev->first_query + prev->query_count == firstQuery &&
+          !__builtin_mul_overflow((uint64_t)prev->query_count, stride,
+                                  &expected_offset) &&
+          prev->dst_offset + expected_offset == dstOffset) {
+         const uint32_t n_iv = util_dynarray_num_elements(
+            &p->intervals, struct hk_as_build_va_interval);
+         struct hk_as_build_va_interval *last_iv =
+            n_iv ? &((struct hk_as_build_va_interval *)p->intervals.data)[n_iv - 1]
+                 : NULL;
+         if (last_iv && last_iv->write && last_iv->end == dst_addr) {
+            last_iv->end = dst_end;
+         } else {
+            struct hk_as_build_va_interval *slot_iv = util_dynarray_grow(
+               &p->intervals, struct hk_as_build_va_interval, 1);
+            if (!slot_iv)
+               return false;
+            *slot_iv = dst_iv;
+         }
+         prev->query_count += queryCount;
+         prev->dst_end = dst_end;
+         return true;
+      }
+   }
+
+   if (pending_qcopies >= HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   const unsigned saved_qcopies = p->qcopies.size;
+   const unsigned saved_intervals = p->intervals.size;
+   struct hk_as_pending_qcopy *slot =
+      util_dynarray_grow(&p->qcopies, struct hk_as_pending_qcopy, 1);
+   struct hk_as_build_va_interval *slot_iv =
+      util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval, 1);
+   if (!slot || !slot_iv) {
+      p->qcopies.size = saved_qcopies;
+      p->intervals.size = saved_intervals;
+      return false;
+   }
+   *slot = (struct hk_as_pending_qcopy){
+      .pool = pool,
+      .first_query = firstQuery,
+      .query_count = queryCount,
+      .dst_buffer = dst_buffer,
+      .dst_offset = dstOffset,
+      .stride = stride,
+      .flags = flags,
+      .dst_start = dst_addr,
+      .dst_end = dst_end,
+   };
+   *slot_iv = dst_iv;
+   return true;
 }
 
 bool
