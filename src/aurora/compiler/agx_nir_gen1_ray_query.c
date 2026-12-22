@@ -30,6 +30,8 @@ struct gen1_rq_state {
    uint32_t common_flags; /* Bits set by every initializer of this variable. */
    bool uses_candidates;
    bool proceed_observable;
+   bool observes_aabbs; /* The shader can tell if an AABB is a candidate. */
+   bool ignores_aabbs;  /* Drop AABB candidates: skipped or not observed. */
    bool no_candidates;
    bool needs_candidates;
    bool all_inits_eager;
@@ -1022,7 +1024,7 @@ gen1_rq_load_deferred_cand_geo(nir_builder *b, nir_deref_instr *cursor,
    nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, cflags, 11), 7);
    nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
    nir_def *geo_off;
-   if (state->common_flags & SpvRayFlagsSkipAABBsKHRMask) {
+   if (state->ignores_aabbs) {
       geo_off = nir_bcsel(b, paired, nir_imm_int(b, 48), nir_imm_int(b, 12));
    } else {
       nir_def *aabb = nir_ieq_imm(b, leaf_type, 5);
@@ -1045,7 +1047,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
                          nir_cf_list *body2_cf, bool has_body2,
                          const struct gen1_rq_state *state)
 {
-   const bool triangles_only = state->common_flags & SpvRayFlagsSkipAABBsKHRMask;
+   const bool triangles_only = state->ignores_aabbs;
    nir_def *index = nir_load_deref(b, cursor);
    nir_def *control = nir_load_deref(b, ctrl_deref);
    nir_def *count = nir_iand_imm(b, nir_ushr_imm(b, control, 21), 15);
@@ -1058,9 +1060,10 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask);
    nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
    if (triangles_only) {
-      /* All boxes are skipped, so only triangles can pass. Load the triangle
-       * distance (1936) first and reject behind-best / below-tmin candidates
-       * before touching prefix (1920) or barycentrics (1928). */
+      /* The ray skips all boxes or the shader ignores them, so only triangles
+       * can pass. Load the triangle distance (1936) first and reject
+       * behind-best / below-tmin candidates before touching prefix (1920) or
+       * barycentrics (1928). */
       nir_def *offset = nir_iadd(b, nir_imul_imm(b, lane, 200),
                                     nir_imul_imm(b, index, 20));
       nir_def *distance = nir_load_scs_indexed_agx(b, 1, 32, offset, query,
@@ -1090,7 +1093,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       }
       nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, c.flags, 11), 7);
       nir_def *is_box = nir_ieq_imm(b, leaf_type, 5);
-      /* Always reject skipped leaves using the actual type. */
+      /* Hardware queues boxes all the same: reject them by the actual type. */
       nir_if *valid_if = nir_push_if(b, nir_inot(b, is_box));
       nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
       nir_def *packet[4], *opaque, *instance_flags;
@@ -2839,16 +2842,25 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          break;
       }
       case nir_intrinsic_rq_confirm_intersection:
+         state->uses_candidates = true;
+         break;
       case nir_intrinsic_rq_generate_intersection:
          state->uses_candidates = true;
+         state->observes_aabbs = true;
          break;
       case nir_intrinsic_rq_load:
          if (!nir_intrinsic_committed(intr))
             state->uses_candidates = true;
+         if (cf & GEN1_RQ_CAND_OPAQUE)
+            state->observes_aabbs = true;
          break;
       case nir_intrinsic_rq_proceed:
-         if (!agx_nir_rq_proceed_loop_is_empty(intr))
+         if (!agx_nir_rq_proceed_loop_is_empty(intr)) {
             state->proceed_observable = true;
+            if (glsl_type_is_array(state->query->type) ||
+                !agx_nir_rq_proceed_loop_is_triangle_only(intr))
+               state->observes_aabbs = true;
+         }
          break;
       default:
          break;
@@ -2981,6 +2993,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          (state->uses_candidates ||
           (state->proceed_observable && !state->no_candidates));
       state->restart = state->needs_candidates && state->overwritten;
+      state->ignores_aabbs =
+         (state->common_flags & SpvRayFlagsSkipAABBsKHRMask) ||
+         !state->observes_aabbs;
       const bool can_defer_cand = state->needs_candidates && !state->restart &&
          state->exclusive_scs && !(state->cand_fields & GEN1_RQ_CAND_OPAQUE);
       state->defer_cand_node = can_defer_cand &&

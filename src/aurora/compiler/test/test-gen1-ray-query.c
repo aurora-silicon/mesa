@@ -2303,8 +2303,16 @@ check_proceed_loops(nir_function_impl *impl, unsigned proceeds, bool empty,
    CHECK(all_ignore_aabbs == ignores_aabbs);
 }
 
-/* Lower for the candidate layout and count the loads of candidate records. */
-static unsigned
+struct candidate_loads {
+   unsigned records; /* loads of candidate records */
+   unsigned boxes;   /* those that fetch the entry distance of an AABB */
+   unsigned types;   /* checks for an AABB leaf */
+};
+
+/* Lower for the candidate layout and count the loads of candidate records. A
+ * shader that reads no barycentrics only needs the third word of a record for
+ * the entry distance of an AABB. */
+static struct candidate_loads
 lower_and_count_candidate_loads(nir_builder *b)
 {
    const struct agx_gen1_ray_query_layout layout = {
@@ -2315,16 +2323,24 @@ lower_and_count_candidate_loads(nir_builder *b)
    };
    CHECK(agx_nir_lower_gen1_ray_query(b->shader, &layout));
    nir_validate_shader(b->shader, "candidate layout");
-   unsigned loads = 0;
+   struct candidate_loads loads = {0};
    nir_foreach_block(block, b->impl) {
       nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            loads.types += alu->op == nir_op_ieq &&
+                           nir_src_is_const(alu->src[1].src) &&
+                           nir_src_as_uint(alu->src[1].src) == 5;
+         }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         loads += intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
-                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
-                  (nir_intrinsic_base(intr) == 1920 ||
-                   nir_intrinsic_base(intr) == 1936);
+         if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
+             (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH))
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         loads.records += base == 1920 || base == 1936;
+         loads.boxes += base == 1920 && intr->def.num_components >= 3;
       }
    }
    return loads;
@@ -2440,7 +2456,10 @@ rotated_proceed_loop(enum rotated_mode mode)
 
    const bool empty = mode == ROTATED_EMPTY || mode == ROTATED_EMPTY_COMPARE;
    check_proceed_loops(b.impl, 2, empty, empty || mode == ROTATED_TRIANGLE_ONLY);
-   CHECK((lower_and_count_candidate_loads(&b) == 0) == empty);
+   const struct candidate_loads loads = lower_and_count_candidate_loads(&b);
+   CHECK((loads.records == 0) == empty);
+   CHECK((loads.boxes == 0) == (empty || mode == ROTATED_TRIANGLE_ONLY));
+   CHECK((loads.types == 0) == empty);
    ralloc_free(b.shader);
 }
 
@@ -2455,11 +2474,24 @@ enum triangle_loop_mode {
    TRIANGLE_COUNT_ALL_EMPTY_ELSE,
    TRIANGLE_COUNT_AFTER_CHECK,
    TRIANGLE_OTHER_ELEMENT,         /* checks the type of another query */
+   /* The loop ignores AABBs, but something else of the query may not. */
+   TRIANGLE_ARRAY,
+   TRIANGLE_GENERATE,
+   TRIANGLE_AABB_OPAQUE,
+   TRIANGLE_SECOND_PROCEED,
    TRIANGLE_LOOP_MODES,
 };
 
+/* The first loop does nothing for an AABB. */
 static bool
 triangle_loop_expected(enum triangle_loop_mode mode)
+{
+   return mode <= TRIANGLE_EMPTY_ELSE || mode >= TRIANGLE_ARRAY;
+}
+
+/* Nothing does, so a candidate step can drop them unseen. */
+static bool
+triangle_step_expected(enum triangle_loop_mode mode)
 {
    return mode <= TRIANGLE_EMPTY_ELSE;
 }
@@ -2468,7 +2500,8 @@ static nir_builder
 build_triangle_loop(enum triangle_loop_mode mode)
 {
    nir_builder b = make_wave6e_builder("triangle only proceed loop");
-   nir_def *rq = loop_test_query(&b, mode == TRIANGLE_OTHER_ELEMENT
+   const bool array = mode == TRIANGLE_OTHER_ELEMENT || mode == TRIANGLE_ARRAY;
+   nir_def *rq = loop_test_query(&b, array
       ? glsl_array_type(glsl_uint64_t_type(), 2, 0) : glsl_uint64_t_type());
    nir_def *checked = rq;
    if (mode == TRIANGLE_OTHER_ELEMENT) {
@@ -2504,8 +2537,16 @@ build_triangle_loop(enum triangle_loop_mode mode)
    if (mode != TRIANGLE_COUNT_ALL && mode != TRIANGLE_COUNT_ALL_EMPTY_ELSE &&
        mode != TRIANGLE_COUNT_AFTER_CHECK)
       nir_store_var(&b, hits, nir_iadd_imm(&b, nir_load_var(&b, hits), 1), 1);
-   nir_push_if(&b, nir_flt_imm(&b, t, 5.0f));
-   nir_rq_confirm_intersection(&b, rq);
+   nir_def *accept = nir_flt_imm(&b, t, 5.0f);
+   if (mode == TRIANGLE_AABB_OPAQUE) {
+      accept = nir_iand(&b, accept, nir_rq_load(&b, 1, 1, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque));
+   }
+   nir_push_if(&b, accept);
+   if (mode == TRIANGLE_GENERATE)
+      nir_rq_generate_intersection(&b, rq, t);
+   else
+      nir_rq_confirm_intersection(&b, rq);
    nir_pop_if(&b, NULL);
    if (mode == TRIANGLE_CONTINUE_NOT_TRIANGLE) {
       nir_push_if(&b, nir_flt_imm(&b, t, 1.0f));
@@ -2524,6 +2565,8 @@ build_triangle_loop(enum triangle_loop_mode mode)
       nir_push_continue(&b, loop);
    nir_pop_loop(&b, loop);
 
+   if (mode == TRIANGLE_SECOND_PROCEED)
+      loop_test_store(&b, nir_b2i32(&b, nir_rq_proceed(&b, 1, rq)), 1);
    loop_test_store(&b, nir_load_var(&b, hits), 2);
    loop_test_store(&b, nir_rq_load(&b, 1, 32, rq, .committed = true,
       .ray_query_value = nir_ray_query_value_intersection_type), 0);
@@ -2543,7 +2586,15 @@ proceed_loop_shapes(void)
       rotated_proceed_loop(mode);
    for (enum triangle_loop_mode mode = 0; mode < TRIANGLE_LOOP_MODES; ++mode) {
       nir_builder b = build_triangle_loop(mode);
-      check_proceed_loops(b.impl, 1, false, triangle_loop_expected(mode));
+      if (mode == TRIANGLE_SECOND_PROCEED)
+         check_proceed_loops(b.impl, 2, false, false);
+      else
+         check_proceed_loops(b.impl, 1, false, triangle_loop_expected(mode));
+      const struct candidate_loads loads = lower_and_count_candidate_loads(&b);
+      CHECK(loads.records);
+      CHECK((loads.boxes == 0) == triangle_step_expected(mode));
+      /* Hardware queues AABBs whatever the shader does with them. */
+      CHECK(loads.types);
       ralloc_free(b.shader);
    }
 
