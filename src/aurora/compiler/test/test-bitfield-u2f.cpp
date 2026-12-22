@@ -442,9 +442,22 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
          << "chip " << t.chip;
       if (t.chip == AGX_CHIP_G17P) {
          g17p_instrs = part.info.stats.instrs;
-         /* Conversions are slow on AGX3B: bytes 0..2 go through the mantissa,
-          * only byte 3 does not fit into it. */
-         EXPECT_LE(part.info.stats.ic, 1u);
+         /* Conversions are slow on AGX3B, although agx_performance.c does not
+          * model that: bytes 0..2 go through the mantissa, and only byte 3,
+          * which does not fit into it, is converted. */
+         const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+         unsigned conversions = 0;
+         for (size_t off = 0; off < part.info.main_size;) {
+            const char *display = nullptr;
+            signed len = agx3b_instr_length(
+               code + off, part.info.main_size - off, &display);
+            ASSERT_GT(len, 0) << "at offset " << off;
+            if (display && (strncmp(display, "int2flt", 7) == 0 ||
+                            strncmp(display, "normflt", 7) == 0))
+               conversions++;
+            off += (size_t)len;
+         }
+         EXPECT_EQ(conversions, 1u);
       }
       if (t.chip == AGX_CHIP_G17C) {
          g17c_instrs = part.info.stats.instrs;
