@@ -641,6 +641,10 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *y0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 1), rcp_w0), sy, ty);
    nir_def *x1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 0), rcp_w1), sx, tx);
    nir_def *y1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 1), rcp_w1), sy, ty);
+   x0 = libagx_line_stipple_snap(b, x0);
+   y0 = libagx_line_stipple_snap(b, y0);
+   x1 = libagx_line_stipple_snap(b, x1);
+   y1 = libagx_line_stipple_snap(b, y1);
 
    nir_def *wdx = nir_fsub(b, x1, x0);
    nir_def *wdy = nir_fsub(b, y1, y0);

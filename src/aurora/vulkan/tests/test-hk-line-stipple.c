@@ -459,8 +459,18 @@ check_line_record(const char *path, const struct test_line *l, bool wide,
    return false;
 }
 
+/* The line as the hardware sees it: it rounds to 1/256 pixel first. */
+static struct test_line
+snapped(const struct test_line *l)
+{
+   return (struct test_line){
+      rintf(l->x0 * 256.0f) / 256.0f, rintf(l->y0 * 256.0f) / 256.0f,
+      rintf(l->x1 * 256.0f) / 256.0f, rintf(l->y1 * 256.0f) / 256.0f};
+}
+
 #define BATCH               32
 #define IN_FLIPPED_BATCH(i) ((i) / BATCH % 2 == 1)
+#define IN_NUDGED_BATCH(i)  ((i) / BATCH % 4 >= 2)
 
 /* The pattern of a line starts at its first fragment, wherever the line is
  * between pixel centers and edges, in both records. */
@@ -497,6 +507,11 @@ test_line_record_start(void)
       LINE(713.5f, 12.0f, 720.5f, 23.5f);
       LINE(673.75f, 77.75f, 682.5f, 77.75f);
 
+      /* Rounding to 1/256 pixel moves the first of these to a pixel center, and
+       * makes the second exactly diagonal: it is y-major before. */
+      LINE(817.5004f, 331.8646f, 827.5725f, 337.687f);
+      LINE(300.5f, 200.5f, 310.5004f, 210.5012f);
+
       /* Through pixel centers, where even widths have their row edges. */
       LINE(189.0f, 12.5f, 196.5f, 12.5f);
 
@@ -513,8 +528,20 @@ test_line_record_start(void)
       }
 #undef LINE
 
+      /* Move the lines of half of the batches by less than the hardware sees. */
+      static const float nudges[] = {-0.0012f, 0.0004f, 0.0012f, -0.0004f,
+                                     0.0f};
       for (unsigned i = 0; i < count; ++i) {
-         const struct test_line *l = &lines[i];
+         if (!IN_NUDGED_BATCH(i))
+            continue;
+         lines[i].x0 += nudges[i % 5];
+         lines[i].y0 += nudges[(i + 3) % 5];
+         lines[i].x1 += nudges[(i + 1) % 5];
+         lines[i].y1 += nudges[(i + 4) % 5];
+      }
+
+      for (unsigned i = 0; i < count; ++i) {
+         const struct test_line line = snapped(&lines[i]), *l = &line;
          want[i] = wide ? reference_wide_record(l) : reference_record(l);
          corners += wide && want[i].steps && starts_on_corner(l);
          const bool flip = IN_FLIPPED_BATCH(i);
@@ -571,8 +598,10 @@ test_strip_joints(void)
          const float dx = dirs[d][0] * sign, dy = dirs[d][1] * sign;
          const float x0 = x - 4 * dx, y0 = y - 4 * dy;
          const float x1 = x + 5 * dx, y1 = y + 5 * dy;
-         lines[3 * d + 0] = (struct test_line){x0, y0, x, y};
-         lines[3 * d + 1] = (struct test_line){x, y, x1, y1};
+         /* The hardware rounds this away, for both segments alike. */
+         const float jx = x + 0.0012f, jy = y - 0.0012f;
+         lines[3 * d + 0] = (struct test_line){x0, y0, jx, jy};
+         lines[3 * d + 1] = (struct test_line){jx, jy, x1, y1};
          lines[3 * d + 2] = (struct test_line){x0, y0, x1, y1};
       }
       evaluate_line_records(lines, ARRAY_SIZE(lines), wide, false, false, r);

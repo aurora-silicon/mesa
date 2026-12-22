@@ -360,6 +360,17 @@ line_stipple_clip_plane(float a, float b, float *t0, float *t1)
    return *t0 <= *t1;
 }
 
+/* The hardware rounds window coordinates to 1/256 pixel before it picks pixels.
+ * Do the same, or a point that this moves to a pixel center or the outline of a
+ * diamond seems to be next to it. Also used by
+ * agx_nir_mesh_line_stipple_record().
+ */
+float
+libagx_line_stipple_snap(float x)
+{
+   return rint(x * 256.0f) / 256.0f;
+}
+
 /* The column a point is in. On the edge between two rows it is in the row
  * above, whose diamonds have their bottom tips there
  * (line_stipple_in_diamond()). Also used by agx_nir_mesh_line_stipple_record().
@@ -454,10 +465,10 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
    if (!(c0.w > 0.0f) || !(c1.w > 0.0f))
       return (uint2)(0u, 0u);
 
-   float x0 = (c0.x / c0.w) * vp_scale_x + vp_trans_x;
-   float y0 = (c0.y / c0.w) * vp_scale_y + vp_trans_y;
-   float x1 = (c1.x / c1.w) * vp_scale_x + vp_trans_x;
-   float y1 = (c1.y / c1.w) * vp_scale_y + vp_trans_y;
+   float x0 = libagx_line_stipple_snap((c0.x / c0.w) * vp_scale_x + vp_trans_x);
+   float y0 = libagx_line_stipple_snap((c0.y / c0.w) * vp_scale_y + vp_trans_y);
+   float x1 = libagx_line_stipple_snap((c1.x / c1.w) * vp_scale_x + vp_trans_x);
+   float y1 = libagx_line_stipple_snap((c1.y / c1.w) * vp_scale_y + vp_trans_y);
 
    float dx = x1 - x0;
    float dy = y1 - y0;
