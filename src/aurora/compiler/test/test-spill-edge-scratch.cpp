@@ -9,6 +9,11 @@
 #include "util/ralloc.h"
 #include <gtest/gtest.h>
 #include "agx_test.h"
+extern "C" {
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+#include "agx_nir.h"
+}
 
 /*
  * Scratch registers for the memory parallel copies of a spilled program.
@@ -461,7 +466,9 @@ TEST_P(SpillEdgeScratch, RaBudgetCutAlsoRestoresReservedPrefix)
    b->shader->ra_budget_cut = 16;
    EXPECT_TRUE(agx_has_spill_pcopy_prefix(b->shader));
 
-   const unsigned n32 = file_pairs() - 4;
+   const unsigned cut_regs = ROUND_DOWN_TO(
+      ROUND_DOWN_TO(agx_register_file_halves(&key.dev), 8) - 16, 16);
+   const unsigned n32 = (cut_regs - 2 - AGX2_SPILL_PCOPY_PREFIX) / 2;
    b->cursor = agx_after_block(entry);
    agx_index m0 = stored(0x4001);
    std::vector<agx_index> live32;
@@ -492,7 +499,92 @@ TEST_P(SpillEdgeScratch, RaBudgetCutAlsoRestoresReservedPrefix)
 
    agx_compute_liveness(b->shader);
    agx_ra(b->shader);
-   EXPECT_FALSE(b->shader->ra_failed);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_spill(b->shader);
+}
+
+/* End-to-end NIR compilation where 16-bit values occupy every register pair
+ * across a spilling branch edge. The first attempt fails in emit_edge_copies(),
+ * and the force_spill_pcopy_prefix retry compiles cleanly at the full register
+ * budget instead of cascading down to reduced ra_budget_cut budgets. */
+TEST_P(SpillEdgeScratch, CompileNirRetriesWithReservedPrefixOn16BitEdge)
+{
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "AGX3 16-bit edge retry");
+   nb.shader->info.workgroup_size[0] = 64;
+   nb.shader->info.workgroup_size[1] = 1;
+   nb.shader->info.workgroup_size[2] = 1;
+
+   nir_def *in_addr = agx_test_load_preamble(&nb, 1, 64, 0);
+   nir_def *lane64 = nir_u2u64(&nb, nir_load_local_invocation_index(&nb));
+
+   const unsigned full_regs = ROUND_DOWN_TO(agx_register_file_halves(&key.dev), 8);
+   const unsigned cut_regs = ROUND_DOWN_TO(full_regs - 16, 16);
+   const unsigned n16 = full_regs + 4;
+
+   std::vector<nir_def *> vals;
+   vals.reserve(n16);
+   nir_def *base = nir_iadd(&nb, in_addr, nir_imul_imm(&nb, lane64, n16 * 2));
+   for (unsigned i = 0; i < n16; ++i) {
+      nir_def *addr = nir_iadd_imm(&nb, base, i * 2);
+      vals.push_back(nir_load_global(&nb, 1, 16, addr, .align_mul = 2));
+   }
+
+   /* Rotate all n16 16-bit values around a loop backedge so every live half on
+    * the backedge is a non-identity phi operand (none free or savable), forcing
+    * emit_edge_copies() to fail on the first attempt and retry with the
+    * reserved prefix at the full register budget. */
+   nir_block *preheader = nir_cursor_current_block(nb.cursor);
+   nir_loop *loop = nir_push_loop(&nb);
+   nir_block *header = nir_cursor_current_block(nb.cursor);
+
+   std::vector<nir_phi_instr *> phi_instrs;
+   std::vector<nir_def *> phis;
+   phi_instrs.reserve(n16);
+   phis.reserve(n16);
+   for (unsigned i = 0; i < n16; ++i) {
+      nir_phi_instr *phi = nir_phi_instr_create(nb.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 16);
+      nir_phi_instr_add_src(phi, preheader, vals[i]);
+      phi_instrs.push_back(phi);
+      phis.push_back(&phi->def);
+   }
+
+   nir_break_if(&nb, nir_ieq_imm(&nb, phis[0], 0));
+   nir_block *latch = nir_cursor_current_block(nb.cursor);
+   for (unsigned i = 0; i < n16; ++i) {
+      nir_phi_instr_add_src(phi_instrs[i], latch, phis[(i + 1) % n16]);
+      nir_instr_insert(nir_before_block(header), &phi_instrs[i]->instr);
+   }
+   nir_pop_loop(&nb, loop);
+
+   nir_def *acc = nir_imm_intN_t(&nb, 0, 16);
+   for (unsigned i = 0; i < n16; ++i)
+      acc = nir_iadd(&nb, acc, phis[i]);
+
+   nir_def *out_addr = agx_test_load_preamble(&nb, 1, 64, 4);
+   nir_store_global(&nb, acc, out_addr);
+
+   agx_preprocess_nir(nb.shader);
+
+   agx_shader_key compile_key = {};
+   compile_key.dev.encoding = GetParam().encoding;
+   compile_key.dev.chip = GetParam().chip;
+   compile_key.dev.emit_agx3d = GetParam().emit_agx3d;
+   compile_key.has_scratch = true;
+   compile_key.no_preamble = true;
+   compile_key.reserved_preamble = 8;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(nb.shader, &compile_key, &part);
+   ASSERT_TRUE(ok);
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_GT(part.info.scratch_size, 0u);
+   /* Retry keeps the full register file instead of cascading to ra_budget_cut. */
+   EXPECT_GT(part.info.nr_gprs, cut_regs);
+
+   free(part.binary);
+   ralloc_free(nb.shader);
 }
 
 INSTANTIATE_TEST_SUITE_P(AGX3, SpillEdgeScratch, testing::ValuesIn(agx3_isas));
