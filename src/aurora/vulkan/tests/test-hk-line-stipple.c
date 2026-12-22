@@ -459,13 +459,26 @@ check_line_record(const char *path, const struct test_line *l, bool wide,
    return false;
 }
 
-/* The line as the hardware sees it: it rounds to 1/256 pixel first. */
+/* The line as the hardware sees it: it rounds to 1/256 pixel first, and halves
+ * up. */
 static struct test_line
 snapped(const struct test_line *l)
 {
-   return (struct test_line){
-      rintf(l->x0 * 256.0f) / 256.0f, rintf(l->y0 * 256.0f) / 256.0f,
-      rintf(l->x1 * 256.0f) / 256.0f, rintf(l->y1 * 256.0f) / 256.0f};
+   return (struct test_line){floorf(l->x0 * 256.0f + 0.5f) / 256.0f,
+                             floorf(l->y0 * 256.0f + 0.5f) / 256.0f,
+                             floorf(l->x1 * 256.0f + 0.5f) / 256.0f,
+                             floorf(l->y1 * 256.0f + 0.5f) / 256.0f};
+}
+
+/* Whether the major coordinate of an end is 1/512 pixel after the center of a
+ * column. The hardware rounds it away from the center. */
+static bool
+ends_after_center(const struct test_line *l)
+{
+   const bool y_major = fabsf(l->y1 - l->y0) > fabsf(l->x1 - l->x0);
+   const float u0 = y_major ? l->y0 : l->x0, u1 = y_major ? l->y1 : l->x1;
+   const float after = 0.5f + 1.0f / 512.0f;
+   return u0 - floorf(u0) == after || u1 - floorf(u1) == after;
 }
 
 #define BATCH               32
@@ -482,7 +495,8 @@ test_line_record_start(void)
    unsigned failures = 0;
 
    for (int wide = 0; wide <= 1; ++wide) {
-      unsigned count = 0, tips[2] = {0}, outlines[2] = {0}, corners = 0;
+      unsigned count = 0, tips[2] = {0}, outlines[2] = {0}, corners = 0,
+               halves = 0;
 #define LINE(xa, ya, xb, yb)                                                   \
    do {                                                                        \
       assert(count + 4 <= ARRAY_SIZE(lines));                                  \
@@ -528,22 +542,25 @@ test_line_record_start(void)
       }
 #undef LINE
 
-      /* Move the lines of half of the batches by less than the hardware sees. */
-      static const float nudges[] = {-0.0012f, 0.0004f, 0.0012f, -0.0004f,
+      /* Move the lines of half of the batches by less than the hardware sees,
+       * or by exactly half of the distance that it does see. */
+      static const float nudges[] = {-0.0012f, 1.0f / 512.0f,  0.0004f,
+                                     0.0012f,  -1.0f / 512.0f, -0.0004f,
                                      0.0f};
       for (unsigned i = 0; i < count; ++i) {
          if (!IN_NUDGED_BATCH(i))
             continue;
-         lines[i].x0 += nudges[i % 5];
-         lines[i].y0 += nudges[(i + 3) % 5];
-         lines[i].x1 += nudges[(i + 1) % 5];
-         lines[i].y1 += nudges[(i + 4) % 5];
+         lines[i].x0 += nudges[i % 7];
+         lines[i].y0 += nudges[(i + 3) % 7];
+         lines[i].x1 += nudges[(i + 1) % 7];
+         lines[i].y1 += nudges[(i + 4) % 7];
       }
 
       for (unsigned i = 0; i < count; ++i) {
          const struct test_line line = snapped(&lines[i]), *l = &line;
          want[i] = wide ? reference_wide_record(l) : reference_record(l);
          corners += wide && want[i].steps && starts_on_corner(l);
+         halves += want[i].steps && ends_after_center(&lines[i]);
          const bool flip = IN_FLIPPED_BATCH(i);
          tips[flip] += want[i].steps && want[i].y_major && l->y1 > l->y0 &&
                        on_lower_outline(l->x0, l->y0, true);
@@ -552,11 +569,13 @@ test_line_record_start(void)
                               on_lower_outline(l->x1, l->y1, false));
       }
       /* Lines that go down from a bottom tip, lines with an end on the lower
-       * edges of a diamond, both in both viewports, and wide lines that must
-       * not start where one of width 1 does. */
+       * edges of a diamond, both in both viewports, wide lines that must not
+       * start where one of width 1 does, and lines with an end that must not be
+       * rounded onto the center of a column. */
       assert(MIN2(tips[0], tips[1]) >= 10);
       assert(MIN2(outlines[0], outlines[1]) >= 100);
       assert(!wide || corners >= 40);
+      assert(halves >= 40);
 
       /* Every other batch of lines gets a flipped viewport. */
       for (int mesh = 1; mesh >= 0; --mesh) {

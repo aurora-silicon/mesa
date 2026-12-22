@@ -360,15 +360,15 @@ line_stipple_clip_plane(float a, float b, float *t0, float *t1)
    return *t0 <= *t1;
 }
 
-/* The hardware rounds window coordinates to 1/256 pixel before it picks pixels.
- * Do the same, or a point that this moves to a pixel center or the outline of a
- * diamond seems to be next to it. Also used by
+/* The hardware rounds window coordinates to 1/256 pixel, and halves up, before
+ * it picks pixels. Do the same, or a point that this moves to a pixel center or
+ * the outline of a diamond seems to be next to it. Also used by
  * agx_nir_mesh_line_stipple_record().
  */
 float
 libagx_line_stipple_snap(float x)
 {
-   return rint(x * 256.0f) / 256.0f;
+   return floor(x * 256.0f + 0.5f) / 256.0f;
 }
 
 /* The column a point is in. On the edge between two rows it is in the row
