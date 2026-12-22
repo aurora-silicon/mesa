@@ -2280,11 +2280,36 @@ sm_cf_list_has_escaping_jump(struct exec_list *cf_list, bool in_loop)
    return false;
 }
 
+/* A mesh workgroup smaller than its native output batch is padded with lanes
+ * that skip the API body but must still pass its execution barriers, so
+ * agx_nir_lower_m5_mesh() only takes barriers at the top level of main. */
+static bool
+sm_has_toplevel_execution_barrier(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_barrier &&
+             nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool
 sm_outline_single_region(nir_shader *nir, nir_function_impl *impl,
                          struct exec_list *cf_list, bool is_subregion)
 {
    if (is_subregion && sm_cf_list_has_escaping_jump(cf_list, false))
+      return false;
+
+   if (!is_subregion && nir->info.stage == MESA_SHADER_MESH &&
+       sm_has_toplevel_execution_barrier(cf_list))
       return false;
 
    struct sm_fp64_counts counts = sm_count_cf_list_ops(cf_list);

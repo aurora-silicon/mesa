@@ -7,6 +7,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/os_time.h"
@@ -1440,6 +1441,44 @@ test_outline_midstate_deref(const nir_shader *lib)
    ralloc_free(b.shader);
 }
 
+/* The M5 mesh lowering reads the shape of the API body, so a mesh shader with
+ * enough FP64 math to outline must still lower: an empty point mesh (what
+ * dEQP-VK.subgroups.*.mesh.*double* draws), and a small workgroup with a
+ * function-level barrier. */
+static void
+test_outline_m5_mesh(const nir_shader *lib, bool barrier)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "outline_m5_mesh");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type =
+      barrier ? MESA_PRIM_TRIANGLES : MESA_PRIM_POINTS;
+   b.shader->info.mesh.max_vertices_out = barrier ? 3 : 1;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.io_lowered = true;
+
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 0; i < 6; ++i) {
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64,
+                                          nir_iadd_imm(&b, base, 8 * (i + 1))));
+      if (barrier && i == 2)
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+   }
+   nir_store_global(&b, x, nir_iadd_imm(&b, base, 64), .write_mask = 1);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   nir_validate_shader(b.shader, "outline_m5_mesh");
+   if (!barrier)
+      CHECK(agx_nir_m5_canonicalize_empty_mesh(b.shader));
+   CHECK(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
+   nir_validate_shader(b.shader, "outline_m5_mesh lowered");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1468,6 +1507,8 @@ main(void)
    test_outline_nested_border_sampler_and_handle_addr(lib);
    test_outline_fragment_barycentric_handles(lib, targets, ARRAY_SIZE(targets));
    test_outline_midstate_deref(lib);
+   test_outline_m5_mesh(lib, false);
+   test_outline_m5_mesh(lib, true);
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);
