@@ -21984,6 +21984,10 @@ struct agx_pack_gate {
    bool allow_same_occ_lower_gprs;
    bool allow_same_occ_tie_spills;
    bool rejected;
+
+   /* The trial would have been dropped with the program just rejected, so do
+    * not look for another one by cutting the register budget. */
+   bool final_reject;
 };
 
 static inline bool
@@ -22160,6 +22164,38 @@ fail:
    if (bmap != stack_bmap)
       free(bmap);
    return NULL;
+}
+
+/* Gate for a trial that is only kept when it fits a higher occupancy tier than
+ * cur without spilling. Packing can add registers to a program but never takes
+ * them away, except from end-of-tile programs it replaces whole, and those are
+ * in the top tier already. So a trial that fails here would fail afterwards. */
+static struct agx_pack_gate
+agx_tier_lift_gate(const struct agx_shader_info *cur)
+{
+   const unsigned threads =
+      agx_occupancy_for_register_count(cur->nr_gprs).max_threads;
+
+   return (struct agx_pack_gate){
+      .max_gprs = agx_max_registers_for_occupancy(threads + 1),
+      .require_zero_spills = true,
+      .final_reject = true,
+   };
+}
+
+/* Gate for a trial that is only kept when it lifts the occupancy tier, or
+ * keeps the tier and drops spill operations. */
+static struct agx_pack_gate
+agx_tier_or_spill_gate(const struct agx_shader_info *cur)
+{
+   return (struct agx_pack_gate){
+      .cur_gprs = cur->nr_gprs,
+      .cur_threads = agx_occupancy_for_register_count(cur->nr_gprs).max_threads,
+      .cur_spills = cur->stats.spills,
+      .cur_fills = cur->stats.fills,
+      .require_occ_or_spill_win = true,
+      .final_reject = true,
+   };
 }
 
 static bool
@@ -23024,6 +23060,10 @@ after_pre_ilp:
             return true;
          }
          util_dynarray_fini(&trial);
+         if (pack_gate && pack_gate->rejected && pack_gate->final_reject) {
+            ralloc_free(ctx);
+            return false;
+         }
          char *buf = agx_refusal_buffer(false);
          if (buf)
             memcpy(buf, refusal, strlen(refusal) + 1);
@@ -29145,12 +29185,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_pack_gate gate =
+            is_cap_trial ? agx_tier_lift_gate(out) : agx_tier_or_spill_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             selected_budget, opt_select_shifted_half, &shifted,
             trial_remat_cap, false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0,
-            &trial_max_dist, NULL, &snap, NULL);
+            &trial_max_dist, NULL, &snap, &gate);
          bool take_trial = false;
          if (ok) {
             const unsigned trial_threads =
@@ -29262,11 +29304,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_pack_gate gate = agx_tier_lift_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
-            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, NULL);
+            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, &gate);
          bool take_trial = false;
          if (ok && trial_max_dist > 0) {
             const unsigned trial_threads =
@@ -29351,11 +29394,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_pack_gate gate = agx_tier_or_spill_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
-            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, NULL);
+            cap, 0, 0, 0, &trial_max_dist, NULL, &snap, &gate);
          if (ok && agx3c_fs_spill_ra_hoist_better(out, &info, trial_max_dist)) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -29438,6 +29482,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             .require_occ_or_spill_win = true,
             .allow_same_occ_lower_gprs = agx3b_main,
          };
+         unhoist_gate_ptr = &unhoist_gate;
+      } else if (compiled && (check_m5_fs_hoist || check_agx3b_cliff_hoist)) {
+         unhoist_gate = agx_tier_lift_gate(out);
          unhoist_gate_ptr = &unhoist_gate;
       }
       ok = ok && agx_compile_function_nir_ex(
@@ -29585,11 +29632,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool shifted = false;
          unsigned trial_max_dist = 0;
          struct agx_compile_attempt candidate;
+         struct agx_pack_gate gate =
+            capped ? agx_tier_lift_gate(out) : agx_tier_or_spill_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, target, split, AGX_M5_SAMPLE_SCHED_DEFAULT, w,
-            cap, 0, 0, 0, &trial_max_dist, &candidate, &snap, NULL);
+            cap, 0, 0, 0, &trial_max_dist, &candidate, &snap,
+            split ? NULL : &gate);
          bool take_trial = false;
          if (ok) {
             const unsigned trial_threads =
@@ -30260,17 +30310,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned trial_hoist_dist = 0;
          struct agx_pack_gate remat_gate = {0};
          struct agx_pack_gate *remat_gate_ptr = NULL;
-         if (!m5_rt_fixed_frame && !trials[i].cliff_rescue &&
-             !trials[i].gfx_split_remat) {
-            if (target != 0 && !m5_fragment) {
+         if (!m5_rt_fixed_frame) {
+            if (target != 0) {
                remat_gate = (struct agx_pack_gate){
                   .cur_gprs = out->nr_gprs,
                   .cur_threads = threads,
                   .max_gprs = target,
                   .require_zero_spills = true,
+                  .final_reject = m5_fragment || trials[i].cliff_rescue ||
+                                  trials[i].gfx_split_remat,
                };
                remat_gate_ptr = &remat_gate;
-            } else if (target == 0) {
+            } else if (!trials[i].cliff_rescue && !trials[i].gfx_split_remat) {
                remat_gate = (struct agx_pack_gate){
                   .cur_gprs = out->nr_gprs,
                   .cur_threads = threads,
@@ -30562,12 +30613,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         struct agx_pack_gate gate = agx_tier_lift_gate(out);
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             selected_budget, opt_select_shifted_half, &shifted, trial_remat_cap,
             false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
-            NULL, &snap, NULL);
+            NULL, &snap, &gate);
          if (ok && agx_fs_occ_trial_better(out, &info, m5_main)) {
             util_dynarray_fini(binary);
             *binary = trial;
