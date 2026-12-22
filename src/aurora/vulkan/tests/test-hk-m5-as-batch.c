@@ -1170,9 +1170,20 @@ test_postbuild_query_hazards(void)
    hk_CmdPipelineBarrier2(cb, &as_write_dep);
    assert(g_batch_count == 6 && f.cmd.as_build_pending.had_kept_barrier);
 
+   /* The new build ends the batch from inside the driver, a call that only
+    * some linkers wrap: run the real flush. It repeats the kept barrier once,
+    * after the batch. */
+   const uint32_t bars = g_emitted_bar_count;
+   g_flush_passthrough = true;
    hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b0, &range_ptr);
+   g_flush_passthrough = false;
    assert(g_batch_count == 7 && g_batches[6].info_count == 1);
-   assert(g_batches[6].had_kept_barrier && !g_batches[6].has_pre_barrier);
+   assert(g_emitted_bar_count == bars + 1);
+   assert(strcmp(g_events + g_event_count - 2, "ID") == 0);
+   assert(g_emitted_bars[bars].srcStageMask == as_write_bar.srcStageMask);
+   assert(g_emitted_bars[bars].srcAccessMask == as_write_bar.srcAccessMask);
+   assert(g_emitted_bars[bars].dstStageMask == as_write_bar.dstStageMask);
+   assert(g_emitted_bars[bars].dstAccessMask == as_write_bar.dstAccessMask);
    hk_CmdCopyQueryPoolResults(
       cb, hk_query_pool_to_handle(&ts_qp), 0, 1,
       hk_buffer_to_handle(&dst_buf), 0, 8,
@@ -1901,7 +1912,7 @@ test_uav_barrier_coalesce(bool gen1)
    bar.srcStageMask = bar.dstStageMask = build_stage | rt_stage;
    bar.srcAccessMask = bar.dstAccessMask = as_rw;
    for (unsigned hazard = 0; hazard < 3; ++hazard) {
-      const uint32_t base = g_batch_count;
+      const uint32_t base = g_batch_count, bars = g_emitted_bar_count;
       VkAccelerationStructureGeometryKHR geom = tri[1];
       VkAccelerationStructureBuildGeometryInfoKHR second = build[1];
       second.pGeometries = &geom;
@@ -1914,11 +1925,19 @@ test_uav_barrier_coalesce(bool gen1)
             tri[0].geometry.triangles.vertexData.deviceAddress;
       hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[0], &range_ptr);
       hk_CmdPipelineBarrier2(cb, &dep);
-      assert(g_batch_count == base);
+      assert(g_batch_count == base && g_emitted_bar_count == bars);
+      /* The real flush, as above: the barrier lands between the builds. */
+      g_flush_passthrough = true;
       hk_CmdBuildAccelerationStructuresKHR(cb, 1, &second, &range_ptr);
+      g_flush_passthrough = false;
       assert(g_batch_count == base + 1);
       assert(g_batches[base].info_count == 1);
-      assert(g_batches[base].had_kept_barrier);
+      assert(g_emitted_bar_count == bars + 1);
+      assert(strcmp(g_events + g_event_count - 2, "ID") == 0);
+      assert(g_emitted_bars[bars].srcStageMask == bar.srcStageMask);
+      assert(g_emitted_bars[bars].srcAccessMask == bar.srcAccessMask);
+      assert(g_emitted_bars[bars].dstStageMask == bar.dstStageMask);
+      assert(g_emitted_bars[bars].dstAccessMask == bar.dstAccessMask);
       hk_CmdPipelineBarrier2(cb, &drain_dep);
       assert(g_batch_count == base + 2);
    }
