@@ -2709,6 +2709,24 @@ hk_nir_compact_bits_8(nir_builder *b, nir_def *v)
    return nir_iand_imm(b, nir_ior(b, v, nir_ushr_imm(b, v, 2)), 0x0f);
 }
 
+static nir_def *
+hk_nir_mip_unorm8_2x2(nir_builder *b, nir_def *const texels[4], unsigned c)
+{
+   nir_def *sum = nir_iadd(
+      b,
+      nir_iadd(b, nir_channel(b, texels[0], c),
+               nir_channel(b, texels[1], c)),
+      nir_iadd(b, nir_channel(b, texels[2], c),
+               nir_channel(b, texels[3], c)));
+   /* Bit-exact match for the general fixed4 ties-toward-128 rounding
+    * when all four weights are 16384 (sum in 0..1020):
+    *   sum <= 511 -> (sum + 2) >> 2 (0.5 ties round up toward 128)
+    *   sum >= 512 -> (sum + 1) >> 2 (0.5 ties round down toward 128) */
+   return nir_ushr_imm(
+      b, nir_isub(b, nir_iadd_imm(b, sum, 2), nir_ushr_imm(b, sum, 9)),
+      2);
+}
+
 /* One destination texel at (x, y), packed as four 8-bit channels (u32) or
  * four IEEE-754 binary16 channels (uvec2) when key->fp16 is set. */
 static nir_def *
@@ -2822,19 +2840,7 @@ hk_g17p_mip_texel(nir_builder *b, const struct hk_g17p_mip_key *key,
    for (unsigned c = 0; c < 4; ++c) {
       nir_def *out;
       if (key->exact_2x2) {
-         nir_def *sum = nir_iadd(
-            b,
-            nir_iadd(b, nir_channel(b, texels[0], c),
-                     nir_channel(b, texels[1], c)),
-            nir_iadd(b, nir_channel(b, texels[2], c),
-                     nir_channel(b, texels[3], c)));
-         /* Bit-exact match for the general fixed4 ties-toward-128 rounding
-          * when all four weights are 16384 (sum in 0..1020):
-          *   sum <= 511 -> (sum + 2) >> 2 (0.5 ties round up toward 128)
-          *   sum >= 512 -> (sum + 1) >> 2 (0.5 ties round down toward 128) */
-         out = nir_ushr_imm(
-            b, nir_isub(b, nir_iadd_imm(b, sum, 2), nir_ushr_imm(b, sum, 9)),
-            2);
+         out = hk_nir_mip_unorm8_2x2(b, texels, c);
       } else {
          nir_def *value = NULL;
          for (unsigned i = 0; i < 4; ++i) {
