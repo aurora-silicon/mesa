@@ -361,6 +361,11 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * on M5. */
    if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RAY_QUERY)
       f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   /* GEN1 ray queries whose scratch the kernel sizes from the program lists
+    * (hk_gen1_rq_resources()): render stages carry it in their version-2
+    * entries (agx_aurora_v2_program_rays()), and queues reserve none. */
+   if (info.feat_compat & DRM_AURORA_FEAT_RAY_QUERY_RESOURCES)
+      f |= DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES;
    if (info.feat_compat & DRM_AURORA_FEAT_IDLE_VM_RECLAIM)
       f |= DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
    if (info.feat_compat & DRM_AURORA_FEAT_ZLS_DEPTH_ONLY)
@@ -1066,6 +1071,56 @@ agx_aurora_v2_render_ray(const struct agx_aurora_v2_state *st,
    return agx_aurora_v2_ray_sub(st, DRM_AURORA_FEAT_RENDER_RAY_QUERY, sub, 2);
 }
 
+/* The ray-query state of a version-2 program list, by stage. A render has one
+ * scratch layout and one table binding per stage however many of its programs
+ * trace rays, so drm/aurora takes them as DRM_AURORA_SUB_RAY_QUERY beside the
+ * list, not in its entries. Returns the errno stock refuses the list with, or
+ * 0: EOPNOTSUPP where the kernel takes no such state, EINVAL for an entry whose
+ * flag and state disagree or that contradicts another of its stage. The kernel
+ * checks the values themselves. */
+static int
+agx_aurora_v2_program_rays(const struct agx_aurora_v2_state *st,
+                           const uint8_t *progs, uint32_t count,
+                           struct drm_aurora_ray_query rq[2])
+{
+   static const struct drm_aurora_ray_query zero;
+   const bool supported =
+      st->info.feat_compat & DRM_AURORA_FEAT_RAY_QUERY_RESOURCES;
+   int err = 0;
+
+   memset(rq, 0, 2 * sizeof(rq[0]));
+   for (uint32_t i = 0; i < count; i++) {
+      struct drm_asahi_render_program_v2 in;
+      memcpy(&in, progs + (size_t)i * sizeof(in), sizeof(in));
+      const struct drm_aurora_ray_query stage = {
+         .scs_layout = in.scs_layout,
+         .auxiliary = in.auxiliary_allocation,
+         .intersection_pool = in.intersection_pool,
+         .intersection_pool_bytes = in.intersection_pool_bytes,
+         .intersection_first = in.intersection_first,
+         .intersection_count = in.intersection_count,
+         .intersection_default_program = in.intersection_default_program,
+         .intersection_default_control = in.intersection_default_control,
+      };
+      const bool scs = in.usage_flags & DRM_ASAHI_RENDER_PROGRAM_SCS;
+      const bool state = memcmp(&stage, &zero, sizeof(zero)) != 0;
+      if ((scs || state) && !supported)
+         return EOPNOTSUPP;
+      if (in.reserved || scs != state || scs != (in.scs_layout != 0) ||
+          (scs && in.legacy.stage > 1)) {
+         err = EINVAL;
+         continue;
+      }
+      if (!scs)
+         continue;
+      struct drm_aurora_ray_query *out = &rq[in.legacy.stage];
+      if (out->scs_layout && memcmp(out, &stage, sizeof(stage)))
+         err = EINVAL;
+      *out = stage;
+   }
+   return err;
+}
+
 bool
 agx_aurora_v2_compute_ray_query(const struct agx_device *dev)
 {
@@ -1385,6 +1440,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *rres_progs = NULL;
    uint32_t rres_count = 0;
    bool rres_v2 = false;
+   /* The list's ray-query stages, which each packet carries beside it. */
+   struct drm_aurora_ray_query rres_rq[2] = {0};
    /* Fragment ranges order renders across pairs. Compute ranges populate
     * the MCache write table. Each list persists until replaced or cleared
     * and is sent only on packets of its own type. */
@@ -1430,6 +1487,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          rres_progs = hdr.size ? ptr : NULL;
          rres_count = hdr.size / sizeof(struct drm_asahi_render_program);
          rres_v2 = false;
+         memset(rres_rq, 0, sizeof(rres_rq));
       } else if (hdr.cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES_V2) {
          if (hdr.size % sizeof(struct drm_asahi_render_program_v2) ||
              (hdr.size && !(st->info.feat_compat &
@@ -1438,24 +1496,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             ret = -1;
             break;
          }
-         /* Render program entries cannot carry ray state. An entry with
-          * render-stage scratch or intersection tables is refused with
-          * EOPNOTSUPP, one with its reserved word set with EINVAL. */
          const uint32_t n = hdr.size / sizeof(struct drm_asahi_render_program_v2);
-         bool scs = false, reserved = false;
-         for (uint32_t i = 0; i < n; i++) {
-            struct drm_asahi_render_program_v2 in;
-            memcpy(&in, ptr + (size_t)i * sizeof(in), sizeof(in));
-            scs |= (in.usage_flags & DRM_ASAHI_RENDER_PROGRAM_SCS) ||
-                   in.scs_layout || in.auxiliary_allocation ||
-                   in.intersection_pool || in.intersection_pool_bytes ||
-                   in.intersection_first || in.intersection_count ||
-                   in.intersection_default_program ||
-                   in.intersection_default_control;
-            reserved |= in.reserved != 0;
-         }
-         if (scs || reserved) {
-            errno = scs ? EOPNOTSUPP : EINVAL;
+         const int err = agx_aurora_v2_program_rays(st, ptr, n, rres_rq);
+         if (err) {
+            errno = err;
             ret = -1;
             break;
          }
@@ -1737,8 +1781,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          total_sz += fatt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
-         const ssize_t rq_sz =
-            agx_aurora_v2_render_ray(st, ptr, hdr.size, &rq_sub);
+         ssize_t rq_sz = agx_aurora_v2_render_ray(st, ptr, hdr.size, &rq_sub);
+         if (!rq_sz) {
+            memcpy(rq_sub.rq, rres_rq, sizeof(rres_rq));
+            rq_sz = agx_aurora_v2_ray_sub(
+               st, DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, &rq_sub, 2);
+         } else if (rq_sz > 0 &&
+                    (rres_rq[0].scs_layout || rres_rq[1].scs_layout)) {
+            /* One stage state per render: the command's or its list's. */
+            errno = EINVAL;
+            rq_sz = -1;
+         }
          if (rq_sz < 0) {
             ret = -1;
             break;
@@ -1771,9 +1824,13 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             agx_aurora_v2_ring_write(q, &rres_sub, sizeof(rres_sub));
             if (rres_v2) {
                const size_t stride = sizeof(struct drm_asahi_render_program_v2);
-               for (uint32_t i = 0; i < rres_count; i++)
-                  agx_aurora_v2_ring_write(q, rres_progs + i * stride,
-                                           sizeof(struct drm_aurora_render_program_v2));
+               for (uint32_t i = 0; i < rres_count; i++) {
+                  struct drm_aurora_render_program_v2 prog;
+                  memcpy(&prog, rres_progs + i * stride, sizeof(prog));
+                  /* rq_sub carries what the flag announces. */
+                  prog.usage_flags &= ~DRM_ASAHI_RENDER_PROGRAM_SCS;
+                  agx_aurora_v2_ring_write(q, &prog, sizeof(prog));
+               }
             } else {
                agx_aurora_v2_ring_write(q, rres_progs, rres_sz - sizeof(rres_sub));
             }
