@@ -1024,9 +1024,10 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
       return;
 
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
-   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+   /* Older G18G and Classic kernels reject bit 0 even on eligible passes.
+    * G17 kernels support it without a feature flag. */
+   if ((agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC ||
+        agx_chip_is_agx3d(dev->chip)) &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
