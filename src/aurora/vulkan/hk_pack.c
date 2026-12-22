@@ -334,6 +334,15 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
       }
    }
 
+   /* Leave unpatched recordings with many alias patch sites unpacked so
+    * packing does not trade one saved command for dozens of memory-wide
+    * flushes. Once patched, its barriers are already strong so skip the cap. */
+   if (cs->alias_sites > HK_PACK_MAX_UNPATCHED_ALIAS_SITES) {
+      const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+      if (!owner || !p_atomic_read(&owner->alias_patched))
+         return NULL;
+   }
+
    /* Last, since it reads the recording's patch sites. Compute pair fusion can
     * replace a whole dispatch and its trailing barrier without copying either.
     * The emission path checks again if fusion does not take place. */

@@ -66,6 +66,16 @@ struct hk_sync_queue;
 #define HK_PACK_OBS_BACKOFF_NS (UINT64_C(150) * 1000000)
 #define HK_PACK_OBS_SLOTS 8u
 #define HK_PACK_CDM_TERMINATE_MAX 8u
+/* Cap unpatched alias patch sites per command buffer admitted to submit
+ * packing. Packing upgrades each ordering-only barrier in the packet copy to
+ * a memory-wide cache flush while saving at most one GPU command per command
+ * buffer. Measured on M3 Pro with VK_KHR_external_memory_fd enabled, packing
+ * wins through 8-12 sites/CB (chain242 -87.9%, multi-tail -66.4%, multi 40x7
+ * -44.2% warm, 32x8 -35.5%, 20x12 -12.4%) and flips to a regression at 16+
+ * sites/CB (16x16 +7.8%, 8x32 +15.3%, 4x64 +17.4%, 2x128 +11.1%). Once the
+ * recording has already been patched (alias_patched != 0), its barriers are
+ * already memory-scoped and this cap no longer applies. */
+#define HK_PACK_MAX_UNPATCHED_ALIAS_SITES 8u
 
 struct hk_pack_obs_entry {
    uint64_t hash;

@@ -36,7 +36,7 @@
 #define VK(x) CHECK((x) == VK_SUCCESS)
 
 #define LANES       1024u
-#define SLOTS       256u
+#define SLOTS 264u
 #define MAX_CBS     242u
 #define MAX_PACKETS 8u
 
@@ -415,6 +415,35 @@ check_alias_before_submit(const struct shape *s)
    vk.FreeCommandBuffers(dev, pool, s->cbs, cbs);
 }
 
+/* A recording with many unpatched alias sites stays unpacked until an alias
+ * patches it; once patched, its barriers are already strong so packing runs. */
+static void
+check_unpatched_site_cap(const struct shape *s)
+{
+   VkCommandBuffer cbs[MAX_CBS];
+   record(s, cbs);
+   const unsigned sites = count_sites(s, cbs, false);
+   CHECK(sites > s->cbs * HK_PACK_MAX_UNPATCHED_ALIAS_SITES);
+
+   submit(s, cbs);
+   CHECK(packet_count == 0);
+   CHECK(count_sites(s, cbs, false) == sites);
+
+   hk_device_alias_get(hk, 1, HK_ALIAS_CAUSE_SPARSE);
+   CHECK(count_sites(s, cbs, true) == sites);
+   submit(s, cbs);
+   struct packet during = take_packet();
+   check_packet(s, cbs, &during, true);
+
+   hk_device_alias_put(hk, 1);
+   submit(s, cbs);
+   struct packet after = take_packet();
+   CHECK(same_packet(&during, &after));
+   free(during.words);
+   free(after.words);
+   vk.FreeCommandBuffers(dev, pool, s->cbs, cbs);
+}
+
 static void
 run(VkPhysicalDevice pdev, enum rule rule)
 {
@@ -558,6 +587,27 @@ run(VkPhysicalDevice pdev, enum rule rule)
          hk_device_alias_put(hk, 1);
       } else {
          check_static(&shapes[i], rule == RULE_DEVICE);
+      }
+      printf("ok   %s\n", name);
+      context = "cleanup";
+   }
+
+   {
+      static const struct shape dense = {"2x128", 2, 128, false};
+      char name[64];
+      snprintf(name, sizeof(name), "%s, %s",
+               rule == RULE_NONE ? "no alias"
+               : rule == RULE_RESOURCE ? "per resource" : "per device",
+               dense.name);
+      context = name;
+      drop_packets();
+      if (rule == RULE_RESOURCE) {
+         check_unpatched_site_cap(&dense);
+         hk_device_alias_get(hk, 1, HK_ALIAS_CAUSE_SPARSE);
+         check_static(&dense, true);
+         hk_device_alias_put(hk, 1);
+      } else {
+         check_static(&dense, rule == RULE_DEVICE);
       }
       printf("ok   %s\n", name);
       context = "cleanup";

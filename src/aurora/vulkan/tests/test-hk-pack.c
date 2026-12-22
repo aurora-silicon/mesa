@@ -241,6 +241,26 @@ test_alias_stream_copy(void)
      !hk_pack_stream_copy_eligible(pre));
    pre->stream_linked = false;
 
+   /* Unpatched streams past HK_PACK_MAX_UNPATCHED_ALIAS_SITES stay unpacked;
+    * once patched, the cap is skipped. */
+   struct hk_cmd_buffer *cap_owner = new_cmd();
+   struct hk_cmd_buffer *cap_cb = plain(HK_PACK_MAX_UNPATCHED_ALIAS_SITES + 2);
+   struct hk_cs *cap_cs = first_cs(cap_cb);
+   cap_cs->cmd = cap_cb;
+   cap_cs->stream_owner = cap_owner;
+   for (unsigned i = 0; i < HK_PACK_MAX_UNPATCHED_ALIAS_SITES; ++i)
+      note_site(cap_owner, cap_cs, i * 4, ORDER_WORD);
+   T("unpatched stream at the alias-site cap still packs",
+     member(cap_cb, false) == cap_cs);
+   note_site(cap_owner, cap_cs, HK_PACK_MAX_UNPATCHED_ALIAS_SITES * 4,
+             ORDER_WORD);
+   T("unpatched stream above the alias-site cap stays unpacked",
+     hk_pack_stream_copy_eligible(cap_cs) && !member(cap_cb, false));
+   p_atomic_set(&cap_owner->alias_patched, 1);
+   T("patched stream above the alias-site cap packs again",
+     member(cap_cb, false) == cap_cs);
+   util_dynarray_fini(&cap_owner->alias_sites);
+
    util_dynarray_fini(&owner->alias_sites);
 }
 
