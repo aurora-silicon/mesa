@@ -2,6 +2,7 @@
 #include "agx_nir.h"
 #include "agx_nir_ray_query.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
@@ -2578,8 +2579,10 @@ gen1_rq_load_as_header(nir_builder *b,
    nir_def *lo = nir_channels(b, b0, 0x7);
    nir_def *hi = nir_vec3(b, nir_channel(b, b0, 3),
                           nir_channel(b, b1, 0), nir_channel(b, b1, 1));
-   nir_def *valid_bounds = nir_iand(b, nir_ball_fequal3(b, lo, lo),
-                                       nir_ball_fequal3(b, hi, hi));
+   /* An empty structure has NaN bounds. nir_fisnan() preserves NaN, where
+    * nir_opt_algebraic folds a plain self-comparison to a constant. */
+   nir_def *valid_bounds = nir_inot(b, nir_ior(b,
+      nir_bany(b, nir_fisnan(b, lo)), nir_bany(b, nir_fisnan(b, hi))));
    if (stable_as_selector)
       valid_bounds = nir_iand(b, valid_bounds,
                               nir_ine_imm(b, selector, 0));
