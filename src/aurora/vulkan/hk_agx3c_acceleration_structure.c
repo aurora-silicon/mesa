@@ -3318,13 +3318,34 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
                                 VkPipelineStageFlags2 dst_stage,
                                 VkAccessFlags2 dst_access)
 {
-   (void)src_access;
    const VkPipelineStageFlags2 as_stages =
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    const VkPipelineStageFlags2 copy_stages =
       VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
+
+   /* A D3D12 UAV barrier between two builds. vkd3d-proton records one on an
+    * acceleration structure as AS_BUILD | RAY_TRACING with AS reads and writes
+    * on both sides, and a global one on a compute queue adds COMPUTE and
+    * shader reads and writes. The later build joins the batch only if none of
+    * its memory conflicts with the pending builds
+    * (hk_m5_as_build_pending_try_queue()), and the flush records the
+    * dependency on both sides of the batch, so work before and after it stays
+    * ordered. Graphics stages drain: recorded in front of the batch, they
+    * would make its first builds wait for a render they do not depend on. */
+   const VkPipelineStageFlags2 uav_stages =
+      as_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   const VkAccessFlags2 uav_access =
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   if ((dst_stage & as_stages) && !((src_stage | dst_stage) & ~uav_stages) &&
+       !((src_access | dst_access) & ~uav_access))
+      return true;
 
    if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
       return false;

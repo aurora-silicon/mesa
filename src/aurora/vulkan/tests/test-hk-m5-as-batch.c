@@ -1151,8 +1151,9 @@ test_postbuild_query_hazards(void)
    hk_CmdPipelineBarrier2(cb, &copy_access_dep);
    assert(g_batch_count == 6);
 
-   /* 8. AS_BUILD -> AS_BUILD with AS_WRITE dstAccess must drain, and non-AS
-    *    CopyQueryPoolResults (TIMESTAMP) must drain. */
+   /* 8. AS_BUILD -> AS_BUILD with AS_WRITE dstAccess keeps the batch, but a
+    *    rebuild of the same AS must drain, and so must a non-AS
+    *    CopyQueryPoolResults (TIMESTAMP). */
    hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b0, &range_ptr);
    const VkMemoryBarrier2 as_write_bar = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1167,9 +1168,11 @@ test_postbuild_query_hazards(void)
       .pMemoryBarriers = &as_write_bar,
    };
    hk_CmdPipelineBarrier2(cb, &as_write_dep);
-   assert(g_batch_count == 7);
+   assert(g_batch_count == 6 && f.cmd.as_build_pending.had_kept_barrier);
 
    hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b0, &range_ptr);
+   assert(g_batch_count == 7 && g_batches[6].info_count == 1);
+   assert(g_batches[6].had_kept_barrier && !g_batches[6].has_pre_barrier);
    hk_CmdCopyQueryPoolResults(
       cb, hk_query_pool_to_handle(&ts_qp), 0, 1,
       hk_buffer_to_handle(&dst_buf), 0, 8,
@@ -1812,6 +1815,146 @@ test_input_interval_fastpath_and_qcopy_hazard(void)
    fixture_fini(&f);
 }
 
+/* Builds separated by the dependencies a D3D12 UAV barrier becomes. */
+static void
+test_uav_barrier_coalesce(bool gen1)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   if (gen1) {
+      f.dev.dev.chip = AGX_CHIP_G17P;
+      f.dev.m5_native_as = false;
+      f.dev.g17p_native_as = true;
+   }
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   const VkPipelineStageFlags2 build_stage =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   const VkPipelineStageFlags2 rt_stage =
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   const VkPipelineStageFlags2 cs_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkAccessFlags2 as_rw = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+   const VkAccessFlags2 shader_rw =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+   VkMemoryBarrier2 bar = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   struct vk_acceleration_structure as[4];
+   VkAccelerationStructureGeometryKHR tri[4];
+   VkAccelerationStructureBuildGeometryInfoKHR build[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      init_as(&as[i], 0x100000ULL + i * 0x10000ULL, 0x8000ULL);
+      tri[i] = (VkAccelerationStructureGeometryKHR){
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .sType =
+               VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+            .vertexData.deviceAddress = 0x500000ULL + i * 0x10000ULL,
+            .vertexStride = 12,
+            .maxVertex = 64,
+            .indexType = VK_INDEX_TYPE_NONE_KHR,
+         },
+      };
+      build[i] = make_blas_info(
+         &as[i], NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+         0x2000000ULL + i * 0x100000ULL, &tri[i], NULL);
+   }
+   VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = 16};
+   const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+
+   /* Four builds, a barrier on the acceleration structure after the first two
+    * and a global one after the third: one batch, with the dependency on both
+    * sides of it. */
+   for (unsigned i = 0; i < 4; ++i) {
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[i], &range_ptr);
+      bar.srcStageMask = bar.dstStageMask =
+         build_stage | rt_stage | (i == 2 ? cs_stage : 0);
+      bar.srcAccessMask = bar.dstAccessMask = as_rw | (i == 2 ? shader_rw : 0);
+      if (i < 3)
+         hk_CmdPipelineBarrier2(cb, &dep);
+      assert(g_batch_count == 0);
+   }
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 4);
+   assert(g_batches[0].has_pre_barrier && g_batches[0].had_kept_barrier);
+   assert(g_batches[0].pre_src_stages == (build_stage | rt_stage | cs_stage));
+   assert(g_batches[0].pre_dst_stages == (build_stage | rt_stage | cs_stage));
+   assert(g_batches[0].pre_src_access == (as_rw | shader_rw));
+   assert(g_batches[0].pre_dst_access == (as_rw | shader_rw));
+   assert(g_batches[0].kept_src_stages == (build_stage | rt_stage | cs_stage));
+   assert(g_batches[0].kept_dst_access == (as_rw | shader_rw));
+
+   /* The memory of the builds decides, not the masks: shared scratch, a
+    * vertex buffer in the pending destination, and scratch over pending
+    * vertices each split. */
+   bar.srcStageMask = bar.dstStageMask = build_stage | rt_stage;
+   bar.srcAccessMask = bar.dstAccessMask = as_rw;
+   for (unsigned hazard = 0; hazard < 3; ++hazard) {
+      const uint32_t base = g_batch_count;
+      VkAccelerationStructureGeometryKHR geom = tri[1];
+      VkAccelerationStructureBuildGeometryInfoKHR second = build[1];
+      second.pGeometries = &geom;
+      if (hazard == 0)
+         second.scratchData = build[0].scratchData;
+      else if (hazard == 1)
+         geom.geometry.triangles.vertexData.deviceAddress = as[0].addr;
+      else
+         second.scratchData.deviceAddress =
+            tri[0].geometry.triangles.vertexData.deviceAddress;
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[0], &range_ptr);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(g_batch_count == base);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &second, &range_ptr);
+      assert(g_batch_count == base + 1);
+      assert(g_batches[base].info_count == 1);
+      assert(g_batches[base].had_kept_barrier);
+      hk_CmdPipelineBarrier2(cb, &drain_dep);
+      assert(g_batch_count == base + 2);
+   }
+
+   /* Everything else still ends the batch at the barrier. */
+   const struct {
+      VkPipelineStageFlags2 src_stage, dst_stage;
+      VkAccessFlags2 src_access, dst_access;
+   } drains[] = {
+      {build_stage | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, build_stage,
+       as_rw | shader_rw, as_rw},
+      {build_stage, build_stage | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+       as_rw, as_rw | shader_rw},
+      {build_stage, build_stage | VK_PIPELINE_STAGE_2_HOST_BIT, as_rw,
+       as_rw | VK_ACCESS_2_HOST_READ_BIT},
+      {cs_stage, build_stage, shader_rw,
+       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT},
+      {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+       VK_ACCESS_2_MEMORY_READ_BIT},
+      {build_stage, rt_stage, as_rw, as_rw},
+      {build_stage, cs_stage, as_rw, as_rw},
+   };
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[0], &range_ptr);
+   assert(hk_as_build_pending_barrier_keeps(&f.cmd, &dep));
+   for (unsigned i = 0; i < ARRAY_SIZE(drains); ++i) {
+      bar.srcStageMask = drains[i].src_stage;
+      bar.dstStageMask = drains[i].dst_stage;
+      bar.srcAccessMask = drains[i].src_access;
+      bar.dstAccessMask = drains[i].dst_access;
+      assert(!hk_as_build_pending_barrier_keeps(&f.cmd, &dep));
+   }
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1827,6 +1970,8 @@ main(void)
    test_geometry_input_war_and_unbounded_drain();
    test_pre_batch_barrier_ordering(false);
    test_pre_batch_barrier_ordering(true);
+   test_uav_barrier_coalesce(false);
+   test_uav_barrier_coalesce(true);
    test_input_interval_fastpath_and_qcopy_hazard();
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;
