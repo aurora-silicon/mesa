@@ -2548,6 +2548,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_ray_query_twins = executable(
+    'hk-vulkan-ray-query-twins',
+    files('tests/hk_vulkan_ray_query_twins.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_descriptor_buffer_sizes = executable(
     'hk-vulkan-descriptor-buffer-sizes',
     files('tests/hk_vulkan_descriptor_buffer_sizes.c'),
