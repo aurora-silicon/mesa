@@ -34,6 +34,7 @@
 
 #include "vk_acceleration_structure.h"
 #include "vk_common_entrypoints.h"
+#include "vk_format.h"
 #include "vk_meta.h"
 #include "vk_pipeline.h"
 
@@ -2661,19 +2662,175 @@ hk_m5_cmd_build_acceleration_structures(
 #define HK_M5_AS_BATCH_MAX_INFOS 512u
 #define HK_M5_AS_BATCH_MAX_GEOMS 4096u
 
+static void
+hk_m5_as_build_add_read_interval(struct hk_as_build_va_interval *intervals_out,
+                                 uint32_t *interval_count,
+                                 uint32_t max_intervals, uint64_t base,
+                                 uint64_t offset, uint64_t size,
+                                 bool *unbounded)
+{
+   uint64_t start = 0;
+   uint64_t end = 0;
+   if (!base || !size || __builtin_add_overflow(base, offset, &start) ||
+       __builtin_add_overflow(start, size, &end) ||
+       *interval_count >= max_intervals) {
+      *unbounded = true;
+      return;
+   }
+   intervals_out[(*interval_count)++] = (struct hk_as_build_va_interval){
+      .start = start,
+      .end = end,
+      .write = false,
+   };
+}
+
+static void
+hk_m5_as_build_collect_geom_intervals(
+   const VkAccelerationStructureGeometryKHR *geom,
+   const VkAccelerationStructureBuildRangeInfoKHR *range,
+   struct hk_as_build_va_interval *intervals_out, uint32_t *interval_count,
+   uint32_t max_intervals, bool *unbounded)
+{
+   if (!range->primitiveCount)
+      return;
+
+   switch (geom->geometryType) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+      const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+         &geom->geometry.triangles;
+      const enum pipe_format vtx_pf =
+         vk_format_to_pipe_format(tri->vertexFormat);
+      const uint64_t elem_size =
+         vtx_pf != PIPE_FORMAT_NONE ? util_format_get_blocksize(vtx_pf) : 0;
+
+      if (tri->indexType == VK_INDEX_TYPE_NONE_KHR) {
+         const uint64_t last_vtx = 3ull * range->primitiveCount - 1ull;
+         uint64_t first_off = 0, vtx_off = 0, span_off = 0, vtx_size = 0;
+         if (!elem_size ||
+             __builtin_mul_overflow((uint64_t)range->firstVertex,
+                                    tri->vertexStride, &first_off) ||
+             __builtin_add_overflow((uint64_t)range->primitiveOffset,
+                                    first_off, &vtx_off) ||
+             __builtin_mul_overflow(last_vtx, tri->vertexStride, &span_off) ||
+             __builtin_add_overflow(span_off, elem_size, &vtx_size)) {
+            *unbounded = true;
+         } else {
+            hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                             max_intervals,
+                                             tri->vertexData.deviceAddress,
+                                             vtx_off, vtx_size, unbounded);
+         }
+      } else {
+         uint64_t idx_bytes = 0;
+         switch (tri->indexType) {
+         case VK_INDEX_TYPE_UINT8:
+            idx_bytes = 1;
+            break;
+         case VK_INDEX_TYPE_UINT16:
+            idx_bytes = 2;
+            break;
+         case VK_INDEX_TYPE_UINT32:
+            idx_bytes = 4;
+            break;
+         default:
+            *unbounded = true;
+            break;
+         }
+
+         if (idx_bytes) {
+            uint64_t first_off = 0, span_off = 0, vtx_size = 0;
+            if (!elem_size ||
+                __builtin_mul_overflow((uint64_t)range->firstVertex,
+                                       tri->vertexStride, &first_off) ||
+                __builtin_mul_overflow((uint64_t)tri->maxVertex,
+                                       tri->vertexStride, &span_off) ||
+                __builtin_add_overflow(span_off, elem_size, &vtx_size)) {
+               *unbounded = true;
+            } else {
+               hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                                max_intervals,
+                                                tri->vertexData.deviceAddress,
+                                                first_off, vtx_size, unbounded);
+            }
+
+            const uint64_t idx_size =
+               3ull * range->primitiveCount * idx_bytes;
+            hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                             max_intervals,
+                                             tri->indexData.deviceAddress,
+                                             range->primitiveOffset, idx_size,
+                                             unbounded);
+         }
+      }
+
+      if (tri->transformData.deviceAddress) {
+         hk_m5_as_build_add_read_interval(
+            intervals_out, interval_count, max_intervals,
+            tri->transformData.deviceAddress, range->transformOffset,
+            sizeof(VkTransformMatrixKHR), unbounded);
+      }
+      break;
+   }
+   case VK_GEOMETRY_TYPE_AABBS_KHR: {
+      const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
+         &geom->geometry.aabbs;
+      uint64_t span_off = 0, aabb_size = 0;
+      if (__builtin_mul_overflow((uint64_t)(range->primitiveCount - 1u),
+                                 aabbs->stride, &span_off) ||
+          __builtin_add_overflow(span_off, sizeof(VkAabbPositionsKHR),
+                                 &aabb_size)) {
+         *unbounded = true;
+      } else {
+         hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                          max_intervals,
+                                          aabbs->data.deviceAddress,
+                                          range->primitiveOffset, aabb_size,
+                                          unbounded);
+      }
+      break;
+   }
+   case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
+      const VkAccelerationStructureGeometryInstancesDataKHR *inst =
+         &geom->geometry.instances;
+      /* Instance builds read device-memory BLAS references (and for
+       * arrayOfPointers, indirect instance addresses) that cannot be bounded on
+       * the CPU. Still record the top-level instance/pointer buffer itself. */
+      *unbounded = true;
+      const uint64_t elem_bytes =
+         inst->arrayOfPointers ? sizeof(VkDeviceAddress)
+                               : sizeof(VkAccelerationStructureInstanceKHR);
+      uint64_t inst_size = 0;
+      if (!__builtin_mul_overflow((uint64_t)range->primitiveCount, elem_bytes,
+                                  &inst_size)) {
+         hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                          max_intervals,
+                                          inst->data.deviceAddress,
+                                          range->primitiveOffset, inst_size,
+                                          unbounded);
+      }
+      break;
+   }
+   default:
+      *unbounded = true;
+      break;
+   }
+}
+
 static bool
 hk_m5_as_build_collect_call_intervals(
    struct hk_device *dev, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
    VkAccelerationStructureTypeKHR *type_out, uint32_t *total_geoms_out,
-   struct hk_as_build_va_interval *intervals_out, uint32_t *interval_count_out)
+   struct hk_as_build_va_interval *intervals_out, uint32_t max_intervals,
+   uint32_t *interval_count_out, bool *has_unbounded_inputs_out)
 {
    if (!infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS || !dev->vk.as_build_ops)
       return false;
 
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
+   bool has_unbounded_inputs = false;
    VkAccelerationStructureTypeKHR call_type =
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
@@ -2791,6 +2948,9 @@ hk_m5_as_build_collect_call_intervals(
          compatible &= geom->geometryType == first_geom->geometryType;
          prims[g] = ppBuildRangeInfos[i][g].primitiveCount;
          primitives += prims[g];
+         hk_m5_as_build_collect_geom_intervals(
+            geom, &ppBuildRangeInfos[i][g], intervals_out, &interval_count,
+            max_intervals, &has_unbounded_inputs);
       }
 
       struct hk_agx3_as_layout layout;
@@ -2847,6 +3007,7 @@ hk_m5_as_build_collect_call_intervals(
    *type_out = call_type;
    *total_geoms_out = total_geoms;
    *interval_count_out = interval_count;
+   *has_unbounded_inputs_out = has_unbounded_inputs;
    return true;
 }
 
@@ -2911,13 +3072,31 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       }
    }
 
+   if (local.has_pre_barrier) {
+      const VkMemoryBarrier2 mem_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = local.pre_src_stages,
+         .srcAccessMask = local.pre_src_access,
+         .dstStageMask = local.pre_dst_stages,
+         .dstAccessMask = local.pre_dst_access,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+   }
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (dev->m5_native_as) {
-      hk_m5_cmd_build_acceleration_structures(
-         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
-   } else {
-      hk_cmd_build_acceleration_structures(
-         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      if (dev->m5_native_as) {
+         hk_m5_cmd_build_acceleration_structures(
+            hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+      } else {
+         hk_cmd_build_acceleration_structures(
+            hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+      }
    }
 
    if (range_ptrs != stack_range_ptrs)
@@ -3142,6 +3321,31 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
+   if (p->had_kept_barrier) {
+      const uint32_t pending_infos = util_dynarray_num_elements(
+         &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
+      const VkAccelerationStructureBuildGeometryInfoKHR *infos = p->infos.data;
+      bool external_as = false;
+      for (uint32_t i = 0; i < count && !external_as; ++i) {
+         bool in_batch = false;
+         for (uint32_t j = 0; j < pending_infos; ++j) {
+            if (infos[j].dstAccelerationStructure ==
+                pAccelerationStructures[i]) {
+               in_batch = true;
+               break;
+            }
+         }
+         if (!in_batch)
+            external_as = true;
+      }
+      if (external_as) {
+         p->has_pre_barrier = true;
+         p->pre_src_stages |= p->kept_src_stages;
+         p->pre_src_access |= p->kept_src_access;
+         p->pre_dst_stages |= p->kept_dst_stages;
+         p->pre_dst_access |= p->kept_dst_access;
+      }
+   }
    if (iv != stack_iv)
       free(iv);
    return true;
@@ -3295,8 +3499,14 @@ hk_m5_as_build_pending_try_queue(
        !infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS)
       return false;
 
-   const uint32_t max_intervals = infoCount * 3u;
-   struct hk_as_build_va_interval stack_intervals[48];
+   uint32_t total_geom_cap = 0;
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      if (pInfos[i].geometryCount > HK_M5_AS_BATCH_MAX_GEOMS - total_geom_cap)
+         return false;
+      total_geom_cap += pInfos[i].geometryCount;
+   }
+   const uint32_t max_intervals = infoCount * 3u + total_geom_cap * 3u;
+   struct hk_as_build_va_interval stack_intervals[64];
    struct hk_as_build_va_interval *intervals =
       max_intervals <= ARRAY_SIZE(stack_intervals)
          ? stack_intervals
@@ -3308,10 +3518,10 @@ hk_m5_as_build_pending_try_queue(
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
-   if (!hk_m5_as_build_collect_call_intervals(dev, infoCount, pInfos,
-                                              ppBuildRangeInfos, &call_type,
-                                              &total_geoms, intervals,
-                                              &interval_count)) {
+   bool incoming_unbounded = false;
+   if (!hk_m5_as_build_collect_call_intervals(
+          dev, infoCount, pInfos, ppBuildRangeInfos, &call_type, &total_geoms,
+          intervals, max_intervals, &interval_count, &incoming_unbounded)) {
       if (intervals != stack_intervals)
          free(intervals);
       return false;
@@ -3326,6 +3536,8 @@ hk_m5_as_build_pending_try_queue(
        (pending_infos + infoCount > HK_M5_AS_BATCH_MAX_INFOS ||
         pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
         (p->has_type && p->type != call_type) ||
+        (p->had_kept_barrier &&
+         (p->has_unbounded_inputs || incoming_unbounded)) ||
         hk_m5_as_build_intervals_overlap_pending(p, intervals,
                                                  interval_count))) {
       if (flushed_prior_out)
@@ -3397,8 +3609,16 @@ hk_m5_as_build_pending_try_queue(
    if (interval_count)
       memcpy(dst_intervals, intervals, interval_count * sizeof(*intervals));
 
+   if (saved_infos && p->had_kept_barrier) {
+      p->has_pre_barrier = true;
+      p->pre_src_stages |= p->kept_src_stages;
+      p->pre_src_access |= p->kept_src_access;
+      p->pre_dst_stages |= p->kept_dst_stages;
+      p->pre_dst_access |= p->kept_dst_access;
+   }
    p->type = call_type;
    p->has_type = true;
+   p->has_unbounded_inputs |= incoming_unbounded;
 
    if (intervals != stack_intervals)
       free(intervals);

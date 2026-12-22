@@ -1849,7 +1849,8 @@ if with_tests and ld_args_gc_sections.length() > 0
       '-Wl,--wrap=vk_cmd_build_acceleration_structures_indirect',
       '-Wl,--wrap=hk_cmd_write_as_properties_batch',
       '-Wl,--wrap=hk_cmd_copy_query_pool_results_immediate',
-      '-Wl,--wrap=hk_query_command_cs']),
+      '-Wl,--wrap=hk_query_command_cs',
+      '-Wl,--wrap=hk_CmdPipelineBarrier2']),
     suite : ['asahi'])
   test('hk_agx3c_packed64_tlas', executable('hk_agx3c_packed64_tlas_test',
     files('tests/test-hk-agx3c-packed64-tlas.c'),

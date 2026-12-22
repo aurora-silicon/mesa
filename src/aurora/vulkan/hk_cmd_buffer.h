@@ -4886,11 +4886,17 @@ struct hk_as_build_pending {
    struct util_dynarray qcopies;
    VkAccelerationStructureTypeKHR type;
    bool has_type;
+   bool has_unbounded_inputs;
    bool had_kept_barrier;
    VkPipelineStageFlags2 kept_src_stages;
    VkAccessFlags2 kept_src_access;
    VkPipelineStageFlags2 kept_dst_stages;
    VkAccessFlags2 kept_dst_access;
+   bool has_pre_barrier;
+   VkPipelineStageFlags2 pre_src_stages;
+   VkAccessFlags2 pre_src_access;
+   VkPipelineStageFlags2 pre_dst_stages;
+   VkAccessFlags2 pre_dst_access;
 };
 
 static inline void
@@ -4905,11 +4911,17 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->qcopies = UTIL_DYNARRAY_INIT;
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
+   p->has_unbounded_inputs = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
    p->kept_dst_stages = 0;
    p->kept_dst_access = 0;
+   p->has_pre_barrier = false;
+   p->pre_src_stages = 0;
+   p->pre_src_access = 0;
+   p->pre_dst_stages = 0;
+   p->pre_dst_access = 0;
 }
 
 static inline void
@@ -4923,11 +4935,17 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    util_dynarray_clear(&p->prop_writes);
    util_dynarray_clear(&p->qcopies);
    p->has_type = false;
+   p->has_unbounded_inputs = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
    p->kept_dst_stages = 0;
    p->kept_dst_access = 0;
+   p->has_pre_barrier = false;
+   p->pre_src_stages = 0;
+   p->pre_src_access = 0;
+   p->pre_dst_stages = 0;
+   p->pre_dst_access = 0;
 }
 
 static inline void

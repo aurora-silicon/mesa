@@ -44,10 +44,19 @@ struct recorded_batch {
    VkAccessFlags2 kept_src_access;
    VkPipelineStageFlags2 kept_dst_stages;
    VkAccessFlags2 kept_dst_access;
+   bool has_pre_barrier;
+   VkPipelineStageFlags2 pre_src_stages;
+   VkAccessFlags2 pre_src_access;
+   VkPipelineStageFlags2 pre_dst_stages;
+   VkAccessFlags2 pre_dst_access;
 };
 
 static struct recorded_batch g_batches[32];
 static uint32_t g_batch_count = 0;
+static bool g_flush_passthrough = false;
+static VkMemoryBarrier2 g_emitted_bars[32];
+static uint32_t g_emitted_bar_count = 0;
+static struct hk_sync_dep g_build_cdm_req[32];
 static uint32_t g_imm_prop_calls = 0;
 static uint32_t g_last_imm_prop_count = 0;
 static VkAccelerationStructureKHR g_last_prop_as[16];
@@ -72,9 +81,16 @@ record_event(char ev)
 
 void __real_hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd);
 void __wrap_hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd);
+void __real_hk_cmd_write_as_properties_batch(
+   struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
+   uint32_t count);
 void __wrap_hk_cmd_write_as_properties_batch(
    struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
    uint32_t count);
+void __real_hk_cmd_copy_query_pool_results_immediate(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags);
 void __wrap_hk_cmd_copy_query_pool_results_immediate(
    struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
    uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
@@ -85,7 +101,10 @@ __wrap_hk_cmd_write_as_properties_batch(
    struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
    uint32_t count)
 {
-   (void)cmd;
+   if (!g_flush_passthrough) {
+      __real_hk_cmd_write_as_properties_batch(cmd, writes, count);
+      return;
+   }
    g_imm_prop_calls++;
    g_last_imm_prop_count = count;
    assert(count <= ARRAY_SIZE(g_last_prop_as));
@@ -102,9 +121,12 @@ __wrap_hk_cmd_copy_query_pool_results_immediate(
    uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
    VkDeviceSize stride, VkQueryResultFlags flags)
 {
-   (void)cmd;
-   (void)pool;
-   (void)dst_buffer;
+   if (!g_flush_passthrough) {
+      __real_hk_cmd_copy_query_pool_results_immediate(
+         cmd, pool, firstQuery, queryCount, dst_buffer, dstOffset, stride,
+         flags);
+      return;
+   }
    g_imm_qcopy_calls++;
    g_last_imm_qcopy_first = firstQuery;
    g_last_imm_qcopy_count = queryCount;
@@ -123,6 +145,25 @@ __wrap_hk_query_command_cs(struct hk_cmd_buffer *cmd)
    g_query_cs_calls++;
    record_event(67); /* C */
    return NULL;
+}
+
+VKAPI_ATTR void VKAPI_CALL __real_hk_CmdPipelineBarrier2(
+   VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo);
+VKAPI_ATTR void VKAPI_CALL __wrap_hk_CmdPipelineBarrier2(
+   VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo);
+
+VKAPI_ATTR void VKAPI_CALL
+__wrap_hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                              const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const bool was_pending = cmd->as_build_pending.infos.size != 0;
+   if (!was_pending && pDependencyInfo->memoryBarrierCount == 1) {
+      assert(g_emitted_bar_count < ARRAY_SIZE(g_emitted_bars));
+      g_emitted_bars[g_emitted_bar_count++] = pDependencyInfo->pMemoryBarriers[0];
+      record_event(68); /* D */
+   }
+   __real_hk_CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
 }
 
 void __wrap_vk_cmd_build_acceleration_structures_indirect(
@@ -144,7 +185,7 @@ __wrap_vk_cmd_build_acceleration_structures_indirect(
    const uint32_t *pIndirectStrides,
    const struct vk_acceleration_structure_build_args *args)
 {
-   (void)cmdbuf;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cmdbuf);
    (void)device;
    (void)meta;
    (void)pIndirectDeviceAddresses;
@@ -153,6 +194,7 @@ __wrap_vk_cmd_build_acceleration_structures_indirect(
 
    assert(info_count > 0);
    assert(g_batch_count < ARRAY_SIZE(g_batches));
+   g_build_cdm_req[g_batch_count] = cmd->sync.req[1][HK_SYNC_CDM];
    struct recorded_batch *b = &g_batches[g_batch_count++];
    memset(b, 0, sizeof(*b));
 
@@ -184,6 +226,10 @@ __wrap_vk_cmd_build_acceleration_structures_indirect(
 void
 __wrap_hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
 {
+   if (g_flush_passthrough) {
+      __real_hk_m5_as_build_pending_flush(cmd);
+      return;
+   }
    struct hk_as_build_pending *p = &cmd->as_build_pending;
    if (!p->infos.size)
       return;
@@ -249,6 +295,11 @@ __wrap_hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
    b->kept_src_access = p->kept_src_access;
    b->kept_dst_stages = p->kept_dst_stages;
    b->kept_dst_access = p->kept_dst_access;
+   b->has_pre_barrier = p->has_pre_barrier;
+   b->pre_src_stages = p->pre_src_stages;
+   b->pre_src_access = p->pre_src_access;
+   b->pre_dst_stages = p->pre_dst_stages;
+   b->pre_dst_access = p->pre_dst_access;
 
    record_event(66); /* B */
    hk_as_build_pending_clear(p);
@@ -273,6 +324,10 @@ fixture_init(struct test_fixture *f)
 {
    memset(f, 0, sizeof(*f));
    g_batch_count = 0;
+   g_flush_passthrough = false;
+   g_emitted_bar_count = 0;
+   memset(g_emitted_bars, 0, sizeof(g_emitted_bars));
+   memset(g_build_cdm_req, 0, sizeof(g_build_cdm_req));
    g_imm_prop_calls = 0;
    g_last_imm_prop_count = 0;
    g_imm_qcopy_calls = 0;
@@ -472,6 +527,7 @@ test_hazards_and_type_boundaries(void)
 {
    struct test_fixture f;
    fixture_init(&f);
+   g_flush_passthrough = true;
 
    struct vk_acceleration_structure as_a, as_b, as_c, tlas;
    init_as(&as_a, 0x100000ULL, 0x8000ULL);
@@ -651,6 +707,7 @@ test_gen1_coalesce_and_hazards(void)
 {
    struct test_fixture f;
    fixture_init(&f);
+   g_flush_passthrough = true;
    f.dev.dev.chip = AGX_CHIP_G15S;
    f.dev.m5_native_as = false;
    f.dev.g17p_native_as = true;
@@ -760,6 +817,7 @@ test_postbuild_query_coalesce(bool gen1)
 {
    struct test_fixture f;
    fixture_init(&f);
+   g_flush_passthrough = true;
    if (gen1) {
       f.dev.dev.chip = AGX_CHIP_G15S;
       f.dev.m5_native_as = false;
@@ -853,11 +911,17 @@ test_postbuild_query_coalesce(bool gen1)
    assert(util_dynarray_num_elements(&f.cmd.as_build_pending.qcopies,
                                      struct hk_as_pending_qcopy) == 1);
    assert(f.cmd.as_build_pending.had_kept_barrier);
+   assert(f.cmd.as_build_pending.has_pre_barrier);
 
    assert(f.cmd.as_build_pending.kept_src_stages ==
           (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
            VK_PIPELINE_STAGE_2_COPY_BIT));
    assert(f.cmd.as_build_pending.kept_dst_access ==
+          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+   assert(f.cmd.as_build_pending.pre_src_stages ==
+          (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+           VK_PIPELINE_STAGE_2_COPY_BIT));
+   assert(f.cmd.as_build_pending.pre_dst_access ==
           VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
    /* Subsequent TLAS build triggers the real hk_m5_as_build_pending_flush:
@@ -889,7 +953,16 @@ test_postbuild_query_coalesce(bool gen1)
    assert(g_last_imm_qcopy_stride == 8);
    assert(g_last_imm_qcopy_flags ==
           (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-   assert(strcmp(g_events, "IPQ") == 0);
+   assert(strcmp(g_events, "DIPQD") == 0);
+   assert(g_emitted_bar_count == 2);
+   assert(g_emitted_bars[0].srcStageMask ==
+          (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+           VK_PIPELINE_STAGE_2_COPY_BIT));
+   assert(g_emitted_bars[0].dstAccessMask ==
+          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+   assert(g_emitted_bars[1].srcStageMask ==
+          (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+           VK_PIPELINE_STAGE_2_COPY_BIT));
    for (unsigned i = 0; i < 4; ++i) {
       assert(g_last_prop_as[i] == vk_acceleration_structure_to_handle(&as[i]));
       assert(g_last_prop_query[i] == 10 + i);
@@ -1027,7 +1100,9 @@ test_postbuild_query_hazards(void)
    VkAccelerationStructureBuildGeometryInfoKHR b1_ov_qcopy = make_blas_info(
       &as[1], NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
       0x9000000ULL, &geom, NULL);
+   g_flush_passthrough = true;
    hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b1_ov_qcopy, &range_ptr);
+   g_flush_passthrough = false;
    assert(g_batch_count == 4 && g_imm_prop_calls == 1 && g_imm_qcopy_calls == 1);
    assert(g_last_imm_qcopy_first == 8 && g_last_imm_qcopy_count == 1);
    assert(strcmp(g_events, "BCBCBCIPQ") == 0);
@@ -1150,6 +1225,368 @@ test_as_query_copy_wait_no_split(void)
    fixture_fini(&f);
 }
 
+
+static void
+test_geometry_input_war_and_unbounded_drain(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   g_flush_passthrough = true;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   struct vk_acceleration_structure as_a, as_b, as_v, tlas1, tlas2;
+   init_as(&as_a, 0x100000ULL, 0x8000ULL);
+   init_as(&as_b, 0x110000ULL, 0x8000ULL);
+   /* dst overlapping vertex buffer at 0x500000 */
+   init_as(&as_v, 0x500000ULL, 0x8000ULL);
+   init_as(&tlas1, 0x130000ULL, 0x8000ULL);
+   init_as(&tlas2, 0x140000ULL, 0x8000ULL);
+
+   const VkMemoryBarrier2 exec_only_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .dstAccessMask = 0,
+   };
+   const VkDependencyInfo exec_only_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &exec_only_bar,
+   };
+
+   const VkMemoryBarrier2 as_rw_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+   };
+   const VkDependencyInfo as_rw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &as_rw_bar,
+   };
+
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   VkAccelerationStructureGeometryKHR tri_a = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .geometry.triangles = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+         .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+         .vertexData.deviceAddress = 0x500000ULL,
+         .vertexStride = 12,
+         .maxVertex = 64,
+         .indexType = VK_INDEX_TYPE_NONE_KHR,
+      },
+   };
+   VkAccelerationStructureGeometryKHR tri_b = tri_a;
+   tri_b.geometry.triangles.vertexData.deviceAddress = 0x520000ULL;
+   VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = 16};
+   const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+
+   /* Case 1: Build A (vertices at V) -> AS_BUILD/0 -> AS_BUILD/0 -> Build B
+    * with scratch overlapping V. Must flush A before B (WAR). */
+   VkAccelerationStructureBuildGeometryInfoKHR build_a = make_blas_info(
+      &as_a, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2000000ULL, &tri_a, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR build_b_scratch_v = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x500000ULL, &tri_b, NULL);
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_a, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &exec_only_dep);
+   assert(g_batch_count == 0 && f.cmd.as_build_pending.had_kept_barrier);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_b_scratch_v, &range_ptr);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 1);
+   assert(g_batches[0].dst[0] == vk_acceleration_structure_to_handle(&as_a));
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 2 && g_batches[1].info_count == 1);
+
+   /* Case 2: Build A (vertices at V) -> AS_WRITE -> AS_READ -> Build B with
+    * scratch overlapping V. Must flush A before B (WAR). */
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_a, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   assert(g_batch_count == 2 && f.cmd.as_build_pending.had_kept_barrier);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_b_scratch_v, &range_ptr);
+   assert(g_batch_count == 3 && g_batches[2].info_count == 1);
+   assert(g_batches[2].dst[0] == vk_acceleration_structure_to_handle(&as_a));
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 4 && g_batches[3].info_count == 1);
+
+   /* Case 3: Build A (vertices at V) -> AS_WRITE -> AS_READ -> Build B with
+    * destination AS overlapping V. Must flush A before B (WAR). */
+   VkAccelerationStructureBuildGeometryInfoKHR build_b_dst_v = make_blas_info(
+      &as_v, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2100000ULL, &tri_b, NULL);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_a, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_b_dst_v, &range_ptr);
+   assert(g_batch_count == 5 && g_batches[4].info_count == 1);
+   assert(g_batches[4].dst[0] == vk_acceleration_structure_to_handle(&as_a));
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 6 && g_batches[5].info_count == 1);
+
+   /* Case 4: Shared vertex buffer (RAR) across kept barrier must still batch! */
+   VkAccelerationStructureBuildGeometryInfoKHR build_b_shared_v = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2100000ULL, &tri_a, NULL);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_a, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_b_shared_v, &range_ptr);
+   assert(g_batch_count == 6);
+   assert(util_dynarray_num_elements(
+             &f.cmd.as_build_pending.infos,
+             VkAccelerationStructureBuildGeometryInfoKHR) == 2);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 7 && g_batches[6].info_count == 2);
+
+   /* Case 5: Indexed triangles (indexData WAR) and transformData WAR. */
+   VkAccelerationStructureGeometryKHR tri_idx = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .geometry.triangles = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+         .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+         .vertexData.deviceAddress = 0x540000ULL,
+         .vertexStride = 12,
+         .maxVertex = 32,
+         .indexType = VK_INDEX_TYPE_UINT16,
+         .indexData.deviceAddress = 0x560000ULL,
+         .transformData.deviceAddress = 0x580000ULL,
+      },
+   };
+   VkAccelerationStructureBuildGeometryInfoKHR build_idx = make_blas_info(
+      &as_a, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2000000ULL, &tri_idx, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR build_ov_idx = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x560020ULL, &tri_b, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR build_ov_xform = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x580010ULL, &tri_b, NULL);
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_idx, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_ov_idx, &range_ptr);
+   assert(g_batch_count == 8 && g_batches[7].info_count == 1);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 9);
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_idx, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_ov_xform, &range_ptr);
+   assert(g_batch_count == 10 && g_batches[9].info_count == 1);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 11);
+
+   /* Case 6: AABB buffer WAR. */
+   VkAccelerationStructureGeometryKHR aabb_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .geometry.aabbs = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+         .data.deviceAddress = 0x5a0000ULL,
+         .stride = 24,
+      },
+   };
+   VkAccelerationStructureBuildGeometryInfoKHR build_aabb = make_blas_info(
+      &as_a, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2000000ULL, &aabb_geom, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR build_ov_aabb = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x5a0040ULL, &tri_b, NULL);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_aabb, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_ov_aabb, &range_ptr);
+   assert(g_batch_count == 12 && g_batches[11].info_count == 1);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 13);
+
+   /* Case 7: Unbounded inputs (arrayOfPointers TLAS): parallel builds without
+    * a barrier still coalesce, but a kept barrier forces a drain. */
+   VkAccelerationStructureGeometryKHR ptr_inst1 = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      .geometry.instances = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+         .arrayOfPointers = VK_TRUE,
+         .data.deviceAddress = 0x600000ULL,
+      },
+   };
+   VkAccelerationStructureGeometryKHR ptr_inst2 = ptr_inst1;
+   ptr_inst2.geometry.instances.data.deviceAddress = 0x610000ULL;
+   VkAccelerationStructureBuildGeometryInfoKHR build_t1 =
+      make_tlas_info(&tlas1, 0x2200000ULL, &ptr_inst1);
+   VkAccelerationStructureBuildGeometryInfoKHR build_t2 =
+      make_tlas_info(&tlas2, 0x2300000ULL, &ptr_inst2);
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_t1, &range_ptr);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_t2, &range_ptr);
+   assert(g_batch_count == 13);
+   assert(util_dynarray_num_elements(
+             &f.cmd.as_build_pending.infos,
+             VkAccelerationStructureBuildGeometryInfoKHR) == 2);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 14 && g_batches[13].info_count == 2);
+
+   /* Across a kept barrier, unbounded TLAS inputs must drain before build_t2. */
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_t1, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_t2, &range_ptr);
+   assert(g_batch_count == 15 && g_batches[14].info_count == 1);
+   assert(g_batches[14].dst[0] == vk_acceleration_structure_to_handle(&tlas1));
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 16 && g_batches[15].info_count == 1);
+
+   /* Bounded BLAS -> kept barrier -> unbounded BLAS (undefined vertexFormat)
+    * must also drain! */
+   VkAccelerationStructureGeometryKHR tri_undef = tri_b;
+   tri_undef.geometry.triangles.vertexFormat = VK_FORMAT_UNDEFINED;
+   VkAccelerationStructureBuildGeometryInfoKHR build_undef = make_blas_info(
+      &as_b, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x2100000ULL, &tri_undef, NULL);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_a, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &as_rw_dep);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build_undef, &range_ptr);
+   assert(g_batch_count == 17 && g_batches[16].info_count == 1);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 18 && g_batches[17].info_count == 1);
+
+   fixture_fini(&f);
+}
+
+static void
+test_pre_batch_barrier_ordering(bool gen1)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   g_flush_passthrough = true;
+   if (gen1) {
+      f.dev.dev.chip = AGX_CHIP_G15S;
+      f.dev.m5_native_as = false;
+      f.dev.g17p_native_as = true;
+   }
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* Simulate an earlier CDM stream that built BLAS A before this batch. */
+   struct hk_cs earlier_cdm = {
+      .type = HK_CS_CDM,
+      .sync = {.seq = 1},
+   };
+   f.cmd.sync.next_seq = 2;
+   f.cmd.sync.last[1][HK_SYNC_CDM] = &earlier_cdm;
+   f.cmd.sync.last_any[HK_SYNC_CDM] = &earlier_cdm;
+
+   struct vk_acceleration_structure as_a, as_b1, as_b2;
+   init_as(&as_a, 0x100000ULL, 0x8000ULL);
+   init_as(&as_b1, 0x110000ULL, 0x8000ULL);
+   init_as(&as_b2, 0x120000ULL, 0x8000ULL);
+
+   VkAccelerationStructureGeometryKHR tri1 = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .geometry.triangles = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+         .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+         .vertexData.deviceAddress = 0x500000ULL,
+         .vertexStride = 12,
+         .maxVertex = 64,
+         .indexType = VK_INDEX_TYPE_NONE_KHR,
+      },
+   };
+   VkAccelerationStructureGeometryKHR tri2 = tri1;
+   tri2.geometry.triangles.vertexData.deviceAddress = 0x510000ULL;
+   VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = 16};
+   const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+
+   /* Build B1, kept AS_BUILD -> AS_BUILD barrier, then out-of-place update
+    * reading src BLAS A (built in earlier_cdm). B1 and B2 coalesce, and flush
+    * must emit the merged kept barrier BEFORE the batch so B2 waits on
+    * earlier_cdm before reading A! */
+   VkAccelerationStructureBuildGeometryInfoKHR b1 = make_blas_info(
+      &as_b1, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR, 0x2000000ULL,
+      &tri1, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR b2 = make_blas_info(
+      &as_b2, &as_a, VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR, 0x2100000ULL,
+      &tri2, NULL);
+
+   const VkMemoryBarrier2 kept_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+   };
+   const VkDependencyInfo kept_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &kept_bar,
+   };
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b1, &range_ptr);
+   assert(!f.cmd.as_build_pending.has_pre_barrier);
+   hk_CmdPipelineBarrier2(cb, &kept_dep);
+   assert(f.cmd.as_build_pending.had_kept_barrier);
+   assert(!f.cmd.as_build_pending.has_pre_barrier);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b2, &range_ptr);
+   assert(g_batch_count == 0);
+   assert(f.cmd.as_build_pending.has_pre_barrier);
+
+   /* Drain with an empty dependency: must emit pre-barrier (D) BEFORE batch
+    * build (I), and post-barrier (D) AFTER batch build. */
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 2);
+   assert(strcmp(g_events, "DID") == 0);
+   assert(g_emitted_bar_count == 2);
+   assert(g_emitted_bars[0].srcStageMask ==
+          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+   assert(g_emitted_bars[0].dstAccessMask ==
+          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+   /* Confirm real hk_sync raised req[HK_SYNC_COMPUTE][CDM] to wait on
+    * earlier_cdm BEFORE vk_cmd_build_acceleration_structures_indirect ran! */
+   assert(g_build_cdm_req[0].cut == &earlier_cdm);
+
+   /* Single-BLAS batch + kept barrier + WriteASProps on the SAME BLAS does NOT
+    * need a pre-barrier; WriteASProps on an EXTERNAL earlier-stream AS DOES! */
+   struct hk_query_pool qp;
+   init_query_pool(&qp, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                   16);
+   VkAccelerationStructureKHR h_b1 = vk_acceleration_structure_to_handle(&as_b1);
+   VkAccelerationStructureKHR h_a = vk_acceleration_structure_to_handle(&as_a);
+
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &b1, &range_ptr);
+   hk_CmdPipelineBarrier2(cb, &kept_dep);
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      cb, 1, &h_b1, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+      hk_query_pool_to_handle(&qp), 0);
+   assert(!f.cmd.as_build_pending.has_pre_barrier);
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      cb, 1, &h_a, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+      hk_query_pool_to_handle(&qp), 1);
+   assert(f.cmd.as_build_pending.has_pre_barrier);
+   hk_CmdPipelineBarrier2(cb, &drain_dep);
+   assert(g_batch_count == 2);
+   assert(strcmp(g_events, "DIDDIPD") == 0);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1162,6 +1599,9 @@ main(void)
    test_postbuild_query_coalesce(true);
    test_postbuild_query_hazards();
    test_as_query_copy_wait_no_split();
+   test_geometry_input_war_and_unbounded_drain();
+   test_pre_batch_barrier_ordering(false);
+   test_pre_batch_barrier_ordering(true);
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;
 }
