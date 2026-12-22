@@ -28819,17 +28819,31 @@ agx_m5_rt_next_step_up_budget(unsigned budget, bool kept)
    return 0;
 }
 
+/* Whether AGX_M5_RT_STRAIGHT_SPILL_BUDGET admits at least a quarter more
+ * threads than the kernel has now, enough to pay for spills outside loops. A
+ * kernel that spills in loops even now is unlikely to be accepted. */
+bool
+agx_rt_straight_spill_needed(const struct agx_shader_info *current)
+{
+   const unsigned gprs = agx_info_gprs(current);
+   if (!gprs || current->loop_ra_spill_ops >= AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS)
+      return false;
+
+   const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
+   return agx_occupancy_for_register_count(AGX_M5_RT_STRAIGHT_SPILL_BUDGET)
+             .max_threads >= threads + threads / 4u;
+}
+
 bool
 agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                 const struct agx_shader_info *trial,
-                                 unsigned default_budget)
+                                 const struct agx_shader_info *trial)
 {
    if (!current || !trial)
       return false;
 
    const unsigned current_gprs = agx_info_gprs(current);
    const unsigned trial_gprs = agx_info_gprs(trial);
-   if (current_gprs <= default_budget || !trial_gprs)
+   if (!trial_gprs || !agx_rt_straight_spill_needed(current))
       return false;
 
    return agx_occupancy_for_register_count(trial_gprs).max_threads >
@@ -28846,14 +28860,6 @@ agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
              current->device_loads + current->device_loads / 16u &&
           trial->stats.native <=
              current->stats.native + current->stats.native / 16u;
-}
-
-bool
-agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                    const struct agx_shader_info *trial)
-{
-   return agx_rt_straight_spill_worthwhile(current, trial,
-                                           AGX_M5_RT_DEFAULT_REGISTER_BUDGET);
 }
 
 bool
@@ -29820,13 +29826,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* A kernel that climbed past the default budget may still do better with far
-    * more threads if its allocator spills stay out of loops. One that spills in
-    * loops even now is unlikely to, so skip its trial. */
+   /* A kernel that climbed past the default budget, or that stayed there
+    * because the next step spilled too much, may still do better with far more
+    * threads if its allocator spills stay out of loops. */
    if (compiled && retry_rt_budgets && (m5_main || agx3b_main) &&
-       selected_budget > rt_default_budget &&
-       out->nr_gprs > rt_default_budget &&
-       out->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS) {
+       agx_rt_straight_spill_needed(out)) {
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -29848,7 +29852,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          opt_select_shifted_half, &shifted, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
          &trial_hoist_dist, NULL, &snap, NULL);
-      if (ok && agx_rt_straight_spill_worthwhile(out, &info, rt_default_budget)) {
+      if (ok && agx_rt_straight_spill_worthwhile(out, &info)) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;
