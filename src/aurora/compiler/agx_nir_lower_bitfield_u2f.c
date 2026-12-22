@@ -419,6 +419,11 @@ keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, bool folds_into_add)
    if (converted & BITFIELD_BIT(byte ^ 1))
       return true;
 
+   /* A 16-bit value has to be widened first, which costs more than the add
+    * saves. */
+   if (word.def->bit_size == 16)
+      folds_into_add = false;
+
    return byte == 2 || (byte == 0 && !folds_into_add && !is_float_to_int(word));
 }
 

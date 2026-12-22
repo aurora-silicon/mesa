@@ -622,6 +622,7 @@ TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
    } cases[] = {
       {0x1, 0.0f, WORD, 1, 0},            /* alone */
       {0x1, 0.5f, WORD, 0, 0},            /* the add takes the bias */
+      {0x1, 0.5f, WIDENED_HALF, 1, 0},    /* widening it costs more */
       {0x1, 0.0f, CONVERTED_FLOAT, 0, 0}, /* a second conversion would wait */
       {0x2, 0.0f, WORD, 0, 0},
       {0x4, 0.0f, WORD, 1, 0},
