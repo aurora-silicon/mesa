@@ -509,7 +509,7 @@ phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
    if (phase == 4)
       return 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
-       !HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type))
+       !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
    if (phase == 1 || phase == 2 || phase == HK_AGX3_PLAN_COLLAPSE)
       return args->node_bound > args->leaf_bound
@@ -535,7 +535,7 @@ run_plan(struct context *ctx, bool fused, bool pairs,
 
    if (fused) {
       VkPipeline pipe =
-         HK_AGX3_PLAN_BY_AREA(base_args->build_flags, base_args->geometry_type)
+         HK_AGX3B_PLAN_BY_AREA(base_args->build_flags, base_args->geometry_type)
             ? (pairs ? ctx->plan_fused_pairs_area : ctx->plan_fused_area)
             : (pairs ? ctx->plan_fused_pairs : ctx->plan_fused);
       vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);

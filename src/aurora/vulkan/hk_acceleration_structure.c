@@ -1097,7 +1097,7 @@ hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
    if (phase == 4)
       return 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
-       !HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type))
+       !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
    /* Phases 1 and 2 and the collapse between them run over the internal
     * nodes. */
@@ -1114,7 +1114,7 @@ hk_agx3_plan_stage(const struct hk_agx3_plan_args *args)
 {
    const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
    const bool by_area =
-      HK_AGX3_PLAN_BY_AREA(args->build_flags, args->geometry_type);
+      HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type);
    return (fused ? by_area ? 4 : 2 : 0) + (args->pairs ? 1 : 0);
 }
 

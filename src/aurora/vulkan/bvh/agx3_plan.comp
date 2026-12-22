@@ -6,7 +6,7 @@
  * A record holds one triangle, or two sibling triangles that share an edge
  * (phase 0 marks their parent as a pair). Above the clusters, choose the
  * binary nodes that become wide inner nodes by surface area where
- * HK_AGX3_PLAN_BY_AREA() says so (see collapse()), and elsewhere collapse up
+ * HK_AGX3B_PLAN_BY_AREA() says so (see collapse()), and elsewhere collapse up
  * to three binary levels into each.
  * Preserve the common builder's spatial partition and order. Built in variants:
  * HK_AGX3_PLAN_PAIRS forms pairs (see hk_agx3_plan_args.pairs). The search by
@@ -255,7 +255,7 @@ plan_by_area()
 #if defined(HK_AGX3_PLAN_FUSED) && !defined(HK_AGX3_PLAN_FUSED_AREA)
    return false;
 #else
-   return HK_AGX3_PLAN_BY_AREA(args.build_flags, args.geometry_type);
+   return HK_AGX3B_PLAN_BY_AREA(args.build_flags, args.geometry_type);
 #endif
 }
 
