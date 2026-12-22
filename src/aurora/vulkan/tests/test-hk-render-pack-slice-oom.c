@@ -7,7 +7,8 @@
  * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
  * and where the members' timestamps land: a stamp that overflows the
  * packet's stamp slots is carried only on chips that complete a barrier-only
- * compute command, and a lone stamp always takes the packet's slot.
+ * compute command, and a lone stamp always takes the packet's slot. A run
+ * ends at a render whose barrier chains to one of the run.
  */
 
 #undef NDEBUG
@@ -1484,6 +1485,43 @@ test_scissor_dbias_table_merge(enum agx_chip chip)
    fini_mock_bo_dev(&dev);
 }
 
+/* Two renders: `carried` is what the first command buffer makes later
+ * transfer work wait for, `prior` what the second render waits for, both on
+ * the render subqueue. */
+static bool
+packs_after_barriers(struct hk_device *dev, uint16_t carried, uint16_t prior)
+{
+   struct hk_cmd_buffer *cb0 = make_single_split(dev, 3, NULL);
+   struct hk_cmd_buffer *cb1 = make_single_split(dev, 5, NULL);
+   cb0->sync.req[util_logbase2(HK_SYNC_XFER)][HK_SYNC_VDM].prior = carried;
+   struct hk_cs *render =
+      list_first_entry(&cb1->control_streams, struct hk_cs, node);
+   render->sync.dep[HK_SYNC_VDM].prior = prior;
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+   struct hk_queue q = {0};
+   const bool packs = hk_render_pack_runs(dev, &q, &submit, &eff);
+   cleanup_queue_rpack(&q);
+   return packs;
+}
+
+/* FRAGMENT -> COPY in one command buffer, COPY -> COLOR_ATTACHMENT in the
+ * next. */
+static void
+test_barrier_chain_ends_run(struct hk_device *dev)
+{
+   const uint16_t from_gfx = HK_SYNC_GFX, from_copy = HK_SYNC_XFER;
+   assert(packs_after_barriers(dev, 0, 0));
+   assert(packs_after_barriers(dev, from_gfx, 0));
+   assert(packs_after_barriers(dev, 0, from_copy));
+   assert(!packs_after_barriers(dev, from_gfx, from_copy));
+}
+
 int
 main(void)
 {
@@ -1507,6 +1545,7 @@ main(void)
       test_last_member_stamp_has_slot(&dev);
       test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
+      test_barrier_chain_ends_run(&dev);
       test_scissor_dbias_table_merge(chips[i]);
    }
    test_scissor_dbias_table_merge(AGX_CHIP_G13G);

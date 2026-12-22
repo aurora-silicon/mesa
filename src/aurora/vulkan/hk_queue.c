@@ -14702,7 +14702,16 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool run_post_heap_only =
          !first_post || hk_render_pack_post_is_heap_reset(first_post);
       uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      /* The barriers of the run, which its next member may chain to, and the
+       * kinds of the streams in it (hk_sync_note_tails()). */
+      struct hk_sync_tails run_barriers = {0};
+      uint16_t run_kinds[HK_SYNC_NUM_SQ] = {
+         [HK_SYNC_VDM] = first ? first->sync.kind : 0,
+         [HK_SYNC_CDM] = (first_pre ? first_pre->sync.kind : 0) |
+                         (first_post ? first_post->sync.kind : 0),
+      };
       if (first) {
+         hk_sync_note_tails(&run_barriers, cmds[i]);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
             if (cmds[i]->sync.req[k][HK_SYNC_VDM].cut == first)
                run_vdm_tail_req[k] |= first->sync.kind;
@@ -14817,6 +14826,29 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(tmp_post_tail_req, run_post_tail_req,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
+         struct hk_sync_tails tmp_barriers = run_barriers;
+         for (unsigned t = next; t < b && !why; ++t) {
+            if (list_is_empty(&cmds[t]->control_streams) &&
+                hk_sync_tails_chain(&tmp_barriers, run_kinds, cmds[t]))
+               why = "barrier chain";
+            hk_sync_note_tails(&tmp_barriers, cmds[t]);
+         }
+         /* The packed render waits for every hoisted compute stream, and so for
+          * all compute work before it. */
+         const unsigned all_sqs = BITFIELD_MASK(HK_SYNC_NUM_SQ);
+         const unsigned render_sqs =
+            run_pre || bs_pre ? BITFIELD_BIT(HK_SYNC_VDM) : all_sqs;
+         if (!why &&
+             (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
+              (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
+                                               all_sqs)) ||
+              (bs_post && hk_sync_stream_chains(&tmp_barriers, run_kinds,
+                                                bs_post, all_sqs))))
+            why = "barrier chain";
+         /* The barriers of a command buffer that goes on after its first
+          * render stay with the rest of it. */
+         if (!bs_multi)
+            hk_sync_note_tails(&tmp_barriers, cmds[b]);
          if (skipped_ts_cbs) {
             hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
@@ -14942,6 +14974,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_vdm_tail_req, tmp_vdm_tail_req, sizeof(run_vdm_tail_req));
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
+         run_barriers = tmp_barriers;
+         run_kinds[HK_SYNC_VDM] |= bs->sync.kind;
+         run_kinds[HK_SYNC_CDM] |= (bs_pre ? bs_pre->sync.kind : 0) |
+                                   (bs_post ? bs_post->sync.kind : 0);
          targets[prev] = target;
          run.scissor = tmp_scissor;
          run.zbias = tmp_zbias;
@@ -15249,6 +15285,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
+      /* What the members so far make each class of a hoisted compute stream
+       * wait for, with the chains between them (hk_render_pack_add_ex()). */
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
@@ -15288,7 +15326,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15323,7 +15361,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15534,7 +15572,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                   const struct hk_sync_dep *req = &source->sync.req[k][sq];
-                  carried_req[k][sq] |= req->prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
                   if (m == 0 && run->first_after_head && req->cut) {
                      if (req->cut == shared_head_vdm ||
                          req->cut == shared_head_pre) {
