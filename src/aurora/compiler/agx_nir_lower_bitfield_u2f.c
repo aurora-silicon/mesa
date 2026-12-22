@@ -194,6 +194,13 @@ match_byte(nir_scalar v, nir_scalar *word)
       case nir_op_u2u32:
          size = MIN2(size, x.def->bit_size);
          break;
+      case nir_op_i2i8:
+      case nir_op_i2i16:
+      case nir_op_i2i32:
+         /* Below the copies of the sign bit */
+         if (bit + width > x.def->bit_size)
+            goto done;
+         break;
       case nir_op_unpack_32_2x16_split_x:
          break;
       case nir_op_unpack_32_2x16_split_y:
@@ -407,7 +414,8 @@ is_float_to_int(nir_scalar s)
  * Byte 3 is never lowered.
  */
 static bool
-keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, bool folds_into_add)
+keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, const struct field *f,
+          bool folds_into_add)
 {
    nir_scalar word;
    const int byte = match_byte_to_float(instr, &word);
@@ -424,7 +432,12 @@ keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, bool folds_into_add)
    if (word.def->bit_size == 16)
       folds_into_add = false;
 
-   return byte == 2 || (byte == 0 && !folds_into_add && !is_float_to_int(word));
+   if (byte == 2)
+      return true;
+
+   /* Byte 1 needs no extract either if a shift has moved it down already. */
+   const bool in_place = byte == 0 || f->shift == 0;
+   return in_place && !folds_into_add && !is_float_to_int(word);
 }
 
 static bool
@@ -466,7 +479,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    }
 
    if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && f.native_u8_byte &&
-       keep_byte(ctx, instr, add != NULL))
+       keep_byte(ctx, instr, &f, add != NULL))
       return false;
 
    b->cursor = nir_before_instr(&alu->instr);
