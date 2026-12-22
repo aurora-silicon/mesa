@@ -956,6 +956,7 @@ test_flags_and_features(void)
              m5);
       assert(!!(params.features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
              m5);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) == m5);
       assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
       /* Only HAL300 firmware keeps partial renders behind fragment waits. */
       assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
@@ -966,11 +967,22 @@ test_flags_and_features(void)
    m.info.gpu_generation = 17;
    m.info.hal_generation = 200;
    m.info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
-   {
+   const uint32_t tile_bytes[] = {32768, 49152};
+   for (unsigned i = 0; i < ARRAY_SIZE(tile_bytes); i++) {
+      m.info.max_tile_buffer_bytes = tile_bytes[i];
       struct drm_asahi_params_global params;
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       assert(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS);
+      /* That command set has no AS-build flag, and takes both render flags
+       * HAL200 kernels refuse. */
+      assert(!(params.features & below));
+      assert(params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS);
+      assert(params.features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES);
+      assert(params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX);
+      /* The tile buffer is the silicon's, of the size the kernel admits. */
+      assert(!!(params.features & DRM_ASAHI_FEATURE_TILE_BUFFER_48K) ==
+             (tile_bytes[i] == 49152));
    }
    m.info.sched_tier = DRM_AURORA_TIER_SKSM_HAL200;
    {
@@ -978,8 +990,12 @@ test_flags_and_features(void)
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
+      assert((params.features & below) == below);
+      assert(!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
+      assert(params.features & DRM_ASAHI_FEATURE_TILE_BUFFER_48K);
    }
    m.info.sched_tier = 0;
+   m.info.max_tile_buffer_bytes = 0;
 
    /* A Classic kernel takes MESH_OUTPUT renders only with a bound on the mesh
     * workgroups in flight; an SKSM one also without (M4 Max). The bound does
@@ -995,7 +1011,7 @@ test_flags_and_features(void)
       {16, 200, DRM_AURORA_TIER_CLASSIC, 1024, true},
       {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, true},
       {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 256, true},
-      {17, 200, DRM_AURORA_TIER_SKSM_HAL300, 0, true},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, true},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(mesh_cases); i++) {
       m.info.size = sizeof(m.info);
@@ -2573,10 +2589,15 @@ test_other_pair_render_prior(void)
    };
 
    /* HAL200 (two render pairs) narrows as HAL300 does, but the packet
-    * keeps the whole-attachment flag to HAL300. */
-   for (unsigned c = 0; c < 2 * ARRAY_SIZE(cases); ++c) {
+    * keeps the whole-attachment flag to HAL300's command set, which HAL200
+    * silicon runs too on 27.2. */
+   for (unsigned c = 0; c < 3 * ARRAY_SIZE(cases); ++c) {
       const unsigned i = c % ARRAY_SIZE(cases);
       const uint32_t hal = c < ARRAY_SIZE(cases) ? 300 : 200;
+      const uint32_t tier = c < 2 * ARRAY_SIZE(cases)
+                               ? DRM_AURORA_TIER_SKSM_HAL200
+                               : DRM_AURORA_TIER_SKSM_HAL300;
+      const bool m5_commands = hal == 300 || tier == DRM_AURORA_TIER_SKSM_HAL300;
       const unsigned mode = cases[i].mode;
       struct agx_device dev;
       struct drm_aurora_queue_progress progress;
@@ -2584,6 +2605,7 @@ test_other_pair_render_prior(void)
       struct mock_kick_ctx m;
       setup_device_and_queue(&dev, &progress, ring_buf, &m);
       dev.aurora_v2->info.hal_generation = hal;
+      dev.aurora_v2->info.sched_tier = tier;
       if (mode != NO_RANGES)
          dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
       if (mode != LEGACY && mode != SPLIT_LEGACY)
@@ -2645,10 +2667,10 @@ test_other_pair_render_prior(void)
          assert(r.frag_prior_render == (n == 3 ? cases[i].frag : 0));
          const bool whole = n >= 2 && !(n == 3 && mode == PARTIAL);
          assert(!!(r.render_flags & DRM_AURORA_RENDER_WHOLE_ATTACHMENTS) ==
-                (whole && hal >= 300));
+                (whole && m5_commands));
          const bool shader_writes = n == 2 && mode == SHADER;
          assert(!!(r.render_flags & DRM_AURORA_RENDER_SHADER_WRITES) ==
-                (shader_writes && hal >= 300));
+                (shader_writes && m5_commands));
          off += hdr.size_bytes;
       }
       teardown_device_and_queue(&dev);

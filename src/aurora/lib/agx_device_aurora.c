@@ -272,29 +272,31 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * fragment waits. Without the bit, Borealis orders tile hazards in both
     * halves and keeps complete writes of one attachment in order
     * (hk_device::load_hazard_frag, unordered_partial_renders). */
-   if (info.hal_generation >= 300 ||
-       info.sched_tier >= DRM_AURORA_TIER_SKSM_HAL300)
+   const bool m5_commands = agx_aurora_v2_m5_commands(&info);
+   if (m5_commands)
       f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
-    * renders on HAL300 (and on HAL200 with two render pairs, below). A Classic
+    * renders on HAL300 (and on HAL200 with two render pairs, below). The
+    * HAL300 command set has no AS-build flag, and refuses one. A Classic
     * kernel refuses MESH_OUTPUT renders while it reports no bound on the mesh
-    * workgroups in flight (M3 Max); an SKSM kernel takes them either way. */
-   if (info.hal_generation < 300) {
+    * workgroups in flight (M3 Max); a HAL200 SKSM kernel takes them either
+    * way. */
+   if (!m5_commands) {
       f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
       if (info.sched_tier != DRM_AURORA_TIER_CLASSIC ||
           info.max_mesh_workgroups)
          f |= DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
-      if (info.max_tile_buffer_bytes >= 49152)
-         f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    }
+   if (info.hal_generation < 300 && info.max_tile_buffer_bytes >= 49152)
+      f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    if (info.feat_compat & DRM_AURORA_FEAT_SCRATCH_HELPERS)
       f |= DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH)
       f |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
-   if (info.hal_generation >= 300) {
+   if (m5_commands) {
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
            DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
@@ -1531,8 +1533,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
          /* HAL200 kernels refuse both flags, which this backend asks for there
           * only to narrow prefixes (render_footprint_from_cmd()). */
-         const bool hal200 =
-            st->info.hal_generation >= 200 && st->info.hal_generation < 300;
+         const bool hal200 = st->info.hal_generation >= 200 &&
+                             !agx_aurora_v2_m5_commands(&st->info);
          if ((r.flags & DRM_ASAHI_RENDER_SHADER_WRITES) && !hal200)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
          if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
