@@ -5470,9 +5470,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
       }
 
+      const bool trace_ok =
+         !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+         !cs->rt_global_stack_bo;
       const bool can_overlap =
-         s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
-         !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+         s && s->info.stage == MESA_SHADER_COMPUTE && linked && trace_ok &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
               linked->b.agx3_spectpr_scratch_size) <=
             HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -5628,8 +5630,14 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * strengthened, and let this launch's own tail end the stream instead.
     * Indirect launches (which use a separate grid-helper launch on G17P,
     * unlike M5's single-record hardware indirect launch in
-    * hk_dispatch_m5_native()), ray-tracing pipeline launches, and kernels
-    * with a large per-thread scratch frame keep their barrier.
+    * hk_dispatch_m5_native()), and kernels with a large per-thread scratch
+    * frame keep their barrier.
+    *
+    * Ray-tracing pipeline launches (trace_rays_addr) overlap too, as in
+    * hk_dispatch_m5_native(): each has a record and a root of its own, and
+    * the scratch limit above holds for it. Only the global stack of a stream
+    * (rt_global_stack_bo) is shared between its launches, so a trace in a
+    * stream that has one keeps its barrier.
     *
     * Ray-query kernels overlap like any other: nothing a Gen1 native query
     * writes is shared between launches. Its traversal state goes to the SCS
@@ -5644,10 +5652,13 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            linked->b.agx3_spectpr_scratch_size) <=
          HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool trace_ok =
+      !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+      !cs->rt_global_stack_bo;
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       (overlap_meta ||
-       (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+       (trace_ok &&
         ((!cmd->in_meta && linked &&
           MAX3(s->b.info.scratch_size, linked->b.scratch_size,
                linked->b.agx3_spectpr_scratch_size) <=
