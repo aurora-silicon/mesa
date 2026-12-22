@@ -201,8 +201,8 @@ __wrap_vk_cmd_build_acceleration_structures_indirect(
    record_event(73); /* I */
    b->info_count = info_count;
    b->type = pInfos[0].type;
-   assert(info_count <= ARRAY_SIZE(b->dst));
-   for (uint32_t i = 0; i < info_count; ++i) {
+   const uint32_t rec_count = MIN2(info_count, (uint32_t)ARRAY_SIZE(b->dst));
+   for (uint32_t i = 0; i < rec_count; ++i) {
       b->dst[i] = pInfos[i].dstAccelerationStructure;
       b->src[i] = pInfos[i].srcAccelerationStructure;
       b->mode[i] = pInfos[i].mode;
@@ -247,8 +247,8 @@ __wrap_hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
 
    b->info_count = count;
    b->type = p->type;
-   assert(count <= ARRAY_SIZE(b->dst));
-   for (uint32_t i = 0; i < count; ++i) {
+   const uint32_t rec_count = MIN2(count, (uint32_t)ARRAY_SIZE(b->dst));
+   for (uint32_t i = 0; i < rec_count; ++i) {
       b->dst[i] = infos[i].dstAccelerationStructure;
       b->src[i] = infos[i].srcAccelerationStructure;
       b->mode[i] = infos[i].mode;
@@ -1587,6 +1587,231 @@ test_pre_batch_barrier_ordering(bool gen1)
    fixture_fini(&f);
 }
 
+static void
+test_input_interval_fastpath_and_qcopy_hazard(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   const VkMemoryBarrier2 kept_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+   };
+   const VkDependencyInfo kept_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &kept_bar,
+   };
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   /* 1. Shared vertex pool with wide maxVertex, NO barriers: indexed
+    *    firstVertex + maxVertex spills past the vertex pool into later
+    *    builds' scratch, but without a barrier Vulkan imposes no order,
+    *    so all 207 builds stay in ONE batch (matching base). */
+   struct vk_acceleration_structure pool_as[207];
+   const uint64_t pool_vtx_base = 0x10000000ULL;
+   const uint64_t pool_idx_base = 0x11000000ULL;
+   const uint64_t pool_scratch_base = 0x10080000ULL; /* inside wide maxVertex */
+   for (uint32_t i = 0; i < 207; ++i) {
+      init_as(&pool_as[i], 0x20000000ULL + i * 0x40000ULL, 0x20000ULL);
+      VkAccelerationStructureGeometryKHR tri = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+            .vertexData.deviceAddress = pool_vtx_base,
+            .vertexStride = 12,
+            .maxVertex = 100000, /* spans 1.2 MB -> covers pool_scratch_base */
+            .indexType = VK_INDEX_TYPE_UINT16,
+            .indexData.deviceAddress = pool_idx_base + i * 0x1000ULL,
+         },
+      };
+      VkAccelerationStructureBuildRangeInfoKHR range = {
+         .primitiveCount = 32,
+         .firstVertex = i * 96,
+      };
+      const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+      VkAccelerationStructureBuildGeometryInfoKHR info = make_blas_info(
+         &pool_as[i], NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+         pool_scratch_base + i * 0x100000ULL, &tri, NULL);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info, &range_ptr);
+   }
+   assert(g_batch_count == 0);
+   hk_m5_as_build_pending_flush(&f.cmd);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 207);
+
+   /* 2. New build input overlapping a pending qcopy destination MUST drain
+    *    (with or without a kept barrier after qcopy) because a joined build
+    *    executes BEFORE the pending qcopy! */
+   struct vk_acceleration_structure qa, qb;
+   init_as(&qa, 0x30000000ULL, 0x8000ULL);
+   init_as(&qb, 0x30010000ULL, 0x8000ULL);
+   struct hk_query_pool qp;
+   init_query_pool(&qp, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                   8);
+   struct hk_buffer qdst;
+   init_buffer(&qdst, 0x31000000ULL, 0x1000ULL);
+
+   VkAccelerationStructureGeometryKHR tri_a = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .geometry.triangles = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+         .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+         .vertexData.deviceAddress = 0x32000000ULL,
+         .vertexStride = 12,
+         .maxVertex = 32,
+         .indexType = VK_INDEX_TYPE_NONE_KHR,
+      },
+   };
+   VkAccelerationStructureGeometryKHR tri_b = tri_a;
+   tri_b.geometry.triangles.vertexData.deviceAddress = 0x31000000ULL; /* overlaps qdst */
+   VkAccelerationStructureBuildRangeInfoKHR r1 = { .primitiveCount = 8 };
+   const VkAccelerationStructureBuildRangeInfoKHR *r1_ptr = &r1;
+   VkAccelerationStructureBuildGeometryInfoKHR info_a = make_blas_info(
+      &qa, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x33000000ULL, &tri_a, NULL);
+   VkAccelerationStructureBuildGeometryInfoKHR info_b = make_blas_info(
+      &qb, NULL, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+      0x33010000ULL, &tri_b, NULL);
+   VkAccelerationStructureKHR h_qa = vk_acceleration_structure_to_handle(&qa);
+
+   /* Use passthrough flush so intra-TU flushes (under both bfd and lld)
+    * exercise the real flush + deferred prop_write + qcopy emission path. */
+   g_flush_passthrough = true;
+
+   /* Case 2a: with kept barrier before prop_write; build B input overlaps qdst */
+   g_batch_count = 0;
+   g_imm_prop_calls = 0;
+   g_imm_qcopy_calls = 0;
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info_a, &r1_ptr);
+   hk_CmdPipelineBarrier2(cb, &kept_dep);
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      cb, 1, &h_qa, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+      hk_query_pool_to_handle(&qp), 0);
+   hk_CmdCopyQueryPoolResults(cb, hk_query_pool_to_handle(&qp), 0, 1,
+                              hk_buffer_to_handle(&qdst), 0, 8,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   assert(g_batch_count == 0 && g_imm_qcopy_calls == 0);
+   assert(util_dynarray_num_elements(&f.cmd.as_build_pending.qcopies,
+                                     struct hk_as_pending_qcopy) == 1);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info_b, &r1_ptr);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 1);
+   assert(g_imm_prop_calls == 1 && g_imm_qcopy_calls == 1);
+   hk_m5_as_build_pending_flush(&f.cmd);
+   assert(g_batch_count == 2 && g_batches[1].info_count == 1);
+
+   /* Case 2b: NO kept barrier at all, but pending qcopy still forces input-vs-
+    * pending-write check so build B (reading qdst) drains batch 1 first. */
+   g_batch_count = 0;
+   g_imm_prop_calls = 0;
+   g_imm_qcopy_calls = 0;
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info_a, &r1_ptr);
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      cb, 1, &h_qa, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+      hk_query_pool_to_handle(&qp), 0);
+   hk_CmdCopyQueryPoolResults(cb, hk_query_pool_to_handle(&qp), 0, 1,
+                              hk_buffer_to_handle(&qdst), 0, 8,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   assert(g_batch_count == 0 && !f.cmd.as_build_pending.had_kept_barrier);
+   assert(util_dynarray_num_elements(&f.cmd.as_build_pending.qcopies,
+                                     struct hk_as_pending_qcopy) == 1);
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info_b, &r1_ptr);
+   assert(g_batch_count == 1 && g_batches[0].info_count == 1);
+   assert(g_imm_prop_calls == 1 && g_imm_qcopy_calls == 1);
+   hk_m5_as_build_pending_flush(&f.cmd);
+   assert(g_batch_count == 2 && g_batches[1].info_count == 1);
+
+   /* Case 2c: qcopy destination overlapping pending build1 inputs drains qcopy */
+   struct hk_buffer qdst_over_a;
+   init_buffer(&qdst_over_a, 0x32000000ULL, 0x1000ULL);
+   g_batch_count = 0;
+   g_imm_prop_calls = 0;
+   g_imm_qcopy_calls = 0;
+   hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info_a, &r1_ptr);
+   hk_CmdPipelineBarrier2(cb, &kept_dep);
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      cb, 1, &h_qa, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+      hk_query_pool_to_handle(&qp), 0);
+   assert(!hk_as_build_pending_try_queue_qcopy(
+      &f.cmd, &qp, 0, 1, &qdst_over_a, 0, 8,
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   hk_m5_as_build_pending_flush(&f.cmd);
+   g_flush_passthrough = false;
+
+   /* 3. 512 builds x 8 geometries (indexed + transform), both no-barriers and
+    *    barrier-after-each, in both separate and interleaved buffer layouts:
+    *    all 512 coalesce into 1 batch of 512 infos / 4096 geoms cleanly. */
+   struct vk_acceleration_structure big_as[512];
+   VkAccelerationStructureGeometryKHR geoms[8];
+   VkAccelerationStructureBuildRangeInfoKHR ranges[8];
+   const VkAccelerationStructureBuildRangeInfoKHR *ranges_ptr = ranges;
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      /* mode 0: no barriers (separate), mode 1: kept barrier each (separate),
+       * mode 2: kept barrier each (interleaved single-buffer layout). */
+      const bool with_bar = (mode != 0);
+      const bool interleaved = (mode == 2);
+      g_batch_count = 0;
+      for (uint32_t i = 0; i < 512; ++i) {
+         uint64_t dst_va, scratch_va, in_base;
+         if (interleaved) {
+            uint64_t stride = 0x200000ULL;
+            in_base = 0x40000000ULL + i * stride;
+            dst_va = in_base + 0x10000ULL;
+            scratch_va = in_base + 0x80000ULL;
+         } else {
+            in_base = 0x50000000ULL + i * 0x8000ULL;
+            dst_va = 0x60000000ULL + i * 0x40000ULL;
+            scratch_va = 0x100000000ULL + i * 0x200000ULL;
+         }
+         init_as(&big_as[i], dst_va, 0x20000ULL);
+         for (uint32_t g = 0; g < 8; ++g) {
+            geoms[g] = (VkAccelerationStructureGeometryKHR){
+               .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+               .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+               .geometry.triangles = {
+                  .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                  .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+                  .vertexData.deviceAddress = in_base + g * 0x1000ULL,
+                  .vertexStride = 12,
+                  .maxVertex = 64,
+                  .indexType = VK_INDEX_TYPE_UINT16,
+                  .indexData.deviceAddress = in_base + g * 0x1000ULL + 0x600ULL,
+                  .transformData.deviceAddress = in_base + g * 0x1000ULL + 0x900ULL,
+               },
+            };
+            ranges[g] = (VkAccelerationStructureBuildRangeInfoKHR){
+               .primitiveCount = 32,
+            };
+         }
+         VkAccelerationStructureBuildGeometryInfoKHR info = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+            .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            .dstAccelerationStructure = vk_acceleration_structure_to_handle(&big_as[i]),
+            .geometryCount = 8,
+            .pGeometries = geoms,
+            .scratchData.deviceAddress = scratch_va,
+         };
+         hk_CmdBuildAccelerationStructuresKHR(cb, 1, &info, &ranges_ptr);
+         if (with_bar)
+            hk_CmdPipelineBarrier2(cb, &kept_dep);
+      }
+      assert(g_batch_count == 0);
+      hk_CmdPipelineBarrier2(cb, &drain_dep);
+      assert(g_batch_count == 1 && g_batches[0].info_count == 512);
+   }
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1602,6 +1827,7 @@ main(void)
    test_geometry_input_war_and_unbounded_drain();
    test_pre_batch_barrier_ordering(false);
    test_pre_batch_barrier_ordering(true);
+   test_input_interval_fastpath_and_qcopy_hazard();
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;
 }

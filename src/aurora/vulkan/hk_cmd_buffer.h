@@ -4854,6 +4854,13 @@ struct hk_as_build_va_interval {
    bool write;
 };
 
+struct hk_as_build_va_span {
+   uint64_t min_start;
+   uint64_t max_end;
+   uint32_t offset;
+   uint32_t count;
+};
+
 struct hk_query_pool;
 struct hk_buffer;
 
@@ -4882,8 +4889,16 @@ struct hk_as_build_pending {
    struct util_dynarray ranges;
    struct util_dynarray geom_offsets;
    struct util_dynarray intervals;
+   struct util_dynarray input_intervals;
+   struct util_dynarray input_spans;
    struct util_dynarray prop_writes;
    struct util_dynarray qcopies;
+   uint64_t intervals_min_start;
+   uint64_t intervals_max_end;
+   uint64_t writes_min_start;
+   uint64_t writes_max_end;
+   uint64_t inputs_min_start;
+   uint64_t inputs_max_end;
    VkAccelerationStructureTypeKHR type;
    bool has_type;
    bool has_unbounded_inputs;
@@ -4907,8 +4922,16 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->ranges = UTIL_DYNARRAY_INIT;
    p->geom_offsets = UTIL_DYNARRAY_INIT;
    p->intervals = UTIL_DYNARRAY_INIT;
+   p->input_intervals = UTIL_DYNARRAY_INIT;
+   p->input_spans = UTIL_DYNARRAY_INIT;
    p->prop_writes = UTIL_DYNARRAY_INIT;
    p->qcopies = UTIL_DYNARRAY_INIT;
+   p->intervals_min_start = UINT64_MAX;
+   p->intervals_max_end = 0;
+   p->writes_min_start = UINT64_MAX;
+   p->writes_max_end = 0;
+   p->inputs_min_start = UINT64_MAX;
+   p->inputs_max_end = 0;
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
    p->has_unbounded_inputs = false;
@@ -4932,8 +4955,16 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    util_dynarray_clear(&p->ranges);
    util_dynarray_clear(&p->geom_offsets);
    util_dynarray_clear(&p->intervals);
+   util_dynarray_clear(&p->input_intervals);
+   util_dynarray_clear(&p->input_spans);
    util_dynarray_clear(&p->prop_writes);
    util_dynarray_clear(&p->qcopies);
+   p->intervals_min_start = UINT64_MAX;
+   p->intervals_max_end = 0;
+   p->writes_min_start = UINT64_MAX;
+   p->writes_max_end = 0;
+   p->inputs_min_start = UINT64_MAX;
+   p->inputs_max_end = 0;
    p->has_type = false;
    p->has_unbounded_inputs = false;
    p->had_kept_barrier = false;
@@ -4956,6 +4987,8 @@ hk_as_build_pending_fini(struct hk_as_build_pending *p)
    util_dynarray_fini(&p->ranges);
    util_dynarray_fini(&p->geom_offsets);
    util_dynarray_fini(&p->intervals);
+   util_dynarray_fini(&p->input_intervals);
+   util_dynarray_fini(&p->input_spans);
    util_dynarray_fini(&p->prop_writes);
    util_dynarray_fini(&p->qcopies);
    hk_as_build_pending_init(p);

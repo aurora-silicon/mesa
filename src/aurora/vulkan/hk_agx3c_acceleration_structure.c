@@ -2822,14 +2822,18 @@ hk_m5_as_build_collect_call_intervals(
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
    VkAccelerationStructureTypeKHR *type_out, uint32_t *total_geoms_out,
-   struct hk_as_build_va_interval *intervals_out, uint32_t max_intervals,
-   uint32_t *interval_count_out, bool *has_unbounded_inputs_out)
+   struct hk_as_build_va_interval *intervals_out,
+   uint32_t *interval_count_out,
+   struct hk_as_build_va_interval *input_intervals_out,
+   uint32_t max_input_intervals, uint32_t *input_count_out,
+   bool *has_unbounded_inputs_out)
 {
    if (!infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS || !dev->vk.as_build_ops)
       return false;
 
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
+   uint32_t input_count = 0;
    bool has_unbounded_inputs = false;
    VkAccelerationStructureTypeKHR call_type =
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -2949,8 +2953,8 @@ hk_m5_as_build_collect_call_intervals(
          prims[g] = ppBuildRangeInfos[i][g].primitiveCount;
          primitives += prims[g];
          hk_m5_as_build_collect_geom_intervals(
-            geom, &ppBuildRangeInfos[i][g], intervals_out, &interval_count,
-            max_intervals, &has_unbounded_inputs);
+            geom, &ppBuildRangeInfos[i][g], input_intervals_out, &input_count,
+            max_input_intervals, &has_unbounded_inputs);
       }
 
       struct hk_agx3_as_layout layout;
@@ -3007,8 +3011,28 @@ hk_m5_as_build_collect_call_intervals(
    *type_out = call_type;
    *total_geoms_out = total_geoms;
    *interval_count_out = interval_count;
+   *input_count_out = input_count;
    *has_unbounded_inputs_out = has_unbounded_inputs;
    return true;
+}
+
+static inline void
+hk_m5_as_build_va_bounds(const struct hk_as_build_va_interval *iv,
+                         uint32_t count, bool writes_only,
+                         uint64_t *min_start_out, uint64_t *max_end_out)
+{
+   uint64_t min_start = UINT64_MAX;
+   uint64_t max_end = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (writes_only && !iv[i].write)
+         continue;
+      if (iv[i].start < min_start)
+         min_start = iv[i].start;
+      if (iv[i].end > max_end)
+         max_end = iv[i].end;
+   }
+   *min_start_out = min_start;
+   *max_end_out = max_end;
 }
 
 static bool
@@ -3018,10 +3042,91 @@ hk_m5_as_build_intervals_overlap_pending(
 {
    const uint32_t pending_count =
       util_dynarray_num_elements(&p->intervals, struct hk_as_build_va_interval);
+   if (!pending_count || !incoming_count)
+      return false;
+   uint64_t in_min, in_max;
+   hk_m5_as_build_va_bounds(incoming, incoming_count, false, &in_min, &in_max);
+   if (in_max <= p->intervals_min_start || p->intervals_max_end <= in_min)
+      return false;
+
    const struct hk_as_build_va_interval *pending = p->intervals.data;
    for (uint32_t i = 0; i < incoming_count; ++i) {
+      if (incoming[i].end <= p->intervals_min_start ||
+          p->intervals_max_end <= incoming[i].start)
+         continue;
       for (uint32_t j = 0; j < pending_count; ++j) {
          if (hk_as_build_va_intervals_conflict(&incoming[i], &pending[j]))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Check incoming write intervals (build dst/scratch or qcopy dst) against
+ * pending geometry input read intervals using whole-list and per-call VA bounds
+ * to short-circuit disjoint ranges in O(1) / O(calls). */
+static bool
+hk_m5_as_build_writes_overlap_pending_inputs(
+   const struct hk_as_build_pending *p,
+   const struct hk_as_build_va_interval *incoming, uint32_t incoming_count)
+{
+   const uint32_t span_count =
+      util_dynarray_num_elements(&p->input_spans, struct hk_as_build_va_span);
+   if (!span_count || !incoming_count)
+      return false;
+   uint64_t w_min, w_max;
+   hk_m5_as_build_va_bounds(incoming, incoming_count, true, &w_min, &w_max);
+   if (w_max <= p->inputs_min_start || p->inputs_max_end <= w_min)
+      return false;
+
+   const struct hk_as_build_va_span *spans = p->input_spans.data;
+   const struct hk_as_build_va_interval *pending_in = p->input_intervals.data;
+   for (uint32_t s = 0; s < span_count; ++s) {
+      if (w_max <= spans[s].min_start || spans[s].max_end <= w_min)
+         continue;
+      for (uint32_t i = 0; i < incoming_count; ++i) {
+         if (!incoming[i].write)
+            continue;
+         if (incoming[i].end <= spans[s].min_start ||
+             spans[s].max_end <= incoming[i].start)
+            continue;
+         const uint32_t end = spans[s].offset + spans[s].count;
+         for (uint32_t j = spans[s].offset; j < end; ++j) {
+            if (incoming[i].start < pending_in[j].end &&
+                pending_in[j].start < incoming[i].end)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Check incoming geometry input read intervals against pending write intervals
+ * (dst, scratch, and qcopy destinations) without scanning input-vs-input. */
+static bool
+hk_m5_as_build_inputs_overlap_pending_writes(
+   const struct hk_as_build_pending *p,
+   const struct hk_as_build_va_interval *incoming_inputs, uint32_t input_count)
+{
+   const uint32_t pending_count =
+      util_dynarray_num_elements(&p->intervals, struct hk_as_build_va_interval);
+   if (!pending_count || !input_count)
+      return false;
+   uint64_t in_min, in_max;
+   hk_m5_as_build_va_bounds(incoming_inputs, input_count, false, &in_min,
+                            &in_max);
+   if (in_max <= p->writes_min_start || p->writes_max_end <= in_min)
+      return false;
+
+   const struct hk_as_build_va_interval *pending = p->intervals.data;
+   for (uint32_t j = 0; j < pending_count; ++j) {
+      if (!pending[j].write)
+         continue;
+      if (in_max <= pending[j].start || pending[j].end <= in_min)
+         continue;
+      for (uint32_t i = 0; i < input_count; ++i) {
+         if (incoming_inputs[i].start < pending[j].end &&
+             pending[j].start < incoming_inputs[i].end)
             return true;
       }
    }
@@ -3142,6 +3247,7 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
     * steady-state malloc churn. */
    if (!p->infos.capacity && !p->geoms.capacity && !p->ranges.capacity &&
        !p->geom_offsets.capacity && !p->intervals.capacity &&
+       !p->input_intervals.capacity && !p->input_spans.capacity &&
        !p->prop_writes.capacity && !p->qcopies.capacity) {
       hk_as_build_pending_clear(&local);
       *p = local;
@@ -3321,6 +3427,12 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
+   for (uint32_t i = 0; i < count; ++i) {
+      if (iv[i].start < p->intervals_min_start)
+         p->intervals_min_start = iv[i].start;
+      if (iv[i].end > p->intervals_max_end)
+         p->intervals_max_end = iv[i].end;
+   }
    if (p->had_kept_barrier) {
       const uint32_t pending_infos = util_dynarray_num_elements(
          &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
@@ -3416,7 +3528,8 @@ hk_as_build_pending_try_queue_qcopy(
       .end = dst_end,
       .write = true,
    };
-   if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1))
+   if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1) ||
+       hk_m5_as_build_writes_overlap_pending_inputs(p, &dst_iv, 1))
       return false;
 
    /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
@@ -3446,6 +3559,14 @@ hk_as_build_pending_try_queue_qcopy(
                return false;
             *slot_iv = dst_iv;
          }
+         if (dst_addr < p->intervals_min_start)
+            p->intervals_min_start = dst_addr;
+         if (dst_end > p->intervals_max_end)
+            p->intervals_max_end = dst_end;
+         if (dst_addr < p->writes_min_start)
+            p->writes_min_start = dst_addr;
+         if (dst_end > p->writes_max_end)
+            p->writes_max_end = dst_end;
          prev->query_count += queryCount;
          prev->dst_end = dst_end;
          return true;
@@ -3478,6 +3599,14 @@ hk_as_build_pending_try_queue_qcopy(
       .dst_end = dst_end,
    };
    *slot_iv = dst_iv;
+   if (dst_addr < p->intervals_min_start)
+      p->intervals_min_start = dst_addr;
+   if (dst_end > p->intervals_max_end)
+      p->intervals_max_end = dst_end;
+   if (dst_addr < p->writes_min_start)
+      p->writes_min_start = dst_addr;
+   if (dst_end > p->writes_max_end)
+      p->writes_max_end = dst_end;
    return true;
 }
 
@@ -3505,25 +3634,40 @@ hk_m5_as_build_pending_try_queue(
          return false;
       total_geom_cap += pInfos[i].geometryCount;
    }
-   const uint32_t max_intervals = infoCount * 3u + total_geom_cap * 3u;
-   struct hk_as_build_va_interval stack_intervals[64];
+   const uint32_t max_intervals = infoCount * 3u;
+   const uint32_t max_input_intervals = total_geom_cap * 3u;
+   struct hk_as_build_va_interval stack_intervals[32];
+   struct hk_as_build_va_interval stack_inputs[64];
    struct hk_as_build_va_interval *intervals =
       max_intervals <= ARRAY_SIZE(stack_intervals)
          ? stack_intervals
          : malloc(max_intervals * sizeof(*intervals));
-   if (!intervals)
+   struct hk_as_build_va_interval *input_intervals =
+      max_input_intervals <= ARRAY_SIZE(stack_inputs)
+         ? stack_inputs
+         : malloc(max_input_intervals * sizeof(*input_intervals));
+   if (!intervals || (max_input_intervals && !input_intervals)) {
+      if (intervals != stack_intervals)
+         free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
+   }
 
    VkAccelerationStructureTypeKHR call_type =
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
+   uint32_t input_count = 0;
    bool incoming_unbounded = false;
    if (!hk_m5_as_build_collect_call_intervals(
           dev, infoCount, pInfos, ppBuildRangeInfos, &call_type, &total_geoms,
-          intervals, max_intervals, &interval_count, &incoming_unbounded)) {
+          intervals, &interval_count, input_intervals, max_input_intervals,
+          &input_count, &incoming_unbounded)) {
       if (intervals != stack_intervals)
          free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
    }
 
@@ -3532,6 +3676,7 @@ hk_m5_as_build_pending_try_queue(
       &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
    const uint32_t pending_geoms = util_dynarray_num_elements(
       &p->geoms, VkAccelerationStructureGeometryKHR);
+   const bool check_inputs = p->had_kept_barrier || p->qcopies.size != 0;
    if (pending_infos &&
        (pending_infos + infoCount > HK_M5_AS_BATCH_MAX_INFOS ||
         pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
@@ -3539,13 +3684,21 @@ hk_m5_as_build_pending_try_queue(
         (p->had_kept_barrier &&
          (p->has_unbounded_inputs || incoming_unbounded)) ||
         hk_m5_as_build_intervals_overlap_pending(p, intervals,
-                                                 interval_count))) {
+                                                 interval_count) ||
+        (p->had_kept_barrier &&
+         hk_m5_as_build_writes_overlap_pending_inputs(p, intervals,
+                                                      interval_count)) ||
+        (check_inputs &&
+         hk_m5_as_build_inputs_overlap_pending_writes(p, input_intervals,
+                                                      input_count)))) {
       if (flushed_prior_out)
          *flushed_prior_out = true;
       hk_m5_as_build_pending_flush(cmd);
       if (vk_command_buffer_has_error(&cmd->vk)) {
          if (intervals != stack_intervals)
             free(intervals);
+         if (input_intervals != stack_inputs)
+            free(input_intervals);
          return true;
       }
    }
@@ -3555,6 +3708,8 @@ hk_m5_as_build_pending_try_queue(
    const unsigned saved_ranges = p->ranges.size;
    const unsigned saved_offsets = p->geom_offsets.size;
    const unsigned saved_intervals = p->intervals.size;
+   const unsigned saved_inputs = p->input_intervals.size;
+   const unsigned saved_spans = p->input_spans.size;
    const bool saved_has_type = p->has_type;
    const VkAccelerationStructureTypeKHR saved_type = p->type;
 
@@ -3574,19 +3729,31 @@ hk_m5_as_build_pending_try_queue(
       ? util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval,
                            interval_count)
       : NULL;
+   struct hk_as_build_va_interval *dst_inputs = input_count
+      ? util_dynarray_grow(&p->input_intervals, struct hk_as_build_va_interval,
+                           input_count)
+      : NULL;
+   struct hk_as_build_va_span *dst_span = input_count
+      ? util_dynarray_grow(&p->input_spans, struct hk_as_build_va_span, 1)
+      : NULL;
 
    if (!dst_infos || !dst_offsets ||
        (total_geoms && (!dst_geoms || !dst_ranges)) ||
-       (interval_count && !dst_intervals)) {
+       (interval_count && !dst_intervals) ||
+       (input_count && (!dst_inputs || !dst_span))) {
       p->infos.size = saved_infos;
       p->geoms.size = saved_geoms;
       p->ranges.size = saved_ranges;
       p->geom_offsets.size = saved_offsets;
       p->intervals.size = saved_intervals;
+      p->input_intervals.size = saved_inputs;
+      p->input_spans.size = saved_spans;
       p->has_type = saved_has_type;
       p->type = saved_type;
       if (intervals != stack_intervals)
          free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
    }
 
@@ -3606,8 +3773,40 @@ hk_m5_as_build_pending_try_queue(
          local_geom++;
       }
    }
-   if (interval_count)
+   if (interval_count) {
       memcpy(dst_intervals, intervals, interval_count * sizeof(*intervals));
+      for (uint32_t i = 0; i < interval_count; ++i) {
+         if (intervals[i].start < p->intervals_min_start)
+            p->intervals_min_start = intervals[i].start;
+         if (intervals[i].end > p->intervals_max_end)
+            p->intervals_max_end = intervals[i].end;
+         if (intervals[i].write) {
+            if (intervals[i].start < p->writes_min_start)
+               p->writes_min_start = intervals[i].start;
+            if (intervals[i].end > p->writes_max_end)
+               p->writes_max_end = intervals[i].end;
+         }
+      }
+   }
+   if (input_count) {
+      const uint32_t input_base =
+         saved_inputs / sizeof(struct hk_as_build_va_interval);
+      memcpy(dst_inputs, input_intervals,
+             input_count * sizeof(*input_intervals));
+      uint64_t in_min, in_max;
+      hk_m5_as_build_va_bounds(input_intervals, input_count, false, &in_min,
+                               &in_max);
+      *dst_span = (struct hk_as_build_va_span){
+         .min_start = in_min,
+         .max_end = in_max,
+         .offset = input_base,
+         .count = input_count,
+      };
+      if (in_min < p->inputs_min_start)
+         p->inputs_min_start = in_min;
+      if (in_max > p->inputs_max_end)
+         p->inputs_max_end = in_max;
+   }
 
    if (saved_infos && p->had_kept_barrier) {
       p->has_pre_barrier = true;
@@ -3622,6 +3821,8 @@ hk_m5_as_build_pending_try_queue(
 
    if (intervals != stack_intervals)
       free(intervals);
+   if (input_intervals != stack_inputs)
+      free(input_intervals);
    return true;
 }
 
