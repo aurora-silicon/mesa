@@ -671,8 +671,9 @@ publish_refit_metadata(uint jobs, uint64_t image_bytes, uint64_t output_bvh)
 }
 
 /* Compute half the bounding-box surface area with NoContraction, padding any
- * flat axis to match agx3_envelope.comp. Kept in a pure helper (no buffer
- * references) so glslang's precise propagation stays local. */
+ * flat axis and clamping the area to match agx3_envelope.comp. Kept in a pure
+ * helper (no buffer references) so glslang's precise propagation stays
+ * local. */
 float
 envelope_half_area(vec3 lo, inout vec3 hi, inout uint status)
 {
@@ -691,7 +692,10 @@ envelope_half_area(vec3 lo, inout vec3 hi, inout uint status)
    precise float xz = extent.x * extent.z;
    precise float yz = extent.y * extent.z;
    precise float area = (xy + xz) + yz;
-   return area;
+   if (any(isinf(extent)))
+      status |= HK_AGX3_LEAF_RANGE;
+   return clamp(area, uintBitsToFloat(0x00800000u),
+                uintBitsToFloat(0x7f7fffffu));
 }
 
 void
@@ -748,9 +752,6 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
    vec3 lo = root_bounds.min, hi = root_bounds.max;
    float area = envelope_half_area(lo, hi, status);
    uint inverse_bits = reciprocal_rte(area);
-   float inverse = uintBitsToFloat(inverse_bits);
-   if (!(area > 0.0) || isinf(area) || isinf(inverse))
-      status |= HK_AGX3_LEAF_RANGE;
    if (status != 0u) {
       DEREF(envelope_status) = status;
       return;

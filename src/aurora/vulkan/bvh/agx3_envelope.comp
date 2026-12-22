@@ -225,10 +225,14 @@ main()
    precise float xz = extent.x * extent.z;
    precise float yz = extent.y * extent.z;
    precise float area = (xy + xz) + yz;
-   uint inverse_bits = reciprocal_rte(area);
-   float inverse = uintBitsToFloat(inverse_bits);
-   if (!(area > 0.0) || isinf(area) || isinf(inverse))
+   /* The nodes hold every box with finite extents, but its area can underflow
+    * or overflow in float32. Clamp it to the closest normal value, so that the
+    * reciprocal is finite and not zero. */
+   if (any(isinf(extent)))
       status |= HK_AGX3_LEAF_RANGE;
+   uint inverse_bits =
+      reciprocal_rte(clamp(area, uintBitsToFloat(0x00800000u),
+                           uintBitsToFloat(0x7f7fffffu)));
    if (status != 0) {
       DEREF(INDEX(uint32_t, args.status, id)) = status;
       return;
