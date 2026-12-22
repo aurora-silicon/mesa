@@ -42,6 +42,19 @@ m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
       }
    }
    nir_cursor start = nir_before_cf_list(&entry->body);
+   if (count) {
+      /* Keep constants out of the masked segments. SSA repair would turn one
+       * used across a barrier into a phi, and output offsets must stay
+       * constant. */
+      nir_foreach_block(block, entry) {
+         nir_foreach_instr_safe(in, block) {
+            if (in->type == nir_instr_type_load_const) {
+               nir_instr_move(start, in);
+               start = nir_after_instr(in);
+            }
+         }
+      }
+   }
    for (unsigned k = 0; k <= count; ++k) {
       nir_cf_list segment;
       nir_cf_extract(&segment, start,
