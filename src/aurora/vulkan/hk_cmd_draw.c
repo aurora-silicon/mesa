@@ -12005,8 +12005,9 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          u_decomposed_prims_for_vertices(mode2, draw1.b.count[0]);
    }
 
-   /* Stage 1 rast_sw runs with the user GS root (vp1/gp1) plus conservative_vp
-    * pointing at vp2, writing un-dilated GS outputs (and XFB) into vp2. */
+   /* Stage 1 rast_sw runs with the root of the first GS (vp1/gp1) plus
+    * conservative_vp pointing at vp2, writing its un-dilated outputs into vp2
+    * and its XFB. */
    gfx->root = stage1_root;
    cs = hk_refresh_pre_gfx_cs(cmd, cs);
    if (!cs)
@@ -12049,13 +12050,13 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 static struct agx_draw
-hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                               struct agx_draw draw)
+hk_launch_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                          struct agx_draw draw)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
-   struct hk_api_shader *user_gs = gfx->shaders[MESA_SHADER_GEOMETRY];
-   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(user_gs);
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
 
    const uint64_t stage2_root = gfx->root;
    const uint64_t saved_vp = desc->root.draw.vertex_params;
@@ -12068,7 +12069,7 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
    desc->root.draw.vertex_outputs = hk_bound_sw_vs_before_gs(gfx)->b.info.outputs;
    desc->root.draw.conservative_vp = gfx->conservative_stage2_vp.gpu;
-   desc->root.draw.api_gs = 1;
+   desc->root.draw.api_gs = !gs->is_passthrough || gfx->folded_gs;
    const uint64_t stage1_root =
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (!stage1_root) {
@@ -12084,9 +12085,8 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct agx_draw draw1 = hk_launch_gs_prerast(cmd, cs, draw, false);
    struct agx_draw draw2 = hk_launch_conservative_stage2(
-      cmd, cs, rast_sw, draw1,
-      user_gs->variants[HK_GS_VARIANT_RAST].info.gs.mode, stage1_root,
-      stage2_root);
+      cmd, cs, rast_sw, draw1, gs->variants[HK_GS_VARIANT_RAST].info.gs.mode,
+      stage1_root, stage2_root);
 
    desc->root.draw.vertex_params = saved_vp;
    desc->root.draw.geometry_params = saved_gp;
@@ -23726,6 +23726,30 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* The clip distance to emit. An emitted vertex can lie outside the input
+ * triangle, where the interpolated distance can have a sign that the triangle
+ * has nowhere. */
+static nir_def *
+hk_conservative_clip_distance(nir_builder *b, nir_def *const in[3],
+                              nir_def *interp)
+{
+   /* A NaN is on neither side of the plane and has to reach the clipper. */
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *inside = nir_imm_true(b), *outside = nir_imm_true(b);
+   for (unsigned v = 0; v < 3; ++v) {
+      inside = nir_iand(b, inside, nir_fge_imm(b, in[v], 0.0f));
+      outside = nir_iand(b, outside, nir_fle_imm(b, in[v], 0.0f));
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+
+   /* A triangle that is not inside and at most touches the plane has no area
+    * left after clipping. Its smallest distance is negative. */
+   nir_def *lo = nir_fmin(b, nir_fmin(b, in[0], in[1]), in[2]);
+   return nir_bcsel(b, inside, nir_fmax_imm(b, interp, 0.0f),
+                    nir_bcsel(b, outside, nir_fmin(b, interp, lo), interp));
+}
+
 static void
 hk_conservative_emit_vertex(nir_builder *b,
                             const struct poly_passthrough_gs_key *key,
@@ -23744,12 +23768,14 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_def *offset = zero;
       unsigned num_slots = 1;
       unsigned comps = key->output_components[loc];
+      bool distance = false;
       if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
          adjusted_loc--;
          offset = one;
       }
       if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
           adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+         distance = true;
          num_slots =
             key->cull_distance_array_size + key->clip_distance_array_size;
          comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
@@ -23761,6 +23787,7 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
+      nir_def *interp = NULL;
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
@@ -23769,18 +23796,30 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = in_vals[loc][0];
       } else {
-         nir_def *is_flat =
-            nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-         nir_def *interp = nir_fadd(
+         interp = nir_fadd(
             b,
             nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
                      nir_fmul(b, in_vals[loc][1], k1)),
             nir_fmul(b, in_vals[loc][2], k2));
+         nir_def *is_flat = nir_ine_imm(
+            b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
          val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {
-         nir_store_output(b, nir_channel(b, val, c), offset,
+         nir_def *out = nir_channel(b, val, c);
+         /* The clipper needs the distance at each emitted vertex. A fragment
+          * shader that does not read the slot counts it as flat. The cull
+          * distances after them are only read. */
+         if (distance &&
+             (loc - adjusted_loc) * 4 + c < key->clip_distance_array_size) {
+            nir_def *in[3];
+            for (unsigned v = 0; v < 3; ++v)
+               in[v] = nir_channel(b, in_vals[loc][v], c);
+            out =
+               hk_conservative_clip_distance(b, in, nir_channel(b, interp, c));
+         }
+         nir_store_output(b, out, offset,
                           .io_semantics = sem, .src_type = type, .component = c);
       }
    }
@@ -23863,12 +23902,42 @@ hk_conservative_clip_plane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* Whether some cull half-space has no input vertex with a distance >= 0, the
+ * rule of agx_nir_lower_cull_distance_vs(). */
+static nir_def *
+hk_conservative_culled(nir_builder *b,
+                       const struct poly_passthrough_gs_key *key,
+                       nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3])
+{
+   /* A NaN is not >= 0, also when the tests of several planes are merged. */
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *culled = nir_imm_false(b);
+   for (unsigned i = 0; i < key->cull_distance_array_size; ++i) {
+      const unsigned c = key->clip_distance_array_size + i;
+      nir_def **in = in_vals[VARYING_SLOT_CLIP_DIST0 + c / 4];
+      if (!in[0])
+         continue;
+
+      nir_def *inside = nir_imm_false(b);
+      for (unsigned v = 0; v < 3; ++v) {
+         inside = nir_ior(
+            b, inside, nir_fge_imm(b, nir_channel(b, in[v], c % 4), 0.0f));
+      }
+      culled = nir_ior(b, culled, nir_inot(b, inside));
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+   return culled;
+}
+
 static void
 hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 {
    nir_shader *s = b->shader;
    const struct poly_passthrough_gs_key *key = key_;
    assert(u_reduced_prim(key->prim) == MESA_PRIM_TRIANGLES);
+   assert(!key->xfb_info.output_count &&
+          "transform feedback captures the triangle before it is dilated");
 
    uint64_t outputs =
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
@@ -23881,7 +23950,11 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    u_foreach_bit(i, key->barycentrics)
       s->info.outputs_written |= BITFIELD64_BIT(weight_slots[i]);
    s->info.clip_distance_array_size = key->clip_distance_array_size;
-   s->info.cull_distance_array_size = key->cull_distance_array_size;
+   /* Cull distances apply to the input triangle, not to each triangle of its
+    * dilated polygon, so test them here and leave none to the rasterized
+    * vertices. */
+   const bool cull = key->cull_distance_array_size != 0;
+   s->info.cull_distance_array_size = 0;
    s->info.stage = MESA_SHADER_GEOMETRY;
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -23890,13 +23963,6 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    s->info.gs.invocations = 1;
    s->info.gs.active_stream_mask = 1;
    s->info.internal = false;
-
-   if (key->xfb_info.output_count) {
-      size_t size = nir_xfb_info_size(key->xfb_info.output_count);
-      s->xfb_info = ralloc_memdup(s, &key->xfb_info, size);
-      s->info.has_transform_feedback_varyings = true;
-      memcpy(s->info.xfb_stride, key->xfb_stride, sizeof(key->xfb_stride));
-   }
 
    unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
    nir_def *zero = nir_imm_int(b, 0);
@@ -24000,6 +24066,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    nir_def *valid = nir_iand(
       b, nir_iand(b, w_pos, has_size),
       nir_fgt_imm(b, nir_fabs(b, det), 1e-12f));
+
+   if (cull)
+      nir_push_if(b, nir_inot(b, hk_conservative_culled(b, key, in_vals)));
 
    nir_push_if(b, valid);
    {
@@ -24548,8 +24617,71 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
    nir_pop_if(b, NULL);
 
+   if (cull)
+      nir_pop_if(b, NULL);
+
    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
+}
+
+/* Set or clear the conservative geometry shader chained after the bound
+ * geometry shader. */
+static void
+hk_set_conservative_gs(struct hk_graphics_state *gfx,
+                       struct hk_api_shader *cons)
+{
+   if (gfx->conservative_gs == cons)
+      return;
+
+   gfx->conservative_gs = cons;
+   gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+   gfx->dirty |= HK_DIRTY_VARYINGS;
+}
+
+/* The conservative geometry shader to chain after `gs`. It reads the triangles
+ * that the compute raster variant of `gs` writes. */
+static struct hk_api_shader *
+hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
+                         uint64_t per_vertex)
+{
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
+   assert(rast_sw->compiled);
+   size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = alloca(key_size);
+   *key = (struct poly_passthrough_gs_key){
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = rast_sw->b.info.outputs & ~per_vertex,
+      .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
+      .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
+   };
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   VkResult result;
+   struct hk_api_shader *cons = hk_meta_shader(
+      hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
+   if (!cons)
+      vk_command_buffer_set_error(&cmd->vk, result);
+   return cons;
 }
 
 static void
@@ -24574,69 +24706,17 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* If there's an application geometry shader, bind or clear the chained
     * conservative overestimate passthrough GS without replacing the user GS. */
    if (gs && !gs->is_passthrough) {
-      const bool user_gs_cons = hk_conservative_rast_user_gs_active(cmd);
-      if (!user_gs_cons) {
-         if (gfx->conservative_gs != NULL) {
-            gfx->conservative_gs = NULL;
-            gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-            gfx->dirty |= HK_DIRTY_VARYINGS;
-         }
-         return;
+      struct hk_api_shader *cons = NULL;
+      if (hk_conservative_rast_user_gs_active(cmd)) {
+         cons = hk_conservative_gs_after(
+            cmd, gs,
+            hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+               ->info.fs.per_vertex_inputs);
+         if (!cons)
+            return;
       }
-
-      const uint64_t per_vertex =
-         hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-            ->info.fs.per_vertex_inputs;
-      struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
-      size_t key_size = poly_passthrough_gs_key_size(0);
-      struct poly_passthrough_gs_key *key = alloca(key_size);
-      *key = (struct poly_passthrough_gs_key){
-         .prim = MESA_PRIM_TRIANGLES,
-         .outputs = rast_sw->b.info.outputs & ~per_vertex,
-         .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
-         .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
-         .vertex_indices = per_vertex != 0,
-         .barycentrics =
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
-                ? 2
-                : 0),
-      };
-      for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-         unsigned num_comps = 0;
-         switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-         }
-         key->output_components[i] = num_comps ?: 4;
-         key->output_types[i] = nir_type_uint32;
-      }
-
-      VkResult result;
-      struct hk_api_shader *cons = hk_meta_shader(
-         hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
-      if (!cons) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
-      if (gfx->conservative_gs != cons) {
-         gfx->conservative_gs = cons;
-         gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-         gfx->dirty |= HK_DIRTY_VARYINGS;
-      }
+      hk_set_conservative_gs(gfx, cons);
       return;
-   }
-
-   if (gfx->conservative_gs != NULL) {
-      gfx->conservative_gs = NULL;
-      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-      gfx->dirty |= HK_DIRTY_VARYINGS;
    }
 
    /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
@@ -24690,6 +24770,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
+      hk_set_conservative_gs(gfx, NULL);
       if (gs != NULL) {
          assert(gs->is_passthrough);
          const bool folded_gs = gfx->folded_gs;
@@ -24698,6 +24779,13 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       }
       return;
    }
+
+   /* Transform feedback captures the primitive that the last vertex stage
+    * writes, so a plain passthrough captures it and the dilation follows in a
+    * chained stage, as after an application geometry shader. That stage also
+    * serves the per-vertex inputs, from the vertices the capture saves. */
+   const bool capture_first = conservative && xfb_outputs;
+   const uint64_t gs_per_vertex = capture_first ? 0 : per_vertex;
 
    /* Else, we need to bind a passthrough GS */
    size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
@@ -24708,10 +24796,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       .outputs = last_sw->b.info.outputs,
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
-      .vertex_indices = per_vertex != 0,
+      .vertex_indices = gs_per_vertex != 0,
       .barycentrics =
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
@@ -24753,7 +24843,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    VkResult result;
    gs = hk_meta_shader(dev,
-                       conservative   ? HK_META_GS_CONSERVATIVE
+                       capture_first  ? HK_META_GS_NATIVE
+                       : conservative ? HK_META_GS_CONSERVATIVE
                        : line_stipple ? HK_META_GS_LINE_STIPPLE
                                       : HK_META_GS_NATIVE,
                        key, &result);
@@ -24761,9 +24852,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   struct hk_api_shader *cons = NULL;
+   if (capture_first) {
+      cons = hk_conservative_gs_after(cmd, gs, per_vertex);
+      if (!cons)
+         return;
+   }
    const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    gfx->folded_gs = folded_gs;
+   hk_set_conservative_gs(gfx, cons);
 }
 
 static void
@@ -28628,7 +28726,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (geom) {
          if (cmd->state.gfx.conservative_gs)
-            draw = hk_launch_user_gs_conservative(cmd, ccs, draw);
+            draw = hk_launch_gs_conservative(cmd, ccs, draw);
          else
             draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
       }
@@ -30598,6 +30696,51 @@ hk_agx3_vdm_chunk_compact_base(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+/* Where the records of one indirect-count draw start in the VDM stream, as
+ * runs of evenly spaced addresses. Starts in the caller's stack array and
+ * moves to the heap when that is full. */
+struct hk_vdm_span_list {
+   struct libagx_vdm_draw_span *spans;
+   struct libagx_vdm_draw_span *stack_spans;
+   uint32_t cap;
+   uint32_t count;
+};
+
+static bool
+hk_vdm_span_list_grow(struct hk_cmd_buffer *cmd, struct hk_vdm_span_list *list)
+{
+   uint32_t new_cap = list->cap * 2;
+   struct libagx_vdm_draw_span *grown =
+      malloc((size_t)new_cap * sizeof(*grown));
+   if (!grown) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   memcpy(grown, list->spans, (size_t)list->count * sizeof(*grown));
+   if (list->spans != list->stack_spans)
+      free(list->spans);
+   list->spans = grown;
+   list->cap = new_cap;
+   return true;
+}
+
+static inline bool
+hk_vdm_span_list_append(struct hk_cmd_buffer *cmd,
+                        struct hk_vdm_span_list *list, uint32_t draw_id,
+                        uint64_t draw_addr)
+{
+   if (likely(libagx_vdm_span_append(list->spans, &list->count, list->cap,
+                                     draw_id, draw_addr)))
+      return true;
+   if (!hk_vdm_span_list_grow(cmd, list))
+      return false;
+
+   ASSERTED bool appended = libagx_vdm_span_append(
+      list->spans, &list->count, list->cap, draw_id, draw_addr);
+   assert(appended);
+   return true;
+}
+
 /* Hoisted multi-draw indirect emitter for AGX3 (native G15/HAL200 and
  * HAL300/M5), covering both ordinary and batched robust-index indirect
  * sequences once an earlier record has warmed state and proved eligibility.
@@ -30606,15 +30749,19 @@ hk_agx3_vdm_chunk_compact_base(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * call; per-record work is reduced to copying the pre-baked templates and
  * patching only the dynamic addresses.
  *
+ * With record_spans, the VDM address where each record starts is appended to
+ * the list, as hk_draw_indirect_count_vdm_truncate() needs it.
+ *
  * Returns the first draw_id >= start not emitted (draw_count on full
  * completion; < draw_count if an edge case or error requires the general
  * emitter). */
-__attribute__((hot)) uint32_t
-hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
-                            const struct agx_draw *template_draw,
-                            uint64_t buffer, uint32_t stride, uint32_t start,
-                            uint32_t draw_count,
-                            struct hk_robust_index_batch *batch)
+static __attribute__((hot)) uint32_t
+hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
+                                  const struct agx_draw *template_draw,
+                                  uint64_t buffer, uint32_t stride,
+                                  uint32_t start, uint32_t draw_count,
+                                  struct hk_robust_index_batch *batch,
+                                  struct hk_vdm_span_list *record_spans)
 {
    if (start >= draw_count || vk_command_buffer_has_error(&cmd->vk))
       return start;
@@ -30890,6 +31037,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       }
 
       uint8_t *out = cs->current;
+      const uint64_t record_addr = hk_cs_current_addr(cs);
       bool tail_emitted = false;
 
       if (republishes) {
@@ -31011,6 +31159,10 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
 
       cs->current = out;
       emitted++;
+
+      if (record_spans &&
+          unlikely(!hk_vdm_span_list_append(cmd, record_spans, i, record_addr)))
+         break;
    }
 
    if (emitted) {
@@ -31053,6 +31205,17 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
    }
 
    return start + emitted;
+}
+
+uint32_t
+hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
+                            const struct agx_draw *template_draw,
+                            uint64_t buffer, uint32_t stride, uint32_t start,
+                            uint32_t draw_count,
+                            struct hk_robust_index_batch *batch)
+{
+   return hk_agx3_emit_indirect_multi_spans(cmd, template_draw, buffer, stride,
+                                            start, draw_count, batch, NULL);
 }
 
 static bool
@@ -32113,55 +32276,14 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 }
 
 static bool
-hk_vdm_spans_grow(struct hk_cmd_buffer *cmd,
-                  struct libagx_vdm_draw_span **spans,
-                  struct libagx_vdm_draw_span *stack_spans,
-                  uint32_t *span_cap, uint32_t num_spans)
-{
-   uint32_t new_cap = *span_cap * 2;
-   struct libagx_vdm_draw_span *grown =
-      malloc((size_t)new_cap * sizeof(*grown));
-   if (!grown) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return false;
-   }
-   memcpy(grown, *spans, (size_t)num_spans * sizeof(*grown));
-   if (*spans != stack_spans)
-      free(*spans);
-   *spans = grown;
-   *span_cap = new_cap;
-   return true;
-}
-
-static bool
-hk_vdm_spans_append_one(struct hk_cmd_buffer *cmd,
-                        struct libagx_vdm_draw_span **spans,
-                        struct libagx_vdm_draw_span *stack_spans,
-                        uint32_t *span_cap, uint32_t *num_spans,
-                        uint32_t draw_id, uint64_t draw_addr)
-{
-   if (libagx_vdm_span_append(*spans, num_spans, *span_cap, draw_id, draw_addr))
-      return true;
-   if (!hk_vdm_spans_grow(cmd, spans, stack_spans, span_cap, *num_spans))
-      return false;
-
-   ASSERTED bool appended =
-      libagx_vdm_span_append(*spans, num_spans, *span_cap, draw_id, draw_addr);
-   assert(appended);
-   return true;
-}
-
-static bool
-hk_vdm_spans_append_range(struct hk_cmd_buffer *cmd,
-                          struct libagx_vdm_draw_span **spans,
-                          struct libagx_vdm_draw_span *stack_spans,
-                          uint32_t *span_cap, uint32_t *num_spans,
-                          uint32_t first, uint32_t count, uint64_t base_addr,
-                          uint32_t stride)
+hk_vdm_span_list_append_range(struct hk_cmd_buffer *cmd,
+                              struct hk_vdm_span_list *list, uint32_t first,
+                              uint32_t count, uint64_t base_addr,
+                              uint32_t stride)
 {
    assert(count > 0 && stride > 0);
-   if (*num_spans > 0) {
-      struct libagx_vdm_draw_span *last = &(*spans)[*num_spans - 1];
+   if (list->count > 0) {
+      struct libagx_vdm_draw_span *last = &list->spans[list->count - 1];
       if (last->first + last->count == first && last->stride == stride &&
           base_addr == last->base_addr + (uint64_t)last->count * stride) {
          last->count += count;
@@ -32169,11 +32291,10 @@ hk_vdm_spans_append_range(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (*num_spans >= *span_cap &&
-       !hk_vdm_spans_grow(cmd, spans, stack_spans, span_cap, *num_spans))
+   if (list->count >= list->cap && !hk_vdm_span_list_grow(cmd, list))
       return false;
 
-   (*spans)[(*num_spans)++] = (struct libagx_vdm_draw_span){
+   list->spans[list->count++] = (struct libagx_vdm_draw_span){
       .base_addr = base_addr,
       .first = first,
       .count = count,
@@ -32587,9 +32708,11 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       return true;
 
    struct libagx_vdm_draw_span stack_spans[64];
-   struct libagx_vdm_draw_span *spans = stack_spans;
-   uint32_t span_cap = ARRAY_SIZE(stack_spans);
-   uint32_t num_spans = 0;
+   struct hk_vdm_span_list spans = {
+      .spans = stack_spans,
+      .stack_spans = stack_spans,
+      .cap = ARRAY_SIZE(stack_spans),
+   };
 
    int eligible = agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    struct hk_addr_range ib = gfx->index.buffer;
@@ -32618,8 +32741,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          goto out;
       }
 
-      if (!hk_vdm_spans_append_one(cmd, &spans, stack_spans, &span_cap,
-                                   &num_spans, 0, draw_addr))
+      if (!hk_vdm_span_list_append(cmd, &spans, 0, draw_addr))
          goto out;
    }
 
@@ -32704,9 +32826,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             assert(batch_n >= 1);
 
             const uint64_t chunk_addr = hk_cs_current_addr(cs);
-            if (!hk_vdm_spans_append_range(cmd, &spans, stack_spans, &span_cap,
-                                           &num_spans, draw_id, batch_n,
-                                           chunk_addr, rec_bytes))
+            if (!hk_vdm_span_list_append_range(cmd, &spans, draw_id, batch_n,
+                                               chunk_addr, rec_bytes))
                goto out;
 
             uint32_t *dst = (uint32_t *)cs->current;
@@ -32782,9 +32903,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
                MIN2(maxDrawCount - first, available / record_size);
             const uint64_t base = hk_cs_current_addr(cs);
             assert(count > 0);
-            if (!hk_vdm_spans_append_range(cmd, &spans, stack_spans, &span_cap,
-                                           &num_spans, first, count, base,
-                                           record_size))
+            if (!hk_vdm_span_list_append_range(cmd, &spans, first, count, base,
+                                               record_size))
                goto out;
 
             draw.b.ptr = in + (uint64_t)first * stride;
@@ -32800,7 +32920,31 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    }
 
    if (!emitted_fast) {
+      /* A vertex shader that reads the draw parameters or the draw index
+       * needs a program of its own in every record: write those from the
+       * same templates as an indirect multi-draw without a count. */
+      struct agx_draw tpl =
+         indexed ? agx_draw_indexed_indirect(in, ib.addr, ib.range, 0, 0)
+                 : agx_draw_indirect(in);
+      hk_g17p_normalize_indirect_draw(cmd, &tpl);
+      unsigned fast_attempts = 2;
+      if (agx_chip_agx3_path(dev->dev.chip) &&
+          hk_g17p_indirect_records_eligible(cmd, &tpl, false))
+         fast_attempts = 0;
+
       for (uint32_t draw_id = 1; draw_id < maxDrawCount; ++draw_id) {
+         /* The first attempt follows draw 0. Where that left something for
+          * the general emitter to do, try once more after draw 1. */
+         if (fast_attempts < 2) {
+            fast_attempts++;
+            draw_id = hk_agx3_emit_indirect_multi_spans(
+               cmd, &tpl, in, stride, draw_id, maxDrawCount, NULL, &spans);
+            if (vk_command_buffer_has_error(&cmd->vk))
+               goto out;
+            if (draw_id == maxDrawCount)
+               break;
+         }
+
          hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
          if (vk_command_buffer_has_error(&cmd->vk))
             goto out;
@@ -32825,8 +32969,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             goto out;
          }
 
-         if (!hk_vdm_spans_append_one(cmd, &spans, stack_spans, &span_cap,
-                                      &num_spans, draw_id, draw_addr))
+         if (!hk_vdm_span_list_append(cmd, &spans, draw_id, draw_addr))
             goto out;
       }
    }
@@ -32853,9 +32996,9 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * hk_ensure_cs_has_space() allocates continuations from the main pool,
     * which already publishes their full used extent.
     */
-   assert(num_spans > 0);
+   assert(spans.count > 0);
    if (hk_g17p_cached_cmd_memory(&dev->dev))
-      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans[0].base_addr);
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans.spans[0].base_addr);
    cs->stream_linked = true;
 
    struct agx_ptr state =
@@ -32865,13 +33008,14 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    memset(state.cpu, 0, sizeof(struct libagx_vdm_truncate_state));
 
    uint64_t spans_gpu =
-      hk_pool_upload(cmd, spans, (size_t)num_spans * sizeof(*spans), 8);
+      hk_pool_upload(cmd, spans.spans,
+                     (size_t)spans.count * sizeof(*spans.spans), 8);
    if (!spans_gpu)
       goto out;
 
    libagx_patch_vdm_indirect_count(cmd, agx_1d(1),
                                    AGX_BARRIER_ALL | AGX_PREGFX, state.gpu,
-                                   spans_gpu, count_addr, num_spans,
+                                   spans_gpu, count_addr, spans.count,
                                    maxDrawCount, link_words[0], link_words[1]);
 
    /* When *countBuffer == 0, VDM jumps straight over draw 0 and any graphics
@@ -32884,8 +33028,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    hk_cs_invalidate_vdm_vertex_state(cs);
 
 out:
-   if (spans != stack_spans)
-      free(spans);
+   if (spans.spans != stack_spans)
+      free(spans.spans);
    return true;
 }
 
