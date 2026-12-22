@@ -21,6 +21,16 @@ hk_stencil_face_writes(const struct vk_stencil_test_face_state *face)
            face->op.depth_fail != VK_STENCIL_OP_KEEP);
 }
 
+/* Whether the stencil test can reject a fragment. */
+static inline bool
+hk_stencil_test_may_reject(const struct vk_depth_stencil_state *ds,
+                           bool stencil_attachment)
+{
+   return stencil_attachment && ds->stencil.test_enable &&
+          (ds->stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+           ds->stencil.back.op.compare != VK_COMPARE_OP_ALWAYS);
+}
+
 /* Whether the depth/stencil state is strictly read-only and capable of
  * rejecting fragments before a discarding fragment shader runs. Moving the
  * hardware Z/S test into the prolog is unobservable when neither depth nor
@@ -49,12 +59,7 @@ hk_g17p_ds_allows_read_only_early_reject(
                           hk_stencil_face_writes(&ds->stencil.back)))
       return false;
 
-   const bool stencil_rejects =
-      stencil_active &&
-      (ds->stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
-       ds->stencil.back.op.compare != VK_COMPARE_OP_ALWAYS);
-
-   return depth_rejects || stencil_rejects;
+   return depth_rejects || hk_stencil_test_may_reject(ds, stencil_attachment);
 }
 
 /* AGX3 (native and M5) runs a discarding shader's read-only depth/stencil test

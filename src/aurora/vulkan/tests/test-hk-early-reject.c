@@ -281,6 +281,22 @@ check_static_tests_variant_switch(void)
 }
 
 static void
+check_stencil_may_reject(void)
+{
+   struct vk_depth_stencil_state ds = {
+      .stencil.test_enable = true,
+      .stencil.front.op.compare = VK_COMPARE_OP_ALWAYS,
+      .stencil.back.op.compare = VK_COMPARE_OP_ALWAYS,
+   };
+   CHECK(!hk_stencil_test_may_reject(&ds, true));
+   ds.stencil.back.op.compare = VK_COMPARE_OP_EQUAL;
+   CHECK(hk_stencil_test_may_reject(&ds, true));
+   CHECK(!hk_stencil_test_may_reject(&ds, false));
+   ds.stencil.test_enable = false;
+   CHECK(!hk_stencil_test_may_reject(&ds, true));
+}
+
+static void
 check_reads_dst_helpers(void)
 {
    CHECK(!hk_logic_op_reads_dst(VK_LOGIC_OP_CLEAR));
@@ -344,5 +360,6 @@ main(void)
    check_static_dynamic_consistency();
    check_static_tests_variant_switch();
    check_reads_dst_helpers();
+   check_stencil_may_reject();
    return 0;
 }
