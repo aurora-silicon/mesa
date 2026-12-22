@@ -65,6 +65,15 @@ static const uint32_t gen1_batch_leaf_spv[] = {
 static const uint32_t gen1_leaf_morton_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
 };
+static const uint32_t morton_sort_32_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_32.spv.h"
+};
+static const uint32_t morton_sort_64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_64.spv.h"
+};
+static const uint32_t morton_sort_packed64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_packed64.spv.h"
+};
 static const uint32_t leaf_morton_spv[] = {
 #include "vulkan/runtime/bvh/leaf_morton_32.spv.h"
 };
@@ -116,7 +125,7 @@ struct context {
    uint8_t *map;
    uint64_t address;
    size_t used;
-   bool can_encode;
+   bool can_encode, can_sort;
 };
 
 static uint64_t
@@ -193,8 +202,12 @@ select_device(struct context *ctx, uint32_t *family)
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
          .pNext = &subgroup,
       };
+      VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR shared = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+      };
       VkPhysicalDeviceVulkan12Features f12 = {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+         .pNext = &shared,
       };
       VkPhysicalDeviceVulkan11Features f11 = {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -230,6 +243,16 @@ select_device(struct context *ctx, uint32_t *family)
                VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
             ctx->can_encode = subgroup.subgroupSize >= 8 &&
                               (subgroup.supportedOperations & encode) == encode;
+            /* Sorting takes workgroups of 512 threads that alias blocks of
+             * 24 KiB in shared memory. */
+            const VkPhysicalDeviceLimits *limits = &props.properties.limits;
+            ctx->can_sort = ctx->can_encode &&
+                            shared.workgroupMemoryExplicitLayout &&
+                            shared.workgroupMemoryExplicitLayoutScalarBlockLayout &&
+                            f12.vulkanMemoryModel && f12.vulkanMemoryModelDeviceScope &&
+                            limits->maxComputeWorkGroupSize[0] >= 512 &&
+                            limits->maxComputeWorkGroupInvocations >= 512 &&
+                            limits->maxComputeSharedMemorySize >= 24 * 1024;
             printf("Executing AGX3C build SPIR-V on %s (subgroupSize=%u)\n",
                    props.properties.deviceName, subgroup.subgroupSize);
             break;
@@ -269,8 +292,18 @@ init(struct context *ctx)
       .queueCount = 1,
       .pQueuePriorities = &prio,
    };
+   const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR shared = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+      .workgroupMemoryExplicitLayout = VK_TRUE,
+      .workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE,
+   };
+   const char *const shared_extension =
+      VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME;
    const VkPhysicalDeviceVulkan12Features f12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = ctx->can_sort ? (void *)&shared : NULL,
+      .vulkanMemoryModel = ctx->can_sort,
+      .vulkanMemoryModelDeviceScope = ctx->can_sort,
       .storageBuffer8BitAccess = VK_TRUE,
       .shaderInt8 = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
@@ -290,6 +323,8 @@ init(struct context *ctx)
       .pNext = &f11,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qinfo,
+      .enabledExtensionCount = ctx->can_sort,
+      .ppEnabledExtensionNames = &shared_extension,
       .pEnabledFeatures = &features,
    };
    VK_OK(vkCreateDevice(ctx->physical, &dinfo, NULL, &ctx->device));
@@ -2537,6 +2572,164 @@ check_fused_morton(struct context *ctx, const uint32_t *spv, size_t spv_bytes)
    }
 }
 
+/* The Morton sort of every key format, with two and with four keys per thread.
+ * Both must sort the same keys, however many workgroups and passes that takes,
+ * and leave unused leaves and nothing else at the end. */
+static void
+check_morton_sort(struct context *ctx)
+{
+   static const struct {
+      const char *name;
+      const uint32_t *spv;
+      size_t spv_bytes;
+      uint32_t flags, key_bytes, max_leaves;
+   } formats[] = {
+      {"32-bit", morton_sort_32_spv, sizeof(morton_sort_32_spv), 0,
+       sizeof(struct key32_id_pair), UINT32_MAX},
+      {"64-bit", morton_sort_64_spv, sizeof(morton_sort_64_spv),
+       VK_BUILD_FLAG_64BIT_KEYS, sizeof(struct key64_id_pair), UINT32_MAX},
+      {"packed", morton_sort_packed64_spv, sizeof(morton_sort_packed64_spv),
+       VK_BUILD_FLAG_PACKED_64BIT_KEYS, sizeof(struct key_packed64_pair),
+       VK_PACKED64_MAX_LEAVES},
+      {"packed, 17 bits per axis", morton_sort_packed64_spv,
+       sizeof(morton_sort_packed64_spv), VK_PACKED_64BIT_BUILD_FLAGS,
+       sizeof(struct key_packed64_pair), VK_PACKED64_MORTON17_MAX_LEAVES},
+   };
+   /* Around the ends of a thread's, a subgroup's and a workgroup's keys, and
+    * an odd and an even number of passes for each. */
+   static const uint32_t sizes[] = {
+      1, 3, 4, 5, 31, 33, 257, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097,
+      6001, 8192, 16385, VK_PACKED64_MAX_LEAVES, 70000,
+   };
+   enum { WORKGROUP = 512, MAX = 70000 };
+   /* Threadgroup memory of an Apple GPU. */
+   static_assert(WORKGROUP * 4 * sizeof(struct key64_id_pair) <= 32 * 1024,
+                 "four of the largest keys per thread");
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      const uint32_t key_words = formats[f].key_bytes / 4;
+      VkPipeline pipelines[2];
+      for (unsigned p = 0; p < 2; ++p) {
+         const uint32_t values[] = {
+            32, 0x50, formats[f].flags | VK_BUILD_FLAG_UNIFORM_MORTON, 0,
+            WORKGROUP, p ? 4 : 2, VK_TRUE,
+         };
+         VkSpecializationMapEntry entries[ARRAY_SIZE(values)];
+         for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+            entries[i] = (VkSpecializationMapEntry){i, i * 4, 4};
+         static_assert(SUBGROUP_SIZE_ID == 0 && BVH_BOUNDS_OFFSET_ID == 1 &&
+                       BUILD_FLAGS_ID == 2 && ROOT_FLAGS_OFFSET_ID == 3 &&
+                       MORTON_SORT_WORKGROUP_SIZE_ID == 4 &&
+                       MORTON_SORT_KVS_PER_THREAD_ID == 5 &&
+                       MORTON_PHASE_DISPATCH_ID == 6, "constant IDs");
+         pipelines[p] = make_special_pipeline(
+            ctx, formats[f].spv, formats[f].spv_bytes,
+            &(VkSpecializationInfo){ARRAY_SIZE(values), entries, sizeof(values), values});
+      }
+
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint32_t count = sizes[s];
+         if (count > formats[f].max_leaves)
+            continue;
+         ctx->used = 0;
+         uint64_t ir_gpu, header_gpu, buffers_gpu[2][2];
+         struct vk_ir_aabb_node *ir = alloc_arena(ctx, MAX * sizeof(*ir), 64, &ir_gpu);
+         struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+         uint32_t *buffers[2][2];
+         for (unsigned p = 0; p < 2; ++p)
+            for (unsigned b = 0; b < 2; ++b)
+               buffers[p][b] = alloc_arena(ctx, (count + 1) * 4 * key_words, 64,
+                                           &buffers_gpu[p][b]);
+         memset(header, 0, sizeof(*header));
+         const float side = 1024;
+         for (unsigned a = 0; a < 3; ++a)
+            memcpy(&header->max_bounds[a], &side, 4);
+         uint32_t active = 0;
+         for (uint32_t i = 0; i < count; ++i) {
+            /* Many leaves share a place, and some are inactive. */
+            const uint32_t place = hash(i) % 5 ? i : i % 16;
+            float *box = (float *)&ir[i].base.aabb;
+            for (unsigned a = 0; a < 3; ++a)
+               box[a] = box[a + 3] = (float)(hash(place * 3 + a) % 1024);
+            const bool inactive = hash(i + 7) % 9 == 0;
+            active += !inactive;
+            for (unsigned p = 0; p < 2; ++p)
+               buffers[p][0][i] =
+                  inactive ? VK_BVH_INVALID_NODE : i * sizeof(*ir) | vk_ir_node_aabb;
+         }
+
+         const uint32_t *sorted[2];
+         for (unsigned p = 0; p < 2; ++p) {
+            /* As vk_acceleration_structure_build_state_init() counts them. */
+            const uint32_t groups = DIV_ROUND_UP(count, WORKGROUP * (p ? 4 : 2));
+            const uint32_t passes = util_logbase2_ceil(groups) + 1;
+            for (unsigned b = 0; b < 2; ++b)
+               memset(buffers[p][b] + count * key_words, 0xab, 4 * key_words);
+            begin(ctx, pipelines[p]);
+            for (uint32_t pass = 0; pass < passes; ++pass) {
+               const struct morton_sort_args push = {
+                  .bvh = ir_gpu, .header = header_gpu,
+                  .ids_even = buffers_gpu[p][0], .ids_odd = buffers_gpu[p][1],
+                  .leaf_count = count, .pass = pass,
+               };
+               const VkMemoryBarrier barrier = {
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                  .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                  .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+               };
+               vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                  0, sizeof(push), &push);
+               vkCmdDispatch(ctx->cmd, groups, 1, 1);
+               vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                    1, &barrier, 0, NULL, 0, NULL);
+            }
+            submit(ctx);
+            sorted[p] = buffers[p][passes & 1];
+            for (unsigned b = 0; b < 2; ++b)
+               for (uint32_t w = 0; w < key_words; ++w)
+                  assert(buffers[p][b][count * key_words + w] == 0xabababab);
+         }
+
+         /* The key of each leaf, from the sort with two keys per thread. */
+         const bool packed = formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS;
+         const uint32_t leaf_mask = formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_MORTON17
+                                       ? VK_PACKED64_MORTON17_LEAF_MASK
+                                       : VK_PACKED64_INVALID_LEAF;
+         uint64_t *keys = calloc(count, sizeof(*keys));
+         uint8_t *seen = calloc(count, 1);
+         assert(keys && seen);
+         for (unsigned p = 0; p < 2; ++p) {
+            uint64_t last = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+               const uint32_t *kv = sorted[p] + i * key_words;
+               /* {id, key}, {id, low, high} or {low, high} */
+               const uint64_t key = key_words == 3 ? kv[1] | (uint64_t)kv[2] << 32
+                                    : packed ? kv[0] | (uint64_t)kv[1] << 32 : kv[1];
+               assert(key >= last);
+               last = key;
+               if (i >= active) {
+                  assert(packed ? key == UINT64_MAX : kv[0] == VK_BVH_INVALID_NODE);
+                  continue;
+               }
+               const uint32_t leaf = packed ? kv[0] & leaf_mask : (kv[0] & ~3u) / sizeof(*ir);
+               assert(leaf < count && hash(leaf + 7) % 9 && seen[leaf] == p);
+               assert(packed || kv[0] == (leaf * sizeof(*ir) | vk_ir_node_aabb));
+               ++seen[leaf];
+               if (!p)
+                  keys[leaf] = key;
+               assert(keys[leaf] == key);
+            }
+         }
+         free(keys);
+         free(seen);
+      }
+      for (unsigned p = 0; p < 2; ++p)
+         vkDestroyPipeline(ctx->device, pipelines[p], NULL);
+      printf("Morton sort, %s keys: two and four keys per thread agree\n", formats[f].name);
+   }
+}
+
 int
 main(void)
 {
@@ -2621,6 +2814,11 @@ main(void)
       printf("Skipping node encoding: no subgroup of eight lanes with "
              "clustered and shuffle operations\n");
    }
+   if (ctx.can_sort)
+      check_morton_sort(&ctx);
+   else
+      printf("Skipping Morton sorting: no workgroups of 512 threads that "
+             "alias 24 KiB of shared memory\n");
 
    printf("hk_agx3c_build: all plans and images match the model\n");
    fini(&ctx);

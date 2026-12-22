@@ -602,6 +602,7 @@ check_m5_updateable_hploc_config(void)
 }
 
 static struct vk_build_config agx3b_build_config_probe;
+static uint32_t agx3b_sort_workgroups_probe, agx3b_sort_passes_probe;
 
 static VkDeviceSize
 probe_agx3b_as_size(VkDevice _device,
@@ -617,6 +618,8 @@ static VkDeviceSize
 probe_agx3b_encode_scratch_size(VkDevice _device,
                                 const struct vk_acceleration_structure_build_state *state)
 {
+   agx3b_sort_workgroups_probe = state->morton_sort_dispatch_size;
+   agx3b_sort_passes_probe = state->morton_sort_passes;
    struct hk_agx3_as_layout layout;
    assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
    return layout.encode_bytes;
@@ -650,7 +653,7 @@ check_agx3b_updateable_hploc_config(void)
          .subgroup_size = 32,
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
-         .morton_sort_kvs_per_thread = 2,
+         .morton_sort_kvs_per_thread = 4,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
          .hploc_short_search_tlas = true,
@@ -766,6 +769,12 @@ check_agx3b_updateable_hploc_config(void)
       assert(((agx3b_build_config_probe.build_flags &
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
       assert(sizes.accelerationStructureSize > 0);
+      /* 2048 keys per workgroup, then one pass for each doubling. */
+      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      assert(agx3b_sort_workgroups_probe == sort_workgroups);
+      assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
+      assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
+                                  : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
    }
 }
 

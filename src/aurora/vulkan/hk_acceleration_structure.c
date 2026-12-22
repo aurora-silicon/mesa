@@ -4471,7 +4471,9 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* This software node format does not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
+      /* Workgroups that sort more keys leave fewer passes over all of them.
+       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory. */
+      .morton_sort_kvs_per_thread = dev->g17p_native_as ? 4 : 2,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
