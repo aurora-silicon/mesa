@@ -605,6 +605,11 @@ struct hk_shader {
    struct agx_shader_key g17p_mono_key;
    bool g17p_mono_preoptimized;
 
+   /* Set via __ATOMIC_RELEASE once a Tier 1 replacement shader is published,
+    * so queued Tier 0 inline-blend compiles (hk_fs_mono_job_run()) skip
+    * compiling a program that new draws will not use. */
+   bool tier1_superseded;
+
    /* Fragment NIR with eligible color subpass input attachments lowered to
     * fb_fetch_output load_output intrinsics, so fast-link can inline the
     * colour epilog and read on-chip tile memory directly. NULL if ineligible. */
@@ -1496,6 +1501,10 @@ struct hk_linked_shader {
     * (hk_fs_mono_queue_compile()), or NULL. */
    struct hk_fs_mono_job *mono_job;
 
+   /* Linked at pipeline creation without its inline-blend program: the first
+    * draw that uses this variant queues the compile. Under linked.lock. */
+   bool mono_on_draw;
+
    /* A specialized fragment executable may own a different constant program
     * and uniform layout. Its launch source lives as long as this executable. */
    struct hk_shader *variant_source;
@@ -2091,6 +2100,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
+bool hk_lower_uvs_index_keep_tests_zs(nir_shader *s);
+bool hk_nir_fold_tests_zs(nir_shader *s, bool tests);
 
 bool hk_nir_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,

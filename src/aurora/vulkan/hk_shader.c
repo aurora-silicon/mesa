@@ -14658,11 +14658,21 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
           * so agx_nir_lower_gen1_ray_query() specializes per-site candidate
           * needs and hit-field loads instead of merging disjoint sites. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
-         const struct agx_gen1_ray_query_layout layout =
-            hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
-         if(!agx_nir_lower_gen1_ray_query(nir,&layout)) {
-            mesa_loge("Gen1 native ray query: unsupported shape or operation");
-            return;
+         /* It cleans up only after queries it drops itself. The variables of
+          * queries that went with dead control flow are still here. */
+         NIR_PASS(_, nir, nir_remove_dead_variables,
+                  nir_var_function_temp | nir_var_shader_temp, NULL);
+
+         /* info.ray_queries was counted before all that. The lowering refuses
+          * a shader that has no query left. */
+         if (hk_nir_has_ray_query(nir)) {
+            const struct agx_gen1_ray_query_layout layout =
+               hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
+            if (!agx_nir_lower_gen1_ray_query(nir, &layout)) {
+               mesa_loge(
+                  "Gen1 native ray query: unsupported shape or operation");
+               return;
+            }
          }
       } else if (dev->m5_native_as) {
          /* Drop unread queries, but leave disjoint-range coalescing to
@@ -16421,16 +16431,25 @@ hk_nir_has_tex(const nir_shader *nir)
 }
 
 static bool
-hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr,
-                 UNUSED void *data)
+hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const bool *tests = data;
    if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def_replace(&intr->def,
-                   nir_imm_intN_t(b, UINT16_MAX, intr->def.bit_size));
+                   nir_imm_intN_t(b, !tests || *tests ? UINT16_MAX : 0,
+                                  intr->def.bit_size));
    return true;
+}
+
+/* Fix whether this shader part runs the depth/stencil tests. */
+bool
+hk_nir_fold_tests_zs(nir_shader *s, bool tests)
+{
+   return nir_shader_intrinsics_pass(s, hk_fold_tests_zs,
+                                     nir_metadata_control_flow, &tests);
 }
 
 /* Whether a function writes external memory, by the predicate
@@ -19143,12 +19162,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             backend_key.g17p_uniform_dma = false;
       }
    }
+   /* Only a compile of the inline-blend program right after this one can use
+    * the clone; a later one starts from the serialized NIR. */
    nir_shader *post_opt_mono = NULL;
    if (!compiled)
       compiled = agx_compile_shader_nir_capture_ex(
          nir, &backend_key, &shader->b,
          capture_g17p_preopt_mono ? &mono_blob : NULL,
-         (capture_g17p_preopt_mono && backend_key.no_preamble)
+         (capture_g17p_preopt_mono && backend_key.no_preamble &&
+          dev->fs_mono_at_creation)
             ? &post_opt_mono
             : NULL);
 
@@ -20339,7 +20361,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.set_count = set_count;
    meta.agx3_root_uniform = root;
 
-   NIR_PASS(_, nir, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0);
+   /* The draw key decides which part tests (see
+    * hk_g17p_local_read_inline_epilog_part()). */
+   NIR_PASS(_, nir, hk_lower_uvs_index_keep_tests_zs);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
    meta.agx3_root_reads =
       hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
@@ -21179,6 +21203,9 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
       opt->lod_bias_source = orig->lod_bias_source;
       opt->long_texel_source = orig->long_texel_source;
       hk_api_shader_update_fast_bind(opt);
+      for (unsigned i = 0; i < hk_api_num_variants(orig); i++)
+         __atomic_store_n(&orig->variants[i].tier1_superseded, true,
+                          __ATOMIC_RELEASE);
       __atomic_store_n(&orig->tier1_twin, opt, __ATOMIC_RELEASE);
       opt = NULL;
    }
@@ -28384,11 +28411,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
-   /* Native AGX3, M5, and G18G link a fragment shader with its epilog into one
-    * program, a full compile, and a vertex prolog is compiled on its first use.
+   /* A fragment epilog and a vertex prolog are compiled on their first use.
     * Do both now rather than at the first draw on the recording thread: for the
     * state a complete pipeline fixes, or for the most common state when
-    * compiling shader objects. */
+    * compiling shader objects. The program that native AGX3, M5, and G18G
+    * build from a fragment shader and its epilog is a full compile, which the
+    * first draw starts in the background (hk_get_fast_linked_locked_fs()). */
    if (agx_chip_agx3_path(dev->dev.chip)) {
       struct hk_api_shader *api[MESA_SHADER_MESH + 1] = {NULL};
       for (uint32_t i = 0; i < shader_count; i++) {
@@ -31914,7 +31942,7 @@ hk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
       pPipelines);
 
    /* Prelink any freshly promoted emulation twins on this pipeline-creation
-    * thread so G17P/M5 inline-blend programs do not compile on the draw path. */
+    * thread so their prologs and epilogs do not compile on the draw path. */
    for (uint32_t i = 0; i < createInfoCount; ++i)
       hk_prelink_promoted_graphics_pipeline(dev, &pCreateInfos[i], pPipelines[i]);
 

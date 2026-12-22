@@ -770,6 +770,36 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
    return false;
 }
 
+/* Gen9 (AGX3B: G15/G16/G17P) shared GPU_TILED_COMPRESSED colour images,
+ * admitted only when explicit DRM modifiers are negotiated
+ * (agx_select_modifier_from_list()). Prefer uncompressed GPU_TILED below
+ * 65536 texels (256x256 equivalent) when an uncompressed fallback modifier is
+ * also in the caller's list, so real Wayland window/compositor surfaces
+ * compress while small shared pixmaps (e.g. 130x130 XWayland/glamor surfaces)
+ * stay on the direct CPU twiddle upload fast path; honour explicit
+ * compressed-only requests down to the 16x16 hardware minimum. Feedback loops,
+ * spilled MRT targets, writable shader images, and incompatible-class views
+ * decompress in place via libagx_agx3_decompress without swapping rsrc->bo.
+ */
+#define AGX_G17P_SHARED_COMPRESS_MIN_TEXELS (65536u)
+
+static bool
+agx_g17p_shared_compression_allowed(const struct agx_device *dev,
+                                    const struct pipe_resource *templ,
+                                    bool allow_small)
+{
+   return agx_chip_gen9_color_compression(dev->chip) &&
+          templ->target == PIPE_TEXTURE_2D && templ->last_level == 0 &&
+          templ->depth0 == 1 && templ->array_size == 1 &&
+          templ->nr_samples <= 1 && templ->width0 >= 16 &&
+          templ->height0 >= 16 &&
+          (allow_small || (uint64_t)templ->width0 * templ->height0 >=
+                             AGX_G17P_SHARED_COMPRESS_MIN_TEXELS) &&
+          agx_g17p_compression_color_format(templ->format) &&
+          !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET |
+                            PIPE_BIND_SHARED | PIPE_BIND_SCANOUT));
+}
+
 /* The colour formats the Gen10 compressed 2x/4x multisample PBE encodes
  * (agx_pbe_agx3_2d_multisample_pack(), matching hk_m5_msaa_color_compression_format()):
  * 4-byte (R32 UINT/FLOAT, RG16 FLOAT, RGB10A2 UNORM, RGBA8/BGRA8 UNORM/SNORM/sRGB)
@@ -933,7 +963,8 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
 }
 
 static bool
-agx_compression_allowed(const struct agx_resource *pres)
+agx_compression_allowed(const struct agx_resource *pres,
+                        bool explicit_modifiers, bool allow_small_shared)
 {
    const struct agx_device *dev = agx_device(pres->base.b.screen);
    const enum agx_descriptor_generation generation =
@@ -947,18 +978,20 @@ agx_compression_allowed(const struct agx_resource *pres)
 
    /* Compression changes both the image allocation and every write
     * descriptor of it. AGX2 handles any compressed image, decompressing in
-    * place where needed (agx_gallium_shared_compression_supported()). AGX3
-    * has no in-place decompression, so it compresses only the private images
-    * that never need it: those admitted by agx_chip_gen9_color_compression()
-    * (G16G/G17P colour) and AGX_CAP_GEN9_2D_COMPRESSION (G17P depth), and by
-    * AGX_CAP_GEN10_2D_COMPRESSION (M5 colour and depth).
+    * place where needed (agx_gallium_shared_compression_supported()). On AGX3,
+    * Gen9 admits private images plus explicit-modifier single-level 2D shared
+    * GPU_TILED_COMPRESSED colour images (decompressed in place via
+    * libagx_agx3_decompress when needed), while Gen10 remains private-only.
     */
    if (agx_gallium_descriptor_generation_is_agx3(generation)) {
       if (!agx_g17p_private_compression_allowed(dev, &pres->base.b) &&
+          !(explicit_modifiers &&
+            agx_g17p_shared_compression_allowed(dev, &pres->base.b,
+                                                allow_small_shared)) &&
           !agx_g17p_private_depth_compression_allowed(dev, &pres->base.b) &&
           !agx_gen10_private_compression_allowed(dev, &pres->base.b) &&
           !agx_gen10_private_depth_compression_allowed(dev, &pres->base.b)) {
-         rsrc_debug(pres, "No compression: outside the private AGX3 policy\n");
+         rsrc_debug(pres, "No compression: outside the AGX3 policy\n");
          return false;
       }
    } else if (!agx_gallium_shared_compression_supported(generation)) {
@@ -1013,7 +1046,16 @@ static uint64_t
 agx_select_modifier_from_list(const struct agx_resource *pres,
                               const uint64_t *modifiers, int count)
 {
-   if (agx_twiddled_allowed(pres) && agx_compression_allowed(pres) &&
+   const bool has_fallback =
+      (agx_twiddled_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED, modifiers, count)) ||
+      (agx_interchange_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_INTERCHANGE, modifiers, count)) ||
+      (agx_linear_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count));
+
+   if (agx_twiddled_allowed(pres) &&
+       agx_compression_allowed(pres, true, !has_fallback) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, modifiers,
                          count))
       return DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED;
@@ -1055,7 +1097,7 @@ agx_select_best_modifier(const struct agx_resource *pres)
    }
 
    if (agx_twiddled_allowed(pres)) {
-      if (agx_compression_allowed(pres))
+      if (agx_compression_allowed(pres, false, false))
          return DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED;
       else
          return DRM_FORMAT_MOD_APPLE_GPU_TILED;
@@ -2313,6 +2355,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
+          !agx_resource_is_gen9_shared_compressed(rsrc) &&
           "cannot swap BOs if shared");
 
    int level;
@@ -2354,13 +2397,16 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
-   /* A shared compressed Interchange resource cannot be reallocated to a new
-    * BO: swapping rsrc->bo would detach it from the display or peer holding
-    * the dma-buf. Callers fail closed at descriptor upload instead.
+   /* A shared compressed Interchange or Gen9 GPU-tiled resource cannot be
+    * reallocated to a new BO: swapping rsrc->bo would detach it from the
+    * display or peer holding the dma-buf. Gen9 GPU-tiled callers decompress in
+    * place via libagx_agx3_decompress, while Interchange fails closed. Kept
+    * strictly scoped so AGX2 (G13/G14) and Gen10 keep parent behavior.
     */
-   if (agx_resource_is_shared_interchange(rsrc)) {
+   if (agx_resource_is_shared_interchange(rsrc) ||
+       agx_resource_is_gen9_shared_compressed(rsrc)) {
       perf_debug_ctx(
-         ctx, "Refusing to reallocate shared interchange resource due to %s",
+         ctx, "Refusing to reallocate shared compressed resource due to %s",
          reason);
       return;
    }
@@ -3006,7 +3052,11 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
              !batch->tilebuffer_layout.spilled[rt] &&
              !(batch->resolve & rt_bit) &&
              ((batch->draw | batch->clear) & rt_bit) &&
-             !(rt == 0 && batch->key.resolve)) {
+             /* Without g17p_resolve_preserve the final program only writes
+              * the resolve target. A partial render must also store the
+              * samples, because the rest of the render reloads them. */
+             !(rt == 0 && batch->key.resolve &&
+               batch->g17p_resolve_preserve)) {
             has_discarded_rt = true;
             break;
          }
@@ -3162,6 +3212,7 @@ agx_emit_fast_clear_surface(struct agx_batch *batch, struct agx_resource *rsrc,
                      util_logbase2(blocksize_B),
                      util_logbase2(layout->sample_count_sa), c[0], c[1], c[2],
                      c[3], word);
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
 }
 
 /* Convert a full-extent compressed clear-only render batch into a
@@ -3428,6 +3479,17 @@ agx_destroy_context(struct pipe_context *pctx)
    ralloc_free(ctx);
 }
 
+/* Whether @batch drew the source of a late resolve, recorded or decided. Any
+ * further draw first submits it, or starts another batch. */
+static bool
+agx_batch_in_late_resolve(const struct agx_context *ctx,
+                          const struct agx_batch *batch)
+{
+   return batch->agx2_late_resolve ||
+          (ctx->late_resolve.src.resource && batch->key.nr_cbufs == 1 &&
+           batch->key.cbufs[0].texture == ctx->late_resolve.src.resource);
+}
+
 static void
 agx_invalidate_resource(struct pipe_context *pctx,
                         struct pipe_resource *resource)
@@ -3447,7 +3509,11 @@ agx_invalidate_resource(struct pipe_context *pctx,
    if (!batch || !agx_batch_is_active(batch) || !batch->initialized)
       batch = ctx->batch;
 
-   if (batch && batch->key.zsbuf.texture == resource) {
+   /* A late resolve keeps its depth store: there is only one ZLS control for
+    * the final and the partial renders, and a partial render may have to reload
+    * the depth. */
+   if (batch && batch->key.zsbuf.texture == resource &&
+       !agx_batch_in_late_resolve(ctx, batch)) {
       batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
       ctx->dirty |= AGX_DIRTY_ZS;
    }
@@ -3479,10 +3545,14 @@ agx_invalidate_resource(struct pipe_context *pctx,
     * subsequent draw in that same batch will not re-run agx_batch_init_state()
     * to re-mark data_valid; marking AGX_DIRTY_BLEND/ZS above ensures a later
     * draw in the same batch still re-enables end-of-tile store.
+    *
+    * A batch with a late resolve takes no more draws, so the next pass must
+    * not load what was invalidated here. The samples are not even stored.
     */
    if (rsrc->bo) {
       struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
-      if (!writer || !agx_batch_is_active(writer)) {
+      if (!writer || !agx_batch_is_active(writer) ||
+          agx_batch_in_late_resolve(ctx, writer)) {
          BITSET_OR(rsrc->invalidated_levels, rsrc->invalidated_levels,
                    rsrc->data_valid);
          BITSET_ZERO(rsrc->data_valid);
@@ -4349,7 +4419,8 @@ agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier,
       return true;
 
    return agx_gallium_dmabuf_modifier_external_only(
-      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier);
+      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier,
+      format);
 }
 
 /* The modifiers of agx_best_modifiers the device can use for this format.

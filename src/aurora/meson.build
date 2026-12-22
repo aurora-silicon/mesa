@@ -95,23 +95,41 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # A draw with a pipeline fast-linked from libraries compiles nothing.
-  test(
-    'hk-g17p-gpl-fast-link',
-    prog_python,
-    args : [
-      files('../gallium/drivers/aurora/tests/run-shim.py'),
-      libasahi_noop_drm_shim,
-      g17p_vulkan_gpl_fast_link,
-    ],
-    env : [
-      'ASAHI_SHIM_CHIP=g17p',
-      'MESA_SHADER_CACHE_DISABLE=true',
-      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-    ],
-    depends : [_dev_icd, libvulkan_aurora],
-    suite : ['asahi'],
-  )
+  # Which shaders creating a pipeline and recording a draw compile, on which
+  # thread: creation compiles each shader once, a draw compiles nothing, and the
+  # inline-blend program of its fragment shader is compiled in the background.
+  # The emulating twins and multisample variants come from the disk cache in the
+  # next run. One chip of each family; AGX2 needs no multisample variant.
+  foreach chip : ['g13g', 'g15s', 'g17p', 'g17s']
+    compile_count_tests = {
+      'gpl-fast-link' : [g17p_vulkan_gpl_fast_link],
+      'inline-blend-async' : [brl_vulkan_inline_blend_async, '--shim'],
+      'border-emulation-cache' : [vulkan_border_emulation_cache, '--shim'],
+      'min-lod-emulation-cache' : [vulkan_min_lod_emulation_cache, '--shim'],
+      'emulation-pipeline-cache' : [vulkan_emulation_pipeline_cache, '--shim'],
+    }
+    if chip != 'g13g'
+      compile_count_tests += {
+        'sample-variant-cache' : [vulkan_sample_variant_cache, '--shim'],
+      }
+    endif
+    foreach name, command : compile_count_tests
+      test(
+        'hk-' + chip + '-' + name,
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim,
+        ] + command,
+        env : [
+          'ASAHI_SHIM_CHIP=' + chip,
+          'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+        ],
+        depends : [_dev_icd, libvulkan_aurora],
+        suite : ['asahi'],
+      )
+    endforeach
+  endforeach
 
   # Creating a compute pipeline returns for an Unroll-hinted loop whose body
   # ends in its only exit: nir_opt_loop peels it once per round, and the dead
@@ -132,6 +150,30 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     depends : [_dev_icd, libvulkan_aurora],
     suite : ['asahi'],
   )
+
+  # Pipelines whose ray queries the optimizer removes, all or none of them, on
+  # kernels that admit the native queries of G15, G16G and G17P. M5 (G17S) has
+  # another lowering.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-dead-ray-query',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_dead_ray_query,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
