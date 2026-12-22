@@ -5708,6 +5708,10 @@ struct hk_lazy_twin_site {
    const void *root_cpu;
    uint32_t root_size;
 
+   /* The uniform block a Gen1 native ray query launch uploaded while
+    * recording, or empty. The twin's launch loads it again. */
+   struct agx3_ioto_uniform_range rq_range;
+
    union {
       struct {
          uint64_t texture_pointers;

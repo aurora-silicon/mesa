@@ -22,6 +22,8 @@
  *  5. Edge cases: alias_host_wait (vkCmdWaitEvents) eager full patch,
  *     hk_cs_merge_cdm_until() CDM patch-site relocation, and
  *     hk_api_shader_destroy() refcount safety (zero UAF).
+ *  6. A Gen1 native ray query launch (G16G, G17P) still loads its ray query
+ *     uniform block after the patch.
  */
 
 #undef NDEBUG
@@ -33,6 +35,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_device.h"
+#include "aurora/lib/agx_ioto_load_core.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
 #include "aurora/lib/agx_vdm_state_core.h"
@@ -3386,6 +3389,157 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
    }
 }
 
+/* A sampled compute shader that also traces a ray, so its launch needs the
+ * Gen1 ray query uniform block as well as its descriptors. */
+static nir_shader *
+build_sampled_ray_query_compute_shader(void)
+{
+   nir_shader *nir = build_sampled_2d_compute_shader();
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir->info.ray_queries = 1;
+
+   nir_variable *q = nir_local_variable_create(impl, glsl_uint_type(), "rq");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x100000000ull),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.001f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *hit = nir_rq_load(
+      &b, 1, 32, rq, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_store_global(&b, hit, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4,
+                    .write_mask = 1);
+   return nir;
+}
+
+/* Whether the Ioto program at va loads the 64-bit address addr. The scan ends
+ * at end, or at the end of the BO. */
+static bool
+ioto_program_loads_address(uint64_t va, uint64_t end, uint64_t addr)
+{
+   const uint64_t imm_mask = agx_ioto_load_ldimm_long_immediate(UINT32_MAX);
+   const uint64_t lo = agx_ioto_load_ldimm_long_immediate((uint32_t)addr);
+   const uint64_t hi = agx_ioto_load_ldimm_long_immediate(addr >> 32);
+   for (unsigned i = 0; i < fake_bo_next; ++i) {
+      const struct fake_bo_slot *slot = &fake_bos[i];
+      if (va < slot->va.addr || va >= slot->va.addr + slot->va.size_B)
+         continue;
+      const uint64_t stop = MIN2(end, slot->va.addr + slot->va.size_B);
+      for (uint64_t at = va; at + 16 <= stop; at += 2) {
+         uint64_t words[2];
+         memcpy(words, slot->data + (at - slot->va.addr), sizeof(words));
+         if ((util_le64_to_cpu(words[0]) & imm_mask) == lo &&
+             (util_le64_to_cpu(words[1]) & imm_mask) == hi)
+            return true;
+      }
+      return false;
+   }
+   return false;
+}
+
+/* The twin's launch must load the ray query uniform block of the launch it
+ * replaces: the traversal reads its context and AS table from there. */
+static void
+test_gen1_ray_query_uniforms_survive_patch(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   f->dev.gen1_native_rq = true;
+   f->dev.gen1_rq_instances = true;
+   f->dev.gen1_rq_candidates = true;
+   f->dev.gen1_native_fragment_rq = true;
+   f->dev.gen1_native_graphics_rq = true;
+   f->dev.gen1_rq_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_compact_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_code = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_rq_ift = alloc_fake_bo(&f->dev.dev, 4096, 0);
+   f->dev.gen1_as_table_pages.va = alloc_fake_bo(&f->dev.dev, 4096, 0)->va;
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_sampled_ray_query_compute_shader(),
+      1, layouts);
+   CHECK(api->late_desc_lazy_twin && api->border_source);
+   CHECK(hk_only_variant(api)->b.info.uses_ray_traversal);
+
+   f->cmd.state.cs.shader = api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   /* Two ordinary dispatches, then one captured as a trace-rays template. */
+   uint8_t capture[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE] = {0};
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);
+   f->cmd.m5_rt_capture = capture;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+   f->cmd.m5_rt_capture = NULL;
+   CHECK(f->cmd.m5_rt_captured);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   enum { SITES = 3 };
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == SITES);
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+
+   /* Each launch uploads its own block, whose word at byte 320 points at the
+    * launch context at byte 352. */
+   uint64_t block[SITES];
+   unsigned blocks = 0;
+   for (uint32_t off = 0; off + 512 <= f->cmd.uploader.main.offset; off += 16) {
+      uint64_t ctx;
+      memcpy(&ctx, f->cmd.uploader.main.map + off + 320, sizeof(ctx));
+      if (ctx == f->cmd.uploader.main.base + off + 352) {
+         CHECK(blocks < SITES);
+         block[blocks++] = f->cmd.uploader.main.base + off;
+      }
+   }
+   CHECK(blocks == SITES);
+
+   uint64_t recorded[SITES];
+   for (unsigned i = 0; i < SITES; ++i) {
+      recorded[i] = decode_agx3_cdm_program_va(sites[i].record);
+      CHECK(ioto_program_loads_address(
+         recorded[i], f->cmd.ioto.base + f->cmd.ioto.cursor, block[i]));
+   }
+
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   const uint32_t main_offset = f->cmd.uploader.main.offset;
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   /* Submission must not allocate from the command buffer's own pool. */
+   CHECK(f->cmd.uploader.main.offset == main_offset);
+
+   for (unsigned i = 0; i < SITES; ++i) {
+      const uint64_t va = decode_agx3_cdm_program_va(sites[i].record);
+      CHECK(va != recorded[i]);
+      CHECK(ioto_program_loads_address(va, UINT64_MAX, block[i]));
+   }
+
+   fprintf(stderr, "chip %u ray query uniforms survive the twin patch OK\n",
+           chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -3394,6 +3548,8 @@ main(void)
    test_compute_end_to_end(AGX_CHIP_G17P);
    test_compute_end_to_end(AGX_CHIP_G17S);
    test_compute_end_to_end(AGX_CHIP_G18G);
+   test_gen1_ray_query_uniforms_survive_patch(AGX_CHIP_G16G);
+   test_gen1_ray_query_uniforms_survive_patch(AGX_CHIP_G17P);
    test_graphics_vs_fs_patching(AGX_CHIP_G14G);
    test_graphics_vs_fs_patching(AGX_CHIP_G17P);
    test_graphics_vs_fs_patching(AGX_CHIP_G17S);
