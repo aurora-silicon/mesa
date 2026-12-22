@@ -3489,6 +3489,10 @@ struct hk_cs {
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;
 
+   /* Frame anatomy profiler only: M5 launches recorded with a strong flush
+    * in their own tail. stats.flushes does not count these. */
+   uint32_t anatomy_m5_strong_tails;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4653,6 +4657,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
