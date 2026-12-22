@@ -321,6 +321,13 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
     * back to back before the Stream Link. */
    const bool need_barrier = m5 || cs->strong_flush_end != cs->current;
+   /* The strong barrier that will precede the link: the one written below,
+    * or the tail of the select launch (M5's link barrier is not a flush). */
+   uint32_t *link_tail =
+      need_barrier && !m5 ? cs->current
+      : cs->strong_flush_end == cs->current
+         ? (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE)
+         : NULL;
    uint8_t *out = (uint8_t *)cs->current;
    size_t written = 0;
    if (need_barrier) {
@@ -342,6 +349,13 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    written += AGX3_CDM_STREAM_LINK_SIZE;
    cs->current = (uint32_t *)(out + written);
    cs->strong_flush_end = NULL;
+   /* The launch in the slot ends in its template's weak tail, so a buffer-only
+    * barrier needs no more than it does after an ordinary launch. */
+   cs->link_weak_end = link_tail ? cs->current : NULL;
+   cs->link_tail = link_tail;
+   cs->link_template_tails =
+      (uint32_t *)((uint8_t *)templates.cpu + T - AGX3_CDM_BARRIER_SIZE);
+   cs->link_template_count = count;
    /* The select launch's strong tail cleared cdm_stream_has_images before the
     * returning Stream Link executes the raygen kernel; restore it when any
     * kernel variant can write images so a later SSBO-only barrier still flushes

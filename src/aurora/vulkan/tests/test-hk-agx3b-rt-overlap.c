@@ -2,10 +2,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Overlap of ray-tracing pipeline launches in hk_dispatch_g17p_native() on
- * G15, G16G and G17P: a launch that may overlap the one before it drops that
- * launch's 4-byte weak tail, so it adds 40 bytes to the stream instead of 44.
- * test-hk-agx3c-rt-overlap.c covers hk_dispatch_m5_native(). */
+/* The compute stream of ray-tracing pipelines on G15, G16G and G17P.
+ *
+ * In hk_dispatch_g17p_native() a launch that may overlap the one before it
+ * drops that launch's 4-byte weak tail, so it adds 40 bytes to the stream
+ * instead of 44. test-hk-agx3c-rt-overlap.c covers hk_dispatch_m5_native().
+ *
+ * vkCmdTraceRays*() record with the real precompiled setup kernels, and the
+ * words they leave in the stream are checked. */
 
 #undef NDEBUG
 #include <assert.h>
@@ -17,6 +21,8 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_ray_tracing_pipeline.h"
+#include "libagx_shaders.h"
 #include "vk_alloc.h"
 
 static struct {
@@ -61,6 +67,18 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    }
 }
 
+static void *
+bo_map(uint64_t va)
+{
+   for (unsigned i = 0; i < num_fake_bos; ++i) {
+      const struct agx_va *bo_va = &fake_bos[i].va;
+      if (va >= bo_va->addr && va - bo_va->addr < bo_va->size_B)
+         return (uint8_t *)fake_bos[i].bo._map + (va - bo_va->addr);
+   }
+   assert(!"address of no BO");
+   return NULL;
+}
+
 struct fixture {
    struct hk_device dev;
    struct hk_physical_device physical;
@@ -72,6 +90,17 @@ struct fixture {
    struct hk_api_shader *grid_helper;
    uint32_t stream[0x8000 / sizeof(uint32_t)];
 };
+
+static struct hk_api_shader *
+create_api_shader(const struct hk_shader *variant)
+{
+   struct hk_api_shader *shader =
+      calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, 0));
+   assert(shader);
+   shader->vk.stage = MESA_SHADER_COMPUTE;
+   shader->variants[0] = *variant;
+   return shader;
+}
 
 static struct agx_bo *
 create_upload(struct fixture *f, struct hk_uploader *uploader)
@@ -130,10 +159,7 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint64_t features)
 
    /* The grid helper of an indirect launch: any kernel without resources of
     * its own does, only its launch record is looked at. */
-   f->grid_helper = calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, 0));
-   assert(f->grid_helper);
-   f->grid_helper->vk.stage = MESA_SHADER_COMPUTE;
-   f->grid_helper->variants[0] = f->shader;
+   f->grid_helper = create_api_shader(&f->shader);
    dev->g17p_grid_helper = f->grid_helper;
 
    create_upload(f, &f->cmd->uploader.main);
@@ -332,6 +358,154 @@ test_batched_indirect(enum agx_chip chip, uint64_t features)
    fixture_fini(&f);
 }
 
+/* Give the device its precompiled kernels, for vkCmdTraceRays*(). */
+static void
+programs_init(struct fixture *f)
+{
+   struct agx_device *dev = &f->dev.dev;
+
+   dev->params.num_cores_per_cluster = 10;
+   if (agx_chip_native_g15(dev->chip)) {
+      dev->libagx_programs = agx_chip_needs_scheduling_stalls(dev->chip)
+                                ? libagx_g15g
+                                : libagx_g15s;
+   } else {
+      dev->libagx_programs =
+         dev->chip == AGX_CHIP_G17P ? libagx_g17p : libagx_g16g;
+   }
+   agx_bg_eot_init(&f->dev.bg_eot, dev);
+   f->cs.sync.kind = HK_SYNC_COMPUTE;
+}
+
+static void
+programs_fini(struct fixture *f)
+{
+   hk_g17p_compute_program_cache_finish(&f->dev);
+   agx_bg_eot_cleanup(&f->dev.bg_eot);
+}
+
+static const uint32_t weak_word = 0x60000160u;
+
+/* The strong flush of an application dependency while no memory has a second
+ * address. */
+static const uint32_t app_strong_word = 0x60001560u;
+
+/* The strong tail of a setup launch, which on G15 has wide visibility. */
+static uint32_t
+strong_word(enum agx_chip chip)
+{
+   return agx_chip_native_g15(chip) ? 0x600215feu : 0x60001560u;
+}
+
+static struct hk_api_shader *
+create_raygen(const struct fixture *f, bool writes_images)
+{
+   struct hk_shader raygen = f->shader;
+   raygen.b.info.uses_ray_traversal = true;
+   raygen.b.info.ray_traversal_depth_nonzero = true;
+   raygen.info.writes_images = writes_images;
+   return create_api_shader(&raygen);
+}
+
+/* A trace of a pipeline with more than one ray generation group: the select
+ * launch, and a Stream Link to the slot it fills. Its ordering record is the
+ * one of the launch in the slot, outside the stream. A buffer barrier between
+ * the trace and a compute dispatch then needs none in the stream either. */
+static void
+test_single_kick(enum agx_chip chip, uint64_t features, bool writes_images,
+                 bool dynamic_alias)
+{
+   static struct fixture f;
+   fixture_init(&f, chip, features);
+   programs_init(&f);
+   f.dev.host_alias.dynamic = dynamic_alias;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+
+   struct hk_rt_kernel kernels[] = {
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 0},
+      {.shader = create_raygen(&f, writes_images), .raygen_handle_index = 5},
+   };
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = ARRAY_SIZE(kernels),
+      .kernels = kernels,
+   };
+   f.cmd->rt.pipeline = &pipeline;
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x40000,
+      .stride = 64,
+      .size = 64,
+   };
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(f.cmd);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 640, 480, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+
+   const unsigned launch_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const uint32_t *words = f.stream;
+   const uint32_t *end = words + launch_words + AGX3_CDM_STREAM_LINK_SIZE / 4;
+   assert(f.cs.current == end);
+   assert(words[launch_words - 1] == strong_word(chip));
+   struct agx3_cdm_stream_link_info link;
+   assert(agx3_cdm_stream_link_unpack(chip, &words[launch_words],
+                                      AGX3_CDM_STREAM_LINK_SIZE, &link));
+   assert(link.with_return);
+   const uint32_t *slot = bo_map(link.target);
+   assert(slot[0] == 0x60000000u && slot[12] == 0x80000000u);
+
+   /* What can end the trace: the barrier before the link, or that of the
+    * template which the select kernel copies. */
+   assert(f.cs.link_weak_end == end);
+   assert(f.cs.link_tail == &words[launch_words - 1]);
+   assert(f.cs.link_template_count == ARRAY_SIZE(kernels));
+   const uint32_t *tails = f.cs.link_template_tails;
+   assert(tails[0] == weak_word && tails[launch_words] == weak_word);
+   assert(f.cmd->state.cs.cdm_stream_has_images == writes_images);
+
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   hk_CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+                                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                 .memoryBarrierCount = 1,
+                                 .pMemoryBarriers = &mb,
+                              });
+   if (writes_images) {
+      assert(f.cs.current == end + 1 && *end == app_strong_word);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cs.pending_ssbo_image_flush);
+      assert(dispatch_delta_B(&f, false, 0, 0) ==
+             AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
+   } else {
+      assert(f.cs.current == end && !f.cs.strong_flush_end);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cs.alias_sites == (dynamic_alias ? 1 + ARRAY_SIZE(kernels) : 0));
+
+      /* The dispatch follows the link directly. */
+      assert(dispatch_delta_B(&f, false, 0, 0) ==
+             AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
+      assert(f.cs.current == end + launch_words);
+      assert(*end >> 29 != AGX_CDM_BLOCK_TYPE_BARRIER);
+      assert(end[launch_words - 1] == weak_word);
+
+      hk_cmd_buffer_patch_alias_sites(f.cmd);
+      const uint32_t patched = dynamic_alias ? 0x6000157cu : weak_word;
+      assert(tails[0] == patched && tails[launch_words] == patched);
+      assert(words[launch_words - 1] ==
+             (dynamic_alias ? patched : strong_word(chip)));
+   }
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+
+   f.cmd->rt.pipeline = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i)
+      free(kernels[i].shader);
+   programs_fini(&f);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -350,6 +524,9 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(devices); ++i) {
       test_direct(devices[i].chip, devices[i].features);
       test_batched_indirect(devices[i].chip, devices[i].features);
+      for (unsigned j = 0; j < 4; ++j) {
+         test_single_kick(devices[i].chip, devices[i].features, j & 1, j & 2);
+      }
    }
 
    printf("hk_agx3b_rt_overlap: all checks passed\n");

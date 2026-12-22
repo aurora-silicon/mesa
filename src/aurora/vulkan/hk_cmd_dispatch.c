@@ -1235,6 +1235,34 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
    }
 
+   /* After a single-kick trace the ordering record is in the launch slot,
+    * which the GPU fills from one of the templates, or leaves without a launch
+    * if the trace is empty. Then the strong barrier before the link is the
+    * last record. Patch it and the templates. */
+   if (cs->current == cs->link_weak_end) {
+      if (cs->current == cs->alias_pin)
+         return;
+
+      const uint32_t count = cs->link_template_count + 1;
+      struct hk_alias_site *site =
+         util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, count);
+      if (site) {
+         for (uint32_t i = 0; i < count; ++i) {
+            site[i] = (struct hk_alias_site){
+               .word = i == 0 ? cs->link_tail
+                              : cs->link_template_tails +
+                                   (i - 1) *
+                                      (AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE /
+                                       sizeof(uint32_t)),
+               .value = dev->host_alias.flush_word,
+            };
+         }
+         cs->alias_sites += count;
+         cs->alias_pin = cs->current;
+         return;
+      }
+   }
+
    /* No record to write later: give the dependency memory scope now. */
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
    hk_cdm_visibility_flush(dev, cs, true);
