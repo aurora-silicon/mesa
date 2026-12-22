@@ -29,6 +29,7 @@
  * uploader costs it five VM binds, five mmaps and 640 KiB of first touches.
  * A span is 16 KiB so it keeps the alignment a BO base gives its uploader. */
 #define HK_CMD_SPAN_SIZE (16 * 1024)
+#define HK_CMD_MEDIUM_SPAN_SIZE (32 * 1024)
 /* Two G17P render stream roots, or one compute root. */
 #define HK_CMD_STREAM_SPAN_SIZE (64 * 1024)
 #define HK_CMD_SLAB_MAX_SIZE (4 * 1024 * 1024)
@@ -37,6 +38,7 @@
 
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,
+   HK_CMD_SPAN_BUCKET_MEDIUM,
    HK_CMD_SPAN_BUCKET_STREAM,
    HK_CMD_SPAN_BUCKET_FULL,
    HK_CMD_SPAN_BUCKET_COUNT,
@@ -45,6 +47,8 @@ enum hk_cmd_span_bucket {
 static inline enum hk_cmd_span_bucket
 hk_cmd_span_bucket_for_size(uint32_t size)
 {
+   if (size == HK_CMD_MEDIUM_SPAN_SIZE)
+      return HK_CMD_SPAN_BUCKET_MEDIUM;
    if (size == HK_CMD_STREAM_SPAN_SIZE)
       return HK_CMD_SPAN_BUCKET_STREAM;
    if (size == HK_CMD_BO_SIZE)
@@ -91,7 +95,7 @@ hk_cmd_pool_span_cache_max(const struct agx_device *dev,
                            UNUSED enum hk_cmd_bo_type type)
 {
 #ifdef _WIN32
-   return 32;
+   return 64;
 #else
    return !dev->is_virtio
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
@@ -102,16 +106,20 @@ hk_cmd_pool_span_cache_max(const struct agx_device *dev,
 static inline unsigned
 hk_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 {
+#ifdef _WIN32
+   return 64;
+#else
    return !dev->is_virtio
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
+#endif
 }
 
 static inline unsigned
 hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
 {
 #ifdef _WIN32
-   return 32;
+   return 64;
 #else
    return hk_cmd_pool_ioto_span_cache_max(dev);
 #endif
@@ -133,6 +141,19 @@ hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
     * Virtio scales its smaller local cache too, but discards overflow.
     */
    return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
+}
+
+/* Keep at least 1 hot span per active command pool up to 512 pools so
+ * multi-allocator D3D12 apps (e.g. 150+ command pools) stay lock-free on
+ * steady-state span reuse instead of truncating to 0 and serializing every
+ * recording thread on dev->vdm.lock. */
+static inline unsigned
+hk_cmd_pool_scaled_span_max(unsigned base_max, uint32_t num_pools)
+{
+   unsigned scaled = hk_cmd_pool_scaled_max(base_max, num_pools);
+   if (scaled == 0 && base_max > 0 && num_pools <= 512u)
+      return 1u;
+   return scaled;
 }
 
 static inline unsigned
@@ -223,6 +244,23 @@ hk_g17p_cached_cmd_memory(const struct agx_device *dev)
    return false;
 #else
    return agx_chip_agx3_path(dev->chip) && util_has_cache_ops();
+#endif
+}
+
+/* On Windows ARM64 WDDM v6, EL0 traps DC CVAC (SCTLR_EL1.UCI=0), so
+ * hk_g17p_cached_cmd_memory() stays false to avoid EL0 clean assumptions.
+ * EXPLICIT_CPU_SYNC CPU-written / GPU-read-only command and descriptor pools
+ * still benefit hugely from AGX_BO_WRITEBACK: KMD copies MmCached shadow
+ * sources at ~40 GB/s (vs ~85 MB/s uncached WC) and batch-cleans direct WB
+ * pages in EL1 via DC CVAC from v6 read_ranges. */
+static inline bool
+hk_win32_uma_v6_wb_cmd_memory(const struct agx_device *dev)
+{
+#ifdef _WIN32
+   return dev->is_d3dkmt && dev->primary_write_contract;
+#else
+   (void)dev;
+   return false;
 #endif
 }
 

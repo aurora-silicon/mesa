@@ -605,8 +605,13 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       /* Keep total requested queues <= Borealis's independent kernel queue
        * budget (6 on D3DKMT: max_queues=32 / (1 + HK_QUEUE_SIBLINGS_MAX=4))
        * so Direct, Compute, and Copy queues each get a dedicated hardware
-       * WDDM context instead of spilling Copy queues onto emulated sharing. */
-      uint32_t want_dir = (distinct_comp && distinct_copy) ? 2u
+       * WDDM context instead of spilling Copy queues onto emulated sharing.
+       * When distinct compute/copy families exist, request a single graphics
+       * VkQueue so Honeykrisp enables single-queue geometry-heap slot leasing,
+       * idle-slot trimming, and dynamic slot growth instead of permanently
+       * pinning 8 full geometry-heap slots. Multi-DIRECT-queue Wait-before-
+       * Signal chains stay deadlock-free via the async submit worker. */
+      uint32_t want_dir = (distinct_comp && distinct_copy) ? 1u
                         : (distinct_comp || distinct_copy) ? 4u : 6u;
       uint32_t want_comp = distinct_comp ? 2u : 0u;
       uint32_t want_copy = distinct_copy ? 2u : 0u;
@@ -1524,6 +1529,9 @@ aurora_d3d12_CreateDevice(
 
    InitializeSRWLock(&dev->res_lock);
    InitializeSRWLock(&dev->desc_lock);
+   for (uint32_t s = 0; s < AURORA_DESC_LOCK_SHARDS; s++)
+      InitializeSRWLock(&dev->desc_slot_locks[s].lock);
+   InitializeSRWLock(&dev->cmdalloc_list_lock);
    InitializeSRWLock(&dev->as_lock);
    InitializeSRWLock(&dev->queue_lock);
    InitializeSRWLock(&dev->ww_lock);
@@ -1654,6 +1662,10 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
 
    free(dev->res_va_entries);
    dev->res_va_entries = NULL;
+   free(dev->desc_heap_spans);
+   dev->desc_heap_spans = NULL;
+   dev->desc_heap_span_count = 0;
+   dev->desc_heap_span_cap = 0;
    free(dev->ww_addrs);
    dev->ww_addrs = NULL;
    dev->res_va_count = 0;
@@ -1756,6 +1768,57 @@ aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter,
    return ok;
 }
 
+static D3D12DDI_3DPIPELINELEVEL
+aurora_d3d12_max_feature_level(void)
+{
+   char env[16];
+   DWORD len = GetEnvironmentVariableA("AURORA_D3D12_FL", env, sizeof(env));
+   if (len > 0) {
+      if (strcmp(env, "11_1") == 0)
+         return D3D12DDI_3DPIPELINELEVEL_11_1;
+      if (strcmp(env, "12_1") == 0)
+         return D3D12DDI_3DPIPELINELEVEL_12_1;
+      if (strcmp(env, "12_2") == 0)
+         return D3D12DDI_3DPIPELINELEVEL_12_2;
+   }
+   return D3D12DDI_3DPIPELINELEVEL_12_0;
+}
+
+static D3D12DDI_TILED_RESOURCES_TIER
+aurora_d3d12_tiled_tier(void)
+{
+   char env[16];
+   DWORD len = GetEnvironmentVariableA("AURORA_D3D12_TILED_TIER", env, sizeof(env));
+   if (len > 0) {
+      if (env[0] == '0') return D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      if (env[0] == '1') return D3D12DDI_TILED_RESOURCES_TIER_1;
+      if (env[0] == '2') return D3D12DDI_TILED_RESOURCES_TIER_2;
+      if (env[0] == '3') return D3D12DDI_TILED_RESOURCES_TIER_3;
+   }
+   return D3D12DDI_TILED_RESOURCES_TIER_2;
+}
+
+static D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER
+aurora_d3d12_cons_rast_tier(void)
+{
+   char env[16];
+   DWORD len = GetEnvironmentVariableA("AURORA_D3D12_CONS_RAST", env, sizeof(env));
+   if (len > 0) {
+      if (env[0] == '1') return D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1;
+      if (env[0] == '2') return D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_2;
+      if (env[0] == '3') return D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_3;
+   }
+   return D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+}
+
+static BOOL
+aurora_d3d12_rovs_env(void)
+{
+   char env[16];
+   DWORD len = GetEnvironmentVariableA("AURORA_D3D12_ROVS", env, sizeof(env));
+   return (len > 0 && env[0] == '1') ? TRUE : FALSE;
+}
+
 static HRESULT APIENTRY
 aurora_d3d12_GetCaps(
    D3D12DDI_HADAPTER hAdapter,
@@ -1780,7 +1843,16 @@ aurora_d3d12_GetCaps(
       memset(pArgs->pData, 0, pArgs->DataSize);
       D3D12DDI_MEMORY_ARCHITECTURE_CAPS *c =
          (D3D12DDI_MEMORY_ARCHITECTURE_CAPS *)pArgs->pData;
-      c->UMA = TRUE;
+      /* Report discrete memory architecture (L1 Local VRAM + L0 Aperture):
+       * Honeykrisp exposes zero CPU swizzle layouts (LayoutCount = 0) and only
+       * supports linear tiling for single-mip, single-layer 2D color images.
+       * Advertising UMA = TRUE causes D3D12 apps (e.g. GTA V Enhanced) to place
+       * opaque multi-mip/arrayed/BC textures in CPU-visible CUSTOM heaps and
+       * call Map(), failing with E_OUTOFMEMORY in D3D12Core's
+       * GetOrCreateSubresourceSwizzleLayout. With UMA = FALSE, apps use the
+       * standard UPLOAD staging buffer + CopyTextureRegion path into NO_CPU_MAP
+       * DEFAULT (L1) VRAM. */
+      c->UMA = FALSE;
       c->IOCoherent = TRUE;
       /* Apple Silicon UAT AttrIndex-2 is NOT CPU-cache-snooping */
       c->CacheCoherent = FALSE;
@@ -1814,7 +1886,7 @@ aurora_d3d12_GetCaps(
       full.DoubleOps = FALSE;
       full.ShaderSpecifiedStencilRef = TRUE;
       full.TypedUAVLoadAdditionalFormats = TRUE;
-      full.ROVs = FALSE;
+      full.ROVs = aurora_d3d12_rovs_env();
       full.WaveOps = TRUE;
       full.WaveLaneCountMin = 32;
       full.WaveLaneCountMax = 32;
@@ -1871,9 +1943,8 @@ aurora_d3d12_GetCaps(
       D3D12DDI_D3D12_OPTIONS_DATA_0089 o;
       memset(&o, 0, sizeof(o));
       o.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
-      o.ConservativeRasterizationTier =
-         D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-      o.TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      o.ConservativeRasterizationTier = aurora_d3d12_cons_rast_tier();
+      o.TiledResourcesTier = aurora_d3d12_tiled_tier();
       o.CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
       o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
       o.OutputMergerLogicOp = TRUE;
@@ -1957,7 +2028,7 @@ aurora_d3d12_GetCaps(
       if (pArgs->DataSize < sizeof(D3D12DDI_3DPIPELINELEVEL)) {
          hr = E_INVALIDARG; break;
       }
-      *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData = D3D12DDI_3DPIPELINELEVEL_11_1;
+      *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData = aurora_d3d12_max_feature_level();
       break;
    }
 
@@ -1967,7 +2038,7 @@ aurora_d3d12_GetCaps(
       }
       D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 *p =
          (D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 *)pArgs->pData;
-      p->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_11_1;
+      p->MaximumDriverSupportedFeatureLevel = aurora_d3d12_max_feature_level();
       break;
    }
 

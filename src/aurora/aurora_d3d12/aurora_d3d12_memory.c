@@ -7,6 +7,7 @@
  */
 
 #include "aurora_d3d12.h"
+#include "vk_internal_exts.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -215,15 +216,45 @@ fill_typeless_vk_formats(DXGI_FORMAT fmt, bool is_ds, VkFormat vk_fmt,
    return n;
 }
 
+static uint32_t
+calc_shared_linear_pitch(const D3D12DDIARG_CREATERESOURCE_0003 *d,
+                         bool *out_align128)
+{
+   if (out_align128)
+      *out_align128 = false;
+   if (!d || d->ResourceType != D3D12DDI_RT_TEXTURE2D || d->Width == 0 ||
+       aurora_d3d12_format_is_compressed(d->Format))
+      return 0u;
+   uint64_t bpp = aurora_d3d12_format_block_bytes(d->Format);
+   if (bpp == 0u)
+      bpp = 4u;
+   uint64_t row_bytes = d->Width * bpp;
+   if (row_bytes == 0u || row_bytes > UINT32_MAX - 127u)
+      return 0u;
+   /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear).
+    * Keep tight row_bytes whenever 16-byte aligned (e.g. 3024*4 = 12096 on
+    * J514s) so DIRECT_SCANOUT / DCP and DWM (aurora_d3d11 OpenResource) share
+    * exact tight pitch; only pad to 128 B (PITCH_ALIGN128) when tight pitch is
+    * not 16-byte aligned. */
+   if ((row_bytes & 15u) != 0u) {
+      if (out_align128)
+         *out_align128 = true;
+      row_bytes = align_up_u64(row_bytes, 128u);
+   }
+   return (uint32_t)row_bytes;
+}
+
 static void
 build_vk_image_ci(struct aurora_d3d12_device *dev,
                   const D3D12DDIARG_CREATERESOURCE_0003 *d,
                   bool is_primary,
                   bool is_placed,
+                  uint32_t explicit_linear_stride_B,
                   uint32_t num_castable,
                   const DXGI_FORMAT *castable,
                   VkImageCreateInfo *out_ci,
                   VkImageFormatListCreateInfo *out_fmt_list,
+                  struct wsi_image_create_info *out_wsi,
                   VkFormat *fmt_scratch,
                   uint32_t fmt_scratch_cap)
 {
@@ -328,6 +359,16 @@ build_vk_image_ci(struct aurora_d3d12_device *dev,
          out_ci->pNext = out_fmt_list;
       }
    }
+
+   if (use_linear && explicit_linear_stride_B > 0u &&
+       (explicit_linear_stride_B & 15u) == 0u && out_wsi) {
+      memset(out_wsi, 0, sizeof(*out_wsi));
+      out_wsi->sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA;
+      out_wsi->pNext = out_ci->pNext;
+      out_wsi->scanout = is_primary;
+      out_wsi->explicit_linear_stride_B = explicit_linear_stride_B;
+      out_ci->pNext = out_wsi;
+   }
 }
 
 static bool
@@ -336,6 +377,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
                        bool is_primary,
                        bool is_shareable,
                        bool is_placed,
+                       uint32_t explicit_linear_stride_B,
                        uint32_t num_castable,
                        const DXGI_FORMAT *castable,
                        VkMemoryRequirements *out_mr)
@@ -347,9 +389,11 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
 
    VkImageCreateInfo ici;
    VkImageFormatListCreateInfo flist;
+   struct wsi_image_create_info wsi_ci;
    VkFormat fmts[32];
-   build_vk_image_ci(dev, d, is_primary, is_placed, num_castable, castable,
-                     &ici, &flist, fmts, 32);
+   build_vk_image_ci(dev, d, is_primary, is_placed, explicit_linear_stride_B,
+                     num_castable, castable,
+                     &ici, &flist, &wsi_ci, fmts, 32);
 
    /* Match aurora_d3d12_bind_resource_vk: tag all non-linear D3D12 images with
     * HK_AURORA_RUNTIME_RESOURCE_STYPE (0x7ff84159) so Borealis keeps them plain
@@ -359,7 +403,9 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
     * would either stay uninitialized or be wiped on concurrent barrier paths. */
    VkBaseInStructure runtime_tag = {
       .sType = (VkStructureType)0x7ff84159u,
-      .pNext = (const VkBaseInStructure *)ici.pNext,
+      .pNext = (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
+                  ? (const VkBaseInStructure *)ici.pNext
+                  : NULL,
    };
    if (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
       ici.pNext = &runtime_tag;
@@ -368,6 +414,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
    VkResult vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &tmp);
    if (vr != VK_SUCCESS && ici.tiling == VK_IMAGE_TILING_LINEAR) {
       ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      runtime_tag.pNext = NULL;
       ici.pNext = &runtime_tag;
       vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &tmp);
    }
@@ -455,9 +502,12 @@ calc_resource_layout(struct aurora_d3d12_device *dev,
 
       /* Query Honeykrisp's exact hardware VkMemoryRequirements so BindImageMemory
        * NEVER fails due to underestimation (e.g. D24S8->D32S8, AIL tiling, mips). */
+      uint32_t exp_stride = 0u;
+      if (is_primary || (is_shareable && desc->Layout == D3D12DDI_TL_ROW_MAJOR))
+         exp_stride = calc_shared_linear_pitch(desc, NULL);
       VkMemoryRequirements mr;
       if (query_hk_image_mem_req(dev, desc, is_primary, is_shareable, is_placed,
-                                 num_castable, castable, &mr)) {
+                                 exp_stride, num_castable, castable, &mr)) {
          uint64_t hk_sz = align_up_u64(mr.size, align);
          if (hk_sz > size || !is_primary)
             size = hk_sz;
@@ -845,18 +895,49 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       (!cpu_mappable && hdesc &&
        (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE));
    bool gpu_only = !cpu_mappable;
+   bool gpu_writable_tex =
+      rdesc && rdesc->ResourceType != D3D12DDI_RT_BUFFER &&
+      (rdesc->Flags &
+       (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+        D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
+        D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
+   bool readback_shaped =
+      cpu_mappable && !want_shared && !want_primary && !gpu_writable_tex &&
+      hdesc &&
+      hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK &&
+      (!rdesc ||
+       (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+        init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
+                                    is_barrier_layout)));
+   bool upload_shaped =
+      cpu_mappable && !want_shared && !want_primary && !gpu_writable_tex &&
+      hdesc &&
+      hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
+      (!rdesc ||
+       (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+        !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
+                                 is_barrier_layout)));
    /* Keep CPU-mappable heaps uncached write-combined (NO AURORA_AGXW_ALLOC_WRITEBACK)
     * so ARM64 CPU reads/writes to READBACK & persistently mapped UPLOAD heaps
     * NEVER see stale un-snooped CPU cache lines (CacheCoherent = FALSE).
     * Mark non-shared GPU-only DEFAULT heaps NO_CPU_MAP (including UNKNOWN
     * CPUPageProperty) so KMD never treats Aperture-evicted textures/buffers as
     * CPU-visible shadow slabs and UMD never floods read_ranges (256-range /
-    * 256 MiB cap) with GPU-only VRAM. */
+    * 256 MiB cap) with GPU-only VRAM.
+    * Mark private MEM_WRITE_WATCH UPLOAD and READBACK heaps EXPLICIT_CPU_SYNC
+    * so KMD never sweeps untouched shadow pages in CpuAuthShadowHead on every
+    * submit (dirty pages are declared explicitly in v6 read_ranges, and any
+    * dynamically demoted heap restores ambient v6 read_ranges on UMD). */
    uint32_t kmd_flags = !want_shared
       ? AURORA_AGXW_ALLOC_VM_PRIVATE
       : AURORA_AGXW_ALLOC_SHAREABLE;
    if (gpu_only && !want_shared)
       kmd_flags |= AURORA_AGXW_ALLOC_NO_CPU_MAP;
+   else if (upload_shaped)
+      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC |
+                   AURORA_AGXW_ALLOC_WRITEBACK;
+   else if (readback_shaped)
+      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
    bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
 
    uint64_t byte_size = hdesc ? hdesc->ByteSize : 0;
@@ -884,37 +965,51 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
           rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
           rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
       if (rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
-         if (bgra_primary) {
+         bool need_align128 = false;
+         uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
+         if (row_bytes == 0u) {
+            uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
+            if (bpp == 0u)
+               bpp = 4u;
+            uint64_t rb = rdesc->Width * bpp;
+            if ((rb & 15u) != 0u) {
+               need_align128 = true;
+               rb = align_up_u64(rb, 128u);
+            }
+            row_bytes = (uint32_t)rb;
+         }
+         uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
+         uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
+         uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
+         /* Match aurora_d3d11: GPU-only 1x single-mip tight-pitch BGRA primaries
+          * use DIRECT_SCANOUT | NO_CPU_MAP so KMD backs them directly in the G17
+          * primary pool (bypassing the boot standard-primary snapshot size limit
+          * and eliminating per-flip CPU snapshot copies). Non-BGRA or padded
+          * primaries stay composed SHAREABLE surfaces with matching linear pitch. */
+         bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
+                               mips == 1u && layers == 1u && samples <= 1u;
+         if (direct_scanout) {
             kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
-            kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY;
-         }
-         /* build_vk_image_ci creates ALL primary/row-major 2D textures with
-          * VK_IMAGE_TILING_LINEAR, which Borealis/ail aligns to AIL_CACHELINE
-          * (128 B). Advertise PITCH_ALIGN128 for non-BGRA primaries (e.g.
-          * R8G8B8A8_UNORM, R10G10B10A2_UNORM, R16G16B16A16_FLOAT) too so DWM
-          * (aurora_d3d11 OpenResource) imports the exact same row pitch. */
-         uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
-         if (bpp == 0u)
-            bpp = 4u;
-         uint64_t row_bytes = rdesc->Width * bpp;
-         if ((row_bytes & 127u) != 0u) {
+            kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
+                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
+         } else if (need_align128) {
             kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
-            row_bytes = align_up_u64(row_bytes, 128u);
          }
-         byte_size = align_up_u64(row_bytes * rdesc->Height, 65536u);
+         byte_size = align_up_u64((uint64_t)row_bytes * rdesc->Height, 65536u);
          heap->size = byte_size;
+         heap->linear_row_pitch = row_bytes;
       }
    } else if ((kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) && rdesc &&
               rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
               rdesc->Layout == D3D12DDI_TL_ROW_MAJOR) {
-      uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
-      if (bpp == 0u)
-         bpp = 4u;
-      uint64_t row_bytes = rdesc->Width * bpp;
-      if ((row_bytes & 127u) != 0u) {
-         kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
-         row_bytes = align_up_u64(row_bytes, 128u);
-         uint64_t min_sz = align_up_u64(row_bytes * rdesc->Height, 65536u);
+      bool need_align128 = false;
+      uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
+      if (row_bytes > 0u) {
+         if (need_align128)
+            kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+         heap->linear_row_pitch = row_bytes;
+         uint64_t min_sz = align_up_u64((uint64_t)row_bytes * rdesc->Height, 65536u);
          if (byte_size < min_sz) {
             byte_size = min_sz;
             heap->size = byte_size;
@@ -981,6 +1076,20 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       a12.pAllocationInfo = &ai;
 
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
+      if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
+         /* If KMD rejects DIRECT_SCANOUT (e.g. primary pool exhausted or legacy
+          * profile), retry as a composed SHAREABLE allocation with the same
+          * linear row pitch so swapchain creation never triggers device removal. */
+         aurora_d3d12_log("p12UM DIRECT_SCANOUT AllocateCb hr=0x%08x size=%llu; retrying composed",
+                          (unsigned)hr, (unsigned long long)byte_size);
+         kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
+                        AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                        AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         ap.flags = kmd_flags;
+         heap->kmd_flags = kmd_flags;
+         ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_NONE;
+         hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
+      }
       if (FAILED(hr) && a12.hResource && !want_primary && want_shared) {
          /* KMD CreateAllocation currently rejects CrossAdapter resource flags;
           * retry as a standalone shareable allocation so cross-adapter heap
@@ -1021,6 +1130,15 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       a.pAllocationInfo2 = &ai2;
 
       HRESULT hr = dev->kt_callbacks.pfnAllocateCb(dev->rt_device.handle, &a);
+      if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
+         kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
+                        AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                        AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         ap.flags = kmd_flags;
+         heap->kmd_flags = kmd_flags;
+         ai2.Flags.Primary = 0;
+         hr = dev->kt_callbacks.pfnAllocateCb(dev->rt_device.handle, &a);
+      }
       if (FAILED(hr))
          return hr;
       heap->km_alloc = ai2.hAllocation;
@@ -1079,26 +1197,6 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                 * flags only for non-buffers; CUSTOM buffers that are later bound
                 * as UAV or GPU write targets demote dynamically via
                 * aurora_d3d12_heap_disable_write_watch() / promote_cpu_write(). */
-               bool gpu_writable_tex =
-                  rdesc && rdesc->ResourceType != D3D12DDI_RT_BUFFER &&
-                  (rdesc->Flags &
-                   (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                    D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
-                    D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
-               bool readback_shaped =
-                  !want_primary && !gpu_writable_tex && hdesc &&
-                  hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK &&
-                  (!rdesc ||
-                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
-                    init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
-                                                is_barrier_layout)));
-               bool upload_shaped =
-                  !want_primary && !gpu_writable_tex && hdesc &&
-                  hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
-                  (!rdesc ||
-                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
-                    !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
-                                             is_barrier_layout)));
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
                if (upload_shaped) {
@@ -1232,10 +1330,12 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
 
       VkImageCreateInfo ici;
       VkImageFormatListCreateInfo flist;
+      struct wsi_image_create_info wsi_ci;
       VkFormat fmts[32];
       build_vk_image_ci(dev, d, heap->is_primary, res->is_placed,
+                        heap->linear_row_pitch,
                         res->num_castable_formats, res->castable_formats,
-                        &ici, &flist, fmts, 32);
+                        &ici, &flist, &wsi_ci, fmts, 32);
 
       /* A texture in a CPU-visible custom heap is read and written by the
        * runtime's Read/WriteToSubresource through the mapped heap at the
@@ -1299,7 +1399,9 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
        * compression metadata hazards on incremental D3D12 uploads). */
       VkBaseInStructure runtime_tag = {
          .sType = (VkStructureType)0x7ff84159u,
-         .pNext = (const VkBaseInStructure *)ici.pNext,
+         .pNext = (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
+                     ? (const VkBaseInStructure *)ici.pNext
+                     : NULL,
       };
       if (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
          ici.pNext = &runtime_tag;
@@ -1309,6 +1411,7 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
          vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &res->vk_image);
       if (vr != VK_SUCCESS && ici.tiling == VK_IMAGE_TILING_LINEAR) {
          ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+         runtime_tag.pNext = NULL;
          ici.pNext = &runtime_tag;
          vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &res->vk_image);
       }
@@ -1349,6 +1452,19 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
       }
       res->current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       res->gpu_va = heap->gpu_va + res->heap_offset;
+      if (heap->is_primary && ici.tiling == VK_IMAGE_TILING_LINEAR) {
+         VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+         VkSubresourceLayout lay;
+         memset(&lay, 0, sizeof(lay));
+         dev->vkt->GetImageSubresourceLayout(dev->vk_device, res->vk_image,
+                                             &sr, &lay);
+         aurora_d3d12_log("Primary VkImage %ux%u fmt=%u flags=0x%x req_pitch=%u hk_pitch=%llu size=%llu",
+                          (unsigned)ici.extent.width, (unsigned)ici.extent.height,
+                          (unsigned)d->Format, heap->kmd_flags,
+                          heap->linear_row_pitch,
+                          (unsigned long long)lay.rowPitch,
+                          (unsigned long long)heap->size);
+      }
    }
    return S_OK;
 }
@@ -1392,7 +1508,7 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
        AlignmentRestriction >= 65536u && AlignmentRestriction < align &&
        (AlignmentRestriction & (AlignmentRestriction - 1u)) == 0) {
       VkMemoryRequirements mr;
-      if (query_hk_image_mem_req(dev, pDesc, false, false, true,
+      if (query_hk_image_mem_req(dev, pDesc, false, false, true, 0u,
                                  num_castable, castable, &mr) &&
           mr.alignment <= AlignmentRestriction)
          align = AlignmentRestriction;
@@ -1421,7 +1537,7 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
          bw * bh * bd * aurora_d3d12_format_block_bytes(pDesc->Format);
       VkMemoryRequirements mr;
       if (top_mip_B != 0 && top_mip_B <= 65536u &&
-          query_hk_image_mem_req(dev, pDesc, false, false, true,
+          query_hk_image_mem_req(dev, pDesc, false, false, true, 0u,
                                  num_castable, castable, &mr) &&
           mr.alignment <= 4096u && mr.size != 0) {
          align = 4096u;
@@ -1960,6 +2076,7 @@ aurora_d3d12_OpenHeapAndResource_0003(
    D3DKMT_HANDLE km_alloc = 0;
    uint64_t size = 65536u;
    uint64_t std_desc = 0;
+   uint32_t ap_flags = 0;
    if (pOpenHeap->NumAllocations > 0 && pOpenHeap->pOpenAllocationInfo) {
       km_alloc = pOpenHeap->pOpenAllocationInfo[0].hAllocation;
       if (pOpenHeap->pOpenAllocationInfo[0].PrivateDriverDataSize >=
@@ -1970,6 +2087,7 @@ aurora_d3d12_OpenHeapAndResource_0003(
          if (ap && ap->size >= 4096u) {
             size = align_up_u64(ap->size, 65536u);
             std_desc = ap->reserved;
+            ap_flags = ap->flags;
          }
       }
    }
@@ -1981,6 +2099,8 @@ aurora_d3d12_OpenHeapAndResource_0003(
       heap->km_alloc = km_alloc;
       heap->km_resource = pOpenHeap->hKMResource.handle;
       heap->size = size;
+      heap->kmd_flags = ap_flags;
+      heap->is_primary = (ap_flags & AURORA_AGXW_ALLOC_PRIMARY) != 0u;
       heap->owns_km_alloc = false;
 
       if (dev->hk_ready && km_alloc != 0) {
@@ -2072,6 +2192,15 @@ aurora_d3d12_OpenHeapAndResource_0003(
                res->desc.SampleDesc.Count = 1;
                res->desc.Flags = D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
                res->desc.Format = dxgi_fmt;
+               uint64_t shared_pitch = res->desc.Width * bpp;
+               if (ap_flags & AURORA_AGXW_ALLOC_PITCH_ALIGN128)
+                  shared_pitch = align_up_u64(shared_pitch, 128u);
+               if ((shared_pitch & 15u) == 0u && shared_pitch <= UINT32_MAX &&
+                   shared_pitch * res->desc.Height <= size) {
+                  heap->linear_row_pitch = (uint32_t)shared_pitch;
+                  res->desc.Layout = D3D12DDI_TL_ROW_MAJOR;
+               }
+               res->is_primary = heap->is_primary;
                aurora_d3d12_bind_resource_vk(dev, res, heap);
             }
          } else {

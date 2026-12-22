@@ -2437,7 +2437,11 @@ hk_CreateDescriptorPool(VkDevice _device,
       const enum agx_bo_flags pool_flags =
          AGX_BO_READONLY |
          (pool->explicit_cpu_sync ? AGX_BO_EXPLICIT_CPU_SYNC : 0) |
-         (pool->cpu_cached ? AGX_BO_WRITEBACK : 0);
+         ((pool->cpu_cached ||
+           (pool->explicit_cpu_sync &&
+            hk_win32_uma_v6_wb_cmd_memory(&dev->dev)))
+             ? AGX_BO_WRITEBACK
+             : 0);
       pool->bo =
          agx_bo_create(&dev->dev, bo_size, 0, pool_flags, "Descriptor pool");
       if (!pool->bo) {

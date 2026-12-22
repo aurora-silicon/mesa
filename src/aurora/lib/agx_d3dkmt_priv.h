@@ -285,15 +285,17 @@ struct agx_d3dkmt_winsys {
    uint64_t explicit_dirty_submitted_gen;
    uint64_t explicit_dirty_retired_gen;
    uint64_t explicit_dirty_overflow_gen;
+   uint64_t ws_instance_id;
+   uint64_t explicit_dirty_cache_epoch;
 
    /* Non-blocking empty-submit bridge: offloads wait-then-CPU-signal for
     * empty VkQueueSubmits (such as WSI present fence plumbing) onto one
     * per-winsys worker thread so vkQueuePresentKHR never stalls the main
     * thread waiting for in-flight GPU work. */
-#define AGX_D3DKMT_ASYNC_EMPTY_CAP 64u
+#define AGX_D3DKMT_ASYNC_EMPTY_CAP 256u
 #define AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS 8u
 #define AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS 8u
-#define AGX_D3DKMT_ASYNC_PIN_CAP 128u
+#define AGX_D3DKMT_ASYNC_PIN_CAP 512u
    struct agx_d3dkmt_async_empty_job {
       uint32_t n_wait;
       uint32_t n_sig;

@@ -1529,10 +1529,32 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd,
    if (dev->primary_write_contract && size <= HK_CMD_BO_SIZE &&
        list_is_empty(&pool->free_bos[type])) {
       /* Pack command-memory chunks into shared 4 MiB device slabs on Windows
-       * D3DKMT so multi-pass submits stay compact inside the v6 256-range
-       * read_ranges budget and avoid per-128 KiB BO fragmentation. */
-      const uint32_t alloc_sz =
-         (!uploader->map && size <= span) ? span : HK_CMD_BO_SIZE;
+       * D3DKMT using exponential 16 -> 32 -> 64 -> 128 KiB spans so tiny
+       * command buffers stay 16 KiB while large command buffers grow to
+       * 128 KiB and never fragment v6 read_ranges past the 256-slot cap. */
+      const uint32_t prev_sz =
+         (uploader->map && uploader->current_bo) ? uploader->current_bo->size : 0u;
+      uint32_t target_sz;
+      if (prev_sz == 0u)
+         target_sz = HK_CMD_SPAN_SIZE;
+      else if (prev_sz < HK_CMD_MEDIUM_SPAN_SIZE)
+         target_sz = HK_CMD_MEDIUM_SPAN_SIZE;
+      else if (prev_sz < HK_CMD_STREAM_SPAN_SIZE)
+         target_sz = HK_CMD_STREAM_SPAN_SIZE;
+      else
+         target_sz = HK_CMD_BO_SIZE;
+
+      uint32_t need_sz;
+      if (size <= HK_CMD_SPAN_SIZE)
+         need_sz = HK_CMD_SPAN_SIZE;
+      else if (size <= HK_CMD_MEDIUM_SPAN_SIZE)
+         need_sz = HK_CMD_MEDIUM_SPAN_SIZE;
+      else if (size <= HK_CMD_STREAM_SPAN_SIZE)
+         need_sz = HK_CMD_STREAM_SPAN_SIZE;
+      else
+         need_sz = HK_CMD_BO_SIZE;
+
+      const uint32_t alloc_sz = MAX2(target_sz, need_sz);
       result = hk_cmd_pool_alloc_bo_span(pool, type, alloc_sz, bo_out);
    } else {
       result =
@@ -1589,7 +1611,10 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
                                         AGX_BO_READONLY)
           : type == HK_CMD_BO_STREAM ? AGX_BO_READONLY
                                      : 0) |
-         explicit_sync;
+         explicit_sync |
+         ((explicit_sync && hk_win32_uma_v6_wb_cmd_memory(&dev->dev))
+             ? AGX_BO_WRITEBACK
+             : 0);
       struct agx_bo *bo =
          agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
 
@@ -2473,18 +2498,46 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (cmd->ioto.span && cmd->ioto.cursor) {
-      const struct agx_bo *backing = hk_vdm_allocation_bo(cmd->ioto.span);
-      const bool is_explicit =
-         backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
-      const uint64_t bo_va =
-         (backing && backing->va) ? backing->va->addr : cmd->ioto.base;
-      const uint64_t bo_end = (backing && backing->va)
-                                 ? (bo_va + backing->size)
-                                 : (cmd->ioto.base + cmd->ioto.cursor);
-      if (!hk_explicit_range_append(ranges, cmd->ioto.base, cmd->ioto.cursor,
-                                    bo_va, bo_end, is_explicit))
-         return false;
+   if (cmd->ioto.spans.next) {
+      list_for_each_entry(const struct hk_vdm_allocation, sp, &cmd->ioto.spans,
+                          link) {
+         const size_t span_used =
+            (sp == cmd->ioto.span && cmd->ioto.base == sp->addr)
+               ? cmd->ioto.cursor
+               : (sp->used_size ? sp->used_size : sp->size);
+         if (span_used) {
+            const struct agx_bo *backing = hk_vdm_allocation_bo(sp);
+            const bool is_explicit =
+               backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
+            const uint64_t bo_va =
+               (backing && backing->va) ? backing->va->addr : sp->addr;
+            const uint64_t bo_end = (backing && backing->va)
+                                       ? (bo_va + backing->size)
+                                       : (sp->addr + span_used);
+            if (!hk_explicit_range_append(ranges, sp->addr, span_used,
+                                          bo_va, bo_end, is_explicit))
+               return false;
+         }
+      }
+   } else if (cmd->ioto.span) {
+      const size_t span_used =
+         (cmd->ioto.base == cmd->ioto.span->addr)
+            ? cmd->ioto.cursor
+            : (cmd->ioto.span->used_size ? cmd->ioto.span->used_size
+                                         : cmd->ioto.span->size);
+      if (span_used) {
+         const struct agx_bo *backing = hk_vdm_allocation_bo(cmd->ioto.span);
+         const bool is_explicit =
+            backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
+         const uint64_t bo_va =
+            (backing && backing->va) ? backing->va->addr : cmd->ioto.span->addr;
+         const uint64_t bo_end = (backing && backing->va)
+                                    ? (bo_va + backing->size)
+                                    : (cmd->ioto.span->addr + span_used);
+         if (!hk_explicit_range_append(ranges, cmd->ioto.span->addr, span_used,
+                                       bo_va, bo_end, is_explicit))
+            return false;
+      }
    }
 
    util_dynarray_foreach(&cmd->written_large_bos, struct agx_bo *, bop) {
@@ -6276,7 +6329,8 @@ hk_g17p_gfx_loader_emit(struct hk_cmd_buffer *cmd,
          arena->cursor = offset + len;
          arena->programs++;
          arena->program_bytes += len;
-         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)))
+         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) &&
+             arena->bo)
             agx_bo_assert_range(arena->bo, offset, len);
          memcpy(dst, l->bytes, len);
          hk_g17p_patch_plan_apply(&l->plan, ranges, dst);
@@ -6473,7 +6527,8 @@ hk_g17p_inline_push_loader_publish(
          arena->cursor = offset + len;
          arena->programs++;
          arena->program_bytes += len;
-         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)))
+         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) &&
+             arena->bo)
             agx_bo_assert_range(arena->bo, offset, len);
       }
    }

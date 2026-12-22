@@ -2289,21 +2289,32 @@ agx_open_device(void *memctx, struct agx_device *dev)
        shader_size >= (UINT64_C(2) << 30)) {
       local_main_start = user_start + user_size / 4;
       local_main_size = user_size - user_size / 4;
-      local_usc_start = dev->shader_base + shader_size / 4;
-      local_usc_size = shader_size - shader_size / 4;
+      if (dev->shader_base == UINT64_C(0x10000000000) &&
+          shader_size >= (UINT64_C(4) << 30)) {
+         local_usc_start = dev->shader_base + shader_size / 2;
+         local_usc_size = shader_size - shader_size / 2;
+      } else {
+         local_usc_start = dev->shader_base + shader_size / 4;
+         local_usc_size = shader_size - shader_size / 4;
+      }
    }
 #endif
    util_vma_heap_init(&dev->main_heap, local_main_start, local_main_size);
    util_vma_heap_init(&dev->usc_heap, local_usc_start, local_usc_size);
 #ifdef _WIN32
    /* Expose the fixed Gen1 RT runtime code window [0x100_1000_0000, 0x100_2c00_0000)
-    * in standalone Vulkan's USC heap (reserved out of AuroraD3D11/D3D12 partitions
-    * in agx_bridge_vma.c). Dynamic shaders allocate top-down from 0x101_0000_0000
-    * while AGX_VA_FIXED claims 0x100_1000_0000 cleanly. */
+    * and vertex directory window [0x100_4000_0000, 0x100_4400_0000) in standalone
+    * Vulkan's USC heap (reserved out of AuroraD3D11/D3D12 partitions in
+    * agx_bridge_vma.c). Dynamic shaders allocate top-down from 0x101_0000_0000
+    * while AGX_VA_FIXED claims 0x100_1000_0000 / 0x100_4000_0000 cleanly. */
    if (dev->is_d3dkmt && dev->shader_base == UINT64_C(0x10000000000) &&
        local_usc_start >= UINT64_C(0x10040000000)) {
       util_vma_heap_free(&dev->usc_heap, UINT64_C(0x10010000000),
                          UINT64_C(0x1c000000));
+      if (local_usc_start >= UINT64_C(0x10044000000)) {
+         util_vma_heap_free(&dev->usc_heap, UINT64_C(0x10040000000),
+                            UINT64_C(0x04000000));
+      }
    }
 #endif
    initialized |= AGX_INIT_HEAPS;
@@ -2429,7 +2440,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    {
 #ifdef _WIN32
-      struct agx_bo *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");
+      struct agx_bo *bo = agx_bo_create(
+         dev, AIL_PAGESIZE, 0,
+         dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0,
+         "Scratch page");
       if (bo == NULL) {
          fprintf(stderr, "Failed to bind scratch page");
          goto fail;
@@ -2449,6 +2463,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
              DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "Scratch page")) {
          fprintf(stderr, "Failed to bind scratch page");
          goto fail;
+      }
+      if (dev->primary_write_contract) {
+         agx_device_mark_va_cpu_written(dev, AGX_SCRATCH_PAGE_ADDRESS,
+                                        AIL_PAGESIZE, true);
       }
 #else
       struct agx_bo *bo = agx_create_fixed_bo(

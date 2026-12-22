@@ -90,7 +90,7 @@ hk_descriptor_table_mark_dirty(struct agx_device *dev,
                                const struct hk_descriptor_table *table,
                                uint32_t index, size_t size)
 {
-   if (!dev || !table || table->gpu_writable || size == 0)
+   if (!dev || !table || size == 0)
       return;
 
    const uint64_t va =
@@ -111,7 +111,8 @@ hk_descriptor_table_mark_dirty(struct agx_device *dev,
       bo_va = table->base_va;
       bo_end = table->base_va + table->bo->size;
    }
-   agx_device_mark_va_cpu_written_bounded(dev, va, size, bo_va, bo_end, true);
+   agx_device_mark_va_cpu_written_bounded(dev, va, size, bo_va, bo_end,
+                                          !table->gpu_writable);
 }
 
 VkResult hk_descriptor_table_init(struct hk_device *dev,

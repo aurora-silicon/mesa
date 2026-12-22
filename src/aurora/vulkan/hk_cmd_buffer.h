@@ -898,6 +898,7 @@ struct hk_descriptor_state {
    uint64_t uploaded_root_generation;
    uint8_t uploaded_dynamic_buffer_end;
    bool uploaded_root_cpu_cached;
+   bool uploaded_root_shadow_valid;
 
    /* One past the highest root.dynamic_buffers entry any bind wrote. Later
     * entries are unread by every bound layout and stay out of uploads. */
@@ -927,6 +928,12 @@ struct hk_descriptor_state {
 
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
+
+   /* CPU-cached shadow of the last uploaded root when uploaded_root lies in
+    * write-combined command memory (!uploaded_root_cpu_cached). Kept last and
+    * excluded from hk_descriptor_state_reset() memset; guarded by
+    * uploaded_root_shadow_valid above. */
+   struct hk_root_descriptor_table uploaded_root_shadow;
 };
 
 /* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
@@ -986,7 +993,13 @@ hk_descriptor_state_reset(struct hk_descriptor_state *desc, bool compute_only)
       if (!has_push && dyn_bytes)
          memset(desc->root.dynamic_buffers, 0, dyn_bytes);
    }
-   memset((char *)desc + tail_off, 0, sizeof(*desc) - tail_off);
+   static_assert(offsetof(struct hk_descriptor_state, uploaded_root_shadow) >
+                    offsetof(struct hk_descriptor_state,
+                             uploaded_root_shadow_valid),
+                 "uploaded_root_shadow_valid must be zeroed on reset");
+   memset((char *)desc + tail_off, 0,
+          offsetof(struct hk_descriptor_state, uploaded_root_shadow) -
+             tail_off);
 }
 
 /* Whether root differs from the last uploaded root. */
@@ -4386,9 +4399,11 @@ struct hk_agx3_direct_dispatch_fast {
  */
 struct hk_ioto_arena {
    /* Chunk currently being filled. Owned by hk_cmd_buffer::large_bos, unless
-    * it is the span below, which has no bo of its own. */
+    * it is a slab span tracked in `spans` below (with `span` pointing to the
+    * current tail span). */
    struct agx_bo *bo;
    struct hk_vdm_allocation *span;
+   struct list_head spans;
    uint8_t *map;
    uint64_t base;
    uint32_t cursor;

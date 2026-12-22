@@ -21,8 +21,21 @@ void
 hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   hk_cmd_pool_free_ioto_span(hk_cmd_buffer_pool(cmd), arena->span);
+   if (arena->spans.next) {
+      list_for_each_entry_safe(struct hk_vdm_allocation, sp, &arena->spans,
+                               link) {
+         list_del(&sp->link);
+         if (sp->size == HK_CMD_SPAN_SIZE)
+            hk_cmd_pool_free_ioto_span(pool, sp);
+         else
+            hk_device_free_span(dev, sp);
+      }
+   } else if (arena->span) {
+      hk_cmd_pool_free_ioto_span(pool, arena->span);
+   }
    memset(arena, 0, sizeof(*arena));
 }
 
@@ -55,14 +68,24 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 
    hk_ioto_arena_clean(cmd);
 
-   /* See HK_CMD_SPAN_SIZE: one upload writes about 500 bytes of programs. */
-   if (!arena->map && size <= HK_CMD_SPAN_SIZE &&
-       hk_g17p_cached_cmd_memory(&dev->dev)) {
+   /* See HK_CMD_SPAN_SIZE: one upload writes about 500 bytes of programs.
+    * Suballocate the first 16 KiB span from HK_CMD_SLAB_IOTO on both cached
+    * and write-combined command memory (Windows D3DKMT) so every command buffer
+    * does not burn a standalone 128 KiB (+guard) USC-window BO and stall on
+    * CreateAllocation2/MakeResident/UpdateGpuVA. */
+   if (!arena->map && size <= HK_CMD_SPAN_SIZE) {
       struct agx_ptr ptr;
+      struct hk_vdm_allocation *span = NULL;
       if (hk_cmd_pool_alloc_ioto_span(hk_cmd_buffer_pool(cmd), &ptr,
-                                      &arena->span) != VK_SUCCESS)
+                                      &span) != VK_SUCCESS)
          return false;
 
+      if (!arena->spans.next)
+         list_inithead(&arena->spans);
+      list_addtail(&span->link, &arena->spans);
+      arena->span = span;
+      arena->bo = NULL;
+      span->used_size = 0;
       arena->map = ptr.cpu;
       arena->base = ptr.gpu;
       arena->cursor = 0;
@@ -70,6 +93,56 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
       arena->chunk_bytes += HK_CMD_SPAN_SIZE;
       return true;
    }
+
+   /* Preserve the written extent of an overflowed slab span so explicit
+    * CPU-sync tracking (hk_cmd_buffer.c) still flushes it after arena->base
+    * switches to the next span or standalone overflow BO below. */
+   if (arena->span && arena->base == arena->span->addr)
+      arena->span->used_size = arena->cursor;
+
+#ifdef _WIN32
+   /* On Windows D3DKMT UMA, keep overflow Ioto chunks packed in exponential
+    * 32 -> 64 -> 128 KiB spans inside shared 4 MiB HK_CMD_SLAB_IOTO slabs
+    * instead of allocating hundreds of standalone 128 KiB D3DKMT BOs per frame
+    * or fragmenting large arenas into dozens of tiny 32 KiB spans. */
+   if (dev->dev.primary_write_contract && size <= HK_CMD_BO_SIZE) {
+      uint32_t target_sz;
+      if (arena->capacity < HK_CMD_MEDIUM_SPAN_SIZE)
+         target_sz = HK_CMD_MEDIUM_SPAN_SIZE;
+      else if (arena->capacity < HK_CMD_STREAM_SPAN_SIZE)
+         target_sz = HK_CMD_STREAM_SPAN_SIZE;
+      else
+         target_sz = HK_CMD_BO_SIZE;
+
+      uint32_t need_sz;
+      if (size <= HK_CMD_MEDIUM_SPAN_SIZE)
+         need_sz = HK_CMD_MEDIUM_SPAN_SIZE;
+      else if (size <= HK_CMD_STREAM_SPAN_SIZE)
+         need_sz = HK_CMD_STREAM_SPAN_SIZE;
+      else
+         need_sz = HK_CMD_BO_SIZE;
+
+      const uint32_t span_sz = MAX2(target_sz, need_sz);
+      struct agx_ptr ptr;
+      struct hk_vdm_allocation *span = NULL;
+      if (hk_cmd_pool_alloc_span(hk_cmd_buffer_pool(cmd), HK_CMD_SLAB_IOTO,
+                                 span_sz, HK_CMD_SPAN_SIZE,
+                                 &ptr, &span) == VK_SUCCESS) {
+         if (!arena->spans.next)
+            list_inithead(&arena->spans);
+         list_addtail(&span->link, &arena->spans);
+         arena->span = span;
+         arena->bo = NULL;
+         span->used_size = 0;
+         arena->map = ptr.cpu;
+         arena->base = ptr.gpu;
+         arena->cursor = 0;
+         arena->capacity = span_sz;
+         arena->chunk_bytes += span_sz;
+         return true;
+      }
+   }
+#endif
 
    const size_t chunk =
       hk_ioto_arena_chunk_size(size, AGX_IOTO_PROGRAM_ALIGNMENT);
@@ -84,8 +157,10 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
                            ? AGX_BO_EXPLICIT_CPU_SYNC
                            : 0) |
 #endif
-                       (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
-                                                             : 0),
+                       ((hk_g17p_cached_cmd_memory(&dev->dev) ||
+                         hk_win32_uma_v6_wb_cmd_memory(&dev->dev))
+                           ? AGX_BO_WRITEBACK
+                           : 0),
                     "G17P Ioto program arena");
    if (!bo)
       return false;
@@ -177,7 +252,7 @@ hk_cmd_publish_ioto_program(struct hk_cmd_buffer *cmd,
    arena->cursor = (uint32_t)offset + (uint32_t)length;
 
    /* Cached memory is cleaned with its chunk (hk_ioto_arena_clean()). */
-   if (!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev))
+   if (!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev) && arena->bo)
       agx_bo_assert_range(arena->bo, offset, length);
    arena->program_bytes += length;
    return reservation->va;

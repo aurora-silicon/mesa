@@ -532,7 +532,8 @@ hk_g17p_loader_emit(struct hk_cmd_buffer *cmd, const struct hk_g17p_loader *l,
          arena->cursor = offset + len;
          arena->programs++;
          arena->program_bytes += len;
-         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)))
+         if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) &&
+             arena->bo)
             agx_bo_assert_range(arena->bo, offset, len);
       }
    }
@@ -8243,7 +8244,8 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    const size_t root_size = hk_shader_root_size(s);
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+   if ((desc->uploaded_root_cpu_cached || desc->uploaded_root_shadow_valid) &&
+       desc->uploaded_root.gpu &&
        desc->uploaded_root_size == root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end)

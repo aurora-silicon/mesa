@@ -1498,7 +1498,10 @@ agx_d3dkmt_async_empty_submit(
    if (dev == NULL || dev->hdev == NULL)
       return -1;
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
-   if (ws == NULL || agxw_bridge_is_sentinel(ws->device) ||
+   if (ws == NULL ||
+       ws->fns.SignalSynchronizationObjectFromCpu == NULL ||
+       ws->fns.WaitForSynchronizationObjectFromCpu == NULL ||
+       ws->fns.DestroySynchronizationObject == NULL ||
        sig_count == 0 || sig_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS ||
        wait_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS - 1u)
       return -1;

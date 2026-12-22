@@ -1271,7 +1271,7 @@ aurora_d3d12_GetMipPacking(D3D12DDI_HDEVICE hDevice,
                            UINT *pNumTilesForPackedMips)
 {
    (void)hDevice;
-   (void)hTiledResource;
+   aurora_d3d12_log("STUB GetMipPacking res=%p", hTiledResource.pDrvPrivate);
    if (pNumPackedMips)
       *pNumPackedMips = 0;
    if (pNumTilesForPackedMips)

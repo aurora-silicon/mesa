@@ -332,15 +332,18 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
             part_main_size = main_size / 8;
             part_main_start = main_start + part_slot * part_main_size;
             if (usc_start == UINT64_C(0x10000000000)) {
-               /* Keep [0x100_1000_0000, 0x100_2c00_0000) free for standalone Vulkan's
-                * fixed Gen1 HW ray-query runtime code alias: D3D11 (slot 0) takes
-                * [0, 256 MiB) and D3D12 (slot 1) takes [704 MiB, 1024 MiB). */
+               /* Keep [0x100_1000_0000, 0x100_2c00_0000) free for fixed Gen1 HW
+                * ray-query runtime code and [0x100_4000_0000, 0x100_4400_0000)
+                * free for the fixed Gen1 vertex directory:
+                *   D3D11 (slot 0):  [0, 256 MiB)
+                *   D3D12 (slot 1):  [704 MiB, 2048 MiB) minus [1024 MiB, 1088 MiB) (1280 MiB)
+                *   Vulkan (rt==NULL): [2048 MiB, 4096 MiB) (2048 MiB) */
                if (part_slot == 0u) {
                   part_usc_start = usc_start;
                   part_usc_size = UINT64_C(0x10000000);
                } else {
                   part_usc_start = usc_start + UINT64_C(0x2c000000);
-                  part_usc_size = UINT64_C(0x14000000);
+                  part_usc_size = UINT64_C(0x54000000);
                   a->rq_hole_start = usc_start + UINT64_C(0x10000000);
                   a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
                   a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
@@ -358,16 +361,21 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
          }
       } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
          /* Standalone vulkan_asahi.dll (rt == NULL, slot 0) owns the upper 3/4
-          * of both heaps, disjoint from D3D11 [0, 1/8) and D3D12 [1/8, 1/4)
-          * when DXGI WSI loads them in the same process. */
+          * of main_heap and the upper half (on 4 GiB native AGX3 USC windows,
+          * disjoint from D3D12's expanded [704 MiB, 2048 MiB) slice) or upper
+          * 3/4 of usc_heap. */
          part_main_start = main_start + main_size / 4;
          part_main_size = main_size - main_size / 4;
-         part_usc_start = usc_start + usc_size / 4;
-         part_usc_size = usc_size - usc_size / 4;
-         if (usc_start == UINT64_C(0x10000000000) &&
-             part_usc_start >= UINT64_C(0x10040000000)) {
+         if (usc_start == UINT64_C(0x10000000000) && usc_size >= (UINT64_C(4) << 30)) {
+            part_usc_start = usc_start + usc_size / 2;
+            part_usc_size = usc_size - usc_size / 2;
             a->rq_hole_start = usc_start + UINT64_C(0x10000000);
             a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+            a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+            a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
+         } else {
+            part_usc_start = usc_start + usc_size / 4;
+            part_usc_size = usc_size - usc_size / 4;
          }
       }
       util_vma_heap_init(&a->main_heap, part_main_start, part_main_size);
@@ -375,6 +383,15 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       bool layout_ok = agx_va_reserve_runtime_graph_hole(
          dev->chip, &a->main_heap, part_main_start, part_main_size, dev->sparse_ro_offset,
          &a->usc_heap, part_usc_start, part_usc_size);
+      /* Carve out vdir_hole from D3D12's expanded dynamic usc_heap so dynamic
+       * allocations never collide with the fixed Gen1 vertex directory VA. */
+      if (layout_ok && a->vdir_hole_end > a->vdir_hole_start &&
+          a->vdir_hole_start >= part_usc_start &&
+          a->vdir_hole_end <= part_usc_start + part_usc_size) {
+         layout_ok = util_vma_heap_alloc_addr(
+            &a->usc_heap, a->vdir_hole_start,
+            a->vdir_hole_end - a->vdir_hole_start);
+      }
       /* On 39-bit chips (G13/G14), d3dkmt_vm_create splits the VidMm VA
        * reservation around the 64 KiB aligned kernel carveout at
        * AGXW_VM_KERNEL_CARVEOUT_BASE (0x20_0000_0000), which sits at the

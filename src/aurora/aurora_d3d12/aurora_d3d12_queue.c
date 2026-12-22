@@ -861,6 +861,7 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
 
       UINT n = 0;
       bool batch_has_present = false;
+      struct aurora_d3d12_cmdlist *batch_cmds[64];
       while (idx < Count && n < 64) {
          struct aurora_d3d12_cmdlist *cmd =
             (struct aurora_d3d12_cmdlist *)pCmdLists[idx].pDrvPrivate;
@@ -875,6 +876,7 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
          memset(&cbs[n], 0, sizeof(cbs[n]));
          cbs[n].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
          cbs[n].commandBuffer = cmd->vk_cmd;
+         batch_cmds[n] = cmd;
          n++;
          idx++;
       }
@@ -956,6 +958,8 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
                      item->out_val = out_val;
                      item->count = n;
                      memcpy(item->cbs, cbs, n * sizeof(cbs[0]));
+                     for (UINT k = 0; k < n; k++)
+                        batch_cmds[k]->multi_queue_submitted = true;
                      AcquireSRWLockExclusive(&q->async_lock);
                      InterlockedIncrement(&q->async_pending);
                      if (q->async_tail)
@@ -1038,6 +1042,22 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       }
       retire_prep_end(dev, batch_retire_idx, cur_prep_id,
                       (vr == VK_SUCCESS && has_sig) ? next_seq : 0u);
+      for (UINT k = 0; k < n; k++) {
+         struct aurora_d3d12_cmdlist *sc = batch_cmds[k];
+         if (vr == VK_SUCCESS && has_sig) {
+            if (sc->last_retire_seq == 0u) {
+               sc->last_retire_idx = batch_retire_idx;
+               sc->last_retire_seq = next_seq;
+            } else if (sc->last_retire_idx == batch_retire_idx) {
+               if (next_seq > sc->last_retire_seq)
+                  sc->last_retire_seq = next_seq;
+            } else {
+               sc->multi_queue_submitted = true;
+            }
+         } else {
+            sc->multi_queue_submitted = true;
+         }
+      }
       if (vr == VK_SUCCESS) {
          if (!fence_ddi_live || batch_has_present) {
             sync_vkq_to_wddm_ctx(dev, q, submit_vkq);
@@ -1055,6 +1075,10 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       } else {
          aurora_d3d12_log("ExecuteCommandLists QueueSubmit2 failed vr=%d count=%u",
                           (int)vr, n);
+         if (vr == VK_ERROR_DEVICE_LOST && dev->rt_callbacks.pfnSetErrorCb) {
+            D3D10DDI_HRTDEVICE hrt = { dev->rt_device.handle };
+            dev->rt_callbacks.pfnSetErrorCb(hrt, D3DDDIERR_DEVICEREMOVED);
+         }
       }
       ReleaseSRWLockExclusive(submit_lock);
 
@@ -1088,6 +1112,8 @@ aurora_d3d12_UpdateTileMappings(
    D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   aurora_d3d12_log("STUB UpdateTileMappings res=%p regions=%u heap=%p ranges=%u flags=0x%x",
+                    hRes.pDrvPrivate, NumRegions, hHeap.pDrvPrivate, NumRanges, (unsigned)Flags);
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
@@ -1105,6 +1131,8 @@ aurora_d3d12_CopyTileMappings(
    const D3D12DDI_TILE_REGION_SIZE *pSize, D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   aurora_d3d12_log("STUB CopyTileMappings dst=%p src=%p flags=0x%x",
+                    hDst.pDrvPrivate, hSrc.pDrvPrivate, (unsigned)Flags);
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
@@ -1274,6 +1302,14 @@ aurora_d3d12_CreateQueryHeap(D3D12DDI_HDEVICE hDevice,
 
    qh->vk_pool = pool;
    qh->vk_type = qpci.queryType;
+   if (qpci.queryType != VK_QUERY_TYPE_TIMESTAMP && pArgs->Count > 0) {
+      uint32_t words = (pArgs->Count + 31u) / 32u;
+      volatile LONG *bits = (volatile LONG *)calloc(words, sizeof(LONG));
+      if (bits) {
+         qh->bitset_words = words;
+         qh->dirty_bits = bits;
+      }
+   }
 
    if (pArgs->Type == D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 &&
        dev->vk_caps.mesh_shader_queries) {
@@ -1308,6 +1344,9 @@ aurora_d3d12_DestroyQueryHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HQUERYHEAP hQH)
    if (qh->vk_pool && dev && dev->vkt)
       dev->vkt->DestroyQueryPool(dev->vk_device, qh->vk_pool, NULL);
    qh->vk_pool = VK_NULL_HANDLE;
+   free((void *)qh->dirty_bits);
+   qh->dirty_bits = NULL;
+   qh->bitset_words = 0;
 }
 
 static SIZE_T APIENTRY

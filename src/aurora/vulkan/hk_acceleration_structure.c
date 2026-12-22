@@ -345,12 +345,18 @@ hk_gen1_sparse_entry(struct hk_device *dev, struct hk_gen1_sparse_table *t,
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
       }
-      if (agx_bo_bind(&dev->dev, bo,
-                      t->va->addr + (uint64_t)next * HK_GEN1_SPARSE_PAGE_BYTES,
+      const uint64_t bind_va =
+         t->va->addr + (uint64_t)next * HK_GEN1_SPARSE_PAGE_BYTES;
+      if (agx_bo_bind(&dev->dev, bo, bind_va,
                       HK_GEN1_SPARSE_PAGE_BYTES, 0, t->bind_flags)) {
          (void)util_dynarray_pop_ptr(&t->pages, struct agx_bo *);
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
+      }
+      if (t->bo_flags & AGX_BO_EXPLICIT_CPU_SYNC) {
+         agx_device_mark_va_cpu_written_bounded(
+            &dev->dev, bind_va, HK_GEN1_SPARSE_PAGE_BYTES,
+            bind_va, bind_va + HK_GEN1_SPARSE_PAGE_BYTES, true);
       }
       *slot = bo;
    }
@@ -412,6 +418,21 @@ hk_gen1_as_publish_address(struct hk_device *dev, uint32_t id, uint64_t address,
    if (table)
       __atomic_store_n(table, base, __ATOMIC_RELEASE);
    util_post_flush_fence();
+   if (slot && dev->gen1_as_address_pages.va) {
+      const uint32_t per_page =
+         HK_GEN1_SPARSE_PAGE_BYTES / dev->gen1_as_address_pages.entry_bytes;
+      const uint32_t page = id / per_page;
+      const uint64_t page_va =
+         dev->gen1_as_address_pages.va->addr +
+         (uint64_t)page * HK_GEN1_SPARSE_PAGE_BYTES;
+      const uint64_t entry_va =
+         page_va + (uint64_t)(id % per_page) * dev->gen1_as_address_pages.entry_bytes;
+      if (dev->gen1_as_address_pages.bo_flags & AGX_BO_EXPLICIT_CPU_SYNC) {
+         agx_device_mark_va_cpu_written_bounded(
+            &dev->dev, entry_va, dev->gen1_as_address_pages.entry_bytes,
+            page_va, page_va + HK_GEN1_SPARSE_PAGE_BYTES, true);
+      }
+   }
    if (table && dev->gen1_as_table_pages.va) {
       const uint32_t per_page = HK_GEN1_SPARSE_PAGE_BYTES / dev->gen1_as_table_pages.entry_bytes;
       const uint32_t page = id / per_page;
@@ -419,6 +440,16 @@ hk_gen1_as_publish_address(struct hk_device *dev, uint32_t id, uint64_t address,
          struct agx_bo *tbo = *util_dynarray_element(&dev->gen1_as_table_pages.pages, struct agx_bo *, page);
          agx_bo_sync_for_device(tbo, (size_t)(id % per_page) * dev->gen1_as_table_pages.entry_bytes,
                                 dev->gen1_as_table_pages.entry_bytes);
+      }
+      if (dev->gen1_as_table_pages.bo_flags & AGX_BO_EXPLICIT_CPU_SYNC) {
+         const uint64_t page_va =
+            dev->gen1_as_table_pages.va->addr +
+            (uint64_t)page * HK_GEN1_SPARSE_PAGE_BYTES;
+         const uint64_t entry_va =
+            page_va + (uint64_t)(id % per_page) * dev->gen1_as_table_pages.entry_bytes;
+         agx_device_mark_va_cpu_written_bounded(
+            &dev->dev, entry_va, dev->gen1_as_table_pages.entry_bytes,
+            page_va, page_va + HK_GEN1_SPARSE_PAGE_BYTES, true);
       }
    }
 }
@@ -4133,7 +4164,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
          (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
       "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, rq_align, rq_align,
-      rq_wb, "Gen1 intersection table");
+      rq_wb | (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) {
       mesa_loge("Gen1 RQ init failed: code=%p ift=%p errno=%d",
                 dev->gen1_rq_code, dev->gen1_rq_ift, errno);
@@ -4395,8 +4427,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       dev->gen1_as_empty_bo = NULL;
       dev->gen1_as_lock_ready=true;
       dev->gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
+      const enum agx_bo_flags sparse_sync =
+         dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
       if (hk_gen1_sparse_init(dev, &dev->gen1_vertex_directory_pages, 16,
-                              AGX_GEN1_VERTEX_DIRECTORY_VA, 0,
+                              AGX_GEN1_VERTEX_DIRECTORY_VA, sparse_sync,
                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
                               "Gen1 vertex table directory") &&
           hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages,
@@ -4411,14 +4445,14 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* GPU-only live metadata: builds/copies initialize all64 bytes. */
       const bool tables_ok =
          hk_gen1_sparse_init(dev, &dev->gen1_as_metadata_pages,
-                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, 0,
+                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, sparse_sync,
                              DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
                              "Gen1 AS live metadata") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_address_pages, sizeof(uint64_t),
-                             0, 0, DRM_ASAHI_BIND_READ,
+                             0, sparse_sync, DRM_ASAHI_BIND_READ,
                              "Gen1 AS creation addresses") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_table_pages,
-                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, 0,
+                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, sparse_sync,
                              DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
                              "Gen1 AS table") &&
          hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, 0) &&

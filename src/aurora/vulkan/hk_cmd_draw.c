@@ -23453,7 +23453,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          arena->cursor = ioto_off + ioto_len;
          arena->programs++;
          arena->program_bytes += ioto_len;
-         if (unlikely(!fast->cached_cmd_mem))
+         if (unlikely(!fast->cached_cmd_mem) && arena->bo)
             agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
          hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
@@ -23676,7 +23676,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          arena->cursor = ioto_off + ioto_len;
          arena->programs++;
          arena->program_bytes += ioto_len;
-         if (unlikely(!fast->cached_cmd_mem))
+         if (unlikely(!fast->cached_cmd_mem) && arena->bo)
             agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
          /* When only one dynamic bypass kind exists in this template, copy the
@@ -26314,7 +26314,7 @@ hk_agx3_multi_draw_ioto_emit(struct hk_cmd_buffer *cmd,
          arena->cursor = offset + len;
          arena->programs++;
          arena->program_bytes += len;
-         if (unlikely(!tpl->cached_cmd_mem))
+         if (unlikely(!tpl->cached_cmd_mem) && arena->bo)
             agx_bo_assert_range(arena->bo, offset, len);
          goto copy;
       }

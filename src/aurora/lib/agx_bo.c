@@ -78,11 +78,10 @@ agx_bo_cache_set_stale_floor(uint64_t bytes)
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
 #ifdef _WIN32
-/* High-DPI Windows desktops (e.g. 3456x2234 = ~32 MiB per offscreen target)
- * cycle 10-16 DWM/D2D1 Mica/Acrylic blur and backdrop surfaces per frame.
- * Give the idle-trimmed Windows BO cache 512 MiB so transient resize/blur
- * targets reuse cached GPU allocations instead of thrashing VidMm paging. */
-#define AGX_BO_CACHE_MAX_SIZE (512ull * 1024 * 1024)
+/* Cap the Windows BO cache at 256 MiB (8 full-screen 32 MiB DWM blur/resize
+ * surfaces) so transient game command/staging BOs do not pin >512 MiB of
+ * locked UMA RAM under memory pressure. */
+#define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
 #else
 #define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
 #endif
@@ -443,12 +442,12 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
 #ifdef _WIN32
       if (floor && dev->bo_cache.size <= floor)
          break;
-      /* Retain cached BOs across normal desktop pauses (up to 60 s, still
-       * capped by AGX_BO_CACHE_MAX_SIZE = 512 MiB) so active compositor
-       * transitions do not trigger synchronous UpdateGpuVirtualAddress(UNMAP)
-       * full-GPU drains on DWM's render thread.
+      /* Retain cached BOs across normal desktop pauses (up to 10 s, still
+       * capped by AGX_BO_CACHE_MAX_SIZE = 256 MiB) so active compositor
+       * transitions avoid synchronous UpdateGpuVirtualAddress(UNMAP) drains
+       * while releasing dead game BOs promptly under UMA pressure.
        */
-      if (now_sec - entry->last_used <= 60)
+      if (now_sec - entry->last_used <= 10)
          break;
 #else
       /* We want all entries that have been used more than 1 sec ago to be

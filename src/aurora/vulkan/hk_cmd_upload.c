@@ -115,22 +115,28 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && tail_B >= root_size &&
       head_B > push_off_B;
    /* CPU-decoded descriptor programs use a new root identity to invalidate
-    * their native program caches, even when only set memory changed. Reuse
-    * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots. */
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+    * their native program caches, even when only set memory changed. Compare
+    * directly against CPU write-back roots, or against the L1-cached shadow
+    * copy when command memory is write-combined (e.g. Windows D3DKMT). */
+   const void *prev_root_cpu =
+      desc->uploaded_root_cpu_cached
+         ? desc->uploaded_root.cpu
+         : (desc->uploaded_root_shadow_valid ? &desc->uploaded_root_shadow
+                                             : NULL);
+   if (prev_root_cpu && desc->uploaded_root.gpu &&
        desc->uploaded_root_size == root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
       root->root_desc_addr = desc->uploaded_root.gpu;
       const bool head_eq = skip_draw_gap
-         ? (memcmp(desc->uploaded_root.cpu, root, cs_end_B) == 0 &&
-            memcmp((const uint8_t *)desc->uploaded_root.cpu + push_off_B,
+         ? (memcmp(prev_root_cpu, root, cs_end_B) == 0 &&
+            memcmp((const uint8_t *)prev_root_cpu + push_off_B,
                    (const uint8_t *)root + push_off_B,
                    head_B - push_off_B) == 0)
-         : (memcmp(desc->uploaded_root.cpu, root, head_B) == 0);
+         : (memcmp(prev_root_cpu, root, head_B) == 0);
       if (head_eq &&
           (tail_B >= root_size ||
-           memcmp((const uint8_t *)desc->uploaded_root.cpu + tail_B,
+           memcmp((const uint8_t *)prev_root_cpu + tail_B,
                   (const uint8_t *)root + tail_B, root_size - tail_B) == 0)) {
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
              (desc->root_change.blend_const_launched ||
@@ -142,8 +148,9 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
             cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
             cmd->state.gfx.root_size = root_size;
-            cmd->state.gfx.root_cpu_cached = true;
-            if (verify && agx_chip_agx3bc_path(dev->dev.chip) &&
+            cmd->state.gfx.root_cpu_cached = desc->uploaded_root_cpu_cached;
+            if ((!desc->uploaded_root_cpu_cached || verify) &&
+                agx_chip_agx3bc_path(dev->dev.chip) &&
                 cmd->state.gfx.root_fragment_snapshot_cpu !=
                    desc->uploaded_root.cpu) {
                hk_root_fragment_snapshot_publish(&cmd->state.gfx,
@@ -196,6 +203,22 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    if (tail_B < root_size)
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
+
+   if (!root_cached) {
+      if (skip_draw_gap) {
+         memcpy(&desc->uploaded_root_shadow, root, cs_end_B);
+         memcpy((uint8_t *)&desc->uploaded_root_shadow + push_off_B,
+                (const uint8_t *)root + push_off_B, head_B - push_off_B);
+      } else {
+         memcpy(&desc->uploaded_root_shadow, root, head_B);
+      }
+      if (tail_B < root_size)
+         memcpy((uint8_t *)&desc->uploaded_root_shadow + tail_B,
+                (const uint8_t *)root + tail_B, root_size - tail_B);
+      desc->uploaded_root_shadow_valid = true;
+   } else {
+      desc->uploaded_root_shadow_valid = false;
+   }
 
    /* CPU write-back roots need explicit CPU-to-GPU publication. When a
     * trimmed compute root skips the dead union.draw gap, defer cleaning to

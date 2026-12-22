@@ -62,7 +62,7 @@ hk_descriptor_table_alloc_single(struct hk_device *dev,
 
    const enum agx_bo_flags ro_flags =
       table->gpu_writable
-         ? 0
+         ? (dev->dev.primary_write_contract ? AGX_BO_NO_AMBIENT_CPU_READ : 0)
          : (AGX_BO_READONLY |
             (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0));
    struct agx_bo *new_bo = agx_bo_create(
@@ -79,6 +79,11 @@ hk_descriptor_table_alloc_single(struct hk_device *dev,
       agx_bo_unreference(&dev->dev, new_bo);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Failed to map the descriptor table");
+   }
+   if (table->gpu_writable && dev->dev.primary_write_contract) {
+      agx_device_mark_va_cpu_written_bounded(
+         &dev->dev, new_bo->va->addr, new_bo_size,
+         new_bo->va->addr, new_bo->va->addr + new_bo->size, false);
    }
 
    VkResult result =
@@ -125,7 +130,7 @@ hk_descriptor_table_add_chunk_locked(struct hk_device *dev,
 
    const enum agx_bo_flags ro_flags =
       table->gpu_writable
-         ? 0
+         ? (dev->dev.primary_write_contract ? AGX_BO_NO_AMBIENT_CPU_READ : 0)
          : (AGX_BO_READONLY |
             (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0));
    struct agx_bo *bo = agx_bo_create(
@@ -152,6 +157,10 @@ hk_descriptor_table_add_chunk_locked(struct hk_device *dev,
       agx_bo_unreference(&dev->dev, bo);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Failed to bind a descriptor table chunk");
+   }
+   if (table->gpu_writable && dev->dev.primary_write_contract) {
+      agx_device_mark_va_cpu_written_bounded(
+         &dev->dev, addr, chunk_B, addr, addr + chunk_B, false);
    }
 
    table->chunks[table->chunk_count] = bo;
