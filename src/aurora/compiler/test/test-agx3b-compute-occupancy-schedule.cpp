@@ -2301,6 +2301,57 @@ TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockStaysInOccupancyStep)
    }
 }
 
+/* The same block when more is live than any occupancy step holds, in a program
+ * that will spill. There is no step to stay in, but it must still schedule.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockPastTheFile)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 160; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_local_load_to(b, v, agx_immediate(i * 16), agx_immediate(0),
+                        AGX_FORMAT_I32, 0xf);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+   agx_jmp_exec_any(b, body);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = acc;
+   for (agx_index v : held)
+      out = agx_fadd(b, out, v);
+   agx_unit_test(b, out);
+   agx_stop(b);
+
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_GT(before, (int)agx_max_registers_for_occupancy(1));
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after scheduling past the file");
+}
+
 /* A single tap plus a buffer read misses both multi-read thresholds.
  * Keep them in flight together and fill their latency with independent ALU.
  */
