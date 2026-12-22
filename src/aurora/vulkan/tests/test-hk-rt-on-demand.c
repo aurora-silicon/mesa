@@ -278,7 +278,8 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
               dev->accel_struct_args.has_update &&
-              dev->accel_struct_args.morton_phase_dispatch);
+              dev->accel_struct_args.morton_phase_dispatch &&
+              !dev->accel_struct_args.hploc_short_search_tlas);
    hk_gen1_rq_finish(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
@@ -326,6 +327,10 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    T(what, dev->g17p_native_as && dev->gen1_native_rq &&
               dev->gen1_rq_instances && dev->gen1_rq_candidates &&
               dev->gen1_native_fragment_rq && dev->gen1_native_graphics_rq);
+   snprintf(what, sizeof(what), "%s: native AS build arguments", name);
+   T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&
+              dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
+              dev->accel_struct_args.hploc_short_search_tlas);
    snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
    T(what, hk_gen1_ray_query_scs_layout(dev) ==
               UINT64_C(0x0130000060010070) &&

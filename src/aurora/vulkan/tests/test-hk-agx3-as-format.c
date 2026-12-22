@@ -653,6 +653,7 @@ check_agx3b_updateable_hploc_config(void)
          .morton_sort_kvs_per_thread = 2,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
+         .hploc_short_search_tlas = true,
          .has_update = true,
       },
    };
@@ -704,6 +705,26 @@ check_agx3b_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+
+      /* The largest fused build, then every key format above it. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -731,6 +752,19 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* Top-level builds too large for the fused leaf and Morton pass sort by
+       * 64-bit keys, with one Morton cell size for all axes. */
+      const bool sorts_tlas =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      assert(agx3b_build_config_probe.packed_u64_keys ==
+             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.u64_keys ==
+             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+      assert(((agx3b_build_config_probe.build_flags &
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
       assert(sizes.accelerationStructureSize > 0);
    }
 }
