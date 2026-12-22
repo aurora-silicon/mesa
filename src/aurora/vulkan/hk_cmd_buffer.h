@@ -2907,12 +2907,13 @@ struct hk_cs {
     * storage-texel/image, indirect, ray-traversal, or meta consumer in the
     * same stream (or stream close) still emits a full/strong flush. */
    bool pending_ssbo_image_flush;
-   /* AGX3 CDM: a barrier made graphics work wait for compute or transfer work
-    * of this stream while one of the deferred flushes above was owed. Only
-    * then can a later barrier that starts at graphics stages continue a
-    * dependency on writes that are not flushed yet. Cleared on any strong
-    * CDM flush. */
-   bool pending_gfx_chain;
+   /* AGX3 CDM: the earliest graphics stage that waits for compute or transfer
+    * work of this stream whose flush is deferred (pending_ssbo_image_flush,
+    * pending_xfer_visibility_flush), through one barrier or a chain of them.
+    * Only a later barrier that starts at this stage or behind it continues a
+    * dependency on writes that are not flushed yet. Reset on any strong CDM
+    * flush. */
+   enum hk_sync_gfx_stage pending_gfx_chain;
 
    /* Per-stream flag set when a transfer write is recorded into this CDM stream
     * (hk_sync_note_xfer_write()) and cleared when a strong CDM flush executes
@@ -4371,7 +4372,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
-      a->pending_gfx_chain = false;
+      a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
@@ -4397,7 +4398,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
-      a->pending_gfx_chain = false;
+      a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;

@@ -166,7 +166,7 @@ end(unsigned expected)
    const bool ok = agx_chip_cdm_pure_ssbo_weak(dev->dev.chip)
                       ? n == expected
                       : n >= expected;
-   printf("%s %-46s %u flushes, expected %u\n", ok ? "ok  " : "FAIL",
+   printf("%s %-52s %u flushes, expected %u\n", ok ? "ok  " : "FAIL",
           case_name, n, expected);
    failed |= !ok;
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
@@ -257,12 +257,13 @@ check_upload_between(const char *name, unsigned next)
  * graphics stages. */
 #define COPIES 16
 
-/* A copy that only fragment and compute work waits for is not in the first
- * scope of a barrier that starts at the vertex shader. */
+/* A copy that compute work and the graphics stage dst wait for is not in the
+ * first scope of a barrier that starts at an earlier stage, src. */
 static void
-check_copies_to_fragment(void)
+check_copies_behind(const char *name, VkPipelineStageFlags2 dst,
+                    VkPipelineStageFlags2 src)
 {
-   begin("16 x copy, fragment; vertex, compute");
+   begin(name);
    for (unsigned i = 0; i < COPIES; ++i) {
       if (i) {
          dispatch();
@@ -271,10 +272,31 @@ check_copies_to_fragment(void)
          copy_descriptors();
       }
       barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT),
+              dst | STAGE(COMPUTE_SHADER), STORAGE_READ);
+      barrier(src, 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
+   }
+   end(0);
+}
+
+/* Nor does it become so because the stage waited for an old copy, which has
+ * long been flushed. */
+static void
+check_copies_after_flushed(const char *name, VkPipelineStageFlags2 old)
+{
+   begin(name);
+   copy_descriptors();
+   barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT), old, STORAGE_READ);
+   barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT), STAGE(COMPUTE_SHADER),
+           DESCRIPTOR_READ);
+   for (unsigned i = 0; i < COPIES; ++i) {
+      dispatch();
+      barrier(STAGE(COMPUTE_SHADER), 0, STAGE(COPY), 0);
+      copy_buffer();
+      barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT),
               STAGE(FRAGMENT_SHADER) | STAGE(COMPUTE_SHADER), STORAGE_READ);
       barrier(STAGE(VERTEX_SHADER), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
    }
-   end(0);
+   end(1);
 }
 
 /* Fragment work waits for an old copy, but for none of the later ones. What
@@ -392,12 +414,49 @@ check_all(void)
                ACCESS(VERTEX_ATTRIBUTE_READ_BIT), STAGE(VERTEX_INPUT));
    check_chain("copy, vertex, fragment stage, compute", STAGE(VERTEX_SHADER),
                STORAGE_READ, STAGE(FRAGMENT_SHADER));
+   check_chain("copy, vertex input, vertex stage, compute",
+               STAGE(VERTEX_ATTRIBUTE_INPUT), ACCESS(VERTEX_ATTRIBUTE_READ_BIT),
+               STAGE(VERTEX_SHADER));
+   check_chain("copy, indirect draw, vertex input stage, compute",
+               STAGE(DRAW_INDIRECT), ACCESS(INDIRECT_COMMAND_READ_BIT),
+               STAGE(VERTEX_INPUT));
+   check_chain("copy, graphics, vertex input stage, compute",
+               STAGE(ALL_GRAPHICS), STORAGE_READ, STAGE(VERTEX_INPUT));
    check_chain("copy, graphics, vertex stage, compute", STAGE(ALL_GRAPHICS),
                STORAGE_READ, STAGE(VERTEX_SHADER));
    check_chain("copy, fragment, vertex or fragment, compute",
                STAGE(FRAGMENT_SHADER) | STAGE(COMPUTE_SHADER), STORAGE_READ,
                STAGE(VERTEX_SHADER) | STAGE(FRAGMENT_SHADER));
    check_chained_copies();
+
+   /* A chain that goes on to an earlier stage than the first one it reached,
+    * with a memory barrier or an image barrier. */
+   begin("copy, fragment, vertex input, compute");
+   copy_descriptors();
+   barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT), STAGE(FRAGMENT_SHADER),
+           STORAGE_READ);
+   barrier(STAGE(FRAGMENT_SHADER), 0, STAGE(VERTEX_ATTRIBUTE_INPUT),
+           ACCESS(VERTEX_ATTRIBUTE_READ_BIT));
+   barrier(STAGE(VERTEX_INPUT), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
+   end(1);
+
+   begin("copy, fragment, vertex (image), compute");
+   copy_descriptors();
+   barrier(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT), STAGE(FRAGMENT_SHADER),
+           STORAGE_READ);
+   barriers(0, NULL,
+            &(VkImageMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = STAGE(FRAGMENT_SHADER),
+               .dstStageMask = STAGE(VERTEX_SHADER),
+               .dstAccessMask = ACCESS(SHADER_SAMPLED_READ_BIT),
+               .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               .image = textures[1],
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            });
+   barrier(STAGE(VERTEX_SHADER), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
+   end(1);
 
    begin("copy, fragment, dispatch, compute");
    copy_descriptors();
@@ -434,11 +493,33 @@ check_all(void)
    barrier(STAGE(VERTEX_SHADER), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
    end(0);
 
-   check_copies_to_fragment();
+   check_copies_behind("16 x copy, fragment; vertex, compute",
+                       STAGE(FRAGMENT_SHADER), STAGE(VERTEX_SHADER));
+   check_copies_behind("16 x copy, vertex; vertex input, compute",
+                       STAGE(VERTEX_SHADER), STAGE(VERTEX_INPUT));
+   check_copies_after_flushed("vertex; 16 x copy, fragment; vertex, compute",
+                              STAGE(VERTEX_SHADER));
+   check_copies_after_flushed("graphics; 16 x copy, fragment; vertex, compute",
+                              STAGE(ALL_GRAPHICS));
    check_copies_after_chain("chain; 16 x copy, compute; fragment, compute",
                             false);
    check_copies_after_chain("flushed; 16 x copy, compute; fragment, compute",
                             true);
+
+   /* The barriers of one call do not continue each other. */
+   begin("copy, fragment and fragment, vertex; vertex, compute");
+   copy_descriptors();
+   barriers(2,
+            (VkMemoryBarrier2[]){
+               MEMORY(STAGE(COPY), ACCESS(TRANSFER_WRITE_BIT),
+                      STAGE(FRAGMENT_SHADER) | STAGE(COMPUTE_SHADER),
+                      STORAGE_READ),
+               MEMORY(STAGE(FRAGMENT_SHADER), 0, STAGE(VERTEX_SHADER),
+                      STORAGE_READ),
+            },
+            NULL);
+   barrier(STAGE(VERTEX_SHADER), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
+   end(0);
 
    /* Each barrier of a call counts by itself: only the fragment shader reads
     * anything here. */
@@ -629,7 +710,6 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(textures); ++i)
       textures[i] = create_texture();
    create_pipeline();
-
    printf("%s\n", agx_chip_name(dev->dev.chip));
    check_all();
 
