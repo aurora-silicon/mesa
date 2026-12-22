@@ -1815,9 +1815,19 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
    const bool no_hw_cands =
       !site->needs_candidates ||
       (site->no_nonopaque_triangles && !site->needs_aabb);
+   const bool can_term_first =
+      !(site->flags_analyzed &&
+        (site->flag_bits.zeros & SpvRayFlagsTerminateOnFirstHitKHRMask));
+
+   nir_variable *done =
+      no_hw_cands ? NULL
+                  : nir_local_variable_create(b->impl, glsl_bool_type(),
+                                              "m5_drain_done");
 
    nir_loop *loop = nir_push_loop(b);
    {
+      if (done)
+         nir_store_var(b, done, nir_imm_false(b), 0x1);
       nir_def *meta = rq_load(b, index, vars->hw_meta);
       nir_def *bound = m5_committed_t(b, index, vars, hw, NULL);
       nir_def *idx = NULL;
@@ -1884,55 +1894,33 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             nir_def *new_susp = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
             nir_def *new_committed = m5_new_committed(b, site, status);
 
-            nir_push_if(b, new_committed);
-            {
-               m5_record_opaque(b, index, vars, site, s10_warp_done, s10_lane, dir_sub);
-               if (!(site->flags_analyzed &&
-                     (site->flag_bits.zeros & SpvRayFlagsTerminateOnFirstHitKHRMask))) {
-                  if (site->flags_analyzed &&
-                      (site->flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)) {
-                     rq_store(b, index, vars->active, nir_imm_false(b));
-                     m5_hw_release_owner(b, index, vars);
-                     nir_jump(b, nir_jump_break);
-                  } else {
-                     nir_def *s10_flags =
-                        vars->needs_sw
-                           ? rq_load(b, index, vars->flags)
-                           : m5_scs_load(b, 1,
-                                         nir_iadd_imm(b, s10_hdr_done,
-                                                      HK_M5_RT_S10_FLAGS_B));
-                     nir_push_if(b, nir_test_mask(b, s10_flags,
-                                                  SpvRayFlagsTerminateOnFirstHitKHRMask));
-                     {
-                        rq_store(b, index, vars->active, nir_imm_false(b));
-                        m5_hw_release_owner(b, index, vars);
-                        nir_jump(b, nir_jump_break);
+            if (no_hw_cands) {
+               nir_def *no_term = nir_imm_false(b);
+               nir_def *term_hit = no_term;
+               nir_push_if(b, new_committed);
+               {
+                  m5_record_opaque(b, index, vars, site, s10_warp_done, s10_lane, dir_sub);
+                  if (can_term_first) {
+                     if (site->flags_analyzed &&
+                         (site->flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)) {
+                        term_hit = nir_imm_true(b);
+                     } else {
+                        nir_def *s10_flags =
+                           vars->needs_sw
+                              ? rq_load(b, index, vars->flags)
+                              : m5_scs_load(b, 1,
+                                            nir_iadd_imm(b, s10_hdr_done,
+                                                         HK_M5_RT_S10_FLAGS_B));
+                        term_hit = nir_test_mask(b, s10_flags,
+                                                 SpvRayFlagsTerminateOnFirstHitKHRMask);
                      }
-                     nir_pop_if(b, NULL);
                   }
                }
-            }
-            nir_pop_if(b, NULL);
-
-            if (vars->needs_sw) {
-               nir_def *new_ovf =
-                  no_hw_cands ? nir_imm_false(b)
-                              : nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
-               nir_push_if(b, new_ovf);
-               {
-                  m5_hw_release_owner(b, index, vars);
-                  rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
-                  rq_store(b, index, vars->sp, nir_imm_int(b, 0));
-                  rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
-                  rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
-                  rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
-                  nir_jump(b, nir_jump_break);
-               }
                nir_pop_if(b, NULL);
-            }
-
-            if (no_hw_cands) {
-               nir_push_if(b, nir_inot(b, new_susp));
+               if (can_term_first)
+                  term_hit = nir_if_phi(b, term_hit, no_term);
+               nir_def *stop = nir_ior(b, term_hit, nir_inot(b, new_susp));
+               nir_push_if(b, stop);
                {
                   rq_store(b, index, vars->active, nir_imm_false(b));
                   m5_hw_release_owner(b, index, vars);
@@ -1940,14 +1928,68 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                }
                nir_pop_if(b, NULL);
             } else {
-               nir_def *next_meta = nir_iand_imm(
-                  b, meta, M5_HW_META_DIR_SUB | M5_HW_META_DIR_ZERO);
-               next_meta = nir_ior(b, next_meta,
-                                   nir_ishl_imm(b, new_cnt, M5_HW_META_CNT_SHIFT));
-               next_meta = nir_bcsel(b, new_susp,
-                                     nir_ior_imm(b, next_meta, M5_HW_META_SUSPENDED),
-                                     next_meta);
-               rq_store(b, index, vars->hw_meta, next_meta);
+               nir_push_if(b, new_committed);
+               {
+                  m5_record_opaque(b, index, vars, site, s10_warp_done, s10_lane, dir_sub);
+                  if (can_term_first) {
+                     if (site->flags_analyzed &&
+                         (site->flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)) {
+                        rq_store(b, index, vars->active, nir_imm_false(b));
+                        m5_hw_release_owner(b, index, vars);
+                        nir_store_var(b, done, nir_imm_true(b), 0x1);
+                     } else {
+                        nir_def *s10_flags =
+                           vars->needs_sw
+                              ? rq_load(b, index, vars->flags)
+                              : m5_scs_load(b, 1,
+                                            nir_iadd_imm(b, s10_hdr_done,
+                                                         HK_M5_RT_S10_FLAGS_B));
+                        nir_push_if(b, nir_test_mask(b, s10_flags,
+                                                     SpvRayFlagsTerminateOnFirstHitKHRMask));
+                        {
+                           rq_store(b, index, vars->active, nir_imm_false(b));
+                           m5_hw_release_owner(b, index, vars);
+                           nir_store_var(b, done, nir_imm_true(b), 0x1);
+                        }
+                        nir_pop_if(b, NULL);
+                     }
+                  }
+               }
+               nir_pop_if(b, NULL);
+
+               if (can_term_first)
+                  nir_push_if(b, nir_inot(b, nir_load_var(b, done)));
+               {
+                  if (vars->needs_sw) {
+                     nir_def *new_ovf =
+                        nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
+                     nir_push_if(b, new_ovf);
+                     {
+                        m5_hw_release_owner(b, index, vars);
+                        rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
+                        rq_store(b, index, vars->sp, nir_imm_int(b, 0));
+                        rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
+                        rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+                        rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
+                        nir_store_var(b, done, nir_imm_true(b), 0x1);
+                     }
+                     nir_push_else(b, NULL);
+                  }
+
+                  nir_def *next_meta = nir_iand_imm(
+                     b, meta, M5_HW_META_DIR_SUB | M5_HW_META_DIR_ZERO);
+                  next_meta = nir_ior(b, next_meta,
+                                      nir_ishl_imm(b, new_cnt, M5_HW_META_CNT_SHIFT));
+                  next_meta = nir_bcsel(b, new_susp,
+                                        nir_ior_imm(b, next_meta, M5_HW_META_SUSPENDED),
+                                        next_meta);
+                  rq_store(b, index, vars->hw_meta, next_meta);
+
+                  if (vars->needs_sw)
+                     nir_pop_if(b, NULL);
+               }
+               if (can_term_first)
+                  nir_pop_if(b, NULL);
             }
          }
          if (!no_hw_cands) {
@@ -1955,7 +1997,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             {
                rq_store(b, index, vars->active, nir_imm_false(b));
                m5_hw_release_owner(b, index, vars);
-               nir_jump(b, nir_jump_break);
+               nir_store_var(b, done, nir_imm_true(b), 0x1);
             }
             nir_pop_if(b, NULL);
          }
@@ -1990,7 +2032,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_push_if(b, accept);
                {
                   nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                  nir_jump(b, nir_jump_break);
+                  nir_store_var(b, done, nir_imm_true(b), 0x1);
                }
                nir_pop_if(b, NULL);
             } else if (site->needs_aabb) {
@@ -2017,7 +2059,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                      rq_store(b, index, c->instance, inst);
                      rq_store(b, index, c->leaf_tag, nir_imm_int64(b, 0));
                      nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                     nir_jump(b, nir_jump_break);
+                     nir_store_var(b, done, nir_imm_true(b), 0x1);
                   }
                   nir_pop_if(b, NULL);
                } else {
@@ -2039,7 +2081,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                         rq_store(b, index, c->instance, inst);
                         rq_store(b, index, c->leaf_tag, nir_imm_int64(b, 0));
                         nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                        nir_jump(b, nir_jump_break);
+                        nir_store_var(b, done, nir_imm_true(b), 0x1);
                      }
                      nir_pop_if(b, NULL);
                   }
@@ -2063,7 +2105,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                         rq_store(b, index, c->instance, inst);
                         rq_store(b, index, c->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
                         nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                        nir_jump(b, nir_jump_break);
+                        nir_store_var(b, done, nir_imm_true(b), 0x1);
                      }
                      nir_pop_if(b, NULL);
                   }
@@ -2077,7 +2119,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_push_if(b, in_iv);
                {
                   nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                  nir_jump(b, nir_jump_break);
+                  nir_store_var(b, done, nir_imm_true(b), 0x1);
                }
                nir_pop_if(b, NULL);
             } else {
@@ -2103,13 +2145,18 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                   rq_store(b, index, c->instance, inst);
                   rq_store(b, index, c->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
                   nir_store_var(b, p->result, nir_imm_true(b), 0x1);
-                  nir_jump(b, nir_jump_break);
+                  nir_store_var(b, done, nir_imm_true(b), 0x1);
                }
                nir_pop_if(b, NULL);
             }
          }
          nir_pop_if(b, NULL);
       }
+      /* Funnel all drain exits into one bottom-of-loop break so AGX3C
+       * control-flow packing sees a single n=1 footer instead of nested
+       * depth-2/3/4 breaks. */
+      if (done)
+         nir_break_if(b, nir_load_var(b, done));
    }
    nir_pop_loop(b, loop);
 }
