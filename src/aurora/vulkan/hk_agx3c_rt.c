@@ -234,13 +234,13 @@ rt_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def *v2_x)
    return nir_iand(b, nir_fle_imm(b, e0, 0.0f), nir_fgt_imm(b, e1, 0.0f));
 }
 
-/* Watertight triangle edge test matching hk_nir_lower_m5_ray_queries.c, taking
- * pre-sheared vertices (sx, sy, sz_z) relative to the ray origin. Returns true
- * iff the ray hits the triangle plane with det != 0; t and barycentrics are
- * computed only when the triangle passes the edge and face-cull tests. */
+/* Watertight ownership of a hit on an edge or vertex, matching
+ * hk_nir_lower_m5_ray_queries.c, for vertices sheared relative to the ray
+ * origin. swapped restores the x and y order the ownership rules are stated
+ * in, so neighbours that see a shared edge from any side agree on it. */
 static nir_def *
 rt_test_sheared_tri_tie(nir_builder *b, nir_def *sa, nir_def *sb, nir_def *sc,
-                        nir_def *neg, nir_def *u, nir_def *vv, nir_def *w)
+                        nir_def *swapped, nir_def *u, nir_def *vv, nir_def *w)
 {
    uint32_t fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl |= nir_fp_exact;
@@ -257,9 +257,12 @@ rt_test_sheared_tri_tie(nir_builder *b, nir_def *sa, nir_def *sb, nir_def *sc,
       nir_def *ax = nir_channel(b, sa, 0), *ay = nir_channel(b, sa, 1);
       nir_def *bx = nir_channel(b, sb, 0), *by = nir_channel(b, sb, 1);
       nir_def *cx = nir_channel(b, sc, 0), *cy = nir_channel(b, sc, 1);
-      nir_def *tax = nir_bcsel(b, neg, ay, ax), *tay = nir_bcsel(b, neg, ax, ay);
-      nir_def *tbx = nir_bcsel(b, neg, by, bx), *tby = nir_bcsel(b, neg, bx, by);
-      nir_def *tcx = nir_bcsel(b, neg, cy, cx), *tcy = nir_bcsel(b, neg, cx, cy);
+      nir_def *tax = nir_bcsel(b, swapped, ay, ax);
+      nir_def *tay = nir_bcsel(b, swapped, ax, ay);
+      nir_def *tbx = nir_bcsel(b, swapped, by, bx);
+      nir_def *tby = nir_bcsel(b, swapped, bx, by);
+      nir_def *tcx = nir_bcsel(b, swapped, cy, cx);
+      nir_def *tcy = nir_bcsel(b, swapped, cx, cy);
       nir_def *own_edge = nir_ior(
          b,
          nir_ior(b, nir_iand(b, edge_a, rt_intersect_edge(b, tbx, tby, tcx, tcy)),
@@ -292,22 +295,71 @@ rt_rotate_bary(nir_builder *b, nir_def *rot, nir_def *b1, nir_def *b2)
    return nir_vec2(b, u, v);
 }
 
+/* Watertight shear basis of a ray (Woop et al. 2013). z is the major axis of
+ * the direction. The two minor axes are taken in the order that needs the
+ * fewest selects, which is a cyclic permutation of (x, y, z) only when
+ * x_over_y == xy_over_z. The other two cases exchange x and y, so every edge
+ * function comes out exactly negated: the products are the same and rounding
+ * to nearest is symmetric. swapped folds that exchange into the sign of the
+ * major direction component, which is all that observes it. */
+struct rt_shear {
+   nir_def *x_over_y;  /* |dx| >= |dy| */
+   nir_def *xy_over_z; /* max(|dx|, |dy|) >= |dz| */
+   nir_def *sx, *sy, *sz;
+   nir_def *swapped; /* (z component < 0) ^ (x and y exchanged) */
+};
+
+/* Permute v to (minor, minor, major) with four selects. */
 static nir_def *
-rt_shear_vertex(nir_builder *b, nir_def *v, nir_def *org, nir_def *z_is_x,
-                nir_def *z_is_y, nir_def *sx, nir_def *sy)
+rt_shear_permute(nir_builder *b, const struct rt_shear *s, nir_def *v)
+{
+   nir_def *v0 = nir_channel(b, v, 0);
+   nir_def *v1 = nir_channel(b, v, 1);
+   nir_def *v2 = nir_channel(b, v, 2);
+   nir_def *larger = nir_bcsel(b, s->x_over_y, v0, v1);
+   nir_def *smaller = nir_bcsel(b, s->x_over_y, v1, v0);
+   return nir_vec3(b, smaller, nir_bcsel(b, s->xy_over_z, v2, larger),
+                   nir_bcsel(b, s->xy_over_z, larger, v2));
+}
+
+static struct rt_shear
+rt_shear_basis(nir_builder *b, nir_def *dir)
 {
    uint32_t fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl |= nir_fp_exact;
-   nir_def *p = nir_fsub(b, v, org);
-   nir_def *p0 = nir_channel(b, p, 0);
-   nir_def *p1 = nir_channel(b, p, 1);
-   nir_def *p2 = nir_channel(b, p, 2);
-   nir_def *pz = nir_bcsel(b, z_is_x, p0, nir_bcsel(b, z_is_y, p1, p2));
-   nir_def *px = nir_bcsel(b, z_is_x, p1, nir_bcsel(b, z_is_y, p2, p0));
-   nir_def *py = nir_bcsel(b, z_is_x, p2, nir_bcsel(b, z_is_y, p0, p1));
-   nir_def *res = nir_vec3(b, nir_ffma(b, nir_fneg(b, sx), pz, px),
-                           nir_ffma(b, nir_fneg(b, sy), pz, py),
-                           pz);
+   nir_def *abs_dir = nir_fabs(b, dir);
+   nir_def *ax = nir_channel(b, abs_dir, 0);
+   nir_def *ay = nir_channel(b, abs_dir, 1);
+   nir_def *az = nir_channel(b, abs_dir, 2);
+   struct rt_shear s = {
+      .x_over_y = nir_fge(b, ax, ay),
+      .xy_over_z = nir_fge(b, nir_fmax(b, ax, ay), az),
+   };
+   nir_def *d = rt_shear_permute(b, &s, dir);
+   nir_def *dz = nir_channel(b, d, 2);
+   s.sz = nir_frcp(b, dz);
+   s.sx = nir_fmul(b, nir_channel(b, d, 0), s.sz);
+   s.sy = nir_fmul(b, nir_channel(b, d, 1), s.sz);
+   s.swapped = nir_ixor(b, nir_flt_imm(b, dz, 0.0f),
+                        nir_ixor(b, s.x_over_y, s.xy_over_z));
+   b->fp_math_ctrl = fp_math_ctrl;
+   return s;
+}
+
+/* Sheared x and y, and the vertex's distance along the major axis in units of
+ * t, which both triangles of a leaf use for the vertices they share. */
+static nir_def *
+rt_shear_vertex(nir_builder *b, const struct rt_shear *s, nir_def *v,
+                nir_def *org)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *p = rt_shear_permute(b, s, nir_fsub(b, v, org));
+   nir_def *pz = nir_channel(b, p, 2);
+   nir_def *res =
+      nir_vec3(b, nir_ffma(b, nir_fneg(b, s->sx), pz, nir_channel(b, p, 0)),
+               nir_ffma(b, nir_fneg(b, s->sy), pz, nir_channel(b, p, 1)),
+               nir_fmul(b, s->sz, pz));
    b->fp_math_ctrl = fp_math_ctrl;
    return res;
 }
@@ -477,25 +529,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
       nir_def *org, *dir;
       rt_load_ray(&b, tid, has_inst, rt, &org, &dir);
 
-      uint32_t fp_save = b.fp_math_ctrl;
-      b.fp_math_ctrl |= nir_fp_exact;
-      nir_def *abs_dir = nir_fabs(&b, dir);
-      nir_def *ax_ = nir_channel(&b, abs_dir, 0);
-      nir_def *ay_ = nir_channel(&b, abs_dir, 1);
-      nir_def *az_ = nir_channel(&b, abs_dir, 2);
-      nir_def *z_is_x = nir_iand(&b, nir_fge(&b, ax_, ay_), nir_fge(&b, ax_, az_));
-      nir_def *z_is_y = nir_iand(&b, nir_inot(&b, z_is_x), nir_fge(&b, ay_, az_));
-      nir_def *dx = nir_channel(&b, dir, 0);
-      nir_def *dy = nir_channel(&b, dir, 1);
-      nir_def *dz = nir_channel(&b, dir, 2);
-      nir_def *dir_z = nir_bcsel(&b, z_is_x, dx, nir_bcsel(&b, z_is_y, dy, dz));
-      nir_def *dir_x = nir_bcsel(&b, z_is_x, dy, nir_bcsel(&b, z_is_y, dz, dx));
-      nir_def *dir_y = nir_bcsel(&b, z_is_x, dz, nir_bcsel(&b, z_is_y, dx, dy));
-      nir_def *neg = nir_flt_imm(&b, dir_z, 0.0f);
-      nir_def *sz = nir_frcp(&b, dir_z);
-      nir_def *sx = nir_fmul(&b, dir_x, sz);
-      nir_def *sy = nir_fmul(&b, dir_y, sz);
-      b.fp_math_ctrl = fp_save;
+      const struct rt_shear shear = rt_shear_basis(&b, dir);
 
       nir_def *iflags = nir_bcsel(&b, has_inst, raw_iflags, nir_imm_int(&b, 0));
       nir_def *opaque =
@@ -513,17 +547,18 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *v1 = nir_vec3(&b, d[2], d[6], d[10]);
          nir_def *v2 = nir_vec3(&b, d[3], d[7], d[11]);
          nir_def *v3 = nir_vec3(&b, d[4], d[8], d[12]);
-         nir_def *sv0 = rt_shear_vertex(&b, v0, org, z_is_x, z_is_y, sx, sy);
-         nir_def *sv1 = rt_shear_vertex(&b, v1, org, z_is_x, z_is_y, sx, sy);
-         nir_def *sv2 = rt_shear_vertex(&b, v2, org, z_is_x, z_is_y, sx, sy);
-         nir_def *sv3 = rt_shear_vertex(&b, v3, org, z_is_x, z_is_y, sx, sy);
+         nir_def *sv0 = rt_shear_vertex(&b, &shear, v0, org);
+         nir_def *sv1 = rt_shear_vertex(&b, &shear, v1, org);
+         nir_def *sv2 = rt_shear_vertex(&b, &shear, v2, org);
+         nir_def *sv3 = rt_shear_vertex(&b, &shear, v3, org);
 
          nir_def *cull_back =
             nir_test_mask(&b, ray_flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
          nir_def *cull_front =
             nir_test_mask(&b, ray_flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
          nir_def *no_fcull = nir_test_mask(&b, iflags, M5_INST_FACING_CULL_DISABLE);
-         nir_def *flip = nir_ixor(&b, nir_test_mask(&b, iflags, M5_INST_FLIP_FACING), neg);
+         nir_def *flip = nir_ixor(&b, nir_test_mask(&b, iflags, M5_INST_FLIP_FACING),
+                                  shear.swapped);
          nir_def *allow_pos = nir_ior(&b, no_fcull,
                                       nir_inot(&b, nir_bcsel(&b, flip, cull_back, cull_front)));
          nir_def *allow_neg = nir_ior(&b, no_fcull,
@@ -572,14 +607,15 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
             nir_if *hit_if = nir_push_if(&b, geom_hit);
             hit_if->control = nir_selection_control_dont_flatten;
             {
-               nir_def *tie_ok = rt_test_sheared_tri_tie(&b, sa, sb, sc, neg, u, vv, w);
+               nir_def *tie_ok = rt_test_sheared_tri_tie(&b, sa, sb, sc, shear.swapped,
+                                                         u, vv, w);
 
                uint32_t fp_t = b.fp_math_ctrl;
                b.fp_math_ctrl |= nir_fp_exact;
                nir_def *det = nir_fadd(&b, u, nir_fadd(&b, vv, w));
-               nir_def *az = nir_fmul(&b, sz, nir_channel(&b, sa, 2));
-               nir_def *bz = nir_fmul(&b, sz, nir_channel(&b, sb, 2));
-               nir_def *cz = nir_fmul(&b, sz, nir_channel(&b, sc, 2));
+               nir_def *az = nir_channel(&b, sa, 2);
+               nir_def *bz = nir_channel(&b, sb, 2);
+               nir_def *cz = nir_channel(&b, sc, 2);
                nir_def *t_num = nir_fadd(
                   &b,
                   nir_fadd(&b, nir_fmul(&b, u, az), nir_fmul(&b, vv, bz)),
