@@ -248,30 +248,24 @@ struct hk_device {
    uint32_t qcopy_alias_gen;
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
-    * host_qcopy_enabled is computed once at device creation from HK_HOST_QCOPY
-    * and hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
+    * host_qcopy_enabled is computed once at device creation from
+    * hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
     * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
     * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
     * jobs that own deferred user output signals (excluding pure ts_alias jobs
     * whose signals stayed on the kernel submit). */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
-   /* Submit-time detachment of deferred graphics-scoped leading timestamps
-    * onto barrier-only CDM carriers (or preceding untimestamped streams) so
-    * TA(B) can overlap 3D(A). Controlled by HK_LEAD_TS_DETACH (default on). */
-   bool lead_ts_detach_enabled;
    bool ts_alias_pack_enabled;
-   bool empty_cdm_coalesce_enabled;
    int32_t host_qcopy_inflight;
    int32_t host_qcopy_signal_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
 
-   /* Host-CPU timestamp query reset elision controls (HK_HOST_QRESET=0
-    * disables both leading-prefix CB elision and mid-submit stream stripping).
-    * Atomic diagnostic counters are updated only when host_qreset_stats is
-    * true. */
+   /* Host-CPU timestamp query reset elision controls: leading-prefix CB
+    * elision and mid-submit stream stripping. Atomic diagnostic counters are
+    * updated only when host_qreset_stats is true. */
    bool host_qreset_enabled;
    bool host_qreset_stats;
    struct {
@@ -379,7 +373,7 @@ struct hk_device {
    uint32_t compute_kick_queues;
 
    /* Background Tier 1 re-optimization queue for shaders initially compiled
-    * in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+    * in Tier 0 fast-compile mode. */
    struct {
       struct util_queue queue;
       bool initialized;
@@ -818,11 +812,6 @@ enum hk_perftest {
    HK_PERF_NOBARRIER = BITFIELD_BIT(2),
    HK_PERF_NOBATCH = BITFIELD_BIT(3),
    HK_PERF_NOROBUST = BITFIELD_BIT(4),
-   /* Keep only the preceding launch's weak ordering barrier at pure
-    * compute/transfer pipeline barriers in the same CDM stream instead of
-    * upgrading it to a strong cache flush, when memory is unaliased and no
-    * host or pending graphics transfer dependency is involved. */
-   HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
    /* Force the full CDM barrier word on every chip (perftest only). */
    HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
    /* Precompile additional fragment links during offline pipeline replay. */
@@ -1228,22 +1217,20 @@ hk_device_tier0_reopt_requested(const struct vk_app_info *app,
                                 const char *process)
 {
    /* In a replay, compile Tier 1 up front so the pipeline cache gets the
-    * optimized binary even if teardown cancels queued work. An explicit
-    * HK_TIER0_REOPT still takes precedence.
+    * optimized binary even if teardown cancels queued work.
     */
-   return debug_get_bool_option("HK_TIER0_REOPT",
-                                !hk_device_is_replay(app, process));
+   return !hk_device_is_replay(app, process);
 }
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1
- * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the
- * background reopt queue/binary cache are chip-agnostic across all admitted
- * chips (AGX2, AGX3B, AGX3C, AGX3D). */
+ * re-optimization. Both agx_shader_key::fast_compile and the background reopt
+ * queue/binary cache are chip-agnostic across all admitted chips (AGX2, AGX3B,
+ * AGX3C, AGX3D). */
 static inline bool
-hk_device_tier0_reopt_supported(enum agx_chip chip, bool env_enabled,
+hk_device_tier0_reopt_supported(enum agx_chip chip, bool requested,
                                 uint64_t compiler_debug)
 {
-   return agx_chip_is_admitted(chip) && env_enabled &&
+   return agx_chip_is_admitted(chip) && requested &&
           !(compiler_debug &
             (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT));
 }

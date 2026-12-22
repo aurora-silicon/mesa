@@ -296,7 +296,7 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
          /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
          float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
-         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
@@ -1871,7 +1871,6 @@ struct hk_agx3_direct_draw_fast {
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
-   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
@@ -1945,7 +1944,6 @@ struct hk_agx3_direct_draw_fast {
    bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
-   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -3778,16 +3776,6 @@ hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
       return &cs->timestamp.end_aliases_inline[idx];
    const struct agx_timestamp_req *ov = cs->timestamp_end_aliases.data;
    return &ov[idx - cs->timestamp.end_alias_inline_count];
-}
-
-static inline void
-hk_cs_end_aliases_clear(struct hk_cs *cs)
-{
-   if (!cs)
-      return;
-   cs->timestamp.end_alias_inline_count = 0;
-   if (cs->timestamp_end_aliases.data)
-      util_dynarray_clear(&cs->timestamp_end_aliases);
 }
 
 static inline bool
@@ -9550,8 +9538,6 @@ bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                      enum agx_primitive topology,
                                      uint32_t *alloc_B);
 
-struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
-
 bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
@@ -9612,4 +9598,15 @@ hk_primitive_msaa_enable(enum agx_object_type object_type,
 {
    return (object_type == AGX_OBJECT_TYPE_LINE && bresenham_line) ||
           conservative_rast;
+}
+
+/* Whether the hardware treats a Bresenham line as wider than 1 pixel.
+ * agx_pack_line_width() sends the width in 1/16 px steps (1.0 px -> 15), and
+ * the hardware switches from the diamond-exit rule to the column-center rule
+ * at the first packed step above 1.0 px; see libagx_line_stipple_col_exits().
+ */
+static inline bool
+hk_line_is_wide(float width)
+{
+   return agx_pack_line_width(width) > 15;
 }

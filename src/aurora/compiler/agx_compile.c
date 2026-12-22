@@ -65,7 +65,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nosched",   AGX_DBG_NOSCHED,   "Do not schedule the shader"},
    {"spill",     AGX_DBG_SPILL,     "Spill (almost) everything"},
    {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
-   {"latecov",   AGX_DBG_LATECOV,   "Keep G17P coverage updates at the end of the fragment"},
    {"refuse",    AGX_DBG_REFUSE,    "Name refused instructions, without dumping shaders"},
    {"nocmatk",   AGX_DBG_NOCMATK,   "Keep K in order in 16x16 cooperative matrix A and B operands"},
    DEBUG_NAMED_VALUE_END
@@ -12847,15 +12846,18 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    struct agx_cycle_estimate cycles = agx_estimate_cycles(ctx);
    uint32_t old_preamble_inst = stats->preamble_inst;
 
+   /* The count the shader is launched with. ctx->max_reg is the last index. */
+   const unsigned nr_gprs = ctx->out->nr_gprs;
+
    *stats = (struct agx2_stats){
       .alu = cycles.alu,
       .fscib = cycles.f_scib,
       .ic = cycles.ic,
       .code_size = binary->size,
-      .gprs = ctx->max_reg,
+      .gprs = nr_gprs,
       .uniforms = ctx->out->push_count,
       .scratch = ctx->scratch_size_B,
-      .threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads,
+      .threads = agx_occupancy_for_register_count(nr_gprs).max_threads,
       .loops = ctx->loop_count,
       .preamble_inst = old_preamble_inst,
       .loop_immediates = ctx->loop_immediates,
@@ -28521,9 +28523,8 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 static bool
 agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
-   /* Verified on AGX3C (M5) and AGX3D (G18G) silicon; keep AGX3B (M4) on
-    * software RTNE until verified on M4 hardware. */
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   /* AGX2 has no bf16 destination type. */
+   if (!agx_isa_is_agx3(key->dev.encoding))
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
     * software RTNE when the shader asks for FP32 denorm preservation. */
@@ -32113,14 +32114,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    if (is_agx3) {
       if (agx3_native_f2bf(nir, key)) {
-         /* AGX3C (M5 and G18G) executes f32 -> bf16 directly via f32add with
+         /* AGX3 executes f32 -> bf16 directly via f32add with
           * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
           * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
           * low half). */
          NIR_PASS(_, nir, agx_nir_lower_bf2f);
       } else if (!pre_preamble_optimized) {
-         /* AGX3B or FP32 DenormPreserve: f2bf rounds to nearest even
-          * in software; the shared lowering handles exact bf2f widening. */
+         /* FP32 DenormPreserve: f2bf rounds to nearest even in software;
+          * the shared lowering handles exact bf2f widening. */
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
 
