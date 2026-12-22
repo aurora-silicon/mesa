@@ -4052,7 +4052,7 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
 }
 
 /*
- * AGX3 Gen10 (M5) compute mipmap blit via compressed storage PBE.
+ * HAL300 Gen10 compute mipmap blit via compressed storage PBE.
  *
  * Gen10 storage PBE descriptors write compressed tiles and maintain
  * compression metadata directly from compute, so linear UNORM8 mipmap
@@ -4065,13 +4065,12 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
                                  const struct hk_image *dst,
                                  const VkBlitImageInfo2 *info)
 {
-   if (!agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip)) ||
-       agx_chip_descriptor_generation(dev->dev.chip) !=
-          AGX_DESCRIPTOR_GENERATION_10 ||
+   /* Admission follows the descriptor and storage path. An ISA check
+    * for AGX3B/C misses AGX3D, which uses the same Gen10 PBE. */
+   if (!agx_chip_hal300_path(dev->dev.chip) ||
+       !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
        info->regionCount == 0 ||
-       (dst->planes[0].layout.compressed &&
-        (!hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
-         dst->vk.array_layers != 1)))
+       (dst->planes[0].layout.compressed && dst->vk.array_layers != 1))
       return false;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
