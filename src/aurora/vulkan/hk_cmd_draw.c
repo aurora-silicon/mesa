@@ -4184,6 +4184,16 @@ hk_g17p_zls_portion_loads(const VkRenderingAttachmentInfo *att, bool resuming)
           (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 }
 
+/* Whether a draw needs the depth bounds test, which no chip implements yet.
+ * Without a depth attachment the test passes. */
+static inline bool
+hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
+                                const struct vk_dynamic_graphics_state *dyn)
+{
+   return hk_depth_bounds_test_active(&dyn->ds) &&
+          hk_render_has_active_depth(render);
+}
+
 static inline void
 hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
 {
@@ -4194,16 +4204,17 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
    const bool has_z = hk_render_has_active_depth(render);
    const bool has_s = hk_render_has_active_stencil(render);
-   /* Depth is read or written only when depthTestEnable or depthBoundsTestEnable
-    * is set (Vulkan 1.4, "Depth Test": depth writes are disabled whenever
-    * depthTestEnable is VK_FALSE). A depth test with COMPARE_OP_ALWAYS and
-    * depthWriteEnable == VK_FALSE always passes without reading or writing
-    * the depth buffer. Likewise, a stencil test with COMPARE_OP_ALWAYS on both
-    * faces and no modifying stencil ops neither rejects nor modifies stencil. */
+   /* Depth is read or written only by the depth test or by a depth bounds test
+    * that can fail (Vulkan 1.4, "Depth Test": depth writes are disabled
+    * whenever depthTestEnable is VK_FALSE). A depth test with
+    * COMPARE_OP_ALWAYS and depthWriteEnable == VK_FALSE always passes without
+    * reading or writing the depth buffer. Likewise, a stencil test with
+    * COMPARE_OP_ALWAYS on both faces and no modifying stencil ops neither
+    * rejects nor modifies stencil. */
    const bool depth_writes =
       has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable;
    const bool depth_reads =
-      has_z && (dyn->ds.depth.bounds_test.enable ||
+      has_z && (hk_depth_bounds_test_active(&dyn->ds) ||
                 (dyn->ds.depth.test_enable &&
                  dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS));
    if (depth_reads || depth_writes)
@@ -4610,7 +4621,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    HK_COVER_REJECT_IF(render->depth_att.iview &&
                       ((dyn->ds.depth.test_enable &&
                         dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS) ||
-                       dyn->ds.depth.bounds_test.enable), "depth");
+                       hk_depth_bounds_test_active(&dyn->ds)), "depth");
    HK_COVER_REJECT_IF(render->stencil_att.iview && dyn->ds.stencil.test_enable &&
                       (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
                        dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS),
@@ -4697,7 +4708,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
        dyn->ds.depth.test_enable &&
        dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
-       dyn->ds.depth.write_enable && !dyn->ds.depth.bounds_test.enable)
+       dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds))
       render->depth_covered = true;
 }
 
@@ -11540,10 +11551,19 @@ hk_m5_mesh_per_vertex_active(const struct hk_cmd_buffer *cmd)
    return true;
 }
 
+/* A G17P mesh shader with ray queries has no other program to draw with. */
+static inline bool
+hk_mesh_rays_in_compute(const struct hk_cmd_buffer *cmd)
+{
+   struct hk_api_shader *mesh = cmd->state.gfx.shaders[MESA_SHADER_MESH];
+   return mesh && hk_main_mesh_variant(mesh)->info.mesh.rays_in_compute;
+}
+
 static inline bool
 hk_mesh_sw_active(const struct hk_cmd_buffer *cmd)
 {
-   return hk_conservative_rast_mesh_active(cmd) ||
+   return hk_mesh_rays_in_compute(cmd) ||
+          hk_conservative_rast_mesh_active(cmd) ||
           hk_m5_mesh_per_vertex_active(cmd);
 }
 
@@ -11583,6 +11603,37 @@ hk_gs_queries_active(struct hk_cmd_buffer *cmd)
    return (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
            gs_queries) ||
           hk_prims_generated_active(cmd);
+}
+
+/* Arguments of the kernel that writes the stipple record of every line for
+ * hk_nir_passthrough_gs_line_stipple(): a line list, with the table in the
+ * geometry heap. */
+static struct libagx_line_stipple_setup_args
+hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
+                           uint64_t geometry_params)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   const float vp_scale_x = vp->width * 0.5f;
+   const float vp_scale_y = vp->height * 0.5f;
+   const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
+
+   return (struct libagx_line_stipple_setup_args){
+      .out_table_ptr = cmd->state.gfx.descriptors.root.draw.line_stipple_buf,
+      .heap = hk_heap(cmd),
+      .vp = vertex_params,
+      .gp = geometry_params,
+      .flags = (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
+               (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
+               ((rounded_width & 1) == 0 ? 32u : 0u),
+      .orig_mode = MESA_PRIM_LINES,
+      .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
+      .vp_scale_x = fui(vp_scale_x),
+      .vp_scale_y = fui(vp_scale_y),
+      .vp_trans_x = fui(vp->x + vp_scale_x),
+      .vp_trans_y = fui(vp->y + vp_scale_y),
+   };
 }
 
 static __attribute__((hot)) struct agx_draw
@@ -11708,48 +11759,26 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (line_stipple) {
          const struct vk_dynamic_graphics_state *dyn =
             &cmd->vk.dynamic_graphics_state;
-         const VkViewport *vp = &dyn->vp.viewports[0];
-         const float vp_scale_x = vp->width * 0.5f;
-         const float vp_scale_y = vp->height * 0.5f;
-         const float vp_trans_x = vp->x + vp_scale_x;
-         const float vp_trans_y = vp->y + vp_scale_y;
-
          const bool is_strip = orig_mode == MESA_PRIM_LINE_STRIP ||
                                orig_mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
          const bool is_adj = orig_mode == MESA_PRIM_LINES_ADJACENCY ||
                              orig_mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
          const bool orig_restart = orig_draw_in.restart && is_strip;
-         const int rounded_width =
-            MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
-         const bool even_line_width = (rounded_width & 1) == 0;
-         uint32_t ls_flags =
-            (is_strip ? 1u : 0u) | (is_adj ? 2u : 0u) |
-            (orig_restart ? 4u : 0u) |
-            (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
-            (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
-            (even_line_width ? 32u : 0u);
 
-         struct libagx_line_stipple_setup_args ls = {
-            .out_table_ptr = desc->root.draw.line_stipple_buf,
-            .fixed_table = fixed_table,
-            .heap = hk_heap(cmd),
-            .vp = vertex_params,
-            .gp = geometry_params,
-            .orig_index_buffer = orig_restart ? orig_draw_ind.index_buffer : 0,
-            .orig_draw = orig_restart ? orig_draw_ind.b.ptr : 0,
-            .orig_index_buffer_range_el =
-               orig_restart ? agx_draw_index_range_el(orig_draw_ind) : 0,
-            .orig_index_size_B =
-               orig_restart ? agx_index_size_to_B(orig_draw_ind.index_size) : 0,
-            .orig_restart_index = dyn->ia.primitive_restart_index,
-            .flags = ls_flags,
-            .orig_mode = orig_mode,
-            .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
-            .vp_scale_x = fui(vp_scale_x),
-            .vp_scale_y = fui(vp_scale_y),
-            .vp_trans_x = fui(vp_trans_x),
-            .vp_trans_y = fui(vp_trans_y),
-         };
+         struct libagx_line_stipple_setup_args ls =
+            hk_line_stipple_setup_args(cmd, vertex_params, geometry_params);
+         ls.fixed_table = fixed_table;
+         ls.flags |= (is_strip ? 1u : 0u) | (is_adj ? 2u : 0u) |
+                     (orig_restart ? 4u : 0u);
+         ls.orig_mode = orig_mode;
+         ls.orig_restart_index = dyn->ia.primitive_restart_index;
+         if (orig_restart) {
+            ls.orig_index_buffer = orig_draw_ind.index_buffer;
+            ls.orig_draw = orig_draw_ind.b.ptr;
+            ls.orig_index_buffer_range_el =
+               agx_draw_index_range_el(orig_draw_ind);
+            ls.orig_index_size_B = agx_index_size_to_B(orig_draw_ind.index_size);
+         }
 
          libagx_line_stipple_setup_struct(cmd, agx_1d(64),
                                           AGX_BARRIER_ALL | AGX_PREGFX, ls);
@@ -16436,7 +16465,7 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
    out->depth_bias_exact = dyn->rs.depth_bias.exact;
    out->depth_test_enable = dyn->ds.depth.test_enable;
    out->depth_write_enable = dyn->ds.depth.write_enable;
-   out->depth_bounds_test_enable = dyn->ds.depth.bounds_test.enable;
+   out->depth_bounds_test_active = hk_depth_bounds_test_active(&dyn->ds);
    out->stencil_test_enable = dyn->ds.stencil.test_enable;
 }
 
@@ -16585,7 +16614,8 @@ hk_g17p_bind_tail_dyn_matches_slow(
        snap->depth_test_enable != dyn->ds.depth.test_enable ||
        snap->depth_write_enable != dyn->ds.depth.write_enable ||
        snap->depth_compare_op != dyn->ds.depth.compare_op ||
-       snap->depth_bounds_test_enable != dyn->ds.depth.bounds_test.enable ||
+       snap->depth_bounds_test_active !=
+          hk_depth_bounds_test_active(&dyn->ds) ||
        snap->stencil_test_enable != dyn->ds.stencil.test_enable ||
        snap->domain_origin != dyn->ts.domain_origin ||
        snap->rasterization_samples != dyn->ms.rasterization_samples ||
@@ -16670,7 +16700,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct hk_rendering_state *render = &gfx->render;
 
-   if (dyn->ds.depth.bounds_test.enable ||
+   if (hk_draw_needs_depth_bounds_test(render, dyn) ||
        (fs->b.info.has_preamble && !fs->b.info.agx3_preamble_staging_known))
       return false;
 
@@ -18995,7 +19025,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                 render->tilebuffer.max_bytes_per_tile &&
              (!has_zs_attachment || plain_ms_zs))) ||
           fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
-          (!discard && (dyn->ds.depth.bounds_test.enable ||
+          (!discard && (hk_draw_needs_depth_bounds_test(render, dyn) ||
           !bounded_viewport || !bounded_depth_range)))) {
          hk_m5_ppp_profile_error(cmd, hw_vs, fs, linked, vertex_layout, psiz,
                                  bounded_viewport, color_varying, depth_format);
@@ -21557,6 +21587,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
        IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
        IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        IS_DIRTY(CB_LOGIC_OP) || IS_DIRTY(CB_LOGIC_OP_ENABLE) ||
@@ -21565,6 +21596,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(CB_BLEND_EQUATIONS) || IS_DIRTY(CB_BLEND_ADVANCED) ||
        IS_DIRTY(COLOR_ATTACHMENT_MAP) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION) || hk_root_dirty(desc)) {
+      /* Only an application given the depthBounds feature by
+       * hk_identity_depth_bounds can get here with bounds that need a test.
+       * Fail the command buffer instead of drawing without it. */
+      if (unlikely(hk_draw_needs_depth_bounds_test(render, dyn))) {
+         mesa_loge("depth bounds [%g, %g] need a depth bounds test, which is "
+                   "not implemented", dyn->ds.depth.bounds_test.min,
+                   dyn->ds.depth.bounds_test.max);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+
       /* The main shader must not run tests if another linked part will. */
       bool nontrivial_force_early =
          fs && (fs->b.info.early_fragment_tests &&
@@ -21663,6 +21704,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
        IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
        IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION));
@@ -24733,7 +24775,7 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
       return;
 
    const bool conservative = hk_conservative_rast_mesh_active(cmd);
-   if (!conservative && !hk_m5_mesh_per_vertex_active(cmd)) {
+   if (!hk_mesh_sw_active(cmd)) {
       if (gfx->conservative_gs != NULL) {
          gfx->conservative_gs = NULL;
          gfx->shaders_dirty |=
@@ -24797,9 +24839,12 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    }
 
    VkResult result;
-   struct hk_api_shader *cons_gs = hk_meta_shader(
-      dev, conservative ? HK_META_GS_CONSERVATIVE : HK_META_GS_NATIVE, key,
-      &result);
+   struct hk_api_shader *cons_gs =
+      hk_meta_shader(dev,
+                     conservative                  ? HK_META_GS_CONSERVATIVE
+                     : hk_line_stipple_active(cmd) ? HK_META_GS_LINE_STIPPLE
+                                                   : HK_META_GS_NATIVE,
+                     key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -29519,10 +29564,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    }
 
    const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
-   const bool mesh_cons_batch = hk_mesh_cons_batchable(
-      dev->dev.chip, task_sw != NULL,
-      mesh_sw->b.info.uses_ray_traversal ||
-         cons_main->b.info.uses_ray_traversal);
+   /* The stipple records are written between the mesh and geometry kernels,
+    * which a batch leaves no room for. */
+   const bool line_stipple = hk_line_stipple_active(cmd);
+   const bool mesh_cons_batch =
+      !line_stipple &&
+      hk_mesh_cons_batchable(dev->dev.chip, task_sw != NULL,
+                             mesh_sw->b.info.uses_ray_traversal ||
+                                cons_main->b.info.uses_ray_traversal);
 
    if (mesh_cons_batch) {
       cmd->mesh_cons_batch.recording = true;
@@ -29600,6 +29649,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
          sw_prim);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
+
+      if (line_stipple) {
+         libagx_line_stipple_setup_struct(
+            cmd, agx_1d(64), AGX_BARRIER_ALL | AGX_PREGFX,
+            hk_line_stipple_setup_args(cmd, vp2.gpu, gp2.gpu));
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
 
       ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
       if (!ccs)
@@ -29914,6 +29971,21 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
    hk_CmdDrawMeshTasksIndirectCount2EXT(commandBuffer, &info);
 }
 
+static inline bool
+hk_try_defer_fs2cs(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
+                   uint32_t instance_count, uint32_t first,
+                   int32_t vertex_offset, uint32_t first_instance)
+{
+   return unlikely(!HK_TEST_INDIRECTS &&
+                   instance_count == 1 && count >= 3 && count <= 6 &&
+                   cmd->current_cs.gfx &&
+                   cmd->current_cs.gfx->stats.cmds == 0 &&
+                   hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                   hk_fs2cs_try_defer_draw(cmd, indexed, count, instance_count,
+                                           first, vertex_offset,
+                                           first_instance));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
            uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
@@ -29922,14 +29994,8 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (unlikely(!HK_TEST_INDIRECTS &&
-                       instanceCount == 1 && vertexCount >= 3 &&
-                       vertexCount <= 6 && cmd->current_cs.gfx &&
-                       cmd->current_cs.gfx->stats.cmds == 0 &&
-                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                       hk_fs2cs_try_defer_draw(cmd, false, vertexCount,
-                                               instanceCount, firstVertex, 0,
-                                               firstInstance))) {
+   } else if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
+                                 firstVertex, 0, firstInstance)) {
       return;
    }
 
@@ -29969,6 +30035,11 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (!drawCount || !instanceCount)
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (drawCount == 1 && !cmd->state.fs2cs.pending &&
+       hk_try_defer_fs2cs(cmd, false, pVertexInfo->vertexCount, instanceCount,
+                          pVertexInfo->firstVertex, 0, firstInstance))
+      return;
 
    for (uint32_t i = 0; i < drawCount;) {
       uint32_t done = 1;
@@ -30052,15 +30123,8 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (unlikely(!HK_TEST_INDIRECTS &&
-                       instanceCount == 1 && indexCount >= 3 &&
-                       indexCount <= 6 && cmd->current_cs.gfx &&
-                       cmd->current_cs.gfx->stats.cmds == 0 &&
-                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                       hk_fs2cs_try_defer_draw(cmd, true, indexCount,
-                                               instanceCount, firstIndex,
-                                               vertexOffset,
-                                               firstInstance))) {
+   } else if (hk_try_defer_fs2cs(cmd, true, indexCount, instanceCount,
+                                 firstIndex, vertexOffset, firstInstance)) {
       return;
    }
 
@@ -30088,6 +30152,16 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (!drawCount || !instanceCount)
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (drawCount == 1 && !cmd->state.fs2cs.pending) {
+      const int32_t vertex_offset =
+         pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
+      if (hk_try_defer_fs2cs(cmd, true, pIndexInfo->indexCount, instanceCount,
+                             pIndexInfo->firstIndex, vertex_offset,
+                             firstInstance))
+         return;
+   }
+
    const struct hk_agx3_direct_draw_fast *fast =
       &cmd->state.gfx.direct_draw_fast;
 
