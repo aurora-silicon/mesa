@@ -169,6 +169,7 @@ struct sim_draw {
    bool capture; /* transform feedback is active */
    unsigned xfb_size;
    uint64_t flat, per_vertex;
+   bool primitive_id; /* the fragment shader reads gl_PrimitiveID */
    bool folded_gs;
 };
 
@@ -814,6 +815,16 @@ sim_reset(void)
 }
 
 static void
+sim_set_reads_primitive_id(bool read)
+{
+   hk_any_variant(sim->fs)->b.info.varyings.fs = (struct agx_varyings_fs){
+      .nr_cf = read,
+      .nr_bindings = read,
+      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
+   };
+}
+
+static void
 sim_set_conservative(bool enable)
 {
    sim->cmd.vk.dynamic_graphics_state.rs.conservative_mode =
@@ -904,6 +915,7 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    sim_set_stage(&sim->vs->variants[HK_VS_VARIANT_SW], &in->vs);
    hk_any_variant(sim->fs)->info.fs.interp.flat = in->flat;
    hk_any_variant(sim->fs)->info.fs.per_vertex_inputs = in->per_vertex;
+   sim_set_reads_primitive_id(in->primitive_id);
    dyn->ia.primitive_topology = in->topology;
    sim_set_conservative(in->conservative);
    gfx->folded_gs = in->folded_gs;
@@ -1603,6 +1615,7 @@ test_primitive_id(void)
          .conservative = conservative,
          .capture = xfb == 2,
          .flat = ~UINT64_C(0),
+         .primitive_id = true,
       };
       struct sim_result *r = &result[0];
       sim_run_draw(&draw, r);
@@ -1622,6 +1635,63 @@ test_primitive_id(void)
       if (!linked)
          fprintf(stderr, "conservative %u xfb %u\n", conservative, xfb);
       CHECK(linked);
+   }
+}
+
+/* Issue #3676: without tessellation, every triangle that is emitted for one of
+ * the draw has the index of that triangle in its instance. */
+static void
+test_primitive_id_of_draw(void)
+{
+   struct sim_vertex verts[18];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   static const struct {
+      VkPrimitiveTopology topology;
+      unsigned count, instances, prims;
+   } cases[] = {
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 1, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 2, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 6, 2, 4},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 5, 1, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 18, 2, 3},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < 2 * 2; ++test) {
+         const bool xfb = test % 2, read = test / 2;
+         struct sim_draw draw = {
+            .topology = cases[i].topology,
+            .verts = verts,
+            .count = cases[i].count,
+            .instances = cases[i].instances,
+            .vs = captured_stage,
+            .conservative = true,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+            .primitive_id = read,
+         };
+         draw.vs.xfb = xfb;
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         /* It takes a word of every vertex, so write it only if it is read. */
+         const struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
+         CHECK(!!(hw->b.info.outputs & VARYING_BIT_PRIMITIVE_ID) == read);
+         CHECK(sim_links_primitive_id() == read);
+
+         /* Neighbouring triangles have different provoking vertices. */
+         unsigned prims = 0;
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const float *var = r->tri[t][0].var;
+            if (!t || memcmp(r->tri[t - 1][0].var, var, sizeof(verts[0].var)))
+               prims++;
+            for (unsigned v = 0; read && v < 3; ++v)
+               CHECK(r->tri[t][v].prim == (prims - 1) % cases[i].prims);
+         }
+         CHECK(prims == cases[i].prims * cases[i].instances);
+         CHECK(r->tris > prims);
+      }
    }
 }
 
@@ -1646,6 +1716,7 @@ test_selection(void)
 
    sim_reset();
    hk_any_variant(sim->fs)->info.fs.per_vertex_inputs = 0;
+   sim_set_reads_primitive_id(false);
    struct hk_shader *vs = &sim->vs->variants[HK_VS_VARIANT_SW];
    sim_set_stage(vs, &captured_stage);
 
@@ -1733,6 +1804,10 @@ test_selection(void)
    CHECK(GS == sim->app_gs && gfx->conservative_gs == chained);
    SELECT((void)0);
    CHECK(gfx->conservative_gs == chained && !(gfx->shaders_dirty & gs_dirty));
+   /* Only that shader can give the fragment shader a gl_PrimitiveID. */
+   SELECT(sim_set_reads_primitive_id(true));
+   CHECK(GS == sim->app_gs && gfx->conservative_gs == chained);
+   sim_set_reads_primitive_id(false);
    SELECT(sim_set_conservative(false));
    CHECK(GS == sim->app_gs && !gfx->conservative_gs);
    CHECK(gfx->shaders_dirty & gs_dirty);
@@ -1766,6 +1841,7 @@ main(int argc, char **argv)
       test_provoking_vertex();
       test_per_vertex();
       test_primitive_id();
+      test_primitive_id_of_draw();
       sim_fini();
       tested++;
    }

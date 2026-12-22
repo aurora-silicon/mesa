@@ -24357,12 +24357,16 @@ hk_conservative_is_clipping_input(unsigned loc)
           loc == VARYING_SLOT_CULL_DIST1;
 }
 
-/* Load one varying slot of an input vertex. */
+/* Load one varying slot of an input vertex. If the vertices carry no
+ * gl_PrimitiveID to copy, it is the index of the input triangle. */
 static nir_def *
 hk_conservative_load_input(nir_builder *b,
                            const struct poly_passthrough_gs_key *key,
                            unsigned loc, nir_def *vertex)
 {
+   if (loc == VARYING_SLOT_PRIMITIVE_ID && key->primitive_id)
+      return nir_load_primitive_id(b);
+
    unsigned adjusted_loc = loc;
    nir_def *offset = nir_imm_int(b, 0);
    unsigned num_slots = 1;
@@ -24504,10 +24508,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    assert(!key->xfb_info.output_count &&
           "transform feedback captures the triangle before it is dilated");
 
-   uint64_t outputs =
+   const uint64_t inputs =
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
+   const uint64_t outputs =
+      inputs | (key->primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0);
+   assert(!key->primitive_id || !(inputs & VARYING_BIT_PRIMITIVE_ID));
 
-   s->info.outputs_written = s->info.inputs_read = outputs;
+   s->info.inputs_read = inputs;
+   s->info.outputs_written = outputs;
    if (key->vertex_indices)
       s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
@@ -25188,6 +25196,26 @@ hk_set_conservative_gs(struct hk_graphics_state *gfx,
    gfx->dirty |= HK_DIRTY_VARYINGS;
 }
 
+/* Whether the first geometry shader that the driver adds after `last` has to
+ * number the primitives of the draw for the fragment shader. The hardware
+ * would number those that are rasterized. After tessellation, `last` writes
+ * the index of the patch. */
+static bool
+hk_added_gs_writes_primitive_id(const struct hk_graphics_state *gfx,
+                                const struct hk_shader *last)
+{
+   if (last->b.info.outputs & VARYING_BIT_PRIMITIVE_ID)
+      return false;
+
+   const struct agx_varyings_fs *fs =
+      &hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->b.info.varyings.fs;
+   for (unsigned i = 0; i < fs->nr_bindings; ++i) {
+      if (fs->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID)
+         return true;
+   }
+   return false;
+}
+
 /* The conservative geometry shader to chain after `gs`. It reads the triangles
  * that the compute raster variant of `gs` writes. */
 static struct hk_api_shader *
@@ -25352,6 +25380,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
              ? 2
              : 0),
+      .primitive_id =
+         conservative && hk_added_gs_writes_primitive_id(gfx, last_sw),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
