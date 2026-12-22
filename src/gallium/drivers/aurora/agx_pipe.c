@@ -2272,6 +2272,13 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    agx_batch_record_barriers(batch);
+   if (fastclear && batch->elided_load_mask) {
+      /* A clear in the same batch can enable PROCESS_EMPTY_TILES; restore any
+       * sub-rect elided colour reload before updating batch->clear so tiles
+       * outside elided_tile_box still reload prior contents. */
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+   }
    batch->clear |= fastclear;
    batch->resolve |= buffers;
    assert((batch->draw & slowclear) == slowclear);
@@ -2469,15 +2476,9 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
    /* Match Borealis hk_apply_zls_depth_only(): set ZLS_CONTROL bit 0 on
     * single-sample depth-only passes with no colour or stencil attachments
     * (tib=0B) and no graphics shader memory writes. */
-   if (!agx_chip_zls_depth_only(dev->chip) ||
+   if (!agx_has_zls_depth_only(dev) ||
        tib->nr_samples != 1 || !c->depth.base || c->stencil.base ||
        batch->m5_shader_writes || agx_render_has_color_attachments(fb, tib))
-      return;
-
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
-   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
-       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
@@ -2496,9 +2497,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
            uint64_t scissor_ptr, uint64_t depth_bias_ptr,
            uint64_t visibility_result_ptr, struct asahi_bg_eot pipeline_clear,
            struct asahi_bg_eot pipeline_load,
-           struct asahi_bg_eot pipeline_store, bool clear_pipeline_textures,
-           double clear_depth, unsigned clear_stencil,
-           struct agx_tilebuffer_layout *tib)
+           struct asahi_bg_eot pipeline_store,
+           struct asahi_bg_eot pipeline_partial_store,
+           bool clear_pipeline_textures, double clear_depth,
+           unsigned clear_stencil, struct agx_tilebuffer_layout *tib)
 {
    memset(c, 0, sizeof(*c));
 
@@ -2651,12 +2653,12 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    c->bg.rsrc_spec = (uint32_t)pipeline_clear.rsrc_spec;
    c->eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
    c->partial_bg.rsrc_spec = (uint32_t)pipeline_load.rsrc_spec;
-   c->partial_eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
+   c->partial_eot.rsrc_spec = (uint32_t)pipeline_partial_store.rsrc_spec;
    c->bg_rsrc_spec_hi = (uint32_t)(pipeline_clear.rsrc_spec >> 32);
    c->bg_eot_rsrc_spec_hi = (uint32_t)(pipeline_store.rsrc_spec >> 32);
    c->bg_partial_rsrc_spec_hi = (uint32_t)(pipeline_load.rsrc_spec >> 32);
    c->bg_eot_partial_rsrc_spec_hi =
-      (uint32_t)(pipeline_store.rsrc_spec >> 32);
+      (uint32_t)(pipeline_partial_store.rsrc_spec >> 32);
    if (c->bg_rsrc_spec_hi || c->bg_eot_rsrc_spec_hi ||
        c->bg_partial_rsrc_spec_hi || c->bg_eot_partial_rsrc_spec_hi)
       c->flags |= DRM_ASAHI_RENDER_RSRC_SPEC_HI;
@@ -2665,7 +2667,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    c->bg.usc = pipeline_clear.usc | (framebuffer->nr_cbufs >= 4 ? 8 : 4);
    c->eot.usc = pipeline_store.usc | 4;
    c->partial_bg.usc = pipeline_load.usc | 4;
-   c->partial_eot.usc = pipeline_store.usc | 4;
+   c->partial_eot.usc = pipeline_partial_store.usc | 4;
 
    agx_tilebuffer_set_drm_cmd(c, tib);
 
@@ -2964,19 +2966,42 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    uint8_t stop[5 + 64] = {0x00, 0x00, 0x00, 0xc0, 0x00};
    memcpy(batch->vdm.current, stop, sizeof(stop));
 
+   if (batch->elided_load_mask &&
+       ((batch->clear & batch->resolve) || batch->key.resolve)) {
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+   }
+
    struct asahi_bg_eot pipeline_background =
       agx_build_bg_eot(batch, false, false);
 
    struct asahi_bg_eot pipeline_background_partial =
       agx_build_bg_eot(batch, false, true);
 
-   struct asahi_bg_eot pipeline_store = agx_build_bg_eot(batch, true, false);
+   bool has_discarded_rt = false;
+   if (!agx_chip_hal300_path(dev->chip)) {
+      for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
+         const uint32_t rt_bit = PIPE_CLEAR_COLOR0 << rt;
+         if (batch->key.cbufs[rt].texture &&
+             !batch->tilebuffer_layout.spilled[rt] &&
+             !(batch->resolve & rt_bit) &&
+             ((batch->draw | batch->clear) & rt_bit) &&
+             !(rt == 0 && batch->key.resolve)) {
+            has_discarded_rt = true;
+            break;
+         }
+      }
+   }
 
-   /* The render submits the eot program for both its final and its partial
-    * store (agx_cmdbuf), so these three are every tile program it runs. */
+   struct asahi_bg_eot pipeline_store = agx_build_bg_eot(batch, true, false);
+   struct asahi_bg_eot pipeline_partial_store =
+      has_discarded_rt ? agx_build_bg_eot(batch, true, true) : pipeline_store;
+
+   /* Record every distinct tile program the render submits. */
    if (agx_m5_render_resources(dev)) {
       const struct asahi_bg_eot *const tile_programs[] = {
          &pipeline_background, &pipeline_background_partial, &pipeline_store,
+         &pipeline_partial_store,
       };
       agx_batch_set_m5_tile_program(batch, tile_programs,
                                     ARRAY_SIZE(tile_programs));
@@ -3014,8 +3039,9 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
       batch->vdm.g17p_vdm_alias ? batch->vdm.g17p_vdm_alias
                                 : batch->vdm.bo->va->addr,
       scissor, zbias, agx_get_occlusion_heap(batch), pipeline_background,
-      pipeline_background_partial, pipeline_store, clear_pipeline_textures,
-      batch->clear_depth, batch->clear_stencil, &batch->tilebuffer_layout);
+      pipeline_background_partial, pipeline_store, pipeline_partial_store,
+      clear_pipeline_textures, batch->clear_depth, batch->clear_stencil,
+      &batch->tilebuffer_layout);
 }
 
 static bool
