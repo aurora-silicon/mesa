@@ -440,8 +440,12 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
          << "chip " << t.chip;
-      if (t.chip == AGX_CHIP_G17P)
+      if (t.chip == AGX_CHIP_G17P) {
          g17p_instrs = part.info.stats.instrs;
+         /* Conversions are slow on AGX3B: bytes 0..2 go through the mantissa,
+          * only byte 3 does not fit into it. */
+         EXPECT_LE(part.info.stats.ic, 1u);
+      }
       if (t.chip == AGX_CHIP_G17C) {
          g17c_instrs = part.info.stats.instrs;
          EXPECT_EQ(part.info.stats.ic, 0u);
