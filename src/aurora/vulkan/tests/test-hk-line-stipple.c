@@ -229,10 +229,11 @@ struct test_line {
 };
 
 #define RECORD_ROOT_B 64
-#define RECORD_SCALE  128.0f
+#define RECORD_SCALE  512.0f
 
 struct record_root {
    uint32_t flags;
+   float scale_y;
 };
 
 static bool
@@ -249,9 +250,8 @@ lower_record_root(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!nir_src_is_const(intr->src[0]))
       return false;
    if (nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B) {
-      nir_def_replace(&intr->def,
-                      nir_imm_vec4(b, RECORD_SCALE, RECORD_SCALE, RECORD_SCALE,
-                                   RECORD_SCALE));
+      nir_def_replace(&intr->def, nir_imm_vec4(b, RECORD_SCALE, root->scale_y,
+                                               RECORD_SCALE, RECORD_SCALE));
    } else {
       assert(nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B + 16);
       nir_def_replace(&intr->def, nir_imm_int(b, root->flags));
@@ -260,21 +260,25 @@ lower_record_root(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /* Evaluate the records of @lines as the setup kernel computes them, or as a
- * native mesh shader does, by folding the shader code. */
+ * native mesh shader does, by folding the shader code. @flip gives the viewport
+ * a negative height, and clip space the other y direction, so the lines are in
+ * the same place in the window. */
 static void
 evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
-                      bool mesh, struct line_record *out)
+                      bool mesh, bool flip, struct line_record *out)
 {
+   const float scale_y = flip ? -RECORD_SCALE : RECORD_SCALE;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "line_stipple_record");
    for (unsigned i = 0; i < count; ++i) {
       /* The viewport maps multiples of 1/1024 pixel exactly. */
-      const float w = i & 1 ? 2.0f : 1.0f, scale = w / RECORD_SCALE;
+      const float w = i & 1 ? 2.0f : 1.0f;
+      const float sx = w / RECORD_SCALE, sy = w / scale_y;
       nir_def *p[2] = {
-         nir_imm_vec4(&b, (lines[i].x0 - RECORD_SCALE) * scale,
-                      (lines[i].y0 - RECORD_SCALE) * scale, 0.5f * w, w),
-         nir_imm_vec4(&b, (lines[i].x1 - RECORD_SCALE) * scale,
-                      (lines[i].y1 - RECORD_SCALE) * scale, 0.5f * w, w),
+         nir_imm_vec4(&b, (lines[i].x0 - RECORD_SCALE) * sx,
+                      (lines[i].y0 - RECORD_SCALE) * sy, 0.5f * w, w),
+         nir_imm_vec4(&b, (lines[i].x1 - RECORD_SCALE) * sx,
+                      (lines[i].y1 - RECORD_SCALE) * sy, 0.5f * w, w),
       };
       nir_def *record;
       if (mesh) {
@@ -283,13 +287,16 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
       } else {
          nir_def *vp = nir_imm_float(&b, RECORD_SCALE);
          record = libagx_line_stipple_segment_record(
-            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide), vp, vp,
-            vp, vp);
+            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide), vp,
+            nir_imm_float(&b, scale_y), vp, vp);
       }
       nir_store_global(&b, record, nir_imm_int64(&b, i * 8), .align_mul = 4);
    }
 
-   struct record_root root = {.flags = 1u | (wide ? 4u : 0u)};
+   struct record_root root = {
+      .flags = 1u | (wide ? 4u : 0u),
+      .scale_y = scale_y,
+   };
    bool progress;
    do {
       progress = false;
@@ -324,55 +331,78 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
    ralloc_free(b.shader);
 }
 
-/* The distance from the segment to the center of a diamond, as the diamond
- * measures it. It is convex along the segment, so its minimum is at an end
- * or where the segment passes the center in x or y. */
-static double
-diamond_distance(const double u[2], const double v[2], double cu, double cv)
+/* Exact window coordinates, in 1/1024 pixel. */
+#define FIXED(x)   ((int64_t)((x) * 1024.0f))
+#define FIXED_HALF 512
+
+/* Whether the point (@x, @y) / @q is in the diamond around (@cx, @cy), as the
+ * hardware sees it at width 1: with the lower half of the outline and the
+ * bottom tip, without the upper half and the other tips. */
+static bool
+in_hw_diamond(int64_t x, int64_t y, int64_t q, int64_t cx, int64_t cy)
 {
-   double t[4] = {0.0, 1.0, 0.0, 0.0}, best = INFINITY;
-   if (u[0] != u[1])
-      t[2] = CLAMP((cu - u[0]) / (u[1] - u[0]), 0.0, 1.0);
-   if (v[0] != v[1])
-      t[3] = CLAMP((cv - v[0]) / (v[1] - v[0]), 0.0, 1.0);
-   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i) {
-      const double d = fabs(u[0] + (u[1] - u[0]) * t[i] - cu) +
-                       fabs(v[0] + (v[1] - v[0]) * t[i] - cv);
-      best = MIN2(best, d);
-   }
-   return best;
+   const int64_t dx = q < 0 ? cx * q - x : x - cx * q;
+   const int64_t dy = q < 0 ? cy * q - y : y - cy * q;
+   const int64_t distance = llabs(dx) + llabs(dy), half = FIXED_HALF * llabs(q);
+   return distance < half || (distance == half && dy > 0);
 }
 
-/* The columns a line of width 1 draws by the diamond-exit rule, with the line
- * moved by @nudge in its minor coordinate. */
+/* The columns a line of width 1 draws: those with a diamond that the line is in
+ * at some point, but does not end in. The distance to the center of a diamond
+ * is convex along the line, so its minimum is at an end or where the line
+ * passes the center in x or y. */
 static struct line_record
-reference_record(const struct test_line *l, double nudge)
+reference_record(const struct test_line *l)
 {
-   const bool y_major = fabs(l->y1 - l->y0) > fabs(l->x1 - l->x0);
-   const double u[2] = {y_major ? l->y0 : l->x0, y_major ? l->y1 : l->x1};
-   double v[2] = {y_major ? l->x0 : l->y0, y_major ? l->x1 : l->y1};
-   for (unsigned i = 0; i < 2; ++i)
-      v[i] += nudge;
+   const int64_t x[2] = {FIXED(l->x0), FIXED(l->x1)};
+   const int64_t y[2] = {FIXED(l->y0), FIXED(l->y1)};
+   const int64_t dx = x[1] - x[0], dy = y[1] - y[0];
+   const bool y_major = llabs(dy) > llabs(dx);
+   const float u[2] = {y_major ? l->y0 : l->x0, y_major ? l->y1 : l->x1};
+   const float v[2] = {y_major ? l->x0 : l->y0, y_major ? l->x1 : l->y1};
 
    const int dir = u[0] < u[1] ? 1 : -1;
-   const int rows[2] = {floor(MIN2(v[0], v[1])) - 1,
-                        floor(MAX2(v[0], v[1])) + 1};
+   const int rows[2] = {floorf(MIN2(v[0], v[1])) - 1,
+                        floorf(MAX2(v[0], v[1])) + 1};
    struct line_record r = {.y_major = y_major};
-   for (int c = floor(u[0]) - dir; c != (int)floor(u[1]) + 2 * dir; c += dir) {
+   for (int c = floorf(u[0]) - 2 * dir; c != (int)floorf(u[1]) + 3 * dir;
+        c += dir) {
       bool drawn = false;
       for (int row = rows[0]; row <= rows[1]; ++row) {
-         const double cu = c + 0.5, cv = row + 0.5;
-         drawn |= diamond_distance(u, v, cu, cv) < 0.5 &&
-                  fabs(u[1] - cu) + fabs(v[1] - cv) >= 0.5;
+         const int64_t cx = FIXED((y_major ? row : c) + 0.5f);
+         const int64_t cy = FIXED((y_major ? c : row) + 0.5f);
+         const bool passes_x = dx && (cx - x[0]) * (cx - x[1]) <= 0;
+         const bool passes_y = dy && (cy - y[0]) * (cy - y[1]) <= 0;
+         /* A y-major line on the edge between two pixels passes only side tips.
+          * The hardware draws one of the pixels. */
+         const bool passes_tip =
+            y_major && passes_y && cy != y[1] &&
+            x[0] * dy + dx * (cy - y[0]) == (cx + FIXED_HALF) * dy;
+         drawn |=
+            !in_hw_diamond(x[1], y[1], 1, cx, cy) &&
+            (in_hw_diamond(x[0], y[0], 1, cx, cy) || passes_tip ||
+             (passes_x && in_hw_diamond(cx * dx, y[0] * dx + dy * (cx - x[0]),
+                                        dx, cx, cy)) ||
+             (passes_y && in_hw_diamond(x[0] * dy + dx * (cy - y[0]), cy * dy,
+                                        dy, cx, cy)));
       }
       if (!drawn)
          continue;
       if (!r.steps)
          r.start = c;
-      assert((!nudge || c == r.start + dir * (int)r.steps) && "no gaps");
+      assert(c == r.start + dir * (int)r.steps && "no gaps");
       r.steps++;
    }
    return r;
+}
+
+/* Whether a point is on the lower half of the outline of a diamond, or on the
+ * bottom tip (@tip). */
+static bool
+on_lower_outline(float x, float y, bool tip)
+{
+   const float dx = fabsf(x - floorf(x) - 0.5f), dy = y - ceilf(y) + 0.5f;
+   return dx + dy == 0.5f && dy > 0.0f && (dx == 0.0f) == tip;
 }
 
 /* The columns a line wider than 1 pixel draws. The hardware does not use the
@@ -406,8 +436,8 @@ starts_on_corner(const struct test_line *l)
 
 static bool
 check_line_record(const char *path, const struct test_line *l, bool wide,
-                  const struct line_record *got, const struct line_record *want,
-                  bool has_steps)
+                  bool flip, const struct line_record *got,
+                  const struct line_record *want, bool has_steps)
 {
    if (!want->steps && (!has_steps || !got->steps))
       return true;
@@ -415,8 +445,9 @@ check_line_record(const char *path, const struct test_line *l, bool wide,
        (!has_steps || got->steps == want->steps))
       return true;
 
-   fprintf(stderr, "FAIL %s, width %s: line %g,%g -> %g,%g: starts at %d", path,
-           wide ? "2 or more" : "1", l->x0, l->y0, l->x1, l->y1, got->start);
+   fprintf(stderr, "FAIL %s, width %s%s: line %g,%g -> %g,%g: starts at %d",
+           path, wide ? "2 or more" : "1", flip ? ", flipped viewport" : "",
+           l->x0, l->y0, l->x1, l->y1, got->start);
    if (has_steps)
       fprintf(stderr, ", draws %u", got->steps);
    const int dir = l->x1 + l->y1 > l->x0 + l->y0 ? 1 : -1;
@@ -428,6 +459,9 @@ check_line_record(const char *path, const struct test_line *l, bool wide,
    return false;
 }
 
+#define BATCH               32
+#define IN_FLIPPED_BATCH(i) ((i) / BATCH % 2 == 1)
+
 /* The pattern of a line starts at its first fragment, wherever the line is
  * between pixel centers and edges, in both records. */
 static void
@@ -438,7 +472,7 @@ test_line_record_start(void)
    unsigned failures = 0;
 
    for (int wide = 0; wide <= 1; ++wide) {
-      unsigned count = 0, edges = 0, corners = 0;
+      unsigned count = 0, tips[2] = {0}, outlines[2] = {0}, corners = 0;
 #define LINE(xa, ya, xb, yb)                                                   \
    do {                                                                        \
       assert(count + 4 <= ARRAY_SIZE(lines));                                  \
@@ -452,7 +486,16 @@ test_line_record_start(void)
          LINE(2.0f, 120.0f + i * 0.125f, 117.0f, 120.0f + i * 0.125f);
       LINE(2.0f, 120.0f, 60.0f, 120.0f);
       LINE(60.0f, 120.0f, 117.0f, 120.0f);
-      const unsigned straight = count;
+
+      /* Between the centers of pixel edges, in all four directions, whole and
+       * as joined segments. Going down it starts on the bottom tip of the
+       * diamond above, which the hardware draws. */
+      LINE(479.5f, 2.0f, 479.5f, 117.0f);
+      LINE(479.5f, 2.0f, 479.5f, 60.0f);
+      LINE(479.5f, 60.0f, 479.5f, 117.0f);
+      /* Slanted, from the same point, and from the lower edges of a diamond. */
+      LINE(713.5f, 12.0f, 720.5f, 23.5f);
+      LINE(673.75f, 77.75f, 682.5f, 77.75f);
 
       /* Through pixel centers, where even widths have their row edges. */
       LINE(189.0f, 12.5f, 196.5f, 12.5f);
@@ -470,46 +513,78 @@ test_line_record_start(void)
       }
 #undef LINE
 
-      /* A line of width 1 on a tie must be drawn like the lines next to it.
-       * Where they differ (it ends on the outline of a diamond) either is
-       * right. The rule for wider lines has no such ties. */
-      bool compare[ARRAY_SIZE(lines)];
       for (unsigned i = 0; i < count; ++i) {
-         if (wide) {
-            want[i] = reference_wide_record(&lines[i]);
-            compare[i] = true;
-            corners += want[i].steps && starts_on_corner(&lines[i]);
-            continue;
-         }
-         want[i] = reference_record(&lines[i], -0x1p-20);
-         const struct line_record other = reference_record(&lines[i], 0x1p-20);
-         compare[i] =
-            want[i].start == other.start && want[i].steps == other.steps;
-         assert((compare[i] && want[i].steps) || i >= straight);
-         const struct line_record exact = reference_record(&lines[i], 0.0);
-         edges += compare[i] && (exact.steps != want[i].steps ||
-                                 exact.start != want[i].start);
+         const struct test_line *l = &lines[i];
+         want[i] = wide ? reference_wide_record(l) : reference_record(l);
+         corners += wide && want[i].steps && starts_on_corner(l);
+         const bool flip = IN_FLIPPED_BATCH(i);
+         tips[flip] += want[i].steps && want[i].y_major && l->y1 > l->y0 &&
+                       on_lower_outline(l->x0, l->y0, true);
+         outlines[flip] +=
+            want[i].steps && (on_lower_outline(l->x0, l->y0, false) ||
+                              on_lower_outline(l->x1, l->y1, false));
       }
-      /* Lines that only touch the diamonds of a column in some column, and wide
-       * lines that must not start where one of width 1 does. */
-      assert(wide ? corners >= 40 : edges >= 40);
+      /* Lines that go down from a bottom tip, lines with an end on the lower
+       * edges of a diamond, both in both viewports, and wide lines that must
+       * not start where one of width 1 does. */
+      assert(MIN2(tips[0], tips[1]) >= 10);
+      assert(MIN2(outlines[0], outlines[1]) >= 100);
+      assert(!wide || corners >= 40);
 
+      /* Every other batch of lines gets a flipped viewport. */
       for (int mesh = 1; mesh >= 0; --mesh) {
-         for (unsigned i = 0; i < count; i += 32) {
-            evaluate_line_records(lines + i, MIN2(count - i, 32), wide, mesh,
-                                  got + i);
+         for (unsigned i = 0; i < count; i += BATCH) {
+            evaluate_line_records(lines + i, MIN2(count - i, BATCH), wide, mesh,
+                                  IN_FLIPPED_BATCH(i), got + i);
          }
          unsigned shown = 0;
          for (unsigned i = 0; i < count; ++i) {
-            if (!compare[i] || shown >= 8)
-               continue;
+            if (shown >= 8)
+               break;
             shown += !check_line_record(mesh ? "mesh" : "kernel", &lines[i],
-                                        wide, &got[i], &want[i], !mesh);
+                                        wide, IN_FLIPPED_BATCH(i), &got[i],
+                                        &want[i], !mesh);
          }
          failures += shown;
       }
    }
    assert(!failures);
+}
+
+/* Two segments of a strip that go on in the same direction draw the columns of
+ * the whole line, each once, wherever they join. */
+static void
+test_strip_joints(void)
+{
+   static const float dirs[][2] = {
+      {0, 1},     {1, 0},      {1, 1},     {1, -1},
+      {0.25f, 1}, {-0.25f, 1}, {1, 0.25f}, {1, -0.25f},
+   };
+   struct test_line lines[3 * ARRAY_SIZE(dirs)];
+   struct line_record r[ARRAY_SIZE(lines)];
+
+   for (unsigned i = 0; i < 64; ++i) {
+      const float x = 20.0f + (i & 3) * 0.25f, y = 30.0f + (i >> 2 & 3) * 0.25f;
+      const float sign = i & 16 ? -1.0f : 1.0f;
+      const bool wide = i & 32;
+      for (unsigned d = 0; d < ARRAY_SIZE(dirs); ++d) {
+         const float dx = dirs[d][0] * sign, dy = dirs[d][1] * sign;
+         const float x0 = x - 4 * dx, y0 = y - 4 * dy;
+         const float x1 = x + 5 * dx, y1 = y + 5 * dy;
+         lines[3 * d + 0] = (struct test_line){x0, y0, x, y};
+         lines[3 * d + 1] = (struct test_line){x, y, x1, y1};
+         lines[3 * d + 2] = (struct test_line){x0, y0, x1, y1};
+      }
+      evaluate_line_records(lines, ARRAY_SIZE(lines), wide, false, false, r);
+      for (unsigned d = 0; d < ARRAY_SIZE(dirs); ++d) {
+         const struct line_record *a = &r[3 * d], *b = a + 1, *whole = a + 2;
+         const float du = whole->y_major ? dirs[d][1] : dirs[d][0];
+         const int dir = du * sign > 0.0f ? 1 : -1;
+         assert(a->steps && b->steps && a->start == whole->start);
+         assert(b->start == a->start + dir * (int)a->steps);
+         assert(a->steps + b->steps == whole->steps);
+      }
+   }
 }
 
 /* Hardware switches to the wide-line column rule above packed 1.0 px (15). */
@@ -675,8 +750,9 @@ main(void)
    test_mesh_line_stipple_lowering();
    test_line_is_wide();
    test_line_record_start();
+   test_strip_joints();
    test_stipple_table_size_bounds();
    puts(
-      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, table bounds passed");
+      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, table bounds passed");
    return 0;
 }
