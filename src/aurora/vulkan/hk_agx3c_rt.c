@@ -204,20 +204,33 @@ rt_s10_cand_addr(nir_builder *b, nir_def *warp_base, nir_def *lane, nir_def *slo
    return nir_iadd_imm(b, nir_iadd(b, warp_base, off), HK_M5_RT_S10_CANDS_B);
 }
 
+/* Whether a leaf is opaque to this ray. Ray flags override the instance flags,
+ * which override the geometry (geom_opaque is any nonzero value when that is
+ * opaque), and at each level the opaque bit wins over the non-opaque one. The
+ * bits are selected as they are and tested once. */
 static nir_def *
 rt_effective_opaque(nir_builder *b, nir_def *ray_flags, nir_def *iflags,
                     nir_def *geom_opaque)
 {
-   nir_def *opaque = geom_opaque;
-   opaque = nir_bcsel(b, nir_test_mask(b, iflags, M5_INST_FORCE_NO_OPAQUE),
-                      nir_imm_false(b), opaque);
-   opaque = nir_bcsel(b, nir_test_mask(b, iflags, M5_INST_FORCE_OPAQUE),
-                      nir_imm_true(b), opaque);
-   opaque = nir_bcsel(b, nir_test_mask(b, ray_flags, SpvRayFlagsNoOpaqueKHRMask),
-                      nir_imm_false(b), opaque);
-   opaque = nir_bcsel(b, nir_test_mask(b, ray_flags, SpvRayFlagsOpaqueKHRMask),
-                      nir_imm_true(b), opaque);
-   return opaque;
+   const uint32_t ray_any = SpvRayFlagsOpaqueKHRMask | SpvRayFlagsNoOpaqueKHRMask;
+   const uint32_t inst_any = M5_INST_FORCE_OPAQUE | M5_INST_FORCE_NO_OPAQUE;
+   nir_def *opaque =
+      nir_bcsel(b, nir_test_mask(b, iflags, inst_any),
+                nir_iand_imm(b, iflags, M5_INST_FORCE_OPAQUE), geom_opaque);
+   opaque =
+      nir_bcsel(b, nir_test_mask(b, ray_flags, ray_any),
+                nir_iand_imm(b, ray_flags, SpvRayFlagsOpaqueKHRMask), opaque);
+   return nir_ine_imm(b, opaque, 0);
+}
+
+/* Whether the ray culls leaves of this opacity. */
+static nir_def *
+rt_opacity_culled(nir_builder *b, nir_def *ray_flags, nir_def *opaque)
+{
+   nir_def *cull = nir_bcsel(b, opaque,
+                             nir_imm_int(b, SpvRayFlagsCullOpaqueKHRMask),
+                             nir_imm_int(b, SpvRayFlagsCullNoOpaqueKHRMask));
+   return nir_ine_imm(b, nir_iand(b, ray_flags, cull), 0);
 }
 
 static nir_def *
@@ -507,15 +520,20 @@ rt_emit_return_token(nir_builder *b, const struct hk_m5_rt *rt,
 
    nir_push_if(b, is_leader);
    {
+      /* Select action * 64 on AGX3C: with the remaining factor of 128, both the
+       * selected values and the multiplier are 8-bit immediates, and the whole
+       * token is one multiply-add. */
+      const uint32_t unit = rt->split_scs ? 1 : 64;
       nir_def *act = nir_bcsel(
-         b, run_early_term, nir_imm_int(b, 2),
-         nir_bcsel(b, run_suspend, nir_imm_int(b, 3),
+         b, run_early_term, nir_imm_int(b, 2 * unit),
+         nir_bcsel(b, run_suspend, nir_imm_int(b, 3 * unit),
                    nir_bcsel(b, run_has_op, nir_imm_int(b, 0),
-                             nir_imm_int(b, 1))));
+                             nir_imm_int(b, unit))));
       nir_def *tok = rt->split_scs
                         ? act
-                        : nir_ior(b, nir_iand_imm(b, raw_sr58, 0x1fffu),
-                                  nir_ishl_imm(b, act, 13));
+                        : nir_imadshl_agx(b, act, nir_imm_int(b, 8192 / unit),
+                                          nir_iand_imm(b, raw_sr58, 0x1fffu),
+                                          nir_imm_int(b, 0));
       rt_scs_store(b, tok, nir_iadd(b, s1_base, nir_ishl_imm(b, slane, 2)));
    }
    nir_pop_if(b, NULL);
@@ -635,14 +653,9 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
       nir_def *iflags = nir_bcsel(&b, has_inst, raw_iflags, nir_imm_int(&b, 0));
       nir_def *opaque =
          rt_effective_opaque(&b, ray_flags, iflags,
-                             nir_test_mask(&b, d[0], M5_TRI_MARKER_OPAQUE));
-      nir_def *cull_op =
-         nir_test_mask(&b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
-      nir_def *cull_no =
-         nir_test_mask(&b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
-      nir_def *opacity_cull = nir_bcsel(&b, opaque, cull_op, cull_no);
+                             nir_iand_imm(&b, d[0], M5_TRI_MARKER_OPAQUE));
 
-      nir_push_if(&b, nir_inot(&b, opacity_cull));
+      nir_push_if(&b, nir_inot(&b, rt_opacity_culled(&b, ray_flags, opaque)));
       {
          nir_def *v0 = nir_vec3(&b, d[1], d[5], d[9]);
          nir_def *v1 = nir_vec3(&b, d[2], d[6], d[10]);
@@ -935,12 +948,9 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 
       nir_def *opaque =
          rt_effective_opaque(&b, ray_flags, iflags,
-                             nir_test_mask(&b, geom_word, M5_AABB_OPAQUE));
-      nir_def *cull_op = nir_test_mask(&b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
-      nir_def *cull_no = nir_test_mask(&b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
-      nir_def *opacity_cull = nir_bcsel(&b, opaque, cull_op, cull_no);
+                             nir_iand_imm(&b, geom_word, M5_AABB_OPAQUE));
 
-      nir_push_if(&b, nir_inot(&b, opacity_cull));
+      nir_push_if(&b, nir_inot(&b, rt_opacity_culled(&b, ray_flags, opaque)));
       {
          nir_def *org, *dir;
          rt_load_ray(&b, tid, has_inst, rt, &org, &dir);
