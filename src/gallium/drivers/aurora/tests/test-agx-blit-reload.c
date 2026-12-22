@@ -444,6 +444,19 @@ capture_msaa_render(struct agx_device *dev, struct drm_asahi_submit *args,
    return submit(dev, args, virt);
 }
 
+/* End-of-tile programs built so far that store samples and nothing else */
+static unsigned
+sample_store_programs(struct agx_context *ctx)
+{
+   unsigned count = 0;
+   hash_table_foreach(ctx->bg_eot.ht, entry) {
+      const struct agx_bg_eot_key *key = entry->key;
+      count += key->op[0] == AGX_EOT_STORE && key->tib.nr_samples == 4 &&
+               key->multisample_store && !key->store_and_resolve;
+   }
+   return count;
+}
+
 /* A 4x image resolved by glBlitFramebuffer() and then invalidated. The final
  * end-of-tile program writes only the resolved image, but a partial render
  * must still store the samples, because the rest of the render reloads them.
@@ -506,10 +519,12 @@ check_partial_store_after_invalidated_resolve(struct pipe_context *pipe)
    CHECK(agx_batch_is_active(batch) && batch->key.resolve == dst);
    pipe->invalidate_resource(pipe, ms);
    CHECK(!batch->g17p_resolve_preserve);
+   CHECK(sample_store_programs(ctx) == 0);
 
    pipe->flush(pipe, NULL, 0);
    CHECK(msaa_renders == 1);
    CHECK(msaa_render.partial_eot.usc != msaa_render.eot.usc);
+   CHECK(sample_store_programs(ctx) == 1);
 
    dev->ops.submit = submit;
    struct pipe_framebuffer_state empty = {0};
