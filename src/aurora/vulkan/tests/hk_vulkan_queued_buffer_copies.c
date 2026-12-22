@@ -493,6 +493,34 @@ case_alias(void)
    return finish(cb, "copies and fills through two addresses of one memory");
 }
 
+/* Query pool reset (plain CDM flush on G16/G17P) between a deferred
+ * one-address transfer barrier and a read through the second address. */
+static unsigned
+case_alias_query_reset(void)
+{
+   VkQueryPool qp;
+   VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+   CHECK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      copy(cb, ALIAS, x, 2, out, 416);
+      xfer_barrier(cb);
+      copy(cb, 0, 512 * k, 1, x, 416);
+      xfer_barrier(cb);
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      copy(cb, ALIAS, x, 2, out + 512, 416);
+      xfer_barrier(cb);
+   }
+   const unsigned fail = finish(
+      cb, "query pool reset between transfer barrier and aliased copy");
+   vkDestroyQueryPool(dev, qp, NULL);
+   return fail;
+}
+
 /* A call with several regions is dispatched at once: the copies queued
  * before it have to be dispatched first, and the ones after it start a new
  * batch. */
@@ -811,8 +839,10 @@ main(int argc, char **argv)
    failures += case_conflict_after(600, false, "600 copies, then reads of them");
    failures += case_conflict_after(600, true, "600 copies, then overwrites of them");
    failures += case_large();
-   if (alias)
+   if (alias) {
       failures += case_alias();
+      failures += case_alias_query_reset();
+   }
    if (do_bench)
       bench();
 

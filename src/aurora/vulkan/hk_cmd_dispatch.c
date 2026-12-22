@@ -901,7 +901,8 @@ hk_cdm_visibility_flush_needed(const struct hk_device *dev,
       return false;
    if (cs->current != cs->strong_flush_end)
       return true;
-   return hk_cdm_flush_has_memory_scope(dev, memory) &&
+   return hk_cdm_flush_has_memory_scope(
+             dev, memory || cs->pending_xfer_one_address) &&
           cs->current != cs->memory_flush_end;
 }
 
@@ -995,6 +996,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
    case AGX_CS_GENERATION_G15:
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300: {
+      /* A plain flush clears the deferred one-address transfer state below,
+       * so give it memory scope whenever a one-address barrier was waiting
+       * for one (e.g. vkCmdResetQueryPool between copies on G16/G17P). */
+      memory |= cs->pending_xfer_one_address;
       const bool memory_scope = hk_cdm_flush_has_memory_scope(dev, memory);
 
       /* A strong flush already ends the stream: every launch has one in its

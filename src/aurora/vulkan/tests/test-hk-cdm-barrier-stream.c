@@ -5986,6 +5986,7 @@ test_agx3_one_address_copy_consumers(void)
       APP_SSBO,
       APP_IMAGE,
       APP_SSBO_ALIAS_GONE,
+      PLAIN_CACHE_FLUSH,
       NUM_CONSUMERS,
    };
 
@@ -6038,6 +6039,14 @@ test_agx3_one_address_copy_consumers(void)
          case APP_SSBO_ALIAS_GONE:
             p_atomic_set(&f.dev.alias_live, 0);
             record_other_launch(&f, false, false);
+            break;
+         case PLAIN_CACHE_FLUSH:
+            /* Plain flush (e.g. vkCmdResetQueryPool between transfer barrier
+             * and aliased read on G16/G17P) must upgrade to memory scope
+             * rather than dropping pending_xfer_one_address. */
+            hk_cdm_cache_flush(&f.dev, &f.cs);
+            assert(f.cs.memory_flush_end == f.cs.current);
+            record_copy(&f, false, true);
             break;
          }
 
