@@ -787,6 +787,8 @@ check_agx3b_updateable_hploc_config(void)
       assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
       assert(((agx3b_build_config_probe.build_flags &
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+      assert(agx3b_build_config_probe.hploc_merge_credit ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
       /* 2048 keys per workgroup, then one pass for each doubling. */
       const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
