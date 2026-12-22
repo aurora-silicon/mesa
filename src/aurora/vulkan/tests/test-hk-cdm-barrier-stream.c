@@ -2466,6 +2466,7 @@ test_agx3_xfer_chain_links(void)
    const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
    const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
    const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+   const VkPipelineStageFlags2 index = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
    const VkPipelineStageFlags2 vs = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
    const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
    const VkPipelineStageFlags2 gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
@@ -2482,8 +2483,8 @@ test_agx3_xfer_chain_links(void)
       {AGX_CHIP_G17G, 17}, {AGX_CHIP_G17S, 17},
    };
    /* The stages the first link reaches, the stages the last one starts from,
-    * and whether Vulkan (with graphics split in front of the fragment shader)
-    * joins them. */
+    * and whether Vulkan (with graphics split in front of its first shader and
+    * of the fragment shader) joins them. */
    const struct {
       const char *name;
       VkPipelineStageFlags2 first_dst, last_src;
@@ -2507,8 +2508,7 @@ test_agx3_xfer_chain_links(void)
       /* Stages before the fragment shader do not wait for what it waits for. */
       {"FRAGMENT, DRAW_INDIRECT", frag, indirect, false},
       {"FRAGMENT, VERTEX_INPUT", frag, vert, false},
-      {"FRAGMENT, INDEX_INPUT", frag, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
-       false},
+      {"FRAGMENT, INDEX_INPUT", frag, index, false},
       {"FRAGMENT, VERTEX_ATTRIBUTE_INPUT", frag,
        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, false},
       {"FRAGMENT, VERTEX_SHADER", frag, vs, false},
@@ -2543,16 +2543,49 @@ test_agx3_xfer_chain_links(void)
       {"FRAGMENT, ALL_GRAPHICS", frag, gfx, true},
       {"FRAGMENT, BOTTOM_OF_PIPE", frag, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
        true},
-      /* What a stage before the fragment shader waits for, both parts of
-       * graphics continue. */
+      /* Draw indirect and vertex input do not wait for what the shaders wait
+       * for: textures for all shaders, then an index or indirect buffer that
+       * turns into a copy target. */
+      {"VERTEX_SHADER, VERTEX_INPUT", vs, vert, false},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_INPUT", vs | frag, vert, false},
+      {"VERTEX_SHADER|FRAGMENT, INDEX_INPUT", vs | frag, index, false},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_ATTRIBUTE_INPUT", vs | frag,
+       VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, false},
+      {"VERTEX_SHADER|FRAGMENT, DRAW_INDIRECT", vs | frag, indirect, false},
+      {"VERTEX_SHADER|FRAGMENT|COMPUTE, INDEX_INPUT", vs | frag | comp, index,
+       false},
+      {"VERTEX_SHADER|FRAGMENT|COMPUTE, DRAW_INDIRECT", vs | frag | comp,
+       indirect, false},
+      {"PRE_RASTERIZATION, DRAW_INDIRECT|VERTEX_INPUT",
+       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, indirect | vert,
+       false},
+      {"SHADING_RATE_ATTACHMENT, VERTEX_SHADER",
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR, vs, false},
+      /* What a stage waits for, it and the later ones continue. */
       {"VERTEX_INPUT, VERTEX_INPUT", vert, vert, true},
+      {"VERTEX_INPUT, VERTEX_SHADER", vert, vs, true},
       {"VERTEX_INPUT, FRAGMENT", vert, frag, true},
+      {"INDEX_INPUT, INDEX_INPUT", index, index, true},
+      {"INDEX_INPUT, PRE_RASTERIZATION", index,
+       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, true},
       {"VERTEX_SHADER, VERTEX_SHADER", vs, vs, true},
       {"VERTEX_SHADER, FRAGMENT", vs, frag, true},
-      {"VERTEX_SHADER|FRAGMENT, VERTEX_INPUT", vs | frag, vert, true},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_SHADER", vs | frag, vs, true},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_INPUT|VERTEX_SHADER", vs | frag,
+       vert | vs, true},
+      {"VERTEX_SHADER|FRAGMENT, ALL_GRAPHICS", vs | frag, gfx, true},
+      {"VERTEX_INPUT|FRAGMENT, INDEX_INPUT", vert | frag, index, true},
       {"ALL_GRAPHICS, VERTEX_INPUT", gfx, vert, true},
       {"ALL_GRAPHICS, FRAGMENT", gfx, frag, true},
+      /* Draw indirect comes before the compute shader of a dispatch, and is
+       * part of ALL_GRAPHICS. The other graphics stages are not. */
+      {"DRAW_INDIRECT, DRAW_INDIRECT", indirect, indirect, true},
+      {"DRAW_INDIRECT, COMPUTE", indirect, comp, true},
+      {"ALL_GRAPHICS, COMPUTE", gfx, comp, true},
+      {"COMPUTE, DRAW_INDIRECT", comp, indirect, false},
+      {"COMPUTE, ALL_GRAPHICS", comp, gfx, false},
       {"VERTEX_INPUT, COMPUTE", vert, comp, false},
+      {"VERTEX_SHADER|FRAGMENT, COMPUTE", vs | frag, comp, false},
    };
    /* The barrier in front of each upload of a loop. The last one orders
     * everything and names no access. */
@@ -2590,6 +2623,13 @@ test_agx3_xfer_chain_links(void)
        {{frag, comp, desc}}, false},
       {"FRAGMENT|COMPUTE, VERTEX_SHADER -> COMPUTE descriptor read",
        frag | comp, false, {{vs, comp, desc}}, false},
+      {"VERTEX_SHADER|COMPUTE, VERTEX_INPUT -> COMPUTE descriptor read",
+       vs | comp, false, {{vert, comp, desc}}, false},
+      {"VERTEX_INPUT|COMPUTE, VERTEX_SHADER -> COMPUTE descriptor read",
+       vert | comp, false, {{vs, comp, desc}}, true},
+      /* ALL_GRAPHICS waits for the chain, but no dispatch reads there. */
+      {"FRAGMENT|COMPUTE, FRAGMENT -> ALL_GRAPHICS memory read", frag | comp,
+       false, {{frag, gfx, VK_ACCESS_2_MEMORY_READ_BIT}}, false},
       /* The two barriers of a call do not add up. */
       {"FRAGMENT|COMPUTE, storage read next to NONE -> COMPUTE descriptor read",
        frag | comp, false,
@@ -2789,21 +2829,33 @@ test_agx3_xfer_chain_links(void)
       }
 
       /* 7. Textures uploaded one at a time through the image hardware, for
-       *    fragment shaders. Only a barrier that starts from what reads them
-       *    orders an upload's writes before the next one's. */
+       *    the stages in dst. Only a barrier that starts from a stage which
+       *    waits for them orders an upload's writes before the next one's. */
       const struct {
-         VkPipelineStageFlags2 src;
+         VkPipelineStageFlags2 dst, src;
          unsigned flushes;
       } textures[] = {
-         {VK_PIPELINE_STAGE_2_NONE, 0},
-         {copy, 0},
-         {comp, 0},
-         {vert, 0},
-         {frag, 15},
-         {all, 15},
+         {frag, VK_PIPELINE_STAGE_2_NONE, 0},
+         {frag, copy, 0},
+         {frag, comp, 0},
+         {frag, vert, 0},
+         {frag, frag, 15},
+         {frag, all, 15},
+         {vs | frag, vert, 0},
+         {vs | frag, index, 0},
+         {vs | frag, indirect, 0},
+         {vs | frag, vs, 15},
+         {vs | frag | comp, index, 0},
+         {vs | frag | comp, indirect, 0},
+         {vs | frag | comp, comp, 15},
+         {vert, vert, 15},
+         {vert, vs, 15},
+         {gfx, vert, 15},
+         {gfx, comp, 15},
       };
       for (unsigned i = 0; i < ARRAY_SIZE(textures); ++i) {
          RESET();
+         to_shader.dstStageMask = textures[i].dst;
          for (unsigned n = 0; n < 16; ++n) {
             agx3_barrier(&f, textures[i].src, 0, copy, write);
             agx3_upload(&f, true);
@@ -2819,19 +2871,17 @@ test_agx3_xfer_chain_links(void)
    /* 8. Two M5 dies: the ordering record has memory scope and stands in for
     *    the flush behind compute work, but not for the one that the image
     *    writes of a chain wait for. */
-   for (unsigned i = 0; i < 6; ++i) {
+   for (unsigned i = 0; i < 8; ++i) {
+      const VkPipelineStageFlags2 first_dst[] = {comp, comp | frag, gfx, frag};
       const bool last_writes = i & 1;
-      const bool chain = i < 4;
+      const bool chain = i < 6;
       struct fixture f;
       agx3_xfer_fixture_init(&f, AGX_CHIP_G17D, 17, 2);
       assert(agx_cdm_ordering_memory_scope(&f.dev.dev));
 
       RESET();
       agx3_upload(&f, true);
-      agx3_barrier(&f, copy, write,
-                   i < 2   ? comp
-                   : i < 4 ? comp | frag
-                           : frag,
+      agx3_barrier(&f, copy, write, first_dst[i / 2],
                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
       CHECK_FLUSHES(0, "two dies, case %u, first link", i);
       agx3_barrier(&f, comp,
@@ -2846,28 +2896,28 @@ test_agx3_xfer_chain_links(void)
       fixture_fini(&f);
    }
 
-   /* 9. Two dies again: textures for fragment shaders behind VERTEX_INPUT,
-    *    which continues no chain, and behind FRAGMENT, which does. Then the
-    *    descriptor fetch through ALL_COMMANDS. */
-   for (unsigned i = 0; i < 3; ++i) {
+   /* 9. Two dies again: textures behind VERTEX_INPUT, which continues no chain
+    *    to shaders, and behind FRAGMENT, which does. Then the descriptor fetch
+    *    through ALL_COMMANDS. */
+   for (unsigned i = 0; i < 4; ++i) {
       struct fixture f;
       agx3_xfer_fixture_init(&f, AGX_CHIP_G17D, 17, 2);
 
       RESET();
-      for (unsigned n = 0; i < 2 && n < 16; ++n) {
-         agx3_barrier(&f, i ? frag : vert, 0, copy, write);
+      for (unsigned n = 0; i < 3 && n < 16; ++n) {
+         agx3_barrier(&f, i == 2 ? frag : vert, 0, copy, write);
          agx3_upload(&f, true);
-         agx3_barrier(&f, copy, write, frag,
+         agx3_barrier(&f, copy, write, i ? vs | frag : frag,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
       }
-      if (i == 2) {
+      if (i == 3) {
          agx3_upload(&f, false);
          agx3_barrier(&f, copy, write, comp, ssbo);
          agx3_barrier(&f, all, 0, all, 0);
          agx3_barrier(&f, frag, 0, comp, desc);
          hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
       }
-      const unsigned want[] = {0, 15, 1};
+      const unsigned want[] = {0, 0, 15, 1};
       CHECK_FLUSHES(want[i], "two dies, sequence %u", i);
 
       util_dynarray_fini(&f.cmd.alias_sites);

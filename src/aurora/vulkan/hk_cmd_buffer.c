@@ -3566,21 +3566,35 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    return true;
 }
 
-/* The stages that a barrier takes a dependency chain to, or none if it starts
- * from no stage in from. Graphics counts as two parts here: HK_SYNC_GFX_FRAG is
- * the fragment shader with its tests and attachment output, and HK_SYNC_GFX the
- * stages before it. A second scope takes in later stages and a first scope
- * earlier ones, so COPY -> FRAGMENT then VERTEX_INPUT -> COPY form no chain. A
- * stage that is not known to come before the fragment shader counts as both. */
+/* Whether a barrier lets compute work read memory other than through shader
+ * loads. Unlike what waits for a barrier, only the stages it names read. */
+static bool
+hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
+                         VkAccessFlags2 dst_access)
+{
+   return (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
+          (dst_access & (VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+                         VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                         VK_ACCESS_2_MEMORY_READ_BIT));
+}
+
+/* The stages (enum hk_chain_stages) that a barrier takes a dependency chain to,
+ * or none if it starts from no stage in from. A first scope takes in the stages
+ * before the ones it names and a second scope the stages after them, so COPY ->
+ * VERTEX_SHADER then VERTEX_INPUT -> COPY form no chain, but COPY ->
+ * VERTEX_INPUT then VERTEX_SHADER -> COPY do. A graphics stage in none of the
+ * three groups below counts as all of them. */
 static uint16_t
 hk_barrier_chain_link(uint16_t from, VkPipelineStageFlags2 src_stages,
                       VkPipelineStageFlags2 dst_stages)
 {
-   const VkPipelineStageFlags2 before_frag =
-      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+   const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 input =
+      indirect |
       VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+   const VkPipelineStageFlags2 geom =
       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
@@ -3588,15 +3602,39 @@ hk_barrier_chain_link(uint16_t from, VkPipelineStageFlags2 src_stages,
       VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   const VkPipelineStageFlags2 frag =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const uint16_t other = HK_CHAIN_COMPUTE | HK_CHAIN_XFER;
+   const uint16_t gfx = HK_SYNC_GFX | HK_SYNC_GFX_FRAG;
 
-   uint16_t src = hk_sync_kinds_src(src_stages);
-   if (hk_sync_kinds_src(src_stages & ~before_frag) & HK_SYNC_GFX)
-      src |= HK_SYNC_GFX_FRAG;
+   /* Draw indirect is the first stage of a dispatch too. It does not wait for
+    * the compute shader, so as a first scope it stands for graphics alone. */
+   uint16_t src = hk_sync_kinds_src(src_stages & ~indirect) & other;
+   if (hk_sync_kinds_src(src_stages) & gfx)
+      src |= HK_CHAIN_INPUT;
+   if (hk_sync_kinds_src(src_stages & ~input) & gfx)
+      src |= HK_CHAIN_GEOM;
+   if (hk_sync_kinds_src(src_stages & ~(input | geom)) & gfx)
+      src |= HK_CHAIN_FRAG;
    if (!(src & from))
       return 0;
 
-   const uint16_t dst = hk_sync_kinds_dst(dst_stages);
-   return dst & HK_SYNC_GFX ? dst | HK_SYNC_GFX_FRAG : dst;
+   /* As a second scope it takes in the compute shader, and ALL_GRAPHICS holds
+    * it. */
+   if (dst_stages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+      dst_stages |= indirect;
+   uint16_t dst = hk_sync_kinds_dst(dst_stages) & other;
+   if (hk_sync_kinds_dst(dst_stages) & gfx)
+      dst |= HK_CHAIN_FRAG;
+   if (hk_sync_kinds_dst(dst_stages & ~frag) & gfx)
+      dst |= HK_CHAIN_GEOM;
+   if (hk_sync_kinds_dst(dst_stages & ~(geom | frag)) & gfx)
+      dst |= HK_CHAIN_INPUT;
+   return dst;
 }
 
 /* The same for a whole dependency. Its barriers do not continue each other, so
@@ -3608,24 +3646,22 @@ static uint16_t
 hk_dependency_chain_links(const VkDependencyInfo *dep, uint16_t from,
                           bool *fetch)
 {
-   const VkAccessFlags2 fetch_access =
-      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
-      VK_ACCESS_2_MEMORY_READ_BIT;
    uint16_t links = 0;
 
    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
       const uint16_t link =
          hk_barrier_chain_link(from, b->srcStageMask, b->dstStageMask);
-      *fetch |= (link & HK_SYNC_COMPUTE) && (b->dstAccessMask & fetch_access);
+      *fetch |=
+         link && hk_barrier_compute_fetch(b->dstStageMask, b->dstAccessMask);
       links |= link;
    }
    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
       const uint16_t link =
          hk_barrier_chain_link(from, b->srcStageMask, b->dstStageMask);
-      *fetch |= (link & HK_SYNC_COMPUTE) && (b->dstAccessMask & fetch_access);
+      *fetch |=
+         link && hk_barrier_compute_fetch(b->dstStageMask, b->dstAccessMask);
       links |= link;
    }
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
@@ -3936,7 +3972,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                                      &chain_fetch)
          : 0;
    const bool xfer_chain =
-      (chain_links & HK_SYNC_XFER) &&
+      (chain_links & HK_CHAIN_XFER) &&
       ((exec_only && !hk_sync_dependency_has_host_access(pDependencyInfo)) ||
        !(src_kinds &
          (HK_SYNC_COMPUTE | HK_SYNC_XFER | (fs2cs_stream ? HK_SYNC_GFX : 0))));
@@ -4214,7 +4250,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->pending_xfer_reaches |= chain_links;
       if (!exec_only) {
          cs->pending_xfer_reaches |= hk_dependency_chain_links(
-            pDependencyInfo, HK_SYNC_XFER, &chain_fetch);
+            pDependencyInfo, HK_CHAIN_XFER, &chain_fetch);
       }
       cs->pending_xfer_chain |= chain_fetch;
    }
