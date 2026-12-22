@@ -4804,6 +4804,9 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
  * back-to-back static TPS COPY stores onto one shared scoreboard slot. */
 #define AGX3_SPILL_STORE_JOIN_CLASS 3
 #define AGX3_SPILL_STORE_JOIN_LIMIT 8
+/* Allocator join class shared by the image loads of AGX3B compute kernels. */
+#define AGX3_IMAGE_LOAD_JOIN_CLASS 4
+#define AGX3_IMAGE_LOAD_JOIN_LIMIT 8
 
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
@@ -16131,8 +16134,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (I->dim != AGX_DIM_2D_ARRAY)
                e->transient_slots = 1u << 1;
          }
+         /* An image load on slot 1 waits for the one before it: its own
+          * coordinate COPYs signal the slot which that load still holds.
+          * Compute kernels rotate their image loads over the slots as they do
+          * texel fetches. A register LOD keeps slot 1 (above), and so does
+          * the read of a kernel that reads and writes one image each. */
+         const bool rotated_image_load =
+            enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_IMAGE_LOAD &&
+            ctx->stage == MESA_SHADER_COMPUTE && !g17p_storage_image_protocol;
          if ((enc == AGX_ISA_ENCODING_AGX3B &&
-              I->op == AGX_OPCODE_IMAGE_LOAD) ||
+              I->op == AGX_OPCODE_IMAGE_LOAD && !rotated_image_load) ||
               /* Keep compact reads in the established slot-1 block ending
                * at half 24. Reusing this slot retires its previous generation
                * through the normal dependency allocator. */
@@ -16176,6 +16187,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             e->preferred_slot = 1;
          if (I->agx3_tex_coords_staged && !partial_staged_pub)
             e->preferred_slot = 1;
+         if (rotated_image_load && !e->preferred_slot) {
+            e->join_class = AGX3_IMAGE_LOAD_JOIN_CLASS;
+            e->join_limit = AGX3_IMAGE_LOAD_JOIN_LIMIT;
+         }
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
                 enc, ctx->key->dev.emit_agx3d, ctx->stage, I)) {
