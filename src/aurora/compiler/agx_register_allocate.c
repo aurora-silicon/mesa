@@ -4156,7 +4156,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          }
       }
 
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      if (!agx_has_spill_pcopy_prefix(ctx) &&
           block->reg_to_ssa_out[RA_GPR])
          emit_edge_copies(ctx, block, &b, copies, i, max_regs, ncomps,
                           save_slots);
@@ -4907,7 +4907,7 @@ agx_ra(agx_context *ctx)
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
                                                 max_possible_regs / 2),
-                       ctx->ra_budget_cut < 16 ? ra_file_alignment(ctx) : 16);
+                       16);
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.

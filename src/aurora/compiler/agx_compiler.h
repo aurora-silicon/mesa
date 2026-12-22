@@ -897,9 +897,15 @@ typedef struct {
    unsigned m5_rt_register_budget;
    unsigned ra_file_alignment;
 
-   /* The program has spill slots. On AGX2, RA then also reserves a register
-    * prefix for memory parallel copies (agx_has_spill_pcopy_prefix()). */
+   /* The program has spill slots. On AGX2 (and on AGX3 retries after a failed
+    * allocation), RA also reserves a register prefix for memory parallel
+    * copies (agx_has_spill_pcopy_prefix()). */
    bool has_spill_pcopy_reserved;
+
+   /* Restore the reserved spill parallel-copy prefix on AGX3 retries so an
+    * edge with no free aligned 32-bit pair falls back to the full budget with
+    * the prefix before cutting the register budget. */
+   bool force_spill_pcopy_prefix;
 
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
    bool agx3_cem_low_scratch;
@@ -1782,7 +1788,8 @@ bool agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs);
 static inline bool
 agx_has_spill_pcopy_prefix(const agx_context *ctx)
 {
-   return !ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding);
+   return !ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+          ctx->ra_budget_cut || ctx->force_spill_pcopy_prefix;
 }
 
 /* Number of 16-bit registers RA keeps reserved at the bottom of the register

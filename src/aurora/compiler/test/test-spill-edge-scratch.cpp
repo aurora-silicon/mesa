@@ -403,6 +403,98 @@ TEST_P(SpillEdgeScratch, SavedHalfLiveOutBumpsMaxReg)
    EXPECT_GE(b->shader->max_reg, highest_edge_half);
 }
 
+/* When every 32-bit pair is touched on a phi edge, emit_edge_copies() has no
+ * free or savable pair and fails RA. Retrying with force_spill_pcopy_prefix
+ * restores the reserved prefix at the full budget and succeeds without
+ * cascading to smaller spill targets. */
+TEST_P(SpillEdgeScratch, RetryUsesReservedPrefixWhenAllPairsTouched)
+{
+   for (bool force_prefix : {false, true}) {
+      SCOPED_TRACE(force_prefix);
+      reset();
+      b->shader->force_spill_pcopy_prefix = force_prefix;
+
+      const unsigned n32 = force_prefix ? file_pairs() - 4 : file_pairs();
+      b->cursor = agx_after_block(entry);
+      agx_index m0 = stored(0x3001);
+      std::vector<agx_index> live32;
+      for (unsigned i = 0; i < n32; ++i)
+         live32.push_back(agx_iadd(b, agx_uniform(2 * (i % 32), AGX_SIZE_32),
+                                   agx_immediate(1 + i / 32), 0));
+
+      b->cursor = agx_after_block(merge);
+      std::vector<agx_index> merged32(n32);
+      for (unsigned i = 0; i < n32; ++i) {
+         merged32[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *phi = agx_phi_to(b, merged32[i], 2);
+         phi->src[0] = live32[(i + 1) % n32];
+         phi->src[1] = live32[i];
+      }
+      agx_index p0 = slot();
+      agx_index imm = agx_immediate(7);
+      imm.size = AGX_SIZE_32;
+      agx_instr *mphi = agx_phi_to(b, p0, 2);
+      mphi->src[0] = imm;
+      mphi->src[1] = m0;
+
+      for (agx_index v : merged32)
+         agx_unit_test(b, v);
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, r0, p0);
+      agx_unit_test(b, r0);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+      if (!force_prefix) {
+         EXPECT_TRUE(b->shader->ra_failed);
+      } else {
+         EXPECT_FALSE(b->shader->ra_failed);
+         EXPECT_TRUE(agx_has_spill_pcopy_prefix(b->shader));
+      }
+   }
+}
+
+/* Any subsequent ra_budget_cut retry on AGX3 also keeps the reserved spill
+ * parallel-copy prefix active instead of searching edges in emit_edge_copies(). */
+TEST_P(SpillEdgeScratch, RaBudgetCutAlsoRestoresReservedPrefix)
+{
+   b->shader->ra_budget_cut = 16;
+   EXPECT_TRUE(agx_has_spill_pcopy_prefix(b->shader));
+
+   const unsigned n32 = file_pairs() - 4;
+   b->cursor = agx_after_block(entry);
+   agx_index m0 = stored(0x4001);
+   std::vector<agx_index> live32;
+   for (unsigned i = 0; i < n32; ++i)
+      live32.push_back(agx_iadd(b, agx_uniform(2 * (i % 32), AGX_SIZE_32),
+                                agx_immediate(1 + i / 32), 0));
+
+   b->cursor = agx_after_block(merge);
+   std::vector<agx_index> merged32(n32);
+   for (unsigned i = 0; i < n32; ++i) {
+      merged32[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *phi = agx_phi_to(b, merged32[i], 2);
+      phi->src[0] = live32[(i + 1) % n32];
+      phi->src[1] = live32[i];
+   }
+   agx_index p0 = slot();
+   agx_index imm = agx_immediate(7);
+   imm.size = AGX_SIZE_32;
+   agx_instr *mphi = agx_phi_to(b, p0, 2);
+   mphi->src[0] = imm;
+   mphi->src[1] = m0;
+
+   for (agx_index v : merged32)
+      agx_unit_test(b, v);
+   agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, r0, p0);
+   agx_unit_test(b, r0);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+}
+
 INSTANTIATE_TEST_SUITE_P(AGX3, SpillEdgeScratch, testing::ValuesIn(agx3_isas));
 
 /* Ten 32-bit values fit 24 halves, unless eight of them are kept free */
