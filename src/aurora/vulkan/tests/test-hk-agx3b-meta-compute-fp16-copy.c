@@ -1214,7 +1214,7 @@ test_gen10_mip_blit(enum agx_chip chip, bool gen10)
    reset_pipeline_cache();
    compile_captured_shaders = false;
 
-   const VkImageBlit2 region = {
+   VkImageBlit2 region = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
       .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .srcOffsets = {{0, 0, 0}, {64, 64, 1}},
@@ -1272,8 +1272,37 @@ test_gen10_mip_blit(enum agx_chip chip, bool gen10)
       CHECK(env.cmd->sync.xfer_depth == 0);
       if (compute) {
          CHECK(last_dispatch_in_xfer && last_dispatch_in_meta);
+         CHECK(last_push_size == 0);
          CHECK(attachment_set_contains(&env.cs.compute_attachments, src_va));
          CHECK(attachment_set_contains(&env.cs.compute_attachments, dst_va));
+      }
+      /* Keep the same descriptors and cross the specialization boundary
+       * in each dimension. Only complete two-axis reductions omit the push.
+       */
+      if (compute && cases[i].src_compressed && cases[i].dst_compressed) {
+         static const struct {
+            VkOffset3D src, dst;
+            bool full_2x2;
+         } sizes[] = {
+            {{62, 64, 1}, {31, 32, 1}, false},
+            {{64, 62, 1}, {32, 31, 1}, false},
+            {{63, 64, 1}, {31, 32, 1}, false},
+            {{32, 64, 1}, {32, 32, 1}, false},
+            {{64, 32, 1}, {32, 32, 1}, false},
+            {{32, 32, 1}, {16, 16, 1}, true},
+         };
+         const VkImageBlit2 saved = region;
+         for (unsigned j = 0; j < ARRAY_SIZE(sizes); ++j) {
+            region.srcOffsets[1] = sizes[j].src;
+            region.dstOffsets[1] = sizes[j].dst;
+            reset_cmd(&env);
+            reset_counters();
+            hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
+            CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+            CHECK(compute_dispatches == 1 && vk_meta_blit_calls == 0);
+            CHECK((last_push_size == 0) == sizes[j].full_2x2);
+         }
+         region = saved;
       }
       destroy_image(dst);
       destroy_image(src);

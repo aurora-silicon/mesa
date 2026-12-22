@@ -4102,9 +4102,15 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
    return true;
 }
 
+#define HK_GEN10_MIP_WG_SIZE 16
+
 struct hk_agx3_gen10_mip_key {
    enum hk_meta_object_key_type key_type;
-   bool odd;
+   enum {
+      HK_GEN10_MIP_EVEN,
+      HK_GEN10_MIP_ODD,
+      HK_GEN10_MIP_FULL_2X2,
+   } mode;
 };
 
 struct hk_agx3_gen10_mip_push {
@@ -4128,7 +4134,8 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "hk-agx3-gen10-mip");
    nir_builder *b = &build;
-   const unsigned wg_dim = 16;
+   const unsigned wg_dim = HK_GEN10_MIP_WG_SIZE;
+   const bool full_2x2 = key->mode == HK_GEN10_MIP_FULL_2X2;
    b->shader->info.workgroup_size[0] = wg_dim;
    b->shader->info.workgroup_size[1] = wg_dim;
 
@@ -4157,13 +4164,18 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
                          hk_nir_compact_bits_8(b, index));
    nir_def *y = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 1), wg_dim),
                          hk_nir_compact_bits_8(b, nir_ushr_imm(b, index, 1)));
-   nir_def *width = gen10_mip_push(b, width);
-   nir_def *height = gen10_mip_push(b, height);
-
-   nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)));
+   nir_def *width = full_2x2 ? NULL : gen10_mip_push(b, width);
+   if (!full_2x2) {
+      nir_def *height = gen10_mip_push(b, height);
+      nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)));
+   }
    {
       nir_def *x0, *y0, *wx, *wy;
-      if (key->odd) {
+      if (full_2x2) {
+         x0 = nir_ishl_imm(b, x, 1);
+         y0 = nir_ishl_imm(b, y, 1);
+         wx = wy = nir_imm_int(b, 128);
+      } else if (key->mode == HK_GEN10_MIP_ODD) {
          nir_def *axis = gen10_mip_push(b, axis);
          nir_def *x_entry = nir_load_global(
             b, 1, 32, nir_iadd(b, axis, nir_u2u64(b, nir_imul_imm(b, x, 4))),
@@ -4213,6 +4225,11 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
 
       nir_def *chans[4];
       for (unsigned c = 0; c < 4; ++c) {
+         if (full_2x2) {
+            chans[c] = hk_nir_mip_unorm8_2x2(b, texels, c);
+            continue;
+         }
+
          nir_def *value = NULL;
          for (unsigned i = 0; i < 4; ++i) {
             nir_def *term =
@@ -4236,7 +4253,8 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
          .format = PIPE_FORMAT_R8G8B8A8_UINT, .src_type = nir_type_uint32);
    }
-   nir_pop_if(b, NULL);
+   if (!full_2x2)
+      nir_pop_if(b, NULL);
 
    return b->shader;
 }
@@ -4325,9 +4343,16 @@ hk_agx3_gen10_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const bool odd = src_width == (uint64_t)width * 2 + 1 ||
                        src_height == (uint64_t)height * 2 + 1;
 
+      /* Every lane has four in-bounds taps of equal weight only for
+       * complete workgroups with both dimensions exactly halved.
+       */
+      const bool full_2x2 = src_width == 2 * width && src_height == 2 * height &&
+                            width % HK_GEN10_MIP_WG_SIZE == 0 &&
+                            height % HK_GEN10_MIP_WG_SIZE == 0;
       const struct hk_agx3_gen10_mip_key key = {
          .key_type = HK_META_OBJECT_KEY_AGX3_GEN10_MIP,
-         .odd = odd,
+         .mode = full_2x2 ? HK_GEN10_MIP_FULL_2X2
+                          : (odd ? HK_GEN10_MIP_ODD : HK_GEN10_MIP_EVEN),
       };
       VkPipelineLayout layout;
       VkPipeline pipeline;
@@ -4440,15 +4465,16 @@ hk_agx3_gen10_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       disp->CmdBindPipeline(handle, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       disp->CmdPushDescriptorSetKHR(handle, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     layout, 0, ARRAY_SIZE(writes), writes);
-      disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                             sizeof(push), &push);
+      if (!full_2x2)
+         disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                sizeof(push), &push);
       hk_meta_reserve_compute_attachment_pair(cmd,
                                               hk_image_base_address(src, 0),
                                               src->planes[0].layout.size_B,
                                               hk_image_base_address(dst, 0),
                                               dst->planes[0].layout.size_B);
-      disp->CmdDispatch(handle, DIV_ROUND_UP(width, 16),
-                        DIV_ROUND_UP(height, 16), 1);
+      disp->CmdDispatch(handle, DIV_ROUND_UP(width, HK_GEN10_MIP_WG_SIZE),
+                        DIV_ROUND_UP(height, HK_GEN10_MIP_WG_SIZE), 1);
 
       if (cmd->current_cs.cs) {
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
