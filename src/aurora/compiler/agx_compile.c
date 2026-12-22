@@ -29423,8 +29423,20 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
    if (agx_spill_ops(&cand->stats) != 0 || agx_effective_scratch_B(cand) != 0)
       return false;
 
-   if (cand->stats.cf_drains > base->stats.cf_drains ||
-       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+   /* Unhoisting a load across a non-loop branch can add one non-loop
+    * control-flow drain while eliminating the hoisted live-range copies and
+    * lifting occupancy with zero spills and zero loop drains. Allow that
+    * single non-loop drain only when both AIR and native instruction counts
+    * strictly shrink and wait carriers do not increase. */
+   const bool allow_one_nonloop_cf_drain =
+      cand->stats.loop_cf_drains == 0 &&
+      cand->stats.cf_drains == base->stats.cf_drains + 1u &&
+      cand->stats.instrs < base->stats.instrs &&
+      cand->stats.native < base->stats.native &&
+      cand->stats.carriers <= base->stats.carriers;
+   if (cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       (cand->stats.cf_drains > base->stats.cf_drains &&
+        !allow_one_nonloop_cf_drain))
       return false;
 
    /* Allow at most 3% instruction overhead (both AIR and native). */
