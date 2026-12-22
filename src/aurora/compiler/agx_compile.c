@@ -17185,11 +17185,13 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on. On AGX3B and AGX3C (including G18G/AGX3D),
-    * keep byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
-    * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs().
+    * for what it was measured on. On AGX3C (including G18G/AGX3D), keep
+    * byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
+    * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs(). Not on AGX3B, where
+    * conversions are slow: keeping them there made a tiled lighting shader 14%
+    * slower on G15G, although it is 28 instructions shorter.
     */
-   const bool keep_u8_bytes = agx3b || m5;
+   const bool keep_u8_bytes = m5;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
