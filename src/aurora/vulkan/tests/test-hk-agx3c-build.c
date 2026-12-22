@@ -8,6 +8,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -51,11 +52,14 @@ static const uint32_t node_spv[] = {
 static const uint32_t node_pairs_spv[] = {
 #include "bvh/hk_agx3c_legacy_leaf_pairs.spv.h"
 };
+static const uint32_t batch_leaf_spv[] = {
+#include "bvh/hk_agx3_batch_build_leaf.spv.h"
+};
 static const uint32_t envelope_spv[] = {
 #include "bvh/hk_agx3c_legacy_envelope.spv.h"
 };
 
-enum { ARENA_BYTES = 64 * 1024 * 1024 };
+enum { ARENA_BYTES = 64 * 1024 * 1024, LEAF_GROUP = 32 };
 enum planner {
    PLAN,
    PLAN_PAIRS,
@@ -75,7 +79,7 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope;
+   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, batch_leaf;
    uint8_t *map;
    uint64_t address;
    size_t used;
@@ -100,7 +104,8 @@ alloc_arena(struct context *ctx, size_t bytes, size_t align, uint64_t *gpu)
 }
 
 static VkPipeline
-make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+make_special_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes,
+                      const VkSpecializationInfo *special)
 {
    const VkShaderModuleCreateInfo mod_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -116,6 +121,7 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
          .module = mod,
          .pName = "main",
+         .pSpecializationInfo = special,
       },
       .layout = ctx->layout,
    };
@@ -124,6 +130,12 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
                                   &pipe));
    vkDestroyShaderModule(ctx->device, mod, NULL);
    return pipe;
+}
+
+static VkPipeline
+make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+{
+   return make_special_pipeline(ctx, spv, bytes, NULL);
 }
 
 static bool
@@ -326,6 +338,15 @@ init(struct context *ctx)
    ctx->plan[PLAN_FUSED_AREA] =
       make_pipeline(ctx, plan_fused_area_spv, sizeof(plan_fused_area_spv));
    ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
+   /* As hk_build_leaves_batched() specializes it, with groups of LEAF_GROUP. */
+   const uint32_t values[] = {LEAF_GROUP, 0x50, 0, 0};
+   const VkSpecializationMapEntry entries[] = {
+      {SUBGROUP_SIZE_ID, 0, 4}, {BVH_BOUNDS_OFFSET_ID, 4, 4},
+      {BUILD_FLAGS_ID, 8, 4}, {ROOT_FLAGS_OFFSET_ID, 12, 4},
+   };
+   ctx->batch_leaf = make_special_pipeline(
+      ctx, batch_leaf_spv, sizeof(batch_leaf_spv),
+      &(VkSpecializationInfo){4, entries, sizeof(values), values});
    if (ctx->can_encode) {
       ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
       ctx->node_pairs =
@@ -340,6 +361,7 @@ fini(struct context *ctx)
    for (unsigned i = 0; i < PLAN_COUNT; ++i)
       vkDestroyPipeline(ctx->device, ctx->plan[i], NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
+   vkDestroyPipeline(ctx->device, ctx->batch_leaf, NULL);
    vkDestroyPipeline(ctx->device, ctx->node, NULL);
    vkDestroyPipeline(ctx->device, ctx->node_pairs, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
@@ -1135,10 +1157,12 @@ check_failures(struct context *ctx, VkGeometryTypeKHR type,
    free_tree(&t);
 }
 
-/* The words of a nonempty image outside its nodes, given 12 for the area sum
- * of its bounds. */
+/* The words of a nonempty image outside its nodes. `inverse` holds the bits of
+ * one over the area sum of its bounds, or 0 for bounds the build refuses: those
+ * leave a header that is never hit and the metadata, but no descriptor. */
 static void
-check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id)
+check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id,
+               struct vk_aabb box, uint32_t inverse)
 {
    enum { END_SLOT = 9, LEAVES = 5, PRIMITIVES = 4, NODES = 3, DEPTH = 2 };
    const bool instances = type == INSTANCES;
@@ -1158,7 +1182,7 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
    memset(image, 0xee, bytes);
    memset(want, 0xee, sizeof(want));
    *status = NONE;
-   bounds->aabb = (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}};
+   bounds->aabb = box;
    const uint32_t opaque_build_word = 0x12345678;
    *job = (struct hk_agx3_envelope_job){
       .bounds = bounds_gpu, .output_bvh = image_gpu, .end_slot = END_SLOT,
@@ -1170,16 +1194,21 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
    uint32_t *h = &want[64 / 4], *d = &want[descriptor / 4];
    const uint32_t image_lo = image_gpu, image_hi = image_gpu >> 32;
    const uint32_t pointer_table = instances ? pointers : tail;
-   const uint32_t header[32] = {
+   uint32_t header[32] = {
       instances ? 0x8300f032 : 0x2300f032, 0x08000000, size, 0,
-      0xbf800000, 0x40000000, 0x40400000, /* -1, 2, 3 */
-      0x3f800000, 0x40800000, 0x40a00000, /* 1, 4, 5 */
+      fui(box.min.x), fui(box.min.y), fui(box.min.z),
+      fui(box.max.x), fui(box.max.y), fui(box.max.z),
       tail, 0, descriptor, 0, descriptor, 0, pointer_table, 0, tail, 0,
       image_lo, image_hi, tail, 0, 1, 0, 0, 0,
       resource_id ? resource_id : 1, 0,
       instances ? 0x41d00000 : opaque_build_word, 0x01000000,
    };
-   const uint32_t inverse = 0x3daaaaab; /* 1 / 12 */
+   if (!inverse) {
+      for (uint32_t i = 4; i < 10; ++i)
+         header[i] = 0x7fc00000; /* NaN bounds */
+      header[24] = 0; /* not ready */
+      header[28] = 0; /* no ID */
+   }
    const uint32_t leaf_type = type == AABBS ? 4 : 2;
    const uint32_t blas[46] = {
       PRIMITIVES, PRIMITIVES, 0, 0, NODES, DEPTH, 1, 0, 1, 0, 0, 0, 0, 0x3f800000,
@@ -1193,9 +1222,10 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
       0x100, 0x10000, 0x10000, 0x00ff0001, 0x02000000, 5, 0x03000002, 1, 0,
       0x3f800000, 0, 0, 0, 0, 0, 0,
    };
-   memcpy(h, header, sizeof(header));
-   memcpy(d, instances ? tlas : blas, sizeof(blas));
    const struct libagx_m5_as_metadata metadata = {4096, 512};
+   memcpy(h, header, sizeof(header));
+   if (inverse)
+      memcpy(d, instances ? tlas : blas, sizeof(blas));
    memcpy(&want[size / 4], &metadata, sizeof(metadata));
 
    const struct hk_m5_envelope_args push = {
@@ -1208,12 +1238,44 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
                       sizeof(push), &push);
    vkCmdDispatch(ctx->cmd, 1, 1, 1);
    submit(ctx);
-   assert(*status == 0);
+   const uint32_t want_status = inverse ? HK_AGX3_LEAF_SUCCESS : HK_AGX3_LEAF_RANGE;
+   if (*status != want_status)
+      fprintf(stderr, "envelope of (%g %g %g)-(%g %g %g): status %u, not %u\n",
+              box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z,
+              *status, want_status);
+   assert(*status == want_status);
    for (uint32_t i = 0; i < bytes / 4; ++i) {
       if (image[i] != want[i])
          fprintf(stderr, "envelope word %u: %08x, not %08x\n", i, image[i], want[i]);
       assert(image[i] == want[i]);
    }
+}
+
+static struct vk_aabb
+cube(float half)
+{
+   return (struct vk_aabb){{-half, -half, -half}, {half, half, half}};
+}
+
+/* Bounds that fit the nodes build, also where their area sum leaves the range
+ * of float32: the sum is clamped to the closest normal value. */
+static void
+check_envelope_range(struct context *ctx, VkGeometryTypeKHR type)
+{
+   const uint32_t largest = 0x00200000; /* 1 / FLT_MAX */
+   const uint32_t smallest = 0x7e800000; /* 1 / FLT_MIN */
+   const struct vk_aabb flat = {{0, -1e20f, -1e20f}, {0, 1e20f, 1e20f}};
+
+   check_envelope(ctx, type, 9, cube(1e18f), 0x01e2dadd);
+   check_envelope(ctx, type, 9, cube(5e18f), 0x00244bfa);
+   check_envelope(ctx, type, 9, cube(1e19f), largest);
+   check_envelope(ctx, type, 9, cube(1e20f), largest);
+   check_envelope(ctx, type, 9, cube(1e38f), largest);
+   check_envelope(ctx, type, 9, flat, largest);
+   check_envelope(ctx, type, 9, cube(1e-20f), smallest);
+   check_envelope(ctx, type, 9, cube(1e-30f), smallest);
+   check_envelope(ctx, type, 9, cube(FLT_MAX / 2), 0); /* from its rounded origin */
+   check_envelope(ctx, type, 9, cube(FLT_MAX), 0);
 }
 
 static float
@@ -2037,6 +2099,166 @@ check_end_to_end_native(struct context *ctx, const char *label,
    free_tree(&t);
 }
 
+/* Bounds of instances of bottom levels with every kind and size of root node.
+ * They must hold what the root's children hold, and only shrink the box around
+ * the transformed bounds of the structure. */
+static void
+check_instance_bounds(struct context *ctx)
+{
+   enum { COUNT = 4096, IMAGE = LIBAGX_M5_AS_IMAGE_ALIGN };
+   struct task { /* hk_leaf_task */
+      struct leaf_args leaf;
+      uint32_t first, count;
+   };
+   static_assert(sizeof(struct task) == 88, "leaf task ABI");
+   ctx->used = 0;
+   uint64_t boxes_gpu, jobs_gpu, images_gpu, status_gpu, state_gpu, ir_gpu,
+      header_gpu, ids_gpu, tasks_gpu, instances_gpu;
+   struct vk_ir_node *boxes = alloc_arena(ctx, COUNT * 8 * sizeof(*boxes), 64, &boxes_gpu);
+   struct hk_agx3_leaf_job *jobs = alloc_arena(ctx, COUNT * sizeof(*jobs), 64, &jobs_gpu);
+   uint8_t *images = alloc_arena(ctx, COUNT * IMAGE, IMAGE, &images_gpu);
+   uint32_t *status = alloc_arena(ctx, COUNT * 4, 64, &status_gpu);
+   struct hk_agx3_plan_state *state =
+      alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+   struct vk_ir_instance_node *ir = alloc_arena(ctx, COUNT * sizeof(*ir), 64, &ir_gpu);
+   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+   uint32_t *ids = alloc_arena(ctx, COUNT * 4, 64, &ids_gpu);
+   struct task *tasks = alloc_arena(ctx, COUNT / LEAF_GROUP * sizeof(*tasks), 64, &tasks_gpu);
+   VkAccelerationStructureInstanceKHR *instances =
+      alloc_arena(ctx, COUNT * sizeof(*instances), 64, &instances_gpu);
+   memset(images, 0xee, COUNT * IMAGE);
+   memset(status, 0xff, COUNT * 4);
+   memset(header, 0, sizeof(*header));
+   *state = (struct hk_agx3_plan_state){.job_count = COUNT};
+
+   for (uint32_t j = 0; j < COUNT; ++j) {
+      jobs[j] = (struct hk_agx3_leaf_job){
+         .intermediate_bvh = boxes_gpu, .output_bvh = images_gpu + j * IMAGE,
+         .child_slot = 3, .child_count = 1 + hash(j) % 8,
+         .node_kind = HK_AGX3_NODE_INNER,
+      };
+      for (uint32_t c = 0; c < 8; ++c) {
+         float lo[3], hi[3];
+         for (unsigned a = 0; a < 3; ++a) {
+            const uint32_t seed = (j * 8 + c) * 6 + a;
+            lo[a] = random_float(seed, 6);
+            /* Some structures are flat. */
+            hi[a] = lo[a] + (a == j % 7 ? 0 : fabsf(random_float(seed + 3, 4)));
+         }
+         memcpy(&boxes[j * 8 + c].aabb.min, lo, sizeof(lo));
+         memcpy(&boxes[j * 8 + c].aabb.max, hi, sizeof(hi));
+         jobs[j].triangle_offsets[c] = (j * 8 + c) * sizeof(*boxes);
+      }
+   }
+   const struct hk_agx3_leaf_args push = {
+      .jobs = jobs_gpu, .status = status_gpu, .job_count = COUNT, .counts = state_gpu,
+   };
+   begin(ctx, ctx->node);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(push), &push);
+   vkCmdDispatch(ctx->cmd, COUNT / HK_AGX3_NODE_JOBS_PER_GROUP, 1, 1);
+   submit(ctx);
+
+   for (uint32_t j = 0; j < COUNT; ++j) {
+      assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+      const uint32_t count = jobs[j].child_count;
+      uint64_t *root = (uint64_t *)(images + j * IMAGE);
+      /* A root that is a leaf differs in the low half of its words only. */
+      const uint32_t leaf_count = count == 8 ? 0x3f : count << 3;
+      if (j % 3)
+         root[7] = (root[7] & ~UINT64_C(0xffff)) |
+                   (j % 3 == 1 ? 0x40c0 | (j % 2) << 8 : 0x18c0) | leaf_count;
+      float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+      for (uint32_t c = 0; c < count; ++c) {
+         const float *box = (const float *)&boxes[j * 8 + c].aabb;
+         for (unsigned a = 0; a < 3; ++a) {
+            lo[a] = fminf(lo[a], box[a]);
+            hi[a] = fmaxf(hi[a], box[a + 3]);
+         }
+      }
+      memcpy(images + j * IMAGE + 0x50, lo, sizeof(lo));
+      memcpy(images + j * IMAGE + 0x5c, hi, sizeof(hi));
+
+      /* Every fourth instance is only moved, the others also rotate. */
+      const float x = j % 4 ? random_float(j * 9 + 1, 2) : 0;
+      const float y = j % 4 ? random_float(j * 9 + 2, 2) : 0;
+      const float scale = 0.5f + fabsf(random_float(j * 9 + 3, 1));
+      const float cx = cosf(x), sx = sinf(x), cy = cosf(y), sy = sinf(y);
+      instances[j] = (VkAccelerationStructureInstanceKHR){
+         .transform = {{
+            {scale * cy, scale * sy * sx, scale * sy * cx, random_float(j * 9 + 4, 13)},
+            {0, scale * cx, scale * -sx, random_float(j * 9 + 5, 13)},
+            {scale * -sy, scale * cy * sx, scale * cy * cx, random_float(j * 9 + 6, 8)},
+         }},
+         .instanceCustomIndex = j, .mask = 0xff,
+         /* A reference is only 256-byte aligned. */
+         .accelerationStructureReference = images_gpu + j * IMAGE - (j % 4) * 256,
+      };
+   }
+   /* The first image has nothing before it to refer to. */
+   instances[0].accelerationStructureReference = images_gpu;
+   for (uint32_t i = 0; i < 3; ++i) {
+      header->min_bounds[i] = INT32_MAX;
+      header->max_bounds[i] = INT32_MIN;
+   }
+   for (uint32_t t = 0; t < COUNT / LEAF_GROUP; ++t)
+      tasks[t] = (struct task){
+         .leaf = {
+            .bvh = ir_gpu, .header = header_gpu, .ids = ids_gpu,
+            .geom_data = {.data = instances_gpu, .geometry_type = INSTANCES,
+                          .stride = sizeof(*instances)},
+         },
+         .first = t * LEAF_GROUP, .count = LEAF_GROUP,
+      };
+   begin(ctx, ctx->batch_leaf);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(tasks_gpu), &tasks_gpu);
+   vkCmdDispatch(ctx->cmd, COUNT / LEAF_GROUP, 1, 1);
+   submit(ctx);
+
+   assert(header->active_leaf_count == COUNT);
+   double fine_area = 0, coarse_area = 0;
+   for (uint32_t j = 0; j < COUNT; ++j) {
+      const float *got = (const float *)&ir[j].base.aabb;
+      const float *object = (const float *)(images + j * IMAGE + 0x50);
+      double fine[2], coarse[2], size[3], coarse_size[3];
+      assert(ids[j] == (j * sizeof(*ir) | vk_ir_node_instance));
+      for (unsigned a = 0; a < 3; ++a) {
+         const float *m = instances[j].transform.matrix[a];
+         fine[0] = coarse[0] = INFINITY;
+         fine[1] = coarse[1] = -INFINITY;
+         for (uint32_t c = 0; c <= jobs[j].child_count; ++c) {
+            const bool whole = c == jobs[j].child_count;
+            const float *box = whole ? object : (const float *)&boxes[j * 8 + c].aabb;
+            for (unsigned corner = 0; corner < 8; ++corner) {
+               double v = m[3];
+               for (unsigned k = 0; k < 3; ++k)
+                  v += (double)m[k] * box[k + 3 * (corner >> k & 1)];
+               double *out = whole ? coarse : fine;
+               out[0] = fmin(out[0], v);
+               out[1] = fmax(out[1], v);
+            }
+         }
+         /* The rounding of the coarse box, which also clips the fine one. */
+         const double error = 0x1p-22 * (fabs(coarse[0]) + fabs(coarse[1]) + 256);
+         assert(got[a] <= fine[0] + error && got[a + 3] >= fine[1] - error);
+         assert(got[a] >= coarse[0] - error && got[a + 3] <= coarse[1] + error);
+         if (j % 4 == 0)
+            assert(got[a] <= coarse[0] + error && got[a + 3] >= coarse[1] - error);
+         size[a] = got[a + 3] - got[a];
+         coarse_size[a] = coarse[1] - coarse[0];
+      }
+      if (j % 4) {
+         fine_area += size[0] * (size[1] + size[2]) + size[1] * size[2];
+         coarse_area += coarse_size[0] * (coarse_size[1] + coarse_size[2]) +
+                        coarse_size[1] * coarse_size[2];
+      }
+   }
+   printf("instance bounds: %.1f%% of the area around the rotated bounds\n",
+          100 * fine_area / coarse_area);
+   assert(fine_area < 0.9 * coarse_area);
+}
+
 int
 main(void)
 {
@@ -2099,10 +2321,13 @@ main(void)
       }
    }
 
-   check_envelope(&ctx, TRIANGLES, 0);
-   check_envelope(&ctx, TRIANGLES, 9);
-   check_envelope(&ctx, AABBS, 9);
-   check_envelope(&ctx, INSTANCES, 9);
+   const struct vk_aabb box = {{-1, 2, 3}, {1, 4, 5}}; /* area sum 12 */
+   check_envelope(&ctx, TRIANGLES, 0, box, 0x3daaaaab);
+   check_envelope(&ctx, TRIANGLES, 9, box, 0x3daaaaab);
+   check_envelope(&ctx, AABBS, 9, box, 0x3daaaaab);
+   check_envelope(&ctx, INSTANCES, 9, box, 0x3daaaaab);
+   check_envelope_range(&ctx, TRIANGLES);
+   check_envelope_range(&ctx, INSTANCES);
    if (ctx.can_encode) {
       check_root_bounds(&ctx);
       check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0, 2000);
@@ -2110,6 +2335,7 @@ main(void)
       check_end_to_end_native(&ctx, "BLAS 1k pairs", TRIANGLES, PLAN_PAIRS,
                               0, 1024);
       check_end_to_end_native(&ctx, "BLAS 512 AABBs", AABBS, PLAN, 0, 512);
+      check_instance_bounds(&ctx);
    } else {
       printf("Skipping node encoding: no subgroup of eight lanes with "
              "clustered and shuffle operations\n");

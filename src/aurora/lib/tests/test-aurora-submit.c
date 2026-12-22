@@ -9,8 +9,8 @@
  * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES, of
  * fragment and compute lists into DRM_AURORA_SUB_ATTACHMENTS, of ray-query
  * state into DRM_AURORA_SUB_RAY_QUERY, and of the
- * render and compute flags, compute render barriers, helper program refusal
- * and GPU cache attributes.
+ * render and compute flags, compute render barriers, helper program refusal,
+ * GPU cache attributes and the zeroes mapped behind a BO.
  */
 
 #include <assert.h>
@@ -885,6 +885,7 @@ test_flags_and_features(void)
    uint8_t ring_buf[TEST_RING_BYTES];
    struct mock_kick_ctx m;
    setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
 
    uint8_t cmdbuf[2 * sizeof(struct drm_asahi_cmd_header) +
                   sizeof(struct drm_asahi_cmd_render) +
@@ -1038,13 +1039,12 @@ test_flags_and_features(void)
    m.info.sched_tier = 0;
    m.info.max_mesh_workgroups = 0;
 
-   /* HAL200 asks for whole-attachment renders only from a kernel with exact
-    * render prefixes and attachment lists (two render pairs), to narrow
-    * prefixes; Classic never does. */
-   const uint64_t two_pairs = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
-                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   /* Classic and HAL200 ask for whole-attachment renders only from a kernel
+    * with exact render prefixes and attachment lists, to narrow prefixes. */
+   const uint64_t narrows = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                            DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    const uint64_t pair_feats[] = {0, DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
-                                  DRM_AURORA_FEAT_RENDER_ATTACHMENTS, two_pairs};
+                                  DRM_AURORA_FEAT_RENDER_ATTACHMENTS, narrows};
    for (unsigned h = 0; h < 2; h++) {
       for (unsigned i = 0; i < ARRAY_SIZE(pair_feats); i++) {
          m.info.size = sizeof(m.info);
@@ -1056,10 +1056,10 @@ test_flags_and_features(void)
                 sizeof(params));
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
-                (h && pair_feats[i] == two_pairs));
+                (pair_feats[i] == narrows));
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
-                (h && pair_feats[i] == two_pairs));
+                (pair_feats[i] == narrows));
          assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
       }
    }
@@ -2602,6 +2602,142 @@ test_bind_cached_default(void)
    check_bind_cached(NULL, "0", false);
 }
 
+struct mock_gem {
+   unsigned creates, closes;
+   struct drm_aurora_gem_create create;
+   unsigned binds, bind_count;
+   struct drm_aurora_vm_bind_op bind_ops[2];
+   bool fail_bind;
+};
+
+static struct mock_gem gem;
+
+static int
+mock_gem_ioctl(int fd, unsigned long req, void *arg, void *user)
+{
+   (void)fd;
+   (void)user;
+   if (req == DRM_IOCTL_AURORA_GEM_CREATE) {
+      struct drm_aurora_gem_create *create = arg;
+      create->handle = 9;
+      gem.create = *create;
+      gem.creates++;
+      return 0;
+   }
+
+   assert(req == DRM_IOCTL_AURORA_VM_BIND);
+   const struct drm_aurora_vm_bind *b = arg;
+   assert(b->num_ops <= ARRAY_SIZE(gem.bind_ops));
+   gem.binds++;
+   gem.bind_count = b->num_ops;
+   memcpy(gem.bind_ops, (const void *)(uintptr_t)b->ops_ptr,
+          b->num_ops * sizeof(gem.bind_ops[0]));
+   if (gem.fail_bind) {
+      errno = ENOMEM;
+      return -1;
+   }
+   return 0;
+}
+
+static void
+mock_gem_close(struct agx_device *dev, uint32_t handle)
+{
+   (void)dev;
+   assert(handle == 9);
+   gem.closes++;
+}
+
+/* Without soft faults, a load may run up to 15 bytes past the end of a BO
+ * (agx_va::guard_bound), so the BO needs zeroes mapped behind it.
+ * DRM_AURORA_GEM_BIND_ON_CREATE maps only the BO. */
+static void
+test_bo_zero_guard(void)
+{
+   const uint64_t size = 2 * AIL_PAGESIZE;
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring, &m);
+   dev.aurora_v2->ioctl_fn = mock_gem_ioctl;
+   dev.ops = agx_aurora_v2_ops;
+   dev.ops.bo_free = mock_gem_close;
+   dev.vm_id = 3;
+   dev.guard_size = AIL_PAGESIZE;
+   dev.sparse_ro_offset = UINT64_C(1) << 36;
+   util_sparse_array_init(&dev.bo_map, sizeof(struct agx_bo), 64);
+   simple_mtx_init(&dev.bo_map_lock, mtx_plain);
+   simple_mtx_init(&dev.vma_lock, mtx_plain);
+   simple_mtx_init(&dev.usc_vma_lock, mtx_plain);
+   util_vma_heap_init(&dev.main_heap, UINT64_C(0x2000000000),
+                      UINT64_C(1) << 36);
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x10000000000),
+                      UINT64_C(1) << 32);
+   const uint64_t free_B = dev.main_heap.free_size;
+   struct agx_bo zero = {
+      .dev = &dev, .size = AIL_PAGESIZE, .handle = 5, .uapi_handle = 5,
+   };
+   dev.zero_bo = &zero;
+
+   gem = (struct mock_gem){0};
+   struct agx_bo *bo = dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, 0, NULL);
+   assert(bo && gem.creates == 1);
+   assert(gem.create.flags & DRM_AURORA_GEM_BIND_ON_CREATE);
+   assert(gem.create.bind_va == bo->va->addr && gem.create.size == size);
+   assert(gem.binds == 1 && gem.bind_count == 1);
+   assert(gem.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
+   assert(gem.bind_ops[0].handle == zero.uapi_handle);
+   assert(gem.bind_ops[0].va == bo->va->addr + size);
+   assert(gem.bind_ops[0].size == dev.guard_size);
+   assert(gem.bind_ops[0].bo_offset == 0);
+   assert(!(gem.bind_ops[0].prot & DRM_AURORA_VM_PROT_WRITE));
+   assert(bo->va->guard_bound);
+
+   /* Freeing the BO unmaps the zeroes with it. */
+   const uint64_t addr = bo->va->addr;
+   agx_bo_free(&dev, bo);
+   assert(gem.binds == 2 && gem.bind_count == 1 && gem.closes == 1);
+   assert(gem.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_UNMAP);
+   assert(gem.bind_ops[0].va == addr);
+   assert(gem.bind_ops[0].size == size + dev.guard_size);
+   assert(dev.main_heap.free_size == free_B);
+
+   /* A BO that cannot get them is not handed out. */
+   gem = (struct mock_gem){.fail_bind = true};
+   assert(!dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, 0, NULL));
+   assert(gem.creates == 1 && gem.closes == 1);
+
+   /* Unless the VM has already failed, which refuses every bind. */
+   struct drm_aurora_vm_status_page status = {.error = -EIO};
+   dev.aurora_v2->vm_status = &status;
+   dev.aurora_v2->vm_status_vm_id = dev.vm_id;
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_VM_STATUS_ERROR;
+   gem = (struct mock_gem){.fail_bind = true};
+   bo = dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, 0, NULL);
+   assert(bo && !bo->va->guard_bound && gem.closes == 0);
+   gem.fail_bind = false;
+   agx_bo_free(&dev, bo);
+   dev.aurora_v2->vm_status = NULL;
+
+   /* Shader memory has no loads that need them, and with soft faults no
+    * memory does. */
+   gem = (struct mock_gem){0};
+   bo = dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, AGX_BO_LOW_VA, NULL);
+   assert(bo && gem.binds == 0);
+   agx_bo_free(&dev, bo);
+   dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   gem = (struct mock_gem){0};
+   bo = dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, 0, NULL);
+   assert(bo && gem.binds == 0);
+   agx_bo_free(&dev, bo);
+
+   dev.zero_bo = NULL;
+   util_vma_heap_finish(&dev.usc_heap);
+   util_vma_heap_finish(&dev.main_heap);
+   util_sparse_array_finish(&dev.bo_map);
+   teardown_device_and_queue(&dev);
+}
+
 static void
 test_kick_no_query_access_flag(void)
 {
@@ -2891,15 +3027,22 @@ test_other_pair_render_prior(void)
       {SPLIT_LEGACY, 1, 1},
    };
 
-   /* HAL200 (two render pairs) narrows as HAL300 does, but the packet
-    * keeps the whole-attachment flag to HAL300's command set, which HAL200
-    * silicon runs too on 27.2. */
-   for (unsigned c = 0; c < 3 * ARRAY_SIZE(cases); ++c) {
+   /* HAL200 (two render pairs) and Classic narrow as HAL300 does, but the
+    * packet keeps the whole-attachment and shader-write flags to HAL300's
+    * command set, which HAL200 silicon runs too on 27.2. */
+   static const struct {
+      uint32_t hal, tier;
+   } devs[] = {
+      {300, DRM_AURORA_TIER_SKSM_HAL200},
+      {200, DRM_AURORA_TIER_SKSM_HAL200},
+      {200, DRM_AURORA_TIER_SKSM_HAL300},
+      {200, DRM_AURORA_TIER_CLASSIC},
+      {100, DRM_AURORA_TIER_CLASSIC},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(devs) * ARRAY_SIZE(cases); ++c) {
       const unsigned i = c % ARRAY_SIZE(cases);
-      const uint32_t hal = c < ARRAY_SIZE(cases) ? 300 : 200;
-      const uint32_t tier = c < 2 * ARRAY_SIZE(cases)
-                               ? DRM_AURORA_TIER_SKSM_HAL200
-                               : DRM_AURORA_TIER_SKSM_HAL300;
+      const uint32_t hal = devs[c / ARRAY_SIZE(cases)].hal;
+      const uint32_t tier = devs[c / ARRAY_SIZE(cases)].tier;
       const bool m5_commands = hal == 300 || tier == DRM_AURORA_TIER_SKSM_HAL300;
       const unsigned mode = cases[i].mode;
       struct agx_device dev;
@@ -3716,6 +3859,7 @@ test_g18_hal400_features(void)
       bool expect_base;
       bool expect_wide_tile;
    } cases[] = {
+      {200, 65536, false, false},
       {300, 65536, false, false},
       {300, 131072, false, false},
       {400, 65536, true, false},
@@ -3738,14 +3882,16 @@ test_g18_hal400_features(void)
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       const uint64_t base_bits = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
-                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE |
-                                 DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
       const uint64_t wide_bits = DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
                                  DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
       assert((params.features & base_bits) ==
              (cases[i].expect_base ? base_bits : 0));
       assert((params.features & wide_bits) ==
              (cases[i].expect_wide_tile ? wide_bits : 0));
+      /* No feat_compat bit is set: HAL300 and later take ZLS bit 0 anyway. */
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ==
+             (cases[i].hal_gen >= 300));
       teardown_device_and_queue(&dev);
    }
 }
@@ -3983,6 +4129,7 @@ main(void)
    test_ray_query_resources();
    test_render_prior();
    test_bind_cached_default();
+   test_bo_zero_guard();
    test_other_pair_render_prior();
    test_other_pair_render_prior_multispan();
    test_split_ta_render_prior();

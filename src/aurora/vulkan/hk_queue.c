@@ -5523,6 +5523,21 @@ hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
    return ret != -ETIME;
 }
 
+/* The G18 resources a recorded compute stream submits with, or NULL for the
+ * plain command: those its launches merged, or for a stream that holds only
+ * flushes or timestamps those of a command without a launch. */
+static const struct drm_asahi_g18_compute_resources *
+hk_queue_stream_g18_resources(const struct agx_device *dev,
+                              const struct hk_cs *cs)
+{
+   if (cs->g18_compute_resources.version)
+      return &cs->g18_compute_resources;
+
+   return !cs->stats.cmds && hk_queue_g18_describes_no_launch(dev)
+             ? &hk_queue_no_launch_g18_resources
+             : NULL;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -5634,12 +5649,14 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (dcs->g18_compute_resources.version &&
+   const struct drm_asahi_g18_compute_resources *g18_resources =
+      hk_queue_stream_g18_resources(&dev->dev, dcs);
+   if (g18_resources &&
        hk_drm_compute_command_g18_pack_priors(
           dev->dev.params.features, &cmd.legacy,
           queue->sync.exact_prior ? cmd.prior_vdm : 0,
           queue->sync.exact_prior ? cmd.prior_cdm : 0,
-          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
+          g18_resources, &g18, &g18_header.size)) {
       util_dynarray_append(payload, g18_header);
       util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
       (*nr_cdm)++;
@@ -7261,17 +7278,10 @@ check_ts_aliases:
       recorded_sq_count[HK_SYNC_CDM] > stripped_total
          ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
          : 0;
-   const bool empty_cdm_coalesce = dev->empty_cdm_coalesce_enabled;
-   const uint64_t min_absorb_cdm = dev->lead_ts_detach_enabled ? 1u : 2u;
    bool can_absorb_bare_cdm =
-      queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
-      (empty_cdm_coalesce
-          ? (remaining_streams >= 2 && remaining_cdm >= min_absorb_cdm &&
-             post_strip_command_count <= max_commands_per_submit(dev))
-          : (!stripped_total &&
-             recorded_sq_count[HK_SYNC_CDM] >= min_absorb_cdm &&
-             resolved_count >= 2 &&
-             command_count <= max_commands_per_submit(dev)));
+      queue->sync.exact_prior && !queue->sync.serialize &&
+      !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
+      post_strip_command_count <= max_commands_per_submit(dev);
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
         !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
@@ -7670,8 +7680,9 @@ check_ts_aliases:
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -7727,9 +7738,7 @@ check_ts_aliases:
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    struct hk_sync_cdm_pre_state pre_cdm;
-   const bool capture_pre_cdm =
-      resolve && can_absorb_bare_cdm && dev->lead_ts_detach_enabled;
-   if (capture_pre_cdm)
+   if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
@@ -7758,24 +7767,20 @@ check_ts_aliases:
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
       const struct hk_sync_absorb_opts absorb_opts = {
-         .allow_vdm_absorb = dev->lead_ts_detach_enabled,
+         .allow_vdm_absorb = true,
          .render_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0,
          .compute_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
-         .allow_aliased_carriers =
-            empty_cdm_coalesce && host_ts_alias_count > 0 && host_job != NULL,
+         .allow_aliased_carriers = host_ts_alias_count > 0 && host_job != NULL,
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
-         .redirect_stamps = empty_cdm_coalesce,
-         .skip_mask =
-            (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
-         .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
+         .redirect_stamps = true,
+         .skip_mask = stripped_total ? combined_strip_mask : NULL,
+         .pre_cdm = &pre_cdm,
       };
       absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
          &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
@@ -7789,10 +7794,8 @@ check_ts_aliases:
          emitted_command_count -= absorbed_cdm;
          if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
-            if (empty_cdm_coalesce) {
-               hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
-                                     absorbed_cdm);
-            }
+            hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
+                                  absorbed_cdm);
          }
       }
    }
@@ -8229,12 +8232,14 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (cs->g18_compute_resources.version &&
+            const struct drm_asahi_g18_compute_resources *g18_resources =
+               hk_queue_stream_g18_resources(&dev->dev, cs);
+            if (g18_resources &&
                 hk_drm_compute_command_g18_pack_priors(
                    dev->dev.params.features, &cmd.legacy,
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
-                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
+                   g18_resources, &g18, &g18_header.size)) {
                if (cs->m5_native_rq && dev->m5_rt.enabled)
                   hk_m5_rt_fill_compute(dev, &g18.base);
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
@@ -8715,8 +8720,9 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -14504,14 +14510,12 @@ hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 }
 
 static bool
-hk_render_pack_force_overflow_lead(const struct hk_device *dev,
-                                   const struct hk_queue *queue,
+hk_render_pack_force_overflow_lead(const struct hk_queue *queue,
                                    const struct hk_cs *cs,
                                    bool overflow_stamps_ok)
 {
-   return dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-          !queue->sync.serialize && queue->sync.exact_prior &&
-          cs->sync.lead_ts_defer &&
+   return overflow_stamps_ok && !queue->sync.serialize &&
+          queue->sync.exact_prior && cs->sync.lead_ts_defer &&
           cs->stats.cmds >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
 }
 
@@ -14863,7 +14867,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             if (bs->timestamp.vtx_end.handle) {
                const bool force_overflow_lead =
-                  hk_render_pack_force_overflow_lead(dev, queue, bs,
+                  hk_render_pack_force_overflow_lead(queue, bs,
                                                      overflow_stamps_ok);
                if (force_overflow_lead) {
                   extra_stamps++;
@@ -14961,11 +14965,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
       if (run.real_count >= 2) {
          run.detach_lead_ts =
-            dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-            !queue->sync.serialize && queue->sync.exact_prior &&
-            !run.first_multi && first->sync.lead_ts_defer &&
-            first->timestamp.vtx_end.handle && !first->oq_stamp[1].handle &&
-            !first->timestamp.start.handle &&
+            overflow_stamps_ok && !queue->sync.serialize &&
+            queue->sync.exact_prior && !run.first_multi &&
+            first->sync.lead_ts_defer && first->timestamp.vtx_end.handle &&
+            !first->oq_stamp[1].handle && !first->timestamp.start.handle &&
             total_draws >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
          run.pre_cap = (uint8_t)run_pre;
          run.post_cap = (uint8_t)run_post;
@@ -15447,12 +15450,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             drop_lead_ts = true;
          } else if (item->timestamp.vtx_end.handle) {
             force_overflow_lead =
-               added > 0 && hk_render_pack_force_overflow_lead(
-                               dev, queue, item,
-                               hk_render_pack_overflow_stamps_ok(dev));
+               added > 0 &&
+               hk_render_pack_force_overflow_lead(
+                  queue, item, hk_render_pack_overflow_stamps_ok(dev));
             if ((force_overflow_lead || pre_vtx_end.handle || detached_lead ||
                  pre_end.handle || n_stamps) &&
-                dev->lead_ts_detach_enabled && item->sync.lead_ts_defer)
+                item->sync.lead_ts_defer)
                drop_lead_ts = true;
          }
          ok = hk_render_pack_add_ex(&p->cmd, &p->cs, source, item, added == 0,
@@ -15859,11 +15862,11 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,
                          struct vk_queue_submit *effective)
 {
-   if (!dev || !queue || !submit || !effective || !submit->command_buffer_count ||
-       !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
+   if (!dev || !queue || !submit || !effective ||
+       !submit->command_buffer_count || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
-       queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
-       !hk_queue_ts_carrier_allowed(&dev->dev) ||
+       queue->sync.serialize || !queue->sync.exact_prior ||
+       dev->dev.is_virtio || !hk_queue_ts_carrier_allowed(&dev->dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
 
@@ -15942,7 +15945,7 @@ struct hk_pack_cache_entry {
    uint64_t hash;
    uint64_t lru_tick;
    uint32_t n;
-   uint16_t render_kinds;
+   uint32_t render_state;
    bool atomics;
    bool has_atomics;
    bool alias_scope;
@@ -15970,13 +15973,22 @@ struct hk_pack_cache {
    unsigned scratch_cap;
 };
 
+/* What the planner takes from the queue (hk_pack_describe_submit()). */
+static uint32_t
+hk_pack_cache_render_state(const struct hk_sync_queue *sync)
+{
+   static_assert(HK_SYNC_NUM_KINDS <= 16, "two kind masks in one word");
+   return hk_sync_queue_kinds(sync, HK_SYNC_VDM) |
+          (uint32_t)hk_sync_queue_carried(sync, HK_SYNC_VDM) << 16;
+}
+
 static uint64_t
-hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
+hk_pack_cache_hash(uint32_t n, uint32_t render_state, bool atomics,
                    bool alias_scope, bool sparse_used, bool frame_anatomy,
                    struct vk_command_buffer *const *cmds, uint64_t *gens_out)
 {
    uint64_t h = 0xcbf29ce484222325ull;
-   const uint64_t meta = ((uint64_t)n << 24) | ((uint64_t)render_kinds << 8) |
+   const uint64_t meta = ((uint64_t)n << 40) | ((uint64_t)render_state << 8) |
                          ((uint64_t)sparse_used << 3) |
                          ((uint64_t)atomics << 2) |
                          ((uint64_t)alias_scope << 1) |
@@ -16040,7 +16052,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
-                     uint16_t render_kinds, bool atomics, bool alias_scope,
+                     uint32_t render_state, bool atomics, bool alias_scope,
                      bool sparse_used, bool frame_anatomy,
                      struct vk_command_buffer *const *cmds,
                      const uint64_t *gens)
@@ -16051,7 +16063,7 @@ hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       struct hk_pack_cache_entry *e = &cache->entries[i];
       if (!e->valid || e->hash != hash || e->n != n ||
-          e->render_kinds != render_kinds || e->atomics != atomics ||
+          e->render_state != render_state || e->atomics != atomics ||
           e->alias_scope != alias_scope || e->sparse_used != sparse_used ||
           e->frame_anatomy != frame_anatomy)
          continue;
@@ -16080,7 +16092,7 @@ hk_pack_clone_dynarray(struct util_dynarray *dst,
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
-                    uint64_t hash, uint32_t n, uint16_t render_kinds,
+                    uint64_t hash, uint32_t n, uint32_t render_state,
                     bool atomics, bool alias_scope, bool sparse_used,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
@@ -16202,7 +16214,7 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
    e->hash = hash;
    e->lru_tick = ++cache->tick;
    e->n = n;
-   e->render_kinds = render_kinds;
+   e->render_state = render_state;
    e->atomics = atomics;
    e->has_atomics = runs->has_atomics;
    e->alias_scope = alias_scope;
@@ -16271,7 +16283,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
-   const uint16_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
+   const uint32_t render_state = hk_pack_cache_render_state(&queue->sync);
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, &done_cache, submit);
    const bool alias_scope = hk_cdm_alias_scope(dev);
@@ -16284,11 +16296,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    if (submit == original && !submit->is_protected &&
        n <= HK_PACK_CACHE_MAX_CMDS) {
       cache_hash =
-         hk_pack_cache_hash(n, render_kinds, atomics, alias_scope, sparse_used,
+         hk_pack_cache_hash(n, render_state, atomics, alias_scope, sparse_used,
                             frame_anatomy, submit->command_buffers, stack_gens);
       if (cache_hash) {
          cached_entry = hk_pack_cache_lookup(
-            queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens);
       }
    }
@@ -16306,7 +16318,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
           (uint64_t)runs.bo_total + runs.ioto_total + runs.root_total <=
              HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
          cached_entry = hk_pack_cache_store(
-            dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            dev, queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
             &runs);
          if (cached_entry)

@@ -3357,6 +3357,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
 
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(dev),
+      .graphics_kernel = nir->info.stage == MESA_SHADER_COMPUTE &&
+                         stage != MESA_SHADER_COMPUTE,
       .has_scratch = !secondary,
       /* Static TPS addresses on M5 CDM are 15-bit halfword offsets (64 KiB),
        * admitted when the kernel sizes primary scratch from
@@ -3826,10 +3828,15 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
  * group them as flat even under GL_SMOOTH) -- forget the stale link-time
  * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
  * of baking mismatched UVS offsets into the producer.
+ *
+ * Clip and cull distances are absent from it too when the fragment shader does
+ * not read them, and it never has them flat (inputs_flat_shaded).
  */
 static void
 agx_forget_shade_model_qualifiers(nir_shader *nir)
 {
+   agx_nir_link_unread_distances(nir, 0);
+
    const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
    const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
 
@@ -5891,6 +5898,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   nir_var_shader_in | nir_var_shader_out,
                   ~(so->info.inputs_flat_shaded | texcoord), false);
       }
+
+      /* A vertex stage linked with this shader does not know whether it reads
+       * a distance flat or not at all, and GLSL has no flat ones. Both sides
+       * count them as smooth (agx_forget_shade_model_qualifiers()). */
+      so->info.inputs_flat_shaded &= ~AGX_DISTANCE_SLOTS;
    } else if (nir->info.stage == MESA_SHADER_VERTEX ||
               nir->info.stage == MESA_SHADER_TESS_EVAL) {
       so->info.has_edgeflags = nir->info.outputs_written & VARYING_BIT_EDGE;
@@ -12208,7 +12220,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
     * flush everywhere, as the precompiled meta kernels' AGX_BARRIER_ALL and
     * every Borealis launch do. */
    const uint8_t barrier_flags =
-      agx_chip_cdm_wide_visibility(dev->chip) ||
+      agx_chip_native_g15(dev->chip) ||
             batch->ctx->compute_blitter.active
          ? 0x5
          : 0;

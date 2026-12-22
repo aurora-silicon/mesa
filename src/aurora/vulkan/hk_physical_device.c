@@ -2152,10 +2152,6 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
-      /* Worker count changes scheduling only, including serial replay. */
-      if (name_len == strlen("HK_RT_COMPILE_THREADS") &&
-          !strncmp(*e, "HK_RT_COMPILE_THREADS", name_len))
-         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
@@ -2478,6 +2474,13 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
                      pdev->vk.properties.pipelineCacheUUID, &disk_cache_id);
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+
+   /* The application is known to create a biased sampler, but only after its
+    * pipelines. Compile them biased the first time. */
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_lod_bias)
+      __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
+                        __ATOMIC_RELEASE);
 
 #ifdef ENABLE_SHADER_CACHE
    char renderer[10];

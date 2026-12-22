@@ -139,7 +139,6 @@ init_test_dev(struct hk_device *dev, enum agx_chip chip)
    simple_mtx_init(&dev->bg_eot.lock, mtx_plain);
    dev->dev.shader_base = UINT64_C(0x10000000000);
    dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
    dev->ts_alias_pack_enabled =
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
@@ -260,6 +259,7 @@ test_chip_capability_matrix(void)
    CHECK(hk_cdm_host_flush_needed(&g18));
    g18.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
    CHECK(!hk_queue_ts_carrier_allowed(&g18.dev));
+   CHECK(hk_queue_g18_describes_no_launch(&g18.dev));
    CHECK(!hk_queue_ts_alias_pack_supported(&g18.dev, true));
    CHECK(!hk_render_pack_overflow_stamps_ok(&g18));
    CHECK(hk_cdm_host_flush_needed(&g18));
@@ -267,6 +267,7 @@ test_chip_capability_matrix(void)
    /* Same advertised features, different submission contract. */
    struct agx_aurora_v2_state aurora = {0};
    g18.dev.aurora_v2 = &aurora;
+   CHECK(!hk_queue_g18_describes_no_launch(&g18.dev));
    CHECK(hk_queue_ts_carrier_allowed(&g18.dev));
    CHECK(hk_queue_ts_alias_pack_supported(&g18.dev, true));
    CHECK(hk_render_pack_overflow_stamps_ok(&g18));

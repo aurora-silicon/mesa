@@ -65,7 +65,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nosched",   AGX_DBG_NOSCHED,   "Do not schedule the shader"},
    {"spill",     AGX_DBG_SPILL,     "Spill (almost) everything"},
    {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
-   {"latecov",   AGX_DBG_LATECOV,   "Keep G17P coverage updates at the end of the fragment"},
    {"refuse",    AGX_DBG_REFUSE,    "Name refused instructions, without dumping shaders"},
    {"nocmatk",   AGX_DBG_NOCMATK,   "Keep K in order in 16x16 cooperative matrix A and B operands"},
    DEBUG_NAMED_VALUE_END
@@ -5968,6 +5967,77 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
    return agx_null();
 }
 
+/* The integer forms below need masks and moves of their own. Vertex and fragment
+ * shaders gained no time from them, and some lost threads to the registers. */
+static bool
+agx_m5_integer_signs(const agx_context *ctx)
+{
+   return !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+          ctx->stage != MESA_SHADER_VERTEX &&
+          ctx->stage != MESA_SHADER_FRAGMENT;
+}
+
+/* |x|, -x or -|x| as a move. FADD, FMUL and FFMA share one pipe on M5 while
+ * bitwise operations issue beside it, so do not spend an addition of -0.0 on a
+ * change of the sign bit. Adding the sign bit as an integer flips it, and unlike
+ * an exclusive or that reads its constant from a uniform. Clearing or setting it
+ * needs a mask in a register.
+ *
+ * FADD also flushes a denormal, so keep it where the shader asks for that.
+ */
+static void
+agx_m5_sign_move_to(agx_builder *b, agx_index dst, agx_index src)
+{
+   assert(src.abs || src.neg);
+
+   if (!agx_m5_integer_signs(b->shader) ||
+       (b->shader->nir &&
+        nir_is_denorm_flush_to_zero(
+           b->shader->nir->info.float_controls_execution_mode, 32)) ||
+       src.type != AGX_INDEX_NORMAL || src.memory ||
+       src.size != AGX_SIZE_32 || dst.size != AGX_SIZE_32) {
+      agx_fmov_to(b, dst, src);
+      return;
+   }
+
+   const bool absolute = src.abs, negate = src.neg;
+   src.abs = src.neg = false;
+
+   if (!absolute) {
+      agx_iadd_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)), 0);
+   } else if (negate) {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)),
+                   0xe /* OR */);
+   } else {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x7fffffff)),
+                   0x8 /* AND */);
+   }
+}
+
+/* Moves that only change the sign and that no user could absorb. */
+void
+agx_lower_m5_sign_moves(agx_context *ctx)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_m5_integer_signs(ctx))
+      return;
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_FADD || !agx_is_equiv(I->src[1], agx_negzero()) ||
+          I->saturate || I->round_toward_zero || I->nr_dests != 1 ||
+          I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+          I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+          !(I->src[0].abs || I->src[0].neg) ||
+          I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+          I->src[0].size != AGX_SIZE_32)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_m5_sign_move_to(&b, I->dest[0], I->src[0]);
+      agx_remove_instruction(I);
+   }
+}
+
 /* A fragment shader that reads a varying array at a run-time index computes
  * its coefficient index as dest16 = imm + (index << 2), because the ITERPROJ
  * coefficient operand is sixteen bits wide. AGX3B's shifted add writes a
@@ -6056,7 +6126,7 @@ agx_lower_m5_alu_operands(agx_context *ctx)
             if (agx_is_null(plain)) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
                plain = agx_temp(ctx, src.size);
-               agx_fmov_to(&b, plain, src);
+               agx_m5_sign_move_to(&b, plain, src);
                util_dynarray_append(
                   &comparands,
                   ((struct agx_m5_comparand){.source = src, .plain = plain}));
@@ -12776,15 +12846,18 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    struct agx_cycle_estimate cycles = agx_estimate_cycles(ctx);
    uint32_t old_preamble_inst = stats->preamble_inst;
 
+   /* The count the shader is launched with. ctx->max_reg is the last index. */
+   const unsigned nr_gprs = ctx->out->nr_gprs;
+
    *stats = (struct agx2_stats){
       .alu = cycles.alu,
       .fscib = cycles.f_scib,
       .ic = cycles.ic,
       .code_size = binary->size,
-      .gprs = ctx->max_reg,
+      .gprs = nr_gprs,
       .uniforms = ctx->out->push_count,
       .scratch = ctx->scratch_size_B,
-      .threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads,
+      .threads = agx_occupancy_for_register_count(nr_gprs).max_threads,
       .loops = ctx->loop_count,
       .preamble_inst = old_preamble_inst,
       .loop_immediates = ctx->loop_immediates,
@@ -16280,7 +16353,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  unsigned m5_unroll_factor, unsigned *m5_unroll_widest,
                  bool shifted_index, bool *shifted_index_fired,
                  bool allow_coarse_ubo, bool fast_compile,
-                 bool clamp_unorm16_unit_z_sqrt,
+                 bool clamp_unorm16_unit_z_sqrt, bool graphics_kernel,
                  unsigned *coarse_main_instrs_out)
 {
    if (coarse_main_instrs_out)
@@ -16289,6 +16362,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
+   /* Reassociation for the FP32 pipe of M5. Not for positions, which must not
+    * differ between the shaders that compute them. */
+   const bool m5_compute_math = m5 && !g18_scans && !graphics_kernel &&
+                                nir->info.stage == MESA_SHADER_COMPUTE;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16895,12 +16972,28 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
+   /* The scale has collected its constant factors now. */
+   if (m5_compute_math) {
+      bool centers = false;
+      NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
+      if (centers) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (has_loops) {
       agx_factor_loop_mac(nir);
 
       bool fma_reassoc = false;
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
       if (fma_reassoc) {
+         /* Fold products of constants now, before the preamble hides them from
+          * agx_nir_lower_bitfield_u2f(). */
+         NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
@@ -17251,6 +17344,18 @@ pre_preamble:
       }
    }
 
+   /* After the selects of trivial if-else statements exist and before
+    * multiply-adds are fused.
+    */
+   if (m5_compute_math && !fast_compile && !nir->info.internal) {
+      bool unswitched = false;
+      NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
+      if (unswitched) {
+         pre_fuse_dirty = true;
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* We need to lower fmin/fmax again after nir_opt_algebraic_late due to f2fmp
     * wackiness. This is usually a no-op but is required for correctness in
     * GLES.
@@ -17260,6 +17365,16 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
+   if (m5_compute_math && !nir->info.internal) {
+      bool fused = false;
+      NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
+      NIR_PASS(fused, nir, agx_nir_share_linear_sums);
+      if (fused) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
@@ -17390,12 +17505,15 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on. On AGX3B and AGX3C (including G18G/AGX3D),
-    * keep byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
-    * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs().
+    * for what it was measured on. On AGX3C (including G18G/AGX3D), keep
+    * byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
+    * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs(). Conversions are slow
+    * on AGX3B, so keep only the bytes that are faster that way.
     */
-   const bool keep_u8_bytes = agx3b || m5;
-   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
+   const enum agx_keep_u8 keep_u8 = m5      ? AGX_KEEP_U8_ALL
+                                    : agx3b ? AGX_KEEP_U8_CHEAP
+                                            : AGX_KEEP_U8_NONE;
+   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
     * optimize_bounds does the right thing.
@@ -22974,6 +23092,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_lower_agx3_mixed_width_unary(ctx);
    AGX_PASS(ctx, agx_lower_agx3_g18g_half_icmpsel);
    agx_lower_agx3_shifted_iadd_dest(ctx);
+   agx_lower_m5_sign_moves(ctx);
    agx_lower_m5_alu_operands(ctx);
 
    /* Before materialization, which lowers the SIGNEXT this introduces. */
@@ -28404,9 +28523,8 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 static bool
 agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
-   /* Verified on AGX3C (M5) and AGX3D (G18G) silicon; keep AGX3B (M4) on
-    * software RTNE until verified on M4 hardware. */
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   /* AGX2 has no bf16 destination type. */
+   if (!agx_isa_is_agx3(key->dev.encoding))
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
     * software RTNE when the shader asks for FP32 denorm preservation. */
@@ -28684,6 +28802,25 @@ agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
 }
 
 static bool
+agx_nir_exceeds_instrs(nir_function_impl *impl, unsigned limit)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, impl) {
+      count += exec_list_length(&block->instr_list);
+      if (count > limit)
+         return true;
+   }
+   return false;
+}
+
+bool
+agx_rt_budget_hopeless(const struct agx_shader_info *info)
+{
+   return info->stats.instrs > AGX_RT_HOPELESS_INSTRS &&
+          info->ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS;
+}
+
+static bool
 agx_compile_function_with_rt_budget_retries(
    nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
    struct util_dynarray *binary, struct agx_shader_info *out,
@@ -28696,6 +28833,42 @@ agx_compile_function_with_rt_budget_retries(
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
+   const unsigned max_regs =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? AGX3B_NUM_REGS
+         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
+
+   /* Every budget costs a giant kernel a whole back end. Ask the largest one
+    * first: if even that spills a lot, a smaller one hardly ever wins. */
+   unsigned top_tier = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(tiers); ++i) {
+      if (tiers[i] > budget && tiers[i] <= max_regs)
+         top_tier = tiers[i];
+   }
+   if (retry_rt_budgets && top_tier &&
+       agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
+      const bool initial_shifted =
+         did_select_shifted_half ? *did_select_shifted_half : false;
+      const bool ok = agx_compile_function_nir_ex(
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+         top_tier, opt_select_shifted_half, did_select_shifted_half, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         hoist_max_dist_out, attempt, snap, NULL);
+      if (ok && agx_rt_budget_hopeless(out) &&
+          (attempt->ra_file_alignment == 0 ||
+           top_tier % attempt->ra_file_alignment == 0)) {
+         if (selected_budget_out)
+            *selected_budget_out = top_tier;
+         return true;
+      }
+      binary->size = prefix;
+      *out = initial_out;
+      *key = initial_key;
+      if (did_select_shifted_half)
+         *did_select_shifted_half = initial_shifted;
+   }
+
    bool compiled = agx_compile_function_nir_ex(
       nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
@@ -28704,11 +28877,6 @@ agx_compile_function_with_rt_budget_retries(
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
 
-   const unsigned max_regs =
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
-         ? AGX3B_NUM_REGS
-         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
-   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
       if (tier <= budget || tier > max_regs)
@@ -31946,14 +32114,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    if (is_agx3) {
       if (agx3_native_f2bf(nir, key)) {
-         /* AGX3C (M5 and G18G) executes f32 -> bf16 directly via f32add with
+         /* AGX3 executes f32 -> bf16 directly via f32add with
           * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
           * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
           * low half). */
          NIR_PASS(_, nir, agx_nir_lower_bf2f);
       } else if (!pre_preamble_optimized) {
-         /* AGX3B or FP32 DenormPreserve: f2bf rounds to nearest even
-          * in software; the shared lowering handles exact bf2f widening. */
+         /* FP32 DenormPreserve: f2bf rounds to nearest even in software;
+          * the shared lowering handles exact bf2f widening. */
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
 
@@ -32236,7 +32404,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          epilog_has_alu, preamble_newly_enabled,
          m5_unroll_factor, m5_unroll_widest, shifted_index,
          shifted_index_fired, allow_coarse_ubo, key->fast_compile,
-         key->clamp_unorm16_unit_z_sqrt, &coarse_main_instrs);
+         key->clamp_unorm16_unit_z_sqrt, key->graphics_kernel,
+         &coarse_main_instrs);
       if (post_opt_nir_out && !form_preamble) {
          *post_opt_nir_out = nir_shader_clone(NULL, nir);
          /* nir->options may point at the stack-local agx3_options until it

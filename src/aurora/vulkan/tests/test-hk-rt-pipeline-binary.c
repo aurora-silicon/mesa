@@ -13,6 +13,7 @@
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
@@ -162,6 +163,18 @@ __wrap_hk_compile_shader(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+static unsigned twin_builds, fail_twin;
+
+bool __wrap_hk_build_lod_bias_twin(struct hk_device *dev,
+                                   struct hk_api_shader *obj);
+
+bool
+__wrap_hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   CHECK(obj);
+   return ++twin_builds != fail_twin;
+}
+
 void __wrap_hk_api_shader_destroy(struct vk_device *dev,
                                   struct vk_shader *shader,
                                   const VkAllocationCallbacks *alloc);
@@ -215,7 +228,7 @@ static const uint32_t raygen[] = {
    (1 << 16) | SpvOpFunctionEnd,
 };
 
-static struct vk_instance instance;
+static struct hk_instance instance;
 static struct hk_device dev;
 static struct hk_physical_device pdev;
 static VkDevice device;
@@ -918,14 +931,14 @@ int
 main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
-   vk_object_base_init(NULL, &instance.base, VK_OBJECT_TYPE_INSTANCE);
-   instance.base.client_visible = true;
-   list_inithead(&instance.debug_utils.callbacks);
-   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(NULL, &pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
-   instance.app_info.api_version = VK_API_VERSION_1_4;
-   pdev.vk.instance = &instance;
+   instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev.vk.instance = &instance.vk;
    dev.vk.physical = &pdev.vk;
    dev.dev.chip = AGX_CHIP_G17P;
    dev.vk.alloc = *vk_default_allocator();
@@ -1239,9 +1252,12 @@ main(int argc, char **argv)
       mci.pStages = NULL;
       unsigned prev_b = backends, prev_t = translations;
       VkPipeline mr;
+      twin_builds = 0;
       CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
       CHECK(backends == prev_b && translations == prev_t);
       CHECK(restored == prev_res + 2);
+      /* Both kernels are restored first, then their LOD-bias twins built. */
+      CHECK(twin_builds == 2);
       struct hk_ray_tracing_pipeline *r =
          hk_ray_tracing_pipeline_from_handle(mr);
       CHECK(r->shader == NULL && r->kernel_count == 2);
@@ -1251,6 +1267,21 @@ main(int argc, char **argv)
             p->kernels[1].raygen_handle_index);
 
       destroy(mr);
+
+      /* An application that wants no compile does not wait for one. */
+      mci.flags |= FAIL;
+      twin_builds = 0;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
+      CHECK(twin_builds == 0);
+      destroy(mr);
+      mci.flags &= ~FAIL;
+
+      fail_twin = 2;
+      const unsigned prev_destroys = shader_destroys;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(mr == VK_NULL_HANDLE && shader_destroys == prev_destroys + 2);
+      fail_twin = 0;
+
       destroy(mp);
       vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
       vk_common_DestroyShaderModule(device, rgen_mod, NULL);

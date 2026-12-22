@@ -296,11 +296,11 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
          /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
          float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
-         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
-          * rasterization (user GS rast_sw or compute mesh -> conservative GS). */
+          * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
@@ -1871,7 +1871,6 @@ struct hk_agx3_direct_draw_fast {
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
-   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
@@ -1945,7 +1944,6 @@ struct hk_agx3_direct_draw_fast {
    bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
-   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -2204,6 +2202,10 @@ struct hk_graphics_state {
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
 
+   /* The uniform block of the last vertex [0] and fragment [1] program with
+    * Gen1 native ray queries (hk_g17p_graphics_uniform_ranges()). */
+   struct agx3_ioto_uniform_range gen1_rq_range[2];
+
    /* Effective AGX_PASS_TYPE_* selected for the active draw (hk_partial_mrt_hsr). */
    uint8_t effective_fragment_pass_type;
 
@@ -2380,9 +2382,10 @@ struct hk_graphics_state {
 
    bool generate_primitive_id;
 
-   /* Chained conservative overestimate passthrough GS for user triangle GS
-    * (and compute mesh shaders). When non-NULL, hk_bound_hw_vs() returns its
-    * rasterization variant and pre-graphics feeds it via conservative_stage2_*. */
+   /* Chained conservative overestimate passthrough GS for user triangle GS,
+    * transform feedback passthroughs and compute mesh shaders. When non-NULL,
+    * hk_bound_hw_vs() returns its rasterization variant and pre-graphics feeds
+    * it via conservative_stage2_*. */
    struct hk_api_shader *conservative_gs;
    uint64_t conservative_stage1_vp;
    uint64_t conservative_stage1_gp;
@@ -2961,6 +2964,12 @@ struct hk_cs {
     * Only a barrier that starts from one of them continues a chain
     * (hk_dependency_chain_links()). */
    uint16_t pending_xfer_reaches;
+   /* AGX3 CDM: set alongside pending_xfer_requires_global_store when the
+    * barrier was recorded while memory may have a second GPU address
+    * (hk_cmd_alias_scope()). Its writes are then visible only at the address
+    * they were made through, so only launches that use no other
+    * (hk_cmd_xfer_one_address()) may proceed before the flush. */
+   bool pending_xfer_one_address;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
     * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
@@ -2986,6 +2995,14 @@ struct hk_cs {
     * driver's own (hk_cdm_cache_flush()). A patch site written later
     * (struct hk_alias_site) does not move it. */
    void *memory_flush_end;
+
+   /* AGX3 CDM: while this equals stats.cmds, every launch of the stream is
+    * a buffer transfer between addresses that are the only ones of their
+    * memory (hk_cmd_xfer_one_address()) or precedes a memory-scoped flush
+    * that a transfer of that kind directly followed. Only those transfers
+    * advance it, and every launch advances stats.cmds, so any other launch
+    * and any merged stream leaves the two apart until the next such flush. */
+   uint32_t one_address_cmds;
 
    /* The vertex stages read the hoisted preamble after this stream. */
    bool pre_gfx_writes_preamble;
@@ -3797,16 +3814,6 @@ hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
    return &ov[idx - cs->timestamp.end_alias_inline_count];
 }
 
-static inline void
-hk_cs_end_aliases_clear(struct hk_cs *cs)
-{
-   if (!cs)
-      return;
-   cs->timestamp.end_alias_inline_count = 0;
-   if (cs->timestamp_end_aliases.data)
-      util_dynarray_clear(&cs->timestamp_end_aliases);
-}
-
 static inline bool
 hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
 {
@@ -4400,6 +4407,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
       a->pending_xfer_reaches = 0;
+      a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    } else {
@@ -4427,6 +4435,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
       a->pending_xfer_reaches = 0;
+      a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
@@ -5362,6 +5371,10 @@ struct hk_cmd_buffer {
       bool xfer_upload_recording;
       bool xfer_global_store_recording;
 
+      /* Scoped around a buffer copy or fill when each of its buffers has one
+       * GPU address only (hk_buffer_has_one_address()). */
+      bool xfer_one_address_recording;
+
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
        * hk_resolve_pending_oq_available(). */
@@ -5563,7 +5576,8 @@ struct hk_cmd_buffer {
    /* True if any sync_pass_records entry has a CDM `last` stream. */
    bool sync_pass_has_cdm;
 
-   /* struct hk_oq_end for every occlusion query this command buffer ends. */
+   /* struct hk_oq_end for every query this command buffer ends whose pool
+    * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
@@ -5881,6 +5895,34 @@ bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
+
+/* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
+ * hk_cmd_xfer_one_address() describes. Such a launch ends with
+ * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool needs_flush, bool writes_images,
+                                bool one_address);
+
+/* Whether the meta launch being recorded is a buffer copy or fill that reads
+ * and writes application memory with global loads and stores, all of them
+ * through the only GPU address of that memory. Deferred clears that recording
+ * it may flush first are not part of it. */
+static inline bool
+hk_cmd_xfer_one_address(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->in_meta && cmd->state.xfer_one_address_recording &&
+          cmd->state.xfer_global_store_recording &&
+          !cmd->state.deferred_clear_flushing;
+}
+
+/* Counts a launch prepared with hk_agx3_prepare_cdm_launch(). */
+static inline void
+hk_cdm_count_launch(struct hk_cs *cs, bool one_address)
+{
+   if (one_address && cs->one_address_cmds == cs->stats.cmds)
+      cs->one_address_cmds++;
+   cs->stats.cmds++;
+}
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
 bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
@@ -5944,6 +5986,10 @@ struct hk_lazy_twin_site {
    uint64_t root_gpu;
    const void *root_cpu;
    uint32_t root_size;
+
+   /* The uniform block that recording uploaded for a program with Gen1 native
+    * ray queries, or empty. The twin's program loads the same one. */
+   struct agx3_ioto_uniform_range rq_range;
 
    union {
       struct {
@@ -6115,6 +6161,10 @@ bool hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
                                    struct hk_api_shader *vs_twin,
                                    struct hk_api_shader *fs_twin,
                                    struct hk_lazy_twin_staged_patch *out);
+bool hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                              struct hk_shader *hw_vs,
+                              struct hk_fast_link_key_fs *key,
+                              bool report_errors);
 bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                       struct hk_lazy_twin_patch_alloc *alloc,
                                       const struct hk_lazy_twin_site *site,
@@ -6127,6 +6177,10 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   enum hk_lazy_twin_site_kind kind,
+                                   void *record,
+                                   const struct hk_g17p_vdm_update_key *key);
 void hk_cmd_note_fs_lazy_twin_site(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    enum hk_lazy_twin_site_kind kind, void *record,
@@ -9558,8 +9612,6 @@ bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                      enum agx_primitive topology,
                                      uint32_t *alloc_B);
 
-struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
-
 bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
@@ -9620,4 +9672,15 @@ hk_primitive_msaa_enable(enum agx_object_type object_type,
 {
    return (object_type == AGX_OBJECT_TYPE_LINE && bresenham_line) ||
           conservative_rast;
+}
+
+/* Whether the hardware treats a Bresenham line as wider than 1 pixel.
+ * agx_pack_line_width() sends the width in 1/16 px steps (1.0 px -> 15), and
+ * the hardware switches from the diamond-exit rule to the column-center rule
+ * at the first packed step above 1.0 px; see libagx_line_stipple_col_exits().
+ */
+static inline bool
+hk_line_is_wide(float width)
+{
+   return agx_pack_line_width(width) > 15;
 }
