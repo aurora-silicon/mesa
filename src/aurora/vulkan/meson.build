@@ -2092,7 +2092,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_sample_variant_cache = executable(
     'vulkan-sample-variant-cache',
     files('tests/vulkan_sample_variant_cache.c'),
     include_directories : [inc_include],
@@ -2101,7 +2101,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_border_emulation_cache = executable(
     'vulkan-border-emulation-cache',
     files('tests/vulkan_border_emulation_cache.c'),
     include_directories : [inc_include],
@@ -2110,7 +2110,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_min_lod_emulation_cache = executable(
     'vulkan-min-lod-emulation-cache',
     files('tests/vulkan_min_lod_emulation_cache.c'),
     include_directories : [inc_include],
@@ -2119,7 +2119,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_emulation_pipeline_cache = executable(
     'vulkan-emulation-pipeline-cache',
     files('tests/vulkan_emulation_pipeline_cache.c'),
     include_directories : [inc_include],
