@@ -2939,6 +2939,18 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: a dependency chain that starts at the transfers waiting for
+    * pending_xfer_visibility_flush reached a later transfer that no dispatch
+    * could have skipped the flush behind, or let compute work read memory other
+    * than through shader loads (descriptor buffers, MEMORY_READ). No app
+    * compute dispatch may skip the flush, whatever
+    * pending_xfer_requires_global_store allows. */
+   bool pending_xfer_chain;
+   /* AGX3 CDM: the stages those chains have reached, as HK_SYNC_GFX (graphics
+    * before the fragment shader), HK_SYNC_GFX_FRAG (the rest of graphics),
+    * HK_SYNC_COMPUTE and HK_SYNC_XFER. Only a barrier that starts from one of
+    * them continues a chain (hk_dependency_chain_links()). */
+   uint16_t pending_xfer_reaches;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
     * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
@@ -4376,6 +4388,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    } else {
@@ -4401,6 +4415,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
