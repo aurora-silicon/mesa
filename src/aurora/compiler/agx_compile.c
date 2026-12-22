@@ -22010,6 +22010,11 @@ struct agx_pre_ilp_snapshot {
    struct agx_shader_info out;
    struct agx_shader_key key;
 
+   /* Set by callers whose trials share schedules. A caller with a single retry
+    * that schedules differently has nothing to reuse, so it does not pay for
+    * the copies. */
+   bool keep_schedules;
+
    /* Scheduled programs derived from ctx, which owns them. */
    struct agx_sched_snapshot sched[AGX_SCHED_SNAPSHOTS];
 };
@@ -22888,7 +22893,7 @@ after_pre_ilp:
     * let an explicit cap take over below. */
    ctx->m5_hoist_ra_cap = 0;
    agx_schedule_before_hoist(ctx);
-   if (can_use_snap && snap->ctx)
+   if (can_use_snap && snap->ctx && snap->keep_schedules)
       agx_save_sched_snapshot(snap, &sched_params, ctx, nir);
 
 after_schedule:
@@ -29152,7 +29157,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
-   struct agx_pre_ilp_snapshot snap = {0};
+   struct agx_pre_ilp_snapshot snap = {.keep_schedules = true};
    enum agx_m5_sample_sched_mode selected_sched_mode =
       AGX_M5_SAMPLE_SCHED_DEFAULT;
    unsigned selected_remat_cap = 0;
