@@ -2449,13 +2449,14 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
 
    /* Write-combined BOs (everything without AGX_BO_WRITEBACK) are guaranteed
     * uncached (FlagsWddm2.Cached == 0) in KMD across all segments/chips.
-    * Under v6 primary_write_contract, EXPLICIT_CPU_SYNC WRITEBACK BOs also
-    * skip the per-flush D3DKMTInvalidateCache syscall: KMD reads MmCached
-    * shadow sources directly via Inner Shareable snoop and batch-cleans direct
-    * WB pages in EL1 (DC CVAC) from v6 read_ranges on submit. Non-explicit
-    * WRITEBACK BOs keep D3DKMTInvalidateCache. */
+    * When KMD advertises AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN alongside v6
+    * primary_write_contract, EXPLICIT_CPU_SYNC WRITEBACK BOs also skip the
+    * per-flush D3DKMTInvalidateCache syscall: KMD reads MmCached shadow
+    * sources directly via Inner Shareable snoop and batch-cleans direct WB
+    * pages in EL1 (DC CVAC) from v6 read_ranges on submit. Older KMDs and
+    * non-explicit WRITEBACK BOs keep D3DKMTInvalidateCache. */
    if ((bo->flags & AGX_BO_WRITEBACK) == 0 ||
-       (dev->primary_write_contract &&
+       (dev->direct_wb_clean_supported &&
         (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0)) {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
       if ((bo->flags & AGX_BO_WRITEBACK) != 0)
@@ -7782,14 +7783,18 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
 #endif
    dev->primary_write_contract =
       agx_d3dkmt_identity_is_unified_v6(&identity);
+   dev->direct_wb_clean_supported =
+      dev->primary_write_contract &&
+      (identity.features & AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN) != 0;
    {
       const char *v6_env = getenv("AGX_D3DKMT_V6_LOG");
       ws->v6_log = dev->primary_write_contract && v6_env && v6_env[0] && v6_env[0] != '0';
    }
    if (ws->v6_log) {
       d3dkmt_log_flushed("agxw-v6: package %s\n", AGXW_PACKAGE_VERSION_STRING);
-      d3dkmt_log_flushed("agxw-v6: device contract=%s chip=0x%x gen=%u variant=%c max_version=%u\n",
+      d3dkmt_log_flushed("agxw-v6: device contract=%s direct_wb_clean=%u chip=0x%x gen=%u variant=%c max_version=%u\n",
                          dev->primary_write_contract ? "v6" : "off",
+                         dev->direct_wb_clean_supported ? 1u : 0u,
                          (unsigned)identity.chip_id, (unsigned)identity.gpu_generation,
                          identity.gpu_variant >= 0x20 && identity.gpu_variant < 0x7f
                             ? (int)identity.gpu_variant : '?',

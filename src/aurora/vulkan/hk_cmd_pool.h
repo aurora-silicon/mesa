@@ -249,15 +249,16 @@ hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 
 /* On Windows ARM64 WDDM v6, EL0 traps DC CVAC (SCTLR_EL1.UCI=0), so
  * hk_g17p_cached_cmd_memory() stays false to avoid EL0 clean assumptions.
- * EXPLICIT_CPU_SYNC CPU-written / GPU-read-only command and descriptor pools
- * still benefit hugely from AGX_BO_WRITEBACK: KMD copies MmCached shadow
- * sources at ~40 GB/s (vs ~85 MB/s uncached WC) and batch-cleans direct WB
- * pages in EL1 via DC CVAC from v6 read_ranges. */
+ * When KMD advertises AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN, EXPLICIT_CPU_SYNC
+ * CPU-written / GPU-read-only command and descriptor pools can safely use
+ * AGX_BO_WRITEBACK: KMD copies MmCached shadow sources at ~40 GB/s (vs ~85 MB/s
+ * uncached WC) and batch-cleans direct WB pages in EL1 via DC CVAC from v6
+ * read_ranges. Older KMDs fall back to write-combined allocations. */
 static inline bool
 hk_win32_uma_v6_wb_cmd_memory(const struct agx_device *dev)
 {
 #ifdef _WIN32
-   return dev->is_d3dkmt && dev->primary_write_contract;
+   return dev->is_d3dkmt && dev->direct_wb_clean_supported;
 #else
    (void)dev;
    return false;

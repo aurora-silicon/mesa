@@ -243,6 +243,10 @@ struct agx_device {
    /* The D3DKMT winsys enforces an exact GPU write set per submit. */
    bool write_set_contract;
    bool primary_write_contract;
+   /* KMD advertises AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (EL1 DC CVAC cleaning
+    * of direct-mapped MmCached pages in v6 read_ranges), enabling direct-WB
+    * command/upload pools and skipping per-flush D3DKMTInvalidateCache. */
+   bool direct_wb_clean_supported;
    /* True when a native kernel populated the optional memory_limit /
     * client_memory_limit tail of drm_asahi_params_global (where 0 means no
     * driver limit, as opposed to a legacy 600-byte reply or virtio). */

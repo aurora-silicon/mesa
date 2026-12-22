@@ -1264,6 +1264,85 @@ aurora_d3d12_CheckMultisampleQualityLevels(
       (caps & D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) ? 1u : 0u;
 }
 
+void
+aurora_d3d12_tile_shape(D3D12DDI_RESOURCE_TYPE res_type,
+                        DXGI_FORMAT fmt,
+                        uint32_t sample_count,
+                        uint32_t *out_w,
+                        uint32_t *out_h,
+                        uint32_t *out_d)
+{
+   uint32_t tw = 1u, th = 1u, td = 1u;
+
+   if (res_type == D3D12DDI_RT_BUFFER) {
+      tw = 65536u;
+      th = 1u;
+      td = 1u;
+   } else {
+      const bool bc = aurora_d3d12_format_is_compressed(fmt);
+      const uint32_t bbytes = aurora_d3d12_format_block_bytes(fmt);
+      if (res_type == D3D12DDI_RT_TEXTURE1D) {
+         uint32_t bdim = bc ? 4u : 1u;
+         uint32_t blocks = bbytes ? (65536u / bbytes) : 16384u;
+         tw = blocks * bdim;
+         th = 1u;
+         td = 1u;
+      } else if (res_type == D3D12DDI_RT_TEXTURE3D) {
+         if (bc) {
+            if (bbytes <= 8u) {
+               tw = 128u; th = 64u; td = 16u;
+            } else {
+               tw = 64u; th = 64u; td = 16u;
+            }
+         } else {
+            switch (bbytes) {
+            case 1u:  tw = 64u; th = 32u; td = 32u; break;
+            case 2u:  tw = 32u; th = 32u; td = 32u; break;
+            case 4u:  tw = 32u; th = 32u; td = 16u; break;
+            case 8u:  tw = 32u; th = 16u; td = 16u; break;
+            case 16u: tw = 16u; th = 16u; td = 16u; break;
+            default:  tw = 32u; th = 32u; td = 16u; break;
+            }
+         }
+      } else {
+         /* Standard D3D12 64 KiB 2D tile shapes */
+         if (bc) {
+            if (bbytes <= 8u) {
+               tw = 512u; th = 256u; td = 1u;
+            } else {
+               tw = 256u; th = 256u; td = 1u;
+            }
+         } else {
+            switch (bbytes) {
+            case 1u:  tw = 256u; th = 256u; td = 1u; break;
+            case 2u:  tw = 256u; th = 128u; td = 1u; break;
+            case 4u:  tw = 128u; th = 128u; td = 1u; break;
+            case 8u:  tw = 128u; th = 64u;  td = 1u; break;
+            case 16u: tw = 64u;  th = 64u;  td = 1u; break;
+            default:  tw = 128u; th = 128u; td = 1u; break;
+            }
+            /* MSAA divides tile texel dimensions per the D3D12 spec table. */
+            if (sample_count >= 16u) {
+               tw = tw > 4u ? (tw / 4u) : 1u;
+               th = th > 4u ? (th / 4u) : 1u;
+            } else if (sample_count >= 8u) {
+               tw = tw > 4u ? (tw / 4u) : 1u;
+               th = th > 2u ? (th / 2u) : 1u;
+            } else if (sample_count >= 4u) {
+               tw = tw > 2u ? (tw / 2u) : 1u;
+               th = th > 2u ? (th / 2u) : 1u;
+            } else if (sample_count >= 2u) {
+               tw = tw > 2u ? (tw / 2u) : 1u;
+            }
+         }
+      }
+   }
+
+   if (out_w) *out_w = tw;
+   if (out_h) *out_h = th;
+   if (out_d) *out_d = td;
+}
+
 void APIENTRY
 aurora_d3d12_GetMipPacking(D3D12DDI_HDEVICE hDevice,
                            D3D12DDI_HRESOURCE hTiledResource,
@@ -1271,9 +1350,61 @@ aurora_d3d12_GetMipPacking(D3D12DDI_HDEVICE hDevice,
                            UINT *pNumTilesForPackedMips)
 {
    (void)hDevice;
-   aurora_d3d12_log("STUB GetMipPacking res=%p", hTiledResource.pDrvPrivate);
+   struct aurora_d3d12_resource *res =
+      (struct aurora_d3d12_resource *)hTiledResource.pDrvPrivate;
+
+   UINT num_packed = 0;
+   UINT packed_tiles = 0;
+
+   if (res && !res->is_buffer) {
+      const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+      const uint32_t samples =
+         res->desc.SampleDesc.Count ? res->desc.SampleDesc.Count : 1u;
+      const bool is_3d = res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D;
+      const bool bc = aurora_d3d12_format_is_compressed(res->desc.Format);
+      const uint32_t bbytes = aurora_d3d12_format_block_bytes(res->desc.Format);
+      const uint32_t w0 = (uint32_t)(res->desc.Width ? res->desc.Width : 1u);
+      const uint32_t h0 = res->desc.Height ? res->desc.Height : 1u;
+      const uint32_t d0 = is_3d
+         ? (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u)
+         : 1u;
+
+      uint32_t tw = 1u, th = 1u, td = 1u;
+      aurora_d3d12_tile_shape(res->desc.ResourceType, res->desc.Format, samples,
+                              &tw, &th, &td);
+
+      uint32_t first_packed = mips;
+      for (uint32_t m = 0; m < mips; m++) {
+         uint32_t mw = w0 >> m; if (mw < 1u) mw = 1u;
+         uint32_t mh = h0 >> m; if (mh < 1u) mh = 1u;
+         uint32_t md = is_3d ? (d0 >> m) : 1u;
+         if (md < 1u) md = 1u;
+         if (mw < tw || mh < th || (is_3d && md < td)) {
+            first_packed = m;
+            break;
+         }
+      }
+
+      if (first_packed < mips) {
+         uint64_t packed_bytes = 0;
+         for (uint32_t m = first_packed; m < mips; m++) {
+            uint32_t mw = w0 >> m; if (mw < 1u) mw = 1u;
+            uint32_t mh = h0 >> m; if (mh < 1u) mh = 1u;
+            uint32_t md = is_3d ? (d0 >> m) : 1u;
+            if (md < 1u) md = 1u;
+            uint64_t bw = bc ? ((mw + 3u) / 4u) : mw;
+            uint64_t bh = bc ? ((mh + 3u) / 4u) : mh;
+            packed_bytes += bw * bh * md * (uint64_t)bbytes * samples;
+         }
+         num_packed = mips - first_packed;
+         packed_tiles = (UINT)((packed_bytes + 65535u) / 65536u);
+         if (packed_tiles == 0)
+            packed_tiles = 1u;
+      }
+   }
+
    if (pNumPackedMips)
-      *pNumPackedMips = 0;
+      *pNumPackedMips = num_packed;
    if (pNumTilesForPackedMips)
-      *pNumTilesForPackedMips = 0;
+      *pNumTilesForPackedMips = packed_tiles;
 }

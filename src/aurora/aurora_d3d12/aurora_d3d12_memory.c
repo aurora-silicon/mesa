@@ -917,9 +917,16 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
        (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
         !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
                                  is_barrier_layout)));
-   /* Keep CPU-mappable heaps uncached write-combined (NO AURORA_AGXW_ALLOC_WRITEBACK)
-    * so ARM64 CPU reads/writes to READBACK & persistently mapped UPLOAD heaps
-    * NEVER see stale un-snooped CPU cache lines (CacheCoherent = FALSE).
+   struct hk_device *hk_dev =
+      (dev->hk_ready && dev->vk_device)
+         ? hk_device_from_handle(dev->vk_device) : NULL;
+   const bool direct_wb_clean =
+      hk_dev && hk_dev->dev.direct_wb_clean_supported;
+   /* Keep CPU-mappable heaps uncached write-combined unless the KMD explicitly
+    * advertises AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (EL1 DC CVAC cleaning of
+    * direct-mapped MmCached pages in v6 read_ranges), so ARM64 CPU reads and
+    * writes to READBACK & persistently mapped UPLOAD heaps never see stale
+    * un-snooped cache lines on older KMDs.
     * Mark non-shared GPU-only DEFAULT heaps NO_CPU_MAP (including UNKNOWN
     * CPUPageProperty) so KMD never treats Aperture-evicted textures/buffers as
     * CPU-visible shadow slabs and UMD never floods read_ranges (256-range /
@@ -933,10 +940,11 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       : AURORA_AGXW_ALLOC_SHAREABLE;
    if (gpu_only && !want_shared)
       kmd_flags |= AURORA_AGXW_ALLOC_NO_CPU_MAP;
-   else if (upload_shaped)
-      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC |
-                   AURORA_AGXW_ALLOC_WRITEBACK;
-   else if (readback_shaped)
+   else if (upload_shaped) {
+      kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
+      if (direct_wb_clean)
+         kmd_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
+   } else if (readback_shaped)
       kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
    bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
 
@@ -1563,10 +1571,13 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
                     (unsigned)pDesc->Flags, (unsigned)pDesc->Layout,
                     (unsigned)AlignmentRestriction,
                     (unsigned long long)size, (unsigned)align);
-   pInfo->Layout = (pDesc->ResourceType == D3D12DDI_RT_BUFFER ||
-                    pDesc->Layout == D3D12DDI_TL_ROW_MAJOR)
-                      ? D3D12DDI_TL_ROW_MAJOR
-                      : D3D12DDI_TL_UNDEFINED;
+   if (pDesc->ResourceType == D3D12DDI_RT_BUFFER ||
+       pDesc->Layout == D3D12DDI_TL_ROW_MAJOR)
+      pInfo->Layout = D3D12DDI_TL_ROW_MAJOR;
+   else if (pDesc->Layout == D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE)
+      pInfo->Layout = D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE;
+   else
+      pInfo->Layout = D3D12DDI_TL_UNDEFINED;
 }
 
 static VOID APIENTRY
@@ -1786,6 +1797,9 @@ aurora_d3d12_CalcPrivateHeapAndResourceSizes_0088(
    return s;
 }
 
+static void destroy_heap_internal(struct aurora_d3d12_device *dev,
+                                  struct aurora_d3d12_heap *heap);
+
 static HRESULT
 create_heap_and_resource_common(
    struct aurora_d3d12_device *dev,
@@ -1933,7 +1947,54 @@ create_heap_and_resource_common(
             return hr;
          }
       } else {
+         /* Reserved (tiled) resource: back eagerly with a full private DEFAULT
+          * allocation and real VkImage/VkBuffer so apps that use Tiled
+          * Resources Tier 2 (CreateReservedResource + CopyTiles / shaders)
+          * read and write real GPU memory instead of null handles. */
+         struct aurora_d3d12_heap *synth =
+            (struct aurora_d3d12_heap *)calloc(1, sizeof(*synth));
+         if (!synth) {
+            free(res->castable_formats);
+            res->castable_formats = NULL;
+            return E_OUTOFMEMORY;
+         }
+         D3D12DDIARG_CREATEHEAP_0001 synth_hdesc;
+         memset(&synth_hdesc, 0, sizeof(synth_hdesc));
+         synth_hdesc.ByteSize = align_up_u64(res->size ? res->size : 65536u, 65536u);
+         synth_hdesc.Alignment = 65536u;
+         synth_hdesc.MemoryPool = D3D12DDI_MEMORY_POOL_L1;
+         synth_hdesc.CPUPageProperty = D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+         synth_hdesc.Flags = D3D12DDI_HEAP_FLAG_NONE;
+
+         InitializeSRWLock(&synth->map_lock);
+         synth->dev = dev;
+         synth->desc = synth_hdesc;
+         D3D12DDI_HRTRESOURCE null_rt = { NULL };
+         HRESULT hr = aurora_d3d12_alloc_heap_backing(
+            dev, synth, &synth_hdesc, pCreateResource, is_barrier_layout,
+            res->num_castable_formats, res->castable_formats, null_rt);
+         if (FAILED(hr)) {
+            free(synth);
+            free(res->castable_formats);
+            res->castable_formats = NULL;
+            return hr;
+         }
+         heap_list_add(dev, synth);
+         res->heap = synth;
+         res->km_alloc = synth->km_alloc;
+         res->is_primary = synth->is_primary;
          res->is_reserved = true;
+         res->owns_reserved_heap = true;
+         hr = aurora_d3d12_bind_resource_vk(dev, res, synth);
+         if (FAILED(hr)) {
+            res->heap = NULL;
+            res->owns_reserved_heap = false;
+            destroy_heap_internal(dev, synth);
+            free(synth);
+            free(res->castable_formats);
+            res->castable_formats = NULL;
+            return hr;
+         }
       }
 
       res->ref = aurora_d3d12_res_ref_create(res);
@@ -2452,6 +2513,75 @@ aurora_d3d12_unlock_wc_locked(struct aurora_d3d12_device *dev,
    heap->wc_via_vk = false;
 }
 
+static void
+destroy_heap_internal(struct aurora_d3d12_device *dev,
+                      struct aurora_d3d12_heap *heap)
+{
+   if (!dev || !heap)
+      return;
+   heap_list_remove(dev, heap);
+   AcquireSRWLockExclusive(&dev->ww_lock);
+   AcquireSRWLockExclusive(&heap->map_lock);
+   ww_list_remove_locked(dev, heap);
+   if (heap->cpu_ptr && heap->agx_bo && heap->agx_bo->dev) {
+      agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
+                                         false, false);
+   }
+   if (heap->wc_ptr) {
+      aurora_d3d12_unlock_wc_locked(dev, heap);
+   } else if (heap->cpu_ptr && !heap->ww_ptr) {
+      if (heap->cpu_via_vk) {
+         if (dev->hk_ready && heap->vk_mem && dev->vkt)
+            dev->vkt->UnmapMemory(dev->vk_device, heap->vk_mem);
+      } else if (heap->km_alloc && dev->kt_callbacks.pfnUnlock2Cb) {
+         D3DDDICB_UNLOCK2 u2;
+         memset(&u2, 0, sizeof(u2));
+         u2.hAllocation = heap->km_alloc;
+         dev->kt_callbacks.pfnUnlock2Cb(dev->rt_device.handle, &u2);
+      }
+   }
+   if (heap->ww_ptr) {
+      VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
+      heap->ww_ptr = NULL;
+   }
+   heap->cpu_ptr = NULL;
+   heap->cpu_via_vk = false;
+   heap->map_count = 0;
+   ReleaseSRWLockExclusive(&heap->map_lock);
+   ReleaseSRWLockExclusive(&dev->ww_lock);
+   if (dev->hk_ready && dev->vkt) {
+      if (heap->vk_buffer)
+         dev->vkt->DestroyBuffer(dev->vk_device, heap->vk_buffer, NULL);
+      if (heap->vk_mem)
+         dev->vkt->FreeMemory(dev->vk_device, heap->vk_mem, NULL);
+   }
+   heap->vk_buffer = VK_NULL_HANDLE;
+   heap->vk_mem = VK_NULL_HANDLE;
+
+   if (heap->owns_km_alloc && heap->km_alloc) {
+      if (dev->rt_callbacks.pfnDeallocateCb) {
+         D3D12DDICB_DEALLOCATE_0022 d12;
+         memset(&d12, 0, sizeof(d12));
+         d12.hResource = heap->rt_alloc_resource;
+         if (!d12.hResource) {
+            d12.NumAllocations = 1;
+            d12.HandleList = &heap->km_alloc;
+         }
+         dev->rt_callbacks.pfnDeallocateCb(dev->rt_device, &d12);
+      } else if (dev->kt_callbacks.pfnDeallocate2Cb) {
+         D3DDDICB_DEALLOCATE2 d2;
+         memset(&d2, 0, sizeof(d2));
+         d2.hResource = heap->rt_alloc_resource;
+         if (!d2.hResource) {
+            d2.NumAllocations = 1;
+            d2.HandleList = &heap->km_alloc;
+         }
+         dev->kt_callbacks.pfnDeallocate2Cb(dev->rt_device.handle, &d2);
+      }
+      heap->km_alloc = 0;
+   }
+}
+
 static VOID APIENTRY
 aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
                                     D3D12DDI_HHEAP hHeap,
@@ -2482,71 +2612,17 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
       res->castable_formats = NULL;
       aurora_d3d12_res_ref_release(res->ref);
       res->ref = NULL;
-   }
-
-   if (heap) {
-      heap_list_remove(dev, heap);
-      AcquireSRWLockExclusive(&dev->ww_lock);
-      AcquireSRWLockExclusive(&heap->map_lock);
-      ww_list_remove_locked(dev, heap);
-      if (heap->cpu_ptr && heap->agx_bo && heap->agx_bo->dev) {
-         agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
-                                            false, false);
-      }
-      if (heap->wc_ptr) {
-         aurora_d3d12_unlock_wc_locked(dev, heap);
-      } else if (heap->cpu_ptr && !heap->ww_ptr) {
-         if (heap->cpu_via_vk) {
-            if (dev->hk_ready && heap->vk_mem && dev->vkt)
-               dev->vkt->UnmapMemory(dev->vk_device, heap->vk_mem);
-         } else if (heap->km_alloc && dev->kt_callbacks.pfnUnlock2Cb) {
-            D3DDDICB_UNLOCK2 u2;
-            memset(&u2, 0, sizeof(u2));
-            u2.hAllocation = heap->km_alloc;
-            dev->kt_callbacks.pfnUnlock2Cb(dev->rt_device.handle, &u2);
-         }
-      }
-      if (heap->ww_ptr) {
-         VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
-         heap->ww_ptr = NULL;
-      }
-      heap->cpu_ptr = NULL;
-      heap->cpu_via_vk = false;
-      heap->map_count = 0;
-      ReleaseSRWLockExclusive(&heap->map_lock);
-      ReleaseSRWLockExclusive(&dev->ww_lock);
-      if (dev->hk_ready && dev->vkt) {
-         if (heap->vk_buffer)
-            dev->vkt->DestroyBuffer(dev->vk_device, heap->vk_buffer, NULL);
-         if (heap->vk_mem)
-            dev->vkt->FreeMemory(dev->vk_device, heap->vk_mem, NULL);
-      }
-      heap->vk_buffer = VK_NULL_HANDLE;
-      heap->vk_mem = VK_NULL_HANDLE;
-
-      if (heap->owns_km_alloc && heap->km_alloc) {
-         if (dev->rt_callbacks.pfnDeallocateCb) {
-            D3D12DDICB_DEALLOCATE_0022 d12;
-            memset(&d12, 0, sizeof(d12));
-            d12.hResource = heap->rt_alloc_resource;
-            if (!d12.hResource) {
-               d12.NumAllocations = 1;
-               d12.HandleList = &heap->km_alloc;
-            }
-            dev->rt_callbacks.pfnDeallocateCb(dev->rt_device, &d12);
-         } else if (dev->kt_callbacks.pfnDeallocate2Cb) {
-            D3DDDICB_DEALLOCATE2 d2;
-            memset(&d2, 0, sizeof(d2));
-            d2.hResource = heap->rt_alloc_resource;
-            if (!d2.hResource) {
-               d2.NumAllocations = 1;
-               d2.HandleList = &heap->km_alloc;
-            }
-            dev->kt_callbacks.pfnDeallocate2Cb(dev->rt_device.handle, &d2);
-         }
-         heap->km_alloc = 0;
+      if (res->owns_reserved_heap && res->heap) {
+         struct aurora_d3d12_heap *owned = res->heap;
+         res->heap = NULL;
+         res->owns_reserved_heap = false;
+         destroy_heap_internal(dev, owned);
+         free(owned);
       }
    }
+
+   if (heap)
+      destroy_heap_internal(dev, heap);
 }
 
 void

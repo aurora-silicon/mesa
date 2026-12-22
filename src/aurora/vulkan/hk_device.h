@@ -142,12 +142,13 @@ struct hk_compute_kick;
 
 /* Initial size of a geometry heap slot (hk_cmd_draw.c). A pass that needs
  * more grows the slots of a single-backing-queue device; see
- * hk_device_grow_geometry_heap(). On Windows Pure Dynamic UMA, start smaller
- * (32 MiB) so apps don't pin 128+ MiB of contiguous shadow RAM upfront. */
-#ifdef _WIN32
-#define HK_GEOMETRY_HEAP_SIZE_B (32ull * 1024 * 1024)
-#else
+ * hk_device_grow_geometry_heap(). On Windows Pure Dynamic UMA, a
+ * single-backing-queue device (heap_slot_reuse_enabled) starts at 32 MiB and
+ * doubles on overflow so apps don't pin 128+ MiB upfront; multi-queue devices
+ * cannot grow slots so they keep the 128 MiB default. */
 #define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+#ifdef _WIN32
+#define HK_GEOMETRY_HEAP_REUSABLE_INITIAL_SIZE_B (32ull * 1024 * 1024)
 #endif
 
 /* Largest slot: poly_heap::size is a 32-bit byte count. */

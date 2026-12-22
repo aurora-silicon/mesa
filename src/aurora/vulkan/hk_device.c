@@ -1646,7 +1646,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+#ifdef _WIN32
+   dev->heap_slot_size_B = dev->heap_slot_reuse_enabled
+                              ? HK_GEOMETRY_HEAP_REUSABLE_INITIAL_SIZE_B
+                              : HK_GEOMETRY_HEAP_SIZE_B;
+#else
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+#endif
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
    /* On Windows (D3DKMT), clamp finite out-of-range float32 values to max
     * finite on R11G11B10_FLOAT ({65024, 65024, 64512}, negative -> 0) and

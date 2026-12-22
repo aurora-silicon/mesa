@@ -52,6 +52,13 @@ extern "C" {
  * Mesa-free; agx_device_d3dkmt.c static_asserts the two agree. */
 #define AGX_D3DKMT_PAGE_SIZE AGXW_PAGE_SIZE
 
+/* Fallback definition when built against a Glass contract header predating
+ * Glass#195 (bit 58 of agxw_adapter_identity.features advertises EL1 DC CVAC
+ * cleaning of direct-mapped MmCached pages listed in v6 submit read_ranges). */
+#ifndef AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN
+#define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
+#endif
+
 /* sizeof(struct drm_asahi_params_global) in the Mesa UAPI this winsys is
  * built against (agx_device_d3dkmt.c static_asserts it): the 592-byte G13/G14
  * block plus usc_generation, gpu_hal_generation, memory_limit and

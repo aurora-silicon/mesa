@@ -541,6 +541,7 @@ struct aurora_d3d12_resource {
    bool is_buffer;
    bool is_placed;
    bool is_reserved;
+   bool owns_reserved_heap;
    bool is_rt_as;
    /* Linear image in a CPU-visible custom heap; CheckSubresourceInfo reports
     * Honeykrisp's real layout for it. */
@@ -928,11 +929,6 @@ struct aurora_d3d12_query_heap {
    VkQueryType vk_type;
    /* 64-bit counters one query resolves to (D3D12 layout). */
    uint32_t resolve_words64;
-   /* Per-slot dirty bitset for non-timestamp pools so first-use clean slots
-    * begin inside active TBDR render passes without splitting or emitting a
-    * redundant CmdResetQueryPool dispatch. */
-   uint32_t bitset_words;
-   volatile LONG *dirty_bits;
 };
 
 struct aurora_d3d12_cmd_sig {
@@ -1348,6 +1344,12 @@ void APIENTRY aurora_d3d12_CheckFormatSupport(D3D12DDI_HDEVICE hDevice,
 void APIENTRY aurora_d3d12_CheckMultisampleQualityLevels(
    D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
    D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAGS Flags, UINT *pNumQualityLevels);
+void aurora_d3d12_tile_shape(D3D12DDI_RESOURCE_TYPE res_type,
+                             DXGI_FORMAT fmt,
+                             uint32_t sample_count,
+                             uint32_t *out_w,
+                             uint32_t *out_h,
+                             uint32_t *out_d);
 void APIENTRY aurora_d3d12_GetMipPacking(D3D12DDI_HDEVICE hDevice,
                                          D3D12DDI_HRESOURCE hTiledResource,
                                          UINT *pNumPackedMips,

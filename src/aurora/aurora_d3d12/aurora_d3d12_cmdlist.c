@@ -7252,13 +7252,6 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
 /* =========================================================================
  * Queries & Predication
  * ========================================================================= */
-static inline bool
-qh_bit_test_and_set(volatile LONG *bits, UINT idx)
-{
-   LONG mask = 1L << (idx & 31u);
-   return (InterlockedOr(&bits[idx >> 5], mask) & mask) != 0;
-}
-
 /* D3D12 queries need no explicit reset: issuing one (BeginQuery, or EndQuery
  * of a timestamp) restarts it. Vulkan resets outside a render pass, so the
  * driver's implicit render pass ends first; inside an application render pass
@@ -7293,10 +7286,10 @@ aurora_d3d12_BeginQuery(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQH,
    if (Type == D3D12DDI_QUERY_TYPE_TIMESTAMP)
       return;
 
-   if (!cmd->dev->vk_caps.host_query_reset || !qh->dirty_bits ||
-       qh_bit_test_and_set(qh->dirty_bits, Index)) {
-      query_reset_range_before_use(cmd, qh, Index, 1);
-   }
+   /* Always record a GPU-side query reset before BeginQuery so reusable
+    * command lists (executed multiple times) and command lists submitted out
+    * of recording order always start from a clean, zeroed query slot. */
+   query_reset_range_before_use(cmd, qh, Index, 1);
    if (Type >= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
        Type <= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       if (qh->vk_type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
@@ -7331,14 +7324,20 @@ aurora_d3d12_EndQuery(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQH,
    if (Type == D3D12DDI_QUERY_TYPE_TIMESTAMP) {
       /* CreateQueryHeap already host-reset all slots and Honeykrisp
        * CmdWriteTimestamp2 unconditionally overwrites the 64-bit timestamp
-       * cell (supporting in-render-pass stamps natively), so avoid breaking
-       * the active TBDR render pass or dispatching a redundant compute reset. */
+       * cell (with no separate availability word and supporting in-render-pass
+       * stamps natively), so avoid breaking the active TBDR render pass or
+       * dispatching a redundant compute reset. */
       if (!cmd->dev->vk_caps.host_query_reset)
          query_reset_range_before_use(cmd, qh, Index, 1);
       cmd->dev->vkt->CmdWriteTimestamp2(cmd->vk_cmd,
                                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                         qh->vk_pool, Index);
    } else {
+      /* BeginQuery ended any implicit render pass to reset the query slot, so
+       * EndQuery must also end any implicit render pass opened in between so
+       * Begin/EndQuery always execute at the same render-pass nesting level
+       * (explicit BeginRenderPass scopes remain untouched). */
+      end_render_pass_if_active(cmd);
       if (Type >= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
           Type <= D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3) {
          if (qh->vk_type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
@@ -8830,6 +8829,142 @@ aurora_d3d12_DiscardResource(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes
                              CONST D3D12DDIARG_DISCARD_RESOURCE_0003 *pArgs)
 { (void)hCmd; (void)hRes; (void)pArgs; }
 
+static void
+flush_tile_copy_batch(struct aurora_d3d12_cmdlist *cmd,
+                      struct aurora_d3d12_resource *res,
+                      struct aurora_d3d12_resource *buf,
+                      bool buf_to_res,
+                      VkBufferImageCopy *batch,
+                      uint32_t *batch_count)
+{
+   if (*batch_count == 0)
+      return;
+   if (buf_to_res) {
+      cmd->dev->vkt->CmdCopyBufferToImage(
+         cmd->vk_cmd, buf->vk_buffer, res->vk_image,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, *batch_count, batch);
+   } else {
+      cmd->dev->vkt->CmdCopyImageToBuffer(
+         cmd->vk_cmd, res->vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         buf->vk_buffer, *batch_count, batch);
+   }
+   *batch_count = 0;
+}
+
+static void
+emit_one_tile_copy(struct aurora_d3d12_cmdlist *cmd,
+                   struct aurora_d3d12_resource *res,
+                   struct aurora_d3d12_resource *buf,
+                   bool buf_to_res,
+                   uint32_t subresource,
+                   uint32_t tx, uint32_t ty, uint32_t tz,
+                   uint32_t tw, uint32_t th, uint32_t td,
+                   uint32_t bdim, uint32_t bbytes,
+                   uint64_t buf_off,
+                   VkBufferImageCopy *batch,
+                   uint32_t *batch_count,
+                   uint32_t batch_cap)
+{
+   uint32_t mip = 0, layer = 0, plane = 0;
+   VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+   decompose_subresource(res, subresource, &mip, &layer, &plane, &aspect);
+
+   const bool is_3d = res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D;
+   const uint32_t mw = mip_dim(res->desc.Width, mip);
+   const uint32_t mh = mip_dim(res->desc.Height, mip);
+   const uint32_t md = is_3d ? mip_dim(res->desc.DepthOrArraySize, mip) : 1u;
+
+   const uint64_t ox = (uint64_t)tx * tw;
+   const uint64_t oy = (uint64_t)ty * th;
+   const uint64_t oz = is_3d ? ((uint64_t)tz * td) : 0u;
+   if (ox >= mw || oy >= mh || oz >= md)
+      return;
+
+   uint32_t ew = (mw - (uint32_t)ox < tw) ? (mw - (uint32_t)ox) : tw;
+   uint32_t eh = (mh - (uint32_t)oy < th) ? (mh - (uint32_t)oy) : th;
+   uint32_t ed = (md - (uint32_t)oz < td) ? (md - (uint32_t)oz) : td;
+   if (ew == 0 || eh == 0 || ed == 0)
+      return;
+
+   uint32_t tile_bdim = bdim;
+   uint32_t tile_bbytes = bbytes;
+   if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      tile_bdim = 1u;
+      tile_bbytes = 1u;
+   } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      tile_bdim = 1u;
+      tile_bbytes = (res->vk_format == VK_FORMAT_D16_UNORM) ? 2u : 4u;
+   }
+   if (tile_bbytes == 0)
+      tile_bbytes = 4u;
+
+   const uint64_t pitch_bytes = (uint64_t)(tw / tile_bdim) * tile_bbytes;
+   const uint64_t slice_bytes = pitch_bytes * (uint64_t)(th / tile_bdim);
+   const uint64_t row_blocks = (ew + tile_bdim - 1u) / tile_bdim;
+   const uint64_t rows = (eh + tile_bdim - 1u) / tile_bdim;
+   const uint64_t need_bytes =
+      (uint64_t)(ed - 1u) * slice_bytes +
+      (rows > 0 ? (rows - 1u) * pitch_bytes : 0u) +
+      row_blocks * tile_bbytes;
+   if (buf_off > buf->vk_buffer_size ||
+       need_bytes > buf->vk_buffer_size - buf_off)
+      return;
+
+   VkBufferImageCopy bic = {
+      .bufferOffset = buf_off,
+      .bufferRowLength = tw,
+      .bufferImageHeight = th,
+      .imageSubresource = {
+         .aspectMask = aspect,
+         .mipLevel = mip,
+         .baseArrayLayer = layer,
+         .layerCount = 1,
+      },
+      .imageOffset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+      .imageExtent = { ew, eh, ed },
+   };
+
+   if (res_depth_is_emulated_d24(res, aspect)) {
+      flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, batch_count);
+      if (buf_to_res) {
+         VkBuffer copy_src = buf->vk_buffer;
+         VkBuffer tmp = alloc_temp_buf_usage(
+            cmd->dev, cmd->alloc, need_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+         if (tmp) {
+            emit_full_memory_barrier(cmd);
+            VkBufferCopy bc = {
+               .srcOffset = buf_off, .dstOffset = 0, .size = need_bytes,
+            };
+            cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, buf->vk_buffer, tmp, 1, &bc);
+            if (d24_convert_region(cmd, tmp, 0, ew, (uint32_t)pitch_bytes, eh,
+                                   (uint32_t)slice_bytes, ed, false)) {
+               copy_src = tmp;
+               bic.bufferOffset = 0;
+            }
+            transition_image(cmd, res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+         }
+         cmd->dev->vkt->CmdCopyBufferToImage(
+            cmd->vk_cmd, copy_src, res->vk_image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+      } else {
+         cmd->dev->vkt->CmdCopyImageToBuffer(
+            cmd->vk_cmd, res->vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            buf->vk_buffer, 1, &bic);
+         d24_convert_region(cmd, buf->vk_buffer, buf_off, ew,
+                            (uint32_t)pitch_bytes, eh, (uint32_t)slice_bytes,
+                            ed, true);
+      }
+      return;
+   }
+
+   batch[(*batch_count)++] = bic;
+   if (*batch_count == batch_cap)
+      flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, batch_count);
+}
+
 static VOID APIENTRY
 aurora_d3d12_CopyTiles(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes,
                        const D3D12DDI_TILED_RESOURCE_COORDINATE *pCoord,
@@ -8837,10 +8972,199 @@ aurora_d3d12_CopyTiles(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes,
                        D3D12DDI_HRESOURCE hBuf, UINT64 Off,
                        D3D12DDI_TILE_COPY_FLAGS Flags)
 {
-   aurora_d3d12_log("STUB CopyTiles res=%p buf=%p off=%llu flags=0x%x",
-                    hRes.pDrvPrivate, hBuf.pDrvPrivate,
-                    (unsigned long long)Off, (unsigned)Flags);
-   (void)hCmd; (void)pCoord; (void)pSize;
+   struct aurora_d3d12_cmdlist *cmd =
+      (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
+   struct aurora_d3d12_resource *res =
+      (struct aurora_d3d12_resource *)hRes.pDrvPrivate;
+   struct aurora_d3d12_resource *buf =
+      (struct aurora_d3d12_resource *)hBuf.pDrvPrivate;
+   if (!cmd || !cmd->vk_cmd || !res || !buf || !buf->vk_buffer)
+      return;
+
+   const bool buf_to_res =
+      (Flags & D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
+   const bool res_to_buf =
+      (Flags & D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
+   if (buf_to_res == res_to_buf)
+      return;
+
+   if (buf_to_res) {
+      if (buf->heap)
+         aurora_d3d12_heap_promote_cpu_write(buf->heap);
+      if (res->heap)
+         aurora_d3d12_heap_disable_write_watch(res->heap);
+   } else {
+      if (res->heap)
+         aurora_d3d12_heap_promote_cpu_write(res->heap);
+      if (buf->heap)
+         aurora_d3d12_heap_disable_write_watch(buf->heap);
+   }
+
+   end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, res);
+   flush_pending_uav_barrier_all(cmd);
+
+   /* Buffer tiled resource: 64 KiB linear tiles */
+   if (res->is_buffer) {
+      if (!res->vk_buffer)
+         return;
+      const uint64_t tile_x = pCoord ? (uint64_t)pCoord->X : 0u;
+      const uint64_t res_off = tile_x * 65536u;
+      if (res_off >= res->vk_buffer_size || Off >= buf->vk_buffer_size)
+         return;
+      uint64_t num_tiles = 0;
+      if (!pSize) {
+         uint64_t total_tiles = (res->desc.Width + 65535u) / 65536u;
+         num_tiles = (total_tiles > tile_x) ? (total_tiles - tile_x) : 0u;
+      } else if (pSize->UseBox) {
+         num_tiles = (uint64_t)pSize->Width;
+      } else {
+         num_tiles = (uint64_t)pSize->NumTiles;
+      }
+      if (num_tiles == 0)
+         return;
+      uint64_t copy_bytes = num_tiles * 65536u;
+      if (copy_bytes > res->vk_buffer_size - res_off)
+         copy_bytes = res->vk_buffer_size - res_off;
+      if (copy_bytes > buf->vk_buffer_size - Off)
+         copy_bytes = buf->vk_buffer_size - Off;
+      if (copy_bytes == 0)
+         return;
+
+      VkBufferCopy region;
+      if (buf_to_res) {
+         region = (VkBufferCopy){
+            .srcOffset = Off, .dstOffset = res_off, .size = copy_bytes,
+         };
+         cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, buf->vk_buffer,
+                                      res->vk_buffer, 1, &region);
+         cmdlist_note_buffer_copy(cmd, res, res_off, buf, Off, copy_bytes);
+      } else {
+         region = (VkBufferCopy){
+            .srcOffset = res_off, .dstOffset = Off, .size = copy_bytes,
+         };
+         cmd->dev->vkt->CmdCopyBuffer(cmd->vk_cmd, res->vk_buffer,
+                                      buf->vk_buffer, 1, &region);
+         cmdlist_note_buffer_copy(cmd, buf, Off, res, res_off, copy_bytes);
+      }
+      cmd->has_commands = true;
+      return;
+   }
+
+   /* Texture tiled resource (1D / 2D / 3D / Array) */
+   if (!res->vk_image)
+      return;
+   if (res->desc.SampleDesc.Count > 1u) {
+      aurora_d3d12_log("CopyTiles: MSAA texture (samples=%u) unsupported by VkBufferImageCopy",
+                       (unsigned)res->desc.SampleDesc.Count);
+      return;
+   }
+
+   transition_image(cmd, res,
+                    buf_to_res ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                               : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+   uint32_t tw = 1u, th = 1u, td = 1u;
+   aurora_d3d12_tile_shape(res->desc.ResourceType, res->desc.Format, 1u,
+                           &tw, &th, &td);
+   const uint32_t bdim = aurora_d3d12_format_block_dim(res->desc.Format);
+   const uint32_t bbytes = aurora_d3d12_format_block_bytes(res->desc.Format);
+   const bool is_3d = res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D;
+   const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+   const uint32_t arr = is_3d
+      ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+   const uint32_t planes = aurora_d3d12_format_plane_count(res->desc.Format);
+   const uint32_t total_subs = mips * arr * planes;
+
+   const uint32_t base_sub = pCoord ? pCoord->Subresource : 0u;
+   const uint32_t base_x = pCoord ? pCoord->X : 0u;
+   const uint32_t base_y = pCoord ? pCoord->Y : 0u;
+   const uint32_t base_z = pCoord ? pCoord->Z : 0u;
+
+   VkBufferImageCopy batch[64];
+   uint32_t batch_count = 0;
+
+   if (pSize && pSize->UseBox) {
+      const uint32_t bw = pSize->Width ? pSize->Width : 1u;
+      const uint32_t bh = pSize->Height ? pSize->Height : 1u;
+      const uint32_t bd = pSize->Depth ? pSize->Depth : 1u;
+      uint32_t base_mip = 0, base_layer = 0, base_plane = 0;
+      VkImageAspectFlags unused_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+      decompose_subresource(res, base_sub, &base_mip, &base_layer,
+                            &base_plane, &unused_aspect);
+
+      uint64_t tile_idx = 0;
+      for (uint32_t dz = 0; dz < bd; dz++) {
+         uint32_t cur_sub = base_sub;
+         uint32_t cur_tz = base_z;
+         bool slice_valid = true;
+         if (is_3d) {
+            cur_tz = base_z + dz;
+         } else {
+            uint32_t cur_layer = base_layer + dz;
+            if (cur_layer >= arr)
+               slice_valid = false;
+            else
+               cur_sub = base_mip + cur_layer * mips + base_plane * mips * arr;
+         }
+         for (uint32_t dy = 0; dy < bh; dy++) {
+            for (uint32_t dx = 0; dx < bw; dx++) {
+               if (slice_valid && cur_sub < total_subs) {
+                  emit_one_tile_copy(cmd, res, buf, buf_to_res, cur_sub,
+                                     base_x + dx, base_y + dy, cur_tz,
+                                     tw, th, td, bdim, bbytes,
+                                     Off + tile_idx * 65536u,
+                                     batch, &batch_count, ARRAY_SIZE(batch));
+               }
+               tile_idx++;
+            }
+         }
+      }
+   } else {
+      uint32_t sub = base_sub;
+      uint32_t tx = base_x;
+      uint32_t ty = base_y;
+      uint32_t tz = is_3d ? base_z : 0u;
+      const uint64_t avail_bytes =
+         (Off < buf->vk_buffer_size) ? (buf->vk_buffer_size - Off) : 0u;
+      const uint64_t max_tiles = pSize ? (uint64_t)pSize->NumTiles : UINT64_MAX;
+      for (uint64_t tile_idx = 0; tile_idx < max_tiles && sub < total_subs;
+           tile_idx++) {
+         if (tile_idx > UINT64_MAX / 65536u || tile_idx * 65536u >= avail_bytes)
+            break;
+         uint32_t mip = 0, layer = 0, plane = 0;
+         VkImageAspectFlags unused_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+         decompose_subresource(res, sub, &mip, &layer, &plane, &unused_aspect);
+         const uint32_t mw = mip_dim(res->desc.Width, mip);
+         const uint32_t mh = mip_dim(res->desc.Height, mip);
+         const uint32_t md = is_3d ? mip_dim(res->desc.DepthOrArraySize, mip) : 1u;
+         const uint32_t tiles_x = (mw + tw - 1u) / tw;
+         const uint32_t tiles_y = (mh + th - 1u) / th;
+         const uint32_t tiles_z = is_3d ? ((md + td - 1u) / td) : 1u;
+
+         emit_one_tile_copy(cmd, res, buf, buf_to_res, sub,
+                            tx, ty, tz, tw, th, td, bdim, bbytes,
+                            Off + tile_idx * 65536u,
+                            batch, &batch_count, ARRAY_SIZE(batch));
+
+         tx++;
+         if (tx >= tiles_x) {
+            tx = 0;
+            ty++;
+            if (ty >= tiles_y) {
+               ty = 0;
+               tz++;
+               if (tz >= tiles_z) {
+                  tz = 0;
+                  sub++;
+               }
+            }
+         }
+      }
+   }
+
+   flush_tile_copy_batch(cmd, res, buf, buf_to_res, batch, &batch_count);
+   cmd->has_commands = true;
 }
 
 static VOID APIENTRY

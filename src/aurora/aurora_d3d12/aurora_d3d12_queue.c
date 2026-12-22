@@ -1102,6 +1102,9 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
    ReleaseSRWLockExclusive(&q->exec_lock);
 }
 
+/* Reserved resources are backed eagerly with full DEFAULT memory at creation
+ * (see create_heap_and_resource_common), so tile mapping updates only need to
+ * preserve queue ordering between prior and subsequent GPU work. */
 static VOID APIENTRY
 aurora_d3d12_UpdateTileMappings(
    D3D12DDI_HCOMMANDQUEUE hQ, D3D12DDI_HRESOURCE hRes, UINT NumRegions,
@@ -1112,8 +1115,6 @@ aurora_d3d12_UpdateTileMappings(
    D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
-   aurora_d3d12_log("STUB UpdateTileMappings res=%p regions=%u heap=%p ranges=%u flags=0x%x",
-                    hRes.pDrvPrivate, NumRegions, hHeap.pDrvPrivate, NumRanges, (unsigned)Flags);
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
@@ -1131,8 +1132,6 @@ aurora_d3d12_CopyTileMappings(
    const D3D12DDI_TILE_REGION_SIZE *pSize, D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
-   aurora_d3d12_log("STUB CopyTileMappings dst=%p src=%p flags=0x%x",
-                    hDst.pDrvPrivate, hSrc.pDrvPrivate, (unsigned)Flags);
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
@@ -1302,14 +1301,6 @@ aurora_d3d12_CreateQueryHeap(D3D12DDI_HDEVICE hDevice,
 
    qh->vk_pool = pool;
    qh->vk_type = qpci.queryType;
-   if (qpci.queryType != VK_QUERY_TYPE_TIMESTAMP && pArgs->Count > 0) {
-      uint32_t words = (pArgs->Count + 31u) / 32u;
-      volatile LONG *bits = (volatile LONG *)calloc(words, sizeof(LONG));
-      if (bits) {
-         qh->bitset_words = words;
-         qh->dirty_bits = bits;
-      }
-   }
 
    if (pArgs->Type == D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 &&
        dev->vk_caps.mesh_shader_queries) {
@@ -1344,9 +1335,6 @@ aurora_d3d12_DestroyQueryHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HQUERYHEAP hQH)
    if (qh->vk_pool && dev && dev->vkt)
       dev->vkt->DestroyQueryPool(dev->vk_device, qh->vk_pool, NULL);
    qh->vk_pool = VK_NULL_HANDLE;
-   free((void *)qh->dirty_bits);
-   qh->dirty_bits = NULL;
-   qh->bitset_words = 0;
 }
 
 static SIZE_T APIENTRY
