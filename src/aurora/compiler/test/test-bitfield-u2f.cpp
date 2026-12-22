@@ -545,10 +545,8 @@ TEST(BitfieldU2F, KeepCheapBytes)
             const bool neighbour_in_x = set & (1u << (i ^ 1));
             nir_def *f = nir_u2f32(&b, byte_of(&b, in_x ? x : other, i, form));
             nir_mov(&b, add ? nir_fadd_imm(&b, f, 0.5) : f);
-            /* Form 1 shifts byte 1 down first, so it is as cheap as byte 0. */
-            const bool in_place = i == 0 || (i == 1 && form == 1);
             kept += i >= 2 || in_x == neighbour_in_x ||
-                    (in_place && !add && !from_float);
+                    (i == 0 && !add && !from_float);
          }
          agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_CHEAP);
          EXPECT_EQ(count(b.shader, nir_op_u2f32), kept);
@@ -565,6 +563,7 @@ enum byte_source {
    UNPACKED_HALF,
    SIGNED_HALF,
    EXTRACTED_FIELD,
+   PACKED_HALVES,
 };
 
 /* Conversions in an AGX3B program that converts this set of bytes */
@@ -575,7 +574,8 @@ count_agx3b_conversions(unsigned set, float add, enum byte_source source,
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "bytes");
    nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
-   const bool half = source == WIDENED_HALF || source == SIGNED_HALF;
+   const bool half = source == WIDENED_HALF || source == SIGNED_HALF ||
+                     source == PACKED_HALVES;
    nir_def *q = nir_load_global(&b, 1, half ? 16 : 32, addr);
    if (source == CONVERTED_FLOAT)
       q = nir_f2i32(&b, q);
@@ -585,6 +585,8 @@ count_agx3b_conversions(unsigned set, float add, enum byte_source source,
       q = nir_i2i32(&b, q);
    else if (source == EXTRACTED_FIELD)
       q = nir_ubitfield_extract_imm(&b, q, 8, 16);
+   else if (source == PACKED_HALVES)
+      q = nir_pack_32_2x16_split(&b, q, nir_iadd_imm(&b, q, 1));
    for (unsigned i = 0; i < 4; ++i) {
       if (!(set & (1u << i)))
          continue;
@@ -638,7 +640,8 @@ TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
       {0x1, 0.5f, WORD, 0, 0},         /* the add takes the bias */
       {0x1, 0.5f, WIDENED_HALF, 1, 0}, /* widening it costs more */
       {0x1, 0.5f, SIGNED_HALF, 1, 0},
-      {0x1, 0.0f, EXTRACTED_FIELD, 1, 0}, /* byte 1, already in place */
+      {0x1, 0.5f, PACKED_HALVES, 1, 0},
+      {0x1, 0.0f, EXTRACTED_FIELD, 0, 0}, /* byte 1, extracted either way */
       {0x1, 0.0f, CONVERTED_FLOAT, 0, 0}, /* a second conversion would wait */
       {0x2, 0.0f, WORD, 0, 0},
       {0x4, 0.0f, WORD, 1, 0},
