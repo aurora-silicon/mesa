@@ -553,9 +553,9 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
  * threads rather than dropping to 384-448. */
 TEST(SampledComputeRegisterCap, ExcessiveTightSpillsRetryAtLooseCap)
 {
-   /* 4 texture loads and 86 live 32-bit values (~172 halves): at 144 halves
+   /* 4 texture loads and 90 live 32-bit values (~180 halves): at 144 halves
     * the spill traffic exceeds the per-sample budget, at 160 it fits. */
-   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 86);
+   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 90);
    ASSERT_NE(nir, nullptr);
 
    agx_shader_key key = {};
@@ -1520,6 +1520,21 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
       &agx3b_wide, &narrow, AGX_AGX3B_RT_REGISTER_BUDGET));
 }
 
+TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
+{
+   agx_shader_info info = {};
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS + 1;
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS;
+   EXPECT_TRUE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS - 1;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = 100000;
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+}
+
 TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
 {
    agx_shader_info serial = {};
@@ -1914,11 +1929,14 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtBudgetClimb)
 {
    glsl_type_singleton_init_or_ref();
    struct agx_shader_info first = {}, retried = {};
-   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, false, &first));
-   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, true, &retried));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, false, &first));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, true, &retried));
 
+   /* A few spills are cheaper than the threads a larger budget loses, and do
+    * not start the climb. If this fails, the shader needs a new size. */
    ASSERT_GT(first.ra_spill_ops, 0u);
    ASSERT_LE(first.nr_gprs, 160u);
+   ASSERT_TRUE(agx_m5_compute_retry_needed(true, 176, &first));
 
    EXPECT_EQ(retried.ra_spill_ops, 0u);
    EXPECT_EQ(retried.ra_spill_bytes, 0u);

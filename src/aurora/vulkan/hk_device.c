@@ -1663,6 +1663,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
+      if (dev->rt_compile_queue_ok)
+         hk_twin_prebuild_init(dev);
    }
 
    const bool tier0_requested = hk_device_tier0_reopt_requested(
@@ -1671,17 +1673,25 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                                        agx_get_compiler_debug())) {
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
-      if (util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
-                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                             UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
-                          NULL)) {
+      const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
+      const bool queue_ok =
+         util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
+                         reopt_flags, NULL);
+      if (queue_ok && util_queue_init(&dev->reopt.recover_queue, "hk:recover",
+                                      512, 1, reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
+      } else if (queue_ok) {
+         util_queue_destroy(&dev->reopt.queue);
       }
    }
+   dev->reopt.replay =
+      !dev->reopt.initialized &&
+      hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
 
    return VK_SUCCESS;
 
@@ -1800,12 +1810,15 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
       util_queue_finish(&dev->reopt.queue);
+      util_queue_finish(&dev->reopt.recover_queue);
       util_queue_destroy(&dev->reopt.queue);
+      util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);
       mtx_destroy(&dev->reopt.pause_mtx);
       dev->reopt.initialized = false;
    }
 
+   hk_twin_prebuild_finish(dev);
    if (dev->rt_compile_queue_ok)
       util_queue_destroy(&dev->rt_compile_queue);
 
