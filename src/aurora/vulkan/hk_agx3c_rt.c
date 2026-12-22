@@ -39,6 +39,10 @@ static_assert(HK_M5_RT_TRI_SLOT >= HK_M5_RT_TRI_SLOT_BASE &&
                  HK_M5_RT_SERIAL_SLOT_BASE + HK_M5_RT_SERIAL_SLOT_COUNT <= HK_M5_RT_SLOTS,
               "triangle, AABB, and serial slots fit the table");
 
+static_assert(0u - SpvRayFlagsCullBackFacingTrianglesKHRMask > 0xff800000u &&
+                 0u - SpvRayFlagsCullFrontFacingTrianglesKHRMask > 0xff800000u,
+              "a negated face-cull flag is a NaN");
+
 #define HK_M5_RT_SCS_STATE_B 0x8000u
 #define HK_M5_RT_SCS_PAGE_B  4096u
 
@@ -237,51 +241,128 @@ rt_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def *v2_x)
 /* Watertight ownership of a hit on an edge or vertex, matching
  * hk_nir_lower_m5_ray_queries.c, for vertices sheared relative to the ray
  * origin. swapped restores the x and y order the ownership rules are stated
- * in, so neighbours that see a shared edge from any side agree on it. */
+ * in, so neighbours that see a shared edge from any side agree on it. A
+ * triangle seen edge-on has all three edge functions zero and is no hit. */
 static nir_def *
-rt_test_sheared_tri_tie(nir_builder *b, nir_def *sa, nir_def *sb, nir_def *sc,
+rt_owns_sheared_tri_tie(nir_builder *b, nir_def *sa, nir_def *sb, nir_def *sc,
                         nir_def *swapped, nir_def *u, nir_def *vv, nir_def *w)
 {
-   uint32_t fp_math_ctrl = b->fp_math_ctrl;
-   b->fp_math_ctrl |= nir_fp_exact;
-
    nir_def *edge_a = nir_feq_imm(b, u, 0.0f);
    nir_def *edge_b = nir_feq_imm(b, vv, 0.0f);
    nir_def *edge_c = nir_feq_imm(b, w, 0.0f);
-   nir_def *true_def = nir_imm_true(b);
-   nir_def *tie = true_def;
-   nir_if *tie_if = nir_push_if(
-      b, nir_ior(b, edge_a, nir_ior(b, edge_b, edge_c)));
-   tie_if->control = nir_selection_control_dont_flatten;
-   {
-      nir_def *ax = nir_channel(b, sa, 0), *ay = nir_channel(b, sa, 1);
-      nir_def *bx = nir_channel(b, sb, 0), *by = nir_channel(b, sb, 1);
-      nir_def *cx = nir_channel(b, sc, 0), *cy = nir_channel(b, sc, 1);
-      nir_def *tax = nir_bcsel(b, swapped, ay, ax);
-      nir_def *tay = nir_bcsel(b, swapped, ax, ay);
-      nir_def *tbx = nir_bcsel(b, swapped, by, bx);
-      nir_def *tby = nir_bcsel(b, swapped, bx, by);
-      nir_def *tcx = nir_bcsel(b, swapped, cy, cx);
-      nir_def *tcy = nir_bcsel(b, swapped, cx, cy);
-      nir_def *own_edge = nir_ior(
-         b,
-         nir_ior(b, nir_iand(b, edge_a, rt_intersect_edge(b, tbx, tby, tcx, tcy)),
-                 nir_iand(b, edge_b, rt_intersect_edge(b, tcx, tcy, tax, tay))),
-         nir_iand(b, edge_c, rt_intersect_edge(b, tax, tay, tbx, tby)));
-      nir_def *vert_a = nir_iand(b, edge_b, edge_c);
-      nir_def *vert_b = nir_iand(b, edge_a, edge_c);
-      nir_def *vert_c = nir_iand(b, edge_a, edge_b);
-      nir_def *own_vertex = nir_ior(
-         b,
-         nir_ior(b, nir_iand(b, vert_a, rt_intersect_vertex(b, tax, tbx, tcx)),
-                 nir_iand(b, vert_b, rt_intersect_vertex(b, tbx, tcx, tax))),
-         nir_iand(b, vert_c, rt_intersect_vertex(b, tcx, tax, tbx)));
-      nir_def *is_vertex = nir_ior(b, nir_ior(b, vert_a, vert_b), vert_c);
-      tie = nir_iand(b, own_edge, nir_ior(b, nir_inot(b, is_vertex), own_vertex));
-   }
-   nir_pop_if(b, NULL);
+   nir_def *ax = nir_channel(b, sa, 0), *ay = nir_channel(b, sa, 1);
+   nir_def *bx = nir_channel(b, sb, 0), *by = nir_channel(b, sb, 1);
+   nir_def *cx = nir_channel(b, sc, 0), *cy = nir_channel(b, sc, 1);
+   nir_def *tax = nir_bcsel(b, swapped, ay, ax);
+   nir_def *tay = nir_bcsel(b, swapped, ax, ay);
+   nir_def *tbx = nir_bcsel(b, swapped, by, bx);
+   nir_def *tby = nir_bcsel(b, swapped, bx, by);
+   nir_def *tcx = nir_bcsel(b, swapped, cy, cx);
+   nir_def *tcy = nir_bcsel(b, swapped, cx, cy);
+   nir_def *own_edge = nir_ior(
+      b,
+      nir_ior(b, nir_iand(b, edge_a, rt_intersect_edge(b, tbx, tby, tcx, tcy)),
+              nir_iand(b, edge_b, rt_intersect_edge(b, tcx, tcy, tax, tay))),
+      nir_iand(b, edge_c, rt_intersect_edge(b, tax, tay, tbx, tby)));
+   nir_def *vert_a = nir_iand(b, edge_b, edge_c);
+   nir_def *vert_b = nir_iand(b, edge_a, edge_c);
+   nir_def *vert_c = nir_iand(b, edge_a, edge_b);
+   nir_def *own_vertex = nir_ior(
+      b,
+      nir_ior(b, nir_iand(b, vert_a, rt_intersect_vertex(b, tax, tbx, tcx)),
+              nir_iand(b, vert_b, rt_intersect_vertex(b, tbx, tcx, tax))),
+      nir_iand(b, vert_c, rt_intersect_vertex(b, tcx, tax, tbx)));
+   nir_def *is_vertex = nir_ior(b, nir_ior(b, vert_a, vert_b), vert_c);
+   nir_def *edge_on = nir_iand(b, vert_a, edge_a);
+   return nir_iand(b, nir_iand(b, own_edge, nir_inot(b, edge_on)),
+                   nir_ior(b, nir_inot(b, is_vertex), own_vertex));
+}
+
+/* One triangle of a leaf. Everything but hit is meaningful only in lanes
+ * where hit is set. */
+struct rt_tri_hit {
+   nir_def *hit;
+   nir_def *positive; /* the edge functions are >= 0 rather than <= 0 */
+   nir_def *t, *b1, *b2;
+};
+
+/* Edge function of the sheared vertices p and q. Apart from the sign of a zero,
+ * rt_edge(q, p) is exactly -rt_edge(p, q). Fused arithmetic would break that
+ * and open the edge two triangles share. */
+static nir_def *
+rt_edge(nir_builder *b, nir_def *p, nir_def *q)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *e = nir_fsub(
+      b, nir_fmul(b, nir_channel(b, p, 0), nir_channel(b, q, 1)),
+      nir_fmul(b, nir_channel(b, p, 1), nir_channel(b, q, 0)));
    b->fp_math_ctrl = fp_math_ctrl;
-   return nir_if_phi(b, tie, true_def);
+   return e;
+}
+
+/* Watertight edge test of the triangle sa, sb, sc with the edge functions u,
+ * vv, w opposite them. ge_bound and le_bound are 0 for a winding to accept and
+ * NaN for one to cull, which no edge function compares against.
+ *
+ * The minimum and maximum ignore a NaN edge function when another is a
+ * number. Such a triangle may pass here, but its t is NaN, so
+ * rt_tri_distance() rejects it. */
+static struct rt_tri_hit
+rt_tri_coverage(nir_builder *b, nir_def *sa, nir_def *sb, nir_def *sc,
+                nir_def *u, nir_def *vv, nir_def *w, nir_def *swapped,
+                nir_def *ge_bound, nir_def *le_bound)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |=
+      nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+   nir_def *lo = nir_fmin(b, nir_fmin(b, u, vv), w);
+   nir_def *hi = nir_fmax(b, nir_fmax(b, u, vv), w);
+   nir_def *positive = nir_fge_imm(b, lo, 0.0f);
+   nir_def *hit =
+      nir_ior(b, nir_fge(b, lo, ge_bound), nir_fge(b, le_bound, hi));
+
+   /* With no edge function of the other sign, the one closest to zero is zero
+    * exactly when the ray meets an edge or a vertex. Mixed signs pick the
+    * positive maximum, so a miss does not enter the rare path. */
+   nir_def *closest = nir_bcsel(b, positive, lo, hi);
+   nir_if *tie_if = nir_push_if(b, nir_feq_imm(b, closest, 0.0f));
+   tie_if->control = nir_selection_control_dont_flatten;
+   nir_def *owned = nir_iand(
+      b, hit, rt_owns_sheared_tri_tie(b, sa, sb, sc, swapped, u, vv, w));
+   nir_pop_if(b, NULL);
+   hit = nir_if_phi(b, owned, hit);
+
+   b->fp_math_ctrl = fp_math_ctrl;
+   return (struct rt_tri_hit){.hit = hit, .positive = positive};
+}
+
+/* Distance and barycentrics of a covered triangle, and whether tmin <= t <=
+ * tmax. A NaN t (or a NaN bound) fails the comparisons. */
+static void
+rt_tri_distance(nir_builder *b, struct rt_tri_hit *hit, nir_def *sa,
+                nir_def *sb, nir_def *sc, nir_def *u, nir_def *vv, nir_def *w,
+                nir_def *tmin, nir_def *tmax)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |=
+      nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
+
+   nir_def *t_num = nir_fadd(
+      b,
+      nir_fadd(b, nir_fmul(b, u, nir_channel(b, sa, 2)),
+               nir_fmul(b, vv, nir_channel(b, sb, 2))),
+      nir_fmul(b, w, nir_channel(b, sc, 2)));
+   nir_def *inv_det = nir_frcp(b, nir_fadd(b, u, nir_fadd(b, vv, w)));
+   hit->t = nir_fmul(b, t_num, inv_det);
+   hit->b1 = nir_fmul(b, vv, inv_det);
+   hit->b2 = nir_fmul(b, w, inv_det);
+   hit->hit = nir_iand(
+      b, hit->hit,
+      nir_iand(b, nir_fge(b, hit->t, tmin), nir_fge(b, tmax, hit->t)));
+
+   b->fp_math_ctrl = fp_math_ctrl;
 }
 
 static nir_def *
@@ -293,6 +374,35 @@ rt_rotate_bary(nir_builder *b, nir_def *rot, nir_def *b1, nir_def *b2)
    nir_def *u = nir_bcsel(b, rot2, b2, nir_bcsel(b, rot1, b0, b1));
    nir_def *v = nir_bcsel(b, rot2, b0, nir_bcsel(b, rot1, b1, b2));
    return nir_vec2(b, u, v);
+}
+
+/* Write the 32-byte s10 record of a triangle hit, committed or candidate.
+ * flags holds HK_M5_RT_CAND_FRONTFACE and HK_M5_RT_S10_LEAF_TRI_B. */
+static void
+rt_store_tri_record(nir_builder *b, nir_def *at, nir_def *leaf_va,
+                    nir_def *inst_w, nir_def *geom_word, nir_def *prim_word,
+                    nir_def *flags, nir_def *t, nir_def *b1, nir_def *b2)
+{
+   nir_def *bary = rt_rotate_bary(
+      b, nir_ushr_imm(b, prim_word, M5_PRIM_ROTATION_SHIFT), b1, b2);
+   rt_scs_store(b,
+                nir_vec4(b, t, nir_channel(b, bary, 0), nir_channel(b, bary, 1),
+                         nir_iand_imm(b, prim_word, M5_PRIM_INDEX_MASK)),
+                at);
+
+   nir_def *leaf_lo = nir_iand_imm(b, nir_unpack_64_2x32_split_x(b, leaf_va),
+                                   HK_M5_RT_S10_LEAF_LO_MASK);
+   nir_def *leaf_hi = nir_unpack_64_2x32_split_y(b, leaf_va);
+   nir_def *inst_hi_tagged =
+      nir_ior(b,
+              nir_iand_imm(b, nir_channel(b, inst_w, 1),
+                           HK_M5_RT_S10_INST_HI_MASK),
+              nir_ishl_imm(b, leaf_hi, HK_M5_RT_S10_LEAF_HI_SHIFT));
+   rt_scs_store(b,
+                nir_vec4(b, nir_iand_imm(b, geom_word, M5_TRI_GEOMETRY_MASK),
+                         nir_ior(b, leaf_lo, flags), nir_channel(b, inst_w, 0),
+                         inst_hi_tagged),
+                nir_iadd_imm(b, at, 16));
 }
 
 /* Watertight shear basis of a ray (Woop et al. 2013). z is the major axis of
@@ -460,7 +570,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_def *ray_flags = nir_channel(&b, hdr, 2);
    nir_def *tmin = nir_channel(&b, hdr, 3);
    nir_def *old_cv = nir_test_mask(&b, old_status, HK_M5_RT_S10_COMMITTED);
-   nir_def *old_cnt = nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
    nir_def *term_first =
       nir_test_mask(&b, ray_flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
    nir_def *skip_ray = nir_ior(
@@ -469,11 +578,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_variable *has_op_v = nir_local_variable_create(b.impl, glsl_bool_type(), "has_op");
    nir_variable *op_t_v = nir_local_variable_create(b.impl, glsl_float_type(), "op_t");
-   nir_variable *op_u_v = nir_local_variable_create(b.impl, glsl_float_type(), "op_u");
-   nir_variable *op_v_v = nir_local_variable_create(b.impl, glsl_float_type(), "op_v");
-   nir_variable *op_prim_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_prim");
-   nir_variable *op_ff_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_ff");
-   nir_variable *na_cnt_v = nir_local_variable_create(b.impl, glsl_uint_type(), "na_cnt");
+   nir_variable *status_v = nir_local_variable_create(b.impl, glsl_uint_type(), "status");
    nir_variable *active_slot1_v =
       rt->split_scs ? nir_local_variable_create(b.impl, glsl_bool_type(),
                                                 "active_slot1")
@@ -481,11 +586,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_store_var(&b, has_op_v, nir_imm_false(&b), 1);
    nir_store_var(&b, op_t_v, old_committed_t, 1);
-   nir_store_var(&b, op_u_v, nir_undef(&b, 1, 32), 1);
-   nir_store_var(&b, op_v_v, nir_undef(&b, 1, 32), 1);
-   nir_store_var(&b, op_prim_v, nir_undef(&b, 1, 32), 1);
-   nir_store_var(&b, op_ff_v, nir_undef(&b, 1, 32), 1);
-   nir_store_var(&b, na_cnt_v, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, status_v, old_status, 1);
    if (active_slot1_v)
       nir_store_var(&b, active_slot1_v,
                     nir_test_mask(&b, old_status, HK_M5_RT_S10_S6_SAVED_SLOT1),
@@ -552,196 +653,141 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *sv2 = rt_shear_vertex(&b, &shear, v2, org);
          nir_def *sv3 = rt_shear_vertex(&b, &shear, v3, org);
 
-         nir_def *cull_back =
-            nir_test_mask(&b, ray_flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
-         nir_def *cull_front =
-            nir_test_mask(&b, ray_flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
-         nir_def *no_fcull = nir_test_mask(&b, iflags, M5_INST_FACING_CULL_DISABLE);
+         /* A negated face-cull flag is a NaN, so masking and negating it gives
+          * the bound rt_tri_coverage() takes: 0 or NaN. */
+         nir_def *cull_flags =
+            nir_bcsel(&b, nir_test_mask(&b, iflags, M5_INST_FACING_CULL_DISABLE),
+                      nir_imm_int(&b, 0), ray_flags);
          nir_def *flip = nir_ixor(&b, nir_test_mask(&b, iflags, M5_INST_FLIP_FACING),
                                   shear.swapped);
-         nir_def *allow_pos = nir_ior(&b, no_fcull,
-                                      nir_inot(&b, nir_bcsel(&b, flip, cull_back, cull_front)));
-         nir_def *allow_neg = nir_ior(&b, no_fcull,
-                                      nir_inot(&b, nir_bcsel(&b, flip, cull_front, cull_back)));
+         nir_def *cull_back =
+            nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask);
+         nir_def *cull_front =
+            nir_imm_int(&b, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
+         nir_def *positive_bound = nir_ineg(
+            &b, nir_iand(&b, cull_flags, nir_bcsel(&b, flip, cull_back, cull_front)));
+         nir_def *negative_bound = nir_ineg(
+            &b, nir_iand(&b, cull_flags, nir_bcsel(&b, flip, cull_front, cull_back)));
+
+         nir_def *u_a = rt_edge(&b, sv2, sv1);
+         nir_def *v_a = rt_edge(&b, sv0, sv2);
+         nir_def *w_a = rt_edge(&b, sv1, sv0);
+         struct rt_tri_hit hit_a =
+            rt_tri_coverage(&b, sv0, sv1, sv2, u_a, v_a, w_a, shear.swapped,
+                            positive_bound, negative_bound);
+
+         /* A hit may tie the ray's own tmax but must be closer than a committed
+          * hit. A committed t is at least tmin and so never negative: the float
+          * before it is its bits minus one, and zero gives a NaN that nothing
+          * passes. */
+         nir_def *tmax = nir_isub(
+            &b, old_committed_t,
+            nir_ubitfield_extract_imm(&b, old_status,
+                                      ffs(HK_M5_RT_S10_COMMITTED) - 1, 1));
+         rt_tri_distance(&b, &hit_a, sv0, sv1, sv2, u_a, v_a, w_a, tmin, tmax);
+         nir_def *flags_a = nir_bcsel(&b, nir_ixor(&b, hit_a.positive, flip),
+                                      nir_imm_int(&b, HK_M5_RT_CAND_FRONTFACE),
+                                      nir_imm_int(&b, 0));
+         nir_def *commit_a = nir_iand(&b, hit_a.hit, opaque);
+
          nir_def *word_a = d[14], *word_b = d[15];
-         nir_def *has_b = nir_ine(&b, word_a, word_b);
-         nir_def *u_tri_a = NULL;
+         nir_def *no_hit = nir_imm_false(&b);
+         nir_def *no_value = nir_undef(&b, 1, 32);
+         struct rt_tri_hit hit_b;
+         nir_def *flags_b;
+         nir_if *b_if = nir_push_if(
+            &b, nir_iand(&b, nir_ine(&b, word_a, word_b),
+                         nir_inot(&b, nir_iand(&b, term_first, commit_a))));
+         b_if->control = nir_selection_control_dont_flatten;
+         {
+            /* Triangle B is sv2, sv1, sv3. Taking its edges in the opposite
+             * order reuses u_a as is and negates all three edge functions, so
+             * the two windings trade places. t and the barycentrics do not
+             * change, as both the numerators and the determinant negate. */
+            nir_def *u_b = rt_edge(&b, sv1, sv3);
+            nir_def *v_b = rt_edge(&b, sv3, sv2);
+            hit_b = rt_tri_coverage(&b, sv2, sv1, sv3, u_b, v_b, u_a,
+                                    shear.swapped, negative_bound,
+                                    positive_bound);
+            nir_def *tmax_b = nir_bcsel(&b, commit_a,
+                                        nir_iadd_imm(&b, hit_a.t, -1), tmax);
+            rt_tri_distance(&b, &hit_b, sv2, sv1, sv3, u_b, v_b, u_a, tmin,
+                            tmax_b);
+            flags_b = nir_bcsel(
+               &b, nir_ixor(&b, hit_b.positive, flip),
+               nir_imm_int(&b, HK_M5_RT_S10_LEAF_TRI_B),
+               nir_imm_int(&b, HK_M5_RT_S10_LEAF_TRI_B | HK_M5_RT_CAND_FRONTFACE));
+         }
+         nir_pop_if(&b, NULL);
+         hit_b.hit = nir_if_phi(&b, hit_b.hit, no_hit);
+         hit_b.t = nir_if_phi(&b, hit_b.t, no_value);
+         hit_b.b1 = nir_if_phi(&b, hit_b.b1, no_value);
+         hit_b.b2 = nir_if_phi(&b, hit_b.b2, no_value);
+         flags_b = nir_if_phi(&b, flags_b, no_value);
 
-         for (unsigned tri_i = 0; tri_i < 2; ++tri_i) {
-            if (tri_i == 1) {
-               nir_def *skip_b = nir_iand(&b, term_first, nir_load_var(&b, has_op_v));
-               nir_if *optional_b =
-                  nir_push_if(&b, nir_iand(&b, has_b, nir_inot(&b, skip_b)));
-               optional_b->control = nir_selection_control_dont_flatten;
-            }
-
-            nir_def *sa = tri_i == 0 ? sv0 : sv2;
-            nir_def *sb = sv1;
-            nir_def *sc = tri_i == 0 ? sv2 : sv3;
-            nir_def *word = tri_i == 0 ? word_a : word_b;
-
-            uint32_t fp_e = b.fp_math_ctrl;
-            b.fp_math_ctrl |= nir_fp_exact;
-            nir_def *ax = nir_channel(&b, sa, 0), *ay = nir_channel(&b, sa, 1);
-            nir_def *bx = nir_channel(&b, sb, 0), *by = nir_channel(&b, sb, 1);
-            nir_def *cx = nir_channel(&b, sc, 0), *cy = nir_channel(&b, sc, 1);
-            nir_def *u = nir_fsub(&b, nir_fmul(&b, cx, by), nir_fmul(&b, cy, bx));
-            nir_def *vv = nir_fsub(&b, nir_fmul(&b, ax, cy), nir_fmul(&b, ay, cx));
-            nir_def *w = tri_i == 0
-                            ? nir_fsub(&b, nir_fmul(&b, bx, ay), nir_fmul(&b, by, ax))
-                            : nir_fneg(&b, u_tri_a);
-            if (tri_i == 0)
-               u_tri_a = u;
-            b.fp_math_ctrl = fp_e;
-
-            nir_def *all_ge = nir_iand(
-               &b, nir_iand(&b, nir_fge_imm(&b, u, 0.0f), nir_fge_imm(&b, vv, 0.0f)),
-               nir_fge_imm(&b, w, 0.0f));
-            nir_def *all_le = nir_iand(
-               &b, nir_iand(&b, nir_fle_imm(&b, u, 0.0f), nir_fle_imm(&b, vv, 0.0f)),
-               nir_fle_imm(&b, w, 0.0f));
-            nir_def *pos_hit = nir_iand(&b, nir_iand(&b, all_ge, nir_inot(&b, all_le)), allow_pos);
-            nir_def *neg_hit = nir_iand(&b, nir_iand(&b, all_le, nir_inot(&b, all_ge)), allow_neg);
-            nir_def *geom_hit = nir_ior(&b, pos_hit, neg_hit);
-
-            nir_if *hit_if = nir_push_if(&b, geom_hit);
-            hit_if->control = nir_selection_control_dont_flatten;
+         /* Opacity is a property of the leaf: either its closest hit commits,
+          * or every hit becomes a candidate. Keep the two apart, so that a wave
+          * can jump over the one no lane needs. */
+         nir_def *any_hit = nir_ior(&b, hit_a.hit, hit_b.hit);
+         nir_push_if(&b, nir_iand(&b, any_hit, nir_inot(&b, opaque)));
+         {
+            nir_def *slot_a =
+               nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
+            nir_def *slot_b = nir_iadd(&b, slot_a, nir_b2i32(&b, hit_a.hit));
+            nir_def *total = nir_iadd(&b, slot_b, nir_b2i32(&b, hit_b.hit));
+            nir_push_if(&b, nir_iand(&b, hit_a.hit,
+                                     nir_ult_imm(&b, slot_a, max_cands)));
             {
-               nir_def *tie_ok = rt_test_sheared_tri_tie(&b, sa, sb, sc, shear.swapped,
-                                                         u, vv, w);
-
-               uint32_t fp_t = b.fp_math_ctrl;
-               b.fp_math_ctrl |= nir_fp_exact;
-               nir_def *det = nir_fadd(&b, u, nir_fadd(&b, vv, w));
-               nir_def *az = nir_channel(&b, sa, 2);
-               nir_def *bz = nir_channel(&b, sb, 2);
-               nir_def *cz = nir_channel(&b, sc, 2);
-               nir_def *t_num = nir_fadd(
-                  &b,
-                  nir_fadd(&b, nir_fmul(&b, u, az), nir_fmul(&b, vv, bz)),
-                  nir_fmul(&b, w, cz));
-               nir_def *inv_det = nir_frcp(&b, det);
-               nir_def *t = nir_fmul(&b, t_num, inv_det);
-               b.fp_math_ctrl = fp_t;
-
-               nir_def *cur_cv = nir_ior(&b, old_cv, nir_load_var(&b, has_op_v));
-               nir_def *cur_t = nir_load_var(&b, op_t_v);
-               nir_def *upper_ok = nir_bcsel(&b, cur_cv, nir_flt(&b, t, cur_t),
-                                             nir_fge(&b, cur_t, t));
-               nir_def *in_iv = nir_iand(
-                  &b, nir_iand(&b, tie_ok, nir_fneu_imm(&b, det, 0.0f)),
-                  nir_iand(&b, nir_fge(&b, t, tmin), upper_ok));
-
-               nir_if *iv_if = nir_push_if(&b, in_iv);
-               iv_if->control = nir_selection_control_dont_flatten;
-               {
-                  nir_def *vis_fast = nir_iand(
-                     &b,
-                     nir_test_mask(&b, old_status,
-                                   HK_M5_RT_S10_VISIBILITY_ONLY),
-                     term_first);
-                  nir_if *vis_if = nir_push_if(&b, nir_iand(&b, opaque, vis_fast));
-                  vis_if->control = nir_selection_control_dont_flatten;
-                  {
-                     nir_store_var(&b, has_op_v, nir_imm_true(&b), 1);
-                  }
-                  nir_push_else(&b, NULL);
-                  {
-                     uint32_t fp_b = b.fp_math_ctrl;
-                     b.fp_math_ctrl |= nir_fp_exact;
-                     nir_def *b1 = nir_fmul(&b, vv, inv_det);
-                     nir_def *b2 = nir_fmul(&b, w, inv_det);
-                     b.fp_math_ctrl = fp_b;
-
-                     nir_def *bary = rt_rotate_bary(
-                        &b, nir_ushr_imm(&b, word, M5_PRIM_ROTATION_SHIFT), b1, b2);
-                     nir_def *prim = nir_iand_imm(&b, word, M5_PRIM_INDEX_MASK);
-                     nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
-                     nir_def *leaf_lo_h = nir_iand_imm(
-                        &b, nir_unpack_64_2x32_split_x(&b, leaf_va),
-                        HK_M5_RT_S10_LEAF_LO_MASK);
-                     nir_def *leaf_hi_h = nir_unpack_64_2x32_split_y(&b, leaf_va);
-                     nir_def *inst_hi_tagged =
-                        nir_ior(&b,
-                                nir_iand_imm(&b, nir_channel(&b, inst_w, 1),
-                                             HK_M5_RT_S10_INST_HI_MASK),
-                                nir_ishl_imm(&b, leaf_hi_h, HK_M5_RT_S10_LEAF_HI_SHIFT));
-                     nir_def *ff = nir_ixor(&b, all_ge, flip);
-                     nir_def *ff_u = nir_ior(
-                        &b, nir_b2i32(&b, ff),
-                        tri_i ? nir_ior_imm(&b, leaf_lo_h, HK_M5_RT_S10_LEAF_TRI_B)
-                              : leaf_lo_h);
-
-                     nir_push_if(&b, opaque);
-                     {
-                        nir_store_var(&b, has_op_v, nir_imm_true(&b), 1);
-                        nir_store_var(&b, op_t_v, t, 1);
-                        nir_store_var(&b, op_u_v, nir_channel(&b, bary, 0), 1);
-                        nir_store_var(&b, op_v_v, nir_channel(&b, bary, 1), 1);
-                        nir_store_var(&b, op_prim_v, prim, 1);
-                        nir_store_var(&b, op_ff_v, ff_u, 1);
-                     }
-                     nir_push_else(&b, NULL);
-                     {
-                        nir_def *idx = nir_load_var(&b, na_cnt_v);
-                        nir_def *slot = nir_iadd(&b, old_cnt, idx);
-                        nir_store_var(&b, na_cnt_v, nir_iadd_imm(&b, idx, 1), 1);
-                        nir_push_if(&b, nir_ult_imm(&b, slot, max_cands));
-                        {
-                           nir_def *c_at =
-                              rt_s10_cand_addr(&b, s10_warp, s10_lane, slot);
-                           rt_scs_store(&b,
-                                        nir_vec4(&b, t, nir_channel(&b, bary, 0),
-                                                 nir_channel(&b, bary, 1), prim),
-                                        c_at);
-                           rt_scs_store(&b,
-                                        nir_vec4(&b, geom, ff_u,
-                                                 nir_channel(&b, inst_w, 0),
-                                                 inst_hi_tagged),
-                                        nir_iadd_imm(&b, c_at, 16));
-                        }
-                        nir_pop_if(&b, NULL);
-                     }
-                     nir_pop_if(&b, NULL);
-                  }
-                  nir_pop_if(&b, NULL);
-               }
-               nir_pop_if(&b, NULL);
+               rt_store_tri_record(
+                  &b, rt_s10_cand_addr(&b, s10_warp, s10_lane, slot_a), leaf_va,
+                  inst_w, d[13], word_a, flags_a, hit_a.t, hit_a.b1, hit_a.b2);
+            }
+            nir_pop_if(&b, NULL);
+            nir_push_if(&b, nir_iand(&b, hit_b.hit,
+                                     nir_ult_imm(&b, slot_b, max_cands)));
+            {
+               rt_store_tri_record(
+                  &b, rt_s10_cand_addr(&b, s10_warp, s10_lane, slot_b), leaf_va,
+                  inst_w, d[13], word_b, flags_b, hit_b.t, hit_b.b1, hit_b.b2);
             }
             nir_pop_if(&b, NULL);
 
-            if (tri_i == 1)
-               nir_pop_if(&b, NULL);
+            nir_def *st = nir_ior(
+               &b, nir_iand_imm(&b, old_status, ~HK_M5_RT_S10_CAND_MASK),
+               nir_umin_imm(&b, total, max_cands));
+            st = nir_bcsel(&b, nir_ugt_imm(&b, total, max_cands),
+                           nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
+            nir_store_var(&b, status_v, st, 1);
          }
+         nir_pop_if(&b, NULL);
 
-         nir_def *vis_fast = nir_iand(
-            &b, nir_test_mask(&b, old_status, HK_M5_RT_S10_VISIBILITY_ONLY),
-            term_first);
+         /* tmax_b already made triangle B's hit the closer one. */
+         nir_def *has_op = nir_iand(&b, any_hit, opaque);
+         nir_def *op_t = nir_bcsel(&b, hit_b.hit, hit_b.t, hit_a.t);
+         nir_store_var(&b, has_op_v, has_op, 1);
+         nir_store_var(&b, op_t_v, nir_bcsel(&b, has_op, op_t, old_committed_t), 1);
+
          /* Opaque-only callers read this record after traversal ends.
           * Preserve prior opaque hits across forced suspends unless this
-          * callback replaces them. Visibility rays consume only status. */
-         nir_def *store_comm =
-            nir_iand(&b, nir_load_var(&b, has_op_v), nir_inot(&b, vis_fast));
-         nir_push_if(&b, store_comm);
+          * callback replaces them. Visibility rays consume only status, and
+          * end here. */
+         nir_def *vis_fast = nir_iand(
+            &b, nir_test_mask(&b, nir_load_var(&b, status_v),
+                              HK_M5_RT_S10_VISIBILITY_ONLY),
+            term_first);
+         nir_push_if(&b, nir_iand(&b, has_op, nir_inot(&b, vis_fast)));
          {
-            nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
-            nir_def *leaf_hi_h = nir_unpack_64_2x32_split_y(&b, leaf_va);
-            nir_def *inst_hi_tagged =
-               nir_ior(&b,
-                       nir_iand_imm(&b, nir_channel(&b, inst_w, 1),
-                                    HK_M5_RT_S10_INST_HI_MASK),
-                       nir_ishl_imm(&b, leaf_hi_h, HK_M5_RT_S10_LEAF_HI_SHIFT));
-            nir_def *comm_at = rt_s10_comm_addr(&b, s10_warp, s10_lane);
-            rt_scs_store(&b,
-                         nir_vec4(&b, nir_load_var(&b, op_t_v),
-                                  nir_load_var(&b, op_u_v),
-                                  nir_load_var(&b, op_v_v),
-                                  nir_load_var(&b, op_prim_v)),
-                         comm_at);
-            rt_scs_store(&b,
-                         nir_vec4(&b, geom, nir_load_var(&b, op_ff_v),
-                                  nir_channel(&b, inst_w, 0), inst_hi_tagged),
-                         nir_iadd_imm(&b, comm_at, 16));
+            rt_store_tri_record(
+               &b, rt_s10_comm_addr(&b, s10_warp, s10_lane), leaf_va, inst_w,
+               d[13], nir_bcsel(&b, hit_b.hit, word_b, word_a),
+               nir_bcsel(&b, hit_b.hit, flags_b, flags_a), op_t,
+               nir_bcsel(&b, hit_b.hit, hit_b.b1, hit_a.b1),
+               nir_bcsel(&b, hit_b.hit, hit_b.b2, hit_a.b2));
+            nir_def *admit_at =
+               rt->split_scs ? nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 4),
+                                            HK_M5_RT_G18_A_TMAX_B)
+                             : nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18);
+            rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t), admit_at);
          }
          nir_pop_if(&b, NULL);
       }
@@ -751,25 +797,33 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_def *has_op = nir_load_var(&b, has_op_v);
    nir_def *op_t = nir_load_var(&b, op_t_v);
-   nir_def *na_cnt = nir_load_var(&b, na_cnt_v);
-   nir_def *new_cv = nir_ior(&b, old_cv, has_op);
-   nir_def *run_early = nir_iand(&b, new_cv, term_first);
-   nir_def *total = nir_iadd(&b, old_cnt, na_cnt);
+   nir_def *status = nir_load_var(&b, status_v);
+   nir_def *run_early = nir_iand(&b, nir_ior(&b, old_cv, has_op), term_first);
+   nir_def *cand_cnt = nir_iand_imm(&b, status, HK_M5_RT_S10_CAND_MASK);
    nir_def *susp = nir_iand(
       &b, nir_inot(&b, run_early),
       nir_ior(&b, force_suspend,
-              nir_ugt_imm(&b, total, suspend_thresh)));
+              nir_ugt_imm(&b, cand_cnt, suspend_thresh)));
 
-   nir_push_if(&b, has_op);
+   /* With a zero threshold every candidate suspends, so new candidates need no
+    * test of their own. */
+   nir_def *changed = nir_ior(&b, has_op, susp);
+   if (suspend_thresh > 0)
+      changed = nir_ior(&b, changed, nir_ine(&b, status, old_status));
+   nir_push_if(&b, changed);
    {
-      nir_def *st = nir_ior_imm(
-         &b, old_status, HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED);
+      nir_def *st = nir_bcsel(
+         &b, has_op,
+         nir_ior_imm(&b, status,
+                     HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED),
+         status);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
       if (rt->split_scs) {
          nir_def *did_rel =
-            nir_iand(&b, nir_inot(&b, run_early), nir_inot(&b, susp));
+            nir_iand(&b, has_op,
+                     nir_inot(&b, nir_ior(&b, run_early, susp)));
          nir_def *saved_slot1 =
-            nir_test_mask(&b, old_status, HK_M5_RT_S10_S6_SAVED_SLOT1);
+            nir_test_mask(&b, status, HK_M5_RT_S10_S6_SAVED_SLOT1);
          nir_def *active_slot1 = nir_load_var(&b, active_slot1_v);
          nir_def *new_slot1 = nir_bcsel(&b, did_rel, active_slot1, saved_slot1);
          st = nir_bcsel(&b, new_slot1,
@@ -786,42 +840,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          }
          nir_pop_if(&b, NULL);
       }
-      nir_def *vis_fast = nir_iand(
-         &b, nir_test_mask(&b, old_status, HK_M5_RT_S10_VISIBILITY_ONLY),
-         term_first);
-      nir_if *vf_if = nir_push_if(&b, vis_fast);
-      vf_if->control = nir_selection_control_dont_flatten;
-      {
-         rt_scs_store(&b, st,
-                      nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
-      }
-      nir_push_else(&b, NULL);
-      {
-         rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
-         nir_def *admit = hk_m5_rt_admit_tmax(&b, op_t);
-         if (rt->split_scs) {
-            rt_scs_store(&b, admit,
-                         nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 4),
-                                      HK_M5_RT_G18_A_TMAX_B));
-         } else {
-            rt_scs_store(&b, admit, nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
-         }
-      }
-      nir_pop_if(&b, NULL);
-   }
-   nir_push_else(&b, NULL);
-   {
-      nir_push_if(&b, nir_ior(&b, nir_ine_imm(&b, na_cnt, 0), susp));
-      {
-         nir_def *new_cnt = nir_umin(&b, total, nir_imm_int(&b, max_cands));
-         nir_def *st = nir_ior(
-            &b, nir_iand_imm(&b, old_status, ~HK_M5_RT_S10_CAND_MASK), new_cnt);
-         st = nir_bcsel(&b, nir_ugt_imm(&b, total, max_cands),
-                        nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
-         st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-         rt_scs_store(&b, st, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
-      }
-      nir_pop_if(&b, NULL);
+      /* op_t is the old value unless this callback committed a hit. */
+      rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
    }
    nir_pop_if(&b, NULL);
 
