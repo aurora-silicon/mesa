@@ -2139,6 +2139,137 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
       ralloc_free(b.shader);
    }
 
+   /* 6. `if (proceed) { body } else { break }` with a loop-carried SSA PHI
+    *    where the block after `if` is initially empty before PHI demotion.
+    *    Demoted `rq_loop_phi` stores land in that block and MUST be extracted
+    *    into `body2_cf` (not left to merge into `hdr` before `body1_cf`). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k if-else-break phi");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_variable *n_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "n");
+      nir_store_var(&b, n_var, nir_imm_int(&b, 0), 1);
+
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_if *pif = nir_push_if(&b, nir_rq_proceed(&b, 1, rq));
+      nir_def *prim = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_if *even = nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, prim, 1), 0));
+      nir_store_var(&b, n_var, nir_iadd(&b, nir_load_var(&b, n_var), prim), 1);
+      nir_pop_if(&b, even);
+      nir_push_else(&b, pif);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, pif);
+      nir_pop_loop(&b, NULL);
+
+      nir_store_global(&b, nir_load_var(&b, n_var),
+                       nir_imm_int64(&b, 0x10003090050ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      /* Promote `n_var` to a loop-header SSA PHI before ray-query lowering,
+       * matching the exact SPIR-V/NIR shape where `after_if` starts empty. */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      nir_validate_shader(b.shader, "wave6k if-else-break phi pre");
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k if-else-break phi post");
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wave6k if-else-break phi final");
+      CHECK(count_nir_loops(&b.impl->body) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 7. MaximallyReconvergesKHR shaders must NOT fuse the proceed loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k max reconverge no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+      b.shader->info.maximally_reconverges = true;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090060ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k max reconverge no-fuse");
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Bounded global loads (`load_global_bounded`, emitted under
+    *    robustBufferAccess) must also keep the proceed loop unfused. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k bounded load no-fuse");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *q =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                        nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *prim = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_def *v = nir_load_global_bounded(
+         &b, 1, 32, nir_imm_int64(&b, 0x10004000000ull),
+         nir_imul_imm(&b, prim, 4), nir_imm_int(&b, 4096), .align_mul = 4);
+      nir_push_if(&b, nir_ine_imm(&b, v, 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090070ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6k bounded load no-fuse");
+      CHECK(count_nir_loops(&b.impl->body) == 2);
+      ralloc_free(b.shader);
+   }
+
    printf("Gen1_WAVE6K_LOOP_FUSION_AND_GUARDED_AS_HOIST_PASS\n");
 }
 

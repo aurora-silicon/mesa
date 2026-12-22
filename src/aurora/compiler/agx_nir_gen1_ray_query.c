@@ -1354,6 +1354,12 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
                           nir_deref_instr *ctrl_deref,
                           struct gen1_rq_state *state)
 {
+   /* With maximal reconvergence the outer proceed loop invocations must stay
+    * together across iterations; fusing with candidate rejection/refill could
+    * separate them. */
+   if (b->shader->info.maximally_reconverges)
+      return false;
+
    nir_block *hdr = nir_loop_first_block(loop);
    nir_if *nif = nir_cf_node_as_if(nir_cf_node_next(&hdr->cf_node));
    nir_def *cond = nif->condition.ssa;
@@ -1410,7 +1416,6 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
     * (texture/image ops, global stores/atomics, or multiple global/SSBO loads):
     * fusing interleaves high-latency memory fetches with candidate rejects and
     * HW continue_ray refills across divergent warp lanes. */
-   unsigned mem_loads = 0;
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
       nir_foreach_instr(instr, block) {
          if (instr == &proceed->instr)
@@ -1427,24 +1432,42 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
          case nir_intrinsic_image_load:
          case nir_intrinsic_image_sparse_load:
          case nir_intrinsic_image_store:
+         case nir_intrinsic_image_atomic:
+         case nir_intrinsic_image_atomic_swap:
          case nir_intrinsic_bindless_image_load:
          case nir_intrinsic_bindless_image_sparse_load:
          case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_bindless_image_atomic:
+         case nir_intrinsic_bindless_image_atomic_swap:
          case nir_intrinsic_image_deref_load:
          case nir_intrinsic_image_deref_sparse_load:
          case nir_intrinsic_image_deref_store:
+         case nir_intrinsic_image_deref_atomic:
+         case nir_intrinsic_image_deref_atomic_swap:
+         case nir_intrinsic_image_heap_load:
+         case nir_intrinsic_image_heap_sparse_load:
+         case nir_intrinsic_image_heap_store:
+         case nir_intrinsic_image_heap_atomic:
+         case nir_intrinsic_image_heap_atomic_swap:
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_bounded:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_global_constant_bounded:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_load_global_offset:
+         case nir_intrinsic_load_global_predicated_agx:
+         case nir_intrinsic_load_ssbo:
          case nir_intrinsic_store_global:
+         case nir_intrinsic_store_global_bounded:
+         case nir_intrinsic_store_global_offset:
          case nir_intrinsic_store_ssbo:
          case nir_intrinsic_global_atomic:
          case nir_intrinsic_global_atomic_swap:
+         case nir_intrinsic_global_atomic_agx:
+         case nir_intrinsic_global_atomic_swap_agx:
          case nir_intrinsic_ssbo_atomic:
          case nir_intrinsic_ssbo_atomic_swap:
             return false;
-         case nir_intrinsic_load_global:
-         case nir_intrinsic_load_ssbo:
-            if (++mem_loads > 0)
-               return false;
-            break;
          default:
             break;
          }
@@ -1494,11 +1517,20 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
       }
    }
 
+   /* Re-evaluate whether the tail after `nif` is empty AFTER PHI demotion,
+    * because demoting header PHIs for `if (proceed) { body } else { break }`
+    * inserts `rq_loop_phi` stores into `after_if`. Extracting before checking
+    * would leave those stores behind to merge into `hdr` ahead of `body1_cf`. */
+   const bool has_body2 =
+      !(after_if && nir_cf_node_is_last(after_if) &&
+        after_if->type == nir_cf_node_block &&
+        exec_list_is_empty(&nir_cf_node_as_block(after_if)->instr_list));
+
    /* Extract the loop body before removing `if (!proceed) break`. */
    nir_cf_list body1_cf, body2_cf;
    nir_cf_extract(&body1_cf, nir_before_cf_list(cont_list),
                   nir_after_cf_list(cont_list));
-   if (!body2_empty) {
+   if (has_body2) {
       nir_cf_extract(&body2_cf, nir_after_cf_node(&nif->cf_node),
                      nir_after_cf_list(&loop->body));
    }
@@ -1539,7 +1571,7 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
       b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 304 * 32), 0x2f8000);
    gen1_emit_candidate_step(b, id, query, lane, active, cursor, flags, minimum,
                             result, candidate, refills, ctrl_deref, NULL,
-                            &body1_cf, &body2_cf, !body2_empty, state);
+                            &body1_cf, &body2_cf, has_body2, state);
 
    state->fused_proceed = proceed;
    return true;
