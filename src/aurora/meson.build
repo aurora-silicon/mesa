@@ -87,6 +87,23 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
+  if with_shader_cache
+    foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+      test(
+        'hk-' + chip + '-tier1-recovery',
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim, hk_tier1_recovery_test,
+        ],
+        env : ['ASAHI_SHIM_CHIP=' + chip],
+        suite : ['asahi'],
+        timeout : 120,
+      )
+    endforeach
+  endif
+
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
   # also when the barriers in between go through graphics stages.
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
@@ -122,6 +139,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
       depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A query that a render counts reads as available only once its submission
+  # completed; one that compute work counts, as soon as the GPU marks it.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-query-final',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_query_final_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach
@@ -220,6 +252,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Pipelines whose shaders clamp an absolute value to [0, 1].
+  foreach chip : ['g16g', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-abs-clamp',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_abs_clamp,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
         'MESA_SHADER_CACHE_DISABLE=true',
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
@@ -923,6 +976,36 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # The conservative geometry shader clips by up to eight distances and has to
+  # fit in the registers on M5 and M6: without support in the kernel, their
+  # compute launches and vertex shaders cannot have scratch memory. The shim does
+  # not take a submission for M6.
+  foreach chip, mode : {
+    'g13g' : '--shim',
+    'g16g' : '--shim',
+    'g17s' : '--shim',
+    'g18g' : '--record',
+  }
+    test(
+      'hk-' + chip + '-conservative-clip',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_conservative_clip,
+        mode,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

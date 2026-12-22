@@ -5529,12 +5529,6 @@ hk_m5_pass_merge_refusal(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
    return hk_m5_pass_merge_refusal_ex(cmd, cs, false, false);
 }
 
-static bool
-hk_m5_pass_merge_candidate(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
-{
-   return !hk_m5_pass_merge_refusal(cmd, cs);
-}
-
 static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
                                       const struct vk_image *image);
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
@@ -5762,7 +5756,7 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
  *  - the first instance's stream wrote no memory but its attachments: no
  *    graphics program in it writes external memory (storage buffers and
  *    images, atomics, transform feedback), and it has no pre/post-graphics
- *    streams (hk_m5_pass_merge_candidate()). The second instance's vertex
+ *    streams (hk_m5_pass_merge_refusal()). The second instance's vertex
  *    work, which the tile pass runs before the first instance's fragment
  *    work, then reads what it would have read after it;
  *  - the second instance writes no memory but its attachments either, so
@@ -5852,24 +5846,6 @@ hk_m5_pass_desc_from_render(struct hk_pass_merge_pass_desc *out,
       hk_m5_att_desc_from_render(&out->color[i], &render->color_att[i]);
    hk_m5_att_desc_from_render(&out->depth, &render->depth_att);
    hk_m5_att_desc_from_render(&out->stencil, &render->stencil_att);
-}
-
-static const char *
-hk_m5_attachment_continues(const VkRenderingAttachmentInfo *info,
-                           const struct hk_attachment *att,
-                           unsigned expected_samples, bool is_color,
-                           bool allow_store_drop, bool prev_whole,
-                           uint32_t prev_width, uint32_t prev_height,
-                           bool *eot_changed, bool *resolving)
-{
-   struct hk_pass_merge_att_desc prev_d, next_d;
-   hk_m5_att_desc_from_render(&prev_d, att);
-   hk_m5_att_desc_from_info(&next_d, info);
-   bool active = false, is_subset = false;
-   return hk_pass_merge_slot_continues(&next_d, &prev_d, expected_samples,
-                                       is_color, allow_store_drop, prev_whole,
-                                       prev_width, prev_height, false, &active,
-                                       &is_subset, eot_changed, resolving);
 }
 
 static void
@@ -11617,7 +11593,6 @@ hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
    const VkViewport *vp = &dyn->vp.viewports[0];
    const float vp_scale_x = vp->width * 0.5f;
    const float vp_scale_y = vp->height * 0.5f;
-   const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
 
    return (struct libagx_line_stipple_setup_args){
       .out_table_ptr = cmd->state.gfx.descriptors.root.draw.line_stipple_buf,
@@ -11626,7 +11601,7 @@ hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
       .gp = geometry_params,
       .flags = (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
                (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
-               ((rounded_width & 1) == 0 ? 32u : 0u),
+               (hk_line_is_wide(dyn->rs.line.width) ? 32u : 0u),
       .orig_mode = MESA_PRIM_LINES,
       .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
       .vp_scale_x = fui(vp_scale_x),
@@ -12005,8 +11980,9 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          u_decomposed_prims_for_vertices(mode2, draw1.b.count[0]);
    }
 
-   /* Stage 1 rast_sw runs with the user GS root (vp1/gp1) plus conservative_vp
-    * pointing at vp2, writing un-dilated GS outputs (and XFB) into vp2. */
+   /* Stage 1 rast_sw runs with the root of the first GS (vp1/gp1) plus
+    * conservative_vp pointing at vp2, writing its un-dilated outputs into vp2
+    * and its XFB. */
    gfx->root = stage1_root;
    cs = hk_refresh_pre_gfx_cs(cmd, cs);
    if (!cs)
@@ -12049,13 +12025,13 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 static struct agx_draw
-hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                               struct agx_draw draw)
+hk_launch_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                          struct agx_draw draw)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
-   struct hk_api_shader *user_gs = gfx->shaders[MESA_SHADER_GEOMETRY];
-   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(user_gs);
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
 
    const uint64_t stage2_root = gfx->root;
    const uint64_t saved_vp = desc->root.draw.vertex_params;
@@ -12068,7 +12044,7 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
    desc->root.draw.vertex_outputs = hk_bound_sw_vs_before_gs(gfx)->b.info.outputs;
    desc->root.draw.conservative_vp = gfx->conservative_stage2_vp.gpu;
-   desc->root.draw.api_gs = 1;
+   desc->root.draw.api_gs = !gs->is_passthrough || gfx->folded_gs;
    const uint64_t stage1_root =
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (!stage1_root) {
@@ -12084,9 +12060,8 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct agx_draw draw1 = hk_launch_gs_prerast(cmd, cs, draw, false);
    struct agx_draw draw2 = hk_launch_conservative_stage2(
-      cmd, cs, rast_sw, draw1,
-      user_gs->variants[HK_GS_VARIANT_RAST].info.gs.mode, stage1_root,
-      stage2_root);
+      cmd, cs, rast_sw, draw1, gs->variants[HK_GS_VARIANT_RAST].info.gs.mode,
+      stage1_root, stage2_root);
 
    desc->root.draw.vertex_params = saved_vp;
    desc->root.draw.geometry_params = saved_gp;
@@ -17052,6 +17027,7 @@ hk_cmd_note_fs_lazy_twin_site(
       .root_size = use_lazy_fs_root
                       ? gfx->lazy_fs_root_size
                       : (use_fs_root ? gfx->fs_root_size : gfx->root_size),
+      .rq_range = gfx->gen1_rq_range[1],
       .fs = {
          .link_key = gfx->fast_link_fs.key,
          .samples = MAX2(cmd->vk.dynamic_graphics_state.ms.rasterization_samples,
@@ -19489,6 +19465,44 @@ hk_g17p_relocated_blend_constant_base(const struct hk_shader *fs,
    return true;
 }
 
+/* Place the uniforms that only the epilog reads, the table of spilled render
+ * targets and the blend constants, where the main shader has none. That depends
+ * on the main shader: a link key recorded with one shader needs this again
+ * before it links another, such as an emulation twin. */
+static bool
+hk_fs_place_epilog_uniforms(const struct hk_device *dev,
+                            const struct hk_shader *fs,
+                            bool uses_blend_constant,
+                            struct agx_fs_epilog_key *key)
+{
+   key->emrt_heap_base = 0;
+   key->blend_constant_base = 0;
+
+   if (key->native_spills) {
+      uint16_t base;
+      if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
+          ALIGN_POT(base, 4) > 512 - 12)
+         return false;
+      key->emrt_heap_base = ALIGN_POT(base, 4);
+      key->blend_constant_base = key->emrt_heap_base + 4;
+      /* The M5 image-write encoder accepts the low 256 uniform halves. The
+       * resource heaps occupy 0..7 and the root starts at 12; the mandatory
+       * inline program can use the reserved 8..11 gap for its spill heap. */
+      if (fs->info.fs.m5_inline_sample_shading &&
+          !fs->info.agx3_gen1_fragment_rq &&
+          fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT)
+         key->emrt_heap_base = 8;
+      return true;
+   }
+
+   if (agx_chip_agx3_path(dev->dev.chip) && uses_blend_constant &&
+       (fs->info.agx3_combined_sampler_valid ||
+        fs->info.agx3_indexed_sampler_valid))
+      return hk_g17p_relocated_blend_constant_base(fs,
+                                                   &key->blend_constant_base);
+   return true;
+}
+
 /* The link key and the main part's test selector must agree on this. */
 static bool
 hk_fs_epilog_discards(const struct hk_shader *fs,
@@ -20171,31 +20185,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog.native_spills =
       agx_chip_agx3_path(dev->dev.chip) &&
       agx_tilebuffer_spills(in->tib);
-   if (key->epilog.native_spills) {
-      if (agx_chip_is_agx3d(dev->dev.chip))
-         key->epilog.native_spill_generation = 10;
-      uint16_t base;
-      if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
-          ALIGN_POT(base, 4) > 512 - 12)
-         return false;
-      key->epilog.emrt_heap_base = ALIGN_POT(base, 4);
-      key->epilog.blend_constant_base = key->epilog.emrt_heap_base + 4;
-      /* The M5 image-write encoder accepts the low 256 uniform halves. The
-       * resource heaps occupy 0..7 and the root starts at 12; the mandatory
-       * inline program can use the reserved 8..11 gap for its spill heap. */
-      if (fs->info.fs.m5_inline_sample_shading &&
-          !fs->info.agx3_gen1_fragment_rq &&
-          fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT)
-         key->epilog.emrt_heap_base = 8;
-   }
-
-   if (!key->epilog.native_spills &&
-       agx_chip_agx3_path(dev->dev.chip) &&
-       hk_uses_blend_constant(&dyn->cb) &&
-       (fs->info.agx3_combined_sampler_valid ||
-        fs->info.agx3_indexed_sampler_valid) &&
-       !hk_g17p_relocated_blend_constant_base(
-          fs, &key->epilog.blend_constant_base))
+   if (key->epilog.native_spills && agx_chip_is_agx3d(dev->dev.chip))
+      key->epilog.native_spill_generation = 10;
+   if (!hk_fs_place_epilog_uniforms(dev, fs, hk_uses_blend_constant(&dyn->cb),
+                                    &key->epilog))
       return false;
 
    const bool epilog_a2c_needs_rt0 =
@@ -20525,7 +20518,7 @@ hk_fs_color_written(const struct hk_fast_link_key_fs *key,
    return mask;
 }
 
-static bool
+bool
 hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
                          struct hk_shader *hw_vs,
                          struct hk_fast_link_key_fs *key, bool report_errors)
@@ -20882,7 +20875,7 @@ enum hk_g17p_bind_tail_match {
    HK_G17P_BIND_TAIL_ELIDED,
 };
 
-static void
+void
 hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               enum hk_lazy_twin_site_kind kind, void *record,
                               const struct hk_g17p_vdm_update_key *key)
@@ -20915,6 +20908,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .root_gpu = gfx->root,
       .root_cpu = gfx->root_cpu,
       .root_size = gfx->root_size,
+      .rq_range = gfx->gen1_rq_range[0],
       .vs = {
          .link_key = gfx->fast_link_vs.key,
          .use_only_linked = use_only_linked,
@@ -21952,11 +21946,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const float vp_scale_y = vp->height * 0.5f;
       const float vp_trans_x = vp->x + vp_scale_x;
       const float vp_trans_y = vp->y + vp_scale_y;
-      const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
       const uint32_t ls_flags =
          (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 1u : 0u) |
          (dyn->vp.depth_clip_negative_one_to_one ? 2u : 0u) |
-         (((rounded_width & 1) == 0) ? 4u : 0u);
+         (hk_line_is_wide(dyn->rs.line.width) ? 4u : 0u);
 
       desc->root.draw.line_stipple_buf = slot.gpu;
       desc->root.draw.line_stipple_params = params;
@@ -23726,49 +23719,6 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
-/* The value to emit for one clip or cull distance. An emitted vertex can lie
- * outside the input triangle, where the interpolated distance can have a sign
- * that the triangle has nowhere. */
-static nir_def *
-hk_conservative_distance(nir_builder *b,
-                         const struct poly_passthrough_gs_key *key,
-                         unsigned index, nir_def *const in[3], nir_def *interp,
-                         nir_def *is_flat)
-{
-   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
-   if (index >= key->clip_distance_array_size) {
-      if (!b->shader->info.cull_distance_array_size)
-         return interp;
-
-      /* With transform feedback the test runs on each emitted triangle. The
-       * largest input value is negative exactly when all three are, so each of
-       * them gets the result of the input triangle. A fragment shader that
-       * reads the slot needs the interpolated value of a triangle that stays.
-       * A NaN is not >= 0, as in hk_conservative_culled(). */
-      nir_def *hi = nir_fmax(b, nir_fmax(b, in[0], in[1]), in[2]);
-      b->fp_math_ctrl |= nir_fp_preserve_nan;
-      nir_def *kept = nir_fge_imm(b, hi, 0.0f);
-      b->fp_math_ctrl = fp_math_ctrl;
-      nir_def *read = nir_iand(b, nir_inot(b, is_flat), kept);
-      return nir_bcsel(b, read, interp, hi);
-   }
-
-   /* A NaN is on neither side of the plane and has to reach the clipper. */
-   b->fp_math_ctrl |= nir_fp_preserve_nan;
-   nir_def *inside = nir_imm_true(b), *outside = nir_imm_true(b);
-   for (unsigned v = 0; v < 3; ++v) {
-      inside = nir_iand(b, inside, nir_fge_imm(b, in[v], 0.0f));
-      outside = nir_iand(b, outside, nir_fle_imm(b, in[v], 0.0f));
-   }
-   b->fp_math_ctrl = fp_math_ctrl;
-
-   /* A triangle that is not inside and at most touches the plane has no area
-    * left after clipping. Its smallest distance is negative. */
-   nir_def *lo = nir_fmin(b, nir_fmin(b, in[0], in[1]), in[2]);
-   return nir_bcsel(b, inside, nir_fmax_imm(b, interp, 0.0f),
-                    nir_bcsel(b, outside, nir_fmin(b, interp, lo), interp));
-}
-
 static void
 hk_conservative_emit_vertex(nir_builder *b,
                             const struct poly_passthrough_gs_key *key,
@@ -23787,14 +23737,12 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_def *offset = zero;
       unsigned num_slots = 1;
       unsigned comps = key->output_components[loc];
-      bool distance = false;
       if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
          adjusted_loc--;
          offset = one;
       }
       if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
           adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-         distance = true;
          num_slots =
             key->cull_distance_array_size + key->clip_distance_array_size;
          comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
@@ -23806,8 +23754,6 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
-      nir_def *is_flat =
-         nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
@@ -23816,28 +23762,20 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = in_vals[loc][0];
       } else {
-         nir_def *interp = nir_fadd(
-            b,
-            nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
-                     nir_fmul(b, in_vals[loc][1], k1)),
-            nir_fmul(b, in_vals[loc][2], k2));
-         /* The clipper needs the distance at each emitted vertex. A fragment
-          * shader that does not read the slot counts it as flat. */
-         val = distance ? interp
-                        : nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+         nir_def *interp =
+            nir_fadd(b,
+                     nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
+                              nir_fmul(b, in_vals[loc][1], k1)),
+                     nir_fmul(b, in_vals[loc][2], k2));
+         nir_def *is_flat = nir_ine_imm(
+            b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
+         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {
-         nir_def *out = nir_channel(b, val, c);
-         if (distance) {
-            nir_def *in[3];
-            for (unsigned v = 0; v < 3; ++v)
-               in[v] = nir_channel(b, in_vals[loc][v], c);
-            out = hk_conservative_distance(b, key, (loc - adjusted_loc) * 4 + c,
-                                           in, out, is_flat);
-         }
-         nir_store_output(b, out, offset,
-                          .io_semantics = sem, .src_type = type, .component = c);
+         nir_store_output(b, nir_channel(b, val, c), offset,
+                          .io_semantics = sem, .src_type = type,
+                          .component = c);
       }
    }
 
@@ -23947,12 +23885,572 @@ hk_conservative_culled(nir_builder *b,
    return culled;
 }
 
+/* Clip a convex polygon by a plane, in place: a second array would need too
+ * many registers next to the clip distances. The vertices are weights of the
+ * three input vertices, and plane has the distance at each of those. Or they
+ * are points in NDC, and plane is (a, b, c) for a * x + b * y + c. */
+static void
+hk_conservative_clip_in_place(nir_builder *b, nir_variable *poly,
+                              nir_variable *cnt, nir_def *plane)
+{
+   const glsl_type *type = glsl_get_array_element(poly->type);
+   const unsigned comps = glsl_get_vector_elements(type);
+   const nir_component_mask_t mask = nir_component_mask(comps);
+   nir_variable *cur = nir_local_variable_create(b->impl, type, "cipv");
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cipi");
+
+   nir_def *n = nir_load_var(b, cnt);
+   nir_def *first = nir_load_deref(
+      b, nir_build_deref_array_imm(b, nir_build_deref_var(b, poly), 0));
+   nir_store_var(b, cur, first, mask);
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+   nir_store_var(b, cnt, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      /* Vertex 0 can be overwritten by now, and vertex i too. */
+      nir_def *i_next = nir_iadd_imm(b, i, 1);
+      nir_def *last = nir_ieq(b, i_next, n);
+      nir_def *j = nir_bcsel(b, last, nir_imm_int(b, 0), i_next);
+      nir_def *p0 = nir_load_var(b, cur);
+      nir_def *p1 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, poly), j));
+      p1 = nir_bcsel(b, last, first, p1);
+
+      nir_def *d[2], *p[2] = {p0, p1};
+      for (unsigned v = 0; v < 2; ++v) {
+         d[v] = nir_fadd(
+            b, nir_fmul(b, nir_channel(b, p[v], 0), nir_channel(b, plane, 0)),
+            nir_fmul(b, nir_channel(b, p[v], 1), nir_channel(b, plane, 1)));
+         nir_def *c = nir_channel(b, plane, 2);
+         if (comps == 3)
+            c = nir_fmul(b, nir_channel(b, p[v], 2), c);
+         d[v] = nir_fadd(b, d[v], c);
+      }
+
+      /* A polygon that only touches the plane has no area left and vanishes. A
+       * vertex on the plane stays as the end of an edge from the inside. */
+      nir_def *in0 = nir_fgt_imm(b, d[0], 0.0f);
+      nir_def *in1 = nir_fgt_imm(b, d[1], 0.0f);
+
+      nir_push_if(b, in0);
+      {
+         nir_def *oc = nir_load_var(b, cnt);
+         nir_store_deref(
+            b, nir_build_deref_array(b, nir_build_deref_var(b, poly), oc), p0,
+            mask);
+         nir_store_var(b, cnt, nir_iadd_imm(b, oc, 1), 1);
+      }
+      nir_pop_if(b, NULL);
+
+      /* A plane adds at most one vertex to a convex polygon, so this never
+       * reaches vertex i + 2, which is not read yet. Where rounding makes the
+       * polygon concave, leave out the vertex that would. */
+      nir_def *oc = nir_load_var(b, cnt);
+      nir_push_if(b, nir_iand(b, nir_ine(b, in0, in1), nir_uge(b, i_next, oc)));
+      {
+         nir_def *t = nir_fdiv(b, d[0], nir_fsub(b, d[0], d[1]));
+         nir_store_deref(
+            b, nir_build_deref_array(b, nir_build_deref_var(b, poly), oc),
+            nir_ffma(b, nir_fsub(b, p1, p0), t, p0), mask);
+         nir_store_var(b, cnt, nir_iadd_imm(b, oc, 1), 1);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_store_var(b, cur, p1, mask);
+      nir_store_var(b, iv, i_next, 1);
+   }
+   nir_pop_loop(b, NULL);
+}
+
+/* Project a polygon to NDC. Its vertices are clip-space positions, or weights
+ * of the three positions pos. ndc_arr can be in_arr, to save registers. Returns
+ * the bounds of the result as (min x, min y, max x, max y). */
+static nir_def *
+hk_conservative_project(nir_builder *b, nir_variable *in_arr, nir_def *n,
+                        nir_def *const pos[3], nir_variable *ndc_arr,
+                        nir_def *eps)
+{
+   const unsigned ndc_comps =
+      glsl_get_vector_elements(glsl_get_array_element(ndc_arr->type));
+   nir_variable *vxmin =
+      nir_local_variable_create(b->impl, glsl_float_type(), "nxmin");
+   nir_variable *vxmax =
+      nir_local_variable_create(b->impl, glsl_float_type(), "nxmax");
+   nir_variable *vymin =
+      nir_local_variable_create(b->impl, glsl_float_type(), "nymin");
+   nir_variable *vymax =
+      nir_local_variable_create(b->impl, glsl_float_type(), "nymax");
+   nir_variable *pi =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "pi");
+
+   nir_store_var(b, vxmin, nir_imm_float(b, 1e30f), 1);
+   nir_store_var(b, vxmax, nir_imm_float(b, -1e30f), 1);
+   nir_store_var(b, vymin, nir_imm_float(b, 1e30f), 1);
+   nir_store_var(b, vymax, nir_imm_float(b, -1e30f), 1);
+   nir_store_var(b, pi, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, pi);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *v = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, in_arr), i));
+      if (v->num_components == 3) {
+         nir_def *k = v;
+         v = nir_fmul(b, pos[0], nir_channel(b, k, 0));
+         v = nir_fadd(b, v, nir_fmul(b, pos[1], nir_channel(b, k, 1)));
+         v = nir_fadd(b, v, nir_fmul(b, pos[2], nir_channel(b, k, 2)));
+      }
+      nir_def *iw = nir_frcp(b, nir_fmax(b, nir_channel(b, v, 3), eps));
+      nir_def *nx = nir_fmul(b, nir_channel(b, v, 0), iw);
+      nir_def *ny = nir_fmul(b, nir_channel(b, v, 1), iw);
+      nir_store_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i),
+         nir_pad_vector(b, nir_vec2(b, nx, ny), ndc_comps), 0x3);
+      nir_store_var(b, vxmin, nir_fmin(b, nir_load_var(b, vxmin), nx), 1);
+      nir_store_var(b, vxmax, nir_fmax(b, nir_load_var(b, vxmax), nx), 1);
+      nir_store_var(b, vymin, nir_fmin(b, nir_load_var(b, vymin), ny), 1);
+      nir_store_var(b, vymax, nir_fmax(b, nir_load_var(b, vymax), ny), 1);
+      nir_store_var(b, pi, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   return nir_vec4(b, nir_load_var(b, vxmin), nir_load_var(b, vymin),
+                   nir_load_var(b, vxmax), nir_load_var(b, vymax));
+}
+
+/* Twice the signed area of a polygon in NDC. */
+static nir_def *
+hk_conservative_area2(nir_builder *b, nir_variable *ndc_arr, nir_def *n)
+{
+   nir_variable *pi =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "pi");
+   nir_variable *area2_v =
+      nir_local_variable_create(b->impl, glsl_float_type(), "area2");
+   nir_store_var(b, area2_v, nir_imm_float(b, 0.0f), 1);
+   nir_store_var(b, pi, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, pi);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *i_next = nir_iadd_imm(b, i, 1);
+      nir_def *j =
+         nir_bcsel(b, nir_ieq(b, i_next, n), nir_imm_int(b, 0), i_next);
+      nir_def *q0 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i));
+      nir_def *q1 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), j));
+      nir_def *cross =
+         nir_fsub(b, nir_fmul(b, nir_channel(b, q0, 0), nir_channel(b, q1, 1)),
+                  nir_fmul(b, nir_channel(b, q1, 0), nir_channel(b, q0, 1)));
+      nir_store_var(b, area2_v, nir_fadd(b, nir_load_var(b, area2_v), cross),
+                    1);
+      nir_store_var(b, pi, i_next, 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   return nir_load_var(b, area2_v);
+}
+
+/* The clip distances that the conservative geometry shader applies. */
+struct hk_conservative_clip {
+   /* A vec3 for each: the distance at the three input vertices, and after
+    * hk_conservative_dilate_clip the plane (a, b, c) in NDC. */
+   nir_variable *planes;
+
+   /* Mask of those that are negative at an input vertex. Without any the
+    * visible part is the whole triangle. */
+   nir_def *cut;
+};
+
+/* Load the clip distances. Returns false if one of them hides the whole
+ * triangle: it is positive at no vertex and not zero at all of them, so at most
+ * an edge or a vertex is left, or it is a NaN at some vertex. */
+static nir_def *
+hk_conservative_load_clip(nir_builder *b,
+                          const struct poly_passthrough_gs_key *key,
+                          nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3],
+                          struct hk_conservative_clip *clip)
+{
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *visible = nir_imm_true(b);
+   *clip = (struct hk_conservative_clip){
+      .planes = nir_local_variable_create(
+         b->impl,
+         glsl_array_type(glsl_vec_type(3), key->clip_distance_array_size, 0),
+         "clip_planes"),
+      .cut = nir_imm_int(b, 0),
+   };
+
+   for (unsigned c = 0; c < key->clip_distance_array_size; ++c) {
+      nir_def **in = in_vals[VARYING_SLOT_CLIP_DIST0 + c / 4];
+      if (!in[0])
+         continue;
+
+      nir_def *d[3];
+      nir_def *inside = nir_imm_true(b), *some = nir_imm_false(b);
+      nir_def *number = nir_imm_true(b);
+      for (unsigned v = 0; v < 3; ++v) {
+         d[v] = nir_channel(b, in[v], c % 4);
+         inside = nir_iand(b, inside, nir_fge_imm(b, d[v], 0.0f));
+         some = nir_ior(b, some, nir_fgt_imm(b, d[v], 0.0f));
+         number = nir_iand(b, number, nir_feq(b, d[v], d[v]));
+      }
+      visible =
+         nir_iand(b, visible, nir_ior(b, inside, nir_iand(b, some, number)));
+      clip->cut = nir_ior(b, clip->cut,
+                          nir_bcsel(b, inside, nir_imm_int(b, 0),
+                                    nir_imm_int(b, BITFIELD_BIT(c))));
+      nir_store_deref(
+         b,
+         nir_build_deref_array_imm(b, nir_build_deref_var(b, clip->planes), c),
+         nir_vec(b, d, 3), 0x7);
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+   return visible;
+}
+
+/* Start a loop over the clip distances that cut the triangle. Returns the index
+ * of the current one. */
+static nir_def *
+hk_conservative_push_clip_loop(nir_builder *b,
+                               const struct hk_conservative_clip *clip)
+{
+   nir_variable *mask =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cut");
+   nir_store_var(b, mask, clip->cut, 1);
+
+   nir_push_loop(b);
+   nir_def *m = nir_load_var(b, mask);
+   nir_push_if(b, nir_ieq_imm(b, m, 0));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_store_var(b, mask, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 1);
+   return nir_find_lsb(b, m);
+}
+
+/* Clip a polygon by each clip distance that cuts the triangle. The vertices are
+ * weights, or points in NDC after hk_conservative_dilate_clip. */
+static void
+hk_conservative_apply_clip(nir_builder *b,
+                           const struct hk_conservative_clip *clip,
+                           nir_variable *poly, nir_variable *cnt)
+{
+   nir_def *i = hk_conservative_push_clip_loop(b, clip);
+   nir_def *plane = nir_load_deref(
+      b, nir_build_deref_array(b, nir_build_deref_var(b, clip->planes), i));
+   hk_conservative_clip_in_place(b, poly, cnt, plane);
+   nir_pop_loop(b, NULL);
+}
+
+/* Clip a polygon of weights to w >= eps and to the guard band |x| <= gx * w,
+ * |y| <= gy * w. */
+static void
+hk_conservative_clip_weights_near(nir_builder *b, nir_def *const pos[3],
+                                  nir_def *eps, nir_def *gx, nir_def *gy,
+                                  nir_variable *poly, nir_variable *cnt)
+{
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cni");
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      /* w - eps, then gx * w + x, gx * w - x, gy * w + y, gy * w - y. */
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge_imm(b, i, 5));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, iv, nir_iadd_imm(b, i, 1), 1);
+
+      nir_def *is_w = nir_ieq_imm(b, i, 0), *is_x = nir_ult_imm(b, i, 3);
+      nir_def *minus = nir_ieq_imm(b, nir_iand_imm(b, i, 1), 0);
+      nir_def *g = nir_bcsel(b, is_x, gx, gy);
+      nir_def *d[3];
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *w = nir_channel(b, pos[v], 3);
+         nir_def *c = nir_bcsel(b, is_x, nir_channel(b, pos[v], 0),
+                                nir_channel(b, pos[v], 1));
+         c = nir_bcsel(b, minus, nir_fneg(b, c), c);
+         d[v] = nir_bcsel(b, is_w, nir_fsub(b, w, eps),
+                          nir_fadd(b, nir_fmul(b, g, w), c));
+      }
+      hk_conservative_clip_in_place(b, poly, cnt, nir_vec(b, d, 3));
+   }
+   nir_pop_loop(b, NULL);
+}
+
+/* Clip a polygon in NDC to the box (min x, min y, max x, max y). */
+static void
+hk_conservative_clip_box(nir_builder *b, nir_def *box, nir_variable *poly,
+                         nir_variable *cnt)
+{
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cbi");
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge_imm(b, i, 4));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, iv, nir_iadd_imm(b, i, 1), 1);
+
+      nir_def *is_x = nir_ieq_imm(b, nir_iand_imm(b, i, 1), 0);
+      nir_def *is_min = nir_ult_imm(b, i, 2);
+      nir_def *sign =
+         nir_bcsel(b, is_min, nir_imm_float(b, 1.0f), nir_imm_float(b, -1.0f));
+      nir_def *lo =
+         nir_bcsel(b, is_x, nir_channel(b, box, 0), nir_channel(b, box, 1));
+      nir_def *hi =
+         nir_bcsel(b, is_x, nir_channel(b, box, 2), nir_channel(b, box, 3));
+      nir_def *none = nir_imm_float(b, 0.0f);
+      hk_conservative_clip_in_place(
+         b, poly, cnt,
+         nir_vec3(b, nir_bcsel(b, is_x, sign, none),
+                  nir_bcsel(b, is_x, none, sign),
+                  nir_bcsel(b, is_min, nir_fneg(b, lo), hi)));
+   }
+   nir_pop_loop(b, NULL);
+}
+
+/* The plane in NDC with the inward normal (nx, ny) that is half a pixel outside
+ * a polygon. It is placed at the vertex that is farthest out, so that it cannot
+ * cut the polygon when the normal of a very short edge is not exact. */
+static nir_def *
+hk_conservative_dilated_plane(nir_builder *b, nir_variable *ndc, nir_def *n,
+                              nir_def *nx, nir_def *ny, nir_def *hx,
+                              nir_def *hy)
+{
+   nir_variable *low =
+      nir_local_variable_create(b->impl, glsl_float_type(), "cdlow");
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cdv");
+   nir_store_var(b, low, nir_imm_float(b, 1e30f), 1);
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *q = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, ndc), i));
+      nir_def *d = nir_fadd(b, nir_fmul(b, nx, nir_channel(b, q, 0)),
+                            nir_fmul(b, ny, nir_channel(b, q, 1)));
+      nir_store_var(b, low, nir_fmin(b, nir_load_var(b, low), d), 1);
+      nir_store_var(b, iv, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *pad = nir_fadd(b, nir_fmul(b, nir_fabs(b, nx), hx),
+                           nir_fmul(b, nir_fabs(b, ny), hy));
+   return nir_vec3(b, nx, ny, nir_fsub(b, pad, nir_load_var(b, low)));
+}
+
+/* Replace the clip distances by their planes in NDC, moved outwards by half a
+ * pixel. ndc is the visible part of the triangle, inv_w the reciprocal of w at
+ * the input vertices, and (nx[i], ny[i]) the inward normal of the edge from
+ * vertex i, which is proportional to the gradient of the weight in NDC of the
+ * vertex opposite to it. */
+static void
+hk_conservative_dilate_clip(nir_builder *b,
+                            const struct hk_conservative_clip *clip,
+                            nir_variable *ndc, nir_def *n,
+                            nir_def *const inv_w[3], nir_def *const nx[3],
+                            nir_def *const ny[3], nir_def *hx, nir_def *hy)
+{
+   nir_def *c = hk_conservative_push_clip_loop(b, clip);
+   nir_deref_instr *plane =
+      nir_build_deref_array(b, nir_build_deref_var(b, clip->planes), c);
+   nir_def *d = nir_load_deref(b, plane);
+
+   /* The distance divided by w is linear in NDC. */
+   nir_def *gx = nir_imm_float(b, 0.0f), *gy = nir_imm_float(b, 0.0f);
+   for (unsigned i = 0; i < 3; ++i) {
+      const unsigned opposite = (i + 2) % 3;
+      nir_def *e = nir_fmul(b, nir_channel(b, d, opposite), inv_w[opposite]);
+      gx = nir_fadd(b, gx, nir_fmul(b, e, nx[i]));
+      gy = nir_fadd(b, gy, nir_fmul(b, e, ny[i]));
+   }
+
+   nir_store_deref(
+      b, plane, hk_conservative_dilated_plane(b, ndc, n, gx, gy, hx, hy), 0x7);
+   nir_pop_loop(b, NULL);
+}
+
+static bool
+hk_conservative_is_clipping_input(unsigned loc)
+{
+   return loc == VARYING_SLOT_POS || loc == VARYING_SLOT_CLIP_DIST0 ||
+          loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST0 ||
+          loc == VARYING_SLOT_CULL_DIST1;
+}
+
+/* Load one varying slot of an input vertex. */
+static nir_def *
+hk_conservative_load_input(nir_builder *b,
+                           const struct poly_passthrough_gs_key *key,
+                           unsigned loc, nir_def *vertex)
+{
+   unsigned adjusted_loc = loc;
+   nir_def *offset = nir_imm_int(b, 0);
+   unsigned num_slots = 1;
+   unsigned comps = key->output_components[loc];
+   if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
+      adjusted_loc--;
+      offset = nir_imm_int(b, 1);
+   }
+   if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
+       adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+      num_slots = key->cull_distance_array_size + key->clip_distance_array_size;
+      comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
+   }
+   nir_io_semantics sem = {
+      .location = adjusted_loc,
+      .num_slots = num_slots,
+   };
+   nir_alu_type type =
+      (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
+   return nir_load_per_vertex_input(b, comps, nir_alu_type_get_type_size(type),
+                                    vertex, offset, .io_semantics = sem,
+                                    .dest_type = type);
+}
+
+/* Load the varyings to emit, after the clipping: those that it does not read
+ * for the first time, and the position and the distances again. What it read is
+ * dead then and takes no registers in between. The dynamic vertex index keeps
+ * the two loads of a value apart. */
+static void
+hk_conservative_load_late(nir_builder *b,
+                          const struct poly_passthrough_gs_key *key,
+                          uint64_t outputs, unsigned step,
+                          nir_def *vals[NUM_TOTAL_VARYING_SLOTS][3])
+{
+   nir_variable *vars[NUM_TOTAL_VARYING_SLOTS][3] = {0};
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cdi");
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge_imm(b, i, 3));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      u_foreach_bit64(loc, outputs) {
+         if (!hk_conservative_is_clipping_input(loc))
+            continue;
+
+         nir_def *val =
+            hk_conservative_load_input(b, key, loc, nir_imul_imm(b, i, step));
+         for (unsigned v = 0; v < 3; ++v) {
+            vars[loc][v] = nir_local_variable_create(
+               b->impl, glsl_vec_type(val->num_components), "late");
+         }
+         nir_copy_var(b, vars[loc][0], vars[loc][1]);
+         nir_copy_var(b, vars[loc][1], vars[loc][2]);
+         nir_store_var(b, vars[loc][2], val,
+                       nir_component_mask(val->num_components));
+      }
+      nir_store_var(b, iv, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   u_foreach_bit64(loc, outputs) {
+      for (unsigned v = 0; v < 3; ++v) {
+         vals[loc][v] = hk_conservative_is_clipping_input(loc)
+                           ? nir_load_var(b, vars[loc][v])
+                           : hk_conservative_load_input(
+                                b, key, loc, nir_imm_int(b, v * step));
+      }
+   }
+}
+
+/* The input triangle in NDC. */
+struct hk_conservative_ndc {
+   nir_def *w[3], *inv_w[3], *x[3], *y[3], *z[3];
+   nir_def *det;
+};
+
+static struct hk_conservative_ndc
+hk_conservative_triangle_ndc(nir_builder *b, nir_def *const pos[3])
+{
+   struct hk_conservative_ndc t;
+   for (unsigned v = 0; v < 3; ++v) {
+      t.w[v] = nir_channel(b, pos[v], 3);
+      t.inv_w[v] = nir_frcp(b, t.w[v]);
+      t.x[v] = nir_fmul(b, nir_channel(b, pos[v], 0), t.inv_w[v]);
+      t.y[v] = nir_fmul(b, nir_channel(b, pos[v], 1), t.inv_w[v]);
+      t.z[v] = nir_fmul(b, nir_channel(b, pos[v], 2), t.inv_w[v]);
+   }
+   t.det = nir_fsub(
+      b, nir_fmul(b, nir_fsub(b, t.x[1], t.x[0]), nir_fsub(b, t.y[2], t.y[0])),
+      nir_fmul(b, nir_fsub(b, t.x[2], t.x[0]), nir_fsub(b, t.y[1], t.y[0])));
+   return t;
+}
+
+/* The adjugate and the determinant of the input triangle in homogeneous
+ * coordinates, for a triangle that crosses the near plane. */
+struct hk_conservative_homogeneous {
+   nir_def *scale, *z[3], *c[3];
+   nir_def *det;
+};
+
+static struct hk_conservative_homogeneous
+hk_conservative_triangle_homogeneous(nir_builder *b, nir_def *const pos[3])
+{
+   struct hk_conservative_homogeneous t;
+
+   /* Scale original clip-space vertices by max(|w|) so the 3x3 homogeneous
+    * matrix adjugate avoids float32 under/overflow. */
+   nir_def *w[3];
+   for (unsigned v = 0; v < 3; ++v)
+      w[v] = nir_fabs(b, nir_channel(b, pos[v], 3));
+   t.scale = nir_fmax(b, w[0], nir_fmax(b, w[1], w[2]));
+   nir_def *inv_s = nir_frcp(b, t.scale);
+
+   nir_def *col[3];
+   for (unsigned v = 0; v < 3; ++v) {
+      nir_def *sp = nir_fmul(b, pos[v], inv_s);
+      col[v] = nir_vec3(b, nir_channel(b, sp, 0), nir_channel(b, sp, 1),
+                        nir_channel(b, sp, 3));
+      t.z[v] = nir_channel(b, sp, 2);
+   }
+   for (unsigned v = 0; v < 3; ++v)
+      t.c[v] = hk_conservative_cross3(b, col[(v + 1) % 3], col[(v + 2) % 3]);
+   t.det = nir_fdot3(b, col[0], t.c[0]);
+   return t;
+}
+
 static void
 hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 {
    nir_shader *s = b->shader;
    const struct poly_passthrough_gs_key *key = key_;
    assert(u_reduced_prim(key->prim) == MESA_PRIM_TRIANGLES);
+   assert(!key->xfb_info.output_count &&
+          "transform feedback captures the triangle before it is dilated");
 
    uint64_t outputs =
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
@@ -23964,29 +24462,28 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                      POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT};
    u_foreach_bit(i, key->barycentrics)
       s->info.outputs_written |= BITFIELD64_BIT(weight_slots[i]);
-   s->info.clip_distance_array_size = key->clip_distance_array_size;
    /* Cull distances apply to the input triangle, not to each triangle of its
     * dilated polygon, so test them here and leave none to the rasterized
-    * vertices. Transform feedback comes before culling and must still capture
-    * the triangle; keep the per-triangle test after it. */
-   const bool cull =
-      key->cull_distance_array_size && !key->xfb_info.output_count;
-   s->info.cull_distance_array_size = cull ? 0 : key->cull_distance_array_size;
+    * vertices. */
+   const bool cull = key->cull_distance_array_size != 0;
+   s->info.cull_distance_array_size = 0;
    s->info.stage = MESA_SHADER_GEOMETRY;
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
    s->info.gs.vertices_in = mesa_vertices_per_prim(key->prim);
-   s->info.gs.vertices_out = HK_CONSERVATIVE_OUT_MAX_VERTS;
+
+   /* Every pixel that the visible part of the triangle touches has to be drawn.
+    * The clipper runs after the dilation and would cut at the original plane
+    * again, so clip here and leave it no distance. The fragment shader still
+    * reads them. Each clip plane can add a vertex. */
+   const unsigned clip_planes = key->clip_distance_array_size;
+   const unsigned clip_max = HK_CONSERVATIVE_CLIP_MAX_VERTS + clip_planes;
+   const unsigned out_max = HK_CONSERVATIVE_OUT_MAX_VERTS + clip_planes;
+   s->info.clip_distance_array_size = 0;
+   s->info.gs.vertices_out = out_max;
    s->info.gs.invocations = 1;
    s->info.gs.active_stream_mask = 1;
    s->info.internal = false;
-
-   if (key->xfb_info.output_count) {
-      size_t size = nir_xfb_info_size(key->xfb_info.output_count);
-      s->xfb_info = ralloc_memdup(s, &key->xfb_info, size);
-      s->info.has_transform_feedback_varyings = true;
-      memcpy(s->info.xfb_stride, key->xfb_stride, sizeof(key->xfb_stride));
-   }
 
    unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
    nir_def *zero = nir_imm_int(b, 0);
@@ -24000,35 +24497,36 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       indices = nir_vec(b, index, 3);
    }
 
-   /* Load all input varyings for the 3 triangle vertices. */
+   /* Load all input varyings for the 3 triangle vertices. The clipping needs so
+    * many registers that those it does not read are loaded after it. */
    nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3] = {0};
    u_foreach_bit64(loc, outputs) {
-      unsigned adjusted_loc = loc;
-      nir_def *offset = zero;
-      unsigned num_slots = 1;
-      unsigned comps = key->output_components[loc];
-      if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
-         adjusted_loc--;
-         offset = one;
-      }
-      if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-          adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-         num_slots =
-            key->cull_distance_array_size + key->clip_distance_array_size;
-         comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
-      }
-      nir_io_semantics sem = {
-         .location = adjusted_loc,
-         .num_slots = num_slots,
-      };
-      nir_alu_type type =
-         (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
-      unsigned bit_size = nir_alu_type_get_type_size(type);
+      if (clip_planes && !hk_conservative_is_clipping_input(loc))
+         continue;
+
       for (unsigned v = 0; v < 3; ++v) {
-         in_vals[loc][v] = nir_load_per_vertex_input(
-            b, comps, bit_size, nir_imm_int(b, v * step), offset,
-            .io_semantics = sem, .dest_type = type);
+         in_vals[loc][v] =
+            hk_conservative_load_input(b, key, loc, nir_imm_int(b, v * step));
       }
+   }
+
+   /* The visible part of the triangle as weights of its vertices. This comes
+    * first, where the fewest registers are in use. */
+   struct hk_conservative_clip clip = {0};
+   nir_variable *vis = NULL, *vis_cnt = NULL;
+   if (clip_planes) {
+      nir_push_if(b, hk_conservative_load_clip(b, key, in_vals, &clip));
+
+      vis = nir_local_variable_create(
+         b->impl, glsl_array_type(glsl_vec_type(3), 3 + clip_planes, 0), "vis");
+      vis_cnt = nir_local_variable_create(b->impl, glsl_uint_type(), "vis_cnt");
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_store_deref(
+            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, vis), v),
+            nir_imm_vec3(b, v == 0, v == 1, v == 2), 0x7);
+      }
+      nir_store_var(b, vis_cnt, nir_imm_int(b, 3), 1);
+      hk_conservative_apply_clip(b, &clip, vis, vis_cnt);
    }
 
    nir_def *gp = nir_load_geometry_param_buffer_poly(b);
@@ -24049,62 +24547,51 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    nir_def *p1 = in_vals[VARYING_SLOT_POS][1];
    nir_def *p2 = in_vals[VARYING_SLOT_POS][2];
 
-   nir_def *w[3] = {
-      nir_channel(b, p0, 3),
-      nir_channel(b, p1, 3),
-      nir_channel(b, p2, 3),
-   };
+   const struct hk_conservative_ndc tri =
+      hk_conservative_triangle_ndc(b, in_vals[VARYING_SLOT_POS]);
+   nir_def *const *w = tri.w;
    nir_def *eps = nir_imm_float(b, 1e-6f);
    nir_def *w_pos =
       nir_iand(b, nir_iand(b, nir_flt(b, eps, w[0]), nir_flt(b, eps, w[1])),
                nir_flt(b, eps, w[2]));
 
-   nir_def *inv_w[3] = {
-      nir_frcp(b, w[0]),
-      nir_frcp(b, w[1]),
-      nir_frcp(b, w[2]),
-   };
-   nir_def *a[3] = {
-      nir_fmul(b, nir_trim_vector(b, p0, 2), inv_w[0]),
-      nir_fmul(b, nir_trim_vector(b, p1, 2), inv_w[1]),
-      nir_fmul(b, nir_trim_vector(b, p2, 2), inv_w[2]),
-   };
-   nir_def *z_ndc[3] = {
-      nir_fmul(b, nir_channel(b, p0, 2), inv_w[0]),
-      nir_fmul(b, nir_channel(b, p1, 2), inv_w[1]),
-      nir_fmul(b, nir_channel(b, p2, 2), inv_w[2]),
-   };
-
-   nir_def *a0x = nir_channel(b, a[0], 0), *a0y = nir_channel(b, a[0], 1);
-   nir_def *a1x = nir_channel(b, a[1], 0), *a1y = nir_channel(b, a[1], 1);
-   nir_def *a2x = nir_channel(b, a[2], 0), *a2y = nir_channel(b, a[2], 1);
-
-   nir_def *det = nir_fsub(b,
-      nir_fmul(b, nir_fsub(b, a1x, a0x), nir_fsub(b, a2y, a0y)),
-      nir_fmul(b, nir_fsub(b, a2x, a0x), nir_fsub(b, a1y, a0y)));
    nir_def *has_size =
       nir_ior(b, nir_fgt_imm(b, hx, 0.0f), nir_fgt_imm(b, hy, 0.0f));
    /* Fast path: all three vertices have w > 0 and non-degenerate NDC area.
     * Zero-area degenerate triangles (|det| <= 1e-12) emit unchanged and are
     * dropped by hardware, matching degenerateTrianglesRasterized = false. */
-   nir_def *valid = nir_iand(
-      b, nir_iand(b, w_pos, has_size),
-      nir_fgt_imm(b, nir_fabs(b, det), 1e-12f));
+   nir_def *valid = nir_iand(b, nir_iand(b, w_pos, has_size),
+                             nir_fgt_imm(b, nir_fabs(b, tri.det), 1e-12f));
 
    if (cull)
       nir_push_if(b, nir_inot(b, hk_conservative_culled(b, key, in_vals)));
 
    nir_push_if(b, valid);
    {
-      nir_def *xmin = nir_fsub(b, nir_fmin(b, a0x, nir_fmin(b, a1x, a2x)), hx);
-      nir_def *xmax = nir_fadd(b, nir_fmax(b, a0x, nir_fmax(b, a1x, a2x)), hx);
-      nir_def *ymin = nir_fsub(b, nir_fmin(b, a0y, nir_fmin(b, a1y, a2y)), hy);
-      nir_def *ymax = nir_fadd(b, nir_fmax(b, a0y, nir_fmax(b, a1y, a2y)), hy);
+      nir_def *const *ax = tri.x, *const *ay = tri.y;
+      nir_def *lo_x = nir_fmin(b, ax[0], nir_fmin(b, ax[1], ax[2]));
+      nir_def *hi_x = nir_fmax(b, ax[0], nir_fmax(b, ax[1], ax[2]));
+      nir_def *lo_y = nir_fmin(b, ay[0], nir_fmin(b, ay[1], ay[2]));
+      nir_def *hi_y = nir_fmax(b, ay[0], nir_fmax(b, ay[1], ay[2]));
 
-      nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, det, 0.0f),
+      if (clip_planes) {
+         nir_def *whole = nir_vec4(b, lo_x, lo_y, hi_x, hi_y);
+         nir_push_if(b, nir_ine_imm(b, clip.cut, 0));
+         nir_def *visible =
+            hk_conservative_project(b, vis, nir_load_var(b, vis_cnt),
+                                    in_vals[VARYING_SLOT_POS], vis, eps);
+         nir_pop_if(b, NULL);
+         nir_def *bounds = nir_if_phi(b, visible, whole);
+         lo_x = nir_channel(b, bounds, 0);
+         lo_y = nir_channel(b, bounds, 1);
+         hi_x = nir_channel(b, bounds, 2);
+         hi_y = nir_channel(b, bounds, 3);
+      }
+      nir_def *xmin = nir_fsub(b, lo_x, hx), *xmax = nir_fadd(b, hi_x, hx);
+      nir_def *ymin = nir_fsub(b, lo_y, hy), *ymax = nir_fadd(b, hi_y, hy);
+
+      nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, tri.det, 0.0f),
                                nir_imm_float(b, 1.0f), nir_imm_float(b, -1.0f));
-      nir_def *ax[3] = {a0x, a1x, a2x};
-      nir_def *ay[3] = {a0y, a1y, a2y};
       nir_def *nx[3], *ny[3], *nd[3];
       for (unsigned i = 0; i < 3; ++i) {
          unsigned j = (i + 1) % 3;
@@ -24117,8 +24604,15 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
          nd[i] = nir_fadd(b, d0, pad);
       }
 
+      if (clip_planes) {
+         hk_conservative_dilate_clip(b, &clip, vis, nir_load_var(b, vis_cnt),
+                                     tri.inv_w, nx, ny, hx, hy);
+      }
+
+      /* Each side of the box and each clip plane can add a vertex. */
+      const unsigned poly_max = clip_planes ? 7 + clip_planes : 8;
       nir_variable *poly_a = nir_local_variable_create(
-         b->impl, glsl_array_type(glsl_vec2_type(), 8, 0), "poly_a");
+         b->impl, glsl_array_type(glsl_vec2_type(), poly_max, 0), "poly_a");
       nir_variable *poly_b = nir_local_variable_create(
          b->impl, glsl_array_type(glsl_vec2_type(), 8, 0), "poly_b");
       nir_variable *cnt_a =
@@ -24126,7 +24620,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_variable *cnt_b =
          nir_local_variable_create(b->impl, glsl_uint_type(), "cnt_b");
 
-      nir_def *inv_det = nir_frcp(b, det);
+      nir_def *inv_det = nir_frcp(b, tri.det);
       for (unsigned k = 0; k < 3; ++k) {
          unsigned prev = (k + 2) % 3;
          nir_def *cx = nir_fsub(b, nir_fmul(b, ny[prev], nd[k]),
@@ -24141,14 +24635,34 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       }
       nir_store_var(b, cnt_a, nir_imm_int(b, 3), 1);
 
-      hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 0, true, xmin);
-      hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 0, false, xmax);
-      hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 1, true, ymin);
-      hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 1, false, ymax);
+      if (clip_planes) {
+         hk_conservative_clip_box(b, nir_vec4(b, xmin, ymin, xmax, ymax),
+                                  poly_a, cnt_a);
+         hk_conservative_apply_clip(b, &clip, poly_a, cnt_a);
+      } else {
+         hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 0, true,
+                                    xmin);
+         hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 0, false,
+                                    xmax);
+         hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 1, true,
+                                    ymin);
+         hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 1, false,
+                                    ymax);
+      }
 
       nir_def *n_out = nir_load_var(b, cnt_a);
       nir_push_if(b, nir_uge_imm(b, n_out, 3));
       {
+         /* Only this reads the triangle again, so load it here to keep it out
+          * of the registers during the clipping. */
+         nir_def *late_vals[NUM_TOTAL_VARYING_SLOTS][3];
+         struct hk_conservative_ndc t = tri;
+         if (clip_planes) {
+            hk_conservative_load_late(b, key, outputs, step, late_vals);
+            t = hk_conservative_triangle_ndc(b, late_vals[VARYING_SLOT_POS]);
+            inv_det = nir_frcp(b, t.det);
+         }
+
          nir_variable *kv =
             nir_local_variable_create(b->impl, glsl_uint_type(), "ek");
          nir_store_var(b, kv, nir_imm_int(b, 0), 1);
@@ -24172,40 +24686,45 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
             nir_def *py = nir_channel(b, pt, 1);
 
             nir_def *l0 = nir_fmul(b,
-               nir_fsub(b,
-                  nir_fmul(b, nir_fsub(b, a1x, px), nir_fsub(b, a2y, py)),
-                  nir_fmul(b, nir_fsub(b, a2x, px), nir_fsub(b, a1y, py))),
-               inv_det);
+                                   nir_fsub(b,
+                                            nir_fmul(b, nir_fsub(b, t.x[1], px),
+                                                     nir_fsub(b, t.y[2], py)),
+                                            nir_fmul(b, nir_fsub(b, t.x[2], px),
+                                                     nir_fsub(b, t.y[1], py))),
+                                   inv_det);
             nir_def *l1 = nir_fmul(b,
-               nir_fsub(b,
-                  nir_fmul(b, nir_fsub(b, a2x, px), nir_fsub(b, a0y, py)),
-                  nir_fmul(b, nir_fsub(b, a0x, px), nir_fsub(b, a2y, py))),
-               inv_det);
+                                   nir_fsub(b,
+                                            nir_fmul(b, nir_fsub(b, t.x[2], px),
+                                                     nir_fsub(b, t.y[0], py)),
+                                            nir_fmul(b, nir_fsub(b, t.x[0], px),
+                                                     nir_fsub(b, t.y[2], py))),
+                                   inv_det);
             nir_def *l2 = nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, l0, l1));
 
             nir_def *iw = nir_fadd(b,
-               nir_fadd(b, nir_fmul(b, l0, inv_w[0]), nir_fmul(b, l1, inv_w[1])),
-               nir_fmul(b, l2, inv_w[2]));
-            nir_def *w_lin = nir_fadd(b,
-               nir_fadd(b, nir_fmul(b, l0, w[0]), nir_fmul(b, l1, w[1])),
-               nir_fmul(b, l2, w[2]));
+                                   nir_fadd(b, nir_fmul(b, l0, t.inv_w[0]),
+                                            nir_fmul(b, l1, t.inv_w[1])),
+                                   nir_fmul(b, l2, t.inv_w[2]));
+            nir_def *w_lin = nir_fadd(
+               b, nir_fadd(b, nir_fmul(b, l0, t.w[0]), nir_fmul(b, l1, t.w[1])),
+               nir_fmul(b, l2, t.w[2]));
             nir_def *w_out = nir_bcsel(
                b, nir_fgt_imm(b, iw, 1e-6f), nir_frcp(b, iw),
                nir_fmax(b, w_lin, nir_imm_float(b, 1e-6f)));
-            nir_def *z_out = nir_fadd(b,
-               nir_fadd(b, nir_fmul(b, l0, z_ndc[0]), nir_fmul(b, l1, z_ndc[1])),
-               nir_fmul(b, l2, z_ndc[2]));
+            nir_def *z_out = nir_fadd(
+               b, nir_fadd(b, nir_fmul(b, l0, t.z[0]), nir_fmul(b, l1, t.z[1])),
+               nir_fmul(b, l2, t.z[2]));
             nir_def *pos_out = nir_vec4(b, nir_fmul(b, px, w_out),
                                            nir_fmul(b, py, w_out),
                                            nir_fmul(b, z_out, w_out), w_out);
 
-            nir_def *k0 = nir_fmul(b, nir_fmul(b, l0, inv_w[0]), w_out);
-            nir_def *k1 = nir_fmul(b, nir_fmul(b, l1, inv_w[1]), w_out);
-            nir_def *k2 = nir_fmul(b, nir_fmul(b, l2, inv_w[2]), w_out);
+            nir_def *k0 = nir_fmul(b, nir_fmul(b, l0, t.inv_w[0]), w_out);
+            nir_def *k1 = nir_fmul(b, nir_fmul(b, l1, t.inv_w[1]), w_out);
+            nir_def *k2 = nir_fmul(b, nir_fmul(b, l2, t.inv_w[2]), w_out);
 
-            hk_conservative_emit_vertex(b, key, outputs, in_vals, flat_outputs,
-                                        indices, weight_slots, pos_out, k0, k1,
-                                        k2, l0, l1);
+            hk_conservative_emit_vertex(
+               b, key, outputs, clip_planes ? late_vals : in_vals, flat_outputs,
+               indices, weight_slots, pos_out, k0, k1, k2, l0, l1);
             nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
          }
          nir_pop_loop(b, NULL);
@@ -24229,172 +24748,104 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
           * projected NDC coordinates stay bounded for float32 precision, then
           * form the exact half-pixel Minkowski sum by clipping the expanded
           * AABB against every dilated edge half-plane. */
-         nir_variable *clip_a = nir_local_variable_create(
-            b->impl,
-            glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS, 0),
-            "clip_a");
-         nir_variable *clip_b = nir_local_variable_create(
-            b->impl,
-            glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS, 0),
-            "clip_b");
-         nir_variable *ccnt_a =
-            nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_a");
-         nir_variable *ccnt_b =
-            nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_b");
-
-         nir_store_deref(
-            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 0),
-            p0, 0xf);
-         nir_store_deref(
-            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 1),
-            p1, 0xf);
-         nir_store_deref(
-            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 2),
-            p2, 0xf);
-         nir_store_var(b, ccnt_a, nir_imm_int(b, 3), 1);
-
          nir_def *gx = nir_fadd_imm(b, nir_fmul_imm(b, hx, 2.0f), 1.0f);
          nir_def *gy = nir_fadd_imm(b, nir_fmul_imm(b, hy, 2.0f), 1.0f);
 
-         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
-                                 HK_CLIP_4D_W_MIN, eps);
-         hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
-                                 HK_CLIP_4D_X_MIN, gx);
-         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
-                                 HK_CLIP_4D_X_MAX, gx);
-         hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
-                                 HK_CLIP_4D_Y_MIN, gy);
-         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
-                                 HK_CLIP_4D_Y_MAX, gy);
+         nir_variable *near_arr, *near_cnt, *ndc_arr;
+         if (clip_planes) {
+            /* Five more planes can add as many vertices. */
+            near_arr = nir_local_variable_create(
+               b->impl, glsl_array_type(glsl_vec_type(3), clip_max, 0), "near");
+            near_cnt = vis_cnt;
+            ndc_arr = near_arr;
+            for (unsigned v = 0; v < 3 + clip_planes; ++v) {
+               nir_copy_deref(
+                  b,
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, near_arr),
+                                            v),
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, vis), v));
+            }
+            hk_conservative_clip_weights_near(b, in_vals[VARYING_SLOT_POS], eps,
+                                              gx, gy, near_arr, near_cnt);
+         } else {
+            nir_variable *clip_a = nir_local_variable_create(
+               b->impl,
+               glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS,
+                               0),
+               "clip_a");
+            nir_variable *clip_b = nir_local_variable_create(
+               b->impl,
+               glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS,
+                               0),
+               "clip_b");
+            nir_variable *ccnt_a =
+               nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_a");
+            nir_variable *ccnt_b =
+               nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_b");
 
-         nir_def *cn = nir_load_var(b, ccnt_b);
+            nir_store_deref(
+               b,
+               nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 0),
+               p0, 0xf);
+            nir_store_deref(
+               b,
+               nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 1),
+               p1, 0xf);
+            nir_store_deref(
+               b,
+               nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 2),
+               p2, 0xf);
+            nir_store_var(b, ccnt_a, nir_imm_int(b, 3), 1);
+
+            hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                    HK_CLIP_4D_W_MIN, eps);
+            hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
+                                    HK_CLIP_4D_X_MIN, gx);
+            hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                    HK_CLIP_4D_X_MAX, gx);
+            hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
+                                    HK_CLIP_4D_Y_MIN, gy);
+            hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                    HK_CLIP_4D_Y_MAX, gy);
+
+            near_arr = clip_b;
+            near_cnt = ccnt_b;
+            ndc_arr = nir_local_variable_create(
+               b->impl, glsl_array_type(glsl_vec2_type(), clip_max, 0),
+               "ndc_arr");
+         }
+
+         nir_def *cn = nir_load_var(b, near_cnt);
          nir_push_if(b, nir_uge_imm(b, cn, 3));
          {
-            nir_variable *ndc_arr = nir_local_variable_create(
-               b->impl,
-               glsl_array_type(glsl_vec2_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS,
-                               0),
-               "ndc_arr");
-            nir_variable *vxmin =
-               nir_local_variable_create(b->impl, glsl_float_type(), "nxmin");
-            nir_variable *vxmax =
-               nir_local_variable_create(b->impl, glsl_float_type(), "nxmax");
-            nir_variable *vymin =
-               nir_local_variable_create(b->impl, glsl_float_type(), "nymin");
-            nir_variable *vymax =
-               nir_local_variable_create(b->impl, glsl_float_type(), "nymax");
-            nir_variable *pi =
-               nir_local_variable_create(b->impl, glsl_uint_type(), "pi");
+            nir_def *bounds = hk_conservative_project(
+               b, near_arr, cn, in_vals[VARYING_SLOT_POS], ndc_arr, eps);
 
-            nir_store_var(b, vxmin, nir_imm_float(b, 1e30f), 1);
-            nir_store_var(b, vxmax, nir_imm_float(b, -1e30f), 1);
-            nir_store_var(b, vymin, nir_imm_float(b, 1e30f), 1);
-            nir_store_var(b, vymax, nir_imm_float(b, -1e30f), 1);
-            nir_store_var(b, pi, nir_imm_int(b, 0), 1);
+            struct hk_conservative_homogeneous t =
+               hk_conservative_triangle_homogeneous(b,
+                                                    in_vals[VARYING_SLOT_POS]);
 
-            nir_push_loop(b);
-            {
-               nir_def *i = nir_load_var(b, pi);
-               nir_push_if(b, nir_uge(b, i, cn));
-               nir_jump(b, nir_jump_break);
-               nir_pop_if(b, NULL);
-
-               nir_def *v = nir_load_deref(
-                  b,
-                  nir_build_deref_array(b, nir_build_deref_var(b, clip_b), i));
-               nir_def *iw = nir_frcp(b, nir_fmax(b, nir_channel(b, v, 3), eps));
-               nir_def *nx = nir_fmul(b, nir_channel(b, v, 0), iw);
-               nir_def *ny = nir_fmul(b, nir_channel(b, v, 1), iw);
-               nir_store_deref(
-                  b,
-                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i),
-                  nir_vec2(b, nx, ny), 0x3);
-               nir_store_var(b, vxmin, nir_fmin(b, nir_load_var(b, vxmin), nx),
-                             1);
-               nir_store_var(b, vxmax, nir_fmax(b, nir_load_var(b, vxmax), nx),
-                             1);
-               nir_store_var(b, vymin, nir_fmin(b, nir_load_var(b, vymin), ny),
-                             1);
-               nir_store_var(b, vymax, nir_fmax(b, nir_load_var(b, vymax), ny),
-                             1);
-               nir_store_var(b, pi, nir_iadd_imm(b, i, 1), 1);
-            }
-            nir_pop_loop(b, NULL);
-
-            nir_variable *area2_v =
-               nir_local_variable_create(b->impl, glsl_float_type(), "area2");
-            nir_store_var(b, area2_v, nir_imm_float(b, 0.0f), 1);
-            nir_store_var(b, pi, nir_imm_int(b, 0), 1);
-
-            nir_push_loop(b);
-            {
-               nir_def *i = nir_load_var(b, pi);
-               nir_push_if(b, nir_uge(b, i, cn));
-               nir_jump(b, nir_jump_break);
-               nir_pop_if(b, NULL);
-
-               nir_def *i_next = nir_iadd_imm(b, i, 1);
-               nir_def *j =
-                  nir_bcsel(b, nir_ieq(b, i_next, cn), nir_imm_int(b, 0), i_next);
-               nir_def *q0 = nir_load_deref(
-                  b,
-                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i));
-               nir_def *q1 = nir_load_deref(
-                  b,
-                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), j));
-               nir_def *cross = nir_fsub(
-                  b,
-                  nir_fmul(b, nir_channel(b, q0, 0), nir_channel(b, q1, 1)),
-                  nir_fmul(b, nir_channel(b, q1, 0), nir_channel(b, q0, 1)));
-               nir_store_var(b, area2_v,
-                             nir_fadd(b, nir_load_var(b, area2_v), cross), 1);
-               nir_store_var(b, pi, i_next, 1);
-            }
-            nir_pop_loop(b, NULL);
-
-            /* Scale original clip-space vertices by max(|w|) so the 3x3
-             * homogeneous matrix adjugate avoids float32 under/overflow. */
-            nir_def *scale = nir_fmax(
-               b, nir_fabs(b, w[0]),
-               nir_fmax(b, nir_fabs(b, w[1]), nir_fabs(b, w[2])));
-            nir_def *inv_s = nir_frcp(b, scale);
-            nir_def *sp0 = nir_fmul(b, p0, inv_s);
-            nir_def *sp1 = nir_fmul(b, p1, inv_s);
-            nir_def *sp2 = nir_fmul(b, p2, inv_s);
-
-            nir_def *col0 = nir_vec3(b, nir_channel(b, sp0, 0),
-                                     nir_channel(b, sp0, 1),
-                                     nir_channel(b, sp0, 3));
-            nir_def *col1 = nir_vec3(b, nir_channel(b, sp1, 0),
-                                     nir_channel(b, sp1, 1),
-                                     nir_channel(b, sp1, 3));
-            nir_def *col2 = nir_vec3(b, nir_channel(b, sp2, 0),
-                                     nir_channel(b, sp2, 1),
-                                     nir_channel(b, sp2, 3));
-            nir_def *c0 = hk_conservative_cross3(b, col1, col2);
-            nir_def *c1 = hk_conservative_cross3(b, col2, col0);
-            nir_def *c2 = hk_conservative_cross3(b, col0, col1);
-            nir_def *det_m = nir_fdot3(b, col0, c0);
-
-            nir_def *area2 = nir_load_var(b, area2_v);
+            /* The orientation of the polygon is that of the triangle. The sum
+             * of its area is not exact enough for the small part that a clip
+             * plane can leave. */
+            nir_def *area2 =
+               clip_planes ? t.det : hk_conservative_area2(b, ndc_arr, cn);
             nir_def *near_valid =
                nir_iand(b, nir_fgt_imm(b, nir_fabs(b, area2), 1e-12f),
-                        nir_fgt_imm(b, nir_fabs(b, det_m), 1e-12f));
+                        nir_fgt_imm(b, nir_fabs(b, t.det), 1e-12f));
 
             nir_push_if(b, near_valid);
             {
                nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, area2, 0.0f),
                                         nir_imm_float(b, 1.0f),
                                         nir_imm_float(b, -1.0f));
-               nir_def *xmin = nir_fsub(b, nir_load_var(b, vxmin), hx);
-               nir_def *xmax = nir_fadd(b, nir_load_var(b, vxmax), hx);
-               nir_def *ymin = nir_fsub(b, nir_load_var(b, vymin), hy);
-               nir_def *ymax = nir_fadd(b, nir_load_var(b, vymax), hy);
+               nir_def *xmin = nir_fsub(b, nir_channel(b, bounds, 0), hx);
+               nir_def *xmax = nir_fadd(b, nir_channel(b, bounds, 2), hx);
+               nir_def *ymin = nir_fsub(b, nir_channel(b, bounds, 1), hy);
+               nir_def *ymax = nir_fadd(b, nir_channel(b, bounds, 3), hy);
 
                nir_variable *poly_a = nir_local_variable_create(
-                  b->impl,
-                  glsl_array_type(glsl_vec2_type(),
-                                  HK_CONSERVATIVE_OUT_MAX_VERTS, 0),
+                  b->impl, glsl_array_type(glsl_vec2_type(), out_max, 0),
                   "npoly_a");
                nir_variable *poly_b = nir_local_variable_create(
                   b->impl,
@@ -24472,32 +24923,39 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                  nir_fmul(b, nir_fabs(b, eny), hy));
                      nir_def *end = nir_fadd(b, ed0, epad);
 
-                     hk_conservative_clip_halfplane(b, poly_a, cnt_a, poly_b,
-                                                    cnt_b, enx, eny, end);
+                     if (clip_planes) {
+                        hk_conservative_clip_in_place(
+                           b, poly_a, cnt_a,
+                           hk_conservative_dilated_plane(b, ndc_arr, cn, enx,
+                                                         eny, hx, hy));
+                     } else {
+                        hk_conservative_clip_halfplane(b, poly_a, cnt_a, poly_b,
+                                                       cnt_b, enx, eny, end);
 
-                     nir_def *nb = nir_load_var(b, cnt_b);
-                     nir_store_var(b, cnt_a, nb, 1);
-                     nir_variable *ci = nir_local_variable_create(
-                        b->impl, glsl_uint_type(), "nci");
-                     nir_store_var(b, ci, nir_imm_int(b, 0), 1);
-                     nir_push_loop(b);
-                     {
-                        nir_def *c = nir_load_var(b, ci);
-                        nir_push_if(b, nir_uge(b, c, nb));
-                        nir_jump(b, nir_jump_break);
-                        nir_pop_if(b, NULL);
+                        nir_def *nb = nir_load_var(b, cnt_b);
+                        nir_store_var(b, cnt_a, nb, 1);
+                        nir_variable *ci = nir_local_variable_create(
+                           b->impl, glsl_uint_type(), "nci");
+                        nir_store_var(b, ci, nir_imm_int(b, 0), 1);
+                        nir_push_loop(b);
+                        {
+                           nir_def *c = nir_load_var(b, ci);
+                           nir_push_if(b, nir_uge(b, c, nb));
+                           nir_jump(b, nir_jump_break);
+                           nir_pop_if(b, NULL);
 
-                        nir_def *cp = nir_load_deref(
-                           b, nir_build_deref_array(
-                                 b, nir_build_deref_var(b, poly_b), c));
-                        nir_store_deref(
-                           b,
-                           nir_build_deref_array(
-                              b, nir_build_deref_var(b, poly_a), c),
-                           cp, 0x3);
-                        nir_store_var(b, ci, nir_iadd_imm(b, c, 1), 1);
+                           nir_def *cp = nir_load_deref(
+                              b, nir_build_deref_array(
+                                    b, nir_build_deref_var(b, poly_b), c));
+                           nir_store_deref(
+                              b,
+                              nir_build_deref_array(
+                                 b, nir_build_deref_var(b, poly_a), c),
+                              cp, 0x3);
+                           nir_store_var(b, ci, nir_iadd_imm(b, c, 1), 1);
+                        }
+                        nir_pop_loop(b, NULL);
                      }
-                     nir_pop_loop(b, NULL);
                   }
                   nir_pop_if(b, NULL);
 
@@ -24508,10 +24966,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                nir_def *n_out = nir_load_var(b, cnt_a);
                nir_push_if(b, nir_uge_imm(b, n_out, 3));
                {
-                  nir_def *inv_det_m = nir_frcp(b, det_m);
-                  nir_def *sp0z = nir_channel(b, sp0, 2);
-                  nir_def *sp1z = nir_channel(b, sp1, 2);
-                  nir_def *sp2z = nir_channel(b, sp2, 2);
+                  nir_def *late_vals[NUM_TOTAL_VARYING_SLOTS][3];
+                  if (clip_planes) {
+                     hk_conservative_load_late(b, key, outputs, step,
+                                               late_vals);
+                     t = hk_conservative_triangle_homogeneous(
+                        b, late_vals[VARYING_SLOT_POS]);
+                  }
+                  nir_def *inv_det_m = nir_frcp(b, t.det);
                   nir_variable *kv = nir_local_variable_create(
                      b->impl, glsl_uint_type(), "nek");
                   nir_store_var(b, kv, nir_imm_int(b, 0), 1);
@@ -24540,21 +25002,21 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                      nir_def *py = nir_channel(b, pt, 1);
                      nir_def *q = nir_vec3(b, px, py, nir_imm_float(b, 1.0f));
 
-                     nir_def *r0 = nir_fdot3(b, c0, q);
-                     nir_def *r1 = nir_fdot3(b, c1, q);
-                     nir_def *r2 = nir_fdot3(b, c2, q);
+                     nir_def *r0 = nir_fdot3(b, t.c[0], q);
+                     nir_def *r1 = nir_fdot3(b, t.c[1], q);
+                     nir_def *r2 = nir_fdot3(b, t.c[2], q);
                      nir_def *u0 = nir_fmul(b, r0, inv_det_m);
                      nir_def *u1 = nir_fmul(b, r1, inv_det_m);
                      nir_def *u2 = nir_fmul(b, r2, inv_det_m);
                      nir_def *iw_scaled = nir_fadd(b, nir_fadd(b, u0, u1), u2);
                      nir_def *iw_safe = nir_fmax(b, iw_scaled, eps);
                      nir_def *inv_iw = nir_frcp(b, iw_safe);
-                     nir_def *w_out = nir_fmul(b, scale, inv_iw);
-                     nir_def *z_out = nir_fadd(
-                        b,
-                        nir_fadd(b, nir_fmul(b, u0, sp0z),
-                                 nir_fmul(b, u1, sp1z)),
-                        nir_fmul(b, u2, sp2z));
+                     nir_def *w_out = nir_fmul(b, t.scale, inv_iw);
+                     nir_def *z_out =
+                        nir_fadd(b,
+                                 nir_fadd(b, nir_fmul(b, u0, t.z[0]),
+                                          nir_fmul(b, u1, t.z[1])),
+                                 nir_fmul(b, u2, t.z[2]));
                      nir_def *pos_out = nir_vec4(
                         b, nir_fmul(b, px, w_out), nir_fmul(b, py, w_out),
                         nir_fmul(b, z_out, w_out), w_out);
@@ -24564,10 +25026,10 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                      nir_def *k2 =
                         nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, k0, k1));
 
-                     hk_conservative_emit_vertex(b, key, outputs, in_vals,
-                                                 flat_outputs, indices,
-                                                 weight_slots, pos_out, k0, k1,
-                                                 k2, k0, k1);
+                     hk_conservative_emit_vertex(
+                        b, key, outputs, clip_planes ? late_vals : in_vals,
+                        flat_outputs, indices, weight_slots, pos_out, k0, k1,
+                        k2, k0, k1);
                      nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
                   }
                   nir_pop_loop(b, NULL);
@@ -24582,8 +25044,13 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_push_else(b, NULL);
       {
          /* Zero viewport or degenerate all-w>0 triangle: emit unchanged (all
-          * w <= eps triangles behind the near plane are culled with 0 verts). */
-         nir_push_if(b, nir_ior(b, nir_inot(b, has_size), w_pos));
+          * w <= eps triangles behind the near plane are culled with 0 verts).
+          * Nothing clips a degenerate triangle after this, so drop it if a clip
+          * plane cuts it. */
+         nir_def *degenerate = w_pos;
+         if (clip_planes)
+            degenerate = nir_iand(b, degenerate, nir_ieq_imm(b, clip.cut, 0));
+         nir_push_if(b, nir_ior(b, nir_inot(b, has_size), degenerate));
          {
             for (unsigned v = 0; v < 3; ++v) {
                u_foreach_bit64(loc, outputs) {
@@ -24610,10 +25077,15 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                   nir_alu_type type = (loc == VARYING_SLOT_POS)
                                          ? nir_type_float32
                                          : key->output_types[loc];
+                  nir_def *val = in_vals[loc][v];
+                  if (!val) {
+                     val = hk_conservative_load_input(b, key, loc,
+                                                      nir_imm_int(b, v * step));
+                  }
                   for (unsigned c = 0; c < comps; ++c) {
-                     nir_store_output(b, nir_channel(b, in_vals[loc][v], c),
-                                      offset, .io_semantics = sem,
-                                      .src_type = type, .component = c);
+                     nir_store_output(b, nir_channel(b, val, c), offset,
+                                      .io_semantics = sem, .src_type = type,
+                                      .component = c);
                   }
                }
                if (indices) {
@@ -24643,9 +25115,71 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 
    if (cull)
       nir_pop_if(b, NULL);
+   if (clip_planes)
+      nir_pop_if(b, NULL);
 
    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
+}
+
+/* Set or clear the conservative geometry shader chained after the bound
+ * geometry shader. */
+static void
+hk_set_conservative_gs(struct hk_graphics_state *gfx,
+                       struct hk_api_shader *cons)
+{
+   if (gfx->conservative_gs == cons)
+      return;
+
+   gfx->conservative_gs = cons;
+   gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+   gfx->dirty |= HK_DIRTY_VARYINGS;
+}
+
+/* The conservative geometry shader to chain after `gs`. It reads the triangles
+ * that the compute raster variant of `gs` writes. */
+static struct hk_api_shader *
+hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
+                         uint64_t per_vertex)
+{
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
+   assert(rast_sw->compiled);
+   size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = alloca(key_size);
+   *key = (struct poly_passthrough_gs_key){
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = rast_sw->b.info.outputs & ~per_vertex,
+      .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
+      .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
+   };
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   VkResult result;
+   struct hk_api_shader *cons = hk_meta_shader(
+      hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
+   if (!cons)
+      vk_command_buffer_set_error(&cmd->vk, result);
+   return cons;
 }
 
 static void
@@ -24670,69 +25204,17 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* If there's an application geometry shader, bind or clear the chained
     * conservative overestimate passthrough GS without replacing the user GS. */
    if (gs && !gs->is_passthrough) {
-      const bool user_gs_cons = hk_conservative_rast_user_gs_active(cmd);
-      if (!user_gs_cons) {
-         if (gfx->conservative_gs != NULL) {
-            gfx->conservative_gs = NULL;
-            gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-            gfx->dirty |= HK_DIRTY_VARYINGS;
-         }
-         return;
+      struct hk_api_shader *cons = NULL;
+      if (hk_conservative_rast_user_gs_active(cmd)) {
+         cons = hk_conservative_gs_after(
+            cmd, gs,
+            hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+               ->info.fs.per_vertex_inputs);
+         if (!cons)
+            return;
       }
-
-      const uint64_t per_vertex =
-         hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-            ->info.fs.per_vertex_inputs;
-      struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
-      size_t key_size = poly_passthrough_gs_key_size(0);
-      struct poly_passthrough_gs_key *key = alloca(key_size);
-      *key = (struct poly_passthrough_gs_key){
-         .prim = MESA_PRIM_TRIANGLES,
-         .outputs = rast_sw->b.info.outputs & ~per_vertex,
-         .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
-         .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
-         .vertex_indices = per_vertex != 0,
-         .barycentrics =
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
-                ? 2
-                : 0),
-      };
-      for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-         unsigned num_comps = 0;
-         switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-         }
-         key->output_components[i] = num_comps ?: 4;
-         key->output_types[i] = nir_type_uint32;
-      }
-
-      VkResult result;
-      struct hk_api_shader *cons = hk_meta_shader(
-         hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
-      if (!cons) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
-      if (gfx->conservative_gs != cons) {
-         gfx->conservative_gs = cons;
-         gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-         gfx->dirty |= HK_DIRTY_VARYINGS;
-      }
+      hk_set_conservative_gs(gfx, cons);
       return;
-   }
-
-   if (gfx->conservative_gs != NULL) {
-      gfx->conservative_gs = NULL;
-      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-      gfx->dirty |= HK_DIRTY_VARYINGS;
    }
 
    /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
@@ -24786,6 +25268,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
+      hk_set_conservative_gs(gfx, NULL);
       if (gs != NULL) {
          assert(gs->is_passthrough);
          const bool folded_gs = gfx->folded_gs;
@@ -24794,6 +25277,13 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       }
       return;
    }
+
+   /* Transform feedback captures the primitive that the last vertex stage
+    * writes, so a plain passthrough captures it and the dilation follows in a
+    * chained stage, as after an application geometry shader. That stage also
+    * serves the per-vertex inputs, from the vertices the capture saves. */
+   const bool capture_first = conservative && xfb_outputs;
+   const uint64_t gs_per_vertex = capture_first ? 0 : per_vertex;
 
    /* Else, we need to bind a passthrough GS */
    size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
@@ -24804,10 +25294,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       .outputs = last_sw->b.info.outputs,
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
-      .vertex_indices = per_vertex != 0,
+      .vertex_indices = gs_per_vertex != 0,
       .barycentrics =
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
@@ -24849,7 +25341,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    VkResult result;
    gs = hk_meta_shader(dev,
-                       conservative   ? HK_META_GS_CONSERVATIVE
+                       capture_first  ? HK_META_GS_NATIVE
+                       : conservative ? HK_META_GS_CONSERVATIVE
                        : line_stipple ? HK_META_GS_LINE_STIPPLE
                                       : HK_META_GS_NATIVE,
                        key, &result);
@@ -24857,9 +25350,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   struct hk_api_shader *cons = NULL;
+   if (capture_first) {
+      cons = hk_conservative_gs_after(cmd, gs, per_vertex);
+      if (!cons)
+         return;
+   }
    const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    gfx->folded_gs = folded_gs;
+   hk_set_conservative_gs(gfx, cons);
 }
 
 static void
@@ -26483,7 +26983,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const enum agx_chip chip = dev->dev.chip;
    const bool is_native_agx3 = agx_chip_native_agx3(chip);
    const bool is_hal300 = agx_chip_hal300_path(chip);
-   const bool needs_bind_tail_on_vdm_update = false;
    if ((!is_native_agx3 && !is_hal300) || cmd->in_meta || dev->frame_anatomy ||
        agx_is_indirect(draw.b) || needs_idx_robust || geom || tess || adj ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] || gfx->shaders[MESA_SHADER_MESH] ||
@@ -26526,42 +27025,10 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        hk_fast_link_vs_uvs_stale(cmd, sw_vs))
       return;
 
-   uint32_t draw_state_offset = 0;
    if (is_native_agx3) {
       if (!cs->g17p_bind_tail.valid ||
           !hk_g17p_draw_primitive_supported(gfx->topology))
          return;
-      if (needs_bind_tail_on_vdm_update) {
-         const struct hk_g17p_prepared_bind_tail *prepared =
-            &gfx->g17p_bind_tail;
-         const unsigned scissor_bytes =
-            prepared->viewport_count * AGX_SCISSOR_LENGTH;
-         const unsigned depth_bias_bytes =
-            prepared->viewport_count * AGX_DEPTH_BIAS_LENGTH;
-         const bool same_tail =
-            prepared->valid && prepared->fs_record_in_tail_valid &&
-            prepared->viewport_count > 0 &&
-            prepared->tail.length > 0 &&
-            prepared->tail.length <= sizeof(prepared->tail.bytes) &&
-            cs->scissor.size == cs->g17p_bind_tail.scissor_size &&
-            cs->depth_bias.size == cs->g17p_bind_tail.depth_bias_size &&
-            cs->g17p_bind_tail.viewport_count == prepared->viewport_count &&
-            cs->scissor.size >= scissor_bytes &&
-            cs->depth_bias.size >= depth_bias_bytes &&
-            !memcmp((const uint8_t *)cs->scissor.data + cs->scissor.size -
-                       scissor_bytes,
-                    prepared->scissors, scissor_bytes) &&
-            !memcmp((const uint8_t *)cs->depth_bias.data + cs->depth_bias.size -
-                       depth_bias_bytes,
-                    prepared->depth_bias, depth_bias_bytes);
-         /* Reuse only the selector already published by the ordinary draw. */
-         if (!same_tail || !cs->g17p_draw_state.offset ||
-             cs->g17p_draw_state.scissor_size != cs->scissor.size ||
-             cs->g17p_draw_state.depth_bias_size != cs->depth_bias.size ||
-             cs->g17p_draw_state.viewport_count != prepared->viewport_count)
-            return;
-         draw_state_offset = cs->g17p_draw_state.offset;
-      }
    } else {
       if (!cs->m5_ppp_emitted_valid)
          return;
@@ -26746,7 +27213,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->long_texel_free_stages = gfx->long_texel_free_stages;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
-   fast->draw_state_offset = draw_state_offset;
    fast->draw_header_word = draw_header_word;
    fast->index_buffer = gfx->index.buffer;
    fast->index_size = draw.index_size;
@@ -26756,7 +27222,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->topology = (uint8_t)gfx->topology;
    fast->indexed = draw.indexed;
    fast->is_native_agx3 = is_native_agx3;
-   fast->needs_bind_tail_on_vdm_update = needs_bind_tail_on_vdm_update;
    fast->root_growth_ok = root_growth_ok;
    fast->uses_blend_constant = hk_cmd_uses_blend_constant(cmd);
    fast->uses_base_param = uses_base_param;
@@ -26853,18 +27318,8 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    }
 
    uint8_t *out = *out_p;
-   size_t extra_vdm_bytes =
+   const size_t extra_vdm_bytes =
       AGX_VDM_STATE_UPDATE_LENGTH + AGX_VDM_PPP_STATE_CORE_LENGTH;
-   if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-      if (unlikely(!prepared->valid || !prepared->fs_record_in_tail_valid ||
-                   !prepared->tail.length ||
-                   prepared->tail.length > sizeof(prepared->tail.bytes) ||
-                   !fast->draw_state_offset ||
-                   cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
-                   cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size))
-         return false;
-      extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
-   }
    if (unlikely(!hk_cs_space_fits(
           (size_t)((uint8_t *)cs->end - out),
           draw_bytes + extra_vdm_bytes, AGX_VDM_STREAM_LINK_LENGTH)))
@@ -26913,9 +27368,6 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
 
    const bool vs_changed = vs_prog != fast->last_vs_program;
    const bool fs_changed = fs_prog != cur_fs_prog;
-   if (unlikely(fast->needs_bind_tail_on_vdm_update && fs_changed))
-      return false;
-
    if (fs_changed) {
       if (fast->is_native_agx3) {
          if (unlikely(!hk_g17p_emit_fs_ppp_update(cmd, cs, &out, fs_prog)))
@@ -26938,12 +27390,6 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       memcpy(cs->agx3_vdm_vs_emitted, vdm, sizeof(vdm));
       cs->agx3_vdm_vs_emitted_len = AGX_VDM_STATE_UPDATE_LENGTH;
       cs->agx3_vdm_vs_emitted_valid = true;
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         memcpy(out, prepared->tail.bytes, prepared->tail.length);
-         out += prepared->tail.length;
-         memcpy(out, &fast->draw_state_offset, sizeof(fast->draw_state_offset));
-         out += sizeof(fast->draw_state_offset);
-      }
       fast->vs_template_stale = true;
       fast->last_vs_program = vs_prog;
    }
@@ -27475,13 +27921,6 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(cs->agx3_vdm_vs_emitted, vdm, sizeof(vdm));
       cs->agx3_vdm_vs_emitted_len = AGX_VDM_STATE_UPDATE_LENGTH;
       cs->agx3_vdm_vs_emitted_valid = true;
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
-         memcpy(out, prepared->tail.bytes, prepared->tail.length);
-         out += prepared->tail.length;
-         memcpy(out, &fast->draw_state_offset, sizeof(fast->draw_state_offset));
-         out += sizeof(fast->draw_state_offset);
-      }
       *out_p = out;
    }
 
@@ -27805,16 +28244,6 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       extra_vdm_bytes = AGX_VDM_STATE_UPDATE_LENGTH +
                         (desc_rebind_allowed ? AGX_VDM_PPP_STATE_CORE_LENGTH
                                              : 0u);
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         if (unlikely(!prepared->valid || !prepared->fs_record_in_tail_valid ||
-                      !prepared->tail.length ||
-                      prepared->tail.length > sizeof(prepared->tail.bytes) ||
-                      !fast->draw_state_offset ||
-                      cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
-                      cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size))
-            return false;
-         extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
-      }
    }
    if (unlikely(need_blend_fs))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
@@ -28724,7 +29153,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (geom) {
          if (cmd->state.gfx.conservative_gs)
-            draw = hk_launch_user_gs_conservative(cmd, ccs, draw);
+            draw = hk_launch_gs_conservative(cmd, ccs, draw);
          else
             draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
       }
@@ -33777,7 +34206,13 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    if (site->fs.first_fan && twin_fs->first_fan_variant)
       twin_fs = twin_fs->first_fan_variant;
 
+   /* The twin can have more uniforms than the recorded shader, so those of the
+    * epilog move behind them. */
    struct hk_fast_link_key_fs fs_key = site->fs.link_key;
+   if (!hk_fs_place_epilog_uniforms(dev, twin_fs, site->fs.uses_blend_constant,
+                                    &fs_key.epilog))
+      return false;
+
    struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(
       dev, twin_fs, &fs_key, 0, false, false, HK_FS_MONO_QUEUE);
    if (!linked_fs || !linked_fs->b.bo || !linked_fs->b.bo->va)

@@ -814,8 +814,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
 
       /* 10. Dynamic host-alias tracking: a pure WAR barrier with alias_live==0
        * records no alias patch site (it has no writes to make available even if
-       * an alias is imported later), whereas HK_PERF_WEAKBARRIER on a RAW
-       * barrier still records one. */
+       * an alias is imported later). */
       agx3_reset_cs_with_weak_barrier(&f);
       util_dynarray_clear(&f.cmd.alias_sites);
       f.cs.alias_sites = 0;
@@ -838,21 +837,12 @@ test_agx3_war_and_layout_barrier_flushes(void)
          .memoryBarrierCount = 1,
          .pMemoryBarriers = &cs_raw,
       };
-      f.dev.perftest |= HK_PERF_WEAKBARRIER;
-      agx3_reset_cs_with_weak_barrier(&f);
-      util_dynarray_clear(&f.cmd.alias_sites);
-      f.cs.alias_sites = 0;
-      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
-      assert(f.cs.strong_flush_end == NULL);
-      assert(f.cmd.alias_sites.size > 0 && f.cs.alias_sites == 1);
-      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
       f.dev.host_alias.dynamic = false;
 
       /* 11. Active VA aliasing (alias_live > 0): pure WAR/execution barriers
        * still keep the weak ordering tail and never upgrade an existing
        * non-memory-scoped strong flush, while RAW, WAW, visibility-only, QFOT,
-       * xfer-to-gfx, and HK_PERF_WEAKBARRIER RAW barriers still take memory
-       * scope on VA-tagged chips. */
+       * and xfer-to-gfx barriers still take memory scope on VA-tagged chips. */
       const bool expect_mem_scope =
          hk_va_tagged_caches(chips[ci].chip) &&
          hk_cdm_memory_scope_form(&f.dev);
@@ -904,24 +894,6 @@ test_agx3_war_and_layout_barrier_flushes(void)
       assert(f.cs.strong_flush_end == f.cs.current);
       assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
 
-      /* HK_PERF_WEAKBARRIER still obeys !alias_scope on RAW barriers, while
-       * pure cross-stage WAR barriers stay weak even with WEAKBARRIER set. */
-      f.dev.perftest |= HK_PERF_WEAKBARRIER;
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
-      if (hk_va_tagged_caches(chips[ci].chip)) {
-         assert(f.cs.strong_flush_end == f.cs.current);
-         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
-      } else {
-         assert(f.cs.strong_flush_end == NULL);
-      }
-
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &all_war_dep);
-      assert(f.cs.strong_flush_end == NULL);
-      assert(f.cs.memory_flush_end == NULL);
-      assert(f.cs.stats.flushes == 0);
-      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
       p_atomic_set(&f.dev.alias_live, 0);
 
       /* 12. Pure compute-stream SSBO barriers on chips with
@@ -1533,6 +1505,14 @@ test_g15s_flush_pending_indirect(void)
    };
    assert(agx3_cdm_barrier_pack(&weak_info, weak_bytes));
 
+   uint8_t strong_bytes[AGX3_CDM_BARRIER_SIZE];
+   const struct agx3_cdm_barrier_info strong_info = {
+      .chip = AGX_CHIP_G15S,
+      .flags = 0x5,
+      .wide_visibility = false,
+   };
+   assert(agx3_cdm_barrier_pack(&strong_info, strong_bytes));
+
    uint8_t wide_bytes[AGX3_CDM_BARRIER_SIZE];
    const struct agx3_cdm_barrier_info wide_info = {
       .chip = AGX_CHIP_G15S,
@@ -1628,7 +1608,8 @@ test_g15s_flush_pending_indirect(void)
     *    the helper tail to G15 wide visibility for the CDM indirect fetch);
     *    a pure compute-stream SSBO barrier then leaves the final indirect
     *    tail weak (0x60000160) on G15S, while a subsequent non-SSBO barrier
-    *    upgrades that final tail in place to wide visibility (0x600215fe). */
+    *    upgrades that final tail in place to the standard strong flush
+    *    (0x60001560) when no VA alias is active. */
    fixture_init(&f, AGX_CHIP_G15S, 15, 0);
    f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
    list_inithead(&f.cmd.control_streams);
@@ -1677,8 +1658,8 @@ test_g15s_flush_pending_indirect(void)
    assert(f.cs.pending_indirect_arg_flush);
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert((uint8_t *)f.cs.current - f.stream == expected_len);
-   assert(memcmp(f.stream + expected_len - sizeof(wide_bytes), wide_bytes,
-                 sizeof(wide_bytes)) == 0);
+   assert(memcmp(f.stream + expected_len - sizeof(strong_bytes), strong_bytes,
+                 sizeof(strong_bytes)) == 0);
    assert(!f.cs.pending_indirect_arg_flush);
    util_dynarray_fini(&f.cs.pending_indirect);
    fixture_fini(&f);

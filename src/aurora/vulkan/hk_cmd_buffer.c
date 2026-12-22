@@ -2992,6 +2992,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
@@ -3938,8 +3939,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
                                               ssbo_barrier_flags);
    const bool weak_only =
-      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak ||
-      disjoint_fs2cs_att_only;
+      no_cache_flush || pure_ssbo_weak || disjoint_fs2cs_att_only;
    const bool weak_scope_ok =
       disjoint_fs2cs_att_only
          ? true
@@ -3947,11 +3947,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
                           (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
             dst_kinds && !xfer_forgets_to_gfx)
-      : pure_ssbo_weak
-         ? ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE))
-         : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            !hk_sync_xfer_pending(&cmd->sync));
+         : ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
@@ -3970,13 +3966,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * flush when the barrier is execution-only/WAR, a pure compute-stream
        * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
-       * no VA aliasing), or when testing ordering-only compute barriers. Pure
-       * execution/WAR barriers have no write availability or read visibility
-       * accesses even under VA aliasing, so they need neither memory scope now
-       * nor a later alias patch site. */
+       * no VA aliasing). Pure execution/WAR barriers have no write availability
+       * or read visibility accesses even under VA aliasing, so they need
+       * neither memory scope now nor a later alias patch site. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (pure_ssbo_weak && !no_cache_flush && !HK_PERF(dev, WEAKBARRIER) &&
+      if (pure_ssbo_weak && !no_cache_flush &&
           cs->current == cs->weak_barrier_end) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
@@ -5747,7 +5742,9 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
 #define HK_G17P_VERTEX_RANGES                                                  \
    (2 /* attribute bases and clamps */ + 1 /* draw parameters */ +             \
     1 /* draw ID */ + 1 /* indexed sampler heap */ + 1 /* root */ +            \
-    1 /* promoted constants */)
+    1 /* promoted constants */ +                                               \
+    1 /* Gen1 ray query block or results of a hoisted preamble, never both:    \
+       * a preamble of a shader with ray queries is not hoistable */)
 /* Each uniform DMA span publishes at most two ranges: its buffer part and a
  * zero-page tail (hk_g17p_graphics_uniform_ranges()). */
 #define HK_G17P_DMA_RANGES (2 * AGX3_UNIFORM_DMA_MAX_SPANS)
@@ -5755,7 +5752,7 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
 #define HK_G17P_FRAGMENT_RANGES                                                \
    (1 /* blend constants */ + 1 /* combined sampler heap */ +                  \
     1 /* indexed sampler heap */ + 1 /* root */ + 1 /* promoted constants */ + \
-    1 /* native spill table */)
+    1 /* native spill table */ + 1 /* Gen1 ray query block */)
 
 #define HK_G17P_MESH_RANGES                                                    \
    (1 /* indexed sampler heap */ + 1 /* mesh launch index */ + 1 /* root */ +  \
@@ -5770,7 +5767,9 @@ static_assert(HK_AGX3_G17P_GRAPHICS_MAX_RANGES >=
               "the graphics range budget must cover every range "
               "hk_g17p_graphics_uniform_ranges() can emit, or a legal "
               "program is refused and ranges[] is written past its end");
-static_assert(HK_G17P_PATCH_MAX_RANGES >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES,
+static_assert(HK_G17P_PATCH_MAX_RANGES >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES &&
+                 AGX3D_IOTO_PATCH_MAX_RANGES >=
+                    HK_AGX3_G17P_GRAPHICS_MAX_RANGES,
               "every graphics range layout needs a patchable loader");
 
 /*
@@ -6144,6 +6143,8 @@ hk_g17p_graphics_uniform_ranges(
           agx_chip_g17_m5(dev->dev.chip) ||
           !hk_gen1_upload_fragment_query_state(cmd, s->info.stage != MESA_SHADER_FRAGMENT, &ranges[count]))
          return hk_g17p_graphics_ranges_refused(range_count,count);
+      cmd->state.gfx.gen1_rq_range[s->info.stage == MESA_SHADER_FRAGMENT] =
+         ranges[count];
       count++;
    }
 
@@ -10957,12 +10958,20 @@ hk_lazy_twin_upload_agx3_graphics_program(
    const bool native_spills =
       fragment && agx_tilebuffer_spills(&site->fs.tilebuffer);
    const unsigned root_uniform = s->info.agx3_root_uniform;
-   const unsigned texture_uniform_base =
-      fragment && linked->g17p_emrt_heap_base ? linked->g17p_emrt_heap_base + 4
-                                              : 0;
+   /* The uniform layout of hk_g17p_graphics_uniform_ranges(). */
+   const unsigned texture_uniform_base = s->info.agx3_gen1_fragment_rq ? 168 : 0;
 
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
+
+   if (s->info.agx3_gen1_fragment_rq) {
+      /* The block depends only on the device, so the one recorded for the
+       * draw is right for the twin. A new one would come from cmd->pool,
+       * which submission must not touch. */
+      if (!site->rq_range.size_halfs)
+         return 0;
+      ranges[count++] = site->rq_range;
+   }
 
    if (!fragment) {
       const unsigned nr_attribs = DIV_ROUND_UP(

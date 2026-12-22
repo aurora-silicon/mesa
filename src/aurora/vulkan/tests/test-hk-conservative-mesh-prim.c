@@ -135,6 +135,9 @@ struct cons_run {
 /* The outputs that the fragment shader does not read as smooth. */
 static uint64_t flat_mask = UINT64_MAX;
 
+/* flat_mask of a fragment shader that reads gl_ClipDistance. */
+#define CLIP_READ (~(VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1))
+
 static float *
 cons_slot(struct cons_vertex *v, unsigned location)
 {
@@ -209,19 +212,16 @@ cons_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
 }
 
 static nir_shader *
-conservative_gs(unsigned xfb_outputs)
+conservative_gs(void)
 {
    struct poly_passthrough_gs_key *key =
-      calloc(1, poly_passthrough_gs_key_size(xfb_outputs));
+      calloc(1, poly_passthrough_gs_key_size(0));
    CHECK(key);
    key->prim = MESA_PRIM_TRIANGLES;
    key->outputs = VARYING_BIT_POS | VARYING_BIT_CLIP_DIST0 |
                   VARYING_BIT_CLIP_DIST1 | VARYING_BIT_VAR(0);
    key->clip_distance_array_size = DIST_CLIP;
    key->cull_distance_array_size = DIST_CULL;
-   key->xfb_info.output_count = xfb_outputs;
-   key->xfb_info.buffers_written = xfb_outputs ? 1 : 0;
-   key->xfb_info.streams_written = xfb_outputs ? 1 : 0;
    for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
       key->output_components[i] = 4;
       key->output_types[i] = nir_type_uint32;
@@ -271,8 +271,8 @@ enum tri_shape {
 };
 
 /* The triangle of issue #3544 with vertex `first` leading. Every distance is
- * the clip-space x coordinate, so an emitted distance has to be its vertex's
- * own x. */
+ * the clip-space x coordinate, so an emitted clip distance has to be its
+ * vertex's own x. */
 static struct cons_run
 conservative_triangle(enum tri_shape shape, unsigned first)
 {
@@ -298,27 +298,34 @@ conservative_triangle(enum tri_shape shape, unsigned first)
 static void
 test_conservative_clip_distance(void)
 {
-   nir_shader *s = conservative_gs(0);
+   nir_shader *s = conservative_gs();
    for (unsigned shape = 0; shape < TRI_SHAPES; ++shape) {
-      for (unsigned first = 0; first < 3; ++first) {
+      for (unsigned test = 0; test < 3 * 2; ++test) {
+         const unsigned first = test % 3;
+         const bool read = test / 3;
          struct cons_run run = conservative_triangle(shape, first);
+         flat_mask = read ? CLIP_READ : UINT64_MAX;
          conservative_run(s, &run);
+         flat_mask = UINT64_MAX;
          CHECK(run.count >= 3);
          bool negative = false, positive = false;
          for (unsigned v = 0; v < run.count; ++v) {
             const struct cons_vertex *out = &run.out[v];
             const float x = out->pos[0];
             const float tolerance = 1e-3f * MAX2(fabsf(x), 1.0f);
-            for (unsigned c = 0; c < DIST_ALL; ++c)
+            for (unsigned c = 0; read && c < DIST_ALL; ++c)
                CHECK(fabsf(out->dist[c] - x) <= tolerance);
             negative |= out->dist[0] < 0.0f;
             positive |= out->dist[0] > 0.0f;
 
-            /* Any other slot stays flat. */
-            if (shape != TRI_UNCHANGED)
+            /* Anything that the fragment shader does not read stays flat. */
+            if (shape != TRI_UNCHANGED) {
                CHECK(!memcmp(out->var, run.in[0].var, sizeof(out->var)));
+               CHECK(read ||
+                     !memcmp(out->dist, run.in[0].dist, sizeof(out->dist)));
+            }
          }
-         CHECK(negative && positive);
+         CHECK(!read || (negative && positive));
       }
    }
    ralloc_free(s);
@@ -327,9 +334,9 @@ test_conservative_clip_distance(void)
 static void
 test_conservative_cull_distance(void)
 {
-   nir_shader *s = conservative_gs(0);
+   nir_shader *s = conservative_gs();
    /* The geometry shader decides for the whole triangle. */
-   CHECK(s->info.clip_distance_array_size == DIST_CLIP);
+   CHECK(s->info.clip_distance_array_size == 0);
    CHECK(s->info.cull_distance_array_size == 0);
 
    for (unsigned shape = 0; shape < TRI_SHAPES; ++shape) {
@@ -341,17 +348,18 @@ test_conservative_cull_distance(void)
             run.in[v].dist[c] = -1.0f;
          }
 
-         /* Negative at every vertex: a cull distance drops the triangle, a
-          * clip distance leaves it to the clipper. */
+         /* Negative at every vertex drops the triangle. */
          conservative_run(s, &run);
-         CHECK((run.count == 0) == (c >= DIST_CLIP));
+         CHECK(run.count == 0);
 
-         /* Zero at any one vertex keeps it. */
+         /* Zero at any one vertex keeps it from being culled. A clip distance
+          * leaves only that vertex, which has no area. */
          for (unsigned v = 0; v < 3; ++v) {
             struct cons_run keep = run;
             keep.in[v].dist[c] = 0.0f;
             conservative_run(s, &keep);
-            CHECK(keep.count >= 3);
+            CHECK((keep.count >= 3) == (c >= DIST_CLIP));
+            CHECK(keep.count == 0 || keep.count >= 3);
          }
       }
 
@@ -364,18 +372,6 @@ test_conservative_cull_distance(void)
       conservative_run(s, &run);
       CHECK(run.count >= 3);
    }
-   ralloc_free(s);
-
-   /* Transform feedback captures a triangle that is culled afterwards. */
-   s = conservative_gs(1);
-   CHECK(s->info.cull_distance_array_size == DIST_CULL);
-   struct cons_run run = conservative_triangle(TRI_IN_FRONT, 0);
-   for (unsigned v = 0; v < 3; ++v)
-      run.in[v].dist[DIST_CLIP] = -1.0f;
-   conservative_run(s, &run);
-   CHECK(run.count >= 3);
-   for (unsigned v = 0; v < run.count; ++v)
-      CHECK(run.out[v].dist[DIST_CLIP] < 0.0f);
    ralloc_free(s);
 }
 
@@ -494,8 +490,9 @@ enum clip_side {
    CLIP_STRADDLES, /* the plane cuts the triangle and its pixels */
 };
 
-/* The emitted vertices lie up to half a pixel outside the input triangle. A
- * distance must not change sign there when it has one sign in the triangle. */
+/* The emitted vertices lie up to half a pixel outside the input triangle, where
+ * a distance can have a sign that the triangle has nowhere. That must neither
+ * hide nor show a pixel, and does not change the distance that is emitted. */
 static void
 test_conservative_clip_side(void)
 {
@@ -542,7 +539,8 @@ test_conservative_clip_side(void)
        {{-0.8f, -0.8f, 1}, {0.8f, 0, 1}, {-0.8f, 0.8f, -0.5f}}},
    };
 
-   nir_shader *s = conservative_gs(0);
+   nir_shader *s = conservative_gs();
+   flat_mask = CLIP_READ;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const float plane = cases[i].plane;
       float dist[3];
@@ -553,43 +551,39 @@ test_conservative_clip_side(void)
          const unsigned c = test / 3, first = test % 3;
          struct cons_run run =
             conservative_draw(s, cases[i].xyw, dist, c, first);
-         CHECK(run.count >= 3);
+         CHECK((run.count == 0) == (cases[i].side == CLIP_OUTSIDE));
          for (unsigned v = 0; v < run.count; ++v) {
             const float *pos = run.out[v].pos;
-            const float value = run.out[v].dist[c];
-            const float interpolated = pos[0] - plane * pos[3];
             const float tolerance =
                1e-3f * MAX2(MAX2(fabsf(pos[0]), pos[3]), 1.0f);
-            switch (cases[i].side) {
-            case CLIP_INSIDE:
-               CHECK(value >= 0.0f);
-               CHECK(fabsf(value - MAX2(interpolated, 0.0f)) <= tolerance);
-               break;
-            case CLIP_OUTSIDE:
-               CHECK(value < 0.0f);
-               break;
-            case CLIP_STRADDLES:
-               CHECK(fabsf(value - interpolated) <= tolerance);
-               break;
-            }
+            CHECK(fabsf(run.out[v].dist[c] - (pos[0] - plane * pos[3])) <=
+                  tolerance);
          }
 
-         struct cons_pixels expected =
+         /* The plane decides about a pixel that is on one side of it. */
+         const struct cons_pixels whole =
             conservative_unclipped(s, cases[i].xyw, first);
+         const struct cons_pixels drawn = conservative_pixels(s, &run);
          for (unsigned p = 0; p < VIEW * VIEW; ++p) {
             const float x = (p % VIEW + 0.5f) * 2.0f / VIEW - 1.0f;
-            if (cases[i].side == CLIP_OUTSIDE ||
-                (cases[i].side == CLIP_STRADDLES && x < plane))
-               expected.row[p / VIEW] &= ~BITFIELD64_BIT(p % VIEW);
+            const bool in_whole =
+               whole.row[p / VIEW] & BITFIELD64_BIT(p % VIEW);
+            const bool in_drawn =
+               drawn.row[p / VIEW] & BITFIELD64_BIT(p % VIEW);
+            if (cases[i].side == CLIP_OUTSIDE)
+               CHECK(!in_drawn);
+            else if (cases[i].side == CLIP_INSIDE || x - HALF_PX >= plane)
+               CHECK(in_drawn == in_whole);
+            else
+               CHECK(!in_drawn || (in_whole && x + HALF_PX >= plane));
          }
-         const struct cons_pixels drawn = conservative_pixels(s, &run);
-         CHECK(!memcmp(&drawn, &expected, sizeof(drawn)));
       }
    }
+   flat_mask = UINT64_MAX;
    ralloc_free(s);
 }
 
-/* Zero of either sign is inside. A NaN is not, and has to reach the clipper. */
+/* Zero of either sign is inside. A NaN is not, and hides the triangle. */
 static void
 test_conservative_clip_special(void)
 {
@@ -609,15 +603,13 @@ test_conservative_clip_special(void)
       {{NAN, -1.0f, -1.0f}, true},
    };
 
-   nir_shader *s = conservative_gs(0);
+   nir_shader *s = conservative_gs();
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       for (unsigned test = 0; test < DIST_CLIP * 3; ++test) {
          const unsigned c = test / 3, first = test % 3;
          struct cons_run run =
             conservative_draw(s, xyw, cases[i].dist, c, first);
-         CHECK(run.count >= 3);
-         for (unsigned v = 0; v < run.count; ++v)
-            CHECK(isnan(run.out[v].dist[c]) == cases[i].nan);
+         CHECK((run.count == 0) == cases[i].nan);
 
          struct cons_pixels expected = conservative_unclipped(s, xyw, first);
          if (cases[i].nan)
@@ -629,8 +621,7 @@ test_conservative_clip_special(void)
    ralloc_free(s);
 }
 
-/* The input triangle is culled or kept as a whole, also when transform feedback
- * leaves the test to each emitted triangle. */
+/* The input triangle is culled or kept as a whole. */
 static void
 test_conservative_cull_whole_triangle(void)
 {
@@ -658,30 +649,22 @@ test_conservative_cull_whole_triangle(void)
       {{NAN, NAN, 0.0f}, false},
    };
 
-   for (unsigned xfb = 0; xfb < 2; ++xfb) {
-      nir_shader *s = conservative_gs(xfb);
-      CHECK(s->info.cull_distance_array_size == (xfb ? DIST_CULL : 0));
-      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-         for (unsigned test = 0; test < DIST_CULL * 3; ++test) {
-            const unsigned c = DIST_CLIP + test / 3, first = test % 3;
-            struct cons_run run =
-               conservative_draw(s, xyw, cases[i].dist, c, first);
-            CHECK((run.count == 0) == (cases[i].culled && !xfb));
+   nir_shader *s = conservative_gs();
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < DIST_CULL * 3; ++test) {
+         const unsigned c = DIST_CLIP + test / 3, first = test % 3;
+         struct cons_run run =
+            conservative_draw(s, xyw, cases[i].dist, c, first);
+         CHECK((run.count == 0) == cases[i].culled);
 
-            /* The test of each emitted triangle cannot depend on which of the
-             * vertices it has. */
-            for (unsigned v = 0; xfb && v < run.count; ++v)
-               CHECK((run.out[v].dist[c] >= 0.0f) == !cases[i].culled);
-
-            struct cons_pixels expected = conservative_unclipped(s, xyw, first);
-            if (cases[i].culled)
-               memset(&expected, 0, sizeof(expected));
-            const struct cons_pixels drawn = conservative_pixels(s, &run);
-            CHECK(!memcmp(&drawn, &expected, sizeof(drawn)));
-         }
+         struct cons_pixels expected = conservative_unclipped(s, xyw, first);
+         if (cases[i].culled)
+            memset(&expected, 0, sizeof(expected));
+         const struct cons_pixels drawn = conservative_pixels(s, &run);
+         CHECK(!memcmp(&drawn, &expected, sizeof(drawn)));
       }
-      ralloc_free(s);
    }
+   ralloc_free(s);
 }
 
 static bool
@@ -692,7 +675,8 @@ distance_close(float a, float b, float tolerance)
 }
 
 /* A fragment shader that reads the cull distances gets the interpolated value
- * of a triangle that is kept, also with transform feedback. */
+ * of a triangle that is kept, which can be negative at each vertex of an
+ * emitted triangle (issue #3658). */
 static void
 test_conservative_cull_read(void)
 {
@@ -714,38 +698,30 @@ test_conservative_cull_read(void)
    };
 
    flat_mask = 0;
-   for (unsigned xfb = 0; xfb < 2; ++xfb) {
-      nir_shader *s = conservative_gs(xfb);
-      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-         const float *d = cases[i].dist;
-         for (unsigned test = 0; test < DIST_CULL * 3; ++test) {
-            const unsigned c = DIST_CLIP + test / 3, first = test % 3;
-            struct cons_run run = conservative_draw(s, xyw, d, c, first);
-            const struct cons_pixels drawn = conservative_pixels(s, &run);
-            if (cases[i].culled) {
-               CHECK(pixel_count(&drawn) == 0);
-               continue;
-            }
+   nir_shader *s = conservative_gs();
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const float *d = cases[i].dist;
+      for (unsigned test = 0; test < DIST_CULL * 3; ++test) {
+         const unsigned c = DIST_CLIP + test / 3, first = test % 3;
+         struct cons_run run = conservative_draw(s, xyw, d, c, first);
+         CHECK((run.count == 0) == cases[i].culled);
+         if (cases[i].culled)
+            continue;
 
-            CHECK(run.count >= 3);
-            for (unsigned v = 0; v < run.count; ++v) {
-               const float x = (run.out[v].pos[0] + 0.75f) / 1.5f;
-               const float y = (run.out[v].pos[1] + 0.75f) / 1.5f;
-               const float want = d[0] + x * (d[1] - d[0]) + y * (d[2] - d[0]);
-               CHECK(distance_close(run.out[v].dist[c], want, 1e-3f));
-            }
-
-            /* With transform feedback the same values decide about each
-             * emitted triangle, which can drop some of them. */
-            if (!xfb) {
-               const struct cons_pixels all =
-                  conservative_unclipped(s, xyw, first);
-               CHECK(!memcmp(&drawn, &all, sizeof(drawn)));
-            }
+         CHECK(run.count >= 3);
+         for (unsigned v = 0; v < run.count; ++v) {
+            const float x = (run.out[v].pos[0] + 0.75f) / 1.5f;
+            const float y = (run.out[v].pos[1] + 0.75f) / 1.5f;
+            const float want = d[0] + x * (d[1] - d[0]) + y * (d[2] - d[0]);
+            CHECK(distance_close(run.out[v].dist[c], want, 1e-3f));
          }
+
+         const struct cons_pixels drawn = conservative_pixels(s, &run);
+         const struct cons_pixels all = conservative_unclipped(s, xyw, first);
+         CHECK(!memcmp(&drawn, &all, sizeof(drawn)));
       }
-      ralloc_free(s);
    }
+   ralloc_free(s);
    flat_mask = UINT64_MAX;
 }
 
@@ -838,7 +814,7 @@ fragment_run(nir_shader *fs, struct cons_fragment *frag)
 }
 
 /* A fragment shader that reads both arrays gets the distances of the input
- * triangle at its pixel, whether or not the shader before it captures. */
+ * triangle at its pixel. */
 static void
 test_conservative_distance_read(void)
 {
@@ -863,12 +839,12 @@ test_conservative_distance_read(void)
       {1.017f, 3.021f}, {-1.025f, 0.979f}, {-0.988f, 2.006f},
    };
 
-   flat_mask = ~(VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1);
+   flat_mask = CLIP_READ;
    nir_shader *fs = distance_fs();
-   for (unsigned test = 0; test < ARRAY_SIZE(xyw) * 2 * 2 * 3; ++test) {
-      const unsigned xfb = test & 1, row = (test >> 1) & 1;
-      const unsigned first = (test >> 2) % 3, shape = test / 12;
-      nir_shader *s = conservative_gs(xfb);
+   nir_shader *s = conservative_gs();
+   for (unsigned test = 0; test < ARRAY_SIZE(xyw) * 2 * 3; ++test) {
+      const unsigned row = test & 1;
+      const unsigned first = (test >> 1) % 3, shape = test / 6;
 
       struct cons_run run = {.half_px = HALF_PX};
       for (unsigned v = 0; v < 3; ++v) {
@@ -910,16 +886,18 @@ test_conservative_distance_read(void)
          covered += any;
       }
 
-      CHECK(covered > 50);
-      if (shape == ARRAY_SIZE(xyw) - 1) {
+      /* The whole triangle unless the geometry shader clips it. */
+      const bool whole = !row || s->info.clip_distance_array_size;
+      CHECK(covered > (whole ? 50 : 20));
+      if (whole && shape == ARRAY_SIZE(xyw) - 1) {
          CHECK(covered == 1225);
          for (unsigned c = 0; c < DIST_CULL; ++c) {
             CHECK(distance_close(lo[c], range[c][0], 2e-3f));
             CHECK(distance_close(hi[c], range[c][1], 2e-3f));
          }
       }
-      ralloc_free(s);
    }
+   ralloc_free(s);
    ralloc_free(fs);
    flat_mask = UINT64_MAX;
 }

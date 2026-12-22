@@ -296,11 +296,11 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
          /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
          float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
-         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
-          * rasterization (user GS rast_sw or compute mesh -> conservative GS). */
+          * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
@@ -1871,7 +1871,6 @@ struct hk_agx3_direct_draw_fast {
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
-   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
@@ -1945,7 +1944,6 @@ struct hk_agx3_direct_draw_fast {
    bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
-   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -2204,6 +2202,10 @@ struct hk_graphics_state {
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
 
+   /* The uniform block of the last vertex [0] and fragment [1] program with
+    * Gen1 native ray queries (hk_g17p_graphics_uniform_ranges()). */
+   struct agx3_ioto_uniform_range gen1_rq_range[2];
+
    /* Effective AGX_PASS_TYPE_* selected for the active draw (hk_partial_mrt_hsr). */
    uint8_t effective_fragment_pass_type;
 
@@ -2380,9 +2382,10 @@ struct hk_graphics_state {
 
    bool generate_primitive_id;
 
-   /* Chained conservative overestimate passthrough GS for user triangle GS
-    * (and compute mesh shaders). When non-NULL, hk_bound_hw_vs() returns its
-    * rasterization variant and pre-graphics feeds it via conservative_stage2_*. */
+   /* Chained conservative overestimate passthrough GS for user triangle GS,
+    * transform feedback passthroughs and compute mesh shaders. When non-NULL,
+    * hk_bound_hw_vs() returns its rasterization variant and pre-graphics feeds
+    * it via conservative_stage2_*. */
    struct hk_api_shader *conservative_gs;
    uint64_t conservative_stage1_vp;
    uint64_t conservative_stage1_gp;
@@ -3779,16 +3782,6 @@ hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
       return &cs->timestamp.end_aliases_inline[idx];
    const struct agx_timestamp_req *ov = cs->timestamp_end_aliases.data;
    return &ov[idx - cs->timestamp.end_alias_inline_count];
-}
-
-static inline void
-hk_cs_end_aliases_clear(struct hk_cs *cs)
-{
-   if (!cs)
-      return;
-   cs->timestamp.end_alias_inline_count = 0;
-   if (cs->timestamp_end_aliases.data)
-      util_dynarray_clear(&cs->timestamp_end_aliases);
 }
 
 static inline bool
@@ -5545,7 +5538,8 @@ struct hk_cmd_buffer {
    /* True if any sync_pass_records entry has a CDM `last` stream. */
    bool sync_pass_has_cdm;
 
-   /* struct hk_oq_end for every occlusion query this command buffer ends. */
+   /* struct hk_oq_end for every query this command buffer ends whose pool
+    * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
@@ -5927,6 +5921,10 @@ struct hk_lazy_twin_site {
    const void *root_cpu;
    uint32_t root_size;
 
+   /* The uniform block that recording uploaded for a graphics program with
+    * Gen1 native ray queries. The twin's program loads the same one. */
+   struct agx3_ioto_uniform_range rq_range;
+
    union {
       struct {
          uint64_t texture_pointers;
@@ -6097,6 +6095,10 @@ bool hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
                                    struct hk_api_shader *vs_twin,
                                    struct hk_api_shader *fs_twin,
                                    struct hk_lazy_twin_staged_patch *out);
+bool hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                              struct hk_shader *hw_vs,
+                              struct hk_fast_link_key_fs *key,
+                              bool report_errors);
 bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                       struct hk_lazy_twin_patch_alloc *alloc,
                                       const struct hk_lazy_twin_site *site,
@@ -6109,6 +6111,10 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   enum hk_lazy_twin_site_kind kind,
+                                   void *record,
+                                   const struct hk_g17p_vdm_update_key *key);
 void hk_cmd_note_fs_lazy_twin_site(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    enum hk_lazy_twin_site_kind kind, void *record,
@@ -9540,8 +9546,6 @@ bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                      enum agx_primitive topology,
                                      uint32_t *alloc_B);
 
-struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
-
 bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
@@ -9602,4 +9606,15 @@ hk_primitive_msaa_enable(enum agx_object_type object_type,
 {
    return (object_type == AGX_OBJECT_TYPE_LINE && bresenham_line) ||
           conservative_rast;
+}
+
+/* Whether the hardware treats a Bresenham line as wider than 1 pixel.
+ * agx_pack_line_width() sends the width in 1/16 px steps (1.0 px -> 15), and
+ * the hardware switches from the diamond-exit rule to the column-center rule
+ * at the first packed step above 1.0 px; see libagx_line_stipple_col_exits().
+ */
+static inline bool
+hk_line_is_wide(float width)
+{
+   return agx_pack_line_width(width) > 15;
 }
