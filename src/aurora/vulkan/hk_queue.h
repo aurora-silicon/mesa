@@ -653,17 +653,15 @@ hk_queue_host_qreset_supported(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
-/* On G18G a metadata-sized pool can be smaller than the legacy compute
- * profile. The queue's fixed carrier has no resource suffix. Keep stamps
- * on the launch path in this configuration, without changing host flushes.
- */
+/* The fixed timestamp packet has no resource suffix. On drm/asahi a
+ * smaller pool retained after a resource-described launch can reject it.
+ * The Aurora ring handles packets without resources independently. Keep
+ * this check out of stamp ordering and host visibility decisions. */
 static inline bool
 hk_queue_ts_carrier_allowed(const struct agx_device *dev)
 {
-   if (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES)
-      return false;
-
-   return hk_ts_carrier_supported(dev->chip);
+   return hk_ts_carrier_supported(dev->chip) &&
+          (dev->aurora_v2 || !agx_g18_compute_resources(dev));
 }
 
 /* Whether a device may pack aliased end-timestamps onto a producing stream and

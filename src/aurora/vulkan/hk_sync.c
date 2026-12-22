@@ -5059,7 +5059,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
 
-   if (hk_queue_ts_carrier_allowed(&hk_cmd_buffer_device(cmd)->dev) &&
+   if (hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
        cmd->sync.pending_start_ts.handle && !cs->timestamp.start.handle &&
        !cs->timestamp.end.handle) {
       cs->timestamp.start = cmd->sync.pending_start_ts;
@@ -5219,7 +5219,7 @@ query_cs(struct hk_cmd_buffer *cmd, uint16_t scope)
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && hk_queue_ts_carrier_allowed(&hk_cmd_buffer_device(cmd)->dev))
+   if (cs && hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
 }
@@ -5366,7 +5366,7 @@ hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd)
       return;
 
    const bool g17p_start =
-      hk_queue_ts_carrier_allowed(&hk_cmd_buffer_device(cmd)->dev) &&
+      hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       cs->timestamp.start.handle;
    if (cs->timestamp.end.handle || g17p_start) {
       stamp_carrier_launch(cmd);
@@ -7133,7 +7133,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          /* A query reset or earlier dispatch may have left a reusable stream.
           * Consume the start stamp before recording work into it too, rather
           * than resolving it as an end stamp at the next timestamp write. */
-         if (hk_queue_ts_carrier_allowed(&hk_cmd_buffer_device(cmd)->dev))
+         if (hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip))
             st->cs_check_pending = true;
          return;
       }
