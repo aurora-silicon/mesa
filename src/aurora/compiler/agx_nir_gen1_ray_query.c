@@ -685,6 +685,114 @@ gen1_no_candidates_possible(nir_src src)
    return gen1_no_nonopaque_triangles_rec(s, &budget);
 }
 
+/* What the initializers of a ray query say about its candidates. */
+struct gen1_rq_candidate_types {
+   bool initialized;
+   bool unknown; /* An array, or used other than by a ray query operation. */
+   bool triangles, aabbs;
+};
+
+static void
+gen1_gather_candidate_types(nir_deref_instr *deref,
+                            struct gen1_rq_candidate_types *t)
+{
+   nir_foreach_use_including_if(src, &deref->def) {
+      nir_intrinsic_instr *intr = NULL;
+      if (!nir_src_is_if(src) &&
+          nir_src_use_instr(src)->type == nir_instr_type_intrinsic)
+         intr = nir_instr_as_intrinsic(nir_src_use_instr(src));
+      if (!intr || !nir_intrinsic_is_ray_query(intr->intrinsic) ||
+          src != &intr->src[0]) {
+         t->unknown = true;
+         continue;
+      }
+      if (intr->intrinsic != nir_intrinsic_rq_initialize)
+         continue;
+      nir_scalar flags = nir_get_scalar(intr->src[2].ssa, 0);
+      unsigned budget = 32;
+      t->initialized = true;
+      t->triangles |= !gen1_no_nonopaque_triangles_rec(flags, &budget);
+      t->aabbs |=
+         !(gen1_analyze_flags(flags).ones & SpvRayFlagsSkipAABBsKHRMask);
+   }
+}
+
+static bool
+gen1_fold_candidate_type(nir_builder *b, nir_intrinsic_instr *intr, void *types)
+{
+   if (intr->intrinsic != nir_intrinsic_rq_load ||
+       nir_intrinsic_committed(intr) ||
+       nir_intrinsic_ray_query_value(intr) !=
+          nir_ray_query_value_intersection_type)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_var)
+      return false;
+   struct hash_entry *entry = _mesa_hash_table_search(types, deref->var);
+   const struct gen1_rq_candidate_types *t = entry ? entry->data : NULL;
+   if (!t || !t->initialized || t->unknown || (t->triangles && t->aabbs))
+      return false;
+
+   /* A query left with neither type has no candidate to ask about. */
+   const unsigned type = t->triangles
+      ? SpvRayQueryCandidateIntersectionTypeRayQueryCandidateIntersectionTriangleKHR
+      : SpvRayQueryCandidateIntersectionTypeRayQueryCandidateIntersectionAABBKHR;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, type, intr->def.bit_size));
+   return true;
+}
+
+/* Hardware commits, culls or skips every triangle if the ray flags leave no
+ * non-opaque one, and SkipAABBs leaves no AABB. Replace the type of a candidate
+ * where all initializers of a query rule out the other type, and drop the code
+ * that this makes unreachable. A Proceed loop that ends up empty does not need
+ * the candidate layout. */
+bool
+agx_nir_opt_gen1_candidate_type(nir_shader *shader)
+{
+   struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type != nir_deref_type_var ||
+                !deref->var->data.ray_query)
+               continue;
+            struct hash_entry *entry =
+               _mesa_hash_table_search(types, deref->var);
+            if (!entry) {
+               entry = _mesa_hash_table_insert(types, deref->var,
+                  rzalloc(types, struct gen1_rq_candidate_types));
+            }
+            gen1_gather_candidate_types(deref, entry->data);
+         }
+      }
+   }
+
+   bool folded = false;
+   NIR_PASS(folded, shader, nir_shader_intrinsics_pass,
+            gen1_fold_candidate_type, nir_metadata_control_flow, types);
+   _mesa_hash_table_destroy(types, NULL);
+   if (!folded)
+      return false;
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, shader, nir_opt_copy_prop);
+      NIR_PASS(progress, shader, nir_opt_remove_phis);
+      NIR_PASS(progress, shader, nir_opt_constant_folding);
+      NIR_PASS(progress, shader, nir_opt_dead_cf);
+      NIR_PASS(progress, shader, nir_opt_dce);
+      NIR_PASS(progress, shader, nir_opt_ray_queries);
+   } while (progress);
+   NIR_PASS(_, shader, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+   return true;
+}
+
 static nir_def *
 gen1_rq_load_scs_ptr48(nir_builder *b, nir_def *query, nir_def *lane,
                        unsigned base)
@@ -2557,6 +2665,17 @@ gen1_rq_emit_launch(nir_builder *b,
       : (layout->instance_traversal
             ? gen1_rq_control(b, ray_flags, true)
             : nir_imm_int(b, GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL));
+   if (layout->candidates && !state->needs_candidates) {
+      /* Nobody looks at a candidate of this query. Unless the ray has an
+       * opacity flag of its own, let hardware cull non-opaque triangles instead
+       * of filling the queue with them. */
+      const uint32_t opacity_flags =
+         SpvRayFlagsOpaqueKHRMask | SpvRayFlagsNoOpaqueKHRMask |
+         SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
+      query_control = nir_bcsel(b,
+         nir_test_mask(b, ray_flags, opacity_flags), query_control,
+         nir_ior_imm(b, query_control, GEN1_RQ_CONTROL_CULL_NO_OPAQUE));
+   }
    nir_store_scs_indexed_agx(b, nir_vec2(b, query_control, ray_tmin),
       query, lane, .base = 0, .component = 3);
    nir_store_scs_indexed_agx(b, nir_imm_ivec2(b, 0, 0), query, lane,

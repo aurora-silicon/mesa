@@ -2607,6 +2607,127 @@ proceed_loop_shapes(void)
    printf("Gen1_PROCEED_LOOP_SHAPES_PASS\n");
 }
 
+/* The control word that a launch with these ray flags has to store. */
+static uint32_t
+expected_query_control(uint32_t flags, bool reads_candidates)
+{
+   const uint32_t dual_cull =
+      SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
+   if ((flags & dual_cull) == dual_cull)
+      return 0x9142;
+   uint32_t control = 0x0142;
+   if (flags & SpvRayFlagsNoOpaqueKHRMask)
+      control |= 0x9000;
+   else if (flags & SpvRayFlagsOpaqueKHRMask)
+      control |= 0x4800;
+   if (flags & SpvRayFlagsCullOpaqueKHRMask)
+      control |= 0x20000;
+   if (flags & SpvRayFlagsCullNoOpaqueKHRMask)
+      control |= 0x40000;
+   if (flags & SpvRayFlagsSkipTrianglesKHRMask)
+      control |= 0x40000000;
+   /* Without any opacity flag, cull what nobody is going to look at. */
+   if (!reads_candidates &&
+       !(flags & (dual_cull | SpvRayFlagsOpaqueKHRMask |
+                  SpvRayFlagsNoOpaqueKHRMask)))
+      control |= 0x40000;
+   return control;
+}
+
+static void
+check_query_control(uint32_t flags, bool runtime, bool reads_candidates)
+{
+   const uint64_t flags_address = 0x1000a000000ull;
+   nir_builder b = make_wave6e_builder("query control word");
+   nir_variable *q =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_def *ray_flags = runtime
+      ? nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, flags_address),
+                                 .align_mul = 4)
+      : nir_imm_int(&b, flags);
+   nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull), ray_flags,
+                     nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 10));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   if (reads_candidates) {
+      nir_push_if(&b, nir_ieq_imm(&b, loop_test_candidate_type(&b, rq), 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, NULL);
+   loop_test_store(&b, nir_rq_load(&b, 1, 32, rq, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_type), 0);
+   lower_and_count_candidate_loads(&b);
+
+   /* Only now tell which flags the shader loads. */
+   bool replaced = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+             !nir_src_is_const(intr->src[0]) ||
+             nir_src_as_uint(intr->src[0]) != flags_address)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def_replace(&intr->def, nir_imm_int(&b, flags));
+         replaced = true;
+      }
+   }
+   CHECK(replaced == runtime);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_algebraic);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+
+   unsigned launches = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_scs_indexed_agx ||
+             nir_intrinsic_base(intr) != 0)
+            continue;
+         nir_scalar control = nir_scalar_resolved(intr->src[0].ssa, 0);
+         CHECK(nir_scalar_is_const(control));
+         CHECK(nir_scalar_as_uint(control) ==
+               expected_query_control(flags, reads_candidates));
+         launches++;
+      }
+   }
+   CHECK(launches == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+query_control_words(void)
+{
+   const uint32_t bits[] = {
+      SpvRayFlagsOpaqueKHRMask, SpvRayFlagsNoOpaqueKHRMask,
+      SpvRayFlagsCullOpaqueKHRMask, SpvRayFlagsCullNoOpaqueKHRMask,
+      SpvRayFlagsSkipTrianglesKHRMask,
+   };
+   for (unsigned set = 0; set < (1u << ARRAY_SIZE(bits)); ++set) {
+      uint32_t flags = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(bits); ++i)
+         flags |= set & (1u << i) ? bits[i] : 0;
+      for (unsigned i = 0; i < 4; ++i)
+         check_query_control(flags, i & 1, i & 2);
+   }
+   printf("Gen1_QUERY_CONTROL_WORDS_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -2642,6 +2763,7 @@ int main(void) {
  wave6h_candidate_loop_single_bottom_break();
  wave6k_loop_fusion_and_guarded_as_hoist();
  proceed_loop_shapes();
+ query_control_words();
  glsl_type_singleton_decref();
  return 0;
 }
