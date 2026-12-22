@@ -21999,9 +21999,11 @@ struct agx_pack_gate {
    bool allow_same_occ_tie_spills;
    bool rejected;
 
-   /* The trial would have been dropped with the program just rejected, so do
-    * not look for another one by cutting the register budget. */
-   bool final_reject;
+   /* If allocation fails, a trial falls back to pressure-first scheduling and
+    * then to smaller register budgets. With this set, the fallback is packed
+    * even if it misses the gate, and the caller's own check drops it. Only a
+    * fallback that does not compile moves on to the budgets. */
+   bool ungated_fallback;
 };
 
 static inline bool
@@ -22193,7 +22195,7 @@ agx_tier_lift_gate(const struct agx_shader_info *cur)
    return (struct agx_pack_gate){
       .max_gprs = agx_max_registers_for_occupancy(threads + 1),
       .require_zero_spills = true,
-      .final_reject = true,
+      .ungated_fallback = true,
    };
 }
 
@@ -22208,7 +22210,7 @@ agx_tier_or_spill_gate(const struct agx_shader_info *cur)
       .cur_spills = cur->stats.spills,
       .cur_fills = cur->stats.fills,
       .require_occ_or_spill_win = true,
-      .final_reject = true,
+      .ungated_fallback = true,
    };
 }
 
@@ -23058,7 +23060,8 @@ after_pre_ilp:
                 did_select_shifted_half ? &trial_shifted : NULL, 0, false,
                 AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 0, 0, 0,
                 hoist_max_dist_out ? &trial_hoist_dist : NULL,
-                attempt ? &trial_attempt : NULL, snap, pack_gate)) {
+                attempt ? &trial_attempt : NULL, snap,
+                pack_gate && pack_gate->ungated_fallback ? NULL : pack_gate)) {
             ralloc_free(ctx);
             util_dynarray_fini(binary);
             *binary = trial;
@@ -23074,10 +23077,6 @@ after_pre_ilp:
             return true;
          }
          util_dynarray_fini(&trial);
-         if (pack_gate && pack_gate->rejected && pack_gate->final_reject) {
-            ralloc_free(ctx);
-            return false;
-         }
          char *buf = agx_refusal_buffer(false);
          if (buf)
             memcpy(buf, refusal, strlen(refusal) + 1);
@@ -30429,8 +30428,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   .cur_threads = threads,
                   .max_gprs = target,
                   .require_zero_spills = true,
-                  .final_reject = m5_fragment || trials[i].cliff_rescue ||
-                                  trials[i].gfx_split_remat,
                };
                remat_gate_ptr = &remat_gate;
             } else if (!trials[i].cliff_rescue && !trials[i].gfx_split_remat) {
