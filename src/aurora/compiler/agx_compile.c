@@ -23223,6 +23223,13 @@ after_schedule:
        * while total demand still fits after cutting 64 halves. Try one
        * more spill tier before refusing such a program. */
       const unsigned last_cut = agx_isa_is_agx3(key->dev.encoding) ? 96 : 64;
+
+      /* AGX3 spills into the whole file, so a program that spilled may only
+       * need a little slack for the shuffle. */
+      const unsigned first_cut =
+         agx_isa_is_agx3(key->dev.encoding) && ctx->has_spill_pcopy_reserved
+            ? 8
+            : 16;
       if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
           key->has_scratch && !key->is_helper && ra_budget_cut < last_cut) {
          ralloc_free(ctx);
@@ -23231,12 +23238,12 @@ after_schedule:
          *out = initial_out;
          return agx_compile_function_nir_ex(
             nir, impl, key, binary, out, offset_out,
-            ra_budget_cut ? MIN2(ra_budget_cut * 2, last_cut) : 16,
+            ra_budget_cut ? MIN2(ra_budget_cut * 2, last_cut) : first_cut,
             sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
-            did_select_shifted_half, 0, compute_split_remat,
-            sample_sched_mode, m5_hoist_window, m5_hoist_ra_cap,
-            m5_load_width_budget, m5_load_width_target, 0, hoist_max_dist_out,
-            attempt, snap, pack_gate);
+            did_select_shifted_half, 0, compute_split_remat, sample_sched_mode,
+            m5_hoist_window, m5_hoist_ra_cap, m5_load_width_budget,
+            m5_load_width_target, 0, hoist_max_dist_out, attempt, snap,
+            pack_gate);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);

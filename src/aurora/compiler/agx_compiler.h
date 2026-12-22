@@ -897,7 +897,8 @@ typedef struct {
    unsigned m5_rt_register_budget;
    unsigned ra_file_alignment;
 
-   /* Beginning of stack allocation used for parallel copy lowering */
+   /* The program has spill slots. On AGX2, RA then also reserves a register
+    * prefix for memory parallel copies (agx_has_spill_pcopy_prefix()). */
    bool has_spill_pcopy_reserved;
 
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
@@ -1768,6 +1769,22 @@ bool agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs);
 #define AGX3C_CEM_LOW_SCRATCH_AXIS1_OFF 4u
 #define AGX3C_CEM_LOW_SCRATCH_AXIS2_OFF 6u
 
+/* Halves AGX2 keeps free at the bottom of the file in a program that spills,
+ * as the scratch registers of memory parallel copies. */
+#define AGX2_SPILL_PCOPY_PREFIX 8u
+
+/* Only a phi edge copies memory to memory, or writes a constant to memory, so
+ * only there does a spilled program need scratch registers. RA does not split
+ * the live ranges of spill slots. On AGX3, agx_insert_parallel_copies() finds
+ * registers that are free on each edge instead of keeping a prefix of the file
+ * free through the whole program, where it would force more values to spill.
+ */
+static inline bool
+agx_has_spill_pcopy_prefix(const agx_context *ctx)
+{
+   return !ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding);
+}
+
 /* Number of 16-bit registers RA keeps reserved at the bottom of the register
  * file for the whole shader.
  */
@@ -1776,8 +1793,8 @@ agx_reserved_registers(const agx_context *ctx)
 {
    if (ctx->agx3_cem_low_scratch)
       return AGX3C_CEM_LOW_SCRATCH_END;
-   else if (ctx->has_spill_pcopy_reserved)
-      return 8;
+   else if (ctx->has_spill_pcopy_reserved && agx_has_spill_pcopy_prefix(ctx))
+      return AGX2_SPILL_PCOPY_PREFIX;
    else if (ctx->any_quad_divergent_shuffle)
       return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ? 2 : 4;
    else if (ctx->any_cf)
@@ -2081,12 +2098,28 @@ struct agx_copy {
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                               unsigned n);
 
-/* As above, with an optional free 32-bit GPR (two aligned halves that no
- * copy reads or writes and that holds no live value at this point).  Register
- * cycles are then broken with one move through it instead of a three-XOR
- * swap per element.  Pass agx_null() when no such register is known. */
-void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
-                                   unsigned num_copies, agx_index temp);
+/* Free 32-bit GPRs (two aligned halves that no copy reads or writes and that
+ * hold no live value at this point). Each is agx_null() when none is known.
+ */
+struct agx_pcopy_temps {
+   /* Register cycles are broken with one move through this register instead of
+    * a three-XOR swap per element. */
+   agx_index gpr;
+
+   /* Scratch for copies to memory whose source is not a GPR. The second is
+    * used only to swap memory. Without them the copies use fixed registers
+    * from the prefix RA reserves. The first may be the same register as gpr,
+    * since copies to registers and to memory do not interleave. */
+   agx_index mem[2];
+};
+
+/* How many agx_pcopy_temps::mem registers a parallel copy may use */
+unsigned agx_parallel_copies_mem_temps(const struct agx_copy *copies,
+                                       unsigned num_copies);
+
+void agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
+                                    unsigned num_copies,
+                                    const struct agx_pcopy_temps *temps);
 
 void agx_compute_liveness(agx_context *ctx);
 size_t agx_liveness_tls_slab_bytes(void);
