@@ -329,6 +329,80 @@ TEST_P(SpillEdgeScratch, SwapsRegistersAndSlots)
    }
 }
 
+/* An even max_reg with a 16-bit live-out leaves r+1 unused; borrowing that
+ * pair in the nr_saved loop must still raise max_reg to r+1 so nr_gprs covers
+ * both halves of the 32-bit save/copy/restore moves. */
+TEST_P(SpillEdgeScratch, SavedHalfLiveOutBumpsMaxReg)
+{
+   const unsigned n32 = file_pairs() - 1;
+   b->cursor = agx_after_block(entry);
+   agx_index m0 = stored(0x2001);
+   /* Occupy r0h (above the 16-bit nesting counter in r0l) so live16 lands at
+    * the top even half r == 2 * file_pairs() (leaving r + 1 unused). */
+   agx_index fill0h = agx_temp(b->shader, AGX_SIZE_16);
+   agx_mov_imm_to(b, fill0h, 5);
+   std::vector<agx_index> live32;
+   for (unsigned i = 0; i < n32; ++i)
+      live32.push_back(agx_iadd(b, agx_uniform(2 * (i % 32), AGX_SIZE_32),
+                                agx_immediate(1 + i / 32), 0));
+   agx_index live16 = agx_temp(b->shader, AGX_SIZE_16);
+   agx_mov_imm_to(b, live16, 9);
+
+   b->cursor = agx_after_block(merge);
+   /* Rotate all 32-bit live values via GPR phis so every lower pair is touched
+    * on the edge, leaving only the top pair (holding live16 in its even half
+    * r == max_reg, with r+1 unused) available for nr_saved to borrow. */
+   std::vector<agx_index> merged32(n32);
+   for (unsigned i = 0; i < n32; ++i) {
+      merged32[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *phi = agx_phi_to(b, merged32[i], 2);
+      phi->src[0] = live32[(i + 1) % n32];
+      phi->src[1] = live32[i];
+   }
+   agx_index p0 = slot();
+   agx_index imm = agx_immediate(7);
+   imm.size = AGX_SIZE_32;
+   agx_instr *mphi = agx_phi_to(b, p0, 2);
+   mphi->src[0] = imm;
+   mphi->src[1] = m0;
+
+   for (agx_index v : merged32)
+      agx_unit_test(b, v);
+   agx_unit_test(b, fill0h);
+   agx_unit_test(b, live16);
+   agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, r0, p0);
+   agx_unit_test(b, r0);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_spill(b->shader);
+
+   /* 4B for m0/p0 slot + 4B save slot proves the nr_saved path ran. */
+   EXPECT_EQ(b->shader->scratch_size_B, 8u);
+
+   unsigned highest_edge_half = 0;
+   agx_foreach_instr_in_block(then, I) {
+      agx_foreach_dest(I, d) {
+         if (I->dest[d].type == AGX_INDEX_REGISTER) {
+            unsigned end =
+               I->dest[d].value + agx_size_align_16(I->dest[d].size) - 1;
+            highest_edge_half = MAX2(highest_edge_half, end);
+         }
+      }
+      agx_foreach_src(I, s) {
+         if (I->src[s].type == AGX_INDEX_REGISTER) {
+            unsigned end =
+               I->src[s].value + agx_size_align_16(I->src[s].size) - 1;
+            highest_edge_half = MAX2(highest_edge_half, end);
+         }
+      }
+   }
+   EXPECT_EQ(highest_edge_half, 2 * file_pairs() + 1);
+   EXPECT_GE(b->shader->max_reg, highest_edge_half);
+}
+
 INSTANTIATE_TEST_SUITE_P(AGX3, SpillEdgeScratch, testing::ValuesIn(agx3_isas));
 
 /* Ten 32-bit values fit 24 halves, unless eight of them are kept free */

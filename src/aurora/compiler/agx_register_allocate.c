@@ -4047,6 +4047,7 @@ emit_edge_copies(agx_context *ctx, agx_block *block, agx_builder *b,
          continue;
 
       temps.mem[found++] = agx_register(r, AGX_SIZE_32);
+      ctx->max_reg = MAX2(ctx->max_reg, r + 1);
       nr_saved++;
    }
 
