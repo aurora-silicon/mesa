@@ -7006,6 +7006,118 @@ test_agx3_one_address_copy_barrier_scope(void)
    }
 }
 
+/* Copies behind COPY.write -> COPY.read and COPY.read -> COPY.write in turns.
+ * The second barrier makes no write available, but it continues the dependency
+ * chain of the first (hk_dependency_chain_links()), so it is judged as a
+ * dependency from the writes. Copies between one-address buffers stay weak
+ * behind it all the same. */
+static void
+record_copy_turn(struct fixture *f, bool read_to_write)
+{
+   record_memory_barrier(
+      f, VK_PIPELINE_STAGE_2_COPY_BIT,
+      read_to_write ? VK_ACCESS_2_TRANSFER_READ_BIT
+                    : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT,
+      read_to_write ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                    : VK_ACCESS_2_TRANSFER_READ_BIT);
+}
+
+static void
+test_agx3_one_address_copy_chains(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+      struct fixture f;
+
+      /* 1. No flush until the stream ends. Copies that may use a second
+       *    address flush where their writes are made available, and then no
+       *    chain is left to continue. */
+      for (unsigned one_address = 0; one_address < 2; ++one_address) {
+         alias_copy_fixture_init(&f, chip, gen, clusters, 1);
+         const uint32_t flush = memory_flush_record(&f);
+         for (unsigned i = 0; i < 16; ++i) {
+            record_copy(&f, one_address, true);
+            record_copy_turn(&f, i & 1);
+            assert(f.cs.stats.flushes == (one_address ? 0 : i / 2 + 1));
+            assert(f.cs.pending_xfer_visibility_flush == one_address);
+            assert(f.cs.pending_xfer_one_address == one_address);
+         }
+         assert(f.cmd.alias_sites.size == 0);
+         if (one_address) {
+            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+            assert(f.cs.stats.flushes == 1);
+            assert(f.cs.memory_flush_end == f.cs.current);
+            assert(!f.cs.pending_xfer_one_address);
+            assert(f.cmd.alias_sites.size == 0);
+         }
+         assert(count_records(&f, flush) == f.cs.stats.flushes);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 2. Behind the chain, whatever may use another address takes the
+       *    memory-scoped flush first: a copy, or application work. */
+      for (unsigned app = 0; app < 2; ++app) {
+         alias_copy_fixture_init(&f, chip, gen, clusters, 1);
+         const uint32_t flush = memory_flush_record(&f);
+         for (unsigned i = 0; i < 2; ++i) {
+            record_copy(&f, true, true);
+            record_copy_turn(&f, i & 1);
+         }
+         assert(f.cs.stats.flushes == 0);
+         const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+         if (app)
+            record_other_launch(&f, false, false);
+         else
+            record_copy(&f, false, true);
+         assert(f.cs.stats.flushes == 1);
+         assert(*tail == flush);
+         assert(!f.cs.pending_xfer_visibility_flush);
+         assert(!f.cs.pending_xfer_one_address);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 3. The second address appears between the two barriers. The first one
+       *    left a patch site, which covers the writes before it, and no mark.
+       *    The second leaves no site but sets the mark, so a copy through the
+       *    other address takes the flush, as it does behind a single
+       *    transfer-to-transfer barrier. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      const uint32_t flush = memory_flush_record(&f);
+      record_copy(&f, true, true);
+      record_copy_turn(&f, false);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_one_address);
+      assert(util_dynarray_num_elements(&f.cmd.alias_sites,
+                                        struct hk_alias_site) == 1);
+      p_atomic_set(&f.dev.alias_live, 1);
+      record_copy(&f, true, true);
+      record_copy_turn(&f, true);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_one_address);
+      assert(util_dynarray_num_elements(&f.cmd.alias_sites,
+                                        struct hk_alias_site) == 1);
+      const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+      record_copy(&f, false, true);
+      assert(f.cs.stats.flushes == 1);
+      assert(*tail == flush);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 4. Dual-die M5 flushes at every barrier, as without the chain. */
+   struct fixture f;
+   alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 1);
+   for (unsigned i = 0; i < 4; ++i) {
+      record_copy(&f, true, true);
+      record_copy_turn(&f, i & 1);
+      assert(f.cs.stats.flushes == i + 1);
+      assert(f.cs.memory_flush_end == f.cs.current);
+   }
+   alias_copy_fixture_fini(&f);
+}
+
 static void
 test_buffer_has_one_address(void)
 {
@@ -7060,6 +7172,7 @@ main(void)
    test_agx3_one_address_copy_stream_flushes();
    test_agx3_one_address_copy_consumers();
    test_agx3_one_address_copy_barrier_scope();
+   test_agx3_one_address_copy_chains();
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
