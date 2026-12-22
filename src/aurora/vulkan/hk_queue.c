@@ -1019,15 +1019,9 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
     * output, and trace t4 only covered depth-only passes without stencil, so
     * restrict it to colour-free, stencil-free single-sample depth passes
     * without shader memory writes. */
-   if (!agx_chip_zls_depth_only(dev->chip) ||
+   if (!agx_has_zls_depth_only(dev) ||
        c->samples != 1 || !cs->cr.depth.buffer || cs->cr.stencil.buffer ||
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
-      return;
-
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
-   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
-       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
@@ -8451,9 +8445,10 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render takes
-             * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
+             * stalling tiling on the whole prefix. A staged render never takes
+             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
+             * raising ta_cover through `vertex` for later tiling kicks. */
+            if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -8464,19 +8459,25 @@ check_ts_aliases:
                const uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
-               uint64_t next_cover = queue->sync.ta_cover;
-               if (hk_drm_g17p_tiling_ordered(
-                      base, nr_vdm, whole, vertex,
-                      cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                      &next_cover)) {
-                  cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                  queue->sync.ta_cover = next_cover;
-               } else if ((dev->dev.params.features &
-                           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                          sync->ta_split && vertex < whole) {
-                  g17p_staged = true;
+               if (g17p_staged) {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
                } else {
-                  queue->sync.ta_cover = next_cover;
+                  uint64_t next_cover = queue->sync.ta_cover;
+                  if (hk_drm_g17p_tiling_ordered(
+                         base, nr_vdm, whole, vertex,
+                         cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+                         &next_cover)) {
+                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                     queue->sync.ta_cover = next_cover;
+                  } else if ((dev->dev.params.features &
+                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+                             sync->ta_split && vertex < whole) {
+                     g17p_staged = true;
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  } else {
+                     queue->sync.ta_cover = next_cover;
+                  }
                }
             }
             if (g17p_staged) {
