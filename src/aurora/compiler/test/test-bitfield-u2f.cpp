@@ -556,21 +556,29 @@ TEST(BitfieldU2F, KeepCheapBytes)
    }
 }
 
+enum byte_source { WORD, CONVERTED_FLOAT, WIDENED_HALF };
+
 /* Conversions in an AGX3B program that converts this set of bytes */
 static void
-count_agx3b_conversions(unsigned set, float add, bool from_float,
+count_agx3b_conversions(unsigned set, float add, enum byte_source source,
                         unsigned *int2flt, unsigned *normflt)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "bytes");
    nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
-   nir_def *q = nir_load_global(&b, 1, 32, addr);
-   if (from_float)
+   nir_def *q = nir_load_global(&b, 1, source == WIDENED_HALF ? 16 : 32, addr);
+   if (source == CONVERTED_FLOAT)
       q = nir_f2i32(&b, q);
+   else if (source == WIDENED_HALF)
+      q = nir_u2u32(&b, q);
    for (unsigned i = 0; i < 4; ++i) {
       if (!(set & (1u << i)))
          continue;
-      nir_def *f = nir_u2f32(&b, nir_ubitfield_extract_imm(&b, q, 8 * i, 8));
+      nir_def *byte = source != WIDENED_HALF
+                         ? nir_ubitfield_extract_imm(&b, q, 8 * i, 8)
+                      : i == 0 ? nir_iand_imm(&b, q, 0xff)
+                               : nir_ushr_imm(&b, q, 8);
+      nir_def *f = nir_u2f32(&b, byte);
       if (add)
          f = nir_fadd_imm(&b, f, add);
       nir_store_global(&b, f, nir_iadd_imm(&b, addr, 16 + 4 * i),
@@ -607,22 +615,25 @@ TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
    const struct {
       unsigned set;
       float add;
-      bool from_float;
+      enum byte_source source;
       unsigned int2flt, normflt;
    } cases[] = {
-      {0x1, 0.0f, false, 1, 0}, /* alone */
-      {0x1, 0.5f, false, 0, 0}, /* the add takes the bias */
-      {0x1, 0.0f, true, 0, 0},  /* a second conversion would wait */
-      {0x2, 0.0f, false, 0, 0}, {0x4, 0.0f, false, 1, 0},
-      {0x5, 0.0f, false, 2, 0}, /* two halves */
-      {0x3, 0.0f, false, 0, 1}, /* pairs */
-      {0xf, 0.0f, false, 0, 2},
+      {0x1, 0.0f, WORD, 1, 0},            /* alone */
+      {0x1, 0.5f, WORD, 0, 0},            /* the add takes the bias */
+      {0x1, 0.0f, CONVERTED_FLOAT, 0, 0}, /* a second conversion would wait */
+      {0x2, 0.0f, WORD, 0, 0},
+      {0x4, 0.0f, WORD, 1, 0},
+      {0x5, 0.0f, WORD, 2, 0}, /* two halves */
+      {0x3, 0.0f, WORD, 0, 1}, /* pairs */
+      {0xf, 0.0f, WORD, 0, 2},
+      {0x3, 0.0f, WIDENED_HALF, 0,
+       1}, /* a pair, one byte read before widening */
    };
    for (const auto &c : cases) {
       SCOPED_TRACE(testing::Message() << "bytes " << c.set << " add " << c.add
-                                      << " from float " << c.from_float);
+                                      << " source " << c.source);
       unsigned int2flt = ~0u, normflt = ~0u;
-      count_agx3b_conversions(c.set, c.add, c.from_float, &int2flt, &normflt);
+      count_agx3b_conversions(c.set, c.add, c.source, &int2flt, &normflt);
       EXPECT_EQ(int2flt, c.int2flt);
       EXPECT_EQ(normflt, c.normflt);
    }

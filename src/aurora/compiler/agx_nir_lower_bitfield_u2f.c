@@ -221,6 +221,15 @@ match_byte(nir_scalar v, nir_scalar *word)
       return -1;
 
    *word = nir_scalar_chase_movs(x);
+
+   /* The other byte may be read from the half before it was widened. */
+   if (bit < 16 && nir_scalar_is_alu(*word) &&
+       nir_scalar_alu_op(*word) == nir_op_u2u32) {
+      nir_scalar half =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(*word, 0));
+      if (half.def->bit_size == 16)
+         *word = half;
+   }
    return bit / 8;
 }
 
