@@ -685,6 +685,17 @@ check_late_resolve(struct pipe_context *pipe)
          check_stored();
    }
 
+   /* Pausing the queries: the recorded blit must not turn them on again */
+   struct pipe_framebuffer_state none = {0};
+   begin_resolve(pipe, &img);
+   pipe->set_active_query_state(pipe, false);
+   CHECK(!ctx->late_resolve.src.resource);
+   pipe->set_framebuffer_state(pipe, &none);
+   CHECK(!ctx->active_queries);
+   pipe->set_active_query_state(pipe, true);
+   pipe->flush(pipe, NULL, 0);
+   check_stored();
+
    /* Shapes that must not wait */
    struct pipe_blit_info blit = img.blit;
    blit.src.box.width = blit.dst.box.width = 64;

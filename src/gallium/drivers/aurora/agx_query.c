@@ -1043,6 +1043,10 @@ agx_has_active_query_or_streamout(const struct agx_context *ctx)
 static void
 agx_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
+   /* The recorded blit ends by turning the queries back on, so it must not run
+    * while they are paused. */
+   agx_finish_late_resolve(agx_context(pipe));
+
    struct agx_context *ctx = agx_context(pipe);
 
    if (ctx->active_queries == enable)
