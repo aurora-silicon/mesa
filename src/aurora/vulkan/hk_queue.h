@@ -653,6 +653,19 @@ hk_queue_host_qreset_supported(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
+/* On G18G a metadata-sized pool can be smaller than the legacy compute
+ * profile. The queue's fixed carrier has no resource suffix. Keep stamps
+ * on the launch path in this configuration, without changing host flushes.
+ */
+static inline bool
+hk_queue_ts_carrier_allowed(const struct agx_device *dev)
+{
+   if (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES)
+      return false;
+
+   return hk_ts_carrier_supported(dev->chip);
+}
+
 /* Whether a device may pack aliased end-timestamps onto a producing stream and
  * fall back to queue->ts_carrier_bo carriers when host qcopy cannot satisfy a
  * consumer. */
@@ -660,7 +673,7 @@ static inline bool
 hk_queue_ts_alias_pack_supported(const struct agx_device *dev,
                                  bool host_qcopy_enabled)
 {
-   return host_qcopy_enabled && hk_ts_carrier_supported(dev->chip) &&
+   return host_qcopy_enabled && hk_queue_ts_carrier_allowed(dev) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
