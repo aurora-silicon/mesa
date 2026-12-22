@@ -9,21 +9,31 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/aurora/**'
       - '.github/CODEOWNERS'
+      - '.gitlab-ci/**'
+      - '.gitlab-ci.yml'
+      - 'docs/**'
       - '**.md'
   pull_request:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/aurora/**'
       - '.github/CODEOWNERS'
+      - '.gitlab-ci/**'
+      - '.gitlab-ci.yml'
+      - 'docs/**'
       - '**.md'
   workflow_dispatch:
 
