@@ -1980,6 +1980,7 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
       nir_store_global(&b, t, nir_imm_int64(&b, 0x10003090010ull),
                        .align_mul = 4, .write_mask = 1);
 
+      NIR_PASS(_, b.shader, nir_lower_continue_constructs);
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
       nir_validate_shader(b.shader, "wave6k fused continue");
       CHECK(count_nir_loops(&b.impl->body) == 1);

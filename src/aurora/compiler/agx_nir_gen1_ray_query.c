@@ -178,8 +178,7 @@ gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
    if (!next || next->type != nir_cf_node_loop)
       return NULL;
    nir_loop *loop = nir_cf_node_as_loop(next);
-   if (nir_loop_has_continue_construct(loop) &&
-       !nir_cf_list_is_empty_block(&loop->continue_list))
+   if (nir_loop_has_continue_construct(loop))
       return NULL;
 
    nir_cf_node *after_node = nir_cf_node_next(&loop->cf_node);
