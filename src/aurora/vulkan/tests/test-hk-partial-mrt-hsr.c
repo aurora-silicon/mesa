@@ -567,8 +567,8 @@ test_cutout_tests_after_kills(void)
    const unsigned opaque_blend = agx_pack_blend_standard(
       PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
       PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
-   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-                                  AGX_CHIP_G17S};
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                                  AGX_CHIP_G17G, AGX_CHIP_G17S};
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c)
    for (unsigned shape = 0; shape < CUTOUT_SHAPES; ++shape)
@@ -657,6 +657,129 @@ test_cutout_tests_after_kills(void)
       struct agx_fs_epilog_result res = {0};
       nir_builder e = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "partial_cutout_epilog");
+      agx_nir_fs_epilog_ex(&e, &key, &res);
+      CHECK(cutout_link_pass_type(e.shader) ==
+            AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+      CHECK(!res.translucent_only_for_unwritten_rts);
+      ralloc_free(e.shader);
+   }
+
+   /* Forced-early shader that writes memory and has no main-shader discard,
+    * drawn with alpha-to-coverage: main tests at start (already_ran_zs),
+    * epilog kills without testing, so the epilog must stay translucent and
+    * ineligible for partial-MRT promotion for 1 and 2 attachments. */
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c)
+   for (unsigned rts = 1; rts <= 2; ++rts) {
+      struct agx_fs_epilog_key key = {
+         .nr_samples = 1,
+         .max_sample_size_B = AGX_G17P_MAX_BYTES_PER_SAMPLE,
+         .native_imageblock = true,
+         .max_bytes_per_tile = 32768,
+         .max_samples_per_tile = 1024,
+         .blend.alpha_to_coverage = true,
+         .remap = {-1, -1, -1, -1, -1, -1, -1, -1},
+      };
+      for (unsigned rt = 0; rt < rts; ++rt) {
+         key.rt_formats[rt] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         key.remap[rt] = rt;
+         key.blend.rt[rt] = (struct agx_blend_rt_key){
+            .colormask = 0xf,
+            .mode = opaque_blend,
+         };
+      }
+      agx_fs_epilog_apply_device_policy(chips[c], &key);
+
+      nir_builder mb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "forced_early_a2c");
+      mb.shader->info.fs.early_fragment_tests = true;
+      mb.shader->info.writes_memory = true;
+      nir_def *v = nir_load_frag_coord(&mb);
+      for (unsigned rt = 0; rt < rts; ++rt) {
+         nir_store_output(&mb, v, nir_imm_int(&mb, 0),
+                          .base = rt, .range = 1, .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                          .io_semantics.num_slots = 1);
+         mb.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+      }
+      mb.shader->info.io_lowered = true;
+      lower_cutout(mb.shader, chips[c], &key.link);
+      key.link.already_ran_zs = true;
+      ralloc_free(mb.shader);
+
+      struct agx_fs_epilog_result res = {0};
+      nir_builder e = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "forced_early_a2c_epilog");
+      agx_nir_fs_epilog_ex(&e, &key, &res);
+      const uint8_t linked = cutout_link_pass_type(e.shader);
+      const uint8_t all = BITFIELD_MASK(rts);
+      uint8_t opq = all;
+      CHECK(linked == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+      CHECK(!res.translucent_only_for_unwritten_rts);
+      CHECK(hk_partial_mrt_hsr_select_pass_type(
+               linked, res.translucent_only_for_unwritten_rts, false, false,
+               false, false, all, all, &opq) ==
+            AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+      CHECK(opq == 0);
+      ralloc_free(e.shader);
+   }
+
+   /* Spilled-attachment forced-early cutouts (main discard, alpha-to-coverage
+    * without main discard, and partial/unwritten-RT) must stay translucent. */
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c)
+   for (unsigned variant = 0; variant < 3; ++variant) {
+      const bool a2c = (variant == 1);
+      const bool unwritten_rt = (variant == 2);
+      const unsigned written_rts = unwritten_rt ? 4 : 5;
+      struct agx_fs_epilog_key key = {
+         .nr_samples = 1,
+         .max_sample_size_B = 32,
+         .native_imageblock = true,
+         .max_bytes_per_tile = 32768,
+         .max_samples_per_tile = 1024,
+         .blend.alpha_to_coverage = a2c || unwritten_rt,
+         .remap = {-1, -1, -1, -1, -1, -1, -1, -1},
+      };
+      for (unsigned rt = 0; rt < 5; ++rt) {
+         key.rt_formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         if (rt < written_rts)
+            key.remap[rt] = rt;
+         key.blend.rt[rt] = (struct agx_blend_rt_key){
+            .colormask = 0xf,
+            .mode = opaque_blend,
+         };
+      }
+      agx_fs_epilog_apply_device_policy(chips[c], &key);
+      struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(&key);
+      CHECK(agx_tilebuffer_spills(&tib));
+
+      if (variant == 0) {
+         nir_shader *nir = build_cutout(CUTOUT_FLAT, true, false, 5);
+         lower_cutout(nir, chips[c], &key.link);
+         ralloc_free(nir);
+      } else {
+         nir_builder mb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "spilled_early_a2c");
+         mb.shader->info.fs.early_fragment_tests = true;
+         mb.shader->info.writes_memory = true;
+         nir_def *v = nir_load_frag_coord(&mb);
+         for (unsigned rt = 0; rt < written_rts; ++rt) {
+            nir_store_output(&mb, v, nir_imm_int(&mb, 0),
+                             .base = rt, .range = 1, .write_mask = 0xf,
+                             .src_type = nir_type_float32,
+                             .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                             .io_semantics.num_slots = 1);
+            mb.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+         }
+         mb.shader->info.io_lowered = true;
+         lower_cutout(mb.shader, chips[c], &key.link);
+         ralloc_free(mb.shader);
+      }
+      key.link.already_ran_zs = true;
+
+      struct agx_fs_epilog_result res = {0};
+      nir_builder e = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "spilled_cutout_epilog");
       agx_nir_fs_epilog_ex(&e, &key, &res);
       CHECK(cutout_link_pass_type(e.shader) ==
             AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);

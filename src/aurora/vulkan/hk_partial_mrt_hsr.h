@@ -73,8 +73,9 @@ hk_partial_mrt_classify_clear_value(enum pipe_format fmt,
  * - An ordinary discard shader tests in its final coverage update.
  * - The read-only early-reject prolog tests first, so agx_nir_fs_prolog() marks
  *   it as reading the tilebuffer.
- * - A shader with early fragment tests hands its discards to the epilog, which
- *   needs a translucent pass for the masked colour stores.
+ * - A shader with early fragment tests that kills in the epilog (via main-shader
+ *   discard or alpha-to-coverage) forces a translucent pass in
+ *   agx_nir_fs_epilog_native().
  *
  * agx_fast_link() makes the last two TRANSLUCENT_PUNCH_THROUGH, and neither is
  * eligible for the partial-MRT promotion below.
