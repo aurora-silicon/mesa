@@ -637,16 +637,23 @@ check_late_resolve(struct pipe_context *pipe)
    check_resolved();
    CHECK(resolve_programs(ctx) == 1);
 
-   /* The same when a draw replaces the previous contents without a clear */
+   /* The next pass without a clear must not load the discarded samples. What it
+    * does not draw is undefined, so its resolve is not deferred. */
+   CHECK(!agx_resource_valid(agx_resource(img.ms), 0));
+   batch = draw_multisample(pipe, &img, false);
+   CHECK(!(batch->load & PIPE_CLEAR_COLOR0));
+   pipe->blit(pipe, &img.blit);
+   CHECK(!ctx->late_resolve.src.resource);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(agx_resource_valid(agx_resource(img.ms), 0));
+
+   /* With contents that are still valid, a draw that replaces all of them
+    * without a clear resolves late too. */
    begin_resolve_with(pipe, &img, false);
    pipe->invalidate_resource(pipe, img.ms);
    pipe->flush(pipe, NULL, 0);
    CHECK(render_count == 1);
    check_resolved();
-
-   /* The next pass without a clear must not load the discarded samples. Its
-    * contents are undefined, so its resolve is not deferred. */
-   CHECK(!agx_resource_valid(agx_resource(img.ms), 0));
 
    /* Depth that is invalidated too, in either order, is still stored for a
     * partial render, but the next pass does not load it. */
