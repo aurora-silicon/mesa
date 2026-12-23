@@ -101,6 +101,10 @@ static const struct test {
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
    {"wide color loaded, nothing stored", C | Z, Z, 0, .wide = true},
    {"wide color kept, nothing stored", C | Z, Z, 0, .wide = true, .kept = C},
+   /* Draws only test what is kept. */
+   {"depth kept, stencil not stored", C | ZS, S, C, .kept = Z},
+   {"stencil kept, depth not stored", C | ZS, Z, C, .kept = S},
+   {"stencil kept, untouched", C | ZS, Z, C, .kept = S, .untouched = S},
    {"color not stored, second pass", C | Z, C, Z, .follows = true},
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
    {"depth not stored, marker", C | Z, Z, C, .marker = true},
@@ -244,7 +248,7 @@ draw(struct hk_cmd_buffer *cmd, const struct test *t)
    cs->stats.cmds++;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    render->g17p_zls_touched |= t->attached & ZS & ~t->untouched;
-   render->g17p_zls_written |= t->attached & ZS & ~t->untouched;
+   render->g17p_zls_written |= t->attached & ZS & ~t->untouched & ~t->kept;
    render->color_written = !!(t->attached & C & ~t->kept);
    return cs;
 }
@@ -345,12 +349,23 @@ check_pass(VkCommandPool pool, const struct test *t,
    /* Why it matters: the first stream stores what draws use, and the next one
     * loads it, whatever the pass asks for. */
    if (last != first && !dropped) {
-      const VkImageAspectFlags used = t->attached & ~t->untouched;
+      const VkImageAspectFlags used = t->attached & ~t->untouched & ~t->kept;
       agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, stored);
       agx_unpack(NULL, &last->cr.zls_control, ZLS_CONTROL, loaded);
       CHECK(!(used & Z) || (stored.z_store && loaded.z_load));
       CHECK(!(used & S) || (stored.s_store && loaded.s_load));
    }
+
+   /* If the hardware splits a stream, it stores every plane that the stream has,
+    * so a plane that has to survive the pass is loaded. One that no draw uses
+    * isn't there at all. */
+   agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, zls);
+   const VkImageAspectFlags loads = (zls.z_load ? Z : 0) | (zls.s_load ? S : 0);
+   const VkImageAspectFlags has = (first->cr.depth.buffer ? Z : 0) |
+                                  (first->cr.stencil.buffer ? S : 0);
+   const VkImageAspectFlags tested = t->kept & ZS & ~t->untouched;
+   const bool keeps_planes = (loads & t->kept & ZS) == tested &&
+                             (has & t->kept & ZS) == tested;
 
    /* What the clear needs: a tile without geometry has to be written if the
     * pass stores the attachment, or if a later stream loads it again. A
@@ -370,7 +385,7 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool if_split = !empty && first->cr.split_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
-      !dropped &&
+      !dropped && keeps_planes &&
       in_one_piece ==
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
