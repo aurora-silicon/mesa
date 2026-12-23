@@ -242,6 +242,87 @@ static void windows(void)
    destroy(handles[0]);
    printf("PASS: %u windowed structures over 2 windows, forwarding chain, reuse\n", COUNT);
 }
+/* The launches of a copy and the record each ends in. */
+static struct {
+   enum libagx_program idx;
+   enum agx_barrier barrier;
+} launches[8];
+static unsigned launch_count;
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   assert(launch_count < ARRAY_SIZE(launches));
+   launches[launch_count].idx = idx;
+   launches[launch_count].barrier = barrier;
+   launch_count++;
+}
+static void check_copy(VkAccelerationStructureKHR src,
+                       VkAccelerationStructureKHR dst, enum agx_barrier chain)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   const VkCopyAccelerationStructureInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
+   };
+   launch_count = 0;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == 3);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
+   assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
+   /* Whatever uses the copy relies on the flush of its last launch. */
+   assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
+          launches[2].barrier == AGX_BARRIER_ALL);
+   /* Without a rebase, that is the copy itself. */
+   const VkCopyAccelerationStructureInfoKHR same = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = src, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+   launch_count = 0;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &same);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == 1);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
+          launches[0].barrier == AGX_BARRIER_ALL);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
+static void meta_launches(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   /* Structures with traversal bases of their own, which a copy rebases. */
+   VkAccelerationStructureKHR as[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(as); ++i)
+      assert(create_at(&as[i], 0x2000000000, 256 + i * 512) == VK_SUCCESS);
+   dev.gen1_as_lock_ready = true;
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      dev.dev.chip = chips[i];
+      check_copy(as[0], as[1], AGX_BARRIER_NONE);
+      dev.perftest = HK_PERF_FULLCDMBARRIER;
+      check_copy(as[0], as[1], AGX_BARRIER_ALL);
+      dev.perftest = 0;
+      /* Memory with a second address needs the flushes where the caches are
+       * tagged by address. */
+      dev.may_alias_memory = true;
+      check_copy(as[0], as[1], hk_va_tagged_caches(chips[i]) ? AGX_BARRIER_ALL
+                                                             : AGX_BARRIER_NONE);
+      dev.may_alias_memory = false;
+   }
+   dev.dev.chip = saved_chip;
+   dev.gen1_as_lock_ready = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(as); ++i)
+      destroy(as[i]);
+   printf("PASS: records between the launches of copies\n");
+}
 static void free_fake_bo(struct agx_bo *bo)
 {
    if (bo) {
@@ -397,6 +478,7 @@ int main(void)
       }
    }
    windows();
+   meta_launches();
    m5_capture_replay();
    util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
       free_fake_bo(win->trampolines);
