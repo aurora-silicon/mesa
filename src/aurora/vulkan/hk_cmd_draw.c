@@ -4221,6 +4221,36 @@ hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
           hk_render_has_active_depth(render);
 }
 
+/* The input attachments that a shader reads, by their index in the
+ * input-attachment map; 0 if not known. That map has one index per attachment
+ * (mapped: all of them). A render pass can list an attachment twice, then it is
+ * the last one. */
+static uint8_t
+hk_input_attachment_reads(const struct hk_cmd_buffer *cmd, uint8_t read_mask,
+                          uint8_t mapped)
+{
+   if (!cmd->vk.render_pass || cmd->in_meta)
+      return hk_input_attachment_known_reads(read_mask, mapped);
+
+   const struct vk_subpass *subpass =
+      &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+   uint8_t reads = 0;
+   u_foreach_bit(i, read_mask) {
+      if (i >= subpass->input_count)
+         return 0;
+      uint32_t last = i;
+      for (uint32_t j = i + 1; j < subpass->input_count; ++j) {
+         if (subpass->input_attachments[j].attachment ==
+             subpass->input_attachments[i].attachment)
+            last = j;
+      }
+      if (last >= 8 * sizeof(reads))
+         return 0;
+      reads |= BITFIELD_BIT(last);
+   }
+   return reads;
+}
+
 /* The aspects of the attachments that the pass cleared at its start and that a
  * draw may read as input attachments. Load operations come before every access
  * of the pass, so the application needs no barrier before such a read, and none
@@ -4252,7 +4282,7 @@ hk_input_reads_clears(const struct hk_cmd_buffer *cmd, uint8_t read_mask)
       if (zs[i].att->iview && zs[i].index < 8)
          mapped |= BITFIELD_BIT(zs[i].index);
    }
-   const uint8_t reads = hk_input_attachment_known_reads(read_mask, mapped);
+   const uint8_t reads = hk_input_attachment_reads(cmd, read_mask, mapped);
 
    VkImageAspectFlags aspects = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
