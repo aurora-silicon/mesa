@@ -12924,6 +12924,43 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
              main->local_read.ia_mask);
 }
 
+/* Whether a draw may read, as an input attachment, what the pass cleared at its
+ * start and what no stream has stored yet. Load operations come before every
+ * access of the pass, so the application needs no barrier before such a read,
+ * and none tells the driver to store the clear. */
+static bool
+hk_fs_reads_tile_clear(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                       const struct hk_shader *fs)
+{
+   /* Every split stores all attachments, and the next stream loads them. */
+   if (!fs->info.fs.has_input_attachments || !cs || !cs->g17p_pass_begins)
+      return false;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_input_attachment_location_state *ial =
+      &cmd->vk.dynamic_graphics_state.ial;
+   const uint8_t read_mask = fs->local_read.ia_mask;
+
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          render->color_att[i].iview &&
+          hk_input_attachment_may_read(
+             ial->color_map[i] != MESA_VK_ATTACHMENT_UNUSED, ial->color_map[i],
+             read_mask))
+         return true;
+   }
+   return (render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           render->depth_att.iview &&
+           hk_input_attachment_may_read(
+              ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
+              read_mask)) ||
+          (render->stencil_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           render->stencil_att.iview &&
+           hk_input_attachment_may_read(
+              ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
+              read_mask));
+}
+
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
  * its zs_self_dep twin while the loop includes depth or stencil, as a
  * pipeline created with the depth/stencil feedback-loop flag would. */
@@ -26489,10 +26526,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * render pass on the assumption that subsequent input-attachment reads will
     * consume on-chip tile memory. If a draw's fragment shader reads input
     * attachments via the DRAM texture path instead, split the pass now before
-    * any draw records are emitted so its texture fetch sees the flushed writes. */
-   if (unlikely(gfx->render.kept_local_read_barrier) && !cmd->in_meta) {
+    * any draw records are emitted so its texture fetch sees the flushed writes.
+    * The same goes for what the pass cleared at its start, without a barrier. */
+   const struct hk_api_shader *input_fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta) {
       struct hk_shader *fs = hk_bound_fs(cmd);
-      if (fs && fs->info.fs.has_input_attachments) {
+      const bool reads_tile_clear = fs && hk_fs_reads_tile_clear(cmd, cs, fs);
+      if (fs && (gfx->render.kept_local_read_barrier || reads_tile_clear)) {
          bool on_chip = false;
          bool lr_enabled = false;
          if (fs->local_read_nir) {
@@ -26523,8 +26565,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             }
          }
          if (hk_barrier_local_read_draw_needs_split(
-                gfx->render.kept_local_read_barrier, cmd->in_meta,
-                fs->info.fs.has_input_attachments, on_chip)) {
+                gfx->render.kept_local_read_barrier, reads_tile_clear,
+                cmd->in_meta, fs->info.fs.has_input_attachments, on_chip)) {
             perf_debug(cmd, "Splitting pass for DRAM input-attachment read (lr_nir=%u lr_en=%u)",
                        fs->local_read_nir != NULL, lr_enabled);
             hk_end_graphics_for_draw(cmd, batch);
@@ -31522,7 +31564,8 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
        ((fs->local_read_nir &&
          gfx->fast_link_fs.desc_gen != desc->generation) ||
         hk_barrier_local_read_draw_needs_split(
-           gfx->render.kept_local_read_barrier, cmd->in_meta,
+           gfx->render.kept_local_read_barrier,
+           hk_fs_reads_tile_clear(cmd, cmd->current_cs.gfx, fs), cmd->in_meta,
            fs->info.fs.has_input_attachments,
            gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)))
       return false;
