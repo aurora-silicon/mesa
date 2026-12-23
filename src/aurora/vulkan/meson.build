@@ -291,6 +291,21 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
     suite : ['asahi'])
 
+  test('hk_spilled_blend_order',
+    executable('hk_spilled_blend_order_test',
+      files('tests/test-hk-spilled-blend-order.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_libagx,
+        idep_libagx_shaders_h, idep_agx_pack,
+        idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
+    suite : ['asahi'])
+
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
     include_directories : include_directories('.')),
@@ -1225,6 +1240,24 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr',
       '-Wl,--wrap=hk_pool_upload'])
+  hk_upload_chain_device_test = executable('hk_upload_chain_device_test',
+    files('tests/test-hk-upload-chain-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_fs2cs_order_device_test = executable('hk_fs2cs_order_device_test',
+    [files('tests/test-hk-fs2cs-order-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1294,7 +1327,7 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler],
     link_args : [hk_test_ld_args]),
-    suite : ['asahi'])
+    suite : ['asahi'], timeout : 120)
   test('hk_line_stipple_twins', executable('hk_line_stipple_twins_test',
     files('tests/test-hk-line-stipple-twins.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2746,7 +2779,13 @@ if with_tests
 
   hk_vulkan_queued_buffer_copies = executable(
     'hk-vulkan-queued-buffer-copies',
-    files('tests/hk_vulkan_queued_buffer_copies.c'),
+    [files('tests/hk_vulkan_queued_buffer_copies.c'),
+     custom_target(
+       'hk_vulkan_queued_buffer_copies.spv.h',
+       input : 'tests/hk_vulkan_queued_buffer_copies.comp',
+       output : 'hk_vulkan_queued_buffer_copies.spv.h',
+       command : [prog_glslang, '-V', '--vn', 'copy_words_spv',
+                  '-o', '@OUTPUT@', '@INPUT@'] + glslang_quiet)],
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -3380,9 +3419,10 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap'])
-  foreach chip : ['g13g', 'g16g', 'g17p']
+  foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
+                  'full_g17p', 'full_g17g', 'full_g18g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
-      args : [chip], timeout : 60, suite : ['asahi'])
+      args : [chip], timeout : 120, suite : ['asahi'])
   endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),

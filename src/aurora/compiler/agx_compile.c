@@ -66,7 +66,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"spill",     AGX_DBG_SPILL,     "Spill (almost) everything"},
    {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
    {"refuse",    AGX_DBG_REFUSE,    "Name refused instructions, without dumping shaders"},
-   {"nocmatk",   AGX_DBG_NOCMATK,   "Keep K in order in 16x16 cooperative matrix A and B operands"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -16362,10 +16361,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
-   /* Reassociation for the FP32 pipe of M5. Not for positions, which must not
-    * differ between the shaders that compute them. */
-   const bool m5_compute_math = m5 && !g18_scans && !graphics_kernel &&
-                                nir->info.stage == MESA_SHADER_COMPUTE;
+   /* Reassociation for the FP32 pipe of AGX3B and M5. Not for positions, which
+    * must not differ between the shaders that compute them. */
+   const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
+                                  !graphics_kernel &&
+                                  nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_compute_math = m5 && agx3_compute_math;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16776,7 +16777,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (m5 && !agx3b && !fast_compile) {
+   if ((agx3b || m5) && !fast_compile) {
       bool folded = false;
       NIR_PASS(folded, nir, agx_nir_opt_shared_tile_bounds);
       if (folded) {
@@ -16973,7 +16974,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       pre_fuse_dirty = false;
 
    /* The scale has collected its constant factors now. */
-   if (m5_compute_math) {
+   if (agx3_compute_math) {
       bool centers = false;
       NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
       if (centers) {
@@ -17365,7 +17366,7 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   if (m5_compute_math && !nir->info.internal) {
+   if (agx3_compute_math && !nir->info.internal) {
       bool fused = false;
       NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
       NIR_PASS(fused, nir, agx_nir_share_linear_sums);
@@ -22762,6 +22763,57 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
    slot->key = *ctx->key;
 }
 
+/* On AGX3 an interlock belongs to the pixel transaction, which
+ * agx3_pack_binary.c opens once, at the first colour wait, and closes at the
+ * end of the program. Inside control flow, that wait would leave out the
+ * fragments that take another path: SPIR-V may begin the interlock in each arm
+ * of an if, and agx_fast_link() relies on every path having opened the
+ * transaction. Begin the interlock ahead of the outermost if or loop around
+ * the first colour wait instead, which only lengthens the critical section.
+ * agx_wait_pixel_mask() then finds the classes held at every later wait.
+ */
+static void
+agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
+{
+   nir_block *first = NULL;
+   bool interlock = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_begin_invocation_interlock:
+            interlock = true;
+            break;
+         case nir_intrinsic_load_local_pixel_agx:
+         case nir_intrinsic_store_local_pixel_agx:
+         case nir_intrinsic_load_sample_groups_agx:
+            break;
+         default:
+            continue;
+         }
+
+         if (!first)
+            first = block;
+      }
+   }
+
+   if (!interlock)
+      return;
+
+   nir_cf_node *node = &first->cf_node;
+   while (node->parent->type != nir_cf_node_function)
+      node = node->parent;
+
+   if (node->type == nir_cf_node_block)
+      return;
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(node));
+   nir_begin_invocation_interlock(&b);
+}
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -22921,6 +22973,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* AGX3 uniform control-flow hints need divergence metadata for this final
     * IR. AGX2 keeps upstream's conservative hints. */
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         agx_nir_begin_interlock_uniformly(impl);
+
       nir_divergence_analysis(nir);
       nir_metadata_require(impl,
                            nir_metadata_dominance | nir_metadata_block_index);
@@ -23438,7 +23493,8 @@ after_schedule:
    }
 
    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
        !agx_is_g18g(&ctx->key->dev)) {
       unsigned folded = agx3_fold_bounded_stride(ctx);
       if (attempt)
@@ -33277,31 +33333,29 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       agx_nir_join_volume_writes(nir)) {
+       agx3_native_compute && agx_nir_join_volume_writes(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_unswitch_wrapped_coords(nir)) {
+       agx3_native_compute && !key->is_helper &&
+       agx_nir_unswitch_wrapped_coords(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_pipeline_link_reads(nir)) {
+       agx3_native_compute && !key->is_helper &&
+       agx_nir_pipeline_link_reads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_fold_coord_mode(nir)) {
+       agx3_native_compute && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }

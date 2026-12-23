@@ -893,6 +893,20 @@ hk_cdm_flush_has_memory_scope(const struct hk_device *dev, bool memory)
    return memory && hk_cdm_memory_scope_form(dev);
 }
 
+/* Whether a strong flush of `cs` needs memory scope that its caller did not
+ * ask for. Any strong flush also takes the place of the one that an earlier
+ * dependency left to a later launch (pending_xfer_visibility_flush,
+ * pending_att_flush) and clears that state, so it needs the scope which that
+ * launch would have given it (hk_agx3_prepare_cdm_launch()). A dependency
+ * between one-address transfers knows its scope since it was recorded. */
+static bool
+hk_cdm_deferred_memory_scope(const struct hk_cs *cs)
+{
+   return cs->pending_xfer_one_address ||
+          ((cs->pending_xfer_visibility_flush || cs->pending_att_flush) &&
+           hk_cmd_alias_scope(cs->cmd));
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)
@@ -902,7 +916,7 @@ hk_cdm_visibility_flush_needed(const struct hk_device *dev,
    if (cs->current != cs->strong_flush_end)
       return true;
    return hk_cdm_flush_has_memory_scope(
-             dev, memory || cs->pending_xfer_one_address) &&
+             dev, memory || hk_cdm_deferred_memory_scope(cs)) &&
           cs->current != cs->memory_flush_end;
 }
 
@@ -928,6 +942,17 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
    return agx3_cdm_barrier_pack(&info, packed);
 }
 
+/* A strong flush orders everything after it behind the full-screen passes
+ * before it. */
+static void
+hk_cdm_forget_fs2cs_passes(struct hk_cs *cs)
+{
+   cs->fs2cs_dirty_att_bloom = 0;
+   cs->fs2cs_reads.bloom = 0;
+   cs->fs2cs_reads.count = 0;
+   cs->pending_att_read_order = false;
+}
+
 static void
 hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)
@@ -942,7 +967,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
          cs->app_dispatch_end = NULL;
-         cs->fs2cs_dirty_att_bloom = 0;
+         hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -976,7 +1001,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
             cs->app_dispatch_end = NULL;
-            cs->fs2cs_dirty_att_bloom = 0;
+            hk_cdm_forget_fs2cs_passes(cs);
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -996,10 +1021,9 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
    case AGX_CS_GENERATION_G15:
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300: {
-      /* A plain flush clears the deferred one-address transfer state below,
-       * so give it memory scope whenever a one-address barrier was waiting
-       * for one (e.g. vkCmdResetQueryPool between copies on G16/G17P). */
-      memory |= cs->pending_xfer_one_address;
+      /* For example the driver's own flush in vkCmdResetQueryPool(), which is
+       * plain on G16G and G17P, behind a copy-to-shader barrier. */
+      memory |= hk_cdm_deferred_memory_scope(cs);
       const bool memory_scope = hk_cdm_flush_has_memory_scope(dev, memory);
 
       /* A strong flush already ends the stream: every launch has one in its
@@ -1018,6 +1042,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_chain = false;
+         cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
@@ -1063,12 +1089,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_chain = false;
+         cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
-         cs->fs2cs_dirty_att_bloom = 0;
+         hk_cdm_forget_fs2cs_passes(cs);
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1091,12 +1119,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
       cs->pending_att_flush = false;
       cs->unflushed_cut = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      cs->fs2cs_dirty_att_bloom = 0;
+      hk_cdm_forget_fs2cs_passes(cs);
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs) {
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1126,7 +1156,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
 static void
 hk_cdm_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 {
+   const bool deferred =
+      cs->pending_xfer_visibility_flush || cs->pending_att_flush;
+
    hk_cdm_flush_impl(dev, cs, memory, false);
+
+   /* The dependencies it took over recorded no patch site of their own. This
+    * is none if the flush has memory scope. */
+   if (deferred)
+      hk_cdm_note_alias_site(cs->cmd, cs);
 }
 
 void
@@ -1242,6 +1280,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_robust_index_flush = false;
    cs->pending_indirect_vdm_flush = false;
    cs->pending_xfer_requires_global_store = false;
+   cs->pending_xfer_chain = false;
+   cs->pending_xfer_reaches = 0;
    cs->pending_xfer_one_address = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
@@ -1327,12 +1367,18 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
  * Where full-screen passes run as dispatches of the open stream, an
  * application that writes one attachment after another (mip levels, layers,
  * unrelated targets) with a global barrier from color attachment output to
- * color attachment output between them would drain the GPU after each. Such a
- * dependency has attachment accesses in both scopes, so only attachment
- * accesses to the same memory are ordered by it, and every later command that
- * can make one is checked or flushes:
+ * color attachment output between them would drain the GPU after each. Its
+ * second scope holds attachment accesses alone. Its first scope holds the
+ * attachment accesses of earlier passes and, because a source stage stands for
+ * the stages before it too, the execution of their vertex and fragment
+ * shaders. So it orders a later attachment access after earlier attachment
+ * accesses to the same memory and after earlier shader reads of it, and every
+ * later command that can make one is checked or flushes:
  *  - a pass joining this stream compares the exact memory of its attachments
- *    with every earlier pass of the stream (hk_fs2cs_order_in_stream());
+ *    with every earlier pass of the stream, and the images with those that
+ *    the shaders of these passes may read, unless their layout tells that a
+ *    transition came in between (hk_fs2cs_order_in_stream()). The shaders of
+ *    such a pass write no memory (hk_fs2cs_fs_eligible());
  *  - any other launch that can touch an attachment flushes first
  *    (hk_agx3_prepare_cdm_dispatch_ex());
  *  - a render waits for the whole stream, which ends in a strong flush;
@@ -1390,6 +1436,11 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !open_cs->imm_writes.size &&
           hk_sync_dependency_is_disjoint_att_only(cmd, dep,
                                                   open_cs->fs2cs_dirty_att_bloom)) {
+         /* No pass of the stream wrote the images it names, but it orders
+          * the shader reads of these passes before any later attachment
+          * write, whatever the image. hk_fs2cs_order_in_stream() decides. */
+         if (open_cs->fs2cs_reads.bloom)
+            open_cs->pending_att_read_order = true;
          open_cs->app_dispatch_end = NULL;
          return false;
       }
@@ -2853,7 +2904,7 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool pure_ssbo_xfer_can_skip =
-      cs->pending_xfer_requires_global_store &&
+      cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta &&
       !needs_flush && !writes_images &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -2883,6 +2934,8 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_indirect_arg_flush = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
    }
    /* A transfer launch enters prepare() after hk_cmd_buffer_get_cs_general()
@@ -3302,6 +3355,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
       if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;

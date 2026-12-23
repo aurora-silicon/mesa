@@ -67,6 +67,7 @@
 
 #include "vk_command_buffer.h"
 
+#include <math.h>
 #include <stdio.h>
 
 /* Largest per-thread scratch frame of a kernel that may overlap the
@@ -1270,6 +1271,10 @@ struct hk_attachment {
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
    VkImageLayout layout;
+   /* The pass begins with a transition to this layout that no image barrier
+    * names (VkRenderingAttachmentInitialLayoutInfoMESA). The common render
+    * pass code does that for an attachment it clears. */
+   bool initial_transition;
 
    VkResolveModeFlagBits resolve_mode;
    struct hk_image_view *resolve_iview;
@@ -2851,6 +2856,30 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
+/* How far a dependency chain has got: groups of pipeline stages, the graphics
+ * ones in the order they run. Compute and transfer have the values that
+ * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
+enum hk_chain_stages {
+   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
+   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
+   HK_CHAIN_XFER = HK_SYNC_XFER,
+   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
+   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
+};
+
+/* The images that the full-screen passes run as dispatches of a compute stream
+ * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
+ * count: nothing else is compared with this. */
+struct hk_fs2cs_reads {
+   /* hk_sync_image_bloom() of their planes, or UINT64_MAX if a pass reads
+    * through descriptors whose images are not known. */
+   uint64_t bloom;
+   /* The images themselves, compared and never dereferenced. More than fit
+    * leave count above the size of the array, and only the bloom holds. */
+   const struct vk_image *images[16];
+   uint8_t count;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -2956,6 +2985,17 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: a dependency chain that starts at the transfers waiting for
+    * pending_xfer_visibility_flush reached a later transfer that no dispatch
+    * could have skipped the flush behind, or let compute work read memory other
+    * than through shader loads (descriptor buffers, MEMORY_READ). No app
+    * compute dispatch may skip the flush, whatever
+    * pending_xfer_requires_global_store allows. */
+   bool pending_xfer_chain;
+   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+    * Only a barrier that starts from one of them continues a chain
+    * (hk_dependency_chain_links()). */
+   uint16_t pending_xfer_reaches;
    /* AGX3 CDM: set alongside pending_xfer_requires_global_store when the
     * barrier was recorded while memory may have a second GPU address
     * (hk_cmd_alias_scope()). Its writes are then visible only at the address
@@ -2964,12 +3004,18 @@ struct hk_cs {
    bool pending_xfer_one_address;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
-    * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
-    * memory can depend on it: a pass that joins the stream compares its
-    * attachments with those of the earlier ones (hk_fs2cs_order_in_stream()).
+    * (hk_cdm_defer_att_barrier()). Only a later write of attachment memory
+    * that an earlier pass wrote, or read in its shaders, can depend on it: a
+    * pass that joins the stream compares its attachments with those of the
+    * earlier ones and with fs2cs_reads (hk_fs2cs_order_in_stream()).
     * Anything else in the stream, the next dependency of another kind and the
     * end of the stream take the strong flush. Cleared on any strong flush. */
    bool pending_att_flush;
+   /* AGX2 CDM: an attachment dependency on images no pass of this stream wrote
+    * was recorded after passes that read images, and emitted no record
+    * (hk_cdm_record_pipeline_barrier()). A later pass that writes one of the
+    * images in fs2cs_reads depends on it. Cleared on any strong flush. */
+   bool pending_att_read_order;
    /* AGX3 CDM: later work waits for this stream through a dependency that did
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
@@ -3044,6 +3090,8 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* What those dispatches read since then. */
+   struct hk_fs2cs_reads fs2cs_reads;
 
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
@@ -4398,6 +4446,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
@@ -4425,10 +4475,15 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
+
+   /* What b's passes read is not merged. */
+   a->fs2cs_reads.bloom = UINT64_MAX;
 
    a->alias_sites += b->alias_sites;
    a->sparse_sites += b->sparse_sites;
@@ -9702,4 +9757,26 @@ static inline bool
 hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
+}
+
+/* The rows or columns of a framebuffer that a viewport covers, from *min to
+ * *max - 1. A flipped viewport has a negative @size.
+ *
+ * The hardware rounds window coordinates to 1/256 pixel, and halves up. Do the
+ * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
+ * and the row above must stay hidden, as stippled lines do not count it
+ * (libagx_line_stipple_visible_col()).
+ */
+static inline void
+hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
+                        unsigned *max)
+{
+   const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
+   const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
+
+   /* Clamp before the conversion to unsigned, so that negative edges become
+    * zero instead of wrapping to huge coordinates.
+    */
+   *min = CLAMP(MIN2(a, b), 0.0f, (float)limit);
+   *max = CLAMP(MAX2(a, b), 0.0f, (float)limit);
 }
