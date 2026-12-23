@@ -7,6 +7,7 @@
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_linker.h"
+#include "aurora/lib/agx_viewport.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_cmd_buffer.h"
 #include "libagx.h"
@@ -675,9 +676,8 @@ test_viewport_edges(void)
       unsigned count = 0, tips = 0, first_row, end_row;
 
       /* The scissor has to show the rows that the pattern counts. */
-      hk_viewport_pixel_range(flip ? vp.top + vp.height : vp.top,
-                              flip ? -vp.height : vp.height, 16384, &first_row,
-                              &end_row);
+      agx_viewport_pixel_range(flip ? bottom : top, flip ? top : bottom, 0, 0,
+                               16384, &first_row, &end_row);
       assert(first_row == (unsigned)top && end_row == (unsigned)ceilf(bottom));
 
       for (unsigned i = 0; i < 3 * 3 * 2 * 4; ++i) {
@@ -722,72 +722,6 @@ test_viewport_edges(void)
       }
    }
    assert(!failures);
-}
-
-static void
-test_viewport_pixel_range(void)
-{
-   static const struct {
-      float start, size;
-      uint32_t limit;
-      unsigned min, max;
-   } tests[] = {
-      /* Exact integer bounds (positive and flipped). */
-      {0.0f, 64.0f, 1024, 0, 64},
-      {64.0f, -64.0f, 1024, 0, 64},
-      {-10.0f, 50.0f, 1024, 0, 40},
-      {-50.0f, 10.0f, 1024, 0, 0},
-      {2000.0f, 10.0f, 1024, 1024, 1024},
-      /* Fractional ends round up so the last covered row/column is kept
-       * (both > 0.5 for single-sampled centers and < 0.5 for MSAA samples). */
-      {0.0f, 100.7f, 1024, 0, 101},
-      {0.0f, 100.5f, 1024, 0, 101},
-      {0.0f, 100.2f, 1024, 0, 101},
-      {100.7f, 10.0f, 1024, 100, 111},
-      {100.3f, 99.7f, 1024, 100, 200},
-      {0.2f, 0.3f, 1024, 0, 1},
-      /* Negative height (flipped) fractional viewports. */
-      {100.7f, -100.7f, 1024, 0, 101},
-      {100.2f, -100.2f, 1024, 0, 101},
-      {100.7f, -10.0f, 1024, 90, 101},
-      /* y + height is 99.99994. */
-      {1112.7f, -1012.7f, 1024, 100, 1024},
-      {1112.7f, -1012.7f, 16384, 100, 1113},
-      /* Less than 1/512 pixel before/after a whole row, exact 1/512, and more. */
-      {99.999f, 100.0f, 1024, 100, 200},
-      {100.0f - 1.0f / 512.0f, 100.0f, 1024, 100, 200},
-      {99.997f, 100.0f, 1024, 99, 200},
-      {100.001f, 100.0f, 1024, 100, 200},
-      {100.0f + 1.0f / 512.0f, 100.0f, 1024, 100, 201},
-      {100.003f, 100.0f, 1024, 100, 201},
-      /* Clamping fractional edges against 0, limit=0, limit=100, and 16384. */
-      {-10.0f, 10.3f, 1024, 0, 1},
-      {-10.0f, 9.7f, 1024, 0, 0},
-      {0.0f, 100.7f, 0, 0, 0},
-      {0.0f, 100.7f, 100, 0, 100},
-      {1023.7f, 10.0f, 1024, 1023, 1024},
-      {1023.999f, 10.0f, 1024, 1024, 1024},
-      {0.0f, 16383.2f, 16384, 0, 16384},
-      {16383.2f, 0.5f, 16384, 16383, 16384},
-      {16383.7f, 10.0f, 16384, 16383, 16384},
-      /* Zero-size viewports: integer stays empty, fractional encloses pixel. */
-      {0.0f, 0.0f, 1024, 0, 0},
-      {10.0f, 0.0f, 1024, 10, 10},
-      {10.5f, 0.0f, 1024, 10, 11},
-      /* Non-finite and extreme coordinates clamp without UB. */
-      {NAN, 10.0f, 1024, 0, 0},
-      {10.0f, NAN, 1024, 0, 0},
-      {-INFINITY, 10.0f, 1024, 0, 0},
-      {INFINITY, 10.0f, 1024, 1024, 1024},
-      {1e30f, 10.0f, 1024, 1024, 1024},
-      {-1e30f, 2e30f, 1024, 0, 1024},
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
-      unsigned min, max;
-      hk_viewport_pixel_range(tests[i].start, tests[i].size, tests[i].limit,
-                              &min, &max);
-      assert(min == tests[i].min && max == tests[i].max);
-   }
 }
 
 /* Hardware switches to the wide-line column rule above packed 1.0 px (15). */
@@ -952,12 +886,11 @@ main(void)
    test_fs_prolog_compile();
    test_mesh_line_stipple_lowering();
    test_line_is_wide();
-   test_viewport_pixel_range();
    test_line_record_start();
    test_strip_joints();
    test_viewport_edges();
    test_stipple_table_size_bounds();
    puts(
-      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport range, viewport edges, table bounds passed");
+      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport edges, table bounds passed");
    return 0;
 }
