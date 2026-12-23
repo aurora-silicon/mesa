@@ -579,9 +579,10 @@ build_wide_tes(unsigned nr_vec4, unsigned tail_comps, unsigned clip_dists)
                     BITFIELD_MASK(tail_comps));
    }
    if (clip_dists) {
-      nir_variable *cd = nir_create_variable_with_location(
-         b.shader, nir_var_shader_out, VARYING_SLOT_CLIP_DIST0,
-         glsl_array_type(glsl_float_type(), clip_dists, 0));
+      nir_variable *cd = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_float_type(), clip_dists, 0), "clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
       cd->data.compact = true;
       b.shader->info.clip_distance_array_size = clip_dists;
       for (unsigned i = 0; i < clip_dists; ++i) {
@@ -614,9 +615,10 @@ build_wide_fs(unsigned nr_vec4, unsigned tail_comps, unsigned clip_dists)
       sum = nir_fadd(&b, sum, nir_replicate(&b, nir_channel(&b, t, 0), 4));
    }
    if (clip_dists) {
-      nir_variable *cd = nir_create_variable_with_location(
-         b.shader, nir_var_shader_in, VARYING_SLOT_CLIP_DIST0,
-         glsl_array_type(glsl_float_type(), clip_dists, 0));
+      nir_variable *cd = nir_variable_create(
+         b.shader, nir_var_shader_in,
+         glsl_array_type(glsl_float_type(), clip_dists, 0), "clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
       cd->data.compact = true;
       b.shader->info.clip_distance_array_size = clip_dists;
       for (unsigned i = 0; i < clip_dists; ++i) {
