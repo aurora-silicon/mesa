@@ -4221,6 +4221,49 @@ hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
           hk_render_has_active_depth(render);
 }
 
+/* The aspects of the attachments that the pass cleared at its start and that a
+ * draw may read as input attachments. Load operations come before every access
+ * of the pass, so the application needs no barrier before such a read, and none
+ * tells the driver to store the clear. */
+static VkImageAspectFlags
+hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
+{
+   if (!fs->info.fs.has_input_attachments)
+      return 0;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_input_attachment_location_state *ial =
+      &cmd->vk.dynamic_graphics_state.ial;
+   const struct {
+      const struct hk_attachment *att;
+      uint8_t index;
+      VkImageAspectFlags aspect;
+   } zs[] = {
+      {&render->depth_att, ial->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT},
+      {&render->stencil_att, ial->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT},
+   };
+
+   const uint8_t reads = fs->local_read.ia_mask;
+
+   VkImageAspectFlags aspects = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          render->color_att[i].iview &&
+          hk_input_attachment_may_read(
+             ial->color_map[i] != MESA_VK_ATTACHMENT_UNUSED, ial->color_map[i],
+             reads))
+         aspects |= VK_IMAGE_ASPECT_COLOR_BIT;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
+      if (zs[i].att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          zs[i].att->iview &&
+          hk_input_attachment_may_read(zs[i].index != MESA_VK_ATTACHMENT_UNUSED,
+                                       zs[i].index, reads))
+         aspects |= zs[i].aspect;
+   }
+   return aspects;
+}
+
 static inline void
 hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
 {
@@ -4257,6 +4300,13 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
        dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS);
    if (stencil_reads || stencil_writes)
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   /* A draw that reads the clear as an input attachment gets it from memory. So
+    * the first stream has to store it, whatever splits the pass. */
+   struct hk_api_shader *fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely(fs && fs->variants[0].info.fs.has_input_attachments))
+      render->g17p_zls_touched |=
+         hk_fs_reads_clears(cmd, &fs->variants[0]) & ~VK_IMAGE_ASPECT_COLOR_BIT;
 
    if (depth_writes)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -12925,40 +12975,13 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
 }
 
 /* Whether a draw may read, as an input attachment, what the pass cleared at its
- * start and what no stream has stored yet. Load operations come before every
- * access of the pass, so the application needs no barrier before such a read,
- * and none tells the driver to store the clear. */
+ * start and what no stream has stored yet. Every split stores the attachments,
+ * and the next stream loads them. */
 static bool
 hk_fs_reads_tile_clear(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                        const struct hk_shader *fs)
 {
-   /* Every split stores all attachments, and the next stream loads them. */
-   if (!fs->info.fs.has_input_attachments || !cs || !cs->g17p_pass_begins)
-      return false;
-
-   const struct hk_rendering_state *render = &cmd->state.gfx.render;
-   const struct vk_input_attachment_location_state *ial =
-      &cmd->vk.dynamic_graphics_state.ial;
-   const uint8_t read_mask = fs->local_read.ia_mask;
-
-   for (uint32_t i = 0; i < render->color_att_count; ++i) {
-      if (render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          render->color_att[i].iview &&
-          hk_input_attachment_may_read(
-             ial->color_map[i] != MESA_VK_ATTACHMENT_UNUSED, ial->color_map[i],
-             read_mask))
-         return true;
-   }
-   return (render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           render->depth_att.iview &&
-           hk_input_attachment_may_read(
-              ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
-              read_mask)) ||
-          (render->stencil_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           render->stencil_att.iview &&
-           hk_input_attachment_may_read(
-              ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
-              read_mask));
+   return cs && cs->g17p_pass_begins && hk_fs_reads_clears(cmd, fs) != 0;
 }
 
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
