@@ -2951,6 +2951,10 @@ struct hk_fs2cs_reads {
    uint8_t count;
 };
 
+/* A whole render pass with at most this many primitives (g17p_primitive_bound
+ * of its stream) is taken not to overflow the tiler heap. */
+#define HK_G17P_NO_OVERFLOW_PRIMITIVES 256
+
 struct hk_cs {
    struct list_head node;
 
@@ -3434,7 +3438,9 @@ struct hk_cs {
    /* An upper bound of the primitives every draw recorded into this G17P
     * render stream submits (hk_draw_primitive_bound()), saturating at
     * UINT64_MAX, which also stands for "not bounded when recorded". Secondary
-    * command buffers replay into the primary's stream and add to it there. */
+    * command buffers replay into the primary's stream and add to it there.
+    * Cached draws stop adding to it once it is above
+    * HK_G17P_NO_OVERFLOW_PRIMITIVES: compare it with no larger number. */
    uint64_t g17p_primitive_bound;
 
    /* This stream begins (vkCmdBeginRendering without RESUMING) and ends
@@ -5547,10 +5553,6 @@ struct hk_cmd_buffer {
        * observe this recording before its submission completes. */
       bool uses_events;
 
-      /* Recording hk_CmdWaitEvents(): the event waits stay recorded for the
-       * pipeline barrier that carries its barriers. */
-      bool brl_legacy_event_wait;
-
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
@@ -5812,10 +5814,6 @@ struct hk_cmd_buffer {
 
    /* struct hk_event_cmd for the events it sets and resets (hk_event.c). */
    struct util_dynarray event_cmds;
-
-   /* How often the GPU waits in it for an event that the host may set after the
-    * submission. */
-   uint32_t host_waits;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
@@ -8617,9 +8615,8 @@ hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   bool shader_rq_compact)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
    if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
-       cs->gen1_native_rq_compact == rq_compact)
+       cs->gen1_native_rq_compact == shader_rq_compact)
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);
@@ -9905,11 +9902,6 @@ bool hk_ensure_occlusion_query_for_draw(struct hk_cmd_buffer *cmd);
  * stream; the latter preserves query-availability ordering. */
 void hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                             uint64_t address, uint64_t size, uint32_t value);
-
-/* Poll a naturally aligned 32-bit device address from a native G17P compute
- * stream until it reaches value. */
-void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                            uint32_t value);
 
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);

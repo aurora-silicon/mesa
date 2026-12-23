@@ -2975,7 +2975,11 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          /* The EOT resolve averages the samples of a tile. Only AVERAGE may
           * use it: SAMPLE_ZERO (every integer resolve, Vulkan 1.4 table
           * "resolve modes") averaged produces values that are neither
-          * sample, so it resolves from the stored samples after the pass. */
+          * sample, so it resolves from the stored samples after the pass.
+          * Nor is it built to store the samples of another attachment, which
+          * may also come from an earlier pass that this one continues. */
+         shader_resolve |= !render->color_att[rt].resolve_iview &&
+                           key->op[rt] == AGX_EOT_STORE;
          shader_resolve |= render->color_att[rt].resolve_iview &&
             (hk_agx3_format_needs_shader_resolve(key->tib.logical_format[rt]) ||
              info->pColorAttachments[rt].storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
@@ -29078,13 +29082,14 @@ fail_ppp_rollback:
 #define HK_AGX3_FAST_DRAW_INDEXED_MAX_B 48
 
 /* Shared by the single and the multi-draw emitters. Always inlined: a second
- * caller must not cost vkCmdDraw() a function call per draw. */
+ * caller must not cost vkCmdDraw() a function call per draw. Counts until the
+ * bound is above every number that it is compared with. */
 static ALWAYS_INLINE void
 hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
                                          struct hk_cs *cs, uint32_t count0,
                                          uint32_t count1)
 {
-   if (unlikely(cs->g17p_primitive_bound <= 4)) {
+   if (unlikely(cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES)) {
       struct agx_draw tmp = {.b = agx_3d(count0, count1, 1)};
       const uint64_t bound = hk_draw_primitive_bound(cmd, &tmp);
       cs->g17p_primitive_bound =

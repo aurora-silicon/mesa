@@ -2427,6 +2427,74 @@ test_g17p_tiling_order(void)
      hk_drm_g17p_tiling_ordered(40, 1, 41, 35, false, &c) && c == 35);
    T("render after staged render keeps prefix when vertex > staged vertex",
      !hk_drm_g17p_tiling_ordered(40, 1, 41, 36, false, &c) && c == 41);
+
+   /* A render staged for its narrower compute prefix: its tiling names no
+    * render under the condition that gives an unstaged one
+    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, and keeps its prefix otherwise. */
+   uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+   uint64_t prior = 35;
+   c = 35;
+   T("staged render drops a covered tiling prefix",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+   barrier = 1;
+   prior = 0;
+   c = 41;
+   T("staged render drops a covered prefix of its own submission",
+     hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 41);
+   barrier = 0;
+   prior = 0;
+   c = 40;
+   T("staged render drops a covered prefix of earlier submissions",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 40, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 40);
+   barrier = 1;
+   prior = 7;
+   c = 40;
+   T("staged render keeps an uncovered tiling prefix and raises the cover",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == 1 && prior == 7 && c == 41);
+   barrier = DRM_ASAHI_BARRIER_NONE;
+   prior = 35;
+   c = 35;
+   T("staged render without the latest earlier render keeps its prefix",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 35 && c == 35);
+   prior = 0;
+   T("staged render that names no render stays as it is",
+     !hk_drm_g17p_tiling_drop_covered(40, 1, 41, 0, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+
+   /* Staging for the tiling render prefix alone. */
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   T("a narrower tiling render prefix is staged",
+     hk_drm_g17p_stage_render_prefix(v2, true, 41, 40));
+   T("an unsplit or equal tiling render prefix is not staged",
+     !hk_drm_g17p_stage_render_prefix(v2, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2, true, 41, 41));
+   T("no staged render without the feature",
+     !hk_drm_g17p_stage_render_prefix(0, true, 41, 40));
+   T("no staged render where only fragment barriers let tiling overlap",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired, true, 41, 40));
+
+   /* A chain of passes, each of whose fragment halves needs the previous pass
+    * and vertex halves the one before that. Where staging does not help, every
+    * other pass takes the flag; all staged, none would. */
+   unsigned flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n)
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &c);
+   T("every other pass of a chain takes fragment barriers", flagged == 4);
+   flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n) {
+      uint64_t next = c;
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &next);
+      hk_drm_g17p_tiling_cover_staged(n - 1, &c);
+   }
+   T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary
@@ -3624,10 +3692,7 @@ test_discard_transition(void)
    T("an acquire with USE_ALL_STAGES keeps them",
      src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE);
 
-   /* Event waits. G17P polls the event: the transition follows the poll,
-    * also when its barriers come in a later dependency (the legacy
-    * vkCmdWaitEvents route) whose first scope names only the host, which
-    * set the event before submitting the wait. */
+   /* Event waits. */
    const VkImageMemoryBarrier2 from_host = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -3640,23 +3705,7 @@ test_discard_transition(void)
       .imageMemoryBarrierCount = 1,
       .pImageMemoryBarriers = &from_host,
    };
-   cmd = timestamp_cmd(AGX_CHIP_G17P, true);
-   cmd->sync.kind_override = HK_SYNC_ALL;
-   struct hk_cs *poll = add(cmd, true);
-   cmd->sync.kind_override = 0;
-   poll->stats.cmds = 1;
-   hk_sync_after_stream(cmd, poll, 0);
-   brl_sync_event_poll(cmd, poll);
-   clear = transition(cmd, &host_dep, &from_host, false, false);
-   T("event wait: the clear follows the poll",
-     clear->sync.dep[HK_SYNC_CDM].cut == poll);
-   brl_sync_event_done(cmd);
-   T("the event wait ends", !cmd->sync.brl_event_poll);
-   dispatch = add(cmd, true);
-   T("event wait: the second scope follows the clear",
-     dispatch->sync.dep[HK_SYNC_CDM].cut == clear);
-
-   /* Without a poll, a wait on an event the host set before submitting the
+   /* A wait on an event the host set before submitting the
     * command buffer (VUID-vkSetEvent-event-09543) needs no GPU wait for the
     * host: unrelated earlier fragment work does not hold up the clear or the
     * compute work that consumes the image. */
