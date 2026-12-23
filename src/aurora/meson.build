@@ -320,8 +320,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Records the passes of the program that checks on a Mac what survives if the
-  # hardware splits a pass.
-  foreach chip : ['g13g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s', 'g18g']
+  # hardware splits a pass. The shim's G18G takes no submissions.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
     test(
       'hk-' + chip + '-hardware-split',
       prog_python,
