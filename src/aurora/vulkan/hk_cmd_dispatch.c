@@ -2639,6 +2639,14 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
+      if (unlikely(entries[k].lazy_twin_site)) {
+         /* Either form starts with the launch. A twin replaces its program. */
+         struct hk_lazy_twin_site *site = util_dynarray_element(
+            &cmd->lazy_twin_sites, struct hk_lazy_twin_site,
+            entries[k].lazy_twin_site - 1);
+         assert(site->cs == cs && !site->record);
+         site->record = sink.data;
+      }
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       if (!elide_barrier)
          cs->weak_barrier_end = cs->current;
@@ -2686,7 +2694,7 @@ hk_g17p_append_indirect_helper(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
-void
+struct hk_g17p_pending_indirect *
 hk_g17p_queue_indirect(struct hk_cs *cs,
                        const struct agx3_compute_program *launch,
                        uint64_t geometry_va, bool can_overlap)
@@ -2697,6 +2705,8 @@ hk_g17p_queue_indirect(struct hk_cs *cs,
       .can_overlap = can_overlap,
    };
    util_dynarray_append(&cs->pending_indirect, entry);
+   return util_dynarray_top_ptr(&cs->pending_indirect,
+                                struct hk_g17p_pending_indirect);
 }
 
 static bool
@@ -4875,6 +4885,47 @@ hk_gen1_trace_rays_indirect_setup_info_valid(
           info->agx3_tps_size == 0 && info->printf_uniform == 0;
 }
 
+/* The patch site of an indirect launch of the bound shader, which has a lazy
+ * twin and late-bound descriptors. `record` is NULL for a launch that is about
+ * to join cs->pending_indirect. */
+static struct hk_lazy_twin_site
+hk_g17p_indirect_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                void *record, uint64_t root_ptr,
+                                uint64_t texture_pointers,
+                                struct agx_workgroup local_size,
+                                struct agx3_ioto_uniform_range rq_range)
+{
+   const struct hk_api_shader *api = cmd->state.cs.shader;
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
+      .ref = api->lazy_twin_ref,
+      .cs = cs,
+      .record = record,
+      .needs_border = api->border_source != NULL,
+      .needs_minmax = api->minmax_source != NULL,
+      .lod_bias_trigger_mask =
+         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
+      .needs_long_texel = api->long_texel_source != NULL,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .root_gpu = root_ptr,
+      .root_cpu = desc->uploaded_root.cpu,
+      .root_size = desc->uploaded_root_size,
+      .rq_range = rq_range,
+      .comp = {
+         .texture_pointers = texture_pointers,
+         .local_size = {local_size.x, local_size.y, local_size.z},
+         .g15_hal200_launch =
+            agx_dev_g15_spill_launch(&hk_cmd_buffer_device(cmd)->dev),
+      },
+   };
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, desc, api->minmax_set_mask);
+   return site;
+}
+
 void
 hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -5374,7 +5425,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_g17p_batches_indirect_mode(grid.mode, cmd->state.as_build_recording) &&
       hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
       (!cmd->in_meta || cmd->state.as_build_recording) && !internal_graphics &&
-      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER) && !late_lazy;
+      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
         util_dynarray_num_elements(&cs->pending_indirect,
@@ -5417,7 +5468,13 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               linked->b.agx3_spectpr_scratch_size) <=
             HK_M5_OVERLAP_MAX_SCRATCH_B &&
          agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
-      hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
+      struct hk_g17p_pending_indirect *entry =
+         hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
+      if (unlikely(late_lazy)) {
+         const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(
+            cmd, cs, NULL, root_ptr, texture_pointers, local_size, rq_range);
+         entry->lazy_twin_site = hk_cmd_buffer_add_lazy_twin_site(cmd, &site);
+      }
       cs->stats.cmds++;
       return;
    }
@@ -5442,32 +5499,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (unlikely(late_lazy)) {
-         struct hk_api_shader *api = cmd->state.cs.shader;
          assert(sink.length >= AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
-         struct hk_lazy_twin_site site = {
-            .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
-            .ref = api->lazy_twin_ref,
-            .cs = cs,
-            .record =
-               sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
-            .needs_border = api->border_source != NULL,
-            .needs_minmax = api->minmax_source != NULL,
-            .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .needs_long_texel = api->long_texel_source != NULL,
-            .min_lod_unemulated_mask =
-               api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
-            .root_gpu = root_ptr,
-            .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
-            .root_size = cmd->state.cs.descriptors.uploaded_root_size,
-            .rq_range = rq_range,
-            .comp = {
-               .texture_pointers = texture_pointers,
-               .local_size = {local_size.x, local_size.y, local_size.z},
-               .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
-            },
-         };
-         hk_cmd_lazy_twin_site_init_minmax(
-            cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
+         const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(
+            cmd, cs,
+            sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
+            root_ptr, texture_pointers, local_size, rq_range);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
       }
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
