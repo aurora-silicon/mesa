@@ -4224,13 +4224,13 @@ hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
 /* The aspects of the attachments that the pass cleared at its start and that a
  * draw may read as input attachments. Load operations come before every access
  * of the pass, so the application needs no barrier before such a read, and none
- * tells the driver to store the clear. */
+ * tells the driver to store the clear.
+ *
+ * read_mask: the input attachment indices that the shader reads, 0 if not
+ * known. */
 static VkImageAspectFlags
-hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
+hk_input_reads_clears(const struct hk_cmd_buffer *cmd, uint8_t read_mask)
 {
-   if (!fs->info.fs.has_input_attachments)
-      return 0;
-
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    const struct vk_input_attachment_location_state *ial =
       &cmd->vk.dynamic_graphics_state.ial;
@@ -4252,8 +4252,7 @@ hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
       if (zs[i].att->iview && zs[i].index < 8)
          mapped |= BITFIELD_BIT(zs[i].index);
    }
-   const uint8_t reads =
-      hk_input_attachment_known_reads(fs->local_read.ia_mask, mapped);
+   const uint8_t reads = hk_input_attachment_known_reads(read_mask, mapped);
 
    VkImageAspectFlags aspects = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -4272,6 +4271,14 @@ hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
          aspects |= zs[i].aspect;
    }
    return aspects;
+}
+
+static VkImageAspectFlags
+hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
+{
+   return fs->info.fs.has_input_attachments
+             ? hk_input_reads_clears(cmd, fs->local_read.ia_mask)
+             : 0;
 }
 
 static inline void
@@ -12992,6 +12999,24 @@ hk_fs_reads_tile_clear(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                        const struct hk_shader *fs)
 {
    return cs && cs->g17p_pass_begins && hk_fs_reads_clears(cmd, fs) != 0;
+}
+
+/* Whether hk_flush_gfx_state() may split the pass before the next draw because
+ * of the input attachments that its shader reads. The variant to draw with
+ * isn't selected yet. So this can't tell which ones it reads, nor whether it
+ * reads them from the tile. cs: the open stream, if there is one. */
+static bool
+hk_next_draw_may_split_for_input(const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *cs)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (likely(!fs || !fs->variants[0].info.fs.has_input_attachments) ||
+       cmd->in_meta)
+      return false;
+
+   return gfx->render.kept_local_read_barrier ||
+          (cs && cs->g17p_pass_begins && hk_input_reads_clears(cmd, 0) != 0);
 }
 
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
@@ -34087,6 +34112,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * reuse the same tail, and rejecting only on an actual dbias_is_int
     * representation mismatch with the open stream. */
    struct hk_cs *existing = cmd->current_cs.gfx;
+   if (hk_next_draw_may_split_for_input(cmd, existing))
+      return false;
    if (existing) {
       if (existing->has_sample_locations && !cmd->in_meta &&
           dyn->ms.rasterization_samples != 0 &&
