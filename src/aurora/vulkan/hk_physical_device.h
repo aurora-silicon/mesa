@@ -200,6 +200,9 @@ struct hk_physical_device {
 #define HK_LONG_TEXEL_SAMPLED (1u << 0)
 #define HK_LONG_TEXEL_STORAGE (1u << 1)
 #define HK_LONG_TEXEL_MASK    (HK_LONG_TEXEL_SAMPLED | HK_LONG_TEXEL_STORAGE)
+/* Never set here, only in hk_api_shader::long_texel_trigger_mask: one of the
+ * shader's accesses is an integer one. */
+#define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
 };
 

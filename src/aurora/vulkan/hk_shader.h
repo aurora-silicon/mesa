@@ -1041,7 +1041,9 @@ struct hk_api_shader {
 
    /* Bitmask of HK_LONG_TEXEL_* bits that trigger lazy promotion for this
     * shader (non-zero whenever long_texel_source != NULL or
-    * long_texel_lowered). Its twin has the fallback for every access. */
+    * long_texel_lowered). Its twin has the fallback for every access.
+    * HK_LONG_TEXEL_INTEGER triggers nothing. Without it, long_texel_source
+    * alone does not set late_desc_lazy_twin. */
    uint8_t long_texel_trigger_mask;
 
    /* In-memory only: set on a long-texel twin cloned from a shader whose

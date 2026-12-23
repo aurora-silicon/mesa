@@ -7,8 +7,9 @@
  * float samplerBuffer and imageBuffer accesses, typed float invariance, twin
  * promotion by the descriptor type of the long view, commutativity with
  * border/minLod/sparse_bda twins, late-descriptor (UPDATE_AFTER_BIND /
- * descriptor buffer) handling, binary serialize/deserialize promotion and
- * rejection, disable_lazy_long_texel, and AGX2 chip invariance.
+ * descriptor buffer) handling, which command buffers are patched for integer
+ * accesses only, binary serialize/deserialize promotion and rejection,
+ * disable_lazy_long_texel, and AGX2 chip invariance.
  *
  * With the argument "descriptors", instead describe real long views through
  * descriptor sets and descriptor buffers and check which shaders switch, in
@@ -121,6 +122,17 @@ static unsigned
 instrs(struct hk_api_shader *shader)
 {
    return hk_only_variant(shader)->b.info.stats.instrs;
+}
+
+/* For a shader with more than one variant. */
+static unsigned
+total_instrs(struct hk_api_shader *shader)
+{
+   unsigned total = 0;
+   hk_foreach_variant(shader, variant)
+      total += variant->b.info.stats.instrs;
+   CHECK(total > 0);
+   return total;
 }
 
 static unsigned
@@ -285,6 +297,41 @@ build_sampler_buffer_cs(enum glsl_base_type base_type, nir_alu_type dest_type,
    return b.shader;
 }
 
+/* A position fetched from a uniform texel buffer (binding 0). */
+static nir_shader *
+build_sampler_buffer_vs(enum glsl_base_type base_type, nir_alu_type dest_type,
+                        const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "%s", name);
+   b.shader->info.internal = false;
+
+   nir_variable *tex_var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, base_type), "tbuf");
+   tex_var->data.descriptor_set = 0;
+   tex_var->data.binding = 0;
+
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex_var);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   tex->op = nir_texop_txf;
+   tex->coord_components = 1;
+   tex->dest_type = dest_type;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_load_vertex_id(&b));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(
+      &b, pos,
+      base_type == GLSL_TYPE_FLOAT ? &tex->def : nir_u2f32(&b, &tex->def), 0xf);
+   return b.shader;
+}
+
 static nir_shader *
 build_image_buffer_cs(enum pipe_format format, enum glsl_base_type base_type,
                       nir_alu_type data_type, const char *name)
@@ -325,14 +372,15 @@ build_image_buffer_cs(enum pipe_format format, enum glsl_base_type base_type,
 }
 
 static nir_shader *
-build_combined_2d_and_tbuf_fs(void)
+build_combined_2d_and_typed_tbuf_fs(enum glsl_base_type base_type,
+                                    nir_alu_type dest_type)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "combined_2d_tbuf_fs");
    b.shader->info.internal = false;
 
    const struct glsl_type *buf_type =
-      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT);
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, base_type);
    nir_variable *tbuf_var =
       nir_variable_create(b.shader, nir_var_uniform, buf_type, "tbuf");
    tbuf_var->data.descriptor_set = 0;
@@ -355,7 +403,7 @@ build_combined_2d_and_tbuf_fs(void)
    txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
    txf->op = nir_texop_txf;
    txf->coord_components = 1;
-   txf->dest_type = nir_type_uint32;
+   txf->dest_type = dest_type;
    txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tbuf_deref->def);
    txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
                                      nir_f2u32(&b, nir_channel(&b, uv, 0)));
@@ -374,7 +422,9 @@ build_combined_2d_and_tbuf_fs(void)
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
 
-   nir_def *sum = nir_fadd(&b, &tex->def, nir_u2f32(&b, &txf->def));
+   nir_def *texel =
+      base_type == GLSL_TYPE_FLOAT ? &txf->def : nir_u2f32(&b, &txf->def);
+   nir_def *sum = nir_fadd(&b, &tex->def, texel);
    nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
                                            glsl_vec4_type(), "color");
    out->data.location = FRAG_RESULT_DATA0;
@@ -382,16 +432,21 @@ build_combined_2d_and_tbuf_fs(void)
    return b.shader;
 }
 
+static nir_shader *
+build_combined_2d_and_tbuf_fs(void)
+{
+   return build_combined_2d_and_typed_tbuf_fs(GLSL_TYPE_UINT, nir_type_uint32);
+}
+
 static struct hk_api_shader *
-compile_one(struct hk_device *dev, nir_shader *nir,
-            struct hk_descriptor_set_layout *layout)
+compile_before(struct hk_device *dev, nir_shader *nir,
+               struct hk_descriptor_set_layout *layout,
+               VkShaderStageFlags next_stage_mask)
 {
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
    struct vk_shader_compile_info info = {
       .stage = nir->info.stage,
-      .next_stage_mask = nir->info.stage == MESA_SHADER_VERTEX
-                            ? VK_SHADER_STAGE_FRAGMENT_BIT
-                            : 0,
+      .next_stage_mask = next_stage_mask,
       .nir = nir,
       .robustness = &dev->vk.robustness_state,
       .set_layout_count = layout ? 1 : 0,
@@ -402,6 +457,15 @@ compile_one(struct hk_device *dev, nir_shader *nir,
                                     NULL, &shader);
    CHECK(res == VK_SUCCESS && shader != NULL);
    return shader;
+}
+
+static struct hk_api_shader *
+compile_one(struct hk_device *dev, nir_shader *nir,
+            struct hk_descriptor_set_layout *layout)
+{
+   return compile_before(
+      dev, nir, layout,
+      nir->info.stage == MESA_SHADER_VERTEX ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
 }
 
 static void
@@ -906,9 +970,10 @@ check_chip_matrix(void)
 }
 
 /* A shader that fetches from a uniform texel buffer (binding 0) and stores the
- * result through a storage one (binding 1). */
+ * bits as integers through a storage one (binding 1). */
 static nir_shader *
-build_sampler_to_image_buffer_cs(const char *name)
+build_sampler_to_image_buffer_cs(enum glsl_base_type fetch_base_type,
+                                 nir_alu_type fetch_type, const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "%s", name);
@@ -919,7 +984,7 @@ build_sampler_to_image_buffer_cs(const char *name)
 
    nir_variable *src = nir_variable_create(
       b.shader, nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, fetch_base_type),
       "src");
    src->data.descriptor_set = 0;
    src->data.binding = 0;
@@ -935,7 +1000,7 @@ build_sampler_to_image_buffer_cs(const char *name)
    tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
    tex->op = nir_texop_txf;
    tex->coord_components = 1;
-   tex->dest_type = nir_type_uint32;
+   tex->dest_type = fetch_type;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &src_deref->def);
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, idx);
    nir_def_init(&tex->instr, &tex->def, 4, 32);
@@ -1072,8 +1137,11 @@ check_sampled_and_storage_split(void)
    /* A shader that accesses both types switches for either. */
    for (unsigned i = 0; i < 2; ++i) {
       p_atomic_set(&pdev->long_texel_buffer, 0);
-      struct hk_api_shader *mixed = compile_one(
-         dev, build_sampler_to_image_buffer_cs("split_mixed"), mixed_layout);
+      struct hk_api_shader *mixed =
+         compile_one(dev,
+                     build_sampler_to_image_buffer_cs(
+                        GLSL_TYPE_UINT, nir_type_uint32, "split_mixed"),
+                     mixed_layout);
       CHECK(mixed->long_texel_source && !mixed->long_texel_lowered);
       p_atomic_set(&pdev->long_texel_buffer, bits[i]);
       struct hk_api_shader *twin = hk_resolve_emulation_twin(dev, mixed, false);
@@ -1099,6 +1167,220 @@ check_sampled_and_storage_split(void)
    free(mixed_layout);
    free(storage_layout);
    free(sampled_layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
+/* The shaders of check_late_float_accesses(), each with one kind of access. */
+enum late_shader {
+   LATE_CS_FETCH,
+   LATE_CS_IMAGE,
+   LATE_VS_FETCH,
+   LATE_SHADER_COUNT,
+};
+
+static nir_shader *
+build_late_shader(enum late_shader kind, bool integer)
+{
+   const enum glsl_base_type base = integer ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT;
+   const nir_alu_type type = integer ? nir_type_uint32 : nir_type_float32;
+   switch (kind) {
+   case LATE_CS_FETCH:
+      return build_sampler_buffer_cs(base, type, "late_cs_fetch");
+   case LATE_CS_IMAGE:
+      return build_image_buffer_cs(PIPE_FORMAT_NONE, base, type,
+                                   "late_cs_image");
+   case LATE_VS_FETCH:
+      return build_sampler_buffer_vs(base, type, "late_vs_fetch");
+   default:
+      CHECK(!"a late shader");
+      return NULL;
+   }
+}
+
+/* A shader that waits for a long view, and whether command buffers that use it
+ * are patched. */
+static void
+check_late(const struct hk_api_shader *shader, bool late)
+{
+   CHECK(shader->long_texel_source && !shader->long_texel_lowered);
+   CHECK(shader->late_desc_lazy_twin == late);
+   CHECK((shader->lazy_twin_ref != NULL) == late);
+}
+
+/* Recorded command buffers are patched for the integer accesses of a shader
+ * with late-bound texel buffers. If it only has float ones, it stays off
+ * late_desc_lazy_twin, which would cost it the fast draw paths, and it never
+ * gets the long-view fallback before there is a long view, not even in a stage
+ * that cannot be patched. It still switches once there is one. */
+static void
+check_late_float_accesses(bool descriptor_buffer)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(AGX_CHIP_G17S, false, &instance, &pdev, &dev);
+
+   const VkDescriptorBindingFlags uab_flags[2] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   const VkDescriptorBindingFlags *bflags =
+      descriptor_buffer ? NULL : uab_flags;
+   const VkDescriptorSetLayoutCreateFlags lflags =
+      descriptor_buffer
+         ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+         : 0;
+
+   for (unsigned kind = 0; kind < LATE_SHADER_COUNT; ++kind) {
+      const uint32_t bit =
+         kind == LATE_CS_IMAGE ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED;
+      const VkDescriptorType types[2] = {
+         kind == LATE_CS_IMAGE ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                               : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      };
+      struct hk_descriptor_set_layout *layout =
+         create_layout(pdev, 2, types, bflags, lflags);
+
+      for (unsigned integer = 0; integer < 2; ++integer) {
+         p_atomic_set(&pdev->long_texel_buffer, 0);
+         struct hk_api_shader *lazy =
+            compile_one(dev, build_late_shader(kind, integer), layout);
+         check_late(lazy, integer);
+         CHECK(hk_resolve_emulation_twin(dev, lazy, false) == lazy);
+
+         struct blob blob;
+         serialize_shader(dev, lazy, &blob);
+         struct hk_api_shader *loaded = NULL;
+         CHECK(deserialize_shader(dev, &blob, &loaded) == VK_SUCCESS);
+         check_late(loaded, integer);
+
+         /* Without patching, only an integer shader pays for the fallback. */
+         dev->disable_late_desc_lazy_twins = true;
+         struct hk_api_shader *unpatchable =
+            compile_one(dev, build_late_shader(kind, integer), layout);
+         struct hk_api_shader *reloaded = NULL;
+         const VkResult reload = deserialize_shader(dev, &blob, &reloaded);
+         dev->disable_late_desc_lazy_twins = false;
+         if (integer) {
+            CHECK(!unpatchable->long_texel_source &&
+                  !unpatchable->late_desc_lazy_twin);
+            CHECK(total_instrs(unpatchable) > total_instrs(lazy));
+            CHECK(reload == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+         } else {
+            check_late(unpatchable, false);
+            CHECK(total_instrs(unpatchable) == total_instrs(lazy));
+            CHECK(reload == VK_SUCCESS);
+            check_late(reloaded, false);
+            hk_api_shader_destroy(&dev->vk, &reloaded->vk, NULL);
+         }
+
+         /* The first long view */
+         p_atomic_set(&pdev->long_texel_buffer, bit);
+         struct hk_api_shader *lowered =
+            compile_one(dev, build_late_shader(kind, integer), layout);
+         CHECK(lowered->long_texel_lowered && !lowered->long_texel_source &&
+               !lowered->late_desc_lazy_twin);
+         CHECK(total_instrs(lowered) > total_instrs(lazy));
+         struct hk_api_shader *const bound[] = {lazy, loaded};
+         for (unsigned i = 0; i < ARRAY_SIZE(bound); ++i) {
+            struct hk_api_shader *twin =
+               hk_resolve_emulation_twin(dev, bound[i], false);
+            CHECK(twin && twin != bound[i] && twin->long_texel_lowered &&
+                  !twin->long_texel_source && !twin->late_desc_lazy_twin);
+            CHECK(total_instrs(twin) == total_instrs(lowered));
+         }
+
+         blob_finish(&blob);
+         hk_api_shader_destroy(&dev->vk, &lowered->vk, NULL);
+         hk_api_shader_destroy(&dev->vk, &unpatchable->vk, NULL);
+         hk_api_shader_destroy(&dev->vk, &loaded->vk, NULL);
+         hk_api_shader_destroy(&dev->vk, &lazy->vk, NULL);
+      }
+
+      /* Before these stages a vertex shader cannot be patched. */
+      const VkShaderStageFlags next_stages[] = {
+         VK_SHADER_STAGE_GEOMETRY_BIT,
+         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+      };
+      for (unsigned n = 0; kind == LATE_VS_FETCH && n < ARRAY_SIZE(next_stages);
+           ++n) {
+         struct hk_api_shader *vs[2], *lowered[2];
+         for (unsigned integer = 0; integer < 2; ++integer) {
+            p_atomic_set(&pdev->long_texel_buffer, 0);
+            vs[integer] = compile_before(dev, build_late_shader(kind, integer),
+                                         layout, next_stages[n]);
+            p_atomic_set(&pdev->long_texel_buffer, bit);
+            lowered[integer] = compile_before(
+               dev, build_late_shader(kind, integer), layout, next_stages[n]);
+         }
+         check_late(vs[0], false);
+         CHECK(total_instrs(vs[0]) < total_instrs(lowered[0]));
+         CHECK(!vs[1]->long_texel_source && !vs[1]->late_desc_lazy_twin);
+         CHECK(total_instrs(vs[1]) == total_instrs(lowered[1]));
+         for (unsigned integer = 0; integer < 2; ++integer) {
+            hk_api_shader_destroy(&dev->vk, &lowered[integer]->vk, NULL);
+            hk_api_shader_destroy(&dev->vk, &vs[integer]->vk, NULL);
+         }
+      }
+      free(layout);
+   }
+
+   /* One integer access is enough, whatever the others are. */
+   const VkDescriptorType mixed_types[2] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+   struct hk_descriptor_set_layout *mixed_layout =
+      create_layout(pdev, 2, mixed_types, bflags, lflags);
+   p_atomic_set(&pdev->long_texel_buffer, 0);
+   struct hk_api_shader *mixed =
+      compile_one(dev,
+                  build_sampler_to_image_buffer_cs(
+                     GLSL_TYPE_FLOAT, nir_type_float32, "late_mixed"),
+                  mixed_layout);
+   check_late(mixed, true);
+   hk_api_shader_destroy(&dev->vk, &mixed->vk, NULL);
+   free(mixed_layout);
+
+   /* A shader that is late because of its sampler: its twins are too only while
+    * they still wait for something that is patched. */
+   const VkDescriptorType combined_types[2] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+   };
+   struct hk_descriptor_set_layout *combined_layout =
+      create_layout(pdev, 2, combined_types, bflags, lflags);
+   for (unsigned integer = 0; integer < 2; ++integer) {
+      p_atomic_set(&pdev->border_emulation, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      struct hk_api_shader *fs =
+         compile_one(dev,
+                     build_combined_2d_and_typed_tbuf_fs(
+                        integer ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT,
+                        integer ? nir_type_uint32 : nir_type_float32),
+                     combined_layout);
+      check_late(fs, true);
+      CHECK(fs->border_source && fs->min_lod_source);
+
+      p_atomic_set(&pdev->border_emulation, 1);
+      struct hk_api_shader *twin = hk_resolve_emulation_twin(dev, fs, false);
+      CHECK(twin && twin != fs && !twin->border_source && twin->min_lod_source);
+      check_late(twin, true);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, fs->min_lod_candidate_mask);
+      p_atomic_set(&pdev->lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      twin = hk_resolve_emulation_twin(dev, fs, false);
+      CHECK(twin && !twin->border_source && !twin->min_lod_source &&
+            !twin->lod_bias_source && !twin->minmax_source);
+      check_late(twin, integer);
+      hk_api_shader_destroy(&dev->vk, &fs->vk, NULL);
+   }
+   free(combined_layout);
    destroy_fake_device(instance, pdev, dev);
 }
 
@@ -1525,6 +1807,8 @@ main(int argc, char **argv)
    check_twin_composition();
    check_chip_matrix();
    check_sampled_and_storage_split();
+   check_late_float_accesses(false);
+   check_late_float_accesses(true);
    check_fs2cs_and_graphics_rebind();
    printf("PASS hk_lazy_long_texel_test\n");
    return 0;

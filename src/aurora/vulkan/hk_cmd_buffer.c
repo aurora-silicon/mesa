@@ -906,7 +906,8 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
    if (dst->needs_minmax)
       cmd->lazy_twin_needs_minmax = true;
    cmd->lazy_twin_lod_bias_mask |= dst->lod_bias_trigger_mask;
-   cmd->lazy_twin_long_texel_mask |= dst->long_texel_trigger_mask;
+   cmd->lazy_twin_long_texel_mask |=
+      dst->long_texel_trigger_mask & HK_LONG_TEXEL_MASK;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
       dst->cs->lazy_twin_sites++;
