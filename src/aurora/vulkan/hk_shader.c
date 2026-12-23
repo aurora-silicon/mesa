@@ -26603,8 +26603,14 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       twin_kind == HK_TWIN_SPARSE_BDA &&
       (obj->minmax_source != NULL || obj->sparse_bda_deferred_minmax ||
        obj->minmax_emulating);
+   /* Without a source for border emulation, nor border_emulating, a shader
+    * needs none or always has it: a stage whose command buffers cannot be
+    * patched must emulate borders for a sampler that is bound late. Its twin is
+    * drawn in the same place, so it does the same. Likewise for min/max. */
+   const bool always_border = !obj->border_source && !obj->border_emulating;
+   const bool always_minmax = !obj->minmax_source && !obj->minmax_emulating;
    const bool twin_minmax_emu =
-      twin_kind == HK_TWIN_MINMAX || keep_minmax_emu;
+      twin_kind == HK_TWIN_MINMAX || keep_minmax_emu || always_minmax;
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    const bool twin_deferred_lod_bias =
@@ -26650,7 +26656,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_long_texel_lowered,
                                             obj->long_texel_trigger_mask,
                                             twin_kind,
-                                            keep_border_emu, NULL, false,
+                                            keep_border_emu || always_border,
+                                            NULL, false,
                                             per_vertex_slots,
                                             (obj->mesh_source != NULL &&
                                              src != obj->mesh_source) ||
@@ -26666,6 +26673,11 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       }
       shader->per_vertex_twin = per_vertex_twin;
       hk_twin_set_sw_mesh(dev, obj, shader);
+      /* These would tie the twin to a device that asks for the emulation. */
+      if (always_border)
+         shader->border_emulating = false;
+      if (always_minmax)
+         shader->minmax_emulating = false;
    }
    const bool is_emulation_twin =
       !mesh_fs && (src == obj->border_source || src == obj->minmax_source ||
@@ -26912,7 +26924,8 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
 static bool
 hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
                        uint32_t binary_version, mesa_shader_stage stage,
-                       bool want_border, bool want_minmax,
+                       bool want_border, bool want_border_source,
+                       bool want_minmax, bool want_minmax_source,
                        uint32_t want_min_lod_mask, bool want_lod_bias,
                        bool want_lod_bias_source, bool want_long_texel,
                        bool want_long_texel_source,
@@ -26940,9 +26953,9 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
    const bool ok =
       !reader.overrun && reader.current == reader.end &&
       twin->vk.stage == stage &&
-      (!want_border || !twin->border_source) &&
+      (want_border_source || !twin->border_source) &&
       (want_border || !twin->border_emulating) &&
-      (!want_minmax || !twin->minmax_source) &&
+      (want_minmax_source || !twin->minmax_source) &&
       (want_minmax || !twin->minmax_emulating) &&
       twin->min_lod_emulated_mask == want_min_lod_mask &&
       (want_min_lod_mask
@@ -26998,9 +27011,12 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
    *out = NULL;
    const bool want_border =
       obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
+   const bool want_border_source =
+      obj->border_source != NULL && !keep_border_emu;
    const bool want_minmax =
       (twin_kind == HK_TWIN_MINMAX || keep_minmax_emu) ? true
                                                        : obj->minmax_emulating;
+   const bool want_minmax_source = obj->minmax_source != NULL && !want_minmax;
    const uint32_t want_min_lod_mask =
       twin_kind == HK_TWIN_MIN_LOD ? target_min_lod_mask
                                    : obj->min_lod_emulated_mask;
@@ -27021,7 +27037,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
       target_min_lod_mask, apply_lod_bias, apply_long_texel, key);
    if (have_key &&
        hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
-                              want_border, want_minmax, want_min_lod_mask,
+                              want_border, want_border_source, want_minmax,
+                              want_minmax_source, want_min_lod_mask,
                               want_lod_bias, want_lod_bias_source,
                               want_long_texel, want_long_texel_source,
                               pAllocator, out)) {

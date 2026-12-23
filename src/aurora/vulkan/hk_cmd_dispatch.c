@@ -10937,7 +10937,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    /* Resolve any needed emulation/guard twin before checking skip_group_count
     * so a compute shader whose minLod candidate classes do not match the
     * active mask (or whose resolved twin already covers it) keeps the
-    * group_count_addr skip optimization. */
+    * group_count_addr skip optimization. A long-texel twin only reads this root
+    * if the command buffer is patched to it. */
    hk_cmd_resolve_compute_border(cmd);
    struct hk_physical_device *pdev =
       hk_device_physical(hk_cmd_buffer_device(cmd));
@@ -10947,7 +10948,7 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       (baseGroupX | baseGroupY | baseGroupZ) == 0 && s != NULL &&
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
       !api->sparse_bda_source && !api->lod_bias_source &&
-      !api->long_texel_source &&
+      !(api->long_texel_source && api->late_desc_lazy_twin) &&
       !hk_api_shader_needs_min_lod_twin(pdev, api) &&
       !api->border_source &&
       !api->minmax_source &&

@@ -2082,7 +2082,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=disk_cache_put'])
   test('hk_lazy_long_texel', hk_lazy_long_texel_test, suite : ['asahi'])
   test('hk_long_texel_descriptors', hk_lazy_long_texel_test,
     args : ['descriptors'], suite : ['asahi'])

@@ -5713,6 +5713,48 @@ test_batched_indirect_late_float(enum agx_chip chip)
    batch_fixture_destroy(f);
 }
 
+/* A direct dispatch of a shader that never reads the group count does not store
+ * it, unless the command buffer may be patched to a twin that does. */
+static void
+test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
+{
+   struct patch_fixture *f = batch_fixture_create(chip);
+   struct hk_descriptor_set_layout *layout = create_late_layout(
+      &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_texel_buffer_compute_shader(integer ? GLSL_TYPE_UINT
+                                                : GLSL_TYPE_FLOAT),
+      1, layouts);
+   CHECK(api->long_texel_source && api->late_desc_lazy_twin == integer);
+   CHECK(hk_only_variant(api)->info.agx3_root_reads &
+         HK_ROOT_PROVEN_CS_NO_GROUP_COUNT);
+   f->cmd.state.cs.shader = api;
+   bind_late_set(f, true);
+
+   const struct hk_root_descriptor_table *root =
+      &f->cmd.state.cs.descriptors.root;
+   CHECK(root->cs.group_count_addr == 0);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK((root->cs.group_count_addr != 0) == integer);
+
+   if (!integer) {
+      need_emulation(f, LAZY_LONG_TEXEL);
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+      CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+      CHECK(f->cmd.state.cs.shader != api &&
+            f->cmd.state.cs.shader->long_texel_lowered);
+      CHECK(root->cs.group_count_addr == 0);
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   free(layout);
+   batch_fixture_destroy(f);
+}
+
 static void
 test_batched_indirect(void)
 {
@@ -5729,6 +5771,8 @@ test_batched_indirect(void)
          test_batched_indirect_lazy_twin(chip, source, true);
       }
       test_batched_indirect_late_float(chip);
+      test_direct_late_texel_group_count(chip, false);
+      test_direct_late_texel_group_count(chip, true);
       test_batched_indirect_mixed(chip);
       test_batched_indirect_local(chip, false);
       test_batched_indirect_local(chip, true);

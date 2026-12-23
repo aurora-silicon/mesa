@@ -8,7 +8,8 @@
  * promotion by the descriptor type of the long view, commutativity with
  * border/minLod/sparse_bda twins, late-descriptor (UPDATE_AFTER_BIND /
  * descriptor buffer) handling, which command buffers are patched for integer
- * accesses only, binary serialize/deserialize promotion and rejection,
+ * accesses only, twins that keep the sampler emulation of a stage that cannot
+ * be patched, binary serialize/deserialize promotion and rejection,
  * disable_lazy_long_texel, and AGX2 chip invariance.
  *
  * With the argument "descriptors", instead describe real long views through
@@ -36,6 +37,7 @@
 #include "aurora/vulkan/hk_entrypoints.h"
 #include "aurora/vulkan/hk_fs2cs.h"
 #include "aurora/vulkan/hk_instance.h"
+#include "aurora/vulkan/hk_nir_lower_sampler_minmax.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
@@ -297,10 +299,11 @@ build_sampler_buffer_cs(enum glsl_base_type base_type, nir_alu_type dest_type,
    return b.shader;
 }
 
-/* A position fetched from a uniform texel buffer (binding 0). */
+/* A position fetched from a uniform texel buffer (binding 0), plus a sample of
+ * a 2D image (binding 1) if told to. */
 static nir_shader *
 build_sampler_buffer_vs(enum glsl_base_type base_type, nir_alu_type dest_type,
-                        const char *name)
+                        bool sample_2d, const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
                                                   &agx_nir_options, "%s", name);
@@ -322,13 +325,37 @@ build_sampler_buffer_vs(enum glsl_base_type base_type, nir_alu_type dest_type,
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_load_vertex_id(&b));
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
+   nir_def *sum =
+      base_type == GLSL_TYPE_FLOAT ? &tex->def : nir_u2f32(&b, &tex->def);
+
+   if (sample_2d) {
+      nir_variable *image_var = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+         "tex2d");
+      image_var->data.descriptor_set = 0;
+      image_var->data.binding = 1;
+      nir_deref_instr *image = nir_build_deref_var(&b, image_var);
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->op = nir_texop_txl;
+      txl->coord_components = 2;
+      txl->dest_type = nir_type_float32;
+      txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &image->def);
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &image->def);
+      txl->src[2] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_channels(&b, sum, 0x3));
+      txl->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, sum, 2));
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+      sum = nir_fadd(&b, sum, &txl->def);
+   }
 
    nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
                                            glsl_vec4_type(), "pos");
    pos->data.location = VARYING_SLOT_POS;
-   nir_store_var(
-      &b, pos,
-      base_type == GLSL_TYPE_FLOAT ? &tex->def : nir_u2f32(&b, &tex->def), 0xf);
+   nir_store_var(&b, pos, sum, 0xf);
    return b.shader;
 }
 
@@ -1190,7 +1217,7 @@ build_late_shader(enum late_shader kind, bool integer)
       return build_image_buffer_cs(PIPE_FORMAT_NONE, base, type,
                                    "late_cs_image");
    case LATE_VS_FETCH:
-      return build_sampler_buffer_vs(base, type, "late_vs_fetch");
+      return build_sampler_buffer_vs(base, type, false, "late_vs_fetch");
    default:
       CHECK(!"a late shader");
       return NULL;
@@ -1381,6 +1408,158 @@ check_late_float_accesses(bool descriptor_buffer)
       hk_api_shader_destroy(&dev->vk, &fs->vk, NULL);
    }
    free(combined_layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
+/* A long-texel twin in a stage that cannot be patched, against the shader that
+ * is compiled once there is a long view. */
+static void
+check_unpatchable_twin(struct hk_api_shader *twin, struct hk_api_shader *fresh)
+{
+   CHECK(twin && twin->long_texel_lowered && !twin->long_texel_source);
+   CHECK(!twin->border_source && !twin->minmax_source);
+   CHECK(!twin->min_lod_source && !twin->lod_bias_source);
+   CHECK(!twin->late_desc_lazy_twin && !twin->lazy_twin_ref);
+   CHECK(twin->border_emulating == fresh->border_emulating);
+   CHECK(twin->minmax_emulating == fresh->minmax_emulating);
+   CHECK(total_instrs(twin) == total_instrs(fresh));
+}
+
+#ifdef ENABLE_SHADER_CACHE
+static unsigned disk_cache_puts;
+
+__typeof__(disk_cache_put) __real_disk_cache_put, __wrap_disk_cache_put;
+
+void
+__wrap_disk_cache_put(struct disk_cache *cache, const cache_key key,
+                      const void *data, size_t size,
+                      struct cache_item_metadata *metadata)
+{
+   p_atomic_inc(&disk_cache_puts);
+   __real_disk_cache_put(cache, key, data, size, metadata);
+}
+
+static int
+remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+   return remove(path);
+}
+#endif
+
+/* Before geometry and tessellation, a vertex shader cannot be patched, so it
+ * emulates borders and min/max for every sampler that is bound late. If it only
+ * fetches floats, it still waits for a long view. The twin that it then switches
+ * to must have those emulations too, although no sampler asked for them yet:
+ * one that does can be bound after the draw is recorded. */
+static void
+check_unpatchable_sampler_twins(enum agx_chip chip, bool descriptor_buffer)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, false, &instance, &pdev, &dev);
+
+   const VkDescriptorType types[2] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+   };
+   const VkDescriptorBindingFlags uab_flags[2] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   struct hk_descriptor_set_layout *layout = create_layout(
+      pdev, 2, types, descriptor_buffer ? NULL : uab_flags,
+      descriptor_buffer
+         ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0);
+#define BUILD()                                                                \
+   build_sampler_buffer_vs(GLSL_TYPE_FLOAT, nir_type_float32, true,            \
+                           "unpatchable_sampler_vs")
+
+   /* Where it can be patched, the same shader waits for either emulation. */
+   struct hk_api_shader *patchable = compile_one(dev, BUILD(), layout);
+   check_late(patchable, true);
+   CHECK(patchable->border_source);
+   CHECK((patchable->minmax_source != NULL) ==
+         !hk_chip_has_native_sampler_minmax(chip));
+   hk_api_shader_destroy(&dev->vk, &patchable->vk, NULL);
+
+#ifdef ENABLE_SHADER_CACHE
+   char dir[] = "/tmp/hk-long-texel-XXXXXX";
+   CHECK(mkdtemp(dir));
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
+   struct disk_cache *cache = disk_cache_create("hk-long-texel", "twins", 0);
+   CHECK(cache);
+#endif
+
+   const VkShaderStageFlags next_stages[] = {
+      VK_SHADER_STAGE_GEOMETRY_BIT,
+      VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+   };
+   for (unsigned n = 0; n < ARRAY_SIZE(next_stages); ++n) {
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+      struct hk_api_shader *lazy =
+         compile_before(dev, BUILD(), layout, next_stages[n]);
+      check_late(lazy, false);
+      CHECK(!lazy->border_source && !lazy->minmax_source);
+      struct blob blob;
+      serialize_shader(dev, lazy, &blob);
+      struct hk_api_shader *loaded = NULL;
+      CHECK(deserialize_shader(dev, &blob, &loaded) == VK_SUCCESS);
+      check_late(loaded, false);
+
+      p_atomic_set(&pdev->long_texel_buffer, HK_LONG_TEXEL_SAMPLED);
+      struct hk_api_shader *fresh =
+         compile_before(dev, BUILD(), layout, next_stages[n]);
+      CHECK(total_instrs(fresh) > total_instrs(lazy));
+      check_unpatchable_twin(fresh, fresh);
+
+      /* At the next bind, and when a pipeline cache is loaded */
+      check_unpatchable_twin(hk_resolve_emulation_twin(dev, lazy, false), fresh);
+      struct hk_api_shader *promoted = NULL;
+      CHECK(deserialize_shader(dev, &blob, &promoted) == VK_SUCCESS);
+      check_unpatchable_twin(promoted, fresh);
+
+      /* A binary of the twin loads without a sampler that needs either. */
+      struct blob twin_blob;
+      serialize_shader(dev, promoted, &twin_blob);
+      struct hk_api_shader *reloaded = NULL;
+      CHECK(deserialize_shader(dev, &twin_blob, &reloaded) == VK_SUCCESS);
+      check_unpatchable_twin(reloaded, fresh);
+
+#ifdef ENABLE_SHADER_CACHE
+      /* The disk cache holds the same twin, and the next one comes from it. */
+      pdev->vk.disk_cache = cache;
+      const unsigned puts = p_atomic_read(&disk_cache_puts);
+      struct hk_api_shader *stored = NULL, *cached = NULL;
+      CHECK(deserialize_shader(dev, &blob, &stored) == VK_SUCCESS);
+      CHECK(p_atomic_read(&disk_cache_puts) == puts + 1);
+      disk_cache_wait_for_idle(cache);
+      check_unpatchable_twin(hk_resolve_emulation_twin(dev, loaded, false),
+                             fresh);
+      CHECK(deserialize_shader(dev, &blob, &cached) == VK_SUCCESS);
+      check_unpatchable_twin(cached, fresh);
+      CHECK(p_atomic_read(&disk_cache_puts) == puts + 1);
+      pdev->vk.disk_cache = NULL;
+      hk_api_shader_destroy(&dev->vk, &cached->vk, NULL);
+      hk_api_shader_destroy(&dev->vk, &stored->vk, NULL);
+#endif
+
+      blob_finish(&twin_blob);
+      blob_finish(&blob);
+      hk_api_shader_destroy(&dev->vk, &reloaded->vk, NULL);
+      hk_api_shader_destroy(&dev->vk, &promoted->vk, NULL);
+      hk_api_shader_destroy(&dev->vk, &fresh->vk, NULL);
+      hk_api_shader_destroy(&dev->vk, &loaded->vk, NULL);
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, NULL);
+   }
+#undef BUILD
+
+#ifdef ENABLE_SHADER_CACHE
+   disk_cache_destroy(cache);
+   nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+#endif
+   free(layout);
    destroy_fake_device(instance, pdev, dev);
 }
 
@@ -1717,12 +1896,6 @@ check_described_views(bool descriptor_buffer, bool storage_first)
 }
 
 #ifdef ENABLE_SHADER_CACHE
-static int
-remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
-{
-   return remove(path);
-}
-
 /* The next run of a program starts with the types that this one described, in
  * whichever order, so that it takes the lowered binaries this one stored. */
 static void
@@ -1813,6 +1986,12 @@ main(int argc, char **argv)
    check_sampled_and_storage_split();
    check_late_float_accesses(false);
    check_late_float_accesses(true);
+   /* Only the last one has native min/max samplers. */
+   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      check_unpatchable_sampler_twins(chips[c], false);
+      check_unpatchable_sampler_twins(chips[c], true);
+   }
    check_fs2cs_and_graphics_rebind();
    printf("PASS hk_lazy_long_texel_test\n");
    return 0;
