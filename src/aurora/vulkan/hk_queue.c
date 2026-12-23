@@ -8601,6 +8601,13 @@ check_ts_aliases:
              * waits on `vertex`, raising ta_cover through `vertex` for later
              * tiling kicks. One that is staged for its compute prefix names no
              * render for its tiling when that order covers `vertex`. */
+            /* Only drop a covered tiling render prefix or promote to
+             * FRAGMENT_BARRIERS via ta_cover when the render has a small known
+             * primitive bound and cannot overflow the tiler heap into a
+             * partial render whose fragment work could run before frag_prior. */
+            const bool g17p_no_overflow =
+               cs->g17p_pass_begins && cs->g17p_pass_ends &&
+               !cs->g17p_mesh_output && cs->g17p_primitive_bound <= 256;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
@@ -8614,18 +8621,25 @@ check_ts_aliases:
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                if (g17p_staged) {
-                  if (hk_drm_g17p_tiling_drop_covered(
+                  if (g17p_no_overflow &&
+                      hk_drm_g17p_tiling_drop_covered(
                          base, nr_vdm, whole, vertex, &ta_vdm_barrier,
                          &ta_command_prior[HK_SYNC_VDM],
-                         &queue->sync.ta_cover))
+                         &queue->sync.ta_cover)) {
                      perf_debug_dev(&dev->dev,
                                     "HAL200 staged render, tiling covered");
+                  } else if (!g17p_no_overflow) {
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  }
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
-                  if (hk_drm_g17p_tiling_ordered(
-                         base, nr_vdm, whole, vertex,
-                         cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                         &next_cover)) {
+                  const bool already_frag_barriers =
+                     cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                  if (already_frag_barriers ||
+                      (g17p_no_overflow &&
+                       hk_drm_g17p_tiling_ordered(
+                          base, nr_vdm, whole, vertex, false, &next_cover))) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
                   } else if (hk_drm_g17p_stage_render_prefix(
@@ -8635,7 +8649,7 @@ check_ts_aliases:
                      hk_drm_g17p_tiling_cover_staged(vertex,
                                                      &queue->sync.ta_cover);
                   } else {
-                     queue->sync.ta_cover = next_cover;
+                     queue->sync.ta_cover = MAX2(queue->sync.ta_cover, whole);
                   }
                }
             }
