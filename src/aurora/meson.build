@@ -1593,10 +1593,14 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # The same with the stream check, which wants the bit that drops a draw on just
-  # the discarded ones. It does not know the commands of mesh shaders, and those
-  # of draws with an indirect count come from the GPU and stay zero under
-  # drm-shim, so both are left out.
+  # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
+  # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
+  # tell which draws should be. Left out:
+  # - mesh shaders, whose commands it does not know
+  # - draws with an indirect count, whose commands come from the GPU and stay
+  #   zero under drm-shim
+  # - the base M4 (g16g): the check reads its compute commands as those of an
+  #   A18 Pro and stops, most likely at a barrier that an A18 Pro does not have
   foreach chip : ['g17p', 't6041']
     test(
       'hk-' + chip + '-discard-side-effects-stream',
