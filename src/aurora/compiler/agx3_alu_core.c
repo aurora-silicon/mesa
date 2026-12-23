@@ -2144,8 +2144,12 @@ agx3_alu_bit_reg_native(enum agx_isa_encoding enc, enum agx3_alu_op op,
  * reconvergence.terminate_invocation.terminate_helpers keeps its
  * helper-invocation predicate in r0h across the retire in front of its first
  * branch, and fails in whole quads. G17P therefore takes the explicit-hint
- * form with no lifetime hint on either operand. The specimen's own slot-6
- * wait (f49) stays with the carrier, so the slots it retires are unchanged.
+ * form with no lifetime hint on either operand.
+ *
+ * The specimen's slot-6 wait (f49) belongs to the shader it came from, too:
+ * the wait bits are independent, and a carrier with it stalls on whatever
+ * tile read, atomic or vertex load holds slot 6. Wait for the caller's slots
+ * alone.
  */
 bool
 agx3_alu_band_identity_wait(enum agx_isa_encoding enc, uint16_t reg,
@@ -2158,12 +2162,11 @@ agx3_alu_band_identity_wait(enum agx_isa_encoding enc, uint16_t reg,
    const uint16_t src[] = {reg, reg};
    const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
 
-   /* The witnessed carriers wait slot6 on G17P and slot8 on G17S. Neither
-    * operand is dead: r0 may hold an independent live half-register value.
-    * The raw form table includes its specimen's f27 discard and must not
-    * be used for this identity operation. */
-   const uint16_t extra = UINT16_C(1) <<
-      (enc == AGX_ISA_ENCODING_AGX3C ? 7 : 5);
+   /* The witnessed G17S carrier waits slot 8. Neither operand is dead: r0
+    * may hold an independent live half-register value. The raw form table
+    * includes its specimen's f27 discard and must not be used for this
+    * identity operation. */
+   const uint16_t extra = enc == AGX_ISA_ENCODING_AGX3C ? UINT16_C(1) << 7 : 0;
    return agx3_alu_bit_reg(enc, AGX3_ALU_BAND, reg, src, hints,
                            wait_mask | extra, out, len);
 }

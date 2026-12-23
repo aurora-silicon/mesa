@@ -9174,8 +9174,7 @@ agx3_retire_slots_noop(struct util_dynarray *emission, enum agx_isa_encoding enc
 /* Carry `mask` on an identity of `reg`, which must be ready once `mask` has
  * retired: every pending producer of it is in the mask. Only touch one half
  * for a half register: its adjacent half may still belong to an independent
- * asynchronous load. Keep the existing slot-6 carrier contract; changing that
- * protocol requires separate hardware qualification. */
+ * asynchronous load. AGX3C keeps the slot-8 wait of the word carrier. */
 static bool
 agx3_retire_wait_on(struct util_dynarray *emission, enum agx_isa_encoding enc,
                     agx_index reg, uint16_t mask)
@@ -9187,7 +9186,7 @@ agx3_retire_wait_on(struct util_dynarray *emission, enum agx_isa_encoding enc,
    const bool ok = half
       ? agx3_alu_bit_imm(enc, AGX3_ALU_BOR, true, reg.value, reg.value, 0,
                           AGX3_ALU_HINT_NONE,
-                          mask | (1u << (enc == AGX_ISA_ENCODING_AGX3C ? 7 : 5)),
+                          mask | (enc == AGX_ISA_ENCODING_AGX3C ? 1u << 7 : 0),
                           bytes, &len)
       : agx3_alu_band_identity_wait(enc, reg.value, mask, bytes, &len);
    agx3_native_stats.wait_carriers += ok;
@@ -17408,8 +17407,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * writer of either half of r0, before this live identity reads
              * r0. The source-less AIR fence has drain semantics in the slot
              * pass; the emission ledger independently covers any residual.
-             * Use the exact native bitop waits, without retire-noop's extra
-             * slot6 wait. No comparison flag, nesting state or value changes.
+             * No comparison flag, nesting state or value changes.
              * Phase masks are the G17P exporter protocol at these source
              * boundaries, not universal UVST producer-slot assignments. */
             if (!agx3_alu_bit_reg_native(enc, AGX3_ALU_BAND, 0, src, hints,

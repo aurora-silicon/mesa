@@ -867,16 +867,24 @@ test_band_identity_wait(void)
 {
    /* The r0 identity that retires scoreboard slots, waiting on slot 1. The
     * composer table's bit_and specimen spells the same instruction with f27,
-    * its first source's last use, set; the carrier keeps r0 live instead and
-    * keeps the specimen's slot-6 wait. */
+    * its first source's last use, and a slot-6 wait set; the carrier keeps r0
+    * live and waits only for the slots asked for. */
    static const uint8_t live[] = {0x0b, 0x01, 0x07, 0x01, 0x00,
-                                  0x20, 0x00, 0x80, 0x00, 0x00};
+                                  0x20, 0x00, 0x00, 0x00, 0x00};
    static const uint8_t dead[] = {0x0b, 0x01, 0x0f, 0x01, 0x00,
                                   0x20, 0x00, 0x80, 0x00, 0x00};
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    assert(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0, 1, bytes,
                                       &len));
    assert(len == sizeof(live) && !memcmp(bytes, live, sizeof(live)));
+   for (unsigned mask = 0; mask < 64; ++mask) {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      assert(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0, mask,
+                                         bytes, &len));
+      assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_bit_and, fields) >= 0);
+      for (unsigned i = 0; i < 6; ++i)
+         assert(fields[44 + i] == ((mask >> i) & 1));
+   }
 
    const uint16_t src[] = {0, 0};
    const enum agx3_alu_hint last_use[] = {
