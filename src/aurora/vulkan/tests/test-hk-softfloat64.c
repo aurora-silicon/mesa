@@ -8,6 +8,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
+#include "aurora/lib/agx_uvs.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/os_time.h"
@@ -1695,6 +1696,130 @@ test_outline_task_barrier(const nir_shader *lib, unsigned threads)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_output_stores(nir_block *block)
+{
+   unsigned n = 0;
+   nir_foreach_instr(instr, block) {
+      n += instr->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output;
+   }
+   return n;
+}
+
+static bool
+drop_user_output(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                 UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS)
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_uvs_index_to_preamble(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_uvs_index_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 16,
+      .base = 32 + nir_intrinsic_io_semantics(intr).location));
+   return true;
+}
+
+/* A shader that writes its position and two doubles, each a weighted sum of
+ * three inputs as an evaluation shader interpolates them. The outliner moves
+ * main into its loop, but the outputs have to stay behind it: chips with the
+ * AGX3B encoding refuse a vertex program that writes them anywhere else
+ * (mesa#3829). Compile it for them as hk_lower_hw_vs() does, with the
+ * interpolation of the fragment shader known (linked) or not. Without
+ * user_outputs only the position is left, as in front of a geometry shader. */
+static void
+test_outline_vertex_outputs(const nir_shader *lib, mesa_shader_stage stage,
+                            bool linked, bool user_outputs)
+{
+   foreach_driven_chip(chip) {
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, chip);
+      if (key.dev.encoding != AGX_ISA_ENCODING_AGX3B)
+         continue;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options, "outline_vertex_outputs linked=%u user=%u",
+         linked, user_outputs);
+      nir_shader *nir = b.shader;
+      nir->info.io_lowered = true;
+      nir->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0);
+
+      nir_def *addr = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 8),
+         nir_u2u64(&b, nir_ishl_imm(&b, nir_load_vertex_id(&b), 6)));
+      nir_def *pos = nir_load_global(&b, 4, 32, addr, .align_mul = 8);
+      nir_store_output(&b, pos, nir_imm_int(&b, 0), .write_mask = 0xf,
+         .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+
+      b.fp_math_ctrl = nir_fp_exact;
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *in = nir_load_global(&b, 3, 64,
+            nir_iadd_imm(&b, addr, 16 + 24 * i), .align_mul = 8);
+         nir_def *sum = NULL;
+         for (unsigned c = 0; c < 3; ++c) {
+            nir_def *part = nir_fmul(&b, nir_channel(&b, in, c),
+                                     nir_f2f64(&b, nir_channel(&b, pos, c)));
+            sum = sum ? nir_fadd(&b, sum, part) : part;
+         }
+         nir_store_output(&b, nir_unpack_64_2x32(&b, sum), nir_imm_int(&b, 0),
+            .write_mask = 0x3, .component = 2 * i, .src_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      }
+
+      const struct target_spec t = {
+         agx_chip_info(chip)->name, chip, key.dev.encoding
+      };
+      preprocess_for_target(nir, &t);
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      const unsigned stores = count_output_stores(nir_impl_last_block(impl));
+      CHECK(stores >= 3);
+      CHECK(hk_nir_lower_softfloat64_with_lib(nir, lib));
+      CHECK(has_outlined_sm_loop(nir));
+      nir_validate_shader(nir, "outline_vertex_outputs");
+      nir_foreach_block(block, impl)
+         CHECK(count_output_stores(block) ==
+               (block == nir_impl_last_block(impl) ? stores : 0));
+
+      if (!user_outputs) {
+         nir_shader_intrinsics_pass(nir, drop_user_output,
+                                    nir_metadata_control_flow, NULL);
+         nir->info.outputs_written = VARYING_BIT_POS;
+      }
+      nir->info.stage = MESA_SHADER_VERTEX;
+      memset(&nir->info.vs, 0, sizeof(nir->info.vs));
+      nir->info.known_interpolation_qualifiers = linked;
+      agx_nir_lower_default_layer(nir);
+      struct agx_unlinked_uvs_layout uvs = {0};
+      agx_nir_lower_uvs(nir, &uvs, true, agx_chip_relocatable_uvs(chip), -1);
+      nir_shader_intrinsics_pass(nir, lower_uvs_index_to_preamble,
+                                 nir_metadata_control_flow, NULL);
+      nir_validate_shader(nir, "outline_vertex_outputs lowered");
+
+      if (uvs.relocatable) {
+         key.g17p_uvs_reloc_base = uvs.group_offs[UVS_VARYINGS];
+         key.g17p_uvs_reloc_size = uvs.user_size;
+      }
+      struct agx_shader_part out = {0};
+      if (!agx_compile_shader_nir(nir, &key, &out)) {
+         fprintf(stderr, "%s does not compile for %s\n", nir->info.name, t.name);
+         abort();
+      }
+      CHECK(out.info.binary_size > 0);
+      free(out.binary);
+      ralloc_free(nir);
+   }
+}
+
 int
 main(void)
 {
@@ -1734,6 +1859,10 @@ main(void)
    test_outline_task_barrier(lib, 2);
    test_outline_task_barrier(lib, 3);
    test_outline_task_barrier(lib, 16);
+   for (unsigned i = 0; i < 4; ++i) {
+      test_outline_vertex_outputs(lib, MESA_SHADER_TESS_EVAL, i & 1, i & 2);
+      test_outline_vertex_outputs(lib, MESA_SHADER_VERTEX, i & 1, i & 2);
+   }
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);

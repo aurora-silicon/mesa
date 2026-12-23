@@ -2568,6 +2568,66 @@ sm_outline_cf_list_recursive(nir_shader *nir, nir_function_impl *impl,
    return sm_outline_single_region(nir, impl, cf_list, is_subregion);
 }
 
+struct sm_output {
+   nir_intrinsic_instr *store;
+   nir_variable *value;
+   unsigned offset;
+};
+
+/* Main runs inside the state-machine loop, but a vertex program writes its
+ * outputs in one bundle at the end (agx3_g17p_vertex_output_count()). Keep
+ * only the values of a vertex or evaluation shader's outputs in main and take
+ * the stores out, for sm_put_outputs() to write them behind the loop.
+ *
+ * nir_lower_io_vars_to_temporaries() left every store at the top level and at
+ * a constant offset. The order of any other store would matter: then take none
+ * out. */
+static void
+sm_take_outputs(nir_function_impl *impl, struct util_dynarray *outputs)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_output)
+            continue;
+         if (block->cf_node.parent->type != nir_cf_node_function ||
+             !nir_src_is_const(store->src[1])) {
+            util_dynarray_clear(outputs);
+            return;
+         }
+         struct sm_output output = {
+            .store = store,
+            .offset = nir_src_as_uint(store->src[1]),
+         };
+         util_dynarray_append_typed(outputs, struct sm_output, output);
+      }
+   }
+
+   util_dynarray_foreach(outputs, struct sm_output, output) {
+      nir_def *value = output->store->src[0].ssa;
+      nir_builder b = nir_builder_at(nir_before_instr(&output->store->instr));
+      output->value = nir_local_variable_create(
+         impl, sm_slot_glsl_type(value->bit_size, value->num_components),
+         "fp64_sm_output");
+      nir_store_var(&b, output->value, value,
+                    nir_component_mask(value->num_components));
+      nir_instr_remove(&output->store->instr);
+   }
+}
+
+static void
+sm_put_outputs(nir_function_impl *impl, struct util_dynarray *outputs)
+{
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   util_dynarray_foreach(outputs, struct sm_output, output) {
+      output->store->src[0] = nir_src_for_ssa(nir_load_var(&b, output->value));
+      output->store->src[1] = nir_src_for_ssa(nir_imm_int(&b, output->offset));
+      nir_builder_instr_insert(&b, &output->store->instr);
+   }
+}
+
 static bool
 hk_nir_outline_softfloat64(nir_shader *nir)
 {
@@ -2590,7 +2650,20 @@ hk_nir_outline_softfloat64(nir_shader *nir)
                nir_metadata_control_flow, NULL);
    }
 
-   return sm_outline_cf_list_recursive(nir, impl, &impl->body, false, true);
+   struct util_dynarray outputs = UTIL_DYNARRAY_INIT;
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL)
+      sm_take_outputs(impl, &outputs);
+
+   bool progress =
+      sm_outline_cf_list_recursive(nir, impl, &impl->body, false, true);
+
+   if (outputs.size) {
+      sm_put_outputs(impl, &outputs);
+      progress = nir_progress(true, impl, nir_metadata_none);
+   }
+   util_dynarray_fini(&outputs);
+   return progress;
 }
 
 static bool
