@@ -4535,9 +4535,13 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
  *
  * On chips with agx_chip_uncovered_tile_ms_defect(), such a tile can lose what a
  * multisample colour has beyond byte 8. That damages nothing that has to survive
- * the pass: a colour that is loaded, or neither loaded nor stored, is in memory
- * then, and a stored clear of such a colour is a draw. What can still be wrong is
- * a clear that isn't stored, as it is without this. */
+ * the pass. A stored clear of such a colour is a draw. One that is loaded, or
+ * neither loaded nor stored, is in memory then, except where
+ * agx_chip_uncovered_tile_ms_reload_defect() says that a reload keeps the whole
+ * sample: at 2x on some of these chips. It stays in the tile there. That was
+ * measured with every empty tile processed, but not with a pass that the
+ * hardware splits. What can still be wrong is a clear that isn't stored, as it
+ * is without this. */
 static void
 hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd, const struct hk_cs *last,
                            VkImageAspectFlags dropped)
@@ -5858,6 +5862,88 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
    }
 }
 
+static bool
+hk_subresource_range_overlaps_view(const VkImageSubresourceRange *range,
+                                   const struct hk_image_view *view,
+                                   VkImageAspectFlags aspect,
+                                   uint32_t pass_layers)
+{
+   if (!(range->aspectMask & aspect))
+      return false;
+   const uint32_t v_mip0 = view->vk.base_mip_level;
+   const uint32_t v_mip1 = v_mip0 + 1;
+   const uint32_t r_mip0 = range->baseMipLevel;
+   const uint32_t r_mip1 = range->levelCount == VK_REMAINING_MIP_LEVELS
+                              ? UINT32_MAX
+                              : r_mip0 + range->levelCount;
+   if (r_mip1 <= v_mip0 || v_mip1 <= r_mip0)
+      return false;
+   /* For a 3D image, a 2D/2D_ARRAY slice view stores its Z-slice offset in
+    * base_array_layer, while VkImageMemoryBarrier2 covers all Z slices with
+    * baseArrayLayer=0, layerCount=1 (or VK_REMAINING_ARRAY_LAYERS). */
+   if (view->vk.image->image_type == VK_IMAGE_TYPE_3D)
+      return true;
+   const uint32_t v_lay0 = view->vk.base_array_layer;
+   const uint32_t v_lay1 = v_lay0 + MAX2(pass_layers, 1u);
+   const uint32_t r_lay0 = range->baseArrayLayer;
+   const uint32_t r_lay1 = range->layerCount == VK_REMAINING_ARRAY_LAYERS
+                              ? UINT32_MAX
+                              : r_lay0 + range->layerCount;
+   return r_lay1 > v_lay0 && v_lay1 > r_lay0;
+}
+
+static void
+hk_m5_pass_merge_note_image_layout(struct hk_pass_merge_candidate *m,
+                                   const VkImageMemoryBarrier2 *b,
+                                   const struct vk_image *image)
+{
+   if (!m->valid || m->att_descriptor_reachable || !image ||
+       b->oldLayout == b->newLayout)
+      return;
+
+   const struct hk_rendering_state *r = &m->render;
+   const uint32_t layers = r->layer_count;
+   for (unsigned i = 0; i < r->color_att_count; ++i) {
+      const struct hk_image_view *v = r->color_att[i].iview;
+      if (v && v->vk.image == image &&
+          hk_subresource_range_overlaps_view(&b->subresourceRange, v,
+                                             VK_IMAGE_ASPECT_COLOR_BIT,
+                                             layers) &&
+          !hk_pass_merge_layout_excludes_descriptors(b->newLayout)) {
+         m->att_descriptor_reachable = true;
+         return;
+      }
+   }
+   if (r->depth_att.iview && r->depth_att.iview->vk.image == image &&
+       hk_subresource_range_overlaps_view(&b->subresourceRange,
+                                          r->depth_att.iview,
+                                          VK_IMAGE_ASPECT_DEPTH_BIT, layers) &&
+       !hk_pass_merge_depth_excludes_descriptors(b->newLayout)) {
+      m->att_descriptor_reachable = true;
+      return;
+   }
+   if (r->stencil_att.iview && r->stencil_att.iview->vk.image == image &&
+       hk_subresource_range_overlaps_view(&b->subresourceRange,
+                                          r->stencil_att.iview,
+                                          VK_IMAGE_ASPECT_STENCIL_BIT,
+                                          layers) &&
+       !hk_pass_merge_stencil_excludes_descriptors(b->newLayout)) {
+      m->att_descriptor_reachable = true;
+      return;
+   }
+   if (hk_m5_image_aliases_attachment(r, image)) {
+      const VkImageAspectFlags am = b->subresourceRange.aspectMask;
+      if (((am & VK_IMAGE_ASPECT_COLOR_BIT) &&
+           !hk_pass_merge_layout_excludes_descriptors(b->newLayout)) ||
+          ((am & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+           !hk_pass_merge_depth_excludes_descriptors(b->newLayout)) ||
+          ((am & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+           !hk_pass_merge_stencil_excludes_descriptors(b->newLayout))) {
+         m->att_descriptor_reachable = true;
+      }
+   }
+}
+
 void
 hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
@@ -5885,6 +5971,7 @@ hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
          b->oldLayout != b->newLayout ||
             b->srcQueueFamilyIndex != b->dstQueueFamilyIndex,
          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ? NULL : image);
+      hk_m5_pass_merge_note_image_layout(&cmd->pass_merge, b, image);
    }
 }
 
@@ -6332,6 +6419,8 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       prev_cs->m5_chain = dc.saved_m5_chain;
       prev_cs->m5_order = dc.saved_m5_order;
       prev_cs->m5_layout_proof = dc.saved_m5_layout_proof;
+      prev_cs->m5_att_descriptor_reachable =
+         dc.saved_m5_att_descriptor_reachable;
       prev_cs->m5_ordered_att_bloom = dc.saved_m5_ordered_att_bloom;
       prev_cs->m5_ordered_alias_gen = dc.saved_m5_ordered_alias_gen;
       prev_cs->m5_ordered_att_img_count = dc.saved_m5_ordered_att_img_count;
@@ -6595,6 +6684,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    const char *slot = NULL;
    if (!why) {
       hk_m5_pass_desc_from_render(&prev_desc, prev);
+      prev_desc.descriptor_reachable =
+         m->att_descriptor_reachable || cs->m5_att_descriptor_reachable;
       hk_m5_pass_desc_from_info(&next_desc, info);
       why = hk_pass_merge_eval_subset(dev->dev.chip, &prev_desc, &next_desc,
                                       &subset);
@@ -6956,6 +7047,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       dc->saved_m5_chain = cs->m5_chain;
       dc->saved_m5_order = cs->m5_order;
       dc->saved_m5_layout_proof = cs->m5_layout_proof;
+      dc->saved_m5_att_descriptor_reachable = cs->m5_att_descriptor_reachable;
       dc->saved_m5_ordered_att_bloom = cs->m5_ordered_att_bloom;
       dc->saved_m5_ordered_alias_gen = cs->m5_ordered_alias_gen;
       dc->saved_m5_ordered_att_img_count = cs->m5_ordered_att_img_count;
@@ -7024,6 +7116,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    hk_pass_merge_chain_append(&cs->m5_chain, &m->chain);
    cs->m5_order = m->order;
    cs->m5_layout_proof = layout_proof;
+   cs->m5_att_descriptor_reachable = prev_desc.descriptor_reachable;
    cs->m5_ordered_att_bloom = ordered_att_bloom;
    cs->m5_ordered_alias_gen = ordered_alias_gen;
    cs->m5_ordered_att_img_count = ordered_att_img_count;
@@ -10416,6 +10509,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->non_local_src = false;
       merge->att_available = false;
       merge->any_image_transition = false;
+      merge->att_descriptor_reachable = false;
       merge->color_att_src = false;
       merge->att_local_avail_stages = cs->m5_att_local_avail_stages;
       hk_pass_merge_chain_reset(&merge->chain);
@@ -13105,14 +13199,51 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
 
    const struct vk_input_attachment_location_state *ial =
       &cmd->vk.dynamic_graphics_state.ial;
-   return hk_local_read_zs_aspect_read(
-             depth_written,
-             ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
-             main->local_read.ia_mask) ||
-          hk_local_read_zs_aspect_read(
-             stencil_written,
-             ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
-             main->local_read.ia_mask);
+   const bool depth_mapped = ial->depth_att != MESA_VK_ATTACHMENT_UNUSED;
+   const bool stencil_mapped = ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED;
+   if ((!depth_written || !depth_mapped) &&
+       (!stencil_written || !stencil_mapped))
+      return false;
+
+   /* A render pass subpass may list its depth/stencil attachment at multiple
+    * input attachment indices, whereas vk_render_pass records only the last
+    * index in ial->depth_att / ial->stencil_att. Collect every input index
+    * aliasing each aspect so a pipeline-library shader reading an earlier
+    * index still selects the late-Z/S feedback-loop twin without forcing late
+    * depth/stencil for shaders that only read unrelated input attachments. */
+   const uint8_t read_mask = main->local_read.ia_mask;
+   uint8_t depth_ia_mask =
+      ial->depth_att < 8 * sizeof(read_mask) ? BITFIELD_BIT(ial->depth_att) : 0;
+   uint8_t stencil_ia_mask =
+      ial->stencil_att < 8 * sizeof(read_mask) ? BITFIELD_BIT(ial->stencil_att)
+                                               : 0;
+   if (cmd->vk.render_pass && !cmd->in_meta && read_mask) {
+      const struct vk_subpass *subpass =
+         &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+      if (subpass->depth_stencil_attachment &&
+          subpass->depth_stencil_attachment->attachment !=
+             VK_ATTACHMENT_UNUSED) {
+         const uint32_t ds_att = subpass->depth_stencil_attachment->attachment;
+         const uint32_t limit = MIN2(subpass->input_count, 8u);
+         depth_ia_mask = 0;
+         stencil_ia_mask = 0;
+         for (uint32_t j = 0; j < limit; ++j) {
+            if (subpass->input_attachments[j].attachment == ds_att) {
+               if (subpass->input_attachments[j].aspects &
+                   VK_IMAGE_ASPECT_DEPTH_BIT)
+                  depth_ia_mask |= BITFIELD_BIT(j);
+               if (subpass->input_attachments[j].aspects &
+                   VK_IMAGE_ASPECT_STENCIL_BIT)
+                  stencil_ia_mask |= BITFIELD_BIT(j);
+            }
+         }
+      }
+   }
+
+   return hk_local_read_zs_aspect_read_mask(depth_written, depth_mapped,
+                                            depth_ia_mask, read_mask) ||
+          hk_local_read_zs_aspect_read_mask(stencil_written, stencil_mapped,
+                                            stencil_ia_mask, read_mask);
 }
 
 /* Whether a draw may read, as an input attachment, what the pass cleared at its
