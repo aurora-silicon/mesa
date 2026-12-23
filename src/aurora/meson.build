@@ -1498,8 +1498,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Passes with a discarded draw beside one that is not, whose vertex shader
-  # stores to a buffer or captures transform feedback.
+  # Passes with a discarded draw beside one that is not, whose vertex and
+  # fragment shaders store to buffers or capture transform feedback.
   foreach chip : ['g15s', 'g17p', 'g17s']
     test(
       'hk-' + chip + '-discard-side-effects',

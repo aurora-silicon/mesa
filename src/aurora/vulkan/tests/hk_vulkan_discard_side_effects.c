@@ -2,14 +2,16 @@
  * SPDX-License-Identifier: MIT
  *
  * A draw with rasterizer discard runs its vertex shader for what it writes to
- * memory and does nothing else: it writes no depth and no stencil, and no
- * sample of it passes an occlusion query.
+ * memory and does nothing else: it writes no colour, depth or stencil, runs no
+ * fragment shader, and no sample of it passes an occlusion query.
  *
- * Each pass draws one half of the target with discard and the other half
- * without, in both orders, with and without a depth and a stencil test. The
- * vertex shader writes nothing, stores to a buffer or captures transform
- * feedback. The test compares both attachments, the two queries and what the
- * vertex shader wrote.
+ * Each pass has one draw with discard and one without, in both orders, with
+ * and without a depth and a stencil test. The vertex shader writes nothing,
+ * stores to a buffer or captures transform feedback. The fragment shader is
+ * absent, writes a colour, or also counts its invocations in a buffer, the
+ * last one with and without blending. The draws either have one half of the
+ * target and one query each, or share the whole target and one query, so that
+ * nothing but the discard changes between them.
  *
  * The no-op DRM shim draws nothing. With --shim the test only records and
  * submits the passes.
@@ -36,18 +38,31 @@
       }                                                                        \
    } while (0)
 
-#define SIZE   64
-#define FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
+#define SIZE         64
+#define COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+#define ZS_FORMAT    VK_FORMAT_D32_SFLOAT_S8_UINT
 
-enum writes { PLAIN, STORE, CAPTURE, NUM_WRITES };
-static const char *const writes_name[] = {"nothing", "a buffer",
+enum vertex_writes { PLAIN, STORE, CAPTURE, NUM_VERTEX_WRITES };
+static const char *const vertex_name[] = {"nothing", "a buffer",
                                           "transform feedback"};
 
-/* What the GPU writes, in one mapped buffer. */
+enum fragment { NONE, COLOR, COUNT, COUNT_AND_BLEND, NUM_FRAGMENT };
+static const char *const fragment_name[] = {
+   "none", "writes a colour", "writes a colour and a buffer",
+   "blends a colour and writes a buffer"};
+
+/* What the GPU writes, in one mapped buffer. The two entries at the end are
+ * for the two draws. */
 struct result {
+   uint32_t color[SIZE][SIZE];
    float depth[SIZE][SIZE];
    uint8_t stencil[SIZE][SIZE];
    uint32_t values[2][3];
+   uint32_t fragments[2];
+};
+
+struct push {
+   VkDeviceAddress values, fragments;
 };
 
 static VkDevice dev;
@@ -80,10 +95,10 @@ allocate(VkPhysicalDevice pdev, const VkMemoryRequirements *req,
    return mem;
 }
 
-static VkPipeline
-pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
+static VkShaderModule
+module(const uint32_t *code, size_t size)
 {
-   VkShaderModule vert;
+   VkShaderModule m;
    CHECK(vkCreateShaderModule(
       dev,
       &(VkShaderModuleCreateInfo){
@@ -91,7 +106,29 @@ pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
          .codeSize = size,
          .pCode = code,
       },
-      NULL, &vert));
+      NULL, &m));
+   return m;
+}
+#define MODULE(name) module(name, sizeof(name))
+
+static VkPipeline
+pipeline(VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag,
+         bool blend)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vert,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = frag,
+         .pName = "main",
+      },
+   };
    const VkStencilOpState replace = {
       .failOp = VK_STENCIL_OP_REPLACE,
       .passOp = VK_STENCIL_OP_REPLACE,
@@ -104,6 +141,7 @@ pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
    const VkDynamicState dynamic[] = {
       VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+      VK_DYNAMIC_STATE_FRONT_FACE,
       VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
       VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
    };
@@ -115,17 +153,13 @@ pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
          .pNext =
             &(VkPipelineRenderingCreateInfo){
                .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-               .depthAttachmentFormat = FORMAT,
-               .stencilAttachmentFormat = FORMAT,
+               .colorAttachmentCount = 1,
+               .pColorAttachmentFormats = &(VkFormat){COLOR_FORMAT},
+               .depthAttachmentFormat = ZS_FORMAT,
+               .stencilAttachmentFormat = ZS_FORMAT,
             },
-         .stageCount = 1,
-         .pStages =
-            &(VkPipelineShaderStageCreateInfo){
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-               .stage = VK_SHADER_STAGE_VERTEX_BIT,
-               .module = vert,
-               .pName = "main",
-            },
+         .stageCount = frag ? 2 : 1,
+         .pStages = stages,
          .pVertexInputState =
             &(VkPipelineVertexInputStateCreateInfo){
                .sType =
@@ -166,6 +200,21 @@ pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
                .front = replace,
                .back = replace,
             },
+         .pColorBlendState =
+            &(VkPipelineColorBlendStateCreateInfo){
+               .sType =
+                  VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+               .attachmentCount = 1,
+               .pAttachments =
+                  &(VkPipelineColorBlendAttachmentState){
+                     .blendEnable = blend,
+                     .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+                     .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+                     .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+                     .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+                     .colorWriteMask = frag ? 0xf : 0,
+                  },
+            },
          .pDynamicState =
             &(VkPipelineDynamicStateCreateInfo){
                .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
@@ -175,8 +224,40 @@ pipeline(VkPipelineLayout layout, const uint32_t *code, size_t size)
          .layout = layout,
       },
       NULL, &p));
-   vkDestroyShaderModule(dev, vert, NULL);
    return p;
+}
+
+static VkImage
+image(VkPhysicalDevice pdev, VkFormat format, VkImageUsageFlags usage,
+      VkImageAspectFlags aspects, VkImageView *view)
+{
+   VkImage img;
+   CHECK(vkCreateImage(dev,
+                       &(VkImageCreateInfo){
+                          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                          .imageType = VK_IMAGE_TYPE_2D,
+                          .format = format,
+                          .extent = {SIZE, SIZE, 1},
+                          .mipLevels = 1,
+                          .arrayLayers = 1,
+                          .samples = VK_SAMPLE_COUNT_1_BIT,
+                          .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       },
+                       NULL, &img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, img, &req);
+   CHECK(vkBindImageMemory(dev, img, allocate(pdev, &req, 0, 0), 0));
+   CHECK(vkCreateImageView(
+      dev,
+      &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = format,
+         .subresourceRange = {aspects, 0, 1, 0, 1},
+      },
+      NULL, view));
+   return img;
 }
 
 int
@@ -210,11 +291,11 @@ main(int argc, char **argv)
    };
    vkGetPhysicalDeviceFeatures2(pdev, &features);
    VkFormatProperties format;
-   vkGetPhysicalDeviceFormatProperties(pdev, FORMAT, &format);
-   const bool stores = features.features.vertexPipelineStoresAndAtomics;
-   printf("%s: vertex stores %u, transform feedback %u\n", props.deviceName,
-          stores, xfb.transformFeedback);
-   if ((!stores && !xfb.transformFeedback) ||
+   vkGetPhysicalDeviceFormatProperties(pdev, ZS_FORMAT, &format);
+   printf("%s: transform feedback %u\n", props.deviceName,
+          xfb.transformFeedback);
+   if (!features.features.vertexPipelineStoresAndAtomics ||
+       !features.features.fragmentStoresAndAtomics ||
        !features.features.occlusionQueryPrecise ||
        !(format.optimalTilingFeatures &
          VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
@@ -250,7 +331,8 @@ main(int argc, char **argv)
          .pEnabledFeatures =
             &(VkPhysicalDeviceFeatures){
                .occlusionQueryPrecise = true,
-               .vertexPipelineStoresAndAtomics = stores,
+               .vertexPipelineStoresAndAtomics = true,
+               .fragmentStoresAndAtomics = true,
             },
       },
       NULL, &dev));
@@ -261,37 +343,15 @@ main(int argc, char **argv)
    PROC(vkCmdBeginTransformFeedbackEXT);
    PROC(vkCmdEndTransformFeedbackEXT);
 
-   VkImage image;
-   CHECK(vkCreateImage(
-      dev,
-      &(VkImageCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-         .imageType = VK_IMAGE_TYPE_2D,
-         .format = FORMAT,
-         .extent = {SIZE, SIZE, 1},
-         .mipLevels = 1,
-         .arrayLayers = 1,
-         .samples = VK_SAMPLE_COUNT_1_BIT,
-         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-      },
-      NULL, &image));
-   VkMemoryRequirements req;
-   vkGetImageMemoryRequirements(dev, image, &req);
-   CHECK(vkBindImageMemory(dev, image, allocate(pdev, &req, 0, 0), 0));
-   const VkImageSubresourceRange range = {
-      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-   VkImageView view;
-   CHECK(vkCreateImageView(
-      dev,
-      &(VkImageViewCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-         .image = image,
-         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-         .format = FORMAT,
-         .subresourceRange = range,
-      },
-      NULL, &view));
+   VkImageView color_view, zs_view;
+   const VkImageAspectFlags zs_aspects =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkImage color =
+      image(pdev, COLOR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &color_view);
+   const VkImage zs =
+      image(pdev, ZS_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            zs_aspects, &zs_view);
 
    VkBuffer buffer;
    CHECK(vkCreateBuffer(
@@ -308,6 +368,7 @@ main(int argc, char **argv)
                 : 0),
       },
       NULL, &buffer));
+   VkMemoryRequirements req;
    vkGetBufferMemoryRequirements(dev, buffer, &req);
    VkDeviceMemory mem = allocate(pdev, &req,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -330,6 +391,8 @@ main(int argc, char **argv)
                               .queryCount = 2,
                            },
                            NULL, &queries));
+   const VkShaderStageFlags stages =
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
    VkPipelineLayout layout;
    CHECK(vkCreatePipelineLayout(
       dev,
@@ -337,8 +400,7 @@ main(int argc, char **argv)
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
          .pushConstantRangeCount = 1,
          .pPushConstantRanges =
-            &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT, 0,
-                                   sizeof(address)},
+            &(VkPushConstantRange){stages, 0, sizeof(struct push)},
       },
       NULL, &layout));
    VkCommandPool pool;
@@ -359,23 +421,28 @@ main(int argc, char **argv)
       },
       &cmd));
 
+   const VkShaderModule verts[] = {MODULE(discard_vert),
+                                   MODULE(discard_vert_store),
+                                   MODULE(discard_vert_capture)};
+   const VkShaderModule count = MODULE(discard_frag_store);
+   const VkShaderModule frags[] = {VK_NULL_HANDLE, MODULE(discard_frag), count,
+                                   count};
    unsigned passes = 0, failures = 0;
-   for (unsigned writes = 0; writes < NUM_WRITES; ++writes) {
-      if ((writes == STORE && !stores) ||
-          (writes == CAPTURE && !xfb.transformFeedback))
+
+   for (unsigned v = 0; v < NUM_VERTEX_WRITES * NUM_FRAGMENT; ++v) {
+      const enum vertex_writes writes = v / NUM_FRAGMENT;
+      const enum fragment fragment = v % NUM_FRAGMENT;
+      if (writes == CAPTURE && !xfb.transformFeedback)
          continue;
 
-      const VkPipeline pipe =
-         writes == PLAIN
-            ? pipeline(layout, discard_vert_plain, sizeof(discard_vert_plain))
-         : writes == STORE
-            ? pipeline(layout, discard_vert_store, sizeof(discard_vert_store))
-            : pipeline(layout, discard_vert_capture,
-                       sizeof(discard_vert_capture));
+      const VkPipeline pipe = pipeline(layout, verts[writes], frags[fragment],
+                                       fragment == COUNT_AND_BLEND);
 
-      for (unsigned variant = 0; variant < 8; ++variant) {
+      for (unsigned variant = 0; variant < 16; ++variant) {
          const bool depth = variant & 1, stencil = variant & 2;
-         const unsigned discarded = variant >> 2;
+         /* The draws differ in nothing but the discard. */
+         const bool shared = variant & 4;
+         const unsigned discarded = variant >> 3;
 
          memset(result, 0, sizeof(*result));
          CHECK(vkResetCommandBuffer(cmd, 0));
@@ -383,27 +450,38 @@ main(int argc, char **argv)
             cmd, &(VkCommandBufferBeginInfo){
                     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                  }));
-         VkImageMemoryBarrier2 barrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .dstAccessMask =
-               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .image = image,
-            .subresourceRange = range,
-         };
+         VkImageMemoryBarrier2 barriers[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            barriers[i] = (VkImageMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .dstAccessMask =
+                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .image = i ? zs : color,
+               .subresourceRange = {i ? zs_aspects : VK_IMAGE_ASPECT_COLOR_BIT,
+                                    0, 1, 0, 1},
+            };
+         }
          const VkDependencyInfo dependency = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &barrier,
+            .imageMemoryBarrierCount = 2,
+            .pImageMemoryBarriers = barriers,
          };
          vkCmdPipelineBarrier2(cmd, &dependency);
          vkCmdResetQueryPool(cmd, queries, 0, 2);
-         const VkRenderingAttachmentInfo attachment = {
+         const VkRenderingAttachmentInfo color_attachment = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = view,
+            .imageView = color_view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingAttachmentInfo zs_attachment = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = zs_view,
             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -414,51 +492,72 @@ main(int argc, char **argv)
                                 .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                                 .renderArea = {{0, 0}, {SIZE, SIZE}},
                                 .layerCount = 1,
-                                .pDepthAttachment = &attachment,
-                                .pStencilAttachment = &attachment,
+                                .colorAttachmentCount = 1,
+                                .pColorAttachments = &color_attachment,
+                                .pDepthAttachment = &zs_attachment,
+                                .pStencilAttachment = &zs_attachment,
                              });
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
          vkCmdSetDepthTestEnable(cmd, depth);
          vkCmdSetStencilTestEnable(cmd, stencil);
+         vkCmdSetFrontFace(cmd, discarded ? VK_FRONT_FACE_CLOCKWISE
+                                          : VK_FRONT_FACE_COUNTER_CLOCKWISE);
          for (unsigned draw = 0; draw < 2; ++draw) {
-            const VkDeviceSize offset =
-               offsetof(struct result, values) + draw * sizeof(uint32_t[3]);
-            const VkDeviceAddress data = address + offset;
-            vkCmdSetRasterizerDiscardEnable(cmd, draw == discarded);
-            vkCmdSetScissor(
-               cmd, 0, 1,
-               &(VkRect2D){{draw * SIZE / 2, 0}, {SIZE / 2, SIZE}});
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                               sizeof(data), &data);
-            vkCmdBeginQuery(cmd, queries, draw, VK_QUERY_CONTROL_PRECISE_BIT);
-            if (writes == CAPTURE) {
-               vkCmdBindTransformFeedbackBuffersEXT(
-                  cmd, 0, 1, &buffer, &offset,
-                  &(VkDeviceSize){sizeof(uint32_t[3])});
-               vkCmdBeginTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
+            const bool first = !shared || draw == 0;
+            const bool last = !shared || draw == 1;
+            if (first) {
+               const VkDeviceSize offset =
+                  offsetof(struct result, values) + draw * sizeof(uint32_t[3]);
+               const VkDeviceSize size =
+                  shared ? sizeof(uint32_t[2][3]) : sizeof(uint32_t[3]);
+               const struct push push = {
+                  .values = address + offset,
+                  .fragments = address + offsetof(struct result, fragments) +
+                               draw * sizeof(uint32_t),
+               };
+               const VkRect2D scissor = {
+                  {draw * SIZE / 2, 0}, {shared ? SIZE : SIZE / 2, SIZE}};
+               vkCmdSetScissor(cmd, 0, 1, &scissor);
+               vkCmdPushConstants(cmd, layout, stages, 0, sizeof(push), &push);
+               vkCmdBeginQuery(cmd, queries, draw,
+                               VK_QUERY_CONTROL_PRECISE_BIT);
+               if (writes == CAPTURE) {
+                  vkCmdBindTransformFeedbackBuffersEXT(cmd, 0, 1, &buffer,
+                                                       &offset, &size);
+                  vkCmdBeginTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
+               }
             }
+            vkCmdSetRasterizerDiscardEnable(cmd, draw == discarded);
             vkCmdDraw(cmd, 3, 1, 0, 0);
-            if (writes == CAPTURE)
-               vkCmdEndTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
-            vkCmdEndQuery(cmd, queries, draw);
+            if (last) {
+               if (writes == CAPTURE)
+                  vkCmdEndTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
+               vkCmdEndQuery(cmd, queries, shared ? 0 : draw);
+            }
          }
          vkCmdEndRendering(cmd);
-         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+         barriers[0].oldLayout = barriers[1].oldLayout =
+            VK_IMAGE_LAYOUT_GENERAL;
          vkCmdPipelineBarrier2(cmd, &dependency);
-         vkCmdCopyImageToBuffer(
-            cmd, image, VK_IMAGE_LAYOUT_GENERAL, buffer, 2,
-            (VkBufferImageCopy[]){
-               {
-                  .bufferOffset = offsetof(struct result, depth),
-                  .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+         const struct {
+            VkImage image;
+            VkImageAspectFlags aspect;
+            VkDeviceSize offset;
+         } copies[] = {
+            {color, VK_IMAGE_ASPECT_COLOR_BIT, offsetof(struct result, color)},
+            {zs, VK_IMAGE_ASPECT_DEPTH_BIT, offsetof(struct result, depth)},
+            {zs, VK_IMAGE_ASPECT_STENCIL_BIT,
+             offsetof(struct result, stencil)},
+         };
+         for (unsigned i = 0; i < 3; ++i) {
+            vkCmdCopyImageToBuffer(
+               cmd, copies[i].image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1,
+               &(VkBufferImageCopy){
+                  .bufferOffset = copies[i].offset,
+                  .imageSubresource = {copies[i].aspect, 0, 0, 1},
                   .imageExtent = {SIZE, SIZE, 1},
-               },
-               {
-                  .bufferOffset = offsetof(struct result, stencil),
-                  .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1},
-                  .imageExtent = {SIZE, SIZE, 1},
-               },
-            });
+               });
+         }
          vkCmdPipelineBarrier2(
             cmd, &(VkDependencyInfo){
                     .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -485,43 +584,63 @@ main(int argc, char **argv)
          if (shim)
             continue;
 
-         uint64_t count[2] = {0};
+         /* The left and the right half, and what belongs to their draws. */
+         uint64_t samples[2] = {0};
          CHECK(vkGetQueryPoolResults(
-            dev, queries, 0, 2, sizeof(count), count, sizeof(count[0]),
+            dev, queries, 0, shared ? 1 : 2, sizeof(samples), samples,
+            sizeof(samples[0]),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-         for (unsigned draw = 0; draw < 2; ++draw) {
-            const bool draws = draw != discarded;
-            const float want_depth = draws && depth ? 0.25f : 1.0f;
-            const uint8_t want_stencil = draws && stencil;
-            const uint64_t want_count = draws ? SIZE * SIZE / 2 : 0;
-            unsigned wrong_depth = 0, wrong_stencil = 0, wrong_values = 0;
+         bool failed = false;
+         char what[512];
+         int length = 0;
+         for (unsigned half = 0; half < 2; ++half) {
+            const bool drawn = shared || half != discarded;
+            /* 0.2 in each channel, once. */
+            const uint32_t want_color =
+               drawn && fragment != NONE ? 0x33333333 : 0;
+            const float want_depth = drawn && depth ? 0.25f : 1.0f;
+            const uint8_t want_stencil = drawn && stencil;
+            /* Both draws count in the first entry if they share it. */
+            const uint32_t want_samples =
+               shared ? (half ? 0 : SIZE * SIZE) : drawn * SIZE * SIZE / 2;
+            const uint32_t want_fragments =
+               fragment >= COUNT ? want_samples : 0;
+            const bool wrote =
+               writes == CAPTURE || (writes == STORE && !(shared && half));
+            unsigned colors = 0, depths = 0, stencils = 0, values = 0;
             for (unsigned y = 0; y < SIZE; ++y) {
-               for (unsigned i = 0; i < SIZE / 2; ++i) {
-                  const unsigned x = draw * SIZE / 2 + i;
-                  wrong_depth += result->depth[y][x] != want_depth;
-                  wrong_stencil += result->stencil[y][x] != want_stencil;
+               for (unsigned x = half * SIZE / 2; x < (half + 1) * SIZE / 2;
+                    ++x) {
+                  colors += result->color[y][x] != want_color;
+                  depths += result->depth[y][x] != want_depth;
+                  stencils += result->stencil[y][x] != want_stencil;
                }
             }
-            for (unsigned v = 0; v < 3; ++v)
-               wrong_values += result->values[draw][v] !=
-                               (writes == PLAIN ? 0 : v + 1);
-            if (wrong_depth || wrong_stencil || wrong_values ||
-                count[draw] != want_count) {
-               ++failures;
-               printf("FAIL vertex shader writes %s, depth test %u, stencil "
-                      "test %u, draw %u %s discard: %u wrong depths, %u wrong "
-                      "stencils, %u wrong values, %llu samples, expected "
-                      "%llu\n",
-                      writes_name[writes], depth, stencil, draw,
-                      draws ? "without" : "with", wrong_depth, wrong_stencil,
-                      wrong_values, (unsigned long long)count[draw],
-                      (unsigned long long)want_count);
-            }
+            for (unsigned i = 0; i < 3; ++i)
+               values += result->values[half][i] != (wrote ? i + 1 : 0);
+            failed |= colors || depths || stencils || values ||
+                      samples[half] != want_samples ||
+                      result->fragments[half] != want_fragments;
+            length += snprintf(
+               what + length, sizeof(what) - length,
+               "   %s: wrong are %u colours, %u depths, %u stencils, %u vertex "
+               "values; %u samples of %u, %u fragments of %u\n",
+               half ? "right" : "left ", colors, depths, stencils, values,
+               (unsigned)samples[half], want_samples, result->fragments[half],
+               want_fragments);
+         }
+         if (failed) {
+            ++failures;
+            printf("FAIL vertex shader writes %s, fragment shader: %s, depth "
+                   "test %u, stencil test %u, %s, draw %u discarded\n%s",
+                   vertex_name[writes], fragment_name[fragment], depth, stencil,
+                   shared ? "same area and query" : "half the target each",
+                   discarded, what);
          }
       }
       vkDestroyPipeline(dev, pipe, NULL);
    }
 
-   printf("%u passes, %u draws failed\n", passes, failures);
+   printf("%u passes, %u failed\n", passes, failures);
    return failures != 0;
 }

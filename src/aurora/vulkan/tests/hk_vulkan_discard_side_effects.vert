@@ -4,12 +4,12 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 
-layout(buffer_reference, std430) writeonly buffer Out {
+layout(buffer_reference, std430) writeonly buffer Values {
    uint values[];
 };
 
 layout(push_constant) uniform Push {
-   Out data;
+   Values vertices, fragments;
 };
 
 #ifdef CAPTURE
@@ -21,7 +21,7 @@ void
 main()
 {
 #ifdef STORE
-   data.values[gl_VertexIndex] = gl_VertexIndex + 1;
+   vertices.values[gl_VertexIndex] = gl_VertexIndex + 1;
 #endif
 #ifdef CAPTURE
    value = gl_VertexIndex + 1;
