@@ -23856,16 +23856,14 @@ after_schedule:
     * of texture publications on AGX3B. */
    if (!ctx->is_preamble && !key->is_helper && !key->fast_compile &&
        agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
-         const struct agx_shader_profile *profile = agx_shader_profile(nir);
-         if ((ctx->stage == MESA_SHADER_FRAGMENT &&
-              profile->remat == AGX_REMAT_OPAQUE) ||
-             (ctx->stage == MESA_SHADER_VERTEX && profile->skin_shadow))
-            agx3_space_allocated_reads(ctx, 6);
-         else if (ctx->stage == MESA_SHADER_COMPUTE &&
-                  profile->kind == AGX_PROFILE_LIGHT)
-            agx3_space_allocated_reads(ctx, 3);
-      }
+      const struct agx_shader_profile *profile = agx_shader_profile(nir);
+      if ((ctx->stage == MESA_SHADER_FRAGMENT &&
+           profile->remat == AGX_REMAT_OPAQUE) ||
+          (ctx->stage == MESA_SHADER_VERTEX && profile->skin_shadow))
+         agx3_space_allocated_reads(ctx, 6);
+      else if (ctx->stage == MESA_SHADER_COMPUTE &&
+               profile->kind == AGX_PROFILE_LIGHT)
+         agx3_space_allocated_reads(ctx, 3);
 
       if (ctx->stage == MESA_SHADER_FRAGMENT) {
          agx3_space_sample_offsets(ctx);
