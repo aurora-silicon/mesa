@@ -3454,6 +3454,12 @@ struct hk_cs {
     * pass, not a part split off or continued. */
    bool g17p_pass_begins, g17p_pass_ends;
 
+   /* Attachments (a mask of HK_RENDER_PACK_SLOTS) whose memory is older than
+    * what the current pass loads: those that it clears, and those that an
+    * earlier pass in this stream cleared or drew. No barrier in the pass tells
+    * of a draw that reads one of them (hk_fs_reads_stale_atts()). */
+   uint16_t stale_atts;
+
    /* Partial-MRT HSR per-stream tracking:
     * - bg_live_mask: bound colour attachments whose stream BG shader (bg.main
     *   or bg.partial) holds live contents that ISP HSR must not skip.
