@@ -3885,6 +3885,29 @@ agx_forget_shade_model_qualifiers(nir_shader *nir)
       nir->info.known_interpolation_qualifiers = false;
 }
 
+/* The hardware interpolates at most AGX_MAX_INTERPOLATED_WORDS user words.
+ * When the driver synthesized gl_PrimitiveID for a tessellation evaluation
+ * shader or a passthrough geometry shader, drop it again if keeping it would
+ * push the UVS layout past that limit (matching Borealis). The fragment shader
+ * then falls back to hardware-generated primitive ID. */
+static void
+agx_drop_overflow_prim_id(nir_shader *nir, bool layer_as_varying)
+{
+   if (!(nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID))
+      return;
+
+   unsigned words = agx_nir_user_words(nir);
+   if (!layer_as_varying && (nir->info.outputs_written & VARYING_BIT_LAYER))
+      words--;
+   if (words <= AGX_MAX_INTERPOLATED_WORDS)
+      return;
+
+   NIR_PASS(_, nir, nir_remove_outputs, MESA_SHADER_FRAGMENT,
+            VARYING_BIT_PRIMITIVE_ID, 0);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir->info.outputs_written &= ~VARYING_BIT_PRIMITIVE_ID;
+}
+
 /* Does not take ownership of key. Clones if necessary. */
 
 static struct agx_compiled_shader *
@@ -4004,6 +4027,8 @@ agx_compile_variant(struct agx_device *dev,
          if (agx_chip_is_agx3d(dev->chip)) {
             if (key->layer_as_varying)
                NIR_PASS(_, nir, agx_nir_lower_default_layer);
+            if (key->write_patch_id)
+               agx_drop_overflow_prim_id(nir, key->layer_as_varying);
             NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs, key->layer_as_varying,
                      false, -1);
          } else {
@@ -4024,8 +4049,11 @@ agx_compile_variant(struct agx_device *dev,
                         VARYING_BIT_LAYER, VARYING_BIT_LAYER);
                nir->info.outputs_written &= ~VARYING_BIT_LAYER;
             }
-            NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs,
-                     agx_chip_native_agx3(dev->chip), false, -1);
+            const bool layer_as_varying = agx_chip_native_agx3(dev->chip);
+            if (key->write_patch_id)
+               agx_drop_overflow_prim_id(nir, layer_as_varying);
+            NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs, layer_as_varying, false,
+                     -1);
          }
       } else {
          if (agx_chip_g17_m5(dev->chip) && !nir->info.vs.tes_poly)
@@ -4494,11 +4522,16 @@ agx_compile_variant(struct agx_device *dev,
             key_->gs.flat_varyings & VARYING_BIT_LAYER;
          if (layer_as_varying)
             NIR_PASS(_, gs_copy, agx_nir_lower_default_layer);
+         if (so->is_passthrough_gs)
+            agx_drop_overflow_prim_id(gs_copy, layer_as_varying);
          NIR_PASS(_, gs_copy, agx_nir_lower_uvs, &uvs, layer_as_varying,
                   false, -1);
       } else {
-         NIR_PASS(_, gs_copy, agx_nir_lower_uvs, &uvs,
-                  agx_chip_native_agx3(dev->chip), false, -1);
+         const bool layer_as_varying = agx_chip_native_agx3(dev->chip);
+         if (so->is_passthrough_gs)
+            agx_drop_overflow_prim_id(gs_copy, layer_as_varying);
+         NIR_PASS(_, gs_copy, agx_nir_lower_uvs, &uvs, layer_as_varying, false,
+                  -1);
       }
 
       compiled->gs_copy =
