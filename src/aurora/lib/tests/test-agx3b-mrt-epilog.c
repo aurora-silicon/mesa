@@ -1311,10 +1311,26 @@ each_sample_apart(nir_shader *s, nir_intrinsic_op op, unsigned src,
 
 enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
 
-enum kept_kind { NO_OUTPUT, MASK_NONE, A2C_MASK_NONE, A2C_BLEND };
+enum kept_kind {
+   NO_OUTPUT,
+   MASK_NONE,
+   WRITE_OFF,
+   NO_OUTPUT_WRITE_OFF,
+   A2C_MASK_NONE,
+   A2C_WRITE_OFF,
+   A2C_BLEND,
+   A2C_BLEND_WRITE_OFF,
+};
 static const char *const kept_kinds[] = {
-   "no colour output", "write mask 0", "alpha to coverage, write mask 0",
-   "alpha to coverage, blend"};
+   "no colour output",
+   "write mask 0",
+   "colour write off",
+   "no colour output, colour write off",
+   "alpha to coverage, write mask 0",
+   "alpha to coverage, colour write off",
+   "alpha to coverage, blend",
+   "alpha to coverage, blend, last colour write off",
+};
 
 static bool
 test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
@@ -1322,7 +1338,8 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
                  const enum pipe_format formats[2])
 {
    const bool m5 = agx_chip_g17_m5(chip);
-   const bool a2c = kind == A2C_MASK_NONE || kind == A2C_BLEND;
+   const bool a2c = kind >= A2C_MASK_NONE;
+   const bool output = kind != NO_OUTPUT && kind != NO_OUTPUT_WRITE_OFF;
    const unsigned wanted =
       BITFIELD_MASK(samples) & (late == LATE_API ? 0x5 : 0xf);
    const unsigned targets = formats[1] == PIPE_FORMAT_NONE ? 1 : 2;
@@ -1333,9 +1350,16 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
    for (unsigned rt = 0; rt < targets; ++rt) {
       key.remap[rt] = rt;
       key.rt_formats[rt] = formats[rt];
-      key.blend.rt[rt].mode = blend_mode(kind == A2C_BLEND);
-      key.blend.rt[rt].colormask = kind == A2C_BLEND ? 0xf : 0;
-      if (kind != NO_OUTPUT) {
+      /* As hk_fs_link_key_build() describes a colour with its write off. */
+      const bool off =
+         kind == WRITE_OFF || kind == NO_OUTPUT_WRITE_OFF ||
+         kind == A2C_WRITE_OFF ||
+         (kind == A2C_BLEND_WRITE_OFF && rt == targets - 1);
+      const bool blend = kind >= A2C_BLEND && !off;
+      key.preserve_rt |= off ? BITFIELD_BIT(rt) : 0;
+      key.blend.rt[rt].mode = blend_mode(blend);
+      key.blend.rt[rt].colormask = blend || off ? 0xf : 0;
+      if (output) {
          key.link.loc_written |= BITFIELD_BIT(rt);
          key.link.size_32 |= BITFIELD_BIT(rt);
          key.link.colour_comps |= 0xfu << (4 * rt);
