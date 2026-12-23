@@ -48,6 +48,8 @@ multiplies_half(const nir_alu_instr *mul)
 {
    for (unsigned i = 0; i < 2; ++i) {
       nir_alu_instr *src = nir_def_as_alu_or_null(mul->src[i].src.ssa);
+      while (src && src->op == nir_op_fneg)
+         src = nir_def_as_alu_or_null(src->src[0].src.ssa);
       if (src && src->op == nir_op_f2f32 && src->src[0].src.ssa->bit_size == 16)
          return true;
    }

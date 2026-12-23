@@ -2733,7 +2733,9 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
       const uint64_t reserved = group ? group->reserved_halves : 0;
       bool placed = false;
       bool have_fallback = false;
+      bool fallback_own_slot = false;
       uint16_t fallback_coord = staging_base;
+      const uint16_t slot_bit = 1u << (slot - 1);
       for (unsigned c = 0; c < max_banks && !placed; ++c) {
          const uint16_t start = first + 8 * c;
          const uint16_t check_start = banked_read ? start : 0;
@@ -2742,8 +2744,10 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
             continue;
          const uint16_t conflict = agx3_staging_conflicts(
             banks, check_start, bank_span);
-         if (!have_fallback) {
+         const bool own_slot = conflict == slot_bit;
+         if (!have_fallback || (own_slot && !fallback_own_slot)) {
             have_fallback = true;
+            fallback_own_slot = own_slot;
             bank_retire = conflict;
             fallback_coord = banked_read ? start : staging_base;
          }
