@@ -2568,10 +2568,13 @@ sm_outline_cf_list_recursive(nir_shader *nir, nir_function_impl *impl,
    return sm_outline_single_region(nir, impl, cf_list, is_subregion);
 }
 
+/* An output store without its value. Each component of the value is a constant
+ * or, if it has a variable, computed in the loop. */
 struct sm_output {
    nir_intrinsic_instr *store;
-   nir_variable *value;
-   unsigned offset;
+   unsigned offset, bit_size;
+   nir_variable *vars[NIR_MAX_VEC_COMPONENTS];
+   nir_const_value constants[NIR_MAX_VEC_COMPONENTS];
 };
 
 /* Main runs inside the state-machine loop, but a vertex program writes its
@@ -2579,12 +2582,19 @@ struct sm_output {
  * only the values of a vertex or evaluation shader's outputs in main and take
  * the stores out, for sm_put_outputs() to write them behind the loop.
  *
+ * The loop holds each variable in a register from turn to turn. Write it where
+ * the component is computed, not where the store was, or a slot has to hold
+ * the value in between as well. Constants need neither.
+ *
  * nir_lower_io_vars_to_temporaries() left every store at the top level and at
- * a constant offset. The order of any other store would matter: then take none
- * out. */
+ * a constant offset, and returns are lowered. In any other shader the place of
+ * a store matters: then take none out. */
 static void
 sm_take_outputs(nir_function_impl *impl, struct util_dynarray *outputs)
 {
+   if (sm_cf_list_has_escaping_jump(&impl->body, false))
+      return;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -2600,19 +2610,25 @@ sm_take_outputs(nir_function_impl *impl, struct util_dynarray *outputs)
          struct sm_output output = {
             .store = store,
             .offset = nir_src_as_uint(store->src[1]),
+            .bit_size = nir_src_bit_size(store->src[0]),
          };
          util_dynarray_append_typed(outputs, struct sm_output, output);
       }
    }
 
    util_dynarray_foreach(outputs, struct sm_output, output) {
-      nir_def *value = output->store->src[0].ssa;
-      nir_builder b = nir_builder_at(nir_before_instr(&output->store->instr));
-      output->value = nir_local_variable_create(
-         impl, sm_slot_glsl_type(value->bit_size, value->num_components),
-         "fp64_sm_output");
-      nir_store_var(&b, output->value, value,
-                    nir_component_mask(value->num_components));
+      for (unsigned c = 0; c < output->store->num_components; ++c) {
+         nir_scalar value = nir_scalar_resolved(output->store->src[0].ssa, c);
+         if (nir_scalar_is_const(value)) {
+            output->constants[c] = nir_scalar_as_const_value(value);
+            continue;
+         }
+         output->vars[c] = nir_local_variable_create(
+            impl, sm_slot_glsl_type(output->bit_size, 1), "fp64_sm_output");
+         nir_builder b = nir_builder_at(
+            nir_after_instr_and_phis(nir_def_instr(value.def)));
+         nir_store_var(&b, output->vars[c], nir_mov_scalar(&b, value), 1);
+      }
       nir_instr_remove(&output->store->instr);
    }
 }
@@ -2622,7 +2638,15 @@ sm_put_outputs(nir_function_impl *impl, struct util_dynarray *outputs)
 {
    nir_builder b = nir_builder_at(nir_after_impl(impl));
    util_dynarray_foreach(outputs, struct sm_output, output) {
-      output->store->src[0] = nir_src_for_ssa(nir_load_var(&b, output->value));
+      const unsigned count = output->store->num_components;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < count; ++c) {
+         comps[c] = output->vars[c]
+                       ? nir_load_var(&b, output->vars[c])
+                       : nir_build_imm(&b, 1, output->bit_size,
+                                       &output->constants[c]);
+      }
+      output->store->src[0] = nir_src_for_ssa(nir_vec(&b, comps, count));
       output->store->src[1] = nir_src_for_ssa(nir_imm_int(&b, output->offset));
       nir_builder_instr_insert(&b, &output->store->instr);
    }
