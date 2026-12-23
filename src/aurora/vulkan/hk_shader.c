@@ -390,6 +390,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = HK_MIN_UBO_OFFSET_ALIGNMENT,
       .large_constant_store_threshold_bytes =
          large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
+      .nir_pre_invariant = agx_nir_opt_matrix_chain,
       .workarounds.force_nan_preserve_min_max =
          hk_physical_device_instance(pdev)->drirc.misc.force_nan_preserve_min_max,
    };
@@ -808,6 +809,11 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       }
    } while (progress);
    nir->options = original;
+
+   /* hk_get_spirv_options() runs this ahead of Invariant decorations, but
+    * unoptimized SPIR-V keeps its matrices in variables until here. This is
+    * still before linking, so all links of a shader agree on its position. */
+   NIR_PASS(_, nir, agx_nir_opt_matrix_chain);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       struct nir_lower_sysvals_to_varyings_options sysvals_opts = {
