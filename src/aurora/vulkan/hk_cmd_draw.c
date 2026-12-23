@@ -6586,22 +6586,39 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             hk_frame_anatomy_note(dev, "pass-merge end: color-add aliases prev");
             return false;
          }
-         /* No shader reads an image in an attachment-only layout, but one of
-          * the reopened stream may have before a transition to it. That of an
-          * image barrier ends the merge above (any_image_transition). */
+         /* No shader of the added instance reads an image in an
+          * attachment-only layout. */
          const bool att_only_layout =
-            hk_pass_merge_layout_excludes_descriptors(att->imageLayout) &&
-            !vk_find_struct_const(
-               att->pNext, RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
-         if (!att_only_layout) {
+            hk_pass_merge_layout_excludes_descriptors(att->imageLayout);
+         if (!att_only_layout)
             layout_proof = false;
+         /* The bloom leaves out buffers and images that cannot be attachments,
+          * but those can share the memory of this one. The driver does not
+          * track that for external and swapchain images. */
+         const struct hk_image *hk_img =
+            container_of(image, struct hk_image, vk);
+         const bool shares_memory =
+            hk_img->va_bind_tracked &&
+            __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0;
+         /* A shader of the reopened stream may have read the image, or what
+          * shares its memory, before a transition to that layout. That of an
+          * image barrier ends the merge above (any_image_transition), but that
+          * of the attachment itself does not. An image read through a
+          * descriptor buffer made the bloom UINT64_MAX. M1 and M2 keep no
+          * bloom, but add no attachment after a draw (the tile layout below). */
+         const bool read_before_transition =
+            (cs->m5_read_img_view_bloom != 0 || shares_memory) &&
+            vk_find_struct_const(att->pNext,
+                                 RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
+         if (!att_only_layout || read_before_transition) {
             const uint64_t added_bloom = hk_m5_non_aliased_att_bloom(cmd, image);
             if (!hk_sync_image_class(cmd) ||
                 hk_m5_attachment_image_aliasable(iview) ||
                 added_bloom == UINT64_MAX ||
                 cs->m5_read_img_view_bloom == UINT64_MAX ||
                 (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
-                cmd->state.gfx.descriptors.buffer_active != 0) {
+                (!att_only_layout &&
+                 cmd->state.gfx.descriptors.buffer_active != 0)) {
                hk_frame_anatomy_note(dev, "pass-merge end: color-add layout");
                return false;
             }

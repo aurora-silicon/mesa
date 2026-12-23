@@ -22,6 +22,7 @@
 #include "hk_device.h"
 #include "hk_fs2cs_order_shaders.h"
 #include "hk_image.h"
+#include "hk_physical_device.h"
 #include "hk_render_pass_clear_order_shaders.h"
 
 #undef NDEBUG
@@ -132,9 +133,10 @@ static struct {
  * between two render passes. */
 static struct target source, other, between;
 
-/* What the driver knows of the images pass B samples: which they are, or
- * nothing, as its descriptors may still change after they are bound. */
-enum reads { KNOWN, UNKNOWN, NUM_READS };
+/* What the driver knows of the images a pass samples: which they are, or
+ * nothing, as its descriptors may still change after they are bound, or are in
+ * a buffer. */
+enum reads { KNOWN, UNKNOWN, BUFFER, NUM_READS };
 
 static struct {
    VkDescriptorSetLayout set_layout;
@@ -145,10 +147,52 @@ static struct {
 static VkDescriptorSet source_sets[NUM_READS];
 static VkDescriptorSet w_sets[NUM_KINDS];
 
-/* A depth-only render that samples, and a render pass that loads its depth and
- * clears a color attachment. */
-static VkPipeline depth_only_pipeline;
-static VkRenderPass add_color_pass;
+/* The descriptor of W, if the driver has descriptor buffers. */
+static struct {
+   bool supported;
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   VkDescriptorBufferBindingInfoEXT binding;
+} descriptor_buffer;
+
+/* A depth-only render pass, which samples an image, reads a buffer or neither.
+ * Then one that loads its depth and clears a color attachment. */
+static VkFramebuffer depth_only_framebuffer;
+static VkPipeline depth_only_pipelines[NUM_READS][2];
+static VkPipeline depth_only_buffer_pipeline;
+static VkPipeline add_color_pipelines[NUM_READS];
+
+/* That color attachment: W, or an image whose memory other processes may use,
+ * of which the driver keeps no hash. Or one that shares its memory with an
+ * image that cannot be an attachment, or with a buffer. The driver does not
+ * count these among the attachment images that a render samples. */
+enum cleared {
+   CLEAR_W,
+   CLEAR_EXTERNAL,
+   CLEAR_SHARED_WITH_IMAGE,
+   CLEAR_SHARED_WITH_BUFFER,
+   NUM_CLEARED,
+};
+static struct {
+   struct target target;
+   VkFramebuffer framebuffer;
+   struct target shared_image;
+   VkBuffer shared_buffer;
+   /* Of the image itself, or of what shares its memory. */
+   VkDescriptorSet set;
+} cleared[NUM_CLEARED];
+
+/* The external dependency of that render pass, and what it clears from. */
+enum added_by {
+   /* From the fragment shader and tests to attachment accesses alone. */
+   FROM_GENERAL,
+   FROM_UNDEFINED,
+   /* From the depth writes to the fragment shader as well: one that the driver
+    * has to keep if it continues the depth-only render. */
+   AFTER_DEPTH,
+   NUM_ADDED_BY,
+};
+static VkRenderPass add_color_passes[NUM_ADDED_BY];
 
 static enum kind
 more_kind(enum kind kind)
@@ -239,6 +283,55 @@ static const struct test tests[] = {
     UNKNOWN, NO_TRANSITION, false, false, LOAD_WITH_MORE},
 };
 
+/* CLEARED is the image the render pass clears, or what shares its memory. */
+enum sampled { NOTHING, SOURCE, CLEARED };
+
+struct added_color_test {
+   const char *name;
+   /* What the depth-only render samples or reads, and how it binds that. */
+   enum sampled sampled;
+   enum reads reads;
+   enum cleared cleared;
+   enum added_by added_by;
+   /* How the render pass binds what it samples itself. */
+   enum reads own_reads;
+   /* Whether both are one render, on the chips that can add an attachment. */
+   bool one_render;
+};
+
+static const struct added_color_test added_color_tests[] = {
+   /* The render may have read what the pass clears. */
+   {"samples W, clear W", CLEARED, KNOWN, CLEAR_W, FROM_GENERAL, KNOWN, false},
+   {"samples W, clear W from UNDEFINED", CLEARED, KNOWN, CLEAR_W,
+    FROM_UNDEFINED, KNOWN, false},
+   {"samples W, clear W after the depth", CLEARED, KNOWN, CLEAR_W, AFTER_DEPTH,
+    UNKNOWN, false},
+   {"unknown reads, clear W", SOURCE, UNKNOWN, CLEAR_W, FROM_UNDEFINED, KNOWN,
+    false},
+   {"samples W from a buffer, clear W", CLEARED, BUFFER, CLEAR_W,
+    FROM_UNDEFINED, KNOWN, false},
+   {"samples an external image, clear it", CLEARED, KNOWN, CLEAR_EXTERNAL,
+    FROM_UNDEFINED, KNOWN, false},
+   {"samples an image, clear another in its memory", CLEARED, KNOWN,
+    CLEAR_SHARED_WITH_IMAGE, FROM_UNDEFINED, KNOWN, false},
+   {"reads a buffer, clear an image in its memory", CLEARED, KNOWN,
+    CLEAR_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, false},
+
+   /* It did not. */
+   {"samples another image, clear W", SOURCE, KNOWN, CLEAR_W, FROM_GENERAL,
+    KNOWN, true},
+   {"samples none, clear W from UNDEFINED", NOTHING, KNOWN, CLEAR_W,
+    FROM_UNDEFINED, KNOWN, true},
+   {"samples none, clear an external image", NOTHING, KNOWN, CLEAR_EXTERNAL,
+    FROM_UNDEFINED, KNOWN, true},
+   {"samples none, buffer bound, clear W", NOTHING, BUFFER, CLEAR_W,
+    FROM_UNDEFINED, KNOWN, true},
+
+   /* Nor can a shader of the pass sample its attachment, whatever is bound. */
+   {"samples none, clear W after the depth, unknown reads", NOTHING, KNOWN,
+    CLEAR_W, AFTER_DEPTH, UNKNOWN, true},
+};
+
 static bool failed;
 
 static uint64_t
@@ -253,8 +346,15 @@ draw(VkCommandBuffer cb, VkPipeline pipeline, enum reads reads,
      VkDescriptorSet set)
 {
    PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-   PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                               binds[reads].layout, 0, 1, &set, 0, NULL);
+   if (reads == BUFFER) {
+      PROC(CmdBindDescriptorBuffersEXT)(cb, 1, &descriptor_buffer.binding);
+      PROC(CmdSetDescriptorBufferOffsetsEXT)(
+         cb, VK_PIPELINE_BIND_POINT_GRAPHICS, binds[reads].layout, 0, 1,
+         &(uint32_t){0}, &(VkDeviceSize){0});
+   } else {
+      PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  binds[reads].layout, 0, 1, &set, 0, NULL);
+   }
    /* A pass of one or two triangles may run as a dispatch instead. */
    PROC(CmdDraw)(cb, 9, 1, 0, 0);
 }
@@ -314,29 +414,21 @@ waits_for(const struct hk_sync_dep *dep, const struct hk_cs *render)
 
 static void
 begin_render(VkCommandBuffer cb, const struct target *color,
-             VkImageLayout layout, const struct target *depth)
+             VkImageLayout layout)
 {
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = color ? color->view : VK_NULL_HANDLE,
+      .imageView = color->view,
       .imageLayout = layout,
       .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-   };
-   const VkRenderingAttachmentInfo depth_att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = depth ? depth->view : VK_NULL_HANDLE,
-      .imageLayout = kinds[DEPTH].layout,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
    };
    const VkRenderingInfo rendering = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea.extent = {SIZE, SIZE},
       .layerCount = 1,
-      .colorAttachmentCount = color ? 1 : 0,
+      .colorAttachmentCount = 1,
       .pColorAttachments = &att,
-      .pDepthAttachment = depth ? &depth_att : NULL,
    };
    PROC(CmdBeginRendering)(cb, &rendering);
 }
@@ -427,7 +519,7 @@ check(VkCommandPool pool, const struct test *t, bool ordered_partial_renders)
                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
    }
 
-   begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL, NULL);
+   begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
    draw(cb, binds[t->reads].pipeline, t->reads,
         t->reads == KNOWN ? w_sets[kind] : source_sets[UNKNOWN]);
    PROC(CmdEndRendering)(cb);
@@ -480,7 +572,7 @@ check(VkCommandPool pool, const struct test *t, bool ordered_partial_renders)
                                    .memoryBarrierCount = 1,
                                    .pMemoryBarriers = &barrier,
                                 });
-      begin_render(cb, &between, kinds[COLOR].layout, NULL);
+      begin_render(cb, &between, kinds[COLOR].layout);
       draw(cb, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
       PROC(CmdEndRendering)(cb);
    } else if (t->drawn_by == CLEAR_AGAIN) {
@@ -518,64 +610,107 @@ check(VkCommandPool pool, const struct test *t, bool ordered_partial_renders)
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
-/* A depth-only render samples W. Then a render pass loads its depth and clears
- * W, which must not join the render: it samples W until its last tile, and a
- * tile that is done could write W before that. In a command buffer of its own,
- * as an earlier pass that wrote W would keep them apart too. */
+/* A depth-only render, then a render pass that loads its depth and clears a
+ * color attachment. It must not join a render that reads that image or its
+ * memory: this reads it until its last tile, and a tile that is done could
+ * write the image before that. Otherwise it has to: apart from each other, they
+ * store the depth and load it again. In a command buffer of its own, as an
+ * earlier pass that wrote the image would keep them apart too. */
 static void
-check_added_color(VkCommandPool pool, bool reads_w)
+check_added_color(VkCommandPool pool, const struct added_color_test *t)
 {
-   const struct target *w = &objects[COLOR].w, *depth = &objects[COLOR].more;
+   if (t->reads == BUFFER && !descriptor_buffer.supported) {
+      printf("skip depth-only render %s\n", t->name);
+      return;
+   }
+
+   const bool shares_image = t->cleared == CLEAR_SHARED_WITH_IMAGE;
+   const bool shares_buffer = t->cleared == CLEAR_SHARED_WITH_BUFFER;
+   const struct target *depth = &objects[COLOR].more;
    VkCommandBuffer cb = begin_command_buffer(pool);
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
    const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-   image_barrier(cb, w, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE,
-                 all, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-   image_barrier(cb, &source, VK_IMAGE_ASPECT_COLOR_BIT,
-                 VK_PIPELINE_STAGE_2_NONE, all, VK_IMAGE_LAYOUT_UNDEFINED,
-                 VK_IMAGE_LAYOUT_GENERAL);
+   /* An image that shares its memory is not in use until the pass clears it. */
+   const struct target *const used[] = {
+      &source,
+      shares_image    ? &cleared[t->cleared].shared_image
+      : shares_buffer ? NULL
+                      : &cleared[t->cleared].target,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(used); ++i) {
+      if (!used[i])
+         continue;
+      image_barrier(cb, used[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_NONE, all, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_GENERAL);
+   }
    image_barrier(cb, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_NONE,
                  all, VK_IMAGE_LAYOUT_UNDEFINED, kinds[DEPTH].layout);
 
-   begin_render(cb, NULL, VK_IMAGE_LAYOUT_UNDEFINED, depth);
-   draw(cb, depth_only_pipeline, KNOWN,
-        reads_w ? w_sets[COLOR] : source_sets[KNOWN]);
-   PROC(CmdEndRendering)(cb);
+   VkPipeline pipeline = depth_only_pipelines[t->reads][t->sampled != NOTHING];
+   VkDescriptorSet set = source_sets[t->reads];
+   if (t->sampled == CLEARED) {
+      set = cleared[t->cleared].set;
+      if (shares_buffer)
+         pipeline = depth_only_buffer_pipeline;
+   }
+   begin_render_pass(cb, objects[DEPTH].passes[NO_TRANSITION],
+                     depth_only_framebuffer);
+   draw(cb, pipeline, t->reads, set);
+   end_render_pass(cb);
    struct hk_cs *b = last_render(cmd);
    CHECK(b);
-   /* It would not if the driver found the read to be dead. */
-   CHECK(!reads_w || agx_chip_is_agx2(dev->dev.chip) ||
-         (b->sync.read_img_bloom & bloom(w)));
+   /* What it samples is as known to the driver as it should be: it would not be
+    * if the driver found the read to be dead. M1 and M2 keep no record. */
+   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+   const uint64_t read = b->m5_read_img_view_bloom;
+   if (t->sampled == NOTHING ||
+       (t->sampled == CLEARED && (shares_image || shares_buffer)))
+      CHECK(read == 0);
+   else if (t->reads != KNOWN ||
+            (t->sampled == CLEARED && t->cleared == CLEAR_EXTERNAL))
+      CHECK(agx2 || read == UINT64_MAX);
+   else
+      CHECK(agx2 ||
+            read == bloom(t->sampled == CLEARED ? &cleared[t->cleared].target
+                                                : &source));
 
-   begin_render_pass(cb, add_color_pass,
-                     objects[COLOR].framebuffers_with_more[0]);
-   draw(cb, objects[COLOR].pipeline_with_more, KNOWN, source_sets[KNOWN]);
+   begin_render_pass(cb, add_color_passes[t->added_by],
+                     cleared[t->cleared].framebuffer);
+   draw(cb, add_color_pipelines[t->own_reads], t->own_reads,
+        source_sets[t->own_reads]);
    struct hk_cs *c = cmd->current_cs.gfx;
    CHECK(c && c == last_render(cmd));
    end_render_pass(cb);
 
-   /* Whether it joins a render that does not sample W is up to the driver. */
-   const bool joins = c == b;
-   const bool waits = !joins && waits_for(c->sync.dep, b);
-   const bool ok = joins ? !reads_w : waits;
-   printf("%s depth-only render%s, load depth and clear W: %s\n",
-          ok ? "ok  " : "FAIL", reads_w ? " samples W" : "",
-          joins   ? "one render"
-          : waits ? "waits"
-                  : "overlaps");
+   /* M1 and M2 do not add an attachment to a render that has draws. */
+   const bool expected = t->one_render && !agx2;
+   const bool one_render = c == b;
+   const bool waits = !one_render && waits_for(c->sync.dep, b);
+   const bool ok = one_render ? expected : !expected && waits;
+   printf("%s depth-only render %-52s: %s, expected %s\n", ok ? "ok  " : "FAIL",
+          t->name,
+          one_render ? "one render"
+          : waits    ? "waits"
+                     : "overlaps",
+          expected ? "one render" : "to wait");
    failed |= !ok;
 
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
-static struct target
-create_target(enum kind kind, VkSampleCountFlagBits samples)
+static VkImage
+create_image(enum kind kind, VkSampleCountFlagBits samples,
+             VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlags handles)
 {
-   struct target t;
-   const bool zs = kind == DEPTH || kind == STENCIL;
+   const VkExternalMemoryImageCreateInfo external_info = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = handles,
+   };
    const VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = handles ? &external_info : NULL,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = kinds[kind].format,
       .extent = {SIZE, SIZE, 1},
@@ -583,29 +718,72 @@ create_target(enum kind kind, VkSampleCountFlagBits samples)
       .arrayLayers = 1,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
-               (zs ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                   : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+      .usage = usage,
    };
-   CHECK(PROC(CreateImage)(device, &info, NULL, &t.image) == VK_SUCCESS);
-   VkMemoryRequirements req;
-   PROC(GetImageMemoryRequirements)(device, t.image, &req);
+   VkImage image;
+   CHECK(PROC(CreateImage)(device, &info, NULL, &image) == VK_SUCCESS);
+   return image;
+}
+
+static VkDeviceMemory
+allocate(VkDeviceSize size, uint32_t types,
+         VkExternalMemoryHandleTypeFlags handles)
+{
+   const VkExportMemoryAllocateInfo export_info = {
+      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .handleTypes = handles,
+   };
+   CHECK(types);
    const VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = req.size,
-      .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+      .pNext = handles ? &export_info : NULL,
+      .allocationSize = size,
+      .memoryTypeIndex = ffs(types) - 1,
    };
-   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &t.memory) == VK_SUCCESS);
-   CHECK(PROC(BindImageMemory)(device, t.image, t.memory, 0) == VK_SUCCESS);
-   const VkImageViewCreateInfo view = {
+   VkDeviceMemory memory;
+   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &memory) == VK_SUCCESS);
+   return memory;
+}
+
+static VkImageView
+bind_and_view(enum kind kind, VkImage image, VkDeviceMemory memory)
+{
+   CHECK(PROC(BindImageMemory)(device, image, memory, 0) == VK_SUCCESS);
+   const VkImageViewCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = t.image,
+      .image = image,
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = kinds[kind].format,
       .subresourceRange = {kinds[kind].aspect, 0, 1, 0, 1},
    };
-   CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
+   VkImageView view;
+   CHECK(PROC(CreateImageView)(device, &info, NULL, &view) == VK_SUCCESS);
+   return view;
+}
+
+static struct target
+create_target_with_handles(enum kind kind, VkSampleCountFlagBits samples,
+                           VkExternalMemoryHandleTypeFlags handles)
+{
+   const bool zs = kind == DEPTH || kind == STENCIL;
+   struct target t = {
+      .image = create_image(kind, samples,
+                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                               (zs ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                   : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                            handles),
+   };
+   VkMemoryRequirements req;
+   PROC(GetImageMemoryRequirements)(device, t.image, &req);
+   t.memory = allocate(req.size, req.memoryTypeBits, handles);
+   t.view = bind_and_view(kind, t.image, t.memory);
    return t;
+}
+
+static struct target
+create_target(enum kind kind, VkSampleCountFlagBits samples)
+{
+   return create_target_with_handles(kind, samples, 0);
 }
 
 static void
@@ -614,6 +792,20 @@ destroy_target(const struct target *t)
    PROC(DestroyImageView)(device, t->view, NULL);
    PROC(DestroyImage)(device, t->image, NULL);
    PROC(FreeMemory)(device, t->memory, NULL);
+}
+
+/* The driver tells the images a render samples from others by a hash of their
+ * address. Take one that it can tell from another. */
+static struct target
+create_target_apart(enum kind kind, const struct target *from)
+{
+   struct target t = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
+   while (bloom(&t) == bloom(from)) {
+      const struct target next = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
+      destroy_target(&t);
+      t = next;
+   }
+   return t;
 }
 
 static VkShaderModule
@@ -711,6 +903,9 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
    const VkGraphicsPipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = rp ? NULL : &rendering,
+      .flags = layout == binds[BUFFER].layout
+                  ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                  : 0,
       .stageCount = fs ? 2 : 1,
       .pStages = stages,
       .pVertexInputState = &vi,
@@ -733,27 +928,41 @@ static void
 create_binds(enum reads reads, VkShaderModule vs, VkShaderModule fs)
 {
    const bool update_after_bind = reads == UNKNOWN;
-   const VkDescriptorBindingFlags flags =
-      update_after_bind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
+   /* An image, and where the depth-only render reads one, a buffer. */
+   const uint32_t binding_count = reads == KNOWN ? 2 : 1;
+   const VkDescriptorBindingFlags flags[2] = {
+      update_after_bind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0,
+   };
    const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
       .sType =
          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-      .bindingCount = 1,
-      .pBindingFlags = &flags,
+      .bindingCount = binding_count,
+      .pBindingFlags = flags,
    };
-   const VkDescriptorSetLayoutBinding binding = {
-      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-      .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
    };
    const VkDescriptorSetLayoutCreateInfo set_layout_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
       .pNext = &flags_info,
       .flags = update_after_bind
                   ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
+               : reads == BUFFER
+                  ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
                   : 0,
-      .bindingCount = 1,
-      .pBindings = &binding,
+      .bindingCount = binding_count,
+      .pBindings = bindings,
    };
    CHECK(PROC(CreateDescriptorSetLayout)(device, &set_layout_info, NULL,
                                          &binds[reads].set_layout) ==
@@ -765,25 +974,33 @@ create_binds(enum reads reads, VkShaderModule vs, VkShaderModule fs)
    };
    CHECK(PROC(CreatePipelineLayout)(device, &layout_info, NULL,
                                     &binds[reads].layout) == VK_SUCCESS);
-   const VkDescriptorPoolSize pool_size = {
-      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NUM_KINDS + 1};
+   binds[reads].pipeline =
+      create_pipeline(vs, fs, binds[reads].layout, COLOR, true, VK_NULL_HANDLE);
+   if (reads == BUFFER)
+      return;
+
+   /* For the source, W of each kind, and what else the depth-only render
+    * reads. */
+   const uint32_t max_sets = 1 + NUM_KINDS + NUM_CLEARED;
+   const VkDescriptorPoolSize pool_sizes[] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, max_sets},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets},
+   };
    const VkDescriptorPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .flags = update_after_bind
                   ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
                   : 0,
-      .maxSets = NUM_KINDS + 1,
-      .poolSizeCount = 1,
-      .pPoolSizes = &pool_size,
+      .maxSets = max_sets,
+      .poolSizeCount = binding_count,
+      .pPoolSizes = pool_sizes,
    };
    CHECK(PROC(CreateDescriptorPool)(device, &pool_info, NULL,
                                     &binds[reads].pool) == VK_SUCCESS);
-   binds[reads].pipeline =
-      create_pipeline(vs, fs, binds[reads].layout, COLOR, true, VK_NULL_HANDLE);
 }
 
 static VkDescriptorSet
-create_set(enum reads reads, VkSampler sampler, const struct target *t)
+allocate_set(enum reads reads)
 {
    const VkDescriptorSetAllocateInfo info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -793,6 +1010,13 @@ create_set(enum reads reads, VkSampler sampler, const struct target *t)
    };
    VkDescriptorSet set;
    CHECK(PROC(AllocateDescriptorSets)(device, &info, &set) == VK_SUCCESS);
+   return set;
+}
+
+static VkDescriptorSet
+create_set(enum reads reads, VkSampler sampler, const struct target *t)
+{
+   const VkDescriptorSet set = allocate_set(reads);
    const VkDescriptorImageInfo image_info = {
       .sampler = sampler,
       .imageView = t->view,
@@ -809,13 +1033,107 @@ create_set(enum reads reads, VkSampler sampler, const struct target *t)
    return set;
 }
 
+static VkDescriptorSet
+create_buffer_set(VkBuffer buffer)
+{
+   const VkDescriptorSet set = allocate_set(KNOWN);
+   const VkDescriptorBufferInfo buffer_info = {
+      .buffer = buffer,
+      .range = VK_WHOLE_SIZE,
+   };
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set,
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &buffer_info,
+   };
+   PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+   return set;
+}
+
+static void
+create_descriptor_buffer(size_t descriptor_size, VkSampler sampler,
+                         const struct target *t)
+{
+   const VkDescriptorSetLayout set_layout = binds[BUFFER].set_layout;
+   VkDeviceSize size, offset;
+   PROC(GetDescriptorSetLayoutSizeEXT)(device, set_layout, &size);
+   PROC(GetDescriptorSetLayoutBindingOffsetEXT)(device, set_layout, 0, &offset);
+   const VkBufferUsageFlags usage =
+      VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+   const VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = size,
+      .usage = usage,
+   };
+   VkBuffer buffer;
+   CHECK(PROC(CreateBuffer)(device, &info, NULL, &buffer) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, buffer, &req);
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   uint32_t type = 0;
+   while (!(req.memoryTypeBits & BITFIELD_BIT(type)) ||
+          !(pdev->mem_types[type].propertyFlags &
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      ++type;
+      CHECK(type < pdev->mem_type_count);
+   }
+   const VkMemoryAllocateFlagsInfo flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &flags,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   VkDeviceMemory memory;
+   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &memory) == VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(device, buffer, memory, 0) == VK_SUCCESS);
+
+   const VkDescriptorImageInfo image_info = {
+      .sampler = sampler,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorGetInfoEXT get = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .data.pCombinedImageSampler = &image_info,
+   };
+   void *map;
+   CHECK(PROC(MapMemory)(device, memory, 0, VK_WHOLE_SIZE, 0, &map) ==
+         VK_SUCCESS);
+   PROC(GetDescriptorEXT)(device, &get, descriptor_size, (char *)map + offset);
+   PROC(UnmapMemory)(device, memory);
+
+   const VkBufferDeviceAddressInfo address = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = buffer,
+   };
+   descriptor_buffer.buffer = buffer;
+   descriptor_buffer.memory = memory;
+   descriptor_buffer.binding = (VkDescriptorBufferBindingInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .address = PROC(GetBufferDeviceAddress)(device, &address),
+      .usage = usage,
+   };
+}
+
 /* The attachment under test comes first. For RESOLVE, the multisampled one that
  * is resolved to it is the second. With "more", another one of more_kind() is,
  * which has been in its layout from the start. */
 static VkRenderPass
 create_render_pass(enum kind kind, VkAttachmentLoadOp load,
                    VkImageLayout initial_layout, bool more,
-                   VkAttachmentLoadOp more_load, VkPipelineStageFlags stages)
+                   VkAttachmentLoadOp more_load,
+                   VkPipelineStageFlags src_stages,
+                   VkPipelineStageFlags dst_stages)
 {
    const VkImageLayout layout = kinds[kind].layout;
    const bool zs = kind == DEPTH || kind == STENCIL;
@@ -870,22 +1188,30 @@ create_render_pass(enum kind kind, VkAttachmentLoadOp load,
                                  : more ? &refs[1]
                                         : NULL,
    };
+   const VkPipelineStageFlags color_output =
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags fragment_tests =
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
    const VkSubpassDependency2 dep = {
       .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
       .srcSubpass = VK_SUBPASS_EXTERNAL,
       .dstSubpass = 0,
-      .srcStageMask = stages,
-      .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                      (stages & (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)),
-      .srcAccessMask = stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+      .srcStageMask = src_stages,
+      .dstStageMask = dst_stages,
+      .srcAccessMask = src_stages & color_output
                           ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
                           : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                       (stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-                           ? 0
-                           : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+      .dstAccessMask =
+         (dst_stages & color_output ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                    : 0) |
+         (dst_stages & fragment_tests
+             ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+             : 0) |
+         (dst_stages & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+             ? VK_ACCESS_SHADER_READ_BIT
+             : 0),
    };
    const VkRenderPassCreateInfo2 info = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
@@ -926,15 +1252,8 @@ create_objects(enum kind kind, VkSampler sampler, VkShaderModule vs,
                VkShaderModule fs)
 {
    struct target *w = &objects[kind].w, *y = &objects[kind].y;
-   *w = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
-   *y = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
-   /* The driver tells the images a render samples from others by a hash of
-    * their address. Take a Y that it can tell from W. */
-   while (bloom(y) == bloom(w)) {
-      const struct target next = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
-      destroy_target(y);
-      *y = next;
-   }
+   *w = create_target_apart(kind, &source);
+   *y = create_target_apart(kind, w);
    if (kind == RESOLVE)
       objects[kind].multisampled = create_target(kind, VK_SAMPLE_COUNT_4_BIT);
    if (kind != DEPTH)
@@ -955,7 +1274,7 @@ create_objects(enum kind kind, VkSampler sampler, VkShaderModule vs,
       objects[kind].passes[i] = create_render_pass(
          kind,
          i == LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
-         initial_layouts[i], false, dont_care, color_output);
+         initial_layouts[i], false, dont_care, color_output, color_output);
    }
    for (unsigned i = 0; i < 2; ++i) {
       objects[kind].framebuffers[i] = create_framebuffer(
@@ -969,10 +1288,12 @@ create_objects(enum kind kind, VkSampler sampler, VkShaderModule vs,
    if (kind == RESOLVE)
       return;
 
-   objects[kind].load = create_render_pass(
-      kind, VK_ATTACHMENT_LOAD_OP_LOAD, layout, false, dont_care, color_output);
-   objects[kind].load_with_more = create_render_pass(
-      kind, VK_ATTACHMENT_LOAD_OP_LOAD, layout, true, dont_care, color_output);
+   objects[kind].load =
+      create_render_pass(kind, VK_ATTACHMENT_LOAD_OP_LOAD, layout, false,
+                         dont_care, color_output, color_output);
+   objects[kind].load_with_more =
+      create_render_pass(kind, VK_ATTACHMENT_LOAD_OP_LOAD, layout, true,
+                         dont_care, color_output, color_output);
    objects[kind].more = create_target(more_kind(kind), VK_SAMPLE_COUNT_1_BIT);
    for (unsigned i = 0; i < 2; ++i) {
       objects[kind].framebuffers_with_more[i] = create_framebuffer(
@@ -980,6 +1301,107 @@ create_objects(enum kind kind, VkSampler sampler, VkShaderModule vs,
    }
    objects[kind].pipeline_with_more = create_pipeline(
       vs, fs, binds[KNOWN].layout, kind, true, objects[kind].load_with_more);
+}
+
+/* An image to clear, in the memory of an image that cannot be an attachment or
+ * of a buffer. None of them says that it may share its memory. The driver
+ * remembers that it did, so that each needs an image of its own. */
+static void
+create_shared(enum cleared i, VkSampler sampler)
+{
+   struct target *t = &cleared[i].target, *image = &cleared[i].shared_image;
+   t->image = create_image(
+      COLOR, VK_SAMPLE_COUNT_1_BIT,
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+   VkMemoryRequirements req, shared_req;
+   PROC(GetImageMemoryRequirements)(device, t->image, &req);
+   if (i == CLEAR_SHARED_WITH_IMAGE) {
+      image->image = create_image(
+         COLOR, VK_SAMPLE_COUNT_1_BIT,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0);
+      PROC(GetImageMemoryRequirements)(device, image->image, &shared_req);
+   } else {
+      const VkBufferCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = SIZE * SIZE * sizeof(uint32_t),
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      };
+      CHECK(PROC(CreateBuffer)(device, &info, NULL,
+                               &cleared[i].shared_buffer) == VK_SUCCESS);
+      PROC(GetBufferMemoryRequirements)(device, cleared[i].shared_buffer,
+                                        &shared_req);
+   }
+
+   t->memory = allocate(MAX2(req.size, shared_req.size),
+                        req.memoryTypeBits & shared_req.memoryTypeBits, 0);
+   t->view = bind_and_view(COLOR, t->image, t->memory);
+   if (i == CLEAR_SHARED_WITH_IMAGE) {
+      image->view = bind_and_view(COLOR, image->image, t->memory);
+      cleared[i].set = create_set(KNOWN, sampler, image);
+   } else {
+      CHECK(PROC(BindBufferMemory)(device, cleared[i].shared_buffer, t->memory,
+                                   0) == VK_SUCCESS);
+      cleared[i].set = create_buffer_set(cleared[i].shared_buffer);
+   }
+}
+
+static void
+create_added_color_objects(VkSampler sampler, VkShaderModule vs,
+                           VkShaderModule fs, VkShaderModule discard_fs,
+                           VkShaderModule buffer_discard_fs)
+{
+   cleared[CLEAR_W].target = objects[COLOR].w;
+   cleared[CLEAR_W].set = w_sets[COLOR];
+   cleared[CLEAR_EXTERNAL].target =
+      create_target_with_handles(COLOR, VK_SAMPLE_COUNT_1_BIT,
+                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+   cleared[CLEAR_EXTERNAL].set =
+      create_set(KNOWN, sampler, &cleared[CLEAR_EXTERNAL].target);
+   create_shared(CLEAR_SHARED_WITH_IMAGE, sampler);
+   create_shared(CLEAR_SHARED_WITH_BUFFER, sampler);
+   for (enum cleared i = 0; i < NUM_CLEARED; ++i) {
+      cleared[i].framebuffer =
+         create_framebuffer(objects[COLOR].load_with_more, &cleared[i].target,
+                            &objects[COLOR].more);
+   }
+
+   const VkRenderPass depth_only_pass = objects[DEPTH].passes[NO_TRANSITION];
+   depth_only_framebuffer =
+      create_framebuffer(depth_only_pass, &objects[COLOR].more, NULL);
+   for (enum reads i = 0; i < NUM_READS; ++i) {
+      if (i == BUFFER && !descriptor_buffer.supported)
+         continue;
+      const VkPipelineLayout layout = binds[i].layout;
+      depth_only_pipelines[i][false] = create_pipeline(
+         vs, VK_NULL_HANDLE, layout, DEPTH, false, depth_only_pass);
+      depth_only_pipelines[i][true] =
+         create_pipeline(vs, discard_fs, layout, DEPTH, false, depth_only_pass);
+      add_color_pipelines[i] = create_pipeline(vs, fs, layout, COLOR, true,
+                                               objects[COLOR].load_with_more);
+   }
+   depth_only_buffer_pipeline =
+      create_pipeline(vs, buffer_discard_fs, binds[KNOWN].layout, DEPTH, false,
+                      depth_only_pass);
+
+   const VkPipelineStageFlags fragment_shader =
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags early_tests =
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+   const VkPipelineStageFlags late_tests =
+      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+   const VkPipelineStageFlags color_output =
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+   for (enum added_by i = 0; i < NUM_ADDED_BY; ++i) {
+      add_color_passes[i] = create_render_pass(
+         COLOR, VK_ATTACHMENT_LOAD_OP_CLEAR,
+         i == FROM_GENERAL ? VK_IMAGE_LAYOUT_GENERAL
+                           : VK_IMAGE_LAYOUT_UNDEFINED,
+         true, VK_ATTACHMENT_LOAD_OP_LOAD,
+         i == AFTER_DEPTH ? late_tests
+                          : fragment_shader | early_tests | late_tests,
+         i == AFTER_DEPTH ? fragment_shader | early_tests | color_output
+                          : color_output | early_tests | late_tests);
+   }
 }
 
 int
@@ -1008,6 +1430,29 @@ main(void)
             VK_SUCCESS &&
          count == 1);
 
+   VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+   };
+   VkPhysicalDeviceFeatures2 features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &descriptor_buffer_features,
+   };
+   IPROC(GetPhysicalDeviceFeatures2)(pdev, &features);
+   descriptor_buffer.supported = descriptor_buffer_features.descriptorBuffer;
+   descriptor_buffer_features = (VkPhysicalDeviceDescriptorBufferFeaturesEXT){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+      .descriptorBuffer = VK_TRUE,
+   };
+   VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_buffer_props = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT,
+   };
+   VkPhysicalDeviceProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &descriptor_buffer_props,
+   };
+   IPROC(GetPhysicalDeviceProperties2)(pdev, &props);
+
    const float priority = 1.0f;
    const VkDeviceQueueCreateInfo queue = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1016,7 +1461,9 @@ main(void)
    };
    VkPhysicalDeviceVulkan12Features f12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = descriptor_buffer.supported ? &descriptor_buffer_features : NULL,
       .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+      .bufferDeviceAddress = descriptor_buffer.supported,
    };
    VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -1024,11 +1471,14 @@ main(void)
       .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
    };
+   const char *extension = VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
+      .enabledExtensionCount = descriptor_buffer.supported ? 1 : 0,
+      .ppEnabledExtensionNames = &extension,
    };
    CHECK(IPROC(CreateDevice)(pdev, &device_info, NULL, &device) == VK_SUCCESS);
    gdpa = IPROC(GetDeviceProcAddr);
@@ -1049,21 +1499,25 @@ main(void)
    VkShaderModule fs =
       shader_module(hk_fs2cs_order_frag, sizeof(hk_fs2cs_order_frag));
    for (enum reads i = 0; i < NUM_READS; ++i) {
+      if (i == BUFFER && !descriptor_buffer.supported)
+         continue;
       create_binds(i, vs, fs);
-      source_sets[i] = create_set(i, sampler, &source);
+      if (i != BUFFER)
+         source_sets[i] = create_set(i, sampler, &source);
    }
    for (enum kind i = 0; i < NUM_KINDS; ++i)
       create_objects(i, sampler, vs, fs);
    VkShaderModule discard_fs = shader_module(
       hk_render_pass_clear_order_frag, sizeof(hk_render_pass_clear_order_frag));
-   depth_only_pipeline = create_pipeline(vs, discard_fs, binds[KNOWN].layout,
-                                         DEPTH, false, VK_NULL_HANDLE);
-   add_color_pass = create_render_pass(
-      COLOR, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_GENERAL, true,
-      VK_ATTACHMENT_LOAD_OP_LOAD,
-      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+   VkShaderModule buffer_discard_fs =
+      shader_module(hk_render_pass_clear_order_buffer_frag,
+                    sizeof(hk_render_pass_clear_order_buffer_frag));
+   create_added_color_objects(sampler, vs, fs, discard_fs, buffer_discard_fs);
+   if (descriptor_buffer.supported) {
+      create_descriptor_buffer(
+         descriptor_buffer_props.combinedImageSamplerDescriptorSize, sampler,
+         &objects[COLOR].w);
+   }
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1079,8 +1533,8 @@ main(void)
       check(pool, &tests[i], true);
    }
    dev->load_hazard_frag = load_hazard_frag;
-   check_added_color(pool, false);
-   check_added_color(pool, true);
+   for (unsigned i = 0; i < ARRAY_SIZE(added_color_tests); ++i)
+      check_added_color(pool, &added_color_tests[i]);
 
    PROC(DestroyCommandPool)(device, pool, NULL);
    for (enum kind i = 0; i < NUM_KINDS; ++i) {
@@ -1102,6 +1556,9 @@ main(void)
          destroy_target(&objects[i].multisampled);
    }
    for (enum reads i = 0; i < NUM_READS; ++i) {
+      PROC(DestroyPipeline)(device, depth_only_pipelines[i][false], NULL);
+      PROC(DestroyPipeline)(device, depth_only_pipelines[i][true], NULL);
+      PROC(DestroyPipeline)(device, add_color_pipelines[i], NULL);
       PROC(DestroyPipeline)(device, binds[i].pipeline, NULL);
       PROC(DestroyPipelineLayout)(device, binds[i].layout, NULL);
       PROC(DestroyDescriptorPool)(device, binds[i].pool, NULL);
@@ -1110,11 +1567,23 @@ main(void)
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
    PROC(DestroyShaderModule)(device, discard_fs, NULL);
+   PROC(DestroyShaderModule)(device, buffer_discard_fs, NULL);
    destroy_target(&source);
    destroy_target(&other);
    destroy_target(&between);
-   PROC(DestroyPipeline)(device, depth_only_pipeline, NULL);
-   PROC(DestroyRenderPass)(device, add_color_pass, NULL);
+   for (enum added_by i = 0; i < NUM_ADDED_BY; ++i)
+      PROC(DestroyRenderPass)(device, add_color_passes[i], NULL);
+   PROC(DestroyFramebuffer)(device, depth_only_framebuffer, NULL);
+   PROC(DestroyPipeline)(device, depth_only_buffer_pipeline, NULL);
+   for (enum cleared i = 0; i < NUM_CLEARED; ++i) {
+      PROC(DestroyFramebuffer)(device, cleared[i].framebuffer, NULL);
+      PROC(DestroyBuffer)(device, cleared[i].shared_buffer, NULL);
+      destroy_target(&cleared[i].shared_image);
+      if (i != CLEAR_W)
+         destroy_target(&cleared[i].target);
+   }
+   PROC(DestroyBuffer)(device, descriptor_buffer.buffer, NULL);
+   PROC(FreeMemory)(device, descriptor_buffer.memory, NULL);
    PROC(DestroySampler)(device, sampler, NULL);
    IPROC(DestroyDevice)(device, NULL);
    IPROC(DestroyInstance)(instance, NULL);
