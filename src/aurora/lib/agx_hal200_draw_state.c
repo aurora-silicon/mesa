@@ -153,6 +153,12 @@ agx_hal200_draw_state_pack_bind_group(
        viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
       return false;
 
+   /* A draw whose vertex shader stores to memory or captures transform
+    * feedback keeps rasterization enabled in the vertex stage. The discard bits
+    * below are not enough then: G15 still wrote its depth and counted its
+    * samples. Turn off the tests and the counter too. */
+   const bool discard = state->rasterizer_discard;
+
    /* PRIMARY face words: stencil reference, line width, polygon mode and the
     * depth test of each face, each followed by that face's stencil word. */
    const struct agx_hal200_stencil_face *faces[2] = {
@@ -162,7 +168,7 @@ agx_hal200_draw_state_pack_bind_group(
    for (unsigned i = 0; i < 2; ++i) {
       face[i] = faces[i]->reference;
       if (!agx_ppp_hal200_depth_face_pack(
-             chip, state->depth_test, state->depth_write,
+             chip, state->depth_test && !discard, state->depth_write,
              state->depth_compare, face[i], &face[i]) ||
           !agx_ppp_hal200_fragment_face_raster_pack(
              chip, state->line_width, state->polygon_mode, face[i], &face[i]))
@@ -174,7 +180,7 @@ agx_hal200_draw_state_pack_bind_group(
          return false;
 
       stencil[i] = agx_ppp_hal200_stencil_pack(
-         faces[i]->enabled, faces[i]->compare, faces[i]->fail,
+         faces[i]->enabled && !discard, faces[i]->compare, faces[i]->fail,
          faces[i]->depth_fail, faces[i]->pass, faces[i]->compare_mask,
          faces[i]->write_mask);
    }
@@ -198,7 +204,7 @@ agx_hal200_draw_state_pack_bind_group(
                                            &cull) ||
        !agx_ppp_hal200_depth_clip_pack(chip, state->depth_clip, cull, &cull) ||
        !agx_ppp_hal200_rasterizer_discard_pack(
-          chip, state->rasterizer_discard, secondary_control, cull,
+          chip, discard, secondary_control, cull,
           &secondary_control, &cull) ||
        !agx_ppp_hal200_primitive_msaa_pack(chip, state->bresenham_lines, cull,
                                            &cull))
@@ -207,7 +213,8 @@ agx_hal200_draw_state_pack_bind_group(
    /* The pass type goes in the SECONDARY record's first payload word. Both
     * stencil-control bits stay in the same per-draw record as depth. */
    uint32_t fragment_control =
-      out->raster_control | (state->stencil_test ? UINT32_C(0x000c0000) : 0);
+      out->raster_control |
+      (state->stencil_test && !discard ? UINT32_C(0x000c0000) : 0);
    const struct agx_ppp_hal200_fragment_control_fields control_fields = {
       .linked_control = state->fragment_control,
       .shader_tri_merge_disable = state->shader_tri_merge_disable,
@@ -223,7 +230,7 @@ agx_hal200_draw_state_pack_bind_group(
           chip, &control_fields, fragment_control, secondary_control,
           &fragment_control, &secondary_control) ||
        !agx_ppp_hal200_occlusion_pack(
-          chip, state->occlusion_mode, state->occlusion_index,
+          chip, discard ? 0 : state->occlusion_mode, state->occlusion_index,
           fragment_control, &fragment_control, &occlusion_query))
       return false;
 

@@ -247,6 +247,49 @@ check_stencil_oob(void)
    }
 }
 
+/* A discarded draw can still reach the depth and stencil tests and the
+ * occlusion counter, see agx_hal200_draw_state_pack_bind_group(). It has to
+ * pack as if it had none of them. */
+static void
+check_discard(void)
+{
+   for (unsigned v = 0; v < sizeof(vectors) / sizeof(vectors[0]); ++v) {
+      struct agx_hal200_draw_state none = vectors[v].state;
+      none.depth_test = none.depth_write = none.stencil_test = false;
+      none.stencil_front.enabled = none.stencil_back.enabled = false;
+      none.occlusion_mode = none.occlusion_index = 0;
+
+      struct agx_hal200_draw_state all = none;
+      all.depth_test = all.depth_write = all.stencil_test = true;
+      all.depth_compare = 1;
+      all.stencil_front = (struct agx_hal200_stencil_face){
+         .enabled = true,
+         .compare = 7,
+         .pass = 2,
+         .compare_mask = 0xff,
+         .write_mask = 0xff,
+         .reference = none.stencil_front.reference,
+      };
+      all.stencil_back = all.stencil_front;
+      all.stencil_back.reference = none.stencil_back.reference;
+      all.occlusion_mode = 2;
+      all.occlusion_index = 5;
+
+      for (unsigned discard = 0; discard < 2; ++discard) {
+         struct agx_hal200_draw_state_packed a, b;
+         none.rasterizer_discard = all.rasterizer_discard = discard;
+         CHECK(agx_hal200_draw_state_pack(vectors[v].chip, &none, &a));
+         CHECK(agx_hal200_draw_state_pack(vectors[v].chip, &all, &b));
+         const bool same_group =
+            memcmp(a.bind_group, b.bind_group, sizeof(a.bind_group)) == 0;
+         const bool same_face =
+            memcmp(a.primary_face, b.primary_face, sizeof(a.primary_face)) == 0;
+         CHECK(same_group == (discard != 0));
+         CHECK(same_face == (discard != 0));
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -269,6 +312,8 @@ main(int argc, char **argv)
          check_frag_chip();
       } else if (!strcmp(argv[1], "--check-stencil-oob")) {
          check_stencil_oob();
+      } else if (!strcmp(argv[1], "--check-discard")) {
+         check_discard();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -445,6 +490,7 @@ main(int argc, char **argv)
    check_nr_bindings();
    check_frag_chip();
    check_stencil_oob();
+   check_discard();
 
    return failures != 0;
 }
