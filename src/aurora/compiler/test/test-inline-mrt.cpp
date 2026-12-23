@@ -110,9 +110,9 @@ TEST(InlineMRT, DiscardsBeforeColourTail)
 /* A combined program that keeps or blends one colour and writes the same value
  * of another to every sample of a pixel. A tile store that releases its payload
  * leaves zero in the register, so only the last store of the value may release
- * it: an earlier release makes the later samples black. The depth that each
- * sample writes between the tile accesses keeps the program out of the
- * multi-target protocol, which has its own rule for the release. */
+ * it: an earlier release makes the later samples black. Depth is emitted ahead
+ * of the per-sample colour loop, as M5 epilogs do, so the MRT protocol orders
+ * both partitions cleanly; an interleaved-depth variant is refused below. */
 TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 {
    for (unsigned samples : {2u, 4u}) {
@@ -136,9 +136,8 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
             nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
          nir_def *depth =
             nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
+         nir_store_zs_agx(&b, cov, depth, nir_undef(&b, 1, 16), .base = 1);
          for (unsigned s = 0; s < samples; ++s) {
-            nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
-                             depth, nir_undef(&b, 1, 16), .base = 1);
             nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
             nir_def *kept = nir_load_local_pixel_agx(
                &b, 4, 32, sample, .base = int(kept_B),
@@ -191,6 +190,182 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
          EXPECT_EQ(release, once);
          free(part.binary);
          ralloc_free(b.shader);
+      }
+   }
+}
+
+/* M5 multisampled fragments that store more than one colour target without an
+ * accepted MRT or sample-store protocol must be refused rather than silently
+ * emitting a single-partition wait. */
+TEST(InlineMRT, M5MultisampleUnorderedMRTRefused)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17G, AGX_CHIP_G17S}) {
+      for (unsigned samples : {2u, 4u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " samples=" << samples);
+
+         /* Case 1: interleaved per-sample depth keeps the shader out of the
+          * MRT protocol while storing two tile partitions. */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "m5 msaa unordered interleaved zs");
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.reserved_preamble = 16;
+            key.fs.nr_samples = samples;
+            BITSET_SET(key.g17p_tile_partitions, 0);
+            BITSET_SET(key.g17p_tile_partitions, 4);
+
+            nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+            nir_def *shared =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
+            nir_def *depth =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
+            for (unsigned s = 0; s < samples; ++s) {
+               nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                                depth, nir_undef(&b, 1, 16), .base = 1);
+               nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+               nir_def *kept = nir_load_local_pixel_agx(
+                  &b, 4, 32, sample, .base = 0, .format = PIPE_FORMAT_R8_UNORM,
+                  .target = 0);
+               nir_store_local_pixel_agx(&b, kept, sample, nir_undef(&b, 2, 16),
+                                         .base = 0, .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 0);
+               nir_store_local_pixel_agx(&b, shared, sample,
+                                         nir_undef(&b, 2, 16), .base = 4,
+                                         .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 1);
+            }
+            b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+            b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
+                                             BITFIELD64_BIT(FRAG_RESULT_DATA1);
+            b.shader->info.fs.uses_fbfetch_output = true;
+
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            EXPECT_FALSE(agx_compile_shader_nir(b.shader, &key, &part));
+            EXPECT_NE(strstr(agx3_last_pack_refusal(), "MRT protocol declined"),
+                      nullptr)
+               << agx3_last_pack_refusal();
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+
+         /* Case 2: no_stop declines the MRT protocol while storing two targets
+          * across samples with tile loads. */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "m5 msaa unordered no_stop");
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.no_stop = true;
+            key.reserved_preamble = 16;
+            key.fs.nr_samples = samples;
+            BITSET_SET(key.g17p_tile_partitions, 0);
+            BITSET_SET(key.g17p_tile_partitions, 4);
+
+            nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+            nir_def *c1 = nir_load_preamble(&b, 4, 32, .base = 4);
+            for (unsigned s = 0; s < samples; ++s) {
+               nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+               nir_def *kept = nir_load_local_pixel_agx(
+                  &b, 4, 32, sample, .base = 0, .format = PIPE_FORMAT_R8_UNORM,
+                  .target = 0);
+               nir_store_local_pixel_agx(&b, kept, sample, nir_undef(&b, 2, 16),
+                                         .base = 0, .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 0);
+               nir_store_local_pixel_agx(&b, c1, sample, nir_undef(&b, 2, 16),
+                                         .base = 4, .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 1);
+            }
+            b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+            b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
+                                             BITFIELD64_BIT(FRAG_RESULT_DATA1);
+            b.shader->info.fs.uses_fbfetch_output = true;
+
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            EXPECT_FALSE(agx_compile_shader_nir(b.shader, &key, &part));
+            EXPECT_NE(strstr(agx3_last_pack_refusal(), "MRT protocol declined"),
+                      nullptr)
+               << agx3_last_pack_refusal();
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+
+         /* Control: valid store-only MSAA MRT shader (sample_colour_stores)
+          * still compiles cleanly on M5 and releases a shared payload once. */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "m5 msaa store-only mrt");
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.reserved_preamble = 16;
+            key.fs.nr_samples = samples;
+            BITSET_SET(key.g17p_tile_partitions, 0);
+            BITSET_SET(key.g17p_tile_partitions, 4);
+
+            nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+            nir_def *c0 =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
+            nir_def *c1 =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 8), 2.0);
+            for (unsigned s = 0; s < samples; ++s) {
+               nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+               nir_store_local_pixel_agx(&b, c0, sample, nir_undef(&b, 2, 16),
+                                         .base = 0, .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 0);
+               nir_store_local_pixel_agx(&b, c1, sample, nir_undef(&b, 2, 16),
+                                         .base = 4, .write_mask = 0xf,
+                                         .format = PIPE_FORMAT_R8_UNORM,
+                                         .target = 1);
+            }
+            b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
+                                             BITFIELD64_BIT(FRAG_RESULT_DATA1);
+
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+               << agx3_last_pack_refusal();
+            const uint8_t *code = (uint8_t *)part.binary + part.info.main_offset;
+            std::vector<uint64_t> payload, release;
+            for (unsigned off = 0; off < part.info.main_size;) {
+               const char *name = nullptr;
+               const int len = agx3c_instr_length(
+                  code + off, part.info.main_size - off, &name);
+               ASSERT_GT(len, 0) << "offset " << off;
+               uint64_t fields[AGX3_MAX_FIELDS] = {};
+               if (name && !strncmp(name, "lstcol", 6) &&
+                   agx3_decode(&agx3c_table, code + off, len, AGX3_MN_lstcol,
+                               fields) >= 0 &&
+                   fields[57] == 4) {
+                  payload.push_back(fields[2]);
+                  release.push_back(fields[13]);
+               }
+               off += len;
+            }
+            std::vector<uint64_t> once(samples, 0);
+            once.back() = 1;
+            ASSERT_EQ(payload.size(), samples);
+            EXPECT_EQ(payload, std::vector<uint64_t>(samples, payload[0]));
+            EXPECT_EQ(release, once);
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
       }
    }
 }
