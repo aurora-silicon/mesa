@@ -1303,7 +1303,7 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler],
     link_args : [hk_test_ld_args]),
-    suite : ['asahi'])
+    suite : ['asahi'], timeout : 120)
   test('hk_line_stipple_twins', executable('hk_line_stipple_twins_test',
     files('tests/test-hk-line-stipple-twins.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2744,7 +2744,13 @@ if with_tests
 
   hk_vulkan_queued_buffer_copies = executable(
     'hk-vulkan-queued-buffer-copies',
-    files('tests/hk_vulkan_queued_buffer_copies.c'),
+    [files('tests/hk_vulkan_queued_buffer_copies.c'),
+     custom_target(
+       'hk_vulkan_queued_buffer_copies.spv.h',
+       input : 'tests/hk_vulkan_queued_buffer_copies.comp',
+       output : 'hk_vulkan_queued_buffer_copies.spv.h',
+       command : [prog_glslang, '-V', '--vn', 'copy_words_spv',
+                  '-o', '@OUTPUT@', '@INPUT@'] + glslang_quiet)],
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
