@@ -1249,6 +1249,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp'])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_viewport_remap_draw_test = executable('hk_viewport_remap_draw_test',
+    [files('tests/test-hk-viewport-remap-draw.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
@@ -1347,6 +1359,13 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
+  hk_tiled_batch_drain_device_test = executable(
+    'hk_tiled_batch_drain_device_test',
+    files('tests/test-hk-tiled-batch-drain-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_xfer_overlap_device_test = executable('hk_xfer_overlap_device_test',
     files('tests/test-hk-xfer-overlap-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1418,6 +1437,19 @@ if with_tests
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_render_stores_device_test = executable('hk_render_stores_device_test',
     [files('tests/test-hk-render-stores-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_resumed_pass_barrier_device_test = executable(
+    'hk_resumed_pass_barrier_device_test',
+    [files('tests/test-hk-resumed-pass-barrier-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -1616,7 +1648,9 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex']), suite : ['asahi'])
   test('hk_reads_external_memory', executable('hk_reads_external_memory_test',
     files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2725,6 +2759,15 @@ if with_tests
   executable(
     'aurora-viewport-edge',
     files('tests/aurora_viewport_edge.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-viewport-range',
+    files('tests/aurora_viewport_range.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
@@ -4346,7 +4389,9 @@ if with_tests
   foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
                   'full_g17p', 'full_g17g', 'full_g18g', 'narrow_g15g',
                   'narrow_g16g', 'narrow_g17p', 'narrow_g17g', 'narrow_g18g',
-                  'shared_g13g', 'shared_g17p', 'shared_g17g']
+                  'shared_g13g', 'shared_g17p', 'shared_g17g',
+                  'stream_query_g13g', 'stream_query_g17p',
+                  'stream_query_g17g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
       args : [chip], timeout : 240, suite : ['asahi'])
   endforeach

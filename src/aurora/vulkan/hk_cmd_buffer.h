@@ -198,6 +198,8 @@ struct hk_g17p_prepared_bind_tail {
    uint8_t provoking;
    /* hk_graphics_state::viewport_inset of the scissors below. */
    struct agx_pixel_inset viewport_inset;
+   /* hk_graphics_state::viewport_remap of the viewports in the tail. */
+   bool viewport_remap;
    uint8_t occlusion_mode;
    uint8_t effective_fragment_pass_type;
    bool generate_primitive_id;
@@ -302,6 +304,11 @@ struct hk_root_descriptor_table {
          float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
          uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
+
+         /* A struct agx_viewport_remap for each viewport, or zero if the
+          * hardware can take all of them as they are, which is the case for
+          * all inside of a framebuffer (agx_nir_lower_viewport_remap()). */
+         uint64_t viewport_remap;
 
          /* Secondary poly_vertex_params pointer for chained conservative
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
@@ -2154,6 +2161,13 @@ struct hk_graphics_state {
     * those trigger bits across bound stages. */
    uint32_t long_texel_free_stages;
    uint8_t long_texel_trigger_mask;
+
+   /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
+   bool viewport_misfit;
+
+   /* So it gets those of agx_viewport_axis() instead, and the bound last
+    * vertex stage makes up for it (hk_flush_viewport_twin()). */
+   bool viewport_remap;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
@@ -4800,8 +4814,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       }
    }
    assert(!a->query_reset_pending && !b->query_reset_pending);
-   assert(!a->robust_index_pending.count && !b->robust_index_pending.count);
-   assert(!a->g17p_mesh_skip_pending.count && !b->g17p_mesh_skip_pending.count);
+   /* a may still hold pending pre-graphics repairs/skips when
+    * hk_tess_batch_flush() merges tess/GS stages into cmd->current_cs.pre_gfx;
+    * they remain on a and launch before the stream ends. b is discarded after
+    * the merge, so pending jobs on b would be lost. */
+   assert(!b->robust_index_pending.count);
+   assert(!b->g17p_mesh_skip_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
     * its whole duration is charged to a's programs alone. */
@@ -6964,6 +6982,32 @@ hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
    return input_prims * max_out;
 }
 
+/* Whether the hardware can take the viewports as they are. If not, the last
+ * vertex stage has to do a part of the transform (agx_viewport_axis()). */
+static inline bool
+hk_viewports_fit(const struct vk_viewport_state *vp)
+{
+   for (unsigned i = 0; i < vp->viewport_count; ++i) {
+      const VkViewport *v = &vp->viewports[i];
+
+      if (unlikely(!agx_viewport_axis_fits(v->x, v->width) ||
+                   !agx_viewport_axis_fits(v->y, v->height)))
+         return false;
+   }
+
+   return true;
+}
+
+/* One axis of a viewport as the hardware gets it. */
+static inline struct agx_viewport_axis
+hk_viewport_axis(const struct hk_cmd_buffer *cmd, float start, float size)
+{
+   if (unlikely(cmd->state.gfx.viewport_remap))
+      return agx_viewport_axis(start, size);
+
+   return agx_viewport_axis_unchanged(start, size);
+}
+
 static inline bool
 hk_cmd_uses_blend_constant(const struct hk_cmd_buffer *cmd)
 {
@@ -8147,7 +8191,7 @@ hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
 }
 
 static inline struct hk_api_shader *
-hk_bound_fs_obj(struct hk_graphics_state *gfx)
+hk_bound_fs_obj(const struct hk_graphics_state *gfx)
 {
    if (gfx->mesh_fs)
       return gfx->mesh_fs;

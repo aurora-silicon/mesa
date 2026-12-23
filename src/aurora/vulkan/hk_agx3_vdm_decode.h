@@ -76,10 +76,11 @@ extern "C" {
  * fs.per_vertex_shared. 82 / 68 / 63 add fs.reads_primitive_id. 83 / 69 / 64
  * store the components that a software vertex stage writes of each output.
  * 84 / 70 / 65 store fs.input_attachment_mask for every fragment shader.
- * 85 / 71 store long_texel_trigger_mask, and formatless 32-bit float texel
- * buffer accesses reach long views. */
-#define HK_AGX3_SHADER_BINARY_VERSION 85u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 71u
+ * 85 / 71 / 66 add variant_flags6 and what the twin for a viewport that the
+ * hardware cannot take compiles from. 86 / 72 store long_texel_trigger_mask,
+ * and formatless 32-bit float texel buffer accesses reach long views. */
+#define HK_AGX3_SHADER_BINARY_VERSION 86u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 72u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -89,8 +90,9 @@ extern "C" {
  * lazy sampler minmax state and minmax_set_mask, the first-provoking-fan
  * record, what Tier 1 compiles from, m5_task_replay,
  * fs.per_vertex_shared, fs.reads_primitive_id, the components of each
- * output of a software vertex stage, and fs.input_attachment_mask. */
-#define HK_AGX2_SHADER_BINARY_VERSION 65u
+ * output of a software vertex stage, fs.input_attachment_mask, and the source
+ * of the viewport twin. */
+#define HK_AGX2_SHADER_BINARY_VERSION 66u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

@@ -7674,7 +7674,10 @@ agx_update_fs(struct agx_batch *batch)
       sample_mask != BITFIELD_MASK(nr_samples) && !nontrivial_force_early;
 
    struct agx_fast_link_key link_key = {
+      /* Queries are paused around the driver's own draws, such as a partial
+       * clear. Those do not count. */
       .prolog.fs.statistics =
+         ctx->active_queries &&
          ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS],
 
       .prolog.fs.cull_distance_size =
@@ -12869,6 +12872,14 @@ agx_m5_precomp_video_decode(enum libagx_program program)
    }
 }
 
+/* The kernels that count the pipeline statistics of a draw (agx_ia_update()) */
+static bool
+agx_m5_precomp_statistics(enum libagx_program program)
+{
+   return program == LIBAGX_INCREMENT_IA ||
+          program == LIBAGX_INCREMENT_IA_RESTART;
+}
+
 static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
@@ -13230,12 +13241,13 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches AVD video decode kernels (independent of GPU tessellation)
-    * and the tessellation/geometry kernels (as hk does), refusing the batch
-    * for every other one instead of dereferencing a missing program on the
-    * AGX2 path below. */
+   /* M5 launches AVD video decode and statistics kernels (independent of GPU
+    * tessellation) and the tessellation/geometry kernels (as hk does), refusing
+    * the batch for every other one instead of dereferencing a missing program
+    * on the AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
       if (cs && (agx_m5_precomp_video_decode(program) ||
+                 agx_m5_precomp_statistics(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
          agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
@@ -15750,6 +15762,18 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
 static uint32_t
 agx_g17p_stencil_word(const struct pipe_stencil_state *stencil);
 
+/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
+ * the texture coordinates that it replaces in point sprites. The linker,
+ * agx_link_varyings_vs_fs(), has the same rule. */
+static bool
+agx_cf_is_point_coord(const struct agx_cf_binding *b,
+                      uint8_t sprite_coord_enable)
+{
+   return b->slot == VARYING_SLOT_PNTC ||
+          (b->slot >= VARYING_SLOT_TEX0 && b->slot <= VARYING_SLOT_TEX7 &&
+           (sprite_coord_enable & BITFIELD_BIT(b->slot - VARYING_SLOT_TEX0)));
+}
+
 static uint8_t *
 agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
 {
@@ -15762,15 +15786,24 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    struct agx_linked_shader *fs = ctx->linked.fs;
    const struct agx_rasterizer *rast = ctx->rast;
    struct agx_varyings_fs *cf = fs ? &fs->cf : NULL;
+   const uint8_t sprite_coord_enable =
+      batch->reduced_prim == MESA_PRIM_POINTS ? rast->base.sprite_coord_enable
+                                              : 0;
    /* The reference binding whose interpolation the record carries: the last
     * one, or with flat bindings beside interpolated ones (alacritty), the
-    * last interpolated one. */
+    * last interpolated one. A point coordinate is not counted in the record,
+    * so it is the reference only if there is no other binding. */
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
+   unsigned point_coords = 0;
    if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
             continue;
+         if (agx_cf_is_point_coord(&cf->bindings[i], sprite_coord_enable)) {
+            ++point_coords;
+            continue;
+         }
          if (cf->bindings[i].smooth) {
             cf_interp = true;
             cf_persp |= cf->bindings[i].perspective;
@@ -15783,8 +15816,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             cf_flat = true;
          }
       }
-      if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear))
+      if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear)) {
          color = &cf->bindings[cf->nr_bindings - 1];
+         while (color > cf->bindings &&
+                agx_cf_is_point_coord(color, sprite_coord_enable))
+            --color;
+      }
    }
    /* Perspective and noperspective varyings side by side: the record counts
     * them together (each binding carries its own mode), as it counts flat
@@ -15820,6 +15857,11 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                              (b->offset == 2 || b->offset == 3) &&
                              b->count >= 1 && b->offset + b->count <= 4 &&
                              b->smooth && !b->perspective;
+         } else if (agx_cf_is_point_coord(b, sprite_coord_enable)) {
+            /* It reads no vertex export. Its binding carries its own mode. */
+            color_varying &= b->offset == 0 && b->count > 0 && b->smooth &&
+                             (!b->perspective ||
+                              cf->bindings[0].slot == VARYING_SLOT_POS);
          } else {
             /* Every binding must interpolate the same way as the colour
              * binding; smooth and perspective are independent, and a
@@ -15859,16 +15901,16 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * position and flags the coefficient read in OUTPUT_SELECT
     * (gpu/g17g-witness/ppp/state-plain, position_coefficients). */
    bool position_only = vs && cf && cf->nr_bindings >= 1 &&
-      cf->nr_bindings <= 2 && vs->uvs.user_size == 0 &&
+      cf->nr_bindings <= 2 + point_coords && vs->uvs.user_size == 0 &&
       vs->uvs.size == 4 + psiz + clip_dist_words;
    unsigned position_components = 0;
    for (unsigned i = 0; position_only && i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
       /* gl_PointCoord is a coefficient the rasterizer generates (the
-       * linker's point-coord source), so it reads no vertex export either. */
-      position_only &= b->slot == VARYING_SLOT_PNTC
-         ? b->offset == 0 && b->count >= 1 && b->count <= 2 && b->smooth &&
-              batch->reduced_prim == MESA_PRIM_POINTS
+       * linker's point-coord source), so it reads no vertex export either.
+       * It is undefined in other primitives, but they are still drawn. */
+      position_only &= agx_cf_is_point_coord(b, sprite_coord_enable)
+         ? b->offset == 0 && b->count >= 1 && b->smooth
          : b->slot == VARYING_SLOT_POS &&
               (b->offset == 2 || b->offset == 3) && b->count >= 1 &&
               b->offset + b->count <= 4 && b->smooth && !b->perspective;
@@ -16085,7 +16127,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!t.cpu)
          return NULL;
       agx_link_varyings_vs_fs(t.cpu, &batch->linked_varyings, vs->uvs.user_size,
-                              cf, rast->base.flatshade_first ? 0 : 2, 0,
+                              cf, rast->base.flatshade_first ? 0 : 2,
+                              sprite_coord_enable,
                               &batch->generate_primitive_id);
       if (agx_chip_uses_shade_model_5(dev->chip))
          agx_cf_bindings_select_perspective(t.cpu, cf);
@@ -16111,9 +16154,10 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * two flat ones, and has no flat form for a render without colour
        * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
        * takes the linker's counts instead. For flat varyings within them, both
-       * ways give the same record. */
+       * ways give the same record. A point coordinate has a binding but no
+       * varying component, so it takes them too. */
       if (color_varying &&
-          (mixed_cf || !color->perspective ||
+          (mixed_cf || point_coords || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
@@ -16820,18 +16864,18 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
    /* Native1121 psdiscard (Apple M6, verified capture 1121, run 1128): a
     * sample-shaded fragment discarding per sample at 2x/4x on one RGBA8
-    * target without depth is a punch-through triangle draw (PPP 0x02000062
-    * word 1 0x44000200) whose fragment holds class 1 from its first update
-    * and kills/updates each sample with the staging-0/staging-2 movmsk words
-    * (agx_compile.c, AGX_G18_SAMPLE_MASK_SAMPLE). Admit exactly that shape:
-    * every mask update of the program is the per-sample form. */
+    * target without depth is a punch-through draw (PPP 0x02000062 word 1
+    * 0x44000200, captured with triangles) whose fragment holds class 1 from
+    * its first update and kills/updates each sample with the
+    * staging-0/staging-2 movmsk words (agx_compile.c,
+    * AGX_G18_SAMPLE_MASK_SAMPLE). Admit only programs whose mask updates all
+    * have the per-sample form, with any primitive. */
    const bool unrolled_colour_sample_discard =
       unrolled_colour &&
       !fs->b.info.early_fragment_tests &&
       fs->b.info.g18_sample_mask_forms == AGX_G18_SAMPLE_MASK_SAMPLE &&
       !fs->so->info.uses_fbfetch && !fs->b.info.reads_tib &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture;
@@ -16873,19 +16917,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       fs &&
       util_bitcount(agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout)) == 3 &&
       fragment_pass == AGX_PASS_TYPE_TRANSLUCENT;
-   /* Native point captures at 1x/2x/4x reproduce the existing PPP
-    * packer byte for byte. Keep this initial MSAA profile to the same
-    * opaque per-pixel RGBA8 state; other point features need their own
-    * output qualification. Point size and varying validation remain in
-    * the ordinary draw-state builder below. */
-   const bool per_pixel_points =
-      batch->reduced_prim == MESA_PRIM_POINTS && per_pixel_api_mask &&
-      !fs->so->info.uses_fbfetch && fragment_pass == AGX_PASS_TYPE_OPAQUE &&
-      batch->key.nr_cbufs == 1 &&
-      batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
-      !batch->key.zsbuf.texture &&
-      (ctx->sample_mask & BITFIELD_MASK(batch->tilebuffer_layout.nr_samples)) ==
-         BITFIELD_MASK(batch->tilebuffer_layout.nr_samples);
    /* Native1094 a2c (Apple M6, verified): alpha-to-coverage at 2x and 4x on
     * one RGBA8 target without depth is a punch-through draw (PPP 0x02000062
     * word 1 0x44000200, set below) whose fragment computes its coverage, then
@@ -16903,7 +16934,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       ctx->blend->key.alpha_to_coverage &&
       per_pixel_api_mask && !fs->so->info.uses_fbfetch &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture;
@@ -16921,7 +16951,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       fs && fs->so &&
       fs->so->info.uses_fbfetch && unrolled_colour &&
       fragment_pass == AGX_PASS_TYPE_TRANSLUCENT &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture && !fs->b.info.early_fragment_tests &&
@@ -16939,17 +16968,18 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       per_pixel_api_mask && !fs->so->info.uses_fbfetch &&
       (fragment_pass == AGX_PASS_TYPE_TRANSLUCENT ||
        fragment_pass == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH) &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       (batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM ||
        batch->key.cbufs[0].format == PIPE_FORMAT_R11G11B10_FLOAT ||
        batch->key.cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT) &&
       ctx->blend->key.rt[0].colormask != 0;
+   /* All of this is about the target and the fragment program. Points, lines
+    * and triangles share both, so the kind of primitive doesn't matter here.
+    * The draw record has a field of its own for it, and native point captures
+    * at 2x and 4x match what the PPP packer makes. */
    const bool admitted = agx_g18_msaa4_tile_layout(dev, &batch->tilebuffer_layout) &&
           (no_color || agx_g18_msaa_color_surfaces(batch)) &&
           agx_g18_msaa4_zs_surface(dev, &batch->key.zsbuf) &&
-          (batch->reduced_prim == MESA_PRIM_TRIANGLES ||
-           batch->reduced_prim == MESA_PRIM_LINES || per_pixel_points) &&
           (fragment_pass == AGX_PASS_TYPE_OPAQUE ||
            fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH ||
            (unrolled_memory &&
@@ -18280,6 +18310,36 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
    enc->end = enc->current + size;
 }
 
+/* M5 submits each dispatch from where it was recorded, so the compute stream of
+ * a batch cannot be continued in another buffer. A draw that launches kernels
+ * goes in a new batch if this one has little room left. */
+static bool
+agx_m5_compute_stream_full(const struct agx_batch *batch)
+{
+   return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
+          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+}
+
+/* Whether a kernel counts the input assembly statistics of this draw. It runs
+ * before tessellation is lowered, so it counts the patches and not what comes
+ * out of them. The draw of the CPU stages' output is not the application's:
+ * agx_swtnl_draw() counts that one. A draw that M5 repeats for each attachment
+ * counts once. */
+static bool
+agx_draw_needs_ia_update(const struct agx_context *ctx)
+{
+   return ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
+          !(ctx->g17g_mrt_split && ctx->g17g_mrt_pass) &&
+          !ctx->active_draw_without_restart &&
+          (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_VS_INVOCATIONS] ||
+           ((ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES] ||
+             ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
+            !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
+            !ctx->stage[MESA_SHADER_GEOMETRY].shader));
+}
+
 static void
 agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
               uint64_t draw, uint64_t ib, uint64_t ib_range_el)
@@ -19094,10 +19154,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (unlikely(!batch))
       return;
 
-   /* M5 submits each dispatch from where it was recorded, so its control
-    * stream cannot be continued in another buffer: start a new batch first. */
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (m5 && batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000) {
+   if (agx_m5_compute_stream_full(batch)) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
@@ -23048,6 +23106,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
    if (unlikely(!batch))
       return;
+
+   /* Before anything of this draw is in the batch */
+   const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
+   if (unlikely(needs_ia_update && agx_m5_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+      batch = agx_get_batch(ctx);
+      if (unlikely(!batch))
+         return;
+   }
    batch->g17g_prims += prims;
 
    /* Whatever this draw encodes ends a recorded draw. The vertex program it
@@ -23080,21 +23147,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          agx_index_buffer_ptr(batch, info, indirect ? NULL : draws, &ib_extent);
    }
 
-   /* Increment IA statistics before lowering tessellation. This ensures we
-    * count the patches instead of counting the tessellated outputs. The draw of
-    * the CPU stages' output is not the application's: agx_swtnl_draw() counts
-    * that one.
-    */
-   if (ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
-       !ctx->active_draw_without_restart &&
-       (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
-        ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
-        ctx->pipeline_statistics[PIPE_STAT_QUERY_VS_INVOCATIONS] ||
-        ((ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES] ||
-          ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
-         !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
-         !ctx->stage[MESA_SHADER_GEOMETRY].shader))) {
-
+   if (needs_ia_update) {
       uint64_t ptr;
       if (indirect) {
          ptr = agx_indirect_buffer_ptr(batch, indirect);

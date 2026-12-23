@@ -3859,6 +3859,26 @@ hk_dependency_chain_links(const VkDependencyInfo *dep, uint16_t from,
    return links;
 }
 
+/* Ends the render for a barrier inside a render pass instance. `reasons` is
+ * what hk_classify_pass_barrier() returned. */
+static void
+hk_split_pass_at_barrier(struct hk_cmd_buffer *cmd, uint32_t reasons)
+{
+   if (hk_cmd_buffer_end_graphics(cmd)) {
+      cmd->state.barrier_stats.splits++;
+      u_foreach_bit(r, reasons)
+         cmd->state.barrier_stats.reason[r]++;
+      return;
+   }
+
+   /* A resumed instance that has not drawn yet has no render to end. The draws
+    * that the barrier orders are in an earlier command buffer, and only the
+    * submission can keep their render apart from this one. */
+   if (cmd->render_pack.head && !cmd->render_pack.head_ended &&
+       (cmd->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))
+      cmd->render_pack.head_split = true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -3983,11 +4003,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          const uint32_t reasons =
             hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
          if (reasons) {
-            if (hk_cmd_buffer_end_graphics(cmd)) {
-               cmd->state.barrier_stats.splits++;
-               u_foreach_bit(r, reasons)
-                  cmd->state.barrier_stats.reason[r]++;
-            }
+            hk_split_pass_at_barrier(cmd, reasons);
          } else {
             if (cmd->current_cs.gfx)
                cmd->state.barrier_stats.kept++;
@@ -4099,11 +4115,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       const uint32_t reasons =
          hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
       if (reasons) {
-         if (hk_cmd_buffer_end_graphics(cmd)) {
-            cmd->state.barrier_stats.splits++;
-            u_foreach_bit(r, reasons)
-               cmd->state.barrier_stats.reason[r]++;
-         }
+         hk_split_pass_at_barrier(cmd, reasons);
       } else {
          if (cmd->current_cs.gfx)
             cmd->state.barrier_stats.kept++;
@@ -5880,8 +5892,9 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * in the native tail changes.
           *
           * agx_link_varyings_vs_fs() asserts base offset 0 and overwrites the
-          * base slot, so a partial read starting at .y has no correct encoding
-          * on any chip; keep it refused rather than rendering it wrong.
+          * base slot, so a binding starting at .y has no correct encoding on
+          * any chip. The compiler starts it at .x even if the shader reads only
+          * .y (assign_coefficient_regs()).
           *
           * The CF entry carries no topology or provoking selector, so this is
           * not gated on point topology: a dynamic-topology pipeline may bind
