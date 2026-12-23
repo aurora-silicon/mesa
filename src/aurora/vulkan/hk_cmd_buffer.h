@@ -1485,6 +1485,12 @@ struct hk_rendering_state {
    bool color_read;
    bool color_tib_touched;
 
+   /* Aspects of attachments that the background program or the depth hardware
+    * clears, but that the end of the pass doesn't store. Tiles without geometry
+    * miss that clear, which only matters if the pass is split: see
+    * hk_split_pass_keeps_clears(). */
+   uint8_t unstored_clears;
+
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */
@@ -2941,17 +2947,6 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
-/* How far a dependency chain has got: groups of pipeline stages, the graphics
- * ones in the order they run. Compute and transfer have the values that
- * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
-enum hk_chain_stages {
-   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
-   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
-   HK_CHAIN_XFER = HK_SYNC_XFER,
-   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
-   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
-};
-
 /* The images that the full-screen passes run as dispatches of a compute stream
  * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
  * count: nothing else is compared with this. */
@@ -2964,6 +2959,10 @@ struct hk_fs2cs_reads {
    const struct vk_image *images[16];
    uint8_t count;
 };
+
+/* A whole render pass with at most this many primitives (g17p_primitive_bound
+ * of its stream) is taken not to overflow the tiler heap. */
+#define HK_G17P_NO_OVERFLOW_PRIMITIVES 256
 
 struct hk_cs {
    struct list_head node;
@@ -3100,7 +3099,7 @@ struct hk_cs {
     * compute dispatch may skip the flush, whatever
     * pending_xfer_requires_global_store allows. */
    bool pending_xfer_chain;
-   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+   /* AGX3 CDM: the stages those chains have reached (hk_sync_chain_dst()).
     * Only a barrier that starts from one of them continues a chain
     * (hk_dependency_chain_links()). */
    uint16_t pending_xfer_reaches;
@@ -3448,7 +3447,9 @@ struct hk_cs {
    /* An upper bound of the primitives every draw recorded into this G17P
     * render stream submits (hk_draw_primitive_bound()), saturating at
     * UINT64_MAX, which also stands for "not bounded when recorded". Secondary
-    * command buffers replay into the primary's stream and add to it there. */
+    * command buffers replay into the primary's stream and add to it there.
+    * Cached draws stop adding to it once it is above
+    * HK_G17P_NO_OVERFLOW_PRIMITIVES: compare it with no larger number. */
    uint64_t g17p_primitive_bound;
 
    /* This stream begins (vkCmdBeginRendering without RESUMING) and ends
@@ -3855,10 +3856,14 @@ struct hk_stamp_redirect {
    uint32_t count;
    uint64_t offset_B;
    uint64_t stride_B;
+   /* The copy polls until its queries are available
+    * (VK_QUERY_RESULT_WAIT_BIT). */
+   bool wait;
 };
 
-/* Largest copy that gets a table: profilers resolve a few queries at once. */
-#define HK_STAMP_REDIRECT_MAX_QUERIES 64u
+/* Largest copy that gets a table. D3D12 titles resolve a frame's whole range
+ * of a query heap with one copy; 8 KiB of table covers a heap of 1024. */
+#define HK_STAMP_REDIRECT_MAX_QUERIES 1024u
 
 /* The table entry of the query at (handle, offset_B), or NULL. */
 static inline uint64_t *
@@ -5561,10 +5566,6 @@ struct hk_cmd_buffer {
        * observe this recording before its submission completes. */
       bool uses_events;
 
-      /* Recording hk_CmdWaitEvents(): the event waits stay recorded for the
-       * pipeline barrier that carries its barriers. */
-      bool brl_legacy_event_wait;
-
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
@@ -5826,10 +5827,6 @@ struct hk_cmd_buffer {
 
    /* struct hk_event_cmd for the events it sets and resets (hk_event.c). */
    struct util_dynarray event_cmds;
-
-   /* How often the GPU waits in it for an event that the host may set after the
-    * submission. */
-   uint32_t host_waits;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
@@ -8183,6 +8180,52 @@ struct hk_query_access_range {
    uint64_t end_B;
 };
 
+/* The number of ranges that touch one 64-bit query word. */
+static inline unsigned
+hk_query_ranges_on_word(const struct util_dynarray *ranges, uint32_t handle,
+                        uint64_t offset_B)
+{
+   unsigned count = 0;
+   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
+      count += r->handle == handle &&
+               r->start_B < offset_B + sizeof(uint64_t) && r->end_B > offset_B;
+   }
+   return count;
+}
+
+/* What the launches of a stream do with one 64-bit query word. */
+enum hk_query_word_use {
+   HK_QUERY_WORD_UNUSED,
+   /* Only copies that read it through a table (struct hk_stamp_redirect). */
+   HK_QUERY_WORD_COPIED,
+   /* Anything else, or unknown. */
+   HK_QUERY_WORD_OTHER,
+};
+
+/* Streams are joined when they are recorded, so next to such a copy there may
+ * be launches that use other queries, like copies of occlusion queries and the
+ * stores of their availability. They do not matter here. Every copy records
+ * one range, and a descriptor if it has a table: with as many descriptors as
+ * ranges on the word, nothing else uses it. */
+static inline enum hk_query_word_use
+hk_cs_query_word_use(const struct hk_cs *cs, uint32_t handle, uint64_t offset_B)
+{
+   if (cs->query_access_untracked || cs->imm_write_query_untracked ||
+       hk_query_ranges_on_word(&cs->imm_write_query_ranges, handle, offset_B))
+      return HK_QUERY_WORD_OTHER;
+
+   const unsigned uses =
+      hk_query_ranges_on_word(&cs->query_access_ranges, handle, offset_B);
+   if (!uses)
+      return HK_QUERY_WORD_UNUSED;
+
+   unsigned copies = 0;
+   util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r)
+      copies += hk_stamp_redirect_entry(r, handle, offset_B) != NULL;
+   return cs->type == HK_CS_CDM && copies == uses ? HK_QUERY_WORD_COPIED
+                                                  : HK_QUERY_WORD_OTHER;
+}
+
 /* Record a bound query-pool byte range in ranges. Handle 0 (no kernel
  * timestamp binding) and empty ranges have nothing the kernel publishes and
  * record nothing; a range that cannot be recorded sets *untracked, which
@@ -9920,11 +9963,6 @@ bool hk_ensure_occlusion_query_for_draw(struct hk_cmd_buffer *cmd);
  * stream; the latter preserves query-availability ordering. */
 void hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                             uint64_t address, uint64_t size, uint32_t value);
-
-/* Poll a naturally aligned 32-bit device address from a native G17P compute
- * stream until it reaches value. */
-void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                            uint32_t value);
 
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);

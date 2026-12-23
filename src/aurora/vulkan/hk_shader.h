@@ -291,6 +291,12 @@ struct hk_shader_info {
    struct hk_mesh_info mesh;
    struct agx_unlinked_uvs_layout uvs;
 
+   /* The components that a software vertex stage writes of each output slot,
+    * up to the last one, or 0. Such a stage is the compute variant of a vertex,
+    * evaluation, geometry or mesh shader, whose outputs a geometry shader that
+    * the driver adds passes on (hk_added_gs_set_components()). */
+   uint8_t output_components[VARYING_SLOT_MAX];
+
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];
 
@@ -2356,8 +2362,7 @@ struct agx_gen1_ray_query_layout;
 bool hk_shader_writes_images(const nir_shader *nir);
 
 struct agx_gen1_ray_query_layout
-hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
-                         VkShaderStageFlags next_stage_mask);
+hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir);
 
 bool hk_nir_lower_d3d_nan_texcoord(nir_shader *nir);
 

@@ -2398,16 +2398,13 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5, G16G,
-    * G15S, and G15G, wait for completion before changing any mapping: no GPU work there
-    * waits on the host (event waits don't poll, see hk_event_wait_polls), so
-    * inputs that are already submitted complete without host action. Where the
-    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
-    * that would set it. Bound each wait so device loss can cancel it even
+    * fences to a later GPU submit cannot order these host updates. On AGX3
+    * path chips, wait for completion before changing any mapping: no GPU work
+    * waits on the host, so inputs that are already submitted complete without
+    * host action. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_agx3_path(device->dev.chip) &&
-          !hk_chip_event_wait_polls(device->dev.chip)) {
+   while (agx_chip_agx3_path(device->dev.chip)) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -4971,57 +4968,30 @@ hk_host_qcopy_job_create(struct hk_device *dev,
    return job;
 }
 
+/* Copy the ops into the job, with references on their BOs. */
 static bool
 hk_host_qcopy_job_set_ts_aliases(struct hk_host_qcopy_job *job,
-                                 struct hk_cmd_buffer *const *cmds,
-                                 unsigned count, const bool *strip_mask,
-                                 unsigned stream_count, unsigned ts_alias_count)
+                                 const struct hk_host_ts_alias_op *ops,
+                                 unsigned op_count)
 {
-   if (!ts_alias_count)
+   if (!op_count)
       return true;
-   if (ts_alias_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
+   if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
       job->ts_aliases = job->inline_ts_aliases;
    } else {
-      job->ts_aliases = malloc((size_t)ts_alias_count * sizeof(*job->ts_aliases));
+      job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
       if (!job->ts_aliases)
          return false;
    }
 
-   unsigned dst_idx = 0;
-   unsigned s_idx = 0;
-   for (unsigned i = 0; i < count; ++i) {
-      struct hk_cmd_buffer *cmd = cmds[i];
-      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-         const unsigned cur = s_idx++;
-         assert(cur < stream_count);
-         if (strip_mask && strip_mask[cur])
-            continue;
-         const unsigned n = hk_cs_end_alias_count(cs);
-         if (!n)
-            continue;
-         const struct agx_timestamp_req *src = &cs->timestamp.end;
-         assert(hk_timestamp_req_host_aliasable(src));
-         for (unsigned a = 0; a < n; ++a) {
-            const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs, a);
-            assert(hk_timestamp_req_host_aliasable(dst));
-            assert(dst_idx < ts_alias_count);
-            job->ts_aliases[dst_idx++] = (struct hk_host_ts_alias_op){
-               .src_bo = src->pool_bo,
-               .src_map = src->pool_map,
-               .src_handle = src->handle,
-               .src_offset_B = src->offset_B,
-               .dst_bo = dst->pool_bo,
-               .dst_map = dst->pool_map,
-               .dst_handle = dst->handle,
-               .dst_offset_B = dst->offset_B,
-            };
-            agx_bo_reference(src->pool_bo);
-            agx_bo_reference(dst->pool_bo);
-         }
-      }
+   for (unsigned i = 0; i < op_count; ++i) {
+      job->ts_aliases[i] = ops[i];
+      if (ops[i].src_bo)
+         agx_bo_reference(ops[i].src_bo);
+      if (ops[i].dst_bo)
+         agx_bo_reference(ops[i].dst_bo);
    }
-   assert(dst_idx == ts_alias_count);
-   job->ts_alias_count = dst_idx;
+   job->ts_alias_count = op_count;
    return true;
 }
 
@@ -5211,24 +5181,9 @@ hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
    if (!job)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (op_count > 0) {
-      if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
-         job->ts_aliases = job->inline_ts_aliases;
-      } else {
-         job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
-         if (!job->ts_aliases) {
-            free(job);
-            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-      }
-      for (unsigned i = 0; i < op_count; ++i) {
-         job->ts_aliases[i] = ops[i];
-         if (ops[i].src_bo)
-            agx_bo_reference(ops[i].src_bo);
-         if (ops[i].dst_bo)
-            agx_bo_reference(ops[i].dst_bo);
-      }
-      job->ts_alias_count = op_count;
+   if (!hk_host_qcopy_job_set_ts_aliases(job, ops, op_count)) {
+      free(job);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
@@ -5905,35 +5860,171 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
-static inline bool
-hk_cs_ts_aliases_conflict_with_later(const struct hk_cs *cs_i,
-                                     const struct hk_cs *cs_j)
-{
-   const unsigned n = hk_cs_end_alias_count(cs_i);
-   if (!n)
-      return false;
+/* How the value of an end-timestamp alias gets from the timestamp its command
+ * publishes (src) to its own query (dst). */
+enum hk_ts_alias_route {
+   /* The queue's host worker copies it after the submission retired. */
+   HK_TS_ALIAS_HOST,
+   /* A vkCmdCopyQueryPoolResults of the submission reads src instead of dst
+    * (struct hk_stamp_redirect) and stores the value in dst as well. */
+   HK_TS_ALIAS_COPY,
+   /* A timestamp-only command of its own writes dst. */
+   HK_TS_ALIAS_CARRIER,
+};
 
-   const struct agx_timestamp_req *src = &cs_i->timestamp.end;
-   struct hk_host_ts_alias_op stack_ops[16];
-   struct hk_host_ts_alias_op *ops = stack_ops;
-   if (unlikely(n > ARRAY_SIZE(stack_ops))) {
-      ops = malloc(n * sizeof(*ops));
-      if (!ops)
-         return true;
+/* Pick the route of the alias dst of stream idx. The host worker runs too late
+ * for any command of the submission that accesses dst, and must not run after
+ * one that writes src or dst.
+ *
+ * The first such command may copy both queries. Then it can read src for dst:
+ * nothing wrote either query since stream idx, and the command reads src
+ * anyway, so it already runs after stream idx and is held until the kernel has
+ * published src (hk_query_stamps_conflict()). It must also wait for
+ * availability, or it could miss a value that nothing would write later. Every
+ * command after the copy finds the value in dst. A copy the host worker took
+ * over (strip_mask) reads dst after the whole submission; if it goes back to
+ * the GPU, the aliases must be routed again. */
+static enum hk_ts_alias_route
+hk_ts_alias_pick_route(struct hk_cs *const *streams, unsigned stream_count,
+                       const bool *strip_mask, unsigned idx,
+                       const struct agx_timestamp_req *dst,
+                       struct hk_cs **copy_out)
+{
+   const struct agx_timestamp_req *src = &streams[idx]->timestamp.end;
+   const struct hk_host_ts_alias_op op = {
+      .src_handle = src->handle,
+      .src_offset_B = src->offset_B,
+      .dst_handle = dst->handle,
+      .dst_offset_B = dst->offset_B,
+   };
+
+   for (unsigned j = idx + 1; j < stream_count; ++j) {
+      struct hk_cs *cs = streams[j];
+      if (strip_mask && strip_mask[j])
+         continue;
+
+      const uint32_t conflicts = hk_host_ts_alias_cs_conflicts(&op, 1, cs);
+      if (!conflicts)
+         continue;
+
+      if (conflicts != HK_HOST_QCOPY_CONFLICT_WAR_QA || !src->addr ||
+          src->event || dst->event)
+         return HK_TS_ALIAS_CARRIER;
+
+      const enum hk_query_word_use src_use =
+         hk_cs_query_word_use(cs, src->handle, src->offset_B);
+      const enum hk_query_word_use dst_use =
+         hk_cs_query_word_use(cs, dst->handle, dst->offset_B);
+      if (src_use == HK_QUERY_WORD_OTHER || dst_use == HK_QUERY_WORD_OTHER)
+         return HK_TS_ALIAS_CARRIER;
+      if (dst_use == HK_QUERY_WORD_UNUSED)
+         continue;
+      if (src_use == HK_QUERY_WORD_UNUSED)
+         return HK_TS_ALIAS_CARRIER;
+
+      util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r) {
+         if (!r->wait &&
+             hk_stamp_redirect_entry(r, dst->handle, dst->offset_B))
+            return HK_TS_ALIAS_CARRIER;
+      }
+
+      *copy_out = cs;
+      return HK_TS_ALIAS_COPY;
    }
-   for (unsigned a = 0; a < n; ++a) {
-      const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs_i, a);
-      ops[a] = (struct hk_host_ts_alias_op){
-         .src_handle = src->handle,
-         .src_offset_B = src->offset_B,
-         .dst_handle = dst->handle,
-         .dst_offset_B = dst->offset_B,
-      };
+   return HK_TS_ALIAS_HOST;
+}
+
+/* Route every end-timestamp alias of the submission's streams (see
+ * enum hk_ts_alias_route). Collects the host worker's copies in
+ * queue->ts_mat.host_ops and patches the tables of the query copies, which the
+ * caller must flush if *copy_count is set. Streams with an alias that needs a
+ * command of its own are flagged in mat_mask for
+ * hk_queue_materialize_ts_aliases(), with none of their aliases routed. Returns
+ * whether there are any. */
+bool
+hk_queue_route_ts_aliases(struct hk_queue *queue, struct hk_cs *const *streams,
+                          unsigned stream_count, const bool *strip_mask,
+                          bool host_ok, bool *mat_mask, unsigned *copy_count)
+{
+   struct util_dynarray *host_ops = &queue->ts_mat.host_ops;
+   struct util_dynarray *patches = &queue->ts_mat.patches;
+   bool need_materialize = false;
+
+   util_dynarray_clear(host_ops);
+   util_dynarray_clear(patches);
+
+   for (unsigned i = 0; i < stream_count; ++i) {
+      if (strip_mask && strip_mask[i])
+         continue;
+      const struct hk_cs *cs = streams[i];
+      const struct agx_timestamp_req *src = &cs->timestamp.end;
+      const unsigned n = hk_cs_end_alias_count(cs);
+      const unsigned host_size = host_ops->size;
+      const unsigned patch_size = patches->size;
+
+      for (unsigned a = 0; a < n; ++a) {
+         const struct agx_timestamp_req *dst = hk_cs_end_alias_get(cs, a);
+         struct hk_cs *copy = NULL;
+         bool routed = false;
+
+         switch (hk_ts_alias_pick_route(streams, stream_count, strip_mask, i,
+                                        dst, &copy)) {
+         case HK_TS_ALIAS_HOST: {
+            if (!host_ok || !hk_timestamp_req_host_aliasable(src) ||
+                !hk_timestamp_req_host_aliasable(dst))
+               break;
+            struct hk_host_ts_alias_op *op =
+               util_dynarray_grow(host_ops, struct hk_host_ts_alias_op, 1);
+            if (!op)
+               break;
+            *op = (struct hk_host_ts_alias_op){
+               .src_bo = src->pool_bo,
+               .src_map = src->pool_map,
+               .src_handle = src->handle,
+               .src_offset_B = src->offset_B,
+               .dst_bo = dst->pool_bo,
+               .dst_map = dst->pool_map,
+               .dst_handle = dst->handle,
+               .dst_offset_B = dst->offset_B,
+            };
+            routed = true;
+            break;
+         }
+         case HK_TS_ALIAS_COPY:
+            routed = true;
+            util_dynarray_foreach(&copy->stamp_redirects,
+                                  struct hk_stamp_redirect, r) {
+               uint64_t *entry =
+                  hk_stamp_redirect_entry(r, dst->handle, dst->offset_B);
+               if (!entry)
+                  continue;
+               struct hk_ts_alias_patch *patch =
+                  util_dynarray_grow(patches, struct hk_ts_alias_patch, 1);
+               if (!patch) {
+                  routed = false;
+                  break;
+               }
+               *patch = (struct hk_ts_alias_patch){entry, src->addr};
+            }
+            break;
+         case HK_TS_ALIAS_CARRIER:
+            break;
+         }
+
+         if (!routed) {
+            host_ops->size = host_size;
+            patches->size = patch_size;
+            mat_mask[i] = true;
+            need_materialize = true;
+            break;
+         }
+      }
    }
-   const bool conflict = hk_host_ts_alias_cs_conflicts(ops, n, cs_j) != 0;
-   if (unlikely(ops != stack_ops))
-      free(ops);
-   return conflict;
+
+   util_dynarray_foreach(patches, struct hk_ts_alias_patch, patch)
+      *patch->entry = patch->addr;
+   *copy_count = util_dynarray_num_elements(patches, struct hk_ts_alias_patch);
+   return need_materialize;
 }
 
 static struct hk_cs *
@@ -6792,6 +6883,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    struct hk_cs *const orig_uts_cs = uts_cs;
    struct vk_queue_submit mat_submit;
    unsigned host_ts_alias_count = 0;
+   unsigned copy_ts_alias_count = 0;
    bool ts_aliases_checked = false;
 check_ts_aliases:
    submit = orig_submit;
@@ -6803,6 +6895,12 @@ check_ts_aliases:
    sq_count[HK_SYNC_CDM] = recorded_sq_count[HK_SYNC_CDM];
    stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
    host_ts_alias_count = 0;
+   if (unlikely(copy_ts_alias_count)) {
+      hk_sync_write_stamp_redirects(
+         (struct hk_cmd_buffer *const *)original->command_buffers,
+         original->command_buffer_count, true);
+      copy_ts_alias_count = 0;
+   }
    if (has_ts_alias_candidates && stream_count > 0 && !ts_aliases_checked) {
       ts_aliases_checked = true;
       bool signals_drm_ok = true;
@@ -6847,33 +6945,16 @@ check_ts_aliases:
       }
       assert(idx == stream_count);
 
-      bool need_materialize = false;
-      for (unsigned i = 0; i < stream_count; ++i) {
-         if (stripped_qcopy > 0 && strip_mask[i])
-            continue;
-         const struct hk_cs *cs_i = ts_streams[i];
-         const unsigned n_al = hk_cs_end_alias_count(cs_i);
-         if (!n_al)
-            continue;
-
-         bool can_host = host_ts_alias_ok &&
-                         hk_timestamp_req_host_aliasable(&cs_i->timestamp.end);
-         for (unsigned a = 0; can_host && a < n_al; ++a) {
-            if (!hk_timestamp_req_host_aliasable(hk_cs_end_alias_get(cs_i, a)))
-               can_host = false;
-         }
-         for (unsigned j = i + 1; can_host && j < stream_count; ++j) {
-            if (stripped_qcopy > 0 && strip_mask[j])
-               continue;
-            if (hk_cs_ts_aliases_conflict_with_later(cs_i, ts_streams[j]))
-               can_host = false;
-         }
-         if (can_host) {
-            host_ts_alias_count += n_al;
-         } else {
-            mat_mask[i] = true;
-            need_materialize = true;
-         }
+      const bool need_materialize = hk_queue_route_ts_aliases(
+         queue, ts_streams, stream_count,
+         stripped_qcopy > 0 ? strip_mask : NULL, host_ts_alias_ok, mat_mask,
+         &copy_ts_alias_count);
+      host_ts_alias_count = util_dynarray_num_elements(
+         &queue->ts_mat.host_ops, struct hk_host_ts_alias_op);
+      if (copy_ts_alias_count) {
+         hk_sync_write_stamp_redirects(
+            (struct hk_cmd_buffer *const *)original->command_buffers,
+            original->command_buffer_count, false);
       }
 
       if (need_materialize) {
@@ -7203,7 +7284,7 @@ check_ts_aliases:
       host_op_count = 0;
       if (fb_reasons)
          memset(fb_reasons, 0, stream_count);
-      if (host_ts_alias_count > 0) {
+      if (host_ts_alias_count > 0 || copy_ts_alias_count > 0) {
          stripped_qreset = 0;
          qreset_op_count = 0;
          stripped_total = 0;
@@ -7274,9 +7355,7 @@ check_ts_aliases:
          host_alias_gen, stripped_qcopy);
       bool ok = host_job != NULL &&
                 hk_host_qcopy_job_set_ts_aliases(
-                   host_job,
-                   (struct hk_cmd_buffer *const *)submit->command_buffers,
-                   submit->command_buffer_count, strip_mask, stream_count,
+                   host_job, queue->ts_mat.host_ops.data,
                    host_ts_alias_count) &&
                 hk_host_qcopy_job_set_signals(dev, host_job,
                                               submit->signal_count,
@@ -7297,7 +7376,7 @@ check_ts_aliases:
          host_op_count = 0;
          if (fb_reasons)
             memset(fb_reasons, 0, stream_count);
-         if (host_ts_alias_count > 0) {
+         if (host_ts_alias_count > 0 || copy_ts_alias_count > 0) {
             stripped_qreset = 0;
             qreset_op_count = 0;
             stripped_total = 0;
@@ -7339,9 +7418,7 @@ check_ts_aliases:
          take_signals ? submit->signals : NULL);
       if (!host_job ||
           !hk_host_qcopy_job_set_ts_aliases(
-             host_job, (struct hk_cmd_buffer *const *)submit->command_buffers,
-             submit->command_buffer_count, NULL, stream_count,
-             host_ts_alias_count)) {
+             host_job, queue->ts_mat.host_ops.data, host_ts_alias_count)) {
          hk_host_qcopy_job_destroy_unref(dev, host_job);
          free(strip_mask_heap);
          *untouched = !bound;
@@ -7562,7 +7639,6 @@ check_ts_aliases:
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
-   const struct hk_host_waits undo_host_waits = queue->host_waits;
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -7910,7 +7986,9 @@ check_ts_aliases:
          .compute_ts_copies =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
-         .allow_aliased_carriers = host_ts_alias_count > 0 && host_job != NULL,
+         .allow_aliased_carriers = host_ts_alias_count > 0
+                                      ? host_job != NULL
+                                      : copy_ts_alias_count > 0,
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
@@ -8603,9 +8681,22 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render never takes
-             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
-             * raising ta_cover through `vertex` for later tiling kicks. */
+             * stalling tiling on the whole prefix, where that lets tiling
+             * start earlier (hk_drm_g17p_stage_render_prefix()). A staged
+             * render never takes FRAGMENT_BARRIERS, and its tiling kick still
+             * waits on `vertex`, raising ta_cover through `vertex` for later
+             * tiling kicks. One that is staged for its compute prefix names no
+             * render for its tiling when that order covers `vertex`. */
+            /* A staged render drops a covered tiling render prefix only when
+             * it has a small known primitive bound and cannot overflow the
+             * tiler heap into a partial render whose fragment work could run
+             * before frag_prior. FRAGMENT_BARRIERS via ta_cover is for renders
+             * of any size. */
+            const bool g17p_no_overflow =
+               cs->g17p_pass_begins && cs->g17p_pass_ends &&
+               !cs->g17p_mesh_output &&
+               cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES;
+            uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
@@ -8618,7 +8709,17 @@ check_ts_aliases:
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                if (g17p_staged) {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
+                  if (g17p_no_overflow &&
+                      hk_drm_g17p_tiling_drop_covered(
+                         base, nr_vdm, whole, vertex, &ta_vdm_barrier,
+                         &ta_command_prior[HK_SYNC_VDM],
+                         &queue->sync.ta_cover)) {
+                     perf_debug_dev(&dev->dev,
+                                    "HAL200 staged render, tiling covered");
+                  } else if (!g17p_no_overflow) {
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  }
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
                   if (hk_drm_g17p_tiling_ordered(
@@ -8627,9 +8728,9 @@ check_ts_aliases:
                          &next_cover)) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
-                  } else if ((dev->dev.params.features &
-                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                             sync->ta_split && vertex < whole) {
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                dev->dev.params.features, sync->ta_split,
+                                whole, vertex)) {
                      g17p_staged = true;
                      hk_drm_g17p_tiling_cover_staged(vertex,
                                                      &queue->sync.ta_cover);
@@ -8731,7 +8832,7 @@ check_ts_aliases:
                   .stage_prefixes = {
                      .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                     .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };
@@ -8956,7 +9057,6 @@ check_ts_aliases:
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
-            hk_queue_set_host_waits(queue, undo_host_waits);
             for (unsigned i = 0; i < original->command_buffer_count; ++i) {
                hk_query_forget_submit(
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
@@ -9181,7 +9281,6 @@ check_ts_aliases:
          hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
-         hk_queue_set_host_waits(queue, undo_host_waits);
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
@@ -18185,6 +18284,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->ts_mat.cbs);
    util_dynarray_fini(&queue->ts_mat.cs_buf);
    util_dynarray_fini(&queue->ts_mat.pass_recs);
+   util_dynarray_fini(&queue->ts_mat.host_ops);
+   util_dynarray_fini(&queue->ts_mat.patches);
    util_dynarray_fini(&queue->pack.members);
    util_dynarray_fini(&queue->pack.runs);
    util_dynarray_fini(&queue->pack.commands);
