@@ -334,6 +334,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A draw that reads what its pass cleared, as an input attachment and without
+  # a barrier, gets the clear.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-read-cleared-input',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_read_cleared_input_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Acceleration structure builds share a batch across a barrier unless their
   # memory can have a second address. Both native builders; only the aurora
   # interface of the shim takes host pointers.
@@ -570,6 +586,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Arrays of arrays of ray queries in compute, tessellation evaluation and
+  # geometry shaders (issue #3986).
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s-kernel', 'g18g']
+    test(
+      'hk-' + chip + '-ray-query-aoa',
   # Resubmitting a command buffer with a dynamic-count GS query (issue #3868).
   foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
     test(
@@ -578,11 +599,16 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
+        hk_vulkan_ray_query_aoa,
         hk_vulkan_gs_query_resubmit,
         '--shim',
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1',
+        'ASAHI_SHIM_G18_GRAPHICS_SCRATCH=1',
         'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
         'MESA_SHADER_CACHE_DISABLE=true',
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
@@ -625,8 +651,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Ray queries in vertex shaders, in renders and in compute kernels, with and
-  # without a texture, and a draw without a whole triangle in front of a geometry
-  # shader with a query: all must record on the same chips.
+  # without a texture, with direct and indirect draws, and a draw without a whole
+  # triangle in front of a geometry shader with a query: all must record on the
+  # same chips.
   foreach chip : ['g15s', 'g16g', 'g17p']
     test(
       'hk-' + chip + '-vertex-ray-query',
@@ -658,6 +685,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_abs_clamp,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Colour passes that store no colour (layered, multiview, MSAA, spilled):
+  # HAL300 empty EOT and every other generation must record all cases.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-m5-empty-eot',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_m5_empty_eot,
         '--shim',
       ],
       env : [
@@ -732,8 +781,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Indirect count draws that the driver adds a geometry shader to: the kernels
-  # of the draws behind the count must not run, on each generation.
+  # Draws that the driver adds a geometry shader to, on each generation: the
+  # kernels of indirect draws behind the count must not run, and the first
+  # direct draw must count the primitives that the shader can emit.
   foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
     test(
       'hk-' + chip + '-count-added-gs',
