@@ -33511,9 +33511,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (agx3_compute_opt && nir->info.stage == MESA_SHADER_COMPUTE) {
-      bool folded = false;
-      NIR_PASS(folded, nir, agx_nir_fold_u16_layer);
+      bool folded = false, progress;
+      do {
+         /* Each round moves the conversion down one select */
+         progress = false;
+         NIR_PASS(progress, nir, agx_nir_fold_u16_layer);
+         folded |= progress;
+      } while (progress);
+
       if (folded) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
