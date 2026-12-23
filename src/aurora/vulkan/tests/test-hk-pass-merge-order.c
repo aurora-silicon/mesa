@@ -712,6 +712,56 @@ test_barrier_layout_transition(enum agx_chip chip)
             "chip %u, depth expose=%u", chip, expose);
       fixture_destroy(f);
    }
+
+   /* Case 4: VK_IMAGE_TYPE_3D slice view (base_array_layer=2) must overlap a
+    * 3D image barrier with baseArrayLayer=0, layerCount=1 on the same mip,
+    * while a non-overlapping mip still keeps att_descriptor_reachable=false. */
+   for (unsigned diff_mip = 0; diff_mip <= 1; ++diff_mip) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      f->other.vk.image_type = VK_IMAGE_TYPE_3D;
+      struct hk_image_view view_3d = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 2,
+            .layer_count = 1,
+         },
+      };
+      f->cmd.pass_merge.render.color_att_count = 2;
+      f->cmd.pass_merge.render.color_att[1] = (struct hk_attachment){
+         .iview = &view_3d,
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkImageMemoryBarrier2 img_b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&f->other),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, diff_mip, 1, 0, 1},
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &img_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep1);
+      CHECK(f->cmd.pass_merge.att_descriptor_reachable == !diff_mip,
+            "chip %u, 3D slice view diff_mip=%u", chip, diff_mip);
+      fixture_destroy(f);
+   }
 }
 
 int

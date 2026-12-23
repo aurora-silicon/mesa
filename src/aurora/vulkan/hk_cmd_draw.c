@@ -5749,6 +5749,11 @@ hk_subresource_range_overlaps_view(const VkImageSubresourceRange *range,
                               : r_mip0 + range->levelCount;
    if (r_mip1 <= v_mip0 || v_mip1 <= r_mip0)
       return false;
+   /* For a 3D image, a 2D/2D_ARRAY slice view stores its Z-slice offset in
+    * base_array_layer, while VkImageMemoryBarrier2 covers all Z slices with
+    * baseArrayLayer=0, layerCount=1 (or VK_REMAINING_ARRAY_LAYERS). */
+   if (view->vk.image->image_type == VK_IMAGE_TYPE_3D)
+      return true;
    const uint32_t v_lay0 = view->vk.base_array_layer;
    const uint32_t v_lay1 = v_lay0 + MAX2(pass_layers, 1u);
    const uint32_t r_lay0 = range->baseArrayLayer;
