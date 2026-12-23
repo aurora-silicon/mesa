@@ -3356,7 +3356,8 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, info)) {
       cmd->g17p_storage.barrier_buf_alias_flush = true;
       src_kinds |= HK_SYNC_ALL;
-      *dst_kinds |= hk_sync_second_scope(HK_SYNC_ALL);
+      /* All later work waits for this itself, so no chain can add to it. */
+      *dst_kinds |= HK_SYNC_ALL;
       any = true;
    }
 

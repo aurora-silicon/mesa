@@ -1505,7 +1505,11 @@ void brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
  * transition of a render pass (render_pass: the common runtime's
  * runtime_rp_barrier) is ordered by the subpass dependencies, which arrive as
  * the dependency's memory barriers while the image barrier names no source
- * stage; their scopes are added too. */
+ * stage; their scopes are added too.
+ *
+ * dst also gets the chain classes (hk_sync_chain_classes()). It may be the
+ * union of several barriers, and hk_sync_second_scope() only completes a scope
+ * that names none of them. */
 void brl_sync_transition_kinds(const VkDependencyInfo *info,
                                const VkImageMemoryBarrier2 *barrier,
                                bool image_class, bool acquire,

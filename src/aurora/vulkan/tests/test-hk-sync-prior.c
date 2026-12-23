@@ -5664,6 +5664,73 @@ test_barrier_chain_stages(void)
               : "a transition for the vertex shader does not reach index input",
         cdm_wait(last, 0) == chain);
    }
+   bar.dstStageMask = all_gfx;
+   {
+      struct hk_cmd_buffer *cmds[] = {timestamp_cmd(AGX_CHIP_G17S, true),
+                                      timestamp_cmd(AGX_CHIP_G17S, true)};
+      transition(cmds[0], &bar_info, &bar, false, false);
+      stage_barrier(cmds[1], false, comp, copy);
+      struct hk_cs *last = add_copy(cmds[1]);
+      T("copy after a transition for graphics resolves",
+        hk_sync_resolve_submit(new_queue(true), cmds, 2, false, false, 0,
+                               NULL));
+      T("a chain leads on from a transition through draw indirect",
+        cdm_wait(last, 0) == 1);
+   }
+
+   /* The driver merges the second scopes of all transitions in a dependency. A
+    * narrow one does not take stages away from a wide one. */
+   for (unsigned order = 0; order < 2; ++order) {
+      VkImageMemoryBarrier2 bars[2] = {bar, bar};
+      bars[order].dstStageMask = vert;
+      bars[!order].dstStageMask = all;
+      const VkDependencyInfo two = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = bars,
+      };
+      struct hk_cmd_buffer *cmds[] = {timestamp_cmd(AGX_CHIP_G17S, true),
+                                      timestamp_cmd(AGX_CHIP_G17S, true)};
+      uint16_t src = 0, dst = 0;
+      for (unsigned i = 0; i < 2; ++i) {
+         brl_sync_transition_kinds(&two, &bars[i], true, false, false, &src,
+                                   &dst);
+      }
+      brl_sync_transition_prepare(cmds[0], src);
+      brl_sync_transition_begin(cmds[0]);
+      add(cmds[0], true)->stats.cmds = 1;
+      brl_sync_transition_end(cmds[0], dst);
+      stage_barrier(cmds[1], false, index, vert);
+      struct hk_cs *draw = add(cmds[1], false);
+      struct hk_queue *q = new_queue(true);
+      T("a draw after two transitions resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a chain from index input leads on from the wider transition",
+        draw->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* HK_SYNC_ALL needs no chain classes, even next to a narrow scope that has
+    * some (brl_discard_init_prepare()): all later work waits by itself. */
+   for (unsigned type = 0; type < 3; ++type) {
+      struct hk_cmd_buffer *cmds[] = {timestamp_cmd(AGX_CHIP_G17S, true),
+                                      timestamp_cmd(AGX_CHIP_G17S, true)};
+      struct hk_cs *flush = add(cmds[0], true);
+      flush->stats.cmds = 1;
+      hk_sync_after_stream(cmds[0], flush,
+                           HK_SYNC_ALL | hk_sync_chain_classes(vert));
+      stage_barrier(cmds[1], false, index, type == 0   ? vert
+                                           : type == 1 ? comp
+                                                       : copy);
+      struct hk_cs *next = type == 0   ? add(cmds[1], false)
+                           : type == 1 ? add(cmds[1], true)
+                                       : add_copy(cmds[1]);
+      struct hk_queue *q = new_queue(true);
+      T("work after a scope of all commands resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a scope of all commands holds back all later work",
+        next->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        (type != 0 || next->sync.resolved.prior_ta[HK_SYNC_CDM] == 1));
+   }
 
    /* An image barrier for graphics waits for the copies that use its image. The
     * others are in its first scope too, so a chain still leads to them. */
