@@ -1576,6 +1576,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
        * Those loads must retain each sample's previous value. Pure stores can
        * broadcast the pixel-shaded colour to the live coverage mask without a
        * sample loop. Preserve any sample-shading request already set above. */
+      bool preserve_only = false;
       if (key->sample_loop_mrt) {
          bool reads_tile = false;
          nir_foreach_block(block, b->impl) {
@@ -1589,10 +1590,16 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          /* A single unwritten attachment also needs its own previous value
           * at every sample. Broadcasting one loaded value would overwrite
           * the other samples even though the API shader writes no colour. */
+         preserve_only = reads_tile &&
+                         !b->shader->info.fs.uses_sample_shading &&
+                         !key->native_epilog;
          b->shader->info.fs.uses_sample_shading |= reads_tile;
       }
       if (key->m5_coverage)
          NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa_m5, key->nr_samples);
+      else if (preserve_only)
+         NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa_preserve,
+                  key->nr_samples);
       else
          NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa, key->nr_samples);
    } else if (b->shader->info.fs.uses_discard) {

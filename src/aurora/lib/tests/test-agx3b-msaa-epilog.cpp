@@ -967,20 +967,44 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
          agx_nir_fs_epilog_g17p(&b, &fs);
          agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, samples);
-         unsigned loads = 0, stores = 0;
+         /* A tile load returns one value, so every sample needs its own. */
+         unsigned loads[4] = {}, stores[4] = {};
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(block, impl) {
                nir_foreach_instr(instr, block) {
                   if (instr->type != nir_instr_type_intrinsic)
                      continue;
-                  nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-                  loads += op == nir_intrinsic_load_local_pixel_agx;
-                  stores += op == nir_intrinsic_store_local_pixel_agx;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  const bool load =
+                     intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
+                  if (!load &&
+                      intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+                     continue;
+
+                  unsigned sample = 0;
+                  if (samples > 1) {
+                     const nir_scalar mask =
+                        nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
+                     ASSERT_TRUE(nir_scalar_is_alu(mask));
+                     ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
+                     unsigned bit = 0;
+                     for (unsigned i = 0; i < 2; ++i) {
+                        const nir_scalar arg = nir_scalar_chase_alu_src(mask, i);
+                        if (nir_scalar_is_const(arg))
+                           bit = nir_scalar_as_uint(arg);
+                     }
+                     ASSERT_TRUE(util_is_power_of_two_nonzero(bit));
+                     sample = ffs(bit) - 1;
+                     ASSERT_LT(sample, samples);
+                  }
+                  ++(load ? loads : stores)[sample];
                }
             }
          }
-         EXPECT_EQ(loads, targets);
-         EXPECT_EQ(stores, targets);
+         for (unsigned i = 0; i < samples; ++i) {
+            EXPECT_EQ(loads[i], targets) << "sample " << i;
+            EXPECT_EQ(stores[i], targets) << "sample " << i;
+         }
          EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
          ralloc_free(b.shader);
       }
