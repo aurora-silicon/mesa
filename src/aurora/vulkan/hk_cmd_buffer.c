@@ -1711,6 +1711,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.secondary_ended = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
                     "descriptors must be first in hk_compute_state");
@@ -1911,7 +1912,9 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     * also the driver's cached state in the primary after replay.  Vulkan
     * makes that state undefined (except for the active render pass), so an
     * application is required to bind it again.  Invalidate here so binding
-    * the same object used by the secondary cannot be incorrectly elided.
+    * the same object used by the secondary cannot be incorrectly elided. Only
+    * a full-screen draw that may still become a compute dispatch when the
+    * pass ends puts that off until it has run (hk_fs2cs_end_secondary()).
     */
    for (uint32_t i = 0; i < commandBufferCount; ++i) {
       VK_FROM_HANDLE(hk_cmd_buffer, secondary, pCommandBuffers[i]);
@@ -1924,15 +1927,18 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
-      /* Copies and deferred FS2CS draws queued by the secondary end with it,
-       * before restoring conditional state and invalidating graphics state. */
-      hk_fs2cs_flush_pending(cmd);
+      /* Copies queued by the secondary end with it. So does a deferred FS2CS
+       * draw, before the next secondary runs or conditional state is restored,
+       * unless nothing but the end of the pass is expected to follow. */
+      if (i + 1 < commandBufferCount ||
+          !hk_fs2cs_may_outlive_secondary(cmd, primary_conditional.active))
+         hk_fs2cs_flush_pending(cmd);
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
-   hk_cmd_invalidate_graphics_state(cmd);
+   hk_fs2cs_end_secondary(cmd);
    hk_cmd_invalidate_compute_state(cmd);
 }
 
@@ -5042,7 +5048,11 @@ hk_CmdBindDescriptorBuffersEXT(
    const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+
+   /* This does not flush a deferred FS2CS draw: only
+    * hk_CmdSetDescriptorBufferOffsets2EXT() reads the addresses, and it does.
+    * DXVK binds the buffers again between vkCmdExecuteCommands() and
+    * vkCmdEndRendering(). */
 
    /* Push descriptors keep their own command-buffer storage
     * (bufferlessPushDescriptors is true) and do not require or read a bound

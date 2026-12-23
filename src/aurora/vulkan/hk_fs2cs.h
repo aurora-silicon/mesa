@@ -210,6 +210,10 @@ struct hk_fs2cs_cache {
 /* Deferred 1st draw state embedded in struct hk_graphics_state. */
 struct hk_fs2cs_pending {
    bool pending;
+   /* The secondary command buffer that recorded the draw has ended, so its
+    * graphics state only lasts until the draw has run
+    * (hk_fs2cs_end_secondary()). Only set while pending is. */
+   bool secondary_ended;
    bool indexed;
    uint32_t count;
    uint32_t first;
@@ -347,6 +351,16 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+/* Whether the pending draw of a secondary command buffer that ends here may
+ * wait for the end of the render pass. primary_predicated tells whether
+ * conditional rendering is active outside the secondary. */
+bool hk_fs2cs_may_outlive_secondary(const struct hk_cmd_buffer *cmd,
+                                    bool primary_predicated);
+/* Invalidate the graphics state a secondary command buffer leaves behind, or
+ * have the pending draw do so once it has run. */
+void hk_fs2cs_end_secondary(struct hk_cmd_buffer *cmd);
+/* The pending draw has run: do the invalidation that waited for it. */
+void hk_fs2cs_finish_secondary(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
                               const struct hk_cs *vdm_cs,
                               struct hk_cs *open_cs, bool overlaps_open_cs);

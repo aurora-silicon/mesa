@@ -708,8 +708,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
 
    const struct hk_rendering_state *render = &gfx->render;
    if ((render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+                         VK_RENDERING_RESUMING_BIT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -940,6 +939,58 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    return true;
 }
 
+bool
+hk_fs2cs_may_outlive_secondary(const struct hk_cmd_buffer *cmd,
+                               bool primary_predicated)
+{
+   /* The draw ran outside any predicate (hk_fs2cs_try_defer_draw()), so it
+    * must run before the predicate of the primary applies again. A pass that
+    * also takes draws from the primary is likely to draw more. */
+   const VkRenderingFlags contents =
+      cmd->state.gfx.render.flags &
+      (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+       VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
+   return cmd->state.fs2cs.pending && cmd->sync.in_pass &&
+          !primary_predicated &&
+          contents == VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+}
+
+void
+hk_fs2cs_end_secondary(struct hk_cmd_buffer *cmd)
+{
+   if (likely(!cmd->state.fs2cs.pending)) {
+      hk_cmd_invalidate_graphics_state(cmd);
+      return;
+   }
+
+   /* The draw still needs the shaders, descriptors and buffers bound by the
+    * secondary. Every command that replaces some of them flushes the draw
+    * first, which invalidates the rest before the new state is bound. A bind
+    * of the pipeline that the secondary bound last has to get that far, too:
+    * vk_graphics_pipeline_cmd_bind() must not drop it as redundant. */
+   cmd->state.fs2cs.secondary_ended = true;
+   cmd->vk.last_graphics_pipeline = NULL;
+}
+
+void
+hk_fs2cs_finish_secondary(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+   if (likely(!cmd->state.fs2cs.secondary_ended))
+      return;
+   cmd->state.fs2cs.secondary_ended = false;
+
+   /* Dynamic state does not flush the draw, which has its own copy
+    * (hk_fs2cs_pending::saved_dyn). The primary may have set some since the
+    * secondary ended, and these two live in the state that is cleared. */
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_vertex_input_state vi = gfx->_dynamic_vi;
+   const struct vk_sample_locations_state sl = gfx->_dynamic_sl;
+   hk_cmd_invalidate_graphics_state(cmd);
+   gfx->_dynamic_vi = vi;
+   gfx->_dynamic_sl = sl;
+}
+
 void
 hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
@@ -992,6 +1043,8 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       vk_dynamic_graphics_state_dirty_all(dyn);
       dyn->generation++;
    }
+
+   hk_fs2cs_finish_secondary(cmd);
 }
 
 static bool
@@ -1904,6 +1957,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
    cmd->current_cs.gfx = NULL;
    cmd->state.fs2cs.pending = false;
+   hk_fs2cs_finish_secondary(cmd);
 
    if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.hits);

@@ -21,14 +21,18 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_agx3b_compression.h"
+#include "hk_fs2cs.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_shader.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "util/os_memory.h"
+#include "util/ralloc.h"
 #include "util/u_atomic.h"
 #include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 
 /* Wrapped libdrm syncobj entrypoints for unit-testing hk_cmd_pending pooling. */
 static uint32_t next_fake_syncobj = 100;
@@ -80,6 +84,7 @@ __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
              cmd->state.gfx.descriptors.root.push, sizeof(uint32_t));
       wrap_fs2cs_flush_calls++;
       cmd->state.fs2cs.pending = false;
+      hk_fs2cs_finish_secondary(cmd);
       return;
    }
    __real_hk_fs2cs_flush_pending_slow(cmd);
@@ -103,6 +108,188 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       return;
    }
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
+}
+
+/* What hk_fs2cs_execute_pending() and hk_fs2cs_flush_pending_slow() need from
+ * the shader compiler and the command encoders. With these replaced, the test
+ * of secondary command buffers runs both functions themselves and records what
+ * comes out of them. */
+enum fs2cs_sec_event_type {
+   /* Recorded as an ordinary draw at once. */
+   FS2CS_SEC_DRAW,
+   /* Deferred first, then recorded as an ordinary draw. */
+   FS2CS_SEC_REPLAY,
+   /* Handed over as a compute dispatch. */
+   FS2CS_SEC_DISPATCH,
+};
+
+struct fs2cs_sec_event {
+   enum fs2cs_sec_event_type type;
+   uint32_t first;
+   uint32_t push;
+   bool shaders_bound;
+   bool predicated;
+};
+
+static struct {
+   bool active;
+   bool fail_dispatch;
+   struct hk_api_shader *vs, *fs;
+   struct fs2cs_sec_event event[8];
+   unsigned event_count;
+} fs2cs_sec;
+
+static void
+fs2cs_sec_note(const struct hk_cmd_buffer *cmd, enum fs2cs_sec_event_type type,
+               uint32_t first)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   assert(fs2cs_sec.event_count < ARRAY_SIZE(fs2cs_sec.event));
+   struct fs2cs_sec_event *event = &fs2cs_sec.event[fs2cs_sec.event_count++];
+   *event = (struct fs2cs_sec_event){
+      .type = type,
+      .first = first,
+      .shaders_bound = gfx->shaders[MESA_SHADER_VERTEX] == fs2cs_sec.vs &&
+                       gfx->shaders[MESA_SHADER_FRAGMENT] == fs2cs_sec.fs,
+      .predicated = cmd->state.conditional.active,
+   };
+   memcpy(&event->push, gfx->descriptors.root.push, sizeof(event->push));
+}
+
+static bool
+fs2cs_sec_dispatch(const struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   fs2cs_sec_note(cmd, FS2CS_SEC_DISPATCH, cmd->state.fs2cs.first);
+   if (fs2cs_sec.fail_dispatch)
+      return false;
+   cs->stats.cmds++;
+   return true;
+}
+
+void __wrap_hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                                 uint32_t count, uint32_t first,
+                                 int32_t vertex_offset,
+                                 uint32_t first_instance);
+void __real_hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                                 uint32_t count, uint32_t first,
+                                 int32_t vertex_offset,
+                                 uint32_t first_instance);
+void
+__wrap_hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                            uint32_t count, uint32_t first,
+                            int32_t vertex_offset, uint32_t first_instance)
+{
+   if (!fs2cs_sec.active) {
+      __real_hk_fs2cs_replay_draw(cmd, indexed, count, first, vertex_offset,
+                                  first_instance);
+      return;
+   }
+   fs2cs_sec_note(cmd, FS2CS_SEC_REPLAY, first);
+   cmd->current_cs.gfx->stats.cmds++;
+}
+
+bool __wrap_hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   struct hk_shader *s, uint64_t root_gpu,
+                                   uint32_t tiles_x, uint32_t tiles_y,
+                                   uint32_t wg_sz);
+bool
+__wrap_hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              UNUSED struct hk_shader *s,
+                              UNUSED uint64_t root_gpu, UNUSED uint32_t tiles_x,
+                              UNUSED uint32_t tiles_y, UNUSED uint32_t wg_sz)
+{
+   return fs2cs_sec_dispatch(cmd, cs);
+}
+
+bool __wrap_hk_fs2cs_dispatch_g17p(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *s,
+   const struct hk_root_descriptor_table *root_copy, uint64_t root_gpu,
+   uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz, void **record_out);
+bool
+__wrap_hk_fs2cs_dispatch_g17p(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, UNUSED struct hk_shader *s,
+   UNUSED const struct hk_root_descriptor_table *root_copy,
+   UNUSED uint64_t root_gpu, UNUSED uint32_t tiles_x, UNUSED uint32_t tiles_y,
+   UNUSED uint32_t wg_sz, UNUSED void **record_out)
+{
+   return fs2cs_sec_dispatch(cmd, cs);
+}
+
+bool __wrap_hk_fs2cs_dispatch_m5(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *s,
+   const struct hk_root_descriptor_table *root_copy, uint64_t root_gpu,
+   uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz, void **record_out);
+bool
+__wrap_hk_fs2cs_dispatch_m5(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, UNUSED struct hk_shader *s,
+   UNUSED const struct hk_root_descriptor_table *root_copy,
+   UNUSED uint64_t root_gpu, UNUSED uint32_t tiles_x, UNUSED uint32_t tiles_y,
+   UNUSED uint32_t wg_sz, UNUSED void **record_out)
+{
+   return fs2cs_sec_dispatch(cmd, cs);
+}
+
+bool __wrap_hk_image_view_pack_fs2cs_pbe_ex(
+   struct hk_device *dev, const struct hk_image_view *view,
+   bool force_uncompressed, struct hk_native_pbe_descriptor *out);
+bool
+__wrap_hk_image_view_pack_fs2cs_pbe_ex(
+   UNUSED struct hk_device *dev, UNUSED const struct hk_image_view *view,
+   UNUSED bool force_uncompressed, struct hk_native_pbe_descriptor *out)
+{
+   memset(out, 0, sizeof(*out));
+   return true;
+}
+
+nir_shader *__wrap_hk_deserialize_nested_nir(void *mem_ctx, const void *data,
+                                             size_t size,
+                                             mesa_shader_stage stage);
+nir_shader *
+__wrap_hk_deserialize_nested_nir(void *mem_ctx, UNUSED const void *data,
+                                 UNUSED size_t size,
+                                 UNUSED mesa_shader_stage stage)
+{
+   /* Never looked at: only released by the caller. */
+   return ralloc_context(mem_ctx);
+}
+
+nir_shader *__wrap_hk_nir_build_fs2cs(const nir_shader *vs_src,
+                                      const nir_shader *fs_src,
+                                      const struct hk_fs2cs_key *key,
+                                      struct agx_robustness vbo_rs,
+                                      bool *out_uses_txd);
+nir_shader *
+__wrap_hk_nir_build_fs2cs(UNUSED const nir_shader *vs_src,
+                          UNUSED const nir_shader *fs_src,
+                          UNUSED const struct hk_fs2cs_key *key,
+                          UNUSED struct agx_robustness vbo_rs,
+                          bool *out_uses_txd)
+{
+   static nir_shader nir;
+   *out_uses_txd = false;
+   return &nir;
+}
+
+struct hk_shader *__wrap_hk_fs2cs_compile_shader(struct hk_device *dev,
+                                                 nir_shader *cs_nir,
+                                                 unsigned set_count);
+struct hk_shader *
+__wrap_hk_fs2cs_compile_shader(UNUSED struct hk_device *dev,
+                               UNUSED nir_shader *cs_nir,
+                               UNUSED unsigned set_count)
+{
+   static struct hk_linked_shader linked;
+   static struct hk_shader cs;
+   cs.only_linked = &linked;
+   return &cs;
+}
+
+void __wrap_hk_fs2cs_destroy_shader(struct hk_device *dev,
+                                    struct hk_shader *cs);
+void
+__wrap_hk_fs2cs_destroy_shader(UNUSED struct hk_device *dev,
+                               UNUSED struct hk_shader *cs)
+{
 }
 
 int
@@ -2688,6 +2875,690 @@ test_fs2cs_multi_draw_deferral(void)
       abort();
 }
 
+struct fs2cs_sec_fixture {
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_image image;
+   struct hk_image_view view;
+   struct hk_buffer buffer;
+   uint8_t *upload;
+};
+
+/* Stands for a bound pipeline. Only compared, never read. */
+#define FS2CS_SEC_PIPELINE ((const struct vk_pipeline *)&fs2cs_sec)
+#define FS2CS_SEC_UPLOAD_B (256u * 1024u)
+
+static void
+fs2cs_sec_bind_shaders(struct hk_cmd_buffer *cmd)
+{
+   const mesa_shader_stage stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_FRAGMENT,
+   };
+   struct vk_shader *shaders[] = {&fs2cs_sec.vs->vk, &fs2cs_sec.fs->vk};
+   hk_cmd_bind_shaders(&cmd->vk, ARRAY_SIZE(stages), stages, shaders);
+   cmd->vk.last_graphics_pipeline = FS2CS_SEC_PIPELINE;
+}
+
+/* Replayed for vkCmdSetLineWidth(): binds all state the draw needs. The line
+ * width is the push constant that tells the draws apart. */
+static VKAPI_ATTR void VKAPI_CALL
+fs2cs_sec_replay_bind(VkCommandBuffer commandBuffer, float lineWidth)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const uint32_t push = (uint32_t)lineWidth;
+
+   fs2cs_sec_bind_shaders(cmd);
+   hk_CmdPushConstants(commandBuffer, VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   dyn->ms.sample_mask = 1;
+   dyn->cb.color_write_enables = 0x1;
+   dyn->cb.attachments[0].write_mask = 0xf;
+   dyn->cal.color_map[0] = 0;
+}
+
+/* hk_CmdDraw() with the ordinary draw path replaced by a note. */
+static VKAPI_ATTR void VKAPI_CALL
+fs2cs_sec_replay_draw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+                      uint32_t instanceCount, uint32_t firstVertex,
+                      uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   if (hk_fs2cs_try_defer_draw(cmd, false, vertexCount, instanceCount,
+                               firstVertex, 0, firstInstance))
+      return;
+   fs2cs_sec_note(cmd, FS2CS_SEC_DRAW, firstVertex);
+   cmd->current_cs.gfx->stats.cmds++;
+}
+
+static void
+fs2cs_sec_fixture_init(struct fs2cs_sec_fixture *f, enum agx_chip chip)
+{
+   memset(f, 0, sizeof(*f));
+   init_mock_device(&f->inst, &f->pdev, &f->dev, chip, false);
+   f->dev.cmd_dispatch.CmdSetLineWidth = fs2cs_sec_replay_bind;
+   f->dev.cmd_dispatch.CmdDraw = fs2cs_sec_replay_draw;
+   f->dev.cmd_dispatch.CmdExecuteCommands = hk_CmdExecuteCommands;
+   f->dev.cmd_dispatch.CmdBeginConditionalRenderingEXT =
+      hk_CmdBeginConditionalRenderingEXT;
+   f->dev.cmd_dispatch.CmdEndConditionalRenderingEXT =
+      hk_CmdEndConditionalRenderingEXT;
+   f->dev.vk.command_dispatch_table = &f->dev.cmd_dispatch;
+   hk_fs2cs_cache_init(&f->dev);
+
+   init_mock_pool(&f->pool, &f->dev);
+   vk_object_base_init(&f->dev.vk, &f->pool.vk.base,
+                       VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&f->pool.vk.command_buffers);
+   list_inithead(&f->pool.vk.free_command_buffers[0]);
+   list_inithead(&f->pool.vk.free_command_buffers[1]);
+
+   vk_object_base_init(&f->dev.vk, &f->buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
+   f->buffer.vk.size = 64;
+   f->buffer.vk.device_address = 0x7000000;
+
+   f->image.vk.image_type = VK_IMAGE_TYPE_2D;
+   f->image.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   f->image.vk.extent = (VkExtent3D){64, 64, 1};
+   f->image.vk.mip_levels = 1;
+   f->image.vk.array_layers = 1;
+   f->image.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   f->image.plane_count = 1;
+   f->image.planes[0].addr = 0x4000000;
+   f->image.planes[0].layout.size_B = 64 * 64 * 4;
+   f->image.planes[0].layout.tiling = AIL_TILING_GPU;
+
+   f->view.vk.image = &f->image.vk;
+   f->view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   f->view.vk.level_count = 1;
+   f->view.vk.layer_count = 1;
+   f->view.plane_count = 1;
+
+   static uint8_t nir_blob;
+   fs2cs_sec.vs = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   fs2cs_sec.fs = calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   assert(fs2cs_sec.vs && fs2cs_sec.fs);
+   fs2cs_sec.vs->vk.stage = MESA_SHADER_VERTEX;
+   fs2cs_sec.vs->variants[HK_VS_VARIANT_HW].fs2cs_nir = &nir_blob;
+   fs2cs_sec.fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs2cs_sec.fs->variants[0].fs2cs_nir = &nir_blob;
+   fs2cs_sec.fs->variants[0].b.info.nr_gprs = 16;
+   fs2cs_sec.fs->variants[0].info.fs.epilog_key.loc_written = 0x1;
+   fs2cs_sec.vs->variant_flags_valid = true;
+   fs2cs_sec.fs->variant_flags_valid = true;
+   hk_api_shader_update_fast_bind(fs2cs_sec.vs);
+   hk_api_shader_update_fast_bind(fs2cs_sec.fs);
+
+   f->upload = os_malloc_aligned(3 * FS2CS_SEC_UPLOAD_B, 16384);
+   assert(f->upload);
+   fs2cs_sec.active = true;
+}
+
+static void
+fs2cs_sec_fixture_finish(struct fs2cs_sec_fixture *f)
+{
+   list_for_each_entry_safe(struct hk_cs, cs, &f->pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   hk_fs2cs_cache_finish(&f->dev);
+   fs2cs_sec.active = false;
+   os_free_aligned(f->upload);
+   free(fs2cs_sec.vs);
+   free(fs2cs_sec.fs);
+   vk_object_base_finish(&f->buffer.vk.base);
+   vk_object_base_finish(&f->pool.vk.base);
+   finish_mock_device(&f->dev);
+}
+
+/* A primary inside a render pass on one 64x64 color attachment, which has its
+ * render stream but no draw yet. */
+static struct hk_cmd_buffer *
+fs2cs_sec_begin(struct fs2cs_sec_fixture *f, VkRenderingFlags flags)
+{
+   struct vk_command_buffer *vk_cmd = NULL;
+   assert(hk_cmd_buffer_ops.create(&f->pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(cmd), &begin) ==
+          VK_SUCCESS);
+   hk_cmd_mark_gfx_used(cmd);
+
+   struct hk_uploader *const uploaders[] = {
+      &cmd->uploader.main,
+      &cmd->uploader.usc,
+      &cmd->uploader.streams,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(uploaders); ++i) {
+      uploaders[i]->map = f->upload + i * FS2CS_SEC_UPLOAD_B;
+      uploaders[i]->base = 0x10000000ull + i * FS2CS_SEC_UPLOAD_B;
+      uploaders[i]->capacity = FS2CS_SEC_UPLOAD_B;
+      uploaders[i]->offset = 0;
+   }
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->flags = flags;
+   render->layer_count = 1;
+   render->tilebuffer.nr_samples = 1;
+   render->color_att_count = 1;
+   render->area = (VkRect2D){{0, 0}, {64, 64}};
+   render->color_att[0] = (struct hk_attachment){
+      .vk_format = f->view.vk.format,
+      .iview = &f->view,
+      .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   hk_sync_begin_rendering(cmd, false);
+
+   struct hk_cs *cs = hk_cs_create(cmd, false /* compute */);
+   assert(cs);
+   cs->g17p_pass_begins = true;
+   cs->uploaded_scissor = 1;
+   cs->uploaded_zbias = 1;
+   list_addtail(&cs->node, &cmd->control_streams);
+   cmd->current_cs.gfx = cs;
+   hk_sync_stream_created(cmd, cs, &cmd->current_cs.gfx, false);
+   assert(cmd->sync.pass_vdm == cs);
+
+   fs2cs_sec.event_count = 0;
+   return cmd;
+}
+
+/* Uploads go to memory of the fixture, which the pool must not see. */
+static void
+fs2cs_sec_drop_uploads(struct hk_cmd_buffer *cmd)
+{
+   struct hk_uploader *const uploaders[] = {
+      &cmd->uploader.main,
+      &cmd->uploader.usc,
+      &cmd->uploader.streams,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(uploaders); ++i) {
+      uploaders[i]->map = NULL;
+      uploaders[i]->base = 0;
+      uploaders[i]->capacity = 0;
+      uploaders[i]->offset = 0;
+   }
+}
+
+static void
+fs2cs_sec_destroy(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      fs2cs_sec_drop_uploads(cmd);
+   hk_cmd_buffer_ops.destroy(&cmd->vk);
+}
+
+static void
+fs2cs_sec_end_rendering(struct hk_cmd_buffer *cmd)
+{
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(cmd), &end);
+   assert(!cmd->sync.in_pass && !cmd->current_cs.gfx);
+}
+
+static void
+fs2cs_sec_execute(struct hk_cmd_buffer *cmd, uint32_t count,
+                  struct hk_cmd_buffer *const *secondaries)
+{
+   VkCommandBuffer handles[4];
+   assert(count <= ARRAY_SIZE(handles));
+   for (uint32_t i = 0; i < count; ++i)
+      handles[i] = hk_cmd_buffer_to_handle(secondaries[i]);
+   hk_CmdExecuteCommands(hk_cmd_buffer_to_handle(cmd), count, handles);
+}
+
+enum fs2cs_sec_content {
+   FS2CS_SEC_CONTENT_DRAW,
+   FS2CS_SEC_CONTENT_PREDICATED_DRAW,
+   /* An empty predicate scope after the draw. */
+   FS2CS_SEC_CONTENT_DRAW_THEN_PREDICATE,
+   /* No draw, only bound state. */
+   FS2CS_SEC_CONTENT_BIND,
+   /* The draw is in a secondary executed by this one. */
+   FS2CS_SEC_CONTENT_NESTED,
+};
+
+static struct hk_cmd_buffer *
+fs2cs_sec_record(struct fs2cs_sec_fixture *f, enum fs2cs_sec_content content,
+                 uint32_t id, bool inherits_predicate,
+                 struct hk_cmd_buffer *nested)
+{
+   struct vk_command_buffer *vk_cmd = NULL;
+   assert(hk_cmd_buffer_ops.create(&f->pool.vk,
+                                   VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+   const VkCommandBufferInheritanceConditionalRenderingInfoEXT predicate_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = inherits_predicate,
+   };
+   const VkCommandBufferInheritanceRenderingInfo rendering_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .pNext = &predicate_info,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &f->view.vk.format,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkCommandBufferInheritanceInfo inheritance = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &rendering_info,
+   };
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &inheritance,
+   };
+   assert(hk_BeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+
+   const VkConditionalRenderingBeginInfoEXT predicate = {
+      .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+      .buffer = hk_buffer_to_handle(&f->buffer),
+   };
+   if (content == FS2CS_SEC_CONTENT_NESTED) {
+      VkCommandBuffer nested_cb = hk_cmd_buffer_to_handle(nested);
+      vk_cmd_enqueue_CmdExecuteCommands(cb, 1, &nested_cb);
+   } else {
+      vk_cmd_enqueue_CmdSetLineWidth(cb, (float)id);
+      if (content == FS2CS_SEC_CONTENT_PREDICATED_DRAW)
+         vk_cmd_enqueue_CmdBeginConditionalRenderingEXT(cb, &predicate);
+      if (content != FS2CS_SEC_CONTENT_BIND)
+         vk_cmd_enqueue_CmdDraw(cb, 3, 1, id, 0);
+      if (content == FS2CS_SEC_CONTENT_DRAW_THEN_PREDICATE)
+         vk_cmd_enqueue_CmdBeginConditionalRenderingEXT(cb, &predicate);
+      if (content == FS2CS_SEC_CONTENT_PREDICATED_DRAW ||
+          content == FS2CS_SEC_CONTENT_DRAW_THEN_PREDICATE)
+         vk_cmd_enqueue_CmdEndConditionalRenderingEXT(cb);
+   }
+   assert(hk_EndCommandBuffer(cb) == VK_SUCCESS);
+   return cmd;
+}
+
+/* Draw i of the primary took this path, with the state of its secondary. */
+static void
+fs2cs_sec_expect(unsigned i, enum fs2cs_sec_event_type type, uint32_t id,
+                 bool predicated)
+{
+   assert(i < fs2cs_sec.event_count);
+   const struct fs2cs_sec_event *event = &fs2cs_sec.event[i];
+   assert(event->type == type);
+   assert(event->first == id);
+   assert(event->push == id);
+   assert(event->shaders_bound);
+   assert(event->predicated == predicated);
+}
+
+static unsigned
+fs2cs_sec_stream_count(const struct hk_cmd_buffer *cmd, enum hk_cs_type type)
+{
+   unsigned count = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      count += cs->type == type;
+   return count;
+}
+
+/* Nothing of a secondary is left that could make a later bind redundant. */
+static void
+fs2cs_sec_expect_no_state(const struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+   assert(!cmd->state.fs2cs.secondary_ended);
+   assert(!cmd->state.gfx.shaders[MESA_SHADER_VERTEX]);
+   assert(!cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+   assert(!cmd->vk.last_graphics_pipeline);
+}
+
+/* The draw waits for the end of the pass, with its state in place. */
+static void
+fs2cs_sec_expect_pending(const struct hk_cmd_buffer *cmd, uint32_t id)
+{
+   assert(cmd->state.fs2cs.pending);
+   assert(cmd->state.fs2cs.secondary_ended);
+   assert(cmd->state.fs2cs.first == id);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_VERTEX] == fs2cs_sec.vs);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] == fs2cs_sec.fs);
+   assert(!cmd->vk.last_graphics_pipeline);
+   assert(cmd->current_cs.gfx && cmd->current_cs.gfx->stats.cmds == 0);
+   assert(fs2cs_sec.event_count == 0);
+}
+
+/* The pass ended as one compute stream, without a render. */
+static void
+fs2cs_sec_expect_converted(const struct hk_cmd_buffer *cmd, uint32_t id)
+{
+   assert(fs2cs_sec.event_count == 1);
+   fs2cs_sec_expect(0, FS2CS_SEC_DISPATCH, id, false);
+   assert(fs2cs_sec_stream_count(cmd, HK_CS_VDM) == 0);
+   assert(fs2cs_sec_stream_count(cmd, HK_CS_CDM) == 1);
+   fs2cs_sec_expect_no_state(cmd);
+}
+
+static void
+test_fs2cs_secondary_for_chip(enum agx_chip chip)
+{
+   const VkRenderingFlags secondary_flag =
+      VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+   static struct fs2cs_sec_fixture f;
+   fs2cs_sec_fixture_init(&f, chip);
+
+   struct hk_cmd_buffer *draw1 =
+      fs2cs_sec_record(&f, FS2CS_SEC_CONTENT_DRAW, 1, false, NULL);
+   struct hk_cmd_buffer *draw2 =
+      fs2cs_sec_record(&f, FS2CS_SEC_CONTENT_DRAW, 2, false, NULL);
+   struct hk_cmd_buffer *cmd;
+
+   /* One draw of one secondary: compute replaces the render. The primary
+    * binds the same shaders again afterwards, which must take effect. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec_expect_converted(cmd, 1);
+   cmd->state.gfx.shaders_dirty = 0;
+   fs2cs_sec_bind_shaders(cmd);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_VERTEX] == fs2cs_sec.vs);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] == fs2cs_sec.fs);
+   assert(cmd->state.gfx.shaders_dirty & BITFIELD_BIT(MESA_SHADER_VERTEX));
+   assert(cmd->state.gfx.shaders_dirty & BITFIELD_BIT(MESA_SHADER_FRAGMENT));
+   fs2cs_sec_destroy(cmd);
+
+   /* DXVK binds its descriptor buffers again before the pass ends. The draw
+    * keeps the sets it was recorded with, and the bind lasts. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   const VkDescriptorBufferBindingInfoEXT descriptor_buffers[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+         .address = 0x8000000,
+         .usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+         .address = 0x9000000,
+         .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+      },
+   };
+   hk_CmdBindDescriptorBuffersEXT(hk_cmd_buffer_to_handle(cmd),
+                                  ARRAY_SIZE(descriptor_buffers),
+                                  descriptor_buffers);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec_expect_converted(cmd, 1);
+   assert(cmd->state.descriptor_buffers[0] == 0x8000000);
+   assert(cmd->state.descriptor_buffers[1] == 0x9000000);
+   fs2cs_sec_destroy(cmd);
+
+   /* The same through a secondary that executes the one with the draw. */
+   struct hk_cmd_buffer *nested =
+      fs2cs_sec_record(&f, FS2CS_SEC_CONTENT_NESTED, 0, false, draw1);
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &nested);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec_expect_converted(cmd, 1);
+   fs2cs_sec_destroy(cmd);
+   fs2cs_sec_destroy(nested);
+
+   /* Two secondaries draw in order, each with its own state, whether one
+    * vkCmdExecuteCommands or two run them. */
+   for (unsigned split = 0; split < 2; ++split) {
+      struct hk_cmd_buffer *const both[] = {draw1, draw2};
+      cmd = fs2cs_sec_begin(&f, secondary_flag);
+      if (split) {
+         fs2cs_sec_execute(cmd, 1, &draw1);
+         fs2cs_sec_expect_pending(cmd, 1);
+         fs2cs_sec_execute(cmd, 1, &draw2);
+      } else {
+         fs2cs_sec_execute(cmd, 2, both);
+      }
+      assert(fs2cs_sec.event_count == 2);
+      fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+      fs2cs_sec_expect(1, FS2CS_SEC_DRAW, 2, false);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_end_rendering(cmd);
+      assert(fs2cs_sec.event_count == 2);
+      assert(fs2cs_sec_stream_count(cmd, HK_CS_VDM) == 1);
+      assert(fs2cs_sec_stream_count(cmd, HK_CS_CDM) == 0);
+      fs2cs_sec_destroy(cmd);
+   }
+
+   /* A second secondary without a draw flushes the draw, too: its binds
+    * replace the state the draw needs. */
+   struct hk_cmd_buffer *bind =
+      fs2cs_sec_record(&f, FS2CS_SEC_CONTENT_BIND, 3, false, NULL);
+   {
+      struct hk_cmd_buffer *const both[] = {draw1, bind};
+      cmd = fs2cs_sec_begin(&f, secondary_flag);
+      fs2cs_sec_execute(cmd, 2, both);
+      assert(fs2cs_sec.event_count == 1);
+      fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_destroy(cmd);
+   }
+   /* One before the draw does not matter. */
+   {
+      struct hk_cmd_buffer *const both[] = {bind, draw1};
+      cmd = fs2cs_sec_begin(&f, secondary_flag);
+      fs2cs_sec_execute(cmd, 2, both);
+      fs2cs_sec_expect_pending(cmd, 1);
+      fs2cs_sec_end_rendering(cmd);
+      fs2cs_sec_expect_converted(cmd, 1);
+      fs2cs_sec_destroy(cmd);
+   }
+   fs2cs_sec_destroy(bind);
+
+   /* Without the flag, or when the primary draws in the pass as well, the draw
+    * ends with its secondary. */
+   const VkRenderingFlags inline_flags[] = {
+      0,
+      VK_RENDERING_CONTENTS_INLINE_BIT_KHR | secondary_flag,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(inline_flags); ++i) {
+      cmd = fs2cs_sec_begin(&f, inline_flags[i]);
+      fs2cs_sec_execute(cmd, 1, &draw1);
+      assert(fs2cs_sec.event_count == 1);
+      fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_destroy(cmd);
+   }
+
+   /* Parts of a suspended pass are never converted. */
+   const VkRenderingFlags part_flags[] = {
+      VK_RENDERING_SUSPENDING_BIT,
+      VK_RENDERING_RESUMING_BIT,
+      VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(part_flags); ++i) {
+      cmd = fs2cs_sec_begin(&f, secondary_flag | part_flags[i]);
+      fs2cs_sec_execute(cmd, 1, &draw1);
+      assert(fs2cs_sec.event_count == 1);
+      fs2cs_sec_expect(0, FS2CS_SEC_DRAW, 1, false);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_destroy(cmd);
+   }
+
+   /* A predicate of the primary: a secondary that does not inherit it draws
+    * before it applies again, one that does is not deferred at all. */
+   struct hk_cmd_buffer *inheriting =
+      fs2cs_sec_record(&f, FS2CS_SEC_CONTENT_DRAW, 4, true, NULL);
+   for (unsigned inherits = 0; inherits < 2; ++inherits) {
+      cmd = fs2cs_sec_begin(&f, secondary_flag);
+      cmd->state.conditional.active = true;
+      cmd->state.conditional.address = f.buffer.vk.device_address;
+      fs2cs_sec_execute(cmd, 1, inherits ? &inheriting : &draw1);
+      assert(fs2cs_sec.event_count == 1);
+      if (inherits)
+         fs2cs_sec_expect(0, FS2CS_SEC_DRAW, 4, true);
+      else
+         fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+      assert(cmd->state.conditional.active);
+      assert(cmd->state.conditional.address == f.buffer.vk.device_address);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_destroy(cmd);
+   }
+   /* Without a predicate, the declaration alone changes nothing. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &inheriting);
+   fs2cs_sec_expect_pending(cmd, 4);
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec_expect_converted(cmd, 4);
+   fs2cs_sec_destroy(cmd);
+   fs2cs_sec_destroy(inheriting);
+
+   /* A predicate begun in the secondary, around the draw or after it. */
+   for (unsigned after = 0; after < 2; ++after) {
+      struct hk_cmd_buffer *predicated =
+         fs2cs_sec_record(&f,
+                          after ? FS2CS_SEC_CONTENT_DRAW_THEN_PREDICATE
+                                : FS2CS_SEC_CONTENT_PREDICATED_DRAW,
+                          5, false, NULL);
+      cmd = fs2cs_sec_begin(&f, secondary_flag);
+      fs2cs_sec_execute(cmd, 1, &predicated);
+      assert(fs2cs_sec.event_count == 1);
+      fs2cs_sec_expect(0, after ? FS2CS_SEC_REPLAY : FS2CS_SEC_DRAW, 5, !after);
+      assert(!cmd->state.conditional.active);
+      fs2cs_sec_expect_no_state(cmd);
+      fs2cs_sec_destroy(cmd);
+      fs2cs_sec_destroy(predicated);
+   }
+
+   /* A conversion that fails at the end of the pass still draws, with the
+    * state of the secondary, which ends only then. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec.fail_dispatch = true;
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec.fail_dispatch = false;
+   assert(fs2cs_sec.event_count == 2);
+   fs2cs_sec_expect(0, FS2CS_SEC_DISPATCH, 1, false);
+   fs2cs_sec_expect(1, FS2CS_SEC_REPLAY, 1, false);
+   assert(fs2cs_sec_stream_count(cmd, HK_CS_VDM) == 1);
+   assert(fs2cs_sec_stream_count(cmd, HK_CS_CDM) == 0);
+   fs2cs_sec_expect_no_state(cmd);
+   fs2cs_sec_destroy(cmd);
+
+   /* The primary binds the shaders of the secondary before the pass ends. The
+    * bind is not redundant: it draws first, drops the state of the secondary
+    * and keeps its own. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_bind_shaders(cmd);
+   assert(fs2cs_sec.event_count == 1);
+   fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+   assert(!cmd->state.fs2cs.pending && !cmd->state.fs2cs.secondary_ended);
+   fs2cs_sec_end_rendering(cmd);
+   assert(fs2cs_sec.event_count == 1);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_VERTEX] == fs2cs_sec.vs);
+   assert(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] == fs2cs_sec.fs);
+   assert(cmd->vk.last_graphics_pipeline == FS2CS_SEC_PIPELINE);
+   fs2cs_sec_destroy(cmd);
+
+   /* So do push constants and transform feedback buffers. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   const uint32_t push = 6;
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+   assert(fs2cs_sec.event_count == 1);
+   fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+   fs2cs_sec_expect_no_state(cmd);
+   assert(!memcmp(cmd->state.gfx.descriptors.root.push, &push, sizeof(push)));
+   fs2cs_sec_destroy(cmd);
+
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   const VkBuffer xfb_buffer = hk_buffer_to_handle(&f.buffer);
+   const VkDeviceSize xfb_offset = 16;
+   hk_CmdBindTransformFeedbackBuffersEXT(hk_cmd_buffer_to_handle(cmd), 0, 1,
+                                         &xfb_buffer, &xfb_offset, NULL);
+   assert(fs2cs_sec.event_count == 1);
+   fs2cs_sec_expect(0, FS2CS_SEC_REPLAY, 1, false);
+   fs2cs_sec_expect_no_state(cmd);
+   assert(cmd->state.gfx.xfb[0].addr == f.buffer.vk.device_address + 16);
+   assert(cmd->state.gfx.xfb[0].range == f.buffer.vk.size - 16);
+   fs2cs_sec_destroy(cmd);
+
+   /* Dynamic state does not flush the draw, which has a copy of its own. What
+    * the primary sets outlives the state of the secondary. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   const VkVertexInputBindingDescription2EXT vertex_binding = {
+      .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+      .binding = 2,
+      .stride = 24,
+      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      .divisor = 1,
+   };
+   vk_common_CmdSetVertexInputEXT(hk_cmd_buffer_to_handle(cmd), 1,
+                                  &vertex_binding, 0, NULL);
+   const VkSampleLocationEXT location = {0.25f, 0.75f};
+   const VkSampleLocationsInfoEXT locations = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
+      .sampleLocationsPerPixel = VK_SAMPLE_COUNT_1_BIT,
+      .sampleLocationGridSize = {1, 1},
+      .sampleLocationsCount = 1,
+      .pSampleLocations = &location,
+   };
+   vk_common_CmdSetSampleLocationsEXT(hk_cmd_buffer_to_handle(cmd), &locations);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_end_rendering(cmd);
+   fs2cs_sec_expect_converted(cmd, 1);
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   assert(dyn->vi == &cmd->state.gfx._dynamic_vi);
+   assert(dyn->vi->bindings_valid == BITFIELD_BIT(2));
+   assert(dyn->vi_binding_strides[2] == 24);
+   assert(dyn->ms.sample_locations == &cmd->state.gfx._dynamic_sl);
+   assert(dyn->ms.sample_locations->locations[0].x == 0.25f);
+   assert(dyn->ms.sample_locations->locations[0].y == 0.75f);
+   fs2cs_sec_destroy(cmd);
+
+   /* Resetting the command buffer forgets the draw and what waits for it. */
+   cmd = fs2cs_sec_begin(&f, secondary_flag);
+   fs2cs_sec_execute(cmd, 1, &draw1);
+   fs2cs_sec_expect_pending(cmd, 1);
+   fs2cs_sec_drop_uploads(cmd);
+   hk_cmd_buffer_ops.reset(&cmd->vk, 0);
+   assert(!cmd->state.fs2cs.pending && !cmd->state.fs2cs.secondary_ended);
+   assert(fs2cs_sec.event_count == 0);
+   fs2cs_sec_destroy(cmd);
+
+   fs2cs_sec_destroy(draw2);
+   fs2cs_sec_destroy(draw1);
+   fs2cs_sec_fixture_finish(&f);
+}
+
+static void
+test_fs2cs_secondary(void)
+{
+   test_fs2cs_secondary_for_chip(AGX_CHIP_G13G);
+   test_fs2cs_secondary_for_chip(AGX_CHIP_G17P);
+   test_fs2cs_secondary_for_chip(AGX_CHIP_G18G);
+}
+
 int
 main(void)
 {
@@ -2700,6 +3571,7 @@ main(void)
    test_secondary_cmd_buffer_lifecycle();
    test_fs2cs_entry_point_flushes();
    test_fs2cs_multi_draw_deferral();
+   test_fs2cs_secondary();
    test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();

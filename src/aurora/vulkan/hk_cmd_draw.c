@@ -12410,6 +12410,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
 
+   /* The shaders still bound are those of a secondary command buffer that has
+    * ended: a bind of the same one is not redundant. */
+   if (unlikely(cmd->state.fs2cs.secondary_ended))
+      hk_fs2cs_flush_pending_slow(cmd);
+
    /* Fast path for unbinding an already-unbound non-fragment stage, or
     * binding/rebinding a shader with no lazy-emulation / Tier-1 / folded-GS
     * slow-path hooks. Checked before touching hk_device_physical(dev). */
@@ -33767,6 +33772,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
+   hk_fs2cs_flush_pending(cmd);
    hk_cmd_mark_gfx_used(cmd);
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
@@ -34143,6 +34149,7 @@ hk_CmdBindTransformFeedbackBuffers2EXT(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
+   hk_fs2cs_flush_pending(cmd);
    hk_cmd_mark_gfx_used(cmd);
    /* Address-only XFB bindings have no VkBuffer destination to latch. */
    if (bindingCount)
