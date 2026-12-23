@@ -258,6 +258,23 @@ hk_drm_g17p_tiling_drop_covered(uint64_t base, uint32_t vdm_before,
    return false;
 }
 
+/* Whether a render goes as a staged render for its tiling render prefix alone
+ * (vertex, narrower than whole), with the compute prefix the same for both
+ * halves. DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS says that only the vertex
+ * stage of a render under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS may overlap an
+ * earlier render. There a staged render that names any render tiles no earlier
+ * than one that names its whole prefix, but raises the cover through vertex
+ * only. Sent with its whole prefix, it raises the cover through that, and a
+ * following render that needs no later one can take the flag. */
+static inline bool
+hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_split,
+                                uint64_t whole, uint64_t vertex)
+{
+   return (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) && ta_split &&
+          vertex < whole;
+}
+
 /* A stream's prior in the ordinals of the kernel queue it is sent to: a
  * command of this submission keeps its offset from the submission's first
  * ordinal; an earlier submission's command becomes every earlier command of

@@ -8595,11 +8595,12 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render never takes
-             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
-             * raising ta_cover through `vertex` for later tiling kicks. One
-             * that is staged for its compute prefix names no render for its
-             * tiling when that order covers `vertex`. */
+             * stalling tiling on the whole prefix, where that lets tiling
+             * start earlier (hk_drm_g17p_stage_render_prefix()). A staged
+             * render never takes FRAGMENT_BARRIERS, and its tiling kick still
+             * waits on `vertex`, raising ta_cover through `vertex` for later
+             * tiling kicks. One that is staged for its compute prefix names no
+             * render for its tiling when that order covers `vertex`. */
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
@@ -8627,9 +8628,9 @@ check_ts_aliases:
                          &next_cover)) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
-                  } else if ((dev->dev.params.features &
-                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                             sync->ta_split && vertex < whole) {
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                dev->dev.params.features, sync->ta_split,
+                                whole, vertex)) {
                      g17p_staged = true;
                      hk_drm_g17p_tiling_cover_staged(vertex,
                                                      &queue->sync.ta_cover);

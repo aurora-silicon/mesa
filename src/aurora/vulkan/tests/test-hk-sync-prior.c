@@ -2465,6 +2465,36 @@ test_g17p_tiling_order(void)
    T("staged render that names no render stays as it is",
      !hk_drm_g17p_tiling_drop_covered(40, 1, 41, 0, &barrier, &prior, &c) &&
      barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+
+   /* Staging for the tiling render prefix alone. */
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   T("a narrower tiling render prefix is staged",
+     hk_drm_g17p_stage_render_prefix(v2, true, 41, 40));
+   T("an unsplit or equal tiling render prefix is not staged",
+     !hk_drm_g17p_stage_render_prefix(v2, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2, true, 41, 41));
+   T("no staged render without the feature",
+     !hk_drm_g17p_stage_render_prefix(0, true, 41, 40));
+   T("no staged render where only fragment barriers let tiling overlap",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired, true, 41, 40));
+
+   /* A chain of passes, each of whose fragment halves needs the previous pass
+    * and vertex halves the one before that. Where staging does not help, every
+    * other pass takes the flag; all staged, none would. */
+   unsigned flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n)
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &c);
+   T("every other pass of a chain takes fragment barriers", flagged == 4);
+   flagged = 0;
+   c = 0;
+   for (uint32_t n = 2; n < 10; ++n) {
+      uint64_t next = c;
+      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &next);
+      hk_drm_g17p_tiling_cover_staged(n - 1, &c);
+   }
+   T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary
