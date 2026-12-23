@@ -254,7 +254,10 @@ random_in(double low, double high)
 
 /* A primitive with an edge through the target and corners up to one and a half
  * times the viewport away, so that some get out of the range of the hardware.
- * Points have all three in the target. */
+ * Points have two in the target. The center of the third is next to it, but
+ * inside of the viewport, so the part of the point in the target has to be
+ * there. It is next to the band in the middle: the ordinary viewports end at
+ * the edge of the target. */
 static void
 shape(enum primitive primitive, const struct viewport *vp, unsigned index,
       double corner[3][3])
@@ -272,6 +275,11 @@ shape(enum primitive primitive, const struct viewport *vp, unsigned index,
       if (primitive == POINTS) {
          at[0] = random_in(20, 100) + 120 * i;
          at[1] = random_in(20, 360);
+         if (i == 2) {
+            const bool left = index & 2 && vp->x < -POINT_SIZE;
+            at[0] = left ? -2.25 : SIZE + 2.25;
+            at[1] = random_in(BAND + POINT_SIZE, 2 * BAND - POINT_SIZE);
+         }
       }
       /* The shader gets floats, so these are the real places. */
       corner[i][0] = (float)at[0];
