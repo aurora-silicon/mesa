@@ -23850,16 +23850,22 @@ after_schedule:
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX))
       agx3_schedule_static_fills(ctx);
+   /* These passes only relink instructions whose physical register ranges are
+    * proven disjoint, so they hold for both AGX3B and AGX3C. None of them
+    * moves a device load or fetch across a sample, which would end the reuse
+    * of texture publications on AGX3B. */
    if (!ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
-      const struct agx_shader_profile *profile = agx_shader_profile(nir);
-      if ((ctx->stage == MESA_SHADER_FRAGMENT &&
-           profile->remat == AGX_REMAT_OPAQUE) ||
-          (ctx->stage == MESA_SHADER_VERTEX && profile->skin_shadow))
-         agx3_space_allocated_reads(ctx, 6);
-      else if (ctx->stage == MESA_SHADER_COMPUTE &&
-               profile->kind == AGX_PROFILE_LIGHT)
-         agx3_space_allocated_reads(ctx, 3);
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+         const struct agx_shader_profile *profile = agx_shader_profile(nir);
+         if ((ctx->stage == MESA_SHADER_FRAGMENT &&
+              profile->remat == AGX_REMAT_OPAQUE) ||
+             (ctx->stage == MESA_SHADER_VERTEX && profile->skin_shadow))
+            agx3_space_allocated_reads(ctx, 6);
+         else if (ctx->stage == MESA_SHADER_COMPUTE &&
+                  profile->kind == AGX_PROFILE_LIGHT)
+            agx3_space_allocated_reads(ctx, 3);
+      }
 
       if (ctx->stage == MESA_SHADER_FRAGMENT) {
          agx3_space_sample_offsets(ctx);
