@@ -140,6 +140,8 @@ struct sim_vertex {
    float psiz;
    uint32_t prim;     /* VARYING_SLOT_PRIMITIVE_ID */
    uint32_t index[3]; /* POLY_VERTEX_INDEX_SLOT */
+   uint32_t layer;
+   float more[30][4]; /* VARYING_SLOT_VAR1 to VARYING_SLOT_VAR30 */
 };
 
 /* The interface of the last vertex stage. */
@@ -358,7 +360,11 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return (float *)&v->prim;
    case POLY_VERTEX_INDEX_SLOT:
       return (float *)v->index;
+   case VARYING_SLOT_LAYER:
+      return (float *)&v->layer;
    default:
+      if (slot >= VARYING_SLOT_VAR1 && slot <= VARYING_SLOT_VAR30)
+         return v->more[slot - VARYING_SLOT_VAR1];
       return NULL;
    }
 }
@@ -504,8 +510,9 @@ sim_vertex_stage(const struct hk_root_descriptor_table *root,
       v.var[3] += 100.0f * (i / draw->count);
       unsigned el = i * slots;
       u_foreach_bit64(slot, vp->outputs) {
-         const bool scalar =
-            slot == VARYING_SLOT_PSIZ || slot == VARYING_SLOT_PRIMITIVE_ID;
+         const bool scalar = slot == VARYING_SLOT_PSIZ ||
+                             slot == VARYING_SLOT_PRIMITIVE_ID ||
+                             slot == VARYING_SLOT_LAYER;
          memcpy(sim_ptr(vp->output_buffer + 16 * el++, 16, true),
                 sim_slot(&v, slot), scalar ? 4 : 16);
       }
@@ -1705,6 +1712,123 @@ test_primitive_id_of_draw(void)
    }
 }
 
+/* Whether a fragment shader that reads 31 flat vec4 inputs, and those that are
+ * asked for, links to the bound hardware vertex program. */
+static bool
+sim_links_full_interface(bool primitive_id, bool layer)
+{
+   struct hk_cmd_buffer *cmd = &sim->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   static struct hk_linked_shader fs;
+   struct agx_varyings_fs *cf = &fs.b.cf;
+   memset(cf, 0, sizeof(*cf));
+   const uint64_t read = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 31) |
+                         (primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0) |
+                         (layer ? VARYING_BIT_LAYER : 0);
+   u_foreach_bit64(slot, read) {
+      struct agx_cf_binding *b = &cf->bindings[cf->nr_bindings++];
+      b->slot = slot;
+      b->count = slot >= VARYING_SLOT_VAR0 ? 4 : 1;
+      b->cf_base = cf->nr_cf;
+      cf->nr_cf += b->count;
+   }
+
+   gfx->topology = translate_hw_primitive_topology(hk_rast_prim(cmd));
+   gfx->provoking =
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, gfx->topology);
+   agx_assign_uvs(&gfx->linked_varyings, &hk_bound_hw_vs(gfx)->info.uvs, read,
+                  0);
+   return hk_g17p_smooth_varyings_supported(cmd, &fs);
+}
+
+/* gl_Position and 31 vec4 outputs are the 128 components that the API allows,
+ * which leaves AGX3 one user word. An added geometry shader needs it for
+ * gl_PrimitiveID, or for the patch index of tessellation. Then there is none
+ * for Layer, whether that is the default or the view of multiview, and the
+ * draw has to work without. */
+static void
+test_full_interface(void)
+{
+   static const struct {
+      bool read, patch, view;
+   } cases[] = {
+      {.read = false},
+      {.read = true},
+      {.read = true, .patch = true},
+      {.read = true, .view = true},
+   };
+
+   struct sim_vertex verts[6];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v) {
+      for (unsigned i = 0; i < ARRAY_SIZE(verts[v].more); ++i) {
+         for (unsigned c = 0; c < 4; ++c)
+            verts[v].more[i][c] = 1000.0f * v + 4.0f * i + c;
+      }
+      verts[v].prim = 5;
+      verts[v].layer = 3;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool read = cases[i].read, view = cases[i].view;
+      /* Dilate the triangles, or capture them, or both. */
+      for (unsigned test = 0; test < 3; ++test) {
+         const bool xfb = test != 0, conservative = test != 1;
+         const struct sim_draw draw = {
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            .verts = verts,
+            .count = ARRAY_SIZE(verts),
+            .instances = 2,
+            .vs =
+               {
+                  .outputs = VARYING_BIT_POS |
+                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, 31) |
+                             (cases[i].patch ? VARYING_BIT_PRIMITIVE_ID : 0) |
+                             (view ? VARYING_BIT_LAYER : 0),
+                  .xfb = xfb,
+               },
+            .conservative = conservative,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+            .primitive_id = read,
+         };
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         const struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
+         const struct agx_unlinked_uvs_layout *uvs = &hw->info.uvs;
+         if (uvs->user_size != 125)
+            fprintf(stderr, "case %u test %u: %u\n", i, test, uvs->user_size);
+         CHECK(uvs->user_size == 125);
+         CHECK(hw->agx3_vdm_state_update.source_layout ==
+               AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
+         CHECK(!!(uvs->written & VARYING_BIT_LAYER) == !read);
+
+         /* The rasterizer has a word of its own for a layer that is written. */
+         CHECK(uvs->group_offs[UVS_CLIP_DIST] -
+                  uvs->group_offs[UVS_LAYER_VIEWPORT] ==
+               (view || !read));
+
+         /* A default Layer reads as zero. The view must not be taken for one. */
+         CHECK(sim_links_full_interface(read, false));
+         CHECK(sim_links_full_interface(read, true) == !view);
+
+         CHECK(conservative ? r->tris > 4 : r->tris == 4);
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const unsigned prim = r->tri[t][0].var[0] / 30.0f;
+            CHECK(prim < 2);
+            for (unsigned v = 0; v < 3; ++v) {
+               const struct sim_vertex *out = &r->tri[t][v];
+               const struct sim_vertex *in = &verts[3 * prim + (conservative ? 0 : v)];
+               CHECK(!memcmp(out->more, in->more, sizeof(in->more)));
+               CHECK(!read || out->prim == (cases[i].patch ? in->prim : prim));
+               CHECK(!view || out->layer == in->layer);
+            }
+         }
+      }
+   }
+}
+
 /* Which geometry stages each state binds, and that a draw which changes
  * neither leaves the geometry stage clean. */
 static void
@@ -1831,10 +1955,16 @@ main(int argc, char **argv)
    static const struct {
       const char *name;
       enum agx_chip chip;
+      bool full_interface;
    } chips[] = {
       {"g13g", AGX_CHIP_G13G},
       {"g16g", AGX_CHIP_G16G},
       {"g17p", AGX_CHIP_G17P},
+      {"full_g15g", AGX_CHIP_G15G, true},
+      {"full_g16g", AGX_CHIP_G16G, true},
+      {"full_g17p", AGX_CHIP_G17P, true},
+      {"full_g17g", AGX_CHIP_G17G, true},
+      {"full_g18g", AGX_CHIP_G18G, true},
    };
 
    glsl_type_singleton_init_or_ref();
@@ -1844,6 +1974,12 @@ main(int argc, char **argv)
          continue;
 
       sim_init(chips[i].chip);
+      if (chips[i].full_interface) {
+         test_full_interface();
+         sim_fini();
+         tested++;
+         continue;
+      }
       test_selection();
       test_capture();
       test_cull_distance();
