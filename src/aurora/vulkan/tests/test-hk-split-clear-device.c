@@ -11,6 +11,10 @@
  * geometry are skipped unless the stream processes empty tiles. So the first
  * stream of a split pass has to do that if it clears anything this way. A pass
  * in one piece must not, unless it stores what it clears.
+ *
+ * The hardware can split a stream as well, if the tiler heap runs out. So a pass
+ * in one piece asks for empty tiles in that case only, also if it turns out
+ * later that nobody needs a depth or stencil store that it was recorded with.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -358,9 +362,12 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool drawn_clear = t->wide && (t->cleared & C) && samples > 1 &&
                             agx_chip_uncovered_tile_ms_defect(chip);
    const bool stores_clear = cleared & stored & ~(drawn_clear ? C : 0);
-   const bool keeps_clear =
-      streams > 1 && !drawn_clear && (cleared & ~stored & ~t->untouched);
+   const bool unstored_clear =
+      !drawn_clear && (cleared & ~stored & ~t->untouched);
+   const bool keeps_clear = streams > 1 && unstored_clear;
    const bool empty = first->cr.process_empty_tiles;
+   /* What a split by the hardware needs. */
+   const bool if_split = !empty && first->cr.split_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
       !dropped &&
@@ -368,12 +375,17 @@ check_pass(VkCommandPool pool, const struct test *t,
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
       empty == (in_one_piece || keeps_clear) &&
-      (last == first || !last->cr.process_empty_tiles) &&
+      if_split == (!empty && unstored_clear) &&
+      (last == first ||
+       !(last->cr.process_empty_tiles || last->cr.split_empty_tiles)) &&
       (!t->resumes || before->cr.process_empty_tiles);
    printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
           closed ? ", closed" : "", merged ? ", merged" : "",
-          dropped ? "lost" : empty ? "processed" : "skipped",
+          dropped    ? "lost"
+          : empty    ? "processed"
+          : if_split ? "processed after a split"
+                     : "skipped",
           ok ? "" : "   WRONG");
    failures += !ok;
 
@@ -381,6 +393,74 @@ check_pass(VkCommandPool pool, const struct test *t,
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    if (previous)
       PROC(FreeCommandBuffers)(device, pool, 1, &previous);
+   destroy_target(&color);
+   destroy_target(&zs);
+}
+
+/* A pass that clears and stores depth and stencil, and a second one that clears
+ * the given aspects again. Where the driver sees that nobody can read what the
+ * first one stored, it drops those stores, and with them the empty tiles. The
+ * draws of the first pass still need its clear after a hardware split. */
+static void
+check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
+                    VkImageAspectFlags again)
+{
+   const struct test first_pass = {.attached = C | ZS, .cleared = ZS,
+                                   .stored = C | ZS};
+   const struct test second_pass = {.attached = C | ZS, .cleared = again,
+                                    .stored = C | ZS};
+   struct target color = create_target(VK_FORMAT_R8G8B8A8_UNORM, samples);
+   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
+   VkCommandBuffer cb = begin_command_buffer(pool);
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+
+   struct hk_cs *streams[2];
+   bool processed = false, drops = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct test *t = i ? &second_pass : &first_pass;
+      const VkRenderingAttachmentInfo color_att = attachment(t, color.view, C);
+      const VkRenderingAttachmentInfo z_att = attachment(t, zs.view, Z);
+      const VkRenderingAttachmentInfo s_att = attachment(t, zs.view, S);
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_att,
+         .pDepthAttachment = &z_att,
+         .pStencilAttachment = &s_att,
+      };
+      PROC(CmdBeginRendering)(cb, &info);
+      streams[i] = draw(cmd, t);
+      if (i == 0)
+         drops = cmd->state.gfx.render.zls_precise;
+      PROC(CmdEndRendering)(cb);
+      if (i == 0)
+         processed = streams[0]->cr.process_empty_tiles;
+   }
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   CHECK(streams[0] != streams[1] && recorded(cmd, streams[0]));
+   CHECK(processed);
+
+   agx_unpack(NULL, &streams[0]->cr.zls_control, ZLS_CONTROL, control);
+   const bool empty = streams[0]->cr.process_empty_tiles;
+   const bool if_split = !empty && streams[0]->cr.split_empty_tiles;
+   const bool ok = control.z_store == !(drops && (again & Z)) &&
+                   control.s_store == !(drops && (again & S)) &&
+                   empty == !(drops && again == ZS) && if_split == !empty;
+   printf("%s %ux %s%s cleared again, first pass: empty tiles %s%s\n",
+          agx_chip_name(dev->dev.chip), samples, again & Z ? "depth" : "",
+          again == ZS  ? " and stencil"
+          : again == S ? "stencil"
+                       : "",
+          empty      ? "processed"
+          : if_split ? "processed after a split"
+                     : "skipped",
+          ok ? "" : "   WRONG");
+   failures += !ok;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    destroy_target(&color);
    destroy_target(&zs);
 }
@@ -456,6 +536,11 @@ main(void)
             check_pass(pool, &tests[i], samples, streams, true);
          }
       }
+
+      context = "dropped store";
+      check_dropped_store(pool, samples, ZS);
+      check_dropped_store(pool, samples, Z);
+      check_dropped_store(pool, samples, S);
    }
 
    context = "teardown";

@@ -1229,6 +1229,9 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+   else if (cs->cr.split_empty_tiles &&
+            (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES))
+      c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
 
    /* Only a render that is its whole API pass with a complete, untruncated
     * fragment attachment list: the streams hk splits one pass into carry no

@@ -4381,18 +4381,23 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
 }
 
 /* A pass that clears an attachment and doesn't store it skips the tiles that
- * have no geometry: nobody could see the clear there. If the pass was split,
- * though, its first stream stores every attachment and the next one loads them,
+ * have no geometry: nobody could see the clear there. If the pass is split,
+ * though, its first part stores every attachment and the next one loads them,
  * so the first one has to write the clear to all tiles. Otherwise the next one
  * finds what was in memory before the pass, and for example its depth tests
- * fail in tiles that nothing was drawn into before the split. */
+ * fail in tiles that nothing was drawn into before the split.
+ *
+ * If the driver split the pass, its first stream processes empty tiles. The
+ * hardware also splits a stream if the tiler heap runs out. Nobody knows that
+ * here, so ask for empty tiles in that case only. */
 static void
-hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd)
+hk_keep_unstored_clears(struct hk_cmd_buffer *cmd, bool driver_split)
 {
    const void *first = cmd->state.gfx.render.zls_first_cs;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs == first) {
-         cs->cr.process_empty_tiles = true;
+         cs->cr.split_empty_tiles = true;
+         cs->cr.process_empty_tiles |= driver_split;
          return;
       }
    }
@@ -9961,9 +9966,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    /* The last stream may have ended already, with no draw after it. */
    const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
-   if (last && last != render->zls_first_cs &&
-       (render->unstored_clears & ~zls_elided))
-      hk_split_pass_keeps_clears(cmd);
+   if (last && (render->unstored_clears & ~zls_elided))
+      hk_keep_unstored_clears(cmd, last != render->zls_first_cs);
 
    /* Depth/stencil stores of a single-stream pass on a whole 2D single-mip
     * single-layer image (depth-only, stencil-only, or combined D32S8/D24S8)
