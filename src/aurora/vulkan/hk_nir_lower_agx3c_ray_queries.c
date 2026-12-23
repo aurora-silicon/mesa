@@ -39,6 +39,7 @@
 #include <math.h>
 
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/libagx/agx3c_as_metadata.h"
 #include "hk_agx3c_rt.h"
 #include "hk_nir_agx3c_rt_packet.h"
 #include "compiler/spirv/spirv.h"
@@ -887,13 +888,16 @@ m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
       nir_iand_imm(b, d[8], 0xff),
    };
    nir_def *origin_q[3];
-   nir_def *step[3];
+   nir_def *step[3], *upper_step[3];
    for (unsigned a = 0; a < 3; ++a) {
       origin_q[a] = nir_ishl_imm(b, d[2 + 2 * a], 16);
       step[a] = nir_ishl_imm(b, exponent[a], 23);
+      upper_step[a] = nir_bcsel(b, nir_ieq_imm(b, exponent[a], LIBAGX_M5_NODE_OPEN_EXPONENT),
+                                nir_imm_int(b, LIBAGX_M5_NODE_OPEN_UPPER_STEP), step[a]);
    }
    nir_def *qbase = nir_vec(b, origin_q, 3);
    nir_def *qstep = nir_vec(b, step, 3);
+   nir_def *upper_qstep = nir_vec(b, upper_step, 3);
    nir_def *first = nir_ior(b, nir_ishl_imm(b, d[10], 16), nir_iand_imm(b, d[12], 0xffff));
    nir_def *w7 = d[14];
 
@@ -917,7 +921,7 @@ m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
          q[i] = nir_u2f32(b, nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, word, m5_box_shift[i])),
                                          0x7f));
       nir_def *lo = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[0], q[1], q[2]), qstep));
-      nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[3], q[4], q[5]), qstep));
+      nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[3], q[4], q[5]), upper_qstep));
       nir_def *hit = nir_iand(b, nir_ult(b, nir_imm_int(b, t), count),
                      m5_box_hit(b, lo, hi, origin, inv_dir, tmin, tmax));
       mask = nir_ior(b, mask, nir_ishl_imm(b, nir_b2i32(b, hit), t));

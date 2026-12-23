@@ -7,6 +7,9 @@
  * is live only over nodes that were written, and bounds that do not fit still
  * leave a header, one that nothing enters and that an update can bring back.
  *
+ * The grid lines around the children of M5 nodes are checked too: they are
+ * finite, even for bounds that reach FLT_MAX.
+ *
  * The launch geometries that a large Gen1 update prepares for itself are checked
  * here too: the command processor consumes them unseen, stale ones as well.
  *
@@ -430,6 +433,7 @@ static const struct row {
    const char *name;
    struct vk_aabb box;
    enum fit fit;
+   bool m5_only;
 } rows[] = {
    {"+-1 on every axis", {{-1, -1, -1}, {1, 1, 1}}, FITS},
    {"+-FLT_MAX on every axis",
@@ -447,6 +451,32 @@ static const struct row {
    {"line along y, 0..FLT_MAX", {{0, 0, 0}, {0, FLT_MAX, 0}}, FITS},
    {"line along y, -0x1.fep127..0", {{0, -0x1.fep127f, 0}, {0, 0, 0}}, FITS},
    {"y 0..infinity, x and z 0..1", {{0, 0, 0}, {1, INFINITY, 1}}, WIDE},
+   /* Up to FLT_MAX, or just short of it. */
+   {"x 2^127..FLT_MAX", {{0x1p127f, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   {"y 2^127..FLT_MAX", {{0, 0x1p127f, 0}, {1, FLT_MAX, 1}}, FITS},
+   {"z 2^127..FLT_MAX", {{0, 0, 0x1p127f}, {1, 1, FLT_MAX}}, FITS},
+   {"2^127..FLT_MAX on every axis",
+    {{0x1p127f, 0x1p127f, 0x1p127f}, {FLT_MAX, FLT_MAX, FLT_MAX}}, FITS},
+   {"x 0..FLT_MAX", {{0, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   {"x -1..FLT_MAX", {{-1, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   /* These end between line 63 and line 64 of steps of 2^122, which a negative
+    * origin keeps below 2^128. */
+   {"x -2^120..0x1.fcfffep127", {{-0x1p120f, 0, 0}, {0x1.fcfffep127f, 1, 1}}, FITS},
+   {"x -2^121..0x1.f80002p127", {{-0x1p121f, 0, 0}, {0x1.f80002p127f, 1, 1}}, FITS},
+   {"x -2^123..0x1.ec0002p127", {{-0x1p123f, 0, 0}, {0x1.ec0002p127f, 1, 1}}, FITS},
+   /* The Gen1 envelope pads flat axes, and refuses this one at infinity. */
+   {"plane at x FLT_MAX", {{FLT_MAX, 0, 0}, {FLT_MAX, 1, 1}}, FITS, .m5_only = true},
+   {"x 1.96875 * 2^127..FLT_MAX", {{0x1.f8p127f, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   {"x 2^127..2^128 - 2^113", {{0x1p127f, 0, 0}, {0x1.fffcp127f, 1, 1}}, FITS},
+   {"x 0..2^128 - 2^121", {{0, 0, 0}, {0x1.fcp127f, 1, 1}}, FITS},
+   {"x 2^127..1.96875 * 2^127", {{0x1p127f, 0, 0}, {0x1.f8p127f, 1, 1}}, FITS},
+   {"x 0..1.96875 * 2^127", {{0, 0, 0}, {0x1.f8p127f, 1, 1}}, FITS},
+   {"x 2^126..1.5 * 2^127", {{0x1p126f, 0, 0}, {0x1.8p127f, 1, 1}}, FITS},
+   {"x 2^127..2^127 + 2^105", {{0x1p127f, 0, 0}, {0x1.000004p127f, 1, 1}}, FITS},
+   {"x -2^121..FLT_MAX", {{-0x1p121f, 0, 0}, {FLT_MAX, 1, 1}}, WIDE},
+   /* No origin is as low as -FLT_MAX. */
+   {"x -FLT_MAX..-2^127", {{-FLT_MAX, 0, 0}, {-0x1p127f, 1, 1}}, WIDE},
+   {"x +-FLT_MAX", {{-FLT_MAX, 0, 0}, {FLT_MAX, 1, 1}}, WIDE},
    {"+-1e20 on every axis",
     {{-1e20f, -1e20f, -1e20f}, {1e20f, 1e20f, 1e20f}}, FITS},
    {"+-1e-20 on every axis",
@@ -481,7 +511,7 @@ struct as {
    uint32_t root[16]; /* the root slot before */
    uint32_t root_job, jobs, leaves, leaf_bound, end_slot, version;
    uint64_t retained_offset, retained_bytes;
-   struct vk_aabb bounds;
+   struct vk_aabb bounds, boxes[8]; /* of the structure, of its leaves */
 };
 
 static struct as
@@ -502,6 +532,86 @@ bits(float value)
    return result;
 }
 
+/* The step of an M5 node with an exponent, as shaders take it for lower lines
+ * and, if `upper`, for upper ones. */
+static double
+m5_step(uint32_t exponent, bool upper)
+{
+   const uint32_t step = upper && exponent == LIBAGX_M5_NODE_OPEN_EXPONENT
+                            ? LIBAGX_M5_NODE_OPEN_UPPER_STEP : exponent << 23;
+   float value;
+   memcpy(&value, &step, sizeof(value));
+   return value;
+}
+
+/* Checks the grid lines around the children of an M5 node. They must enclose
+ * each child and be finite, or rays miss it. Only if no grid from the node's
+ * origin has a finite line above the children may the node have another origin
+ * and end below them, at the last line of the best grid. What shaders make of
+ * such a node must still enclose the children. */
+static void
+check_m5_node(const uint32_t *image, uint32_t slot, const struct vk_aabb *children,
+              uint32_t count)
+{
+   const uint32_t *node = &image[slot * 16];
+   const uint32_t exponents[3] = {
+      LIBAGX_M5_NODE_EXPONENT_X(node[0]), LIBAGX_M5_NODE_EXPONENT_Y(node[8]),
+      LIBAGX_M5_NODE_EXPONENT_Z(node[8]),
+   };
+   check(LIBAGX_M5_NODE_CHILD_COUNT(node[14]) == count, "node at %u has %u children",
+         slot, LIBAGX_M5_NODE_CHILD_COUNT(node[14]));
+
+   for (unsigned a = 0; a < 3; ++a) {
+      float lo[8], hi[8], lowest = INFINITY, highest = -INFINITY, base;
+      for (uint32_t c = 0; c < count; ++c) {
+         memcpy(&lo[c], (const float *)&children[c].min + a, sizeof(float));
+         memcpy(&hi[c], (const float *)&children[c].max + a, sizeof(float));
+         lowest = fminf(lowest, lo[c]);
+         highest = fmaxf(highest, hi[c]);
+      }
+      const uint32_t base_bits = node[2 * (a + 1)] << 16;
+      memcpy(&base, &base_bits, sizeof(base));
+
+      /* The origin keeps the upper half of the lowest coordinate. */
+      uint32_t origin_bits = bits(lowest) & 0xffff0000;
+      if (lowest < 0 && origin_bits != bits(lowest))
+         origin_bits += 0x10000;
+      float origin;
+      memcpy(&origin, &origin_bits, sizeof(origin));
+      /* The finest grid that reaches the highest coordinate has the lowest line
+       * above it. */
+      double above = INFINITY;
+      for (uint32_t e = 1; e < 255 && above == INFINITY; ++e) {
+         const double lines = ceil(((double)highest - origin) / m5_step(e, false));
+         if (lines <= 127)
+            above = origin + lines * m5_step(e, false);
+      }
+      const bool cut = isinf((float)above);
+      check(cut || base == origin, "node at %u: axis %u starts at %a, not %a", slot, a,
+            base, origin);
+      const float last = fmin(origin, 0x1.fep120) + 127 * 0x1p121;
+
+      const double step = m5_step(exponents[a], false);
+      const double upper_step = m5_step(exponents[a], true);
+      for (uint32_t c = 0; c < count; ++c) {
+         const uint32_t low = node[2 * c], high = node[2 * c + 1];
+         const uint32_t q[3][2] = {
+            {LIBAGX_M5_NODE_LO_X(high), LIBAGX_M5_NODE_HI_X(high)},
+            {LIBAGX_M5_NODE_LO_Y(high), LIBAGX_M5_NODE_HI_Y(low, high)},
+            {LIBAGX_M5_NODE_LO_Z(high), LIBAGX_M5_NODE_HI_Z(low)},
+         };
+         const float from = base + q[a][0] * step, to = base + q[a][1] * step;
+         check(isfinite(from) && isfinite(to) && from <= lo[c] &&
+                  to >= (cut ? fminf(hi[c], last) : hi[c]),
+               "node at %u: axis %u of child %u is %a..%a, for %a..%a", slot, a, c,
+               from, to, lo[c], hi[c]);
+         const float read = base + q[a][1] * upper_step;
+         check(read >= hi[c], "node at %u: shaders end axis %u of child %u at %a, not %a",
+               slot, a, c, read, hi[c]);
+      }
+   }
+}
+
 /* Checks a finished structure against `fit`, the fit of its bounds. */
 static void
 check_as(struct context *ctx, const struct as *as, enum fit fit)
@@ -520,6 +630,19 @@ check_as(struct context *ctx, const struct as *as, enum fit fit)
          check(h[24] != 1 || as->node_status[i] == 0,
                "live header over node %u, which was not written (status %u)", i,
                as->node_status[i]);
+      }
+      if (as->family == M5 && fit == FITS && root_status == 0) {
+         const uint32_t clusters = as->jobs > 1 ? as->jobs - 1 : 1;
+         const uint32_t per = as->leaves / clusters;
+         struct vk_aabb nodes[8];
+         for (uint32_t c = 0; c < clusters; ++c) {
+            nodes[c] = as->boxes[c * per];
+            for (uint32_t i = 1; i < per; ++i)
+               nodes[c] = join(nodes[c], as->boxes[c * per + i]);
+            check_m5_node(as->image, clusters > 1 ? 3 + c : 0, &as->boxes[c * per], per);
+         }
+         if (clusters > 1)
+            check_m5_node(as->image, 0, nodes, clusters);
       }
    }
    check(refused == (fit == WIDE), "envelope status %u", as->envelope_status);
@@ -611,7 +734,7 @@ build(struct context *ctx, struct as *as, const struct leaf *leaves,
    struct hk_m5_refit_args *refit = reserve(ctx, sizeof(*refit));
    memset(status, 0xff, 64);
    *envelope_status = UINT32_MAX;
-   assert(clusters <= 8 && count % clusters == 0 && count / clusters <= 8);
+   assert(count <= ARRAY_SIZE(as->boxes) && count % clusters == 0);
 
    const bool inner = clusters > 1;
    const uint32_t per = count / clusters;
@@ -629,6 +752,7 @@ build(struct context *ctx, struct as *as, const struct leaf *leaves,
       for (uint32_t i = 0; i < per; ++i) {
          const uint32_t index = c * per + i;
          const struct leaf *leaf = &leaves[index];
+         as->boxes[index] = leaf->box;
          job->triangle_offsets[i] = index * stride;
          boxes[1 + c].aabb = join(boxes[1 + c].aabb, leaf->box);
          if (instances) {
@@ -782,6 +906,8 @@ test_builds(struct context *ctx, enum family family)
 {
    for (uint32_t r = 0; r < ARRAY_SIZE(rows); ++r) {
       const struct row *row = &rows[r];
+      if (row->m5_only && family != M5)
+         continue;
       for (unsigned pass = 0; pass < 4; ++pass) {
          const bool reused = pass & 1, update = pass & 2;
          if (update && family == GEN1)
@@ -1114,6 +1240,7 @@ refit_m5(struct context *ctx, struct as *as, const struct m5_refit *refit,
 {
    as->bounds = boxes[0];
    for (uint32_t i = 0; i < as->leaves; ++i) {
+      as->boxes[i] = boxes[i];
       memcpy(refit->vertices[i * 3], &boxes[i].min, 12);
       memcpy(refit->vertices[i * 3 + 1], &boxes[i].max, 12);
       memcpy(refit->vertices[i * 3 + 2], &boxes[i].min, 12);
@@ -1219,6 +1346,8 @@ test_refits(struct context *ctx, enum family family)
                                      : "one of two nodes, by level";
       for (uint32_t r = 0; r < ARRAY_SIZE(rows); ++r) {
          const struct row *row = &rows[r];
+         if (row->m5_only && family != M5)
+            continue;
          ctx->used = 0;
          struct m5_refit m5 = {0};
          struct as as = family == GEN1 ? create_gen1_refit(ctx, clusters)

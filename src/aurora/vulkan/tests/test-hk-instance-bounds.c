@@ -523,9 +523,11 @@ test_instances(struct context *ctx, enum pipe pipe, bool always_active)
 }
 
 /* The Gen1 and M5 leaves bound a turned instance by the children of the root
- * node, whose boxes end at grid lines. The line above FLT_MAX is infinite. */
+ * node, whose boxes end at grid lines. On Gen1, the line above FLT_MAX is
+ * infinite. M5 nodes have finite lines only, and a child that reaches FLT_MAX
+ * ends at line 127 of steps of 2^121, which is below it. */
 static void
-test_turned_children(struct context *ctx, enum pipe pipe)
+test_turned_children(struct context *ctx, enum pipe pipe, bool finite)
 {
    const char *name = shaders[pipe].name;
    ctx->used = 0;
@@ -538,13 +540,15 @@ test_turned_children(struct context *ctx, enum pipe pipe)
    /* A fused shader writes the key of a leaf after its ID. */
    uint32_t *ids = alloc_arena(ctx, LEAVES * sizeof(struct key32_id_pair), 8, &ids_gpu);
 
-   /* Steps of 2^121 from 2^127 along x, and of 2^-10 from 0 along y and z. */
+   /* Steps of 2^121 from 2^127 along x, or from the highest origin with a finite
+    * line 127, 2^121 - 2^113. Steps of 2^-10 from 0 along y and z. */
    uint32_t(*word)[2] = (void *)blas;
    word[0][0] = 248 << 8;
-   word[1][0] = 0x7f00;
+   word[1][0] = finite ? 0x7bff : 0x7f00;
    word[4][0] = 117 << 8 | 117;
    word[7][0] = 2 << 3;
-   static const uint32_t children[2][6] = {{0, 0, 0, 1, 1, 1}, {62, 0, 5, 64, 1, 6}};
+   const uint32_t start = finite ? 63 : 0, end = finite ? 127 : 64;
+   const uint32_t children[2][6] = {{start, 0, 0, start + 2, 1, 1}, {end - 2, 0, 5, end, 1, 6}};
    for (uint32_t c = 0; c < 2; ++c) {
       const uint32_t *q = children[c];
       word[c][1] = q[0] << 25 | q[1] << 18 | q[2] << 11 | q[3] << 4 | q[4] >> 3;
@@ -565,13 +569,13 @@ test_turned_children(struct context *ctx, enum pipe pipe)
    build_leaves(ctx, pipe, 0, &geom, ir_gpu, header_gpu, ids_gpu);
 
    check(ids[0] == vk_ir_node_instance && header->active_leaf_count == 1,
-         "%s: turned children: the instance is not active", name);
+         "%s: turned children to line %u: the instance is not active", name, end);
    const float *got = (const float *)&ir[0].base.aabb;
    for (unsigned a = 0; a < 3; ++a) {
       const double lo = a == 2 ? 0 : 0.7071 * FAR, hi = a == 2 ? bounds[5] : 0.7071 * FLT_MAX;
       check(isfinite(got[a]) && isfinite(got[a + 3]) && got[a] <= lo * 1.001 &&
-            got[a + 3] >= hi, "%s: turned children: axis %u is %a..%a, not %a..%a", name, a,
-            got[a], got[a + 3], lo, hi);
+            got[a + 3] >= hi, "%s: turned children to line %u: axis %u is %a..%a, not %a..%a",
+            name, end, a, got[a], got[a + 3], lo, hi);
    }
 }
 
@@ -643,8 +647,10 @@ main(void)
          test_instances(&ctx, pipe, false);
          test_instances(&ctx, pipe, true);
       }
-      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF)
-         test_turned_children(&ctx, pipe);
+      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF) {
+         test_turned_children(&ctx, pipe, false);
+         test_turned_children(&ctx, pipe, true);
+      }
       if (is_fused(pipe) || pipe >= LEAF_PIPE_COUNT) {
          test_sort(&ctx, pipe, "near", 0, 1);
          test_sort(&ctx, pipe, "far", FAR, 0x1p120f);

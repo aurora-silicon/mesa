@@ -43,11 +43,15 @@ hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
    /* Unrolled, this would take registers, and so threads, from every leaf. */
    [[dont_unroll]] for (uint c = 0u; c < count; ++c) {
       uvec2 w = DEREF(root).word[c];
+      /* Kept from outside the loop, this would take registers as well. */
+      vec3 upper_grid =
+         mix(grid, vec3(uintBitsToFloat(LIBAGX_M5_NODE_OPEN_UPPER_STEP)),
+             equal(grid, vec3(uintBitsToFloat(LIBAGX_M5_NODE_OPEN_EXPONENT << 23))));
       /* As the encoder evaluates them, so that each box holds its child. */
       precise vec3 lo = base + vec3(LIBAGX_M5_NODE_LO_X(w.y), LIBAGX_M5_NODE_LO_Y(w.y),
                                     LIBAGX_M5_NODE_LO_Z(w.y)) * grid;
       precise vec3 hi = base + vec3(LIBAGX_M5_NODE_HI_X(w.y), LIBAGX_M5_NODE_HI_Y(w.x, w.y),
-                                    LIBAGX_M5_NODE_HI_Z(w.x)) * grid;
+                                    LIBAGX_M5_NODE_HI_Z(w.x)) * upper_grid;
       /* The grid line above a child close to FLT_MAX can be infinite. */
       hi = min(hi, uintBitsToFloat(0x7f7fffffu));
       vk_aabb child = calculate_instance_node_bounds(vk_aabb(lo, hi), otw_matrix);

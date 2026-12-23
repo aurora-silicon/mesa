@@ -14,7 +14,9 @@
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "compiler/spirv/spirv.h"
+#include <float.h>
 #include <string.h>
+#include "hk_nir_eval_test.h"
 #include "nir_builder.h"
 #include <stdio.h>
 
@@ -1997,6 +1999,93 @@ check_g18g_gfx_short_stack(void)
    free(out.binary);
    ralloc_free(b.shader);
    return true;
+}
+
+/* Software traversal (graphics stages) must find all of a box whose node ends
+ * below it: no finite grid line reaches FLT_MAX, and M5 hardware needs finite
+ * ones. Rays along z run through one bounding box, 0..1 along y and z, that is
+ * the only child of its root node. */
+static bool
+check_sw_box_bounds(bool short_stack)
+{
+   static const struct {
+      float lo, hi;
+      /* The node along x, as m5_root_keep_finite() leaves it. */
+      uint32_t base, exponent, q_lo, q_hi;
+      float x;
+      bool hit;
+   } rows[] = {
+      {0x1p127f, FLT_MAX, 0x7bff, 248, 63, 127, 0x1p127f, true},
+      {0x1p127f, FLT_MAX, 0x7bff, 248, 63, 127, 0x1.fffep127f, true},
+      {0x1p127f, FLT_MAX, 0x7bff, 248, 63, 127, FLT_MAX, true},
+      {0x1p127f, FLT_MAX, 0x7bff, 248, 63, 127, 0x1.fffffep126f, false},
+      {0, FLT_MAX, 0, 248, 0, 127, 0x1.fbp127f, true},
+      {0, FLT_MAX, 0, 248, 0, 127, 0x1.fep127f, true},
+      {0, FLT_MAX, 0, 248, 0, 127, -1, false},
+      /* Only the last line is open ended. The box is larger than its node here,
+       * to see where the node ends. */
+      {0, FLT_MAX, 0, 248, 0, 64, 0x1p127f, true},
+      {0, FLT_MAX, 0, 248, 0, 64, 0x1.1p127f, false},
+      {0, FLT_MAX, 0, 247, 0, 127, 0x1p127f, false},
+      /* A finite line 64 of steps of 2^122, though 64 steps are 2^128. */
+      {-0x1p120f, 0x1.fcfffep127f, 0xfb80, 249, 0, 64, 0x1.fbp127f, true},
+      {-0x1p120f, 0x1.fcfffep127f, 0xfb80, 249, 0, 64, 0x1.fcfffep127f, true},
+      {-0x1p120f, 0x1.fcfffep127f, 0xfb80, 249, 0, 64, 0x1.fdp127f, false},
+      {-0x1p123f, 0x1.ec0002p127f, 0xfd00, 249, 0, 64, 0, true},
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "m5_rq_sw_box_bounds");
+   nir_def *as = nir_imm_int64(&b, hk_eval_make_vaddr(0, 0));
+   nir_def *io = nir_imm_int64(&b, hk_eval_make_vaddr(1, 0));
+   nir_def *x = nir_load_global(&b, 1, 32, io, .align_mul = 8);
+   nir_def *rq = new_query(&b, "rq");
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                     nir_vec3(&b, x, nir_imm_float(&b, 0.5), nir_imm_float(&b, -1)),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 10));
+   nir_store_global(&b, nir_b2i32(&b, nir_rq_proceed(&b, 1, rq)),
+                    nir_iadd_imm(&b, io, 4), .align_mul = 4, .write_mask = 0x1);
+   nir_shader *nir = b.shader;
+   CHECK(hk_nir_lower_m5_ray_queries_ex(nir, NULL, short_stack));
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp,
+            UINT32_MAX);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   bool ok = true;
+   for (unsigned r = 0; r < ARRAY_SIZE(rows); ++r) {
+      /* The node, its header, and a bounding-box record at slot 4. Steps along y
+       * and z are 2^-6. */
+      uint32_t image[5 * 16] = {0};
+      const uint64_t child = (uint64_t)rows[r].q_lo << 57 | (uint64_t)rows[r].q_hi << 36 |
+                             64ull << 29 | 64ull << 22;
+      image[0] = 0x81u | rows[r].exponent << 8 | (uint32_t)child;
+      image[1] = child >> 32;
+      image[2] = rows[r].base;
+      image[8] = 121u << 8 | 121u;
+      image[12] = 4;
+      image[14] = 1u << 3;
+      image[0xa0 / 4] = 1;
+      const float box[6] = {rows[r].lo, 0, 0, rows[r].hi, 1, 1};
+      memcpy(&image[4 * 16 + 1], box, sizeof(box));
+
+      uint32_t data[2] = {hk_eval_f2u(rows[r].x), ~0u};
+      const struct hk_eval_ssbo buffers[] = {
+         {.data = image, .size = sizeof(image)},
+         {.binding = 1, .data = data, .size = sizeof(data)},
+      };
+      hk_eval_dispatch(nir, (uint32_t[3]){1, 1, 1}, buffers, ARRAY_SIZE(buffers), NULL, 0);
+      if (data[1] != rows[r].hit) {
+         fprintf(stderr, "sw box bounds: a ray at x %a %s %a..%a (row %u, %s stack)\n",
+                 rows[r].x, rows[r].hit ? "misses" : "hits", rows[r].lo, rows[r].hi, r,
+                 short_stack ? "short" : "full");
+         ok = false;
+      }
+   }
+   ralloc_free(nir);
+   return ok;
 }
 
 /* Verify recognition of dxil-spirv rotated do-while ray-query proceed loops:
@@ -5271,6 +5360,7 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
+             check_sw_box_bounds(false) && check_sw_box_bounds(true) &&
              check_hw_single_proceed_array(&hw, false) &&
              check_hw_single_proceed_array(&hw, true) &&
              check_hw_per_query_overlap(&hw) &&

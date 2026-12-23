@@ -84,6 +84,7 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
       }
       if (e == 255u)
          return false;
+      m5_root_keep_finite(hi[a], base[a], e);
       exponent[a] = e;
    }
    return true;
@@ -221,7 +222,8 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
             ++qhi;
             rhi = base[a] + float(qhi) * s;
          }
-         if (rlo > lo[a] || rhi < hi[a])
+         /* On its last grid, a node can end below its bounds. */
+         if (rlo > lo[a] || (rhi < hi[a] && exponent[a] != LIBAGX_M5_NODE_OPEN_EXPONENT))
             ok = false;
          lows[a] = qlo;
          highs[a] = qhi;

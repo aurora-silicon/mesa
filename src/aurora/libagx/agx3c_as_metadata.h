@@ -68,6 +68,16 @@ struct libagx_m5_as_metadata {
 #define LIBAGX_M5_NODE_HI_Y(lo, hi) ((((hi) & 15u) << 3) | ((lo) >> 29))
 #define LIBAGX_M5_NODE_HI_Z(lo)     (((lo) >> 22) & 127u)
 
+/* M5 hardware needs finite grid lines, so on an axis with this exponent the last
+ * line can stand for bounds up to FLT_MAX that end above it. See
+ * m5_root_keep_finite() in bvh/agx3c_legacy_scale.h. A shader that reads child
+ * bounds must not lose what is above: on such an axis, it takes upper lines
+ * (not lower ones) with this step, 2^121 + 2^115. 127 of those overflow, and the
+ * lines below only move up.
+ */
+#define LIBAGX_M5_NODE_OPEN_EXPONENT   248u
+#define LIBAGX_M5_NODE_OPEN_UPPER_STEP 0x7c020000u
+
 #ifndef VULKAN
 static inline GLOBAL uint64_t *
 libagx_m5_as_instance_reference(GLOBAL uint64_t *record)

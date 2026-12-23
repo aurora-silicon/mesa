@@ -78,8 +78,9 @@ step_exp(uint exponent)
    return uintBitsToFloat(exponent << 23);
 }
 
+/* The step for bounds up to `hi`, or 255 if there is none. Can lower the base. */
 uint
-root_exponent(float base, float hi)
+root_exponent(inout float base, float hi)
 {
    precise float extent = hi - base;
    if (!finite(base) || !finite(extent))
@@ -100,6 +101,8 @@ root_exponent(float base, float hi)
       if (top < hi)
          ++e;
    }
+   if (e < 255u)
+      m5_root_keep_finite(hi, base, e);
    return e;
 }
 
@@ -112,7 +115,8 @@ fit_root(vec3 lo, vec3 hi, out uvec3 fit)
    [[dont_unroll]]
    for (uint a = 0u; a < 3u; ++a) {
       float origin = origin_down(uintBitsToFloat(fit.x));
-      fit = uvec3(fit.yz, floatBitsToUint(origin) | root_exponent(origin, hi.x));
+      uint e = root_exponent(origin, hi.x);
+      fit = uvec3(fit.yz, floatBitsToUint(origin) | e);
       hi = hi.yzx;
    }
    return all(notEqual(fit & 255u, uvec3(255u)));
@@ -211,7 +215,8 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
             ++qhi;
             rhi = origin + float(qhi) * s;
          }
-         if (rlo > lo.x || rhi < hi.x)
+         /* On its last grid, a node can end below its bounds. */
+         if (rlo > lo.x || (rhi < hi.x && (fit.x & 255u) != LIBAGX_M5_NODE_OPEN_EXPONENT))
             ok = false;
          qmin = (qmin << 7) | qlo;
          qmax = (qmax << 7) | qhi;
@@ -484,7 +489,8 @@ main()
          float base = origin_down(node_lo[lane]);
          uint exponent = root_exponent(base, node_hi[lane]);
          precise float upper = base + 127.0 * step_exp(exponent);
-         if (exponent == 255u || base > node_lo[lane] || upper < node_hi[lane])
+         if (exponent == 255u || base > node_lo[lane] ||
+             (upper < node_hi[lane] && exponent != LIBAGX_M5_NODE_OPEN_EXPONENT))
             my_bad |= HK_AGX3_LEAF_RANGE;
          root_axis_fit = (floatBitsToUint(base) & 0xffff0000u) | exponent;
       }
