@@ -1005,6 +1005,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
 
    struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
 
+   /* Native1130 (run 1139): Apple's fragments for a G18 mixed-format tile
+    * neither load nor store a target whose write mask selects none of its
+    * channels -- 39 such targets in 16 of the 39 workloads; the fragment of
+    * the one whose four targets are all masked is the 512 entry and its final
+    * release alone, which is what an empty epilog emits. The tile keeps the
+    * background's value. (A packed R11G11B10F target with an alpha-only mask
+    * still reaches lower_tilebuffer with a nonzero mask and keeps its
+    * read-modify-write, as Apple's does.) */
+   const bool preserve_zero_mask =
+      key->preserve_zero_mask && !key->g18_native_mixed;
+
    unsigned rt_order[AGX_MAX_RENDER_TARGETS];
    for (unsigned rt = 0; rt < ARRAY_SIZE(rt_order); ++rt)
       rt_order[rt] = rt;
@@ -1060,12 +1071,31 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       unsigned rt = rt_order[i];
       int location = key->remap[rt];
 
+      const bool written =
+         location >= 0 && (key->link.loc_written & BITFIELD_BIT(location));
+
       /* A write-disabled attachment stores its own tile value back; blending
        * cannot express this for pure-integer formats (nir_lower_blend skips
        * them: dynamic_rendering.*.local_read.interaction_with_color_write_
-       * enable on r32_uint). */
+       * enable on r32_uint).
+       *
+       * With preserve_zero_mask it goes the way of an empty write mask below:
+       * the tile is read right before that store, behind the coverage updates
+       * and the depth/stencil write, and alpha-to-coverage still sees the
+       * shader's alpha. A colour that the shader does not write is undefined;
+       * take an opaque one. */
       if ((key->preserve_rt & BITFIELD_BIT(rt)) &&
           key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+         if (preserve_zero_mask && written) {
+            copy_colour(b, key, rt, location, false);
+            continue;
+         } else if (preserve_zero_mask) {
+            nir_store_output(b, nir_imm_vec4(b, 0, 0, 0, 1), nir_imm_int(b, 0),
+                             .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                             .src_type = nir_type_float32);
+            continue;
+         }
+
          nir_io_semantics sem = {
             .location = FRAG_RESULT_DATA0 + rt,
             .num_slots = 1,
@@ -1111,7 +1141,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       }
 
       /* Negative remaps indicate the attachment isn't written. */
-      if (location >= 0 && key->link.loc_written & BITFIELD_BIT(location)) {
+      if (written) {
          copy_colour(b, key, rt, location, false);
 
          /* If this render target uses dual source blending, also copy the dual
@@ -1224,7 +1254,8 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
           AGX_EPILOG_CLEAR_FILL_NONE) {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
-      } else if (key->blend.rt[i].colormask == 0) {
+      } else if (key->blend.rt[i].colormask == 0 ||
+                 (preserve_zero_mask && (key->preserve_rt & BITFIELD_BIT(i)))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
@@ -1484,16 +1515,6 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
                true);
 
-   /* Native1130 (run 1139): Apple's fragments for a G18 mixed-format tile
-    * neither load nor store a target whose write mask selects none of its
-    * channels -- 39 such targets in 16 of the 39 workloads; the fragment of
-    * the one whose four targets are all masked is the 512 entry and its final
-    * release alone, which is what an empty epilog emits. The tile keeps the
-    * background's value. (A packed R11G11B10F target with an alpha-only mask
-    * still reaches lower_tilebuffer with a nonzero mask and keeps its
-    * read-modify-write, as Apple's does.) */
-   const bool preserve_zero_mask =
-      key->preserve_zero_mask && !key->g18_native_mixed;
    /* A single-sample tile store already observes the kill above. Passing
     * the same dynamic mask to the store would require a per-sample MRT
     * transaction. Image spills still need their explicit predicate.
