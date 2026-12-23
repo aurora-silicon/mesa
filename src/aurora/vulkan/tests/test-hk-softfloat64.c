@@ -1736,15 +1736,70 @@ lower_uvs_index_to_preamble(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* Component c of user output n is made from a preamble word of its own. */
-#define OUTPUT_TAG_BASE 16
-#define OUTPUT_TAG(n, c) (OUTPUT_TAG_BASE + 8 * (n) + 4 * (c))
-#define OUTPUT_TAG_BIT(n, c) BITFIELD_BIT(2 * (n) + (c))
+/* Each output value of build_vertex_outputs() depends on a preamble word of its
+ * own, its tag. A value that both sides of a branch compute has two. The four
+ * inputs of that branch have tags as well. */
+enum output_tag {
+   TAG_POS = 0,
+   TAG_WORD = 3,
+   TAG_THEN = 5,
+   TAG_ELSE = 6,
+   TAG_DOUBLE = 7,
+   TAG_INPUT = 15,
+   TAG_COUNT = 19,
+};
+#define TAG_PREAMBLE_BASE 16
+#define NUM_USER_OUTPUTS 6
 
-/* A shader that writes its position and three user outputs: two words that it
- * loads before the 64-bit math, and two doubles, each a weighted sum of three
- * inputs as an evaluation shader interpolates them. The last component of the
- * position is a constant. */
+static nir_def *
+add_tag(nir_builder *b, nir_def *value, unsigned tag)
+{
+   nir_def *word =
+      nir_load_preamble(b, 1, 32, .base = TAG_PREAMBLE_BASE + 2 * tag);
+   return nir_iadd(b, value, nir_u2u64(b, word));
+}
+
+static nir_def *
+load_tagged(nir_builder *b, nir_def *addr, unsigned bit_size, unsigned tag)
+{
+   return nir_load_global(b, 1, bit_size, add_tag(b, addr, tag),
+                          .align_mul = bit_size / 8);
+}
+
+/* The BITFIELD_BIT()s of the tags of a component, with the numbers of
+ * build_vertex_outputs(). The last one of the position is a constant. */
+static unsigned
+output_tags(unsigned slot, unsigned c)
+{
+   switch (slot) {
+   case VARYING_SLOT_POS:
+      return c < 3 ? BITFIELD_BIT(TAG_POS + c) : 0;
+   case VARYING_SLOT_VAR0:
+      return BITFIELD_BIT(TAG_WORD + c);
+   case VARYING_SLOT_VAR1:
+      return BITFIELD_BIT(TAG_THEN) | BITFIELD_BIT(TAG_ELSE);
+   default:
+      return BITFIELD_BIT(TAG_DOUBLE + 2 * (slot - VARYING_SLOT_VAR2) + c / 2);
+   }
+}
+
+/* Store value as nir_lower_io() does, which splits a double at the store. */
+static void
+store_vertex_output(nir_builder *b, unsigned slot, nir_def *value)
+{
+   const bool is_pos = slot == VARYING_SLOT_POS;
+   value = nir_bitcast_vector(b, value, 32);
+   nir_store_output(b, value,
+      nir_imm_int(b, is_pos ? 0 : slot - VARYING_SLOT_VAR0),
+      .write_mask = nir_component_mask(value->num_components),
+      .src_type = is_pos ? nir_type_float32 : nir_type_uint32,
+      .io_semantics = {.location = is_pos ? slot : VARYING_SLOT_VAR0,
+                       .num_slots = is_pos ? 1 : NUM_USER_OUTPUTS});
+}
+
+/* A shader that writes its position, two words that it loads before the 64-bit
+ * math, a double that both sides of a branch compute, and two dvec4. The math
+ * reads every double but the last one again. */
 static nir_shader *
 build_vertex_outputs(mesa_shader_stage stage, bool nested_store)
 {
@@ -1752,69 +1807,69 @@ build_vertex_outputs(mesa_shader_stage stage, bool nested_store)
       stage, &agx_nir_options, "outline_vertex_outputs");
    b.shader->info.io_lowered = true;
    b.shader->info.outputs_written =
-      VARYING_BIT_POS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 3);
+      VARYING_BIT_POS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, NUM_USER_OUTPUTS);
 
    nir_def *vertex = nir_load_vertex_id(&b);
    nir_def *addr = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 8),
                             nir_u2u64(&b, nir_ishl_imm(&b, vertex, 6)));
-   nir_def *pos = nir_load_global(&b, 4, 32, addr, .align_mul = 8);
-   nir_def *user[3], *comps[2];
-   for (unsigned c = 0; c < 2; ++c) {
-      nir_def *word = nir_load_preamble(&b, 1, 64, .base = OUTPUT_TAG(0, c));
-      comps[c] = nir_load_global(&b, 1, 32, word, .align_mul = 4);
-   }
-   user[0] = nir_vec(&b, comps, 2);
+   nir_def *words[TAG_THEN];
+   for (unsigned tag = 0; tag < ARRAY_SIZE(words); ++tag)
+      words[tag] = load_tagged(&b, addr, 32, tag);
+   nir_def *in = nir_load_global(&b, 1, 64, addr, .align_mul = 8);
 
    b.fp_math_ctrl = nir_fp_exact;
-   for (unsigned i = 1; i < 3; ++i) {
-      nir_def *in = nir_load_global(&b, 3, 64,
-         nir_iadd_imm(&b, addr, 24 * i - 8), .align_mul = 8);
-      nir_def *sum = NULL;
-      for (unsigned c = 0; c < 3; ++c) {
-         nir_def *part = nir_fmul(&b, nir_channel(&b, in, c),
-                                  nir_f2f64(&b, nir_channel(&b, pos, c)));
-         sum = sum ? nir_fadd(&b, sum, part) : part;
-      }
-      nir_def *words = nir_unpack_64_2x32(&b, sum);
-      for (unsigned c = 0; c < 2; ++c) {
-         nir_def *word = nir_load_preamble(&b, 1, 32, .base = OUTPUT_TAG(i, c));
-         comps[c] = nir_iadd(&b, nir_channel(&b, words, c), word);
-      }
-      user[i] = nir_vec(&b, comps, 2);
+   nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, vertex, 1));
+   nir_def *lhs = load_tagged(&b, addr, 64, TAG_INPUT);
+   nir_def *rhs = load_tagged(&b, addr, 64, TAG_INPUT + 1);
+   nir_def *sum = add_tag(&b, nir_fadd(&b, lhs, rhs), TAG_THEN);
+   nir_push_else(&b, nif);
+   lhs = load_tagged(&b, addr, 64, TAG_INPUT + 2);
+   rhs = load_tagged(&b, addr, 64, TAG_INPUT + 3);
+   nir_def *product = add_tag(&b, nir_fmul(&b, lhs, rhs), TAG_ELSE);
+   nir_pop_if(&b, nif);
+   nir_def *branch = nir_if_phi(&b, sum, product);
+
+   nir_def *doubles[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(doubles); ++i) {
+      nir_def *prev = i ? doubles[i - 1] : branch;
+      doubles[i] = add_tag(&b, nir_fadd(&b, prev, nir_fmul(&b, prev, in)),
+                           TAG_DOUBLE + i);
    }
 
-   nir_store_output(&b,
-      nir_vec4(&b, nir_channel(&b, pos, 0), nir_channel(&b, pos, 1),
-               nir_channel(&b, pos, 2), nir_imm_float(&b, 1.0f)),
-      nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
-      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-   for (unsigned i = 0; i < 3; ++i) {
-      nir_if *nif = NULL;
-      if (nested_store && i == 2)
+   store_vertex_output(&b, VARYING_SLOT_POS,
+      nir_vec4(&b, words[TAG_POS], words[TAG_POS + 1], words[TAG_POS + 2],
+               nir_imm_float(&b, 1.0f)));
+   store_vertex_output(&b, VARYING_SLOT_VAR0, nir_vec(&b, &words[TAG_WORD], 2));
+   store_vertex_output(&b, VARYING_SLOT_VAR1, branch);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *pair = nir_vec(&b, &doubles[2 * i], 2);
+      nif = NULL;
+      if (nested_store && i == 3)
          nif = nir_push_if(&b, nir_ieq_imm(&b, vertex, 0));
-      nir_store_output(&b, user[i], nir_imm_int(&b, i), .write_mask = 0x3,
-         .src_type = nir_type_uint32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 3});
+      store_vertex_output(&b, VARYING_SLOT_VAR2 + i, pair);
       if (nif)
          nir_pop_if(&b, nif);
    }
    return b.shader;
 }
 
+/* The tags that src is made from, up to the next phi. */
 static bool
-gather_src_tag(nir_src *src, void *data)
+gather_src_tags(nir_src *src, void *data)
 {
    unsigned *tags = data;
    nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->type == nir_instr_type_phi)
+      return true;
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_preamble) {
-         const int offset = nir_intrinsic_base(intr) - OUTPUT_TAG_BASE;
+         const int offset = nir_intrinsic_base(intr) - TAG_PREAMBLE_BASE;
          if (offset >= 0)
-            *tags |= BITFIELD_BIT(offset / 4);
+            *tags |= BITFIELD_BIT(offset / 2);
       }
    }
-   return true;
+   return nir_foreach_src(instr, gather_src_tags, tags);
 }
 
 static void
@@ -1823,7 +1878,7 @@ gather_tags(nir_scalar s, unsigned *tags)
    s = nir_scalar_chase_movs(s);
    nir_instr *instr = nir_def_instr(s.def);
    if (instr->type != nir_instr_type_phi) {
-      nir_foreach_src(instr, gather_src_tag, tags);
+      nir_foreach_src(instr, gather_src_tags, tags);
       return;
    }
    if (instr->pass_flags & BITFIELD_BIT(s.comp))
@@ -1833,9 +1888,9 @@ gather_tags(nir_scalar s, unsigned *tags)
       gather_tags(nir_get_scalar(src->src.ssa, s.comp), tags);
 }
 
-/* The OUTPUT_TAG_BIT()s of the values that s can have. Look through the phis
- * that take a value out of the loop, but not into the 64-bit math, which all
- * the values share. */
+/* The tags of the values that s can have. Look through the phis that take a
+ * value out of the loop, but not into the 64-bit math, which all the values
+ * share. */
 static unsigned
 value_tags(nir_shader *nir, nir_scalar s)
 {
@@ -1862,20 +1917,53 @@ check_output_values(nir_shader *nir)
          const unsigned slot = nir_intrinsic_io_semantics(intr).location +
                                nir_src_as_uint(intr->src[1]);
          const bool is_pos = slot == VARYING_SLOT_POS;
-         const unsigned n = is_pos ? 3 : slot - VARYING_SLOT_VAR0;
-         CHECK(is_pos || n < 3);
+         const unsigned n =
+            is_pos ? NUM_USER_OUTPUTS : slot - VARYING_SLOT_VAR0;
+         CHECK(is_pos || n < NUM_USER_OUTPUTS);
          for (unsigned i = 0; i < intr->num_components; ++i) {
             const unsigned c = nir_intrinsic_component(intr) + i;
             nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, i);
             CHECK(!(seen & BITFIELD_BIT(4 * n + c)));
             seen |= BITFIELD_BIT(4 * n + c);
-            CHECK(value_tags(nir, s) == (is_pos ? 0 : OUTPUT_TAG_BIT(n, c)));
             CHECK(!is_pos || c != 3 ||
                   (nir_scalar_is_const(s) && nir_scalar_as_float(s) == 1.0));
+            if (nir_scalar_is_alu(s)) {
+               const nir_op op = nir_scalar_alu_op(s);
+               CHECK(op == (c & 1 ? nir_op_unpack_64_2x32_split_y
+                                  : nir_op_unpack_64_2x32_split_x) ||
+                     (op == nir_op_unpack_64_2x32 && s.comp == (c & 1)));
+               s = nir_scalar_chase_alu_src(s, 0);
+            }
+            CHECK(value_tags(nir, s) == output_tags(slot, c));
          }
       }
    }
-   CHECK(seen == 0xf333);
+   CHECK(seen == 0xfffff33);
+}
+
+/* A register of the loop is a phi of its first block. Each output value has to
+ * be in one word of them, or in two if it is a double: not a second time for
+ * the halves that are stored, nor for the place where main stored it. */
+static void
+check_held_outputs(nir_shader *nir, nir_loop *loop)
+{
+   unsigned held[TAG_COUNT] = {0};
+   nir_foreach_phi(phi, nir_loop_first_block(loop)) {
+      for (unsigned c = 0; c < phi->def.num_components; ++c) {
+         const unsigned tags = value_tags(nir, nir_get_scalar(&phi->def, c));
+         /* The two operands of the 64-bit math are such phis too. Each has the
+          * tag of an input from both sides of the branch, whatever else it
+          * can be, so it never counts as an output. */
+         if (util_is_power_of_two_nonzero(tags) ||
+             tags == output_tags(VARYING_SLOT_VAR1, 0))
+            held[ffs(tags) - 1] += phi->def.bit_size / 32;
+      }
+   }
+   for (unsigned tag = 0; tag < TAG_COUNT; ++tag) {
+      const bool is_double = tag == TAG_THEN ||
+                             (tag >= TAG_DOUBLE && tag < TAG_INPUT);
+      CHECK(held[tag] == (tag < TAG_THEN ? 1 : is_double ? 2 : 0));
+   }
 }
 
 /* Compile what test_outline_vertex_outputs() lowered as hk_lower_hw_vs() does,
@@ -1885,7 +1973,7 @@ static void
 compile_vertex_outputs(const nir_shader *lowered, enum agx_chip chip,
                        bool linked, bool user_outputs)
 {
-   struct agx_shader_key key = {0};
+   struct agx_shader_key key = {.has_scratch = true, .max_scratch_B = 8192};
    agx_device_key_set_target(&key.dev, chip);
    nir_shader *nir = nir_shader_clone(NULL, lowered);
 
@@ -1921,8 +2009,7 @@ compile_vertex_outputs(const nir_shader *lowered, enum agx_chip chip,
 
 /* The outliner moves main into its loop, but the outputs have to stay behind
  * it: chips with the AGX3B encoding refuse a vertex program that writes them
- * anywhere else (mesa#3829). The loop holds a value that main has before the
- * math once, not a second time for the old place of the store. */
+ * anywhere else (mesa#3829). */
 static void
 test_outline_vertex_outputs(const nir_shader *lib, enum agx_chip chip,
                             mesa_shader_stage stage)
@@ -1943,15 +2030,7 @@ test_outline_vertex_outputs(const nir_shader *lib, enum agx_chip chip,
             count_output_stores(block) == 0);
    }
    check_output_values(nir);
-
-   unsigned held = 0;
-   nir_foreach_phi(phi, nir_loop_first_block(loop)) {
-      for (unsigned c = 0; c < phi->def.num_components; ++c) {
-         held += (value_tags(nir, nir_get_scalar(&phi->def, c)) &
-                  (OUTPUT_TAG_BIT(0, 0) | OUTPUT_TAG_BIT(0, 1))) != 0;
-      }
-   }
-   CHECK(held == 2);
+   check_held_outputs(nir, loop);
 
    /* Both stages are the same vertex program from here on. */
    if (stage == MESA_SHADER_TESS_EVAL) {
