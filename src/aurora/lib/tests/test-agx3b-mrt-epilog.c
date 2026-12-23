@@ -1319,8 +1319,10 @@ each_sample_apart(nir_shader *s, nir_intrinsic_op op, unsigned src,
 
 enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
 
-enum kept_kind { NO_OUTPUT, MASK_NONE };
-static const char *const kept_kinds[] = {"no colour output", "write mask 0"};
+enum kept_kind { NO_OUTPUT, MASK_NONE, A2C_MASK_NONE, A2C_BLEND };
+static const char *const kept_kinds[] = {
+   "no colour output", "write mask 0", "alpha to coverage, write mask 0",
+   "alpha to coverage, blend"};
 
 static bool
 test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
@@ -1328,6 +1330,7 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
                  const enum pipe_format formats[2])
 {
    const bool m5 = agx_chip_g17_m5(chip);
+   const bool a2c = kind == A2C_MASK_NONE || kind == A2C_BLEND;
    const unsigned wanted =
       BITFIELD_MASK(samples) & (late == LATE_API ? 0x5 : 0xf);
    const unsigned targets = formats[1] == PIPE_FORMAT_NONE ? 1 : 2;
@@ -1338,13 +1341,15 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
    for (unsigned rt = 0; rt < targets; ++rt) {
       key.remap[rt] = rt;
       key.rt_formats[rt] = formats[rt];
-      key.blend.rt[rt].mode = blend_mode(false);
+      key.blend.rt[rt].mode = blend_mode(kind == A2C_BLEND);
+      key.blend.rt[rt].colormask = kind == A2C_BLEND ? 0xf : 0;
       if (kind != NO_OUTPUT) {
          key.link.loc_written |= BITFIELD_BIT(rt);
          key.link.size_32 |= BITFIELD_BIT(rt);
          key.link.colour_comps |= 0xfu << (4 * rt);
       }
    }
+   key.blend.alpha_to_coverage = a2c;
    key.defer_api_sample_mask = late == LATE_API;
    key.api_sample_mask = wanted;
    key.link.sample_mask_after_force_early = late == LATE_SHADER;
@@ -1428,7 +1433,9 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
     * (agx_nir_hoist_g17p_zs_writes()). */
    const bool depth_in_turn = !m5 && zs == 1 && late == LATE_SHADER;
    const bool order_right = updates_first && (zs_first || depth_in_turn);
-   const unsigned want_updates = late != LATE_NONE && !zs;
+   /* Depth/stencil writes carry a late mask, and on M5 alpha-to-coverage too. */
+   const unsigned want_updates =
+      zs ? a2c && !m5 : a2c || late != LATE_NONE;
    if (apart && compiled && zs_right && order_right && updates == want_updates)
       return true;
 
@@ -1450,9 +1457,10 @@ test_kept_epilog(enum agx_chip chip, unsigned samples, enum kept_kind kind,
 
 /* A covered draw that leaves a multisampled colour alone puts it back in the
  * tile. The samples of a pixel differ wherever an edge was drawn, and a tile
- * load returns one value, so each sample needs a load and a store of its own.
- * Beside them each sample's depth or stencil is written once, and a late sample
- * mask updates the coverage once if no depth or stencil write carries it. */
+ * load returns one value, so each sample needs a load and a store of its own. So
+ * does a blend, with alpha-to-coverage too. Beside them each sample's depth or
+ * stencil is written once, and alpha-to-coverage and a late sample mask update
+ * the coverage once, if no depth or stencil write carries them. */
 static bool
 test_kept_samples(void)
 {

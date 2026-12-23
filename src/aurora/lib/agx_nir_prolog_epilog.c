@@ -1593,6 +1593,10 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          preserve_only = reads_tile &&
                          !b->shader->info.fs.uses_sample_shading &&
                          !key->native_epilog;
+         /* Alpha-to-coverage updates the coverage once for the pixel, ahead
+          * of the samples: not every caller joins an update for each. */
+         preserve_only |= key->blend.alpha_to_coverage && !key->native_spills &&
+                          !key->native_epilog;
          b->shader->info.fs.uses_sample_shading |= reads_tile;
       }
       if (key->m5_coverage)
@@ -2356,17 +2360,11 @@ agx_nir_fs_epilog_g17p_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
       } while (opt_progress);
       NIR_PASS(_, b->shader, agx_nir_hoist_g17p_zs_writes);
    } else {
-      /* G17P's tile operations carry the live coverage register. With
-       * alpha-to-coverage, Apple's 2x/4x blended fragments therefore issue
-       * one masked tile load/store pair rather than cloning the blend once
-       * per sample. Keep the ordinary per-sample lowering for every other
-       * pixel-shaded epilog, and for spilled targets: their memory stores
-       * address each sample by its ID, which only the sample loop provides. */
-      struct agx_fs_epilog_key pixel = *key;
-      pixel.defer_monolithic_msaa = key->blend.alpha_to_coverage &&
-                                    key->nr_samples > 1 && !key->native_spills &&
-                                    !key->link.already_ran_zs;
-      agx_nir_fs_epilog_native(b, &pixel, res);
+      /* A tile load returns one value however many samples its mask names, so
+       * an epilog that reads the tile, to blend or to put a colour back, goes
+       * sample by sample, with alpha-to-coverage too. One that only stores
+       * stays one masked store for the pixel. */
+      agx_nir_fs_epilog_native(b, key, res);
    }
 
    NIR_PASS(_, b->shader, agx_nir_lower_g17p_tile_samples, key->nr_samples);
