@@ -8,6 +8,7 @@
  * these tiles after a split. Each pass is recorded without and with the
  * kernel's feature. */
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,11 +114,13 @@ static int (*real_submit)(struct agx_device *, struct drm_asahi_submit *,
 static struct drm_asahi_cmd_render renders[8];
 static unsigned num_renders;
 
+/* The simulated kernels don't have the feature, and that of the M3 Pro refuses
+ * the flag. So take it out after looking at it. */
 static int
 capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                struct agx_submit_virt *virt)
 {
-   const uint8_t *data = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   uint8_t *data = (uint8_t *)(uintptr_t)submit->cmdbuf;
    struct drm_asahi_cmd_header h;
    for (size_t i = 0; i + sizeof(h) <= submit->cmdbuf_size;
         i += sizeof(h) + h.size) {
@@ -128,8 +131,13 @@ capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          continue;
       CHECK(num_renders < ARRAY_SIZE(renders));
       struct drm_asahi_cmd_render *r = &renders[num_renders++];
+      uint8_t *render = data + i + sizeof(h);
       memset(r, 0, sizeof(*r));
-      memcpy(r, data + i + sizeof(h), MIN2(h.size, sizeof(*r)));
+      memcpy(r, render, MIN2(h.size, sizeof(*r)));
+
+      const uint32_t flags = r->flags & ~DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+      memcpy(render + offsetof(struct drm_asahi_cmd_render, flags), &flags,
+             sizeof(flags));
    }
    return real_submit(dev, submit, virt);
 }
@@ -392,6 +400,7 @@ main(void)
                .fill_front = PIPE_POLYGON_MODE_FILL,
                .fill_back = PIPE_POLYGON_MODE_FILL,
                .cull_face = PIPE_FACE_NONE,
+               .multisample = true,
                .depth_clip_near = true,
                .depth_clip_far = true,
             });
