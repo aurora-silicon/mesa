@@ -1485,7 +1485,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=vk_pipeline_shader_stage_to_nir',
-      '-Wl,--wrap=hk_compile_shader', '-Wl,--wrap=hk_api_shader_destroy'],
+      '-Wl,--wrap=hk_compile_shader', '-Wl,--wrap=hk_api_shader_destroy',
+      '-Wl,--wrap=nir_inline_functions'],
     gnu_symbol_visibility : 'hidden'), suite : ['asahi'], timeout : 120)
   test('hk_rt_specialize', executable('hk_rt_specialize_test',
     files('tests/test-hk-rt-specialize.c'),
