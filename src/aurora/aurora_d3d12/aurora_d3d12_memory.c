@@ -909,12 +909,16 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
        (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
         init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
                                     is_barrier_layout)));
+   bool initial_is_common =
+      rdesc && !is_barrier_layout &&
+      (uint32_t)rdesc->InitialResourceState == (uint32_t)D3D12DDI_RESOURCE_STATE_COMMON;
    bool upload_shaped =
       cpu_mappable && !want_shared && !want_primary && !gpu_writable_tex &&
       hdesc &&
       hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
       (!rdesc ||
        (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+        !initial_is_common &&
         !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
                                  is_barrier_layout)));
    struct hk_device *hk_dev =
@@ -1931,9 +1935,14 @@ create_heap_and_resource_common(
                     is_barrier_layout))) {
                aurora_d3d12_heap_promote_cpu_write(res_heap);
             }
-            if (res_heap->use_write_watch &&
+            bool placed_is_common =
+               !is_barrier_layout &&
+               (uint32_t)pCreateResource->InitialResourceState ==
+                  (uint32_t)D3D12DDI_RESOURCE_STATE_COMMON;
+            if ((res_heap->use_write_watch ||
+                 (res_heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK)) &&
                 (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
-                 placed_gpu_writable_tex ||
+                 placed_gpu_writable_tex || placed_is_common ||
                  init_state_is_gpu_write(
                     (uint32_t)pCreateResource->InitialResourceState,
                     is_barrier_layout))) {
@@ -2648,10 +2657,59 @@ aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap)
    ReleaseSRWLockExclusive(&heap->map_lock);
 }
 
+static void
+aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
+                                          struct aurora_d3d12_heap *heap)
+{
+   if (!dev || !heap || !heap->ww_demoted ||
+       !(heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) ||
+       !heap->km_alloc || !dev->kt_callbacks.pfnInvalidateCacheCb ||
+       heap->size == 0)
+      return;
+   uint64_t off = 0;
+   while (off < heap->size) {
+      uint64_t rem = heap->size - off;
+      SIZE_T chunk = (rem > (uint64_t)SIZE_MAX) ? SIZE_MAX : (SIZE_T)rem;
+      D3DDDICB_INVALIDATECACHE ic;
+      memset(&ic, 0, sizeof(ic));
+      ic.hAllocation = heap->km_alloc;
+      ic.Offset = (SIZE_T)off;
+      ic.Length = chunk;
+      HRESULT hr = dev->kt_callbacks.pfnInvalidateCacheCb(dev->rt_device.handle, &ic);
+      if (FAILED(hr)) {
+         aurora_d3d12_log("InvalidateCacheCb failed hr=0x%08x alloc=0x%x off=%llu len=%llu",
+                          (unsigned)hr, (unsigned)heap->km_alloc,
+                          (unsigned long long)off, (unsigned long long)chunk);
+         break;
+      }
+      off += chunk;
+   }
+}
+
+static void
+aurora_d3d12_resync_demoted_ww_locked(struct aurora_d3d12_device *dev,
+                                      struct aurora_d3d12_heap *heap)
+{
+   if (!dev || !heap || !heap->ww_demoted || !heap->ww_ptr ||
+       heap->cpu_ptr != heap->ww_ptr || !heap->wc_ptr || heap->size == 0 ||
+       (uint64_t)(SIZE_T)heap->size != heap->size)
+      return;
+   if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
+      aurora_d3d12_cpu_dsb();
+   aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+   aurora_d3d12_cpu_dsb();
+   memcpy(heap->ww_ptr, heap->wc_ptr, (size_t)heap->size);
+   ResetWriteWatch(heap->ww_ptr, (SIZE_T)heap->size);
+}
+
 void
 aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
 {
-   if (!heap || !__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE))
+   if (!heap)
+      return;
+   bool wb = (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) != 0;
+   if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE) &&
+       (!wb || __atomic_load_n(&heap->ww_demoted, __ATOMIC_ACQUIRE)))
       return;
    struct aurora_d3d12_device *dev = heap->dev;
    if (!dev)
@@ -2660,7 +2718,7 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->use_write_watch) {
       __atomic_store_n(&heap->use_write_watch, false, __ATOMIC_RELEASE);
-      heap->ww_demoted = true;
+      __atomic_store_n(&heap->ww_demoted, true, __ATOMIC_RELEASE);
       heap->track_external_map = true;
       if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
          /* Flush currently dirty 4 KiB pages into wc_ptr and keep heap in
@@ -2675,6 +2733,16 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
          heap->ww_ptr = NULL;
       }
+      if (heap->agx_bo && heap->agx_bo->dev) {
+         agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev, heap->agx_bo,
+                                              true);
+      }
+   } else if (wb && !heap->ww_demoted) {
+      /* Cached upload heap that already fell back to direct mapping (e.g.
+       * VirtualAlloc exhaustion) before first GPU write: mark ww_demoted so
+       * MapHeap invalidates CPU caches before reading GPU writes. */
+      __atomic_store_n(&heap->ww_demoted, true, __ATOMIC_RELEASE);
+      heap->track_external_map = true;
       if (heap->agx_bo && heap->agx_bo->dev) {
          agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev, heap->agx_bo,
                                               true);
@@ -2701,6 +2769,30 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
    /* Fast path: already mapped. */
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->cpu_ptr) {
+      if (heap->cpu_ptr == heap->ww_ptr && heap->ww_demoted) {
+         /* Preserve ww_lock -> map_lock ordering while pulling GPU writes
+          * back into a still-live write-watch mirror. */
+         ReleaseSRWLockExclusive(&heap->map_lock);
+         AcquireSRWLockExclusive(&dev->ww_lock);
+         AcquireSRWLockExclusive(&heap->map_lock);
+         if (heap->cpu_ptr) {
+            if (heap->cpu_ptr == heap->ww_ptr)
+               aurora_d3d12_resync_demoted_ww_locked(dev, heap);
+            else
+               aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+            heap->map_count++;
+            if (ppData)
+               *ppData = heap->cpu_ptr;
+            ReleaseSRWLockExclusive(&heap->map_lock);
+            ReleaseSRWLockExclusive(&dev->ww_lock);
+            return S_OK;
+         }
+         ReleaseSRWLockExclusive(&heap->map_lock);
+         ReleaseSRWLockExclusive(&dev->ww_lock);
+         goto direct_map;
+      }
+      if (heap->cpu_ptr != heap->ww_ptr)
+         aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
       heap->map_count++;
       if (ppData)
          *ppData = heap->cpu_ptr;
@@ -2714,6 +2806,10 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
       AcquireSRWLockExclusive(&dev->ww_lock);
       AcquireSRWLockExclusive(&heap->map_lock);
       if (heap->cpu_ptr) {
+         if (heap->cpu_ptr == heap->ww_ptr)
+            aurora_d3d12_resync_demoted_ww_locked(dev, heap);
+         else
+            aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
          heap->map_count++;
          if (ppData)
             *ppData = heap->cpu_ptr;
@@ -2794,11 +2890,34 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
 direct_map:
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->cpu_ptr) {
-      heap->map_count++;
-      if (ppData)
-         *ppData = heap->cpu_ptr;
-      ReleaseSRWLockExclusive(&heap->map_lock);
-      return S_OK;
+      if (heap->cpu_ptr == heap->ww_ptr && heap->ww_demoted) {
+         ReleaseSRWLockExclusive(&heap->map_lock);
+         AcquireSRWLockExclusive(&dev->ww_lock);
+         AcquireSRWLockExclusive(&heap->map_lock);
+         if (heap->cpu_ptr) {
+            if (heap->cpu_ptr == heap->ww_ptr)
+               aurora_d3d12_resync_demoted_ww_locked(dev, heap);
+            else
+               aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+            heap->map_count++;
+            if (ppData)
+               *ppData = heap->cpu_ptr;
+            ReleaseSRWLockExclusive(&heap->map_lock);
+            ReleaseSRWLockExclusive(&dev->ww_lock);
+            return S_OK;
+         }
+         ReleaseSRWLockExclusive(&heap->map_lock);
+         ReleaseSRWLockExclusive(&dev->ww_lock);
+         goto direct_map;
+      } else {
+         if (heap->cpu_ptr != heap->ww_ptr)
+            aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+         heap->map_count++;
+         if (ppData)
+            *ppData = heap->cpu_ptr;
+         ReleaseSRWLockExclusive(&heap->map_lock);
+         return S_OK;
+      }
    }
 
    /* If HK is running standalone (diagnostic fallback), map via VkDeviceMemory */
@@ -2807,6 +2926,7 @@ direct_map:
       VkResult vr = dev->vkt->MapMemory(dev->vk_device, heap->vk_mem, 0,
                                         heap->size, 0, &ptr);
       if (vr == VK_SUCCESS && ptr) {
+         aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
          heap->cpu_ptr = ptr;
          heap->cpu_via_vk = true;
          heap->map_count = 1;
@@ -2823,6 +2943,7 @@ direct_map:
       l2.hAllocation = heap->km_alloc;
       HRESULT hr = dev->kt_callbacks.pfnLock2Cb(dev->rt_device.handle, &l2);
       if (SUCCEEDED(hr) && l2.pData) {
+         aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
          heap->cpu_ptr = l2.pData;
          heap->cpu_via_vk = false;
          heap->map_count = 1;
@@ -2844,6 +2965,7 @@ direct_map:
       void *ptr = NULL;
       if (dev->vkt->MapMemory(dev->vk_device, heap->vk_mem, 0, heap->size, 0, &ptr) == VK_SUCCESS &&
           ptr) {
+         aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
          heap->cpu_ptr = ptr;
          heap->cpu_via_vk = true;
          heap->map_count = 1;
