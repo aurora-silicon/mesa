@@ -111,7 +111,7 @@ build_fs(enum shader shader)
    nir_def *color = nir_imm_vec4(&b, 0.25, 0.5, 0.75, 0.5);
    if (shader == DISCARD_SAMPLES) {
       nir_def *odd = nir_iand_imm(&b, nir_load_sample_id(&b), 1);
-      nir_terminate_if(&b, nir_ine_imm(&b, odd, 0));
+      nir_demote_if(&b, nir_ine_imm(&b, odd, 0));
    } else if (shader == READ_TARGET) {
       nir_def *target =
          nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,
