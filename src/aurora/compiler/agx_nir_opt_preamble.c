@@ -315,6 +315,9 @@ struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
    bool traces_rays;
+   /* Divides the weight for each branch inside the innermost loop. Below 1
+    * it raises the weight: 0.25 makes such a value four times as important.
+    */
    float loop_branch_cost;
 };
 

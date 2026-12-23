@@ -4369,8 +4369,11 @@ TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
 {
    enum Case { Direct, HalfOverlap, Shared, WrongPixel, Missing, ExtraUse,
                NoConvert, DifferentScale };
-   for (unsigned trial = Direct; trial <= DifferentScale; ++trial) {
+   /* The threshold goes into whichever of its three inputs is stored last. */
+   for (unsigned run = 0; run < 3 * (DifferentScale + 1); ++run) {
+      unsigned trial = run / 3, last = run % 3;
       SCOPED_TRACE(trial);
+      SCOPED_TRACE(last);
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "pixel_transform");
       nir_function *p = nir_function_create(b.shader, "preamble");
@@ -4379,9 +4382,12 @@ TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
       nir_function_impl *impl = nir_function_impl_create(p);
       nir_builder pb = nir_builder_at(nir_before_impl(impl));
       nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 4);
-      nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 8);
-      nir_store_preamble(&pb, nir_imm_float(&pb, 7), .base = 10);
-      nir_store_preamble(&pb, nir_imm_float(&pb, 9), .base = 12);
+      nir_def *inputs[] = {nir_imm_int(&pb, 2), nir_imm_float(&pb, 7),
+                           nir_imm_float(&pb, 9)};
+      for (unsigned i = 1; i <= 3; ++i) {
+         unsigned k = (last + i) % 3;
+         nir_store_preamble(&pb, inputs[k], .base = (int)(8 + 2 * k));
+      }
       if (trial != Missing)
          nir_store_preamble(&pb, nir_imm_vec2(&pb, 5, 4), .base = 16);
       nir_store_preamble(&pb, nir_imm_float16(&pb, 1), .base = 20);
@@ -4433,6 +4439,41 @@ TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
          EXPECT_EQ(s->op, trial == Direct ? nir_op_fmul : nir_op_bcsel);
       }
       nir_validate_shader(b.shader, "affine pixel map");
+
+      if (trial == Direct) {
+         /* Follow each load to the one value stored in its slot. */
+         nir_opt_constant_folding(b.shader);
+         auto stored = [&](nir_alu_src src) {
+            nir_intrinsic_instr *load = nir_src_as_intrinsic(src.src);
+            float value = NAN;
+            unsigned stores = 0;
+            nir_foreach_instr(I, nir_start_block(impl)) {
+               if (!load || I->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(I);
+               if (store->intrinsic == nir_intrinsic_store_preamble &&
+                   nir_intrinsic_base(store) == nir_intrinsic_base(load) &&
+                   nir_src_is_const(store->src[0])) {
+                  value = nir_src_as_float(store->src[0]);
+                  ++stores;
+               }
+            }
+            return stores == 1 ? value : NAN;
+         };
+         nir_alu_instr *pick = nir_src_as_alu(source->src[0].src);
+         ASSERT_NE(pick, nullptr);
+         nir_alu_instr *cmp = nir_src_as_alu(pick->src[0].src);
+         ASSERT_NE(cmp, nullptr);
+         EXPECT_EQ(stored(cmp->src[1]), 7.0f);
+         EXPECT_EQ(stored(source->src[1]), 2.0f);
+         for (auto *o : output) {
+            auto s = nir_src_as_alu(nir_def_as_alu(o)->src[0].src);
+            auto sum = nir_src_as_alu(s->src[0].src);
+            ASSERT_NE(sum, nullptr);
+            EXPECT_EQ(stored(sum->src[0]), 5.0f);
+            EXPECT_EQ(stored(s->src[1]), 0.5f);
+         }
+      }
       ralloc_free(b.shader);
    }
 }
