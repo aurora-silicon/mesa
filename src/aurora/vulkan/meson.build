@@ -1247,7 +1247,8 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp'])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
@@ -3018,6 +3019,29 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_null_fs_stats_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_empty' : ['-S', 'frag', '-DFRAG_EMPTY=1'],
+  }
+    hk_vulkan_null_fs_stats_spv += custom_target(
+      'hk_vulkan_null_fs_stats_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_null_fs_stats.glsl',
+      output : 'hk_vulkan_null_fs_stats_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_null_fs_stats = executable(
+    'hk-vulkan-null-fs-stats',
+    files('tests/hk_vulkan_null_fs_stats.c'),
+    hk_vulkan_null_fs_stats_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_aoa_spv = []
   foreach name, args : {
     'comp_const' : ['-S', 'comp', '-DCOMP_CONST=1'],
@@ -3054,6 +3078,8 @@ if with_tests
     'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1', '-DCAPTURE=1'],
     'vert_texture_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1',
                               '-DTEXTURE=1', '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
     'geom_folded' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3'],
     'geom_kept' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=4'],
     'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3', '-DQUERY=1'],
@@ -3142,6 +3168,79 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_msaa_mixed_spill_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+    'comp_read' : ['-S', 'comp', '-DCOMP_READ=1'],
+  }
+    hk_vulkan_msaa_mixed_spill_spv += custom_target(
+      'hk_vulkan_msaa_mixed_spill_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_msaa_mixed_spill.glsl',
+      output : 'hk_vulkan_msaa_mixed_spill_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_msaa_mixed_spill = executable(
+    'hk-vulkan-msaa-mixed-spill',
+    files('tests/hk_vulkan_msaa_mixed_spill.c'),
+    hk_vulkan_msaa_mixed_spill_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_pass_merge_barrier_layout_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write2' : ['-S', 'frag', '-DFRAG_WRITE2=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_sample' : ['-S', 'frag', '-DFRAG_SAMPLE=1'],
+  }
+    hk_vulkan_pass_merge_barrier_layout_spv += custom_target(
+      'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_barrier_layout.glsl',
+      output : 'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_barrier_layout = executable(
+    'hk-vulkan-pass-merge-barrier-layout',
+    files('tests/hk_vulkan_pass_merge_barrier_layout.c'),
+    hk_vulkan_pass_merge_barrier_layout_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_gpl_dup_zs_input_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_depth' : ['-S', 'frag', '-DFRAG_DEPTH=1'],
+    'frag_stencil' : ['-S', 'frag', '-DFRAG_STENCIL=1'],
+  }
+    hk_vulkan_gpl_dup_zs_input_spv += custom_target(
+      'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gpl_dup_zs_input.glsl',
+      output : 'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gpl_dup_zs_input = executable(
+    'hk-vulkan-gpl-dup-zs-input',
+    files('tests/hk_vulkan_gpl_dup_zs_input.c'),
+    hk_vulkan_gpl_dup_zs_input_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),
@@ -3191,6 +3290,15 @@ if with_tests
   hk_vulkan_heap_overflow = executable(
     'hk-vulkan-heap-overflow',
     files('tests/hk_vulkan_heap_overflow.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_hardware_split = executable(
+    'hk-vulkan-hardware-split',
+    files('tests/hk_vulkan_hardware_split.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
