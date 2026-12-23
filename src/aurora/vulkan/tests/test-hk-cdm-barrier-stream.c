@@ -6931,6 +6931,84 @@ test_agx3_deferred_att_flush_across_query_reset(void)
    assert(failures == 0);
 }
 
+/* A launch may end in a plain strong flush of its own on G16G and G17P
+ * (hk_cdm_note_g17p_inline_strong_tail()), as in vkCmdResolveImage2(). A
+ * barrier behind it has nothing to defer while memory has one address, but
+ * that flush must be a patch site then. */
+static void
+test_agx3_deferred_barrier_behind_strong_tail(void)
+{
+   struct hk_image image = {0};
+   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image.vk.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageMemoryBarrier2 to_shader = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&image),
+   };
+   const VkDependencyInfo to_shader_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &to_shader,
+   };
+   static const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P};
+   unsigned failures = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, chips[c], c ? 17 : 16, 1, 0);
+         const uint32_t flush = memory_flush_record(&f);
+         f.dev.host_alias.flush_word = flush;
+
+         if (pass) {
+            f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+            record_app_launch(&f, true);
+         } else {
+            record_copy(&f, false, false);
+         }
+         uint32_t *tail = (uint32_t *)f.cs.current - 1;
+         uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+         assert(hk_cdm_pack_visibility_flush(&f.dev, false, packed));
+         memcpy(tail, packed, sizeof(packed));
+         hk_cdm_note_g17p_inline_strong_tail(&f.cmd, &f.cs);
+
+         if (pass) {
+            record_memory_barrier(
+               &f, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+         } else {
+            hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                                   &to_shader_dep);
+         }
+         record_app_launch(&f, true);
+         assert(f.cs.stats.flushes == 0);
+         assert(count_records(&f, flush) == 0);
+
+         const uint32_t recorded = *tail;
+         if (!memory_flushed_between(&f, tail, (uint32_t *)f.cs.current - 2)) {
+            fprintf(stderr,
+                    "%s: %s: 0x%08x behind the strong tail, want 0x%08x\n",
+                    agx_chip_name(chips[c]),
+                    pass ? "attachment barrier" : "resolve-to-shader barrier",
+                    recorded, flush);
+            failures++;
+         }
+         alias_copy_fixture_fini(&f);
+      }
+   }
+   assert(failures == 0);
+}
+
 int
 main(void)
 {
@@ -6973,6 +7051,7 @@ main(void)
    test_agx3_one_address_copy_barrier_scope();
    test_agx3_deferred_xfer_flush_across_query_reset();
    test_agx3_deferred_att_flush_across_query_reset();
+   test_agx3_deferred_barrier_behind_strong_tail();
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
