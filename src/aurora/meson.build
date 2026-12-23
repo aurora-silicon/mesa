@@ -387,6 +387,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A draw that samples what its pass cleared, in a feedback loop and after a
+  # barrier, gets the clear.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-feedback-loop-clear',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_feedback_loop_clear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Acceleration structure builds share a batch across a barrier unless their
   # memory can have a second address. Both native builders; only the aurora
   # interface of the shim takes host pointers.
@@ -1866,6 +1882,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
       depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # AGX2 (M1, M2): verify Cull 2 sets rasterizer_discard and re-emits when
+  # dynamic rasterizerDiscardEnable toggles with unchanged varyings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-discard-cull2',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_discard_cull2_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach

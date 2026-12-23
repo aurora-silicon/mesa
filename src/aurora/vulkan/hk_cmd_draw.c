@@ -4268,19 +4268,35 @@ hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
            att->resolveMode == VK_RESOLVE_MODE_NONE);
 }
 
+/* Whether draws may also sample the attachment as a texture. Vulkan has the
+ * application declare that for the attachment, whether the loop is then enabled
+ * by the pipeline or by dynamic state. */
+static bool
+hk_attachment_has_feedback_loop(const VkRenderingAttachmentInfo *att)
+{
+   const VkAttachmentFeedbackLoopInfoEXT *loop =
+      vk_find_struct_const(att->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
+   return att->imageLayout ==
+             VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          (loop && loop->feedbackLoopEnable);
+}
+
 /* A CLEAR + DONT_CARE attachment with no resolve leaves memory contents
  * undefined at the end of the pass, so if no draw or clear ever touches that
  * aspect, eliding the whole plane is exact (and drops dead stencil buffers on
  * D32S8 depth-only passes). If any draw tests it, keep the plane and do not
  * elide intermediate split-stream stores, because later streams reload the
- * cleared tile from memory. */
+ * cleared tile from memory. A draw that samples the attachment in a feedback
+ * loop needs those stores too, and nothing tells of it. So always keep an
+ * attachment that has one. */
 static bool
 hk_g17p_zls_attachment_clear_discard(const VkRenderingAttachmentInfo *att)
 {
    return att && att->imageView &&
           att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
           att->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
-          att->resolveMode == VK_RESOLVE_MODE_NONE;
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          !hk_attachment_has_feedback_loop(att);
 }
 
 /* A suspended or resumed pass continues in another command buffer, whose use
@@ -19963,7 +19979,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
               IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
               IS_SHADER_DIRTY(MESH),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
+                IS_SHADER_DIRTY(GEOMETRY),
 
       .fragment_shader = fs_dirty || linked_fs_dirty || varyings_dirty ||
                          hk_root_dirty(&gfx->descriptors),
@@ -20129,6 +20146,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = gfx->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = hk_rast_discard(cmd);
       }
    }
 

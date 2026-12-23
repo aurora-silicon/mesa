@@ -309,6 +309,46 @@ main(void)
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &d, &probe));
    }
 
+   /* Perspective inputs in a pass without colour, such as an alpha-tested
+    * shadow map. OpenGL packs them in the short form and Vulkan from the
+    * linker's counts; both have to give the same record. */
+   {
+      const enum agx_chip chips[] = {AGX_CHIP_G17G, AGX_CHIP_G17S,
+                                     AGX_CHIP_G17C, AGX_CHIP_G17D,
+                                     AGX_CHIP_G18G};
+      for (unsigned c = 0; c < sizeof(chips) / sizeof(chips[0]); ++c) {
+         for (unsigned count = 1; count <= 8; ++count) {
+            for (unsigned colour = 0; colour <= 1; ++colour) {
+               struct agx_ppp_hal300_graphics_fields d = {
+                  .fragment_program = UINT64_C(0x10000170700),
+                  .varying_table = UINT64_C(0x10000000480),
+                  .cf_binding_count = 2,
+                  .no_color_attachment = !colour,
+                  .fragment_pass = 2,
+                  .disable_tri_merging = true,
+                  .vertex_varying_components = count,
+                  .fragment_varying_components = count,
+                  .interpolation = AGX_PPP_HAL300_SMOOTH,
+               };
+               struct agx_ppp_hal300_graphics_core short_form, general;
+               CHECK(agx_ppp_hal300_graphics_core_pack(chips[c], &d,
+                                                       &short_form));
+               d.general_varyings = true;
+               d.varying_counts_32 = count;
+               d.cf_register_count = count + 1; /* and the position's W */
+               d.output_select = 0x10000;
+               d.uvs_words = 4 + count;
+               CHECK(agx_ppp_hal300_graphics_core_pack(chips[c], &d,
+                                                       &general));
+               const uint8_t *counts =
+                  short_form.bytes + short_form.offsets[0] + 4;
+               CHECK(counts[0] == count && counts[1] == 0 && counts[2] == 0);
+               CHECK(core_equal(&short_form, &general));
+            }
+         }
+      }
+   }
+
    const struct agx_ppp_hal300_graphics_core color_before = out;
    f.varying_table++;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
@@ -691,6 +731,44 @@ main(void)
       g.output_select = 0x00810000u;
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
+   }
+
+   /* M5, flat varyings only. With a colour attachment, the single-mode form and
+    * the linker's counts give the same record, so a driver may use either.
+    * Without one, there is no single-mode form, and the linker's counts put
+    * the varyings in the flat byte. */
+   for (unsigned bindings = 1; bindings <= 2; ++bindings) {
+      for (unsigned comps = bindings; comps <= 8; ++comps) {
+         struct agx_ppp_hal300_graphics_fields single = {
+            .fragment_program = UINT64_C(0x10000170700),
+            .varying_table = UINT64_C(0x10000000480),
+            .cf_binding_count = bindings,
+            .cf_register_count = comps,
+            .vertex_varying_components = comps,
+            .fragment_varying_components = comps,
+            .interpolation = AGX_PPP_HAL300_FLAT,
+         };
+         struct agx_ppp_hal300_graphics_fields general = single;
+         general.general_varyings = true;
+         general.fragment_varying_components = 0;
+         general.varying_counts_32 = comps << 8;
+         general.output_select = 0x10000;
+         general.uvs_words = 4 + comps;
+
+         struct agx_ppp_hal300_graphics_core a, b;
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &single, &a));
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &general, &b));
+         CHECK(core_equal(&a, &b));
+
+         single.no_color_attachment = general.no_color_attachment = true;
+         CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &single, &a));
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &general, &b));
+         const uint8_t *counts = b.bytes + b.offsets[0] + 4;
+         CHECK(counts[0] == 0 && counts[1] == comps && counts[2] == 0 &&
+               counts[3] == 0);
+         const uint8_t *last = b.bytes + b.offsets[5] + 16;
+         CHECK(last[0] == 0 && last[1] == 0 && last[2] == 0 && last[3] == 0);
+      }
    }
 
    puts("M5 native PPP graphics records: PASS");
