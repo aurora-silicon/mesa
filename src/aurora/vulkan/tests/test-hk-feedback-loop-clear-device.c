@@ -587,12 +587,22 @@ main(void)
    const bool dynamic_loops =
       supported->EXT_attachment_feedback_loop_dynamic_state;
 
-   const char *extensions[3];
+   const char *extensions[4];
    unsigned extension_count = 0;
-   void *features = NULL;
+   void *features;
+   /* Vulkan allows a barrier inside dynamic rendering only with this. */
+   VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+      .dynamicRenderingLocalRead = VK_TRUE,
+   };
+   features = &local_read;
+   extensions[extension_count++] =
+      VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT loops = {
       .sType =
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+      .pNext = features,
       .attachmentFeedbackLoopLayout = VK_TRUE,
    };
    features = &loops;
