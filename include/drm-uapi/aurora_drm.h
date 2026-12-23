@@ -129,6 +129,9 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
  * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
  *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: renders accept
+ * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES.
+ *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
  * thread-invariant spill reservation in word 1.
@@ -238,6 +241,7 @@ enum drm_aurora_feat_compat_flags {
 	 */
 	DRM_AURORA_FEAT_IDLE_VM_RECLAIM			= 1ULL << 27,
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 };
 
 enum drm_aurora_sched_tier {
@@ -607,6 +611,11 @@ struct drm_aurora_usc_stage {
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
  *   vertex work on one cluster anyway.
  * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
+ * SPLIT_EMPTY_TILES requires DRM_AURORA_FEAT_SPLIT_EMPTY_TILES. If the tiler heap
+ * runs out and the hardware splits the render, the first segment also processes
+ * the tiles that have no geometry yet: it clears or loads every attachment there
+ * and stores all of them. A render that isn't split ignores the flag, and
+ * PROCESS_EMPTY_TILES includes it.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
@@ -621,6 +630,7 @@ enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
 	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
 	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
+	DRM_AURORA_RENDER_SPLIT_EMPTY_TILES	= 1U << 8, /* Empty tiles if the hardware splits it */
 };
 
 /**
