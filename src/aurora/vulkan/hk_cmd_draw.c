@@ -5538,8 +5538,11 @@ static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
                                            const struct vk_image *image);
 
+/* `before` is what the barriers of earlier commands order. */
 static void
-hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
+hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
+                          const struct hk_pass_merge_order *before,
+                          const char *what,
                           VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
                           VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access,
                           bool buffer, bool transition,
@@ -5580,15 +5583,13 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
               VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
       m->color_att_src = true;
-   if (hk_m5_pass_merge_non_local_src(src, dst))
-      m->non_local_src = true;
    hk_pass_merge_note_att_avail_chain(
       &m->att_available, &m->att_local_avail_stages, &m->chain, src, src_access,
       dst, dst_access, buffer, orig_transition, unrelated_local_image,
       external_image, true, true);
 
-   switch (hk_m5_pass_merge_dependency(src, dst, dst_access, buffer,
-                                       transition)) {
+   switch (hk_pass_merge_order_barrier(before, &m->order, src, dst, dst_access,
+                                       buffer, transition, &m->non_local_src)) {
    case HK_M5_MERGE_DEP_LOCAL:
       return;
    case HK_M5_MERGE_DEP_ORDERED:
@@ -5616,25 +5617,26 @@ void
 hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   const struct hk_pass_merge_order before = cmd->pass_merge.order;
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      hk_m5_pass_merge_classify(cmd, "memory", b->srcStageMask,
+      hk_m5_pass_merge_classify(cmd, &before, "memory", b->srcStageMask,
                                 b->srcAccessMask, b->dstStageMask,
                                 b->dstAccessMask, false, false, NULL);
    }
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       hk_m5_pass_merge_classify(
-         cmd, "buffer", b->srcStageMask, b->srcAccessMask, b->dstStageMask,
-         b->dstAccessMask, true,
+         cmd, &before, "buffer", b->srcStageMask, b->srcAccessMask,
+         b->dstStageMask, b->dstAccessMask, true,
          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex, NULL);
    }
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       VK_FROM_HANDLE(vk_image, image, b->image);
       hk_m5_pass_merge_classify(
-         cmd, "image", b->srcStageMask, b->srcAccessMask, b->dstStageMask,
-         b->dstAccessMask, false,
+         cmd, &before, "image", b->srcStageMask, b->srcAccessMask,
+         b->dstStageMask, b->dstAccessMask, false,
          b->oldLayout != b->newLayout ||
             b->srcQueueFamilyIndex != b->dstQueueFamilyIndex,
          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ? NULL : image);
@@ -6080,6 +6082,7 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       prev_cs->m5_att_available = dc.saved_m5_att_available;
       prev_cs->m5_att_local_avail_stages = dc.saved_m5_att_local_avail_stages;
       prev_cs->m5_chain = dc.saved_m5_chain;
+      prev_cs->m5_order = dc.saved_m5_order;
       prev_cs->m5_layout_proof = dc.saved_m5_layout_proof;
       prev_cs->m5_ordered_att_bloom = dc.saved_m5_ordered_att_bloom;
       prev_cs->m5_ordered_alias_gen = dc.saved_m5_ordered_alias_gen;
@@ -6681,6 +6684,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       dc->saved_m5_att_available = cs->m5_att_available;
       dc->saved_m5_att_local_avail_stages = cs->m5_att_local_avail_stages;
       dc->saved_m5_chain = cs->m5_chain;
+      dc->saved_m5_order = cs->m5_order;
       dc->saved_m5_layout_proof = cs->m5_layout_proof;
       dc->saved_m5_ordered_att_bloom = cs->m5_ordered_att_bloom;
       dc->saved_m5_ordered_alias_gen = cs->m5_ordered_alias_gen;
@@ -6748,6 +6752,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->m5_att_available = att_available;
    cs->m5_att_local_avail_stages |= m->att_local_avail_stages;
    hk_pass_merge_chain_append(&cs->m5_chain, &m->chain);
+   cs->m5_order = m->order;
    cs->m5_layout_proof = layout_proof;
    cs->m5_ordered_att_bloom = ordered_att_bloom;
    cs->m5_ordered_alias_gen = ordered_alias_gen;
@@ -10040,6 +10045,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->color_att_src = false;
       merge->att_local_avail_stages = cs->m5_att_local_avail_stages;
       hk_pass_merge_chain_reset(&merge->chain);
+      merge->order = cs->m5_order;
       merge->valid = true;
    }
    const bool rpack_cs_alive =
