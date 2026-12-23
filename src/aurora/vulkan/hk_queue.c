@@ -1233,7 +1233,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
 
    /* That flag alone doesn't reach a layer that is still completely empty at the
-    * split (measured on G17P), so a pass with layers asks for both. */
+    * split (measured on G17P and G17S), so a pass with layers asks for both. */
    if (cs->cr.process_empty_tiles ||
        (split_empty_tiles && cs->cr.layers > 1))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
