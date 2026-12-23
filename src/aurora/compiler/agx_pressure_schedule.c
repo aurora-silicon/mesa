@@ -1461,10 +1461,11 @@ agx_pressure_schedule(agx_context *ctx)
                       * agx_ilp_schedule() rewrites texture-sample-only compute
                       * blocks immediately after pressure scheduling; avoid
                       * perturbing their pre-ILP order. A pressure-first trial
-                      * never runs that uncapped hoist, so it keeps the retry. */
+                      * never runs that uncapped hoist, but the retry shortens
+                      * the overlap of the samples, so only do it on request. */
                      if (ctx->stage == MESA_SHADER_COMPUTE &&
                          ctx->sample_sched_mode !=
-                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST) {
+                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES) {
                         unsigned nr_tex = 0, nr_dev = 0;
                         agx_foreach_instr_in_block(block, I) {
                            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -1476,6 +1477,7 @@ agx_pressure_schedule(agx_context *ctx)
                               nr_dev++;
                         }
                         if (nr_tex >= 4 && nr_dev == 0) {
+                           ctx->skipped_texture_cliff = true;
                            all_promoted = false;
                            break;
                         }
@@ -4957,7 +4959,7 @@ agx_ilp_schedule(agx_context *ctx)
       m5_dense_sample_trial = total_samples >= 4;
    }
    const bool pf_subpeak_only =
-      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT &&
       !ctx->is_preamble;
    const bool agx3_pf_compute =
       agx3b_compute || (m5_compute && !ctx->key->dev.emit_agx3d);
