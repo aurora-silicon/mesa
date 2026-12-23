@@ -47,6 +47,7 @@ static const char *context = "";
 #define Z32   PIPE_FORMAT_Z32_FLOAT
 #define S8    PIPE_FORMAT_S8_UINT
 #define Z32S8 PIPE_FORMAT_Z32_FLOAT_S8X24_UINT
+#define Z24S8 PIPE_FORMAT_Z24_UNORM_S8_UINT
 
 static const struct pass {
    const char *name;
@@ -60,9 +61,6 @@ static const struct pass {
    enum {
       YES,
       NO,
-      /* Not if depth or stencil is attached and no draw or clear uses it: that
-       * would be stored without ever being loaded. */
-      USED_ONLY,
       /* Not if a tile without geometry loses a part of the loaded color. */
       WHOLE_COLOR_ONLY,
    } asks;
@@ -96,12 +94,12 @@ static const struct pass {
    {"no clear", {RGBA8}, Z32S8, .tested = Z | S, .invalidated = Z | S,
     .asks = NO},
    {"no clear, layers", {RGBA8}, Z32, .layers = 3, .tested = Z, .asks = NO},
-   {"color, depth not used", {RGBA8}, Z32, .cleared = C0, .asks = USED_ONLY},
-   {"color, stencil not used", {RGBA8}, S8, .cleared = C0, .asks = USED_ONLY},
+   {"color, depth not used", {RGBA8}, Z32, .cleared = C0},
+   {"color, stencil not used", {RGBA8}, S8, .cleared = C0},
    {"second color, read and invalidated, depth not used", {RGBA8, RGBA8}, Z32,
-    .cleared = C1, .invalidated = C1, .read = true, .asks = USED_ONLY},
+    .cleared = C1, .invalidated = C1, .read = true},
    {"depth, stencil not used", {RGBA8}, Z32S8, .cleared = Z, .tested = Z,
-    .invalidated = Z | S, .asks = USED_ONLY},
+    .invalidated = Z | S},
    {"wide color loaded, depth", {FULL}, Z32, .cleared = Z, .tested = Z,
     .invalidated = Z},
    {"2x, wide color loaded, depth", {FULL}, Z32, 2, .cleared = Z, .tested = Z,
@@ -193,9 +191,10 @@ create_image(struct pipe_screen *screen, enum pipe_format format,
       .array_size = layers,
       .nr_samples = samples,
       .nr_storage_samples = samples,
-      .bind = util_format_is_depth_or_stencil(format)
-                 ? PIPE_BIND_DEPTH_STENCIL
-                 : PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      .bind = PIPE_BIND_SAMPLER_VIEW |
+              (util_format_is_depth_or_stencil(format)
+                  ? PIPE_BIND_DEPTH_STENCIL
+                  : PIPE_BIND_RENDER_TARGET),
    };
    struct pipe_resource *image = screen->resource_create(screen, &templ);
    CHECK(image);
@@ -301,23 +300,61 @@ record(struct pipe_context *pctx, const struct pass *p, void *fs)
 }
 
 static bool
-asks(const struct agx_device *dev, const struct pass *p,
-     const struct drm_asahi_cmd_render *render)
+asks(const struct agx_device *dev, const struct pass *p)
 {
-   const unsigned used = p->cleared | p->tested;
    switch (p->asks) {
    case YES:
       return true;
    case NO:
       return false;
-   case USED_ONLY:
-      return (!render->depth.base || (used & Z)) &&
-             (!render->stencil.base || (used & S));
    case WHOLE_COLOR_ONLY:
       return !agx_chip_uncovered_tile_ms_reload_defect(
          dev->chip, dev->params.chip_id, p->samples);
    }
    UNREACHABLE("invalid");
+}
+
+/* A blit over all of depth doesn't load it. If the batch then clears stencil, a
+ * tile without geometry would store depth that nothing has defined. */
+static void
+check_blit(struct pipe_context *pctx)
+{
+   context = "depth from a blit, stencil cleared";
+   struct pipe_resource *src = create_image(pctx->screen, Z24S8, 1, 1);
+   struct pipe_resource *dst = create_image(pctx->screen, Z24S8, 1, 1);
+   pctx->set_framebuffer_state(
+      pctx, &(struct pipe_framebuffer_state){
+               .width = WIDTH,
+               .height = HEIGHT,
+               .zsbuf = {.texture = dst, .format = Z24S8},
+            });
+
+   const struct pipe_box box = {.width = WIDTH, .height = HEIGHT, .depth = 1};
+   const struct pipe_blit_info blit = {
+      .src = {src, 0, box, Z24S8},
+      .dst = {dst, 0, box, Z24S8},
+      .mask = PIPE_MASK_Z,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   pctx->blit(pctx, &blit);
+   const union pipe_color_union color = {0};
+   pctx->clear(pctx, S, 0, 0xff, NULL, &color, 0.0, 0);
+
+   CHECK(agx_device(pctx->screen)->params.features &
+         DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+   const struct agx_batch *batch = agx_get_batch(agx_context(pctx));
+   CHECK(batch && batch->draws == 1 && batch->clear == S);
+   CHECK((batch->draw & Z) && !(batch->load & Z));
+
+   num_renders = 0;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(num_renders == 1);
+   CHECK(renders[0].depth.base && renders[0].stencil.base);
+   CHECK(!(renders[0].flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES));
+
+   pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
+   pipe_resource_reference(&src, NULL);
+   pipe_resource_reference(&dst, NULL);
 }
 
 int
@@ -392,7 +429,7 @@ main(void)
       const bool split = new.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
       printf("%s: %s\n", p->name,
              split ? "asks for empty tiles after a split" : "doesn't ask");
-      CHECK(split == asks(dev, p, &new));
+      CHECK(split == asks(dev, p));
 
       /* A layer that is empty until then needs both flags. Nothing else about
        * the render changes. */
@@ -408,6 +445,7 @@ main(void)
             !new.stencil.base == !old.stencil.base);
       ++checked;
    }
+   check_blit(pctx);
    context = "";
    printf("%u passes\n", checked);
 

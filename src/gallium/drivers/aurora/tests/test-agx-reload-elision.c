@@ -1426,6 +1426,24 @@ check_draw_elision(void)
       CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
       pctx->flush(pctx, NULL, 0);
 
+      /* The same, but the clear isn't stored. The batch then asks for empty
+       * tiles only if the hardware splits the render. */
+      const uint64_t features = dev->params.features;
+      dev->params.features |= DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
+      pctx->set_framebuffer_state(pctx, &fb256_z);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->invalidate_resource(pctx, zs256);
+      reset_captured_renders();
+      pctx->flush(pctx, NULL, 0);
+      CHECK(captured_render_count == 1);
+      CHECK(captured_renders[0].flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES);
+      CHECK(!(captured_renders[0].flags &
+              DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES));
+      dev->params.features = features;
+
       /* (e) 4x MSAA direct and staged resolve after sub-rect reload elision:
        *     attaching key.resolve to a batch with elided_load_mask MUST
        *     restore batch->load and set DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES

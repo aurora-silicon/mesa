@@ -2574,8 +2574,13 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
  * without geometry too, that part stores every attachment in each of them.
  * Whether the render still has everything after that.
  *
- * Depth and stencil have to be loaded or cleared. A color that is neither had
- * undefined contents before the render, or the first draw covers all of it. */
+ * Depth and stencil have to be loaded or cleared. The planes that the batch
+ * doesn't use are left out before this (agx_batch_used_zs()), but a blit over
+ * all of depth drops its load too (agx_blit_elide_reload()). No tile is without
+ * geometry then, so a clear of stencil in the same batch needs no flag.
+ *
+ * A color that is neither had undefined contents before the render, or the
+ * first draw covers all of it. */
 static bool
 agx_empty_tiles_keep_attachments(const struct agx_device *dev,
                                  const struct agx_batch *batch,
