@@ -228,6 +228,7 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       unsigned *main_instrs_out);
 bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
+bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);
@@ -564,6 +565,7 @@ bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool lower_2d_robustness);
 
 bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_var_tree_reduce(struct nir_shader *shader);
 bool agx_nir_opt_shared_flat_reduce(struct nir_shader *shader);
 bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
 
