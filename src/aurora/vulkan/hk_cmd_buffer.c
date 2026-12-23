@@ -4270,6 +4270,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
+   /* That sees each barrier on its own, and ALL_GRAPHICS as render work only,
+    * so it misses a chain through DRAW_INDIRECT. Record what the chain adds up
+    * to, a transfer-to-transfer dependency, or the next upload may start a
+    * stream that does not wait for the ones before. */
+   if (xfer_chain)
+      hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_XFER);
    /* The dependency was dealt with in the stream above: it is flushed or
     * pending_att_flush stands for it. */
    if (cs && cs == cmd->current_cs.cs &&
