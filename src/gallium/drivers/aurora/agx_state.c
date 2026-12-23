@@ -1619,16 +1619,6 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
 }
 
-static unsigned
-agx_clamp_viewport_coord(float v, unsigned max_val)
-{
-   if (!(v > 0.0f))
-      return 0;
-   if (v >= (float)max_val)
-      return max_val;
-   return (unsigned)v;
-}
-
 static void
 agx_get_scissor_extents(const struct pipe_viewport_state *vp,
                         const struct pipe_scissor_state *ss,
@@ -1638,16 +1628,11 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the extent of the viewport. Note if a particular dimension of
-    * the viewport is an odd number of pixels, both the translate and the scale
-    * will have a fractional part of 0.5, so adding and subtracting them yields
-    * an integer. Therefore we don't need to round explicitly. Clamp in float
-    * before converting to unsigned so NaN, Inf, or out-of-range coordinates
-    * cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(trans_x - abs_scale_x, fb->width);
-   *miny = agx_clamp_viewport_coord(trans_y - abs_scale_y, fb->height);
-   *maxx = agx_clamp_viewport_coord(trans_x + abs_scale_x, fb->width);
-   *maxy = agx_clamp_viewport_coord(trans_y + abs_scale_y, fb->height);
+   /* The edges can be between two pixels, with glViewportIndexedf(). */
+   agx_viewport_pixel_range(trans_x - abs_scale_x, trans_x + abs_scale_x,
+                            fb->width, minx, maxx);
+   agx_viewport_pixel_range(trans_y - abs_scale_y, trans_y + abs_scale_y,
+                            fb->height, miny, maxy);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);

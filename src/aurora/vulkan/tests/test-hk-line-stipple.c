@@ -675,10 +675,10 @@ test_viewport_edges(void)
       unsigned count = 0, tips = 0, first_row, end_row;
 
       /* The scissor has to show the rows that the pattern counts. */
-      hk_viewport_pixel_range(flip ? vp.top + vp.height : vp.top,
-                              flip ? -vp.height : vp.height, 16384, &first_row,
-                              &end_row);
-      assert(first_row == (unsigned)top && end_row == (unsigned)bottom);
+      const float y = flip ? bottom : top;
+      const float height = flip ? -vp.height : vp.height;
+      agx_viewport_pixel_range(y, y + height, 16384, &first_row, &end_row);
+      assert(first_row == (unsigned)top && end_row == (unsigned)ceilf(bottom));
 
       for (unsigned i = 0; i < 3 * 3 * 2 * 4; ++i) {
          /* Where the line meets the edge, and how far it goes past it. */
@@ -736,17 +736,77 @@ test_viewport_pixel_range(void)
       {-10.0f, 50.0f, 0, 40},
       {-50.0f, 10.0f, 0, 0},
       {2000.0f, 10.0f, 1024, 1024},
-      {100.7f, 10.0f, 100, 110},
+      /* The center of the last pixel is inside. */
+      {0.0f, 100.7f, 0, 101},
+      {100.7f, -100.7f, 0, 101},
+      {100.7f, 10.0f, 100, 111},
+      {110.7f, -10.0f, 100, 111},
+      /* Its center is outside, but multisampling has samples before that. */
+      {0.0f, 100.2f, 0, 101},
+      {100.2f, -100.2f, 0, 101},
+      /* Both edges are in one pixel. */
+      {100.25f, 0.5f, 100, 101},
+      {100.75f, -0.5f, 100, 101},
       /* y + height is 99.99994. */
       {1112.7f, -1012.7f, 100, 1024},
       /* Less than 1/512 pixel before a whole row, and more. */
       {99.999f, 100.0f, 100, 200},
-      {99.997f, 100.0f, 99, 199},
+      {99.997f, 100.0f, 99, 200},
+      /* Less than 1/512 pixel after a whole row, exactly that, and more. */
+      {0.0f, 100.001f, 0, 100},
+      {100.001f, -100.001f, 0, 100},
+      {0.0f, 100.0f + 1.0f / 512.0f, 0, 101},
+      {0.0f, 100.003f, 0, 101},
+      {100.003f, -100.003f, 0, 101},
+      /* The edges of the framebuffer. */
+      {-0.5f, 1.0f, 0, 1},
+      {-0.75f, 0.5f, 0, 0},
+      {1000.5f, 23.2f, 1000, 1024},
+      {1023.5f, 10.0f, 1023, 1024},
+      {1024.5f, 10.0f, 1024, 1024},
+      {1024.7f, -1025.4f, 0, 1024},
+      /* No size, on a whole pixel and between two. */
+      {0.0f, 0.0f, 0, 0},
+      {100.0f, 0.0f, 100, 100},
+      {100.7f, 0.0f, 100, 100},
+      {100.7f, -0.0f, 100, 100},
+      {-10.5f, 0.0f, 0, 0},
+      {2000.5f, 0.0f, 1024, 1024},
    };
+   unsigned min, max;
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
-      unsigned min, max;
-      hk_viewport_pixel_range(tests[i].start, tests[i].size, 1024, &min, &max);
+      const float start = tests[i].start, size = tests[i].size;
+      agx_viewport_pixel_range(start, start + size, 1024, &min, &max);
       assert(min == tests[i].min && max == tests[i].max);
+
+      /* Gallium has the center and half of the size. */
+      const float center = start + size * 0.5f, half = fabsf(size * 0.5f);
+      agx_viewport_pixel_range(center - half, center + half, 1024, &min, &max);
+      assert(min == tests[i].min && max == tests[i].max);
+   }
+
+   /* With all edges in steps of 1/512 pixel, the range has the pixels that the
+    * rounded viewport covers a part of, and no others. */
+   const int limit = 2;
+   for (int a = -300; a <= limit * 512 + 300; ++a) {
+      for (int b = -300; b <= limit * 512 + 300; ++b) {
+         /* In 1/256 pixel, with halves rounded up. */
+         const int lo = (MIN2(a, b) + 1) >> 1, hi = (MAX2(a, b) + 1) >> 1;
+         agx_viewport_pixel_range(a / 512.0f, b / 512.0f, limit, &min, &max);
+         assert(min <= max && max <= (unsigned)limit);
+         for (int p = 0; p < limit; ++p) {
+            const bool covers = lo < hi && lo < (p + 1) * 256 && hi > p * 256;
+            assert(covers == (p >= (int)min && p < (int)max));
+         }
+      }
+   }
+
+   /* Gallium does not check the coordinates. */
+   static const float odd[] = {NAN, INFINITY, -INFINITY, 1e38f, -1e38f, 10.5f};
+   for (unsigned i = 0; i < ARRAY_SIZE(odd) * ARRAY_SIZE(odd); ++i) {
+      agx_viewport_pixel_range(odd[i / ARRAY_SIZE(odd)],
+                               odd[i % ARRAY_SIZE(odd)], 1024, &min, &max);
+      assert(min <= max && max <= 1024);
    }
 }
 

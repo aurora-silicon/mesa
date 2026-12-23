@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include "aurora/compiler/agx_compile.h"
 #include "agx_zls_pixels.h"
 #include "aurora/layout/layout.h"
@@ -13,9 +15,39 @@
 #include "agx_pack.h"
 #include "agx_ppp.h"
 #include "libagx_shaders.h"
+#include "util/macros.h"
 
 #define AGX_MAX_OCCLUSION_QUERIES (32768)
 #define AGX_MAX_VIEWPORTS         (16)
+
+/* The rows or columns of a framebuffer that a viewport with edges at @a and @b
+ * covers, from *min to *max - 1. The edges can be in either order.
+ *
+ * The hardware rounds window coordinates to 1/256 pixel, and halves up. Do the
+ * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
+ * and the row above must stay hidden, as stippled lines do not count it
+ * (libagx_line_stipple_visible_col()).
+ *
+ * An edge between two pixels can have samples of that pixel on its inner side,
+ * so keep the whole pixel. A viewport without a size has no samples inside,
+ * wherever it is.
+ */
+static inline void
+agx_viewport_pixel_range(float a, float b, uint32_t limit, unsigned *min,
+                         unsigned *max)
+{
+   a = floorf(a * 256.0f + 0.5f) / 256.0f;
+   b = floorf(b * 256.0f + 0.5f) / 256.0f;
+
+   const float first = floorf(MIN2(a, b));
+   const float end = a == b ? first : ceilf(MAX2(a, b));
+
+   /* Clamp before the conversion to unsigned. Negative edges become zero
+    * instead of wrapping to huge coordinates, and so does NaN.
+    */
+   *min = CLAMP(first, 0.0f, (float)limit);
+   *max = CLAMP(end, 0.0f, (float)limit);
+}
 
 static inline enum agx_sampler_states
 agx_translate_sampler_state_count(unsigned count, bool extended)

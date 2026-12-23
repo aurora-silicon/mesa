@@ -16075,8 +16075,10 @@ hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
    for (uint32_t i = 0; i < api_viewports; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      hk_viewport_pixel_range(vp->x, vp->width, fb_width, &minx[i], &maxx[i]);
-      hk_viewport_pixel_range(vp->y, vp->height, fb_height, &miny[i], &maxy[i]);
+      agx_viewport_pixel_range(vp->x, vp->x + vp->width, fb_width, &minx[i],
+                               &maxx[i]);
+      agx_viewport_pixel_range(vp->y, vp->y + vp->height, fb_height, &miny[i],
+                               &maxy[i]);
    }
 
    /* Additionally clamp to the framebuffer so we don't rasterize

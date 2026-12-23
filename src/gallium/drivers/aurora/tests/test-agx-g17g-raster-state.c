@@ -105,9 +105,10 @@ draw_and_check(struct pipe_context *pipe, const char *label,
             words * 4, &viewport));
          CHECK(viewport.viewport_count == 1);
          CHECK(viewport.viewports[0].translate_x == fui(raster->translate_x));
-         CHECK(viewport.viewports[0].translate_y == fui(32.0f));
-         CHECK(viewport.viewports[0].scale_x == fui(32.0f));
-         CHECK(viewport.viewports[0].scale_y == fui(32.0f));
+         const struct pipe_viewport_state *vp = &ctx->viewport[0];
+         CHECK(viewport.viewports[0].translate_y == fui(vp->translate[1]));
+         CHECK(viewport.viewports[0].scale_x == fui(vp->scale[0]));
+         CHECK(viewport.viewports[0].scale_y == fui(vp->scale[1]));
          CHECK(viewport.viewports[0].translate_z == fui(raster->translate_z));
          CHECK(viewport.viewports[0].scale_z == fui(raster->scale_z));
       }
@@ -238,6 +239,41 @@ main(void)
    viewport.translate[0] = 24;
    pipe->set_viewport_states(pipe, 0, 1, &viewport);
    draw_and_check(pipe, "viewport", &moved);
+
+   /* Edges between two pixels. The scissor must keep the pixels they cut. */
+   static const struct {
+      const char *label;
+      struct pipe_viewport_state viewport;
+      struct expected_raster expected;
+   } fractional[] = {
+      /* From 0 to 50.7 and 40.2. */
+      {"fractional end",
+       {.scale = {25.35f, 20.1f, 1}, .translate = {25.35f, 20.1f, 0}},
+       {0, 0, 51, 41, 25.35f, 0, 1}},
+      {"fractional end, flipped",
+       {.scale = {25.35f, -20.1f, 1}, .translate = {25.35f, 20.1f, 0}},
+       {0, 0, 51, 41, 25.35f, 0, 1}},
+      /* From 10.7 to 50.2 and from 8.3 to 48.6. */
+      {"fractional start and end",
+       {.scale = {19.75f, 20.15f, 1}, .translate = {30.45f, 28.45f, 0}},
+       {10, 8, 51, 49, 30.45f, 0, 1}},
+      /* To 50.001, which the hardware rounds to 50, and 40.003. */
+      {"end near a whole pixel",
+       {.scale = {25.0005f, 20.0015f, 1}, .translate = {25.0005f, 20.0015f, 0}},
+       {0, 0, 50, 41, 25.0005f, 0, 1}},
+      /* From -0.7 to 64.7. */
+      {"fractional edges past the framebuffer",
+       {.scale = {32.7f, 32.7f, 1}, .translate = {32, 32, 0}},
+       {0, 0, 64, 64, 32, 0, 1}},
+      {"no height",
+       {.scale = {25.35f, 0, 1}, .translate = {25.35f, 20.7f, 0}},
+       {0, 20, 51, 20, 25.35f, 0, 1}},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fractional); ++i) {
+      pipe->set_viewport_states(pipe, 0, 1, &fractional[i].viewport);
+      draw_and_check(pipe, fractional[i].label, &fractional[i].expected);
+   }
+   pipe->set_viewport_states(pipe, 0, 1, &viewport);
    struct pipe_scissor_state scissor = {.minx = 8, .miny = 12, .maxx = 40, .maxy = 48};
    pipe->set_scissor_states(pipe, 0, 1, &scissor);
    draw_and_check(pipe, "scissor", &moved);
