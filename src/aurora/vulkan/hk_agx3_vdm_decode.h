@@ -72,9 +72,10 @@ extern "C" {
  * 77 / 63 / 58 store per-shader minmax_set_mask for descriptor-scoped
  * sampler min/max emulation. 79 / 65 / 60 store what Tier 1 compiles from with
  * a Tier 0 shader. 80 / 66 / 61 say whether an M5 object program replays a task
- * kernel (hk_mesh_info::m5_task_replay). */
-#define HK_AGX3_SHADER_BINARY_VERSION 80u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 66u
+ * kernel (hk_mesh_info::m5_task_replay). 81 / 67 store long_texel_trigger_mask,
+ * and formatless 32-bit float texel buffer accesses reach long views. */
+#define HK_AGX3_SHADER_BINARY_VERSION 81u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 67u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod

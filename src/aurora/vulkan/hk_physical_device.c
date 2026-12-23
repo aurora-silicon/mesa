@@ -2406,12 +2406,15 @@ hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 #endif
 }
 
-/* Like border emulation above: an AGX3 program that creates its first texel
+/* Like border emulation above: an AGX3 program that describes its first texel
  * buffer view past 2^28 elements after compiling pipelines switches to
- * long-texel twins and recalls the flag on the next run so pipelines compile
- * with long-texel support immediately. */
+ * long-texel twins and recalls the descriptor type on the next run so pipelines
+ * that access it compile with long-texel support immediately. The disk cache
+ * never replaces an entry, so a stored mask could not gain the other type
+ * later: each HK_LONG_TEXEL_* bit has its own entry. */
 static bool
-hk_long_texel_buffer_key(struct hk_physical_device *pdev, cache_key key)
+hk_long_texel_buffer_key(struct hk_physical_device *pdev, uint32_t bit,
+                         cache_key key)
 {
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
@@ -2421,6 +2424,7 @@ hk_long_texel_buffer_key(struct hk_physical_device *pdev, cache_key key)
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, &bit, sizeof(bit));
    _mesa_blake3_final(&ctx, hash);
    disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
    return true;
@@ -2433,14 +2437,17 @@ void
 hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_long_texel_buffer_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->long_texel_buffer, 1);
-   free(seen);
+   u_foreach_bit(i, HK_LONG_TEXEL_MASK) {
+      const uint32_t bit = BITFIELD_BIT(i);
+      cache_key key;
+      size_t size;
+      if (!hk_long_texel_buffer_key(pdev, bit, key))
+         return;
+      void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+      if (seen)
+         __atomic_fetch_or(&pdev->long_texel_buffer, bit, __ATOMIC_RELEASE);
+      free(seen);
+   }
 #endif
 }
 
@@ -2449,9 +2456,11 @@ hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
    static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_long_texel_buffer_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+   u_foreach_bit(i, p_atomic_read(&pdev->long_texel_buffer) & HK_LONG_TEXEL_MASK) {
+      cache_key key;
+      if (hk_long_texel_buffer_key(pdev, BITFIELD_BIT(i), key))
+         disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+   }
 #endif
 }
 

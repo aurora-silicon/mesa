@@ -13222,9 +13222,13 @@ hk_lazy_long_texel_enabled(struct hk_device *dev, const nir_shader *nir,
    return true;
 }
 
-static bool
-hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
+/* HK_LONG_TEXEL_* bits of the descriptor types through which the shader makes
+ * an access that agx_nir_lower_texture() gives the long-view fallback. That
+ * pass widens stored values to 32 bits first. */
+static uint8_t
+hk_nir_long_texel_trigger_mask(const nir_shader *nir)
 {
+   uint8_t mask = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -13232,8 +13236,9 @@ hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
                const nir_tex_instr *tex = nir_instr_as_tex(instr);
                if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF &&
                    tex->op != nir_texop_txs &&
-                   nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
-                  return true;
+                   agx_texel_buffer_access_may_be_long(
+                      tex->dest_type, tex->def.bit_size, PIPE_FORMAT_NONE))
+                  mask |= HK_LONG_TEXEL_SAMPLED;
                continue;
             }
 
@@ -13257,17 +13262,16 @@ hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
                const nir_alu_type data_type =
                   store ? nir_intrinsic_src_type(intr)
                         : nir_intrinsic_dest_type(intr);
-               if (nir_alu_type_get_base_type(data_type) == nir_type_float)
-                  break;
+               const unsigned bit_size = store ? 32 : intr->def.bit_size;
                enum pipe_format format = nir_intrinsic_format(intr);
                if (format == PIPE_FORMAT_NONE) {
                   const nir_variable *var = nir_deref_instr_get_variable(d);
                   if (var)
                      format = var->data.image.format;
                }
-               if (format == PIPE_FORMAT_NONE ||
-                   agx_texel_buffer_long_kind(format) != 0)
-                  return true;
+               if (agx_texel_buffer_access_may_be_long(data_type, bit_size,
+                                                       format))
+                  mask |= HK_LONG_TEXEL_STORAGE;
                break;
             }
             case nir_intrinsic_bindless_image_load:
@@ -13280,12 +13284,10 @@ hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
                const nir_alu_type data_type =
                   store ? nir_intrinsic_src_type(intr)
                         : nir_intrinsic_dest_type(intr);
-               if (nir_alu_type_get_base_type(data_type) == nir_type_float)
-                  break;
-               const enum pipe_format format = nir_intrinsic_format(intr);
-               if (format == PIPE_FORMAT_NONE ||
-                   agx_texel_buffer_long_kind(format) != 0)
-                  return true;
+               const unsigned bit_size = store ? 32 : intr->def.bit_size;
+               if (agx_texel_buffer_access_may_be_long(
+                      data_type, bit_size, nir_intrinsic_format(intr)))
+                  mask |= HK_LONG_TEXEL_STORAGE;
                break;
             }
             default:
@@ -13294,7 +13296,7 @@ hk_nir_has_long_texel_buffer_ops(const nir_shader *nir)
          }
       }
    }
-   return false;
+   return mask;
 }
 
 static bool
@@ -20956,6 +20958,7 @@ struct hk_tier1_reopt {
    bool lod_bias_emulating;
    uint8_t lod_bias_trigger_mask;
    bool long_texel_lowered;
+   uint8_t long_texel_trigger_mask;
    bool clip_m1_1;
    bool has_cache_key;
    cache_key cache_key;
@@ -21344,6 +21347,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
    opt->lod_bias_emulating = reopt->lod_bias_emulating;
    opt->lod_bias_trigger_mask = reopt->lod_bias_trigger_mask;
    opt->long_texel_lowered = reopt->long_texel_lowered;
+   opt->long_texel_trigger_mask = reopt->long_texel_trigger_mask;
    opt->clip_m1_1 = reopt->clip_m1_1;
 
    struct hk_shader *shader = hk_only_variant(opt);
@@ -21528,6 +21532,7 @@ hk_tier1_reopt_start(struct hk_device *dev, struct hk_api_shader *obj,
    reopt->lod_bias_emulating = obj->lod_bias_emulating;
    reopt->lod_bias_trigger_mask = obj->lod_bias_trigger_mask;
    reopt->long_texel_lowered = obj->long_texel_lowered;
+   reopt->long_texel_trigger_mask = obj->long_texel_trigger_mask;
    reopt->clip_m1_1 = obj->clip_m1_1;
    reopt->has_cache_key = obj->has_tier1_cache_key;
    if (reopt->has_cache_key)
@@ -23500,6 +23505,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   uint8_t lod_bias_trigger_mask_in,
                   bool deferred_long_texel_in,
                   bool long_texel_lowered_in,
+                  uint8_t long_texel_trigger_mask_in,
                   enum hk_twin_kind twin_kind,
                   bool twin_keep_border,
                   const struct hk_pack_loop_bound *pack_loop_bound,
@@ -23651,6 +23657,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    uint8_t lod_bias_trigger_mask = lod_bias_trigger_mask_in;
    bool deferred_long_texel = deferred_long_texel_in;
    bool long_texel_lowered = long_texel_lowered_in;
+   uint8_t long_texel_trigger_mask = long_texel_trigger_mask_in;
    bool can_post_lower = can_post_lower_in;
    if (!twin_of && !nir->info.io_lowered && !deferred_min_lod_in &&
        !deferred_minmax_in && !deferred_sparse_bda_in &&
@@ -23703,14 +23710,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          else
             deferred_lod_bias = true;
       }
-      const bool want_lazy_long_texel =
-         !twin_of &&
-         hk_lazy_long_texel_enabled(dev, nir, info->next_stage_mask,
-                                    info->set_layout_count,
-                                    info->set_layouts) &&
-         hk_nir_has_long_texel_buffer_ops(nir);
-      if (want_lazy_long_texel) {
-         if (p_atomic_read(&hk_device_physical(dev)->long_texel_buffer))
+      const uint8_t long_texel_trigger =
+         (!twin_of &&
+          hk_lazy_long_texel_enabled(dev, nir, info->next_stage_mask,
+                                     info->set_layout_count,
+                                     info->set_layouts))
+            ? hk_nir_long_texel_trigger_mask(nir)
+            : 0;
+      if (long_texel_trigger) {
+         long_texel_trigger_mask = long_texel_trigger;
+         if ((hk_physical_device_long_texel_mask(hk_device_physical(dev)) &
+              long_texel_trigger) != 0)
             long_texel_lowered = true;
          else
             deferred_long_texel = true;
@@ -24112,7 +24122,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          const bool apply_long_texel =
             !sparse_bda_nir &&
             (long_texel_lowered ||
-             (twin_of && p_atomic_read(&pdev->long_texel_buffer) != 0));
+             (twin_of &&
+              (hk_physical_device_long_texel_mask(pdev) &
+               long_texel_trigger_mask) != 0));
          long_texel_lowered = apply_long_texel;
          if (!apply_long_texel) {
             const void *reuse_nir = min_lod_nir ? min_lod_nir : lod_bias_nir;
@@ -24619,6 +24631,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    obj->lod_bias_emulating = lod_bias_emulating;
    obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
+   obj->long_texel_trigger_mask = long_texel_trigger_mask;
    obj->clip_m1_1 = hk_clip_compatible(dev, features);
 
    const uint8_t twin_static_set_mask =
@@ -26151,7 +26164,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, bs_ptr, s2d_ptr, co_ptr,
                                             NULL, NULL, false, false, 0u, 0u,
                                             false, false, 0u, false, false, false,
-                                            false, 0u, false, false, HK_TWIN_BORDER,
+                                            false, 0u, false, false, 0u,
+                                            HK_TWIN_BORDER,
                                             false, NULL, false, 0, true, true,
                                             NULL, NULL, shader_out);
    if (result == VK_SUCCESS)
@@ -26478,7 +26492,9 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_lod_bias_emulating,
                                             obj->lod_bias_trigger_mask,
                                             twin_deferred_long_texel,
-                                            twin_long_texel_lowered, twin_kind,
+                                            twin_long_texel_lowered,
+                                            obj->long_texel_trigger_mask,
+                                            twin_kind,
                                             keep_border_emu, NULL, false,
                                             per_vertex_slots,
                                             (obj->mesh_source != NULL &&
@@ -27242,7 +27258,7 @@ hk_resolve_emulation_twin_ex(struct hk_device *dev, struct hk_api_shader *obj,
    }
 
    if (cur && cur->long_texel_source &&
-       (force_full || p_atomic_read(&pdev->long_texel_buffer))) {
+       (force_full || hk_api_shader_needs_long_texel_twin(pdev, cur))) {
       cur = hk_long_texel_twin(dev, cur);
       if (!cur)
          return NULL;
@@ -28282,6 +28298,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    uint8_t lod_bias_trigger_mask[shader_count];
    bool deferred_long_texel[shader_count];
    bool long_texel_lowered[shader_count];
+   uint8_t long_texel_trigger_mask[shader_count];
    bool can_post_lower[shader_count];
    memset(deferred_min_lod, 0, sizeof(deferred_min_lod));
    memset(min_lod_candidate_mask, 0, sizeof(min_lod_candidate_mask));
@@ -28296,6 +28313,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(lod_bias_trigger_mask, 0, sizeof(lod_bias_trigger_mask));
    memset(deferred_long_texel, 0, sizeof(deferred_long_texel));
    memset(long_texel_lowered, 0, sizeof(long_texel_lowered));
+   memset(long_texel_trigger_mask, 0, sizeof(long_texel_trigger_mask));
    memset(can_post_lower, 0, sizeof(can_post_lower));
    for (uint32_t i = 0; i < shader_count; i++) {
       vs_covers[i] = (struct hk_vs_cover_info){0};
@@ -28448,13 +28466,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          else
             deferred_lod_bias[i] = true;
       }
-      const bool want_lazy_long_texel =
+      const uint8_t long_texel_trigger =
          hk_lazy_long_texel_enabled(dev, nir, info->next_stage_mask,
                                     info->set_layout_count,
-                                    info->set_layouts) &&
-         hk_nir_has_long_texel_buffer_ops(nir);
-      if (want_lazy_long_texel) {
-         if (p_atomic_read(&hk_device_physical(dev)->long_texel_buffer))
+                                    info->set_layouts)
+            ? hk_nir_long_texel_trigger_mask(nir)
+            : 0;
+      if (long_texel_trigger) {
+         long_texel_trigger_mask[i] = long_texel_trigger;
+         if ((hk_physical_device_long_texel_mask(hk_device_physical(dev)) &
+              long_texel_trigger) != 0)
             long_texel_lowered[i] = true;
          else
             deferred_long_texel[i] = true;
@@ -29032,6 +29053,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    deferred_lod_bias[i], lod_bias_emulating[i],
                                    lod_bias_trigger_mask[i],
                                    deferred_long_texel[i], long_texel_lowered[i],
+                                   long_texel_trigger_mask[i],
                                    HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                    can_post_lower[i],
                                    stage_info.stage == MESA_SHADER_TASK ||
@@ -30176,6 +30198,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    uint8_t lod_bias_trigger_mask = 0;
    if (has_lod_bias_source || lod_bias_emulating)
       lod_bias_trigger_mask = blob_read_uint8(blob);
+   uint8_t long_texel_trigger_mask = 0;
+   if (has_long_texel_source || long_texel_lowered)
+      long_texel_trigger_mask = blob_read_uint8(blob);
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (has_tier1_cache_key &&
@@ -30209,7 +30234,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          (lod_bias_trigger_mask & ~HK_LOD_BIAS_EMU_MASK) != 0)) ||
        (has_lod_bias_source && lod_bias_emulating) ||
        ((has_long_texel_source || long_texel_lowered) &&
-        !agx_chip_agx3_path(dev->dev.chip)) ||
+        (!agx_chip_agx3_path(dev->dev.chip) ||
+         long_texel_trigger_mask == 0 ||
+         (long_texel_trigger_mask & ~HK_LONG_TEXEL_MASK) != 0)) ||
        (has_long_texel_source && long_texel_lowered) ||
        (has_border_source && border_emulating) ||
        ((min_lod_candidate_mask & ~HK_MIN_LOD_ALL_MASK) != 0) ||
@@ -30307,7 +30334,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
       const bool long_texel_active =
          dev->disable_lazy_long_texel ||
-         p_atomic_read(&hk_device_physical(dev)->long_texel_buffer) != 0;
+         (hk_physical_device_long_texel_mask(hk_device_physical(dev)) &
+          long_texel_trigger_mask) != 0;
       if (long_texel_lowered && !long_texel_active)
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       promote_long_texel = has_long_texel_source && long_texel_active;
@@ -30356,6 +30384,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->lod_bias_emulating = lod_bias_emulating;
    obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
+   obj->long_texel_trigger_mask = long_texel_trigger_mask;
    obj->clip_m1_1 = clip_z;
 
    if (has_compute_pair) {
@@ -31057,7 +31086,8 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
 
    const bool long_texel_active =
       dev->disable_lazy_long_texel ||
-      p_atomic_read(&pdev->long_texel_buffer) != 0;
+      (hk_physical_device_long_texel_mask(pdev) &
+       obj->long_texel_trigger_mask) != 0;
    if ((obj->long_texel_lowered && !long_texel_active) ||
        (obj->long_texel_source && long_texel_active))
       return false;
@@ -31307,6 +31337,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->sparse_bda_deferred_long_texel =
       src_obj->sparse_bda_deferred_long_texel;
    obj->long_texel_lowered = src_obj->long_texel_lowered;
+   obj->long_texel_trigger_mask = src_obj->long_texel_trigger_mask;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->binary_cache_entry = entry;
 
@@ -31912,6 +31943,8 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
       blob_write_uint16(blob, obj->minmax_set_mask);
    if (obj->lod_bias_source || obj->lod_bias_emulating)
       blob_write_uint8(blob, obj->lod_bias_trigger_mask);
+   if (obj->long_texel_source || obj->long_texel_lowered)
+      blob_write_uint8(blob, obj->long_texel_trigger_mask);
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);
       if (!hk_write_compute_pair_producer(blob, obj->compute_pair_producer))

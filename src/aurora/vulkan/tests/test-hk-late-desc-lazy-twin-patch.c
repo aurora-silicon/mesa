@@ -749,7 +749,7 @@ test_compute_end_to_end(enum agx_chip chip)
          .needs_border = cs_api->border_source != NULL,
          .needs_minmax = cs_api->minmax_source != NULL,
          .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = cs_api->long_texel_source != NULL,
+         .long_texel_trigger_mask = cs_api->long_texel_source ? cs_api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             cs_api->min_lod_source
                ? (cs_api->min_lod_candidate_mask &
@@ -3536,7 +3536,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
       .needs_border = fs_api->border_source != NULL,
       .needs_minmax = fs_api->minmax_source != NULL,
       .lod_bias_trigger_mask = fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = fs_api->long_texel_source != NULL,
+      .long_texel_trigger_mask = fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask = min_lod_mask,
       .root_gpu = root_alloc.gpu,
       .root_cpu = root_alloc.cpu,
@@ -3549,13 +3549,16 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
          .local_size = {wg_sz, wg_sz, 1u},
          .fs_lod_bias_trigger_mask =
             fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+         .fs_long_texel_trigger_mask =
+            fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
       },
    };
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == 1);
    CHECK(f->cs.lazy_twin_sites == 1);
-   CHECK(f->cmd.lazy_twin_needs_border && f->cmd.lazy_twin_needs_long_texel);
+   CHECK(f->cmd.lazy_twin_needs_border);
+   CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
 
    uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
@@ -3572,12 +3575,19 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    CHECK(f->cmd.lazy_twin_bos.size == 0);
    CHECK(memcmp(before, record, sizeof(before)) == 0);
 
-   /* 2. Flip long_texel_buffer AFTER vkEndCommandBuffer(): patches FS2CS CDM
-    * dispatch to the long-texel promoted twin cleanly. */
-   p_atomic_set(&f->pdev.long_texel_buffer, 1);
+   /* 2. A long storage view AFTER vkEndCommandBuffer() does not concern the
+    * fragment shader's fetch. A long sampled one patches the FS2CS CDM dispatch
+    * to the long-texel promoted twin cleanly. */
+   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel) == 1);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+   CHECK(memcmp(before, record, sizeof(before)) == 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
+         HK_LONG_TEXEL_SAMPLED);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
    CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
    CHECK(f->cmd.lazy_twin_bos.size > 0);
