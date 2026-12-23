@@ -3,12 +3,16 @@
  *
  * Execute the production shaders of the software BVH format (hk_bvh.h) on a
  * Vulkan CPU device (Lavapipe): encoding, refit from IR leaves, serialization
- * and deserialization of structures with inactive primitives anywhere. Every
- * active leaf must be in the tree, once and complete, and nothing may be
- * written outside of the structure's size. All memory is filled first, so
+ * and deserialization of structures with inactive primitives anywhere, and of
+ * updateable ones, whose primitives have the first places. Every active leaf
+ * must be in the tree, once and complete, and nothing may be written outside of
+ * the structure's size. All memory is filled first, so
  * whatever a shader takes from the place of an inactive leaf shows: once with
  * a value that is wrong everywhere, once with zeros, which can pass for a leaf
  * and for the number of its parent.
+ *
+ * Copies of every kind must also leave alone what is behind the end of their
+ * source and destination, neither of which has to be a multiple of 16 bytes.
  *
  * H-PLOC also builds trees over primitives that all have the same box. A ray
  * must reach every one of them with the stack that the traversal has.
@@ -22,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "bvh/hk_build_interface.h"
 #include "util/macros.h"
@@ -340,9 +346,21 @@ struct build {
    bool active[MAX_LEAVES];
    uint32_t active_count;
    uint32_t ir_stride, out_stride, node_type;
-   /* As the driver computes them, see hk_as_size(). */
    uint32_t internal_bound, parent_table_offset, size;
 };
+
+/* As the driver computes the size, see hk_as_size(). */
+static uint32_t
+as_size(const struct build *b, uint32_t leaves, uint32_t *parent_table_offset)
+{
+   const uint32_t internal = MAX2(leaves, 2) - 1;
+   const uint32_t size =
+      sizeof(struct hk_bvh_header) +
+      ALIGN_POT(internal * sizeof(struct hk_bvh_box_node) + leaves * b->out_stride,
+                HK_BVH_NODE_PREFETCH_SIZE);
+   *parent_table_offset = b->update ? size : 0;
+   return size + (b->update ? (internal + leaves) * sizeof(uint32_t) : 0);
+}
 
 static vk_aabb
 leaf_box(uint32_t i, float shift)
@@ -544,7 +562,7 @@ test_serialization(struct context *ctx, const struct build *b)
    for (args.pass = 0; args.pass < 2; ++args.pass)
       run(ctx, ctx->copy, &args, sizeof(args), b->size / 16);
    for (unsigned i = 0; i < GUARD_BYTES; ++i)
-      assert(ctx->map[BLOB + ALIGN_POT(bytes, 16) + i] == ctx->fill);
+      assert(ctx->map[BLOB + bytes + i] == ctx->fill);
 
    /* The application moves every bottom-level structure and says so. */
    struct vk_accel_struct_serialization_header *blob =
@@ -568,14 +586,15 @@ test_serialization(struct context *ctx, const struct build *b)
    check_structure(ctx, b, ctx->map + COPY, 0.0f, true);
 }
 
-/* Update the structure from the leaves at the first places. */
+/* Update the structure at image from the leaves at the first places. */
 static void
-refit(struct context *ctx, const struct build *b, uint32_t places)
+refit(struct context *ctx, const struct build *b, const uint8_t *image,
+      uint32_t places)
 {
-   memset(ctx->map + COUNTERS, 0, b->internal_bound * sizeof(uint32_t));
+   memset(ctx->map + COUNTERS, 0, (MAX2(places, 2) - 1) * sizeof(uint32_t));
    const struct hk_soft_refit_ir_args args = {
       .intermediate_bvh = ctx->address + IR,
-      .output_bvh = ctx->address + IMAGE,
+      .output_bvh = ctx->address + (image - ctx->map),
       .counters = ctx->address + COUNTERS,
       .ids = ctx->address + IDS,
       .geometry_type = b->type,
@@ -609,14 +628,12 @@ test_build(struct context *ctx, struct build *b, uint8_t fill)
    for (uint32_t i = 0; i < b->leaves; ++i)
       b->active_count += b->active[i];
    b->internal_bound = MAX2(b->leaves, 2) - 1;
-   b->size = sizeof(struct hk_bvh_header) +
-             ALIGN_POT(b->internal_bound * sizeof(struct hk_bvh_box_node) +
-                          b->leaves * b->out_stride,
-                       HK_BVH_NODE_PREFETCH_SIZE);
-   b->parent_table_offset = b->update ? b->size : 0;
-   if (b->update)
-      b->size += (b->internal_bound + b->leaves) * sizeof(uint32_t);
-   assert(b->size + GUARD_BYTES <= IMAGE_BYTES);
+   uint32_t parent_table_bound;
+   const uint32_t size_bound = as_size(b, b->leaves, &parent_table_bound);
+   assert(size_bound + GUARD_BYTES <= IMAGE_BYTES);
+   /* An updateable structure is laid out for the primitives it has. */
+   b->size = as_size(b, b->update ? b->active_count : b->leaves,
+                     &b->parent_table_offset);
 
    memset(ctx->map, ctx->fill, ARENA_BYTES);
    write_leaves(ctx, b, 0.0f);
@@ -633,8 +650,8 @@ test_build(struct context *ctx, struct build *b, uint8_t fill)
       .internal_node_bound = b->internal_bound,
       .leaf_node_bound = b->leaves,
       .geometry_type = b->type,
-      .as_size = b->size,
-      .parent_table_offset = b->parent_table_offset,
+      .as_size = size_bound,
+      .parent_table_offset = parent_table_bound,
    };
    run(ctx, ctx->encode, &encode, sizeof(encode), b->internal_bound + b->leaves);
    check_structure(ctx, b, ctx->map + IMAGE, 0.0f, false);
@@ -646,53 +663,151 @@ test_build(struct context *ctx, struct build *b, uint8_t fill)
       const float shift = 0.5f;
       memset(ctx->map + IR, ctx->fill, IMAGE - IR);
       write_leaves(ctx, b, shift);
-      refit(ctx, b, b->leaves);
+      refit(ctx, b, ctx->map + IMAGE, b->leaves);
       if (b->active_count)
          check_structure(ctx, b, ctx->map + IMAGE, shift, false);
    }
 }
 
-/* An indirect update counts places by the maximum of each geometry. When the
- * structure was built directly, the leaves of the second geometry then come
- * later than in the structure, some behind its last place. Those must not be
- * written anywhere or widen a box, and a direct update must still work. */
-static void
-test_larger_update(struct context *ctx, VkGeometryTypeKHR type, uint32_t first,
-                   uint32_t second, uint32_t unused, uint8_t fill)
+enum { SOURCE_GUARD = 0xa5, COPY_GUARD = 0x5a };
+
+/* Fills a region and returns where to put this many bytes in it: at its start,
+ * or with a page size, right before a page that nothing can access. */
+static uint8_t *
+place_before_guard(struct context *ctx, uint32_t region, uint32_t bytes,
+                   uint8_t guard, size_t page)
 {
-   struct build b = {.type = type, .update = true, .leaves = first + second};
-   memset(b.active, true, b.leaves);
+   uint8_t *start = ctx->map + region;
+   memset(start, guard, IMAGE_BYTES);
+   if (!page)
+      return start;
+   uint8_t *end =
+      (uint8_t *)ALIGN_POT((uintptr_t)start + IMAGE_BYTES / 4, page);
+   assert(bytes <= IMAGE_BYTES / 4 && end + page <= start + IMAGE_BYTES);
+   assert(!mprotect(end, page, PROT_NONE));
+   return end - bytes;
+}
+
+static void
+check_guard(uint8_t *end, uint8_t guard, size_t page)
+{
+   if (page)
+      assert(!mprotect(end, page, PROT_READ | PROT_WRITE));
+   for (unsigned i = 0; i < GUARD_BYTES; ++i)
+      assert(end[i] == guard);
+}
+
+/* Copies like the driver, and updates the copy if asked to. What follows the
+ * source differs from what follows the destination, so a copy of it shows.
+ * With a page size, reading it is an error too. Returns the destination. */
+static const uint8_t *
+copy_exactly(struct context *ctx, const struct build *b, uint32_t mode,
+             const uint8_t *data, uint32_t src_bytes, uint32_t dst_bytes,
+             bool update, size_t page)
+{
+   uint8_t *src =
+      place_before_guard(ctx, BLOB, src_bytes, SOURCE_GUARD, page);
+   uint8_t *dst = place_before_guard(ctx, COPY, dst_bytes, COPY_GUARD, page);
+   memcpy(src, data, src_bytes);
+
+   struct hk_soft_copy_args args = {
+      .src = ctx->address + (src - ctx->map),
+      .dst = ctx->address + (dst - ctx->map),
+      .mode = mode,
+   };
+   /* The driver limits the threads too, so that each copies several blocks of
+    * a large structure. One workgroup gets there with less memory. */
+   const uint32_t threads = MIN2(DIV_ROUND_UP(b->size, 16), 64);
+   const uint32_t passes = mode == HK_SOFT_COPY_CLONE ? 1 : 2;
+   for (args.pass = 0; args.pass < passes; ++args.pass)
+      run(ctx, ctx->copy, &args, sizeof(args), threads);
+   if (update)
+      refit(ctx, b, dst, b->leaves);
+
+   check_guard(src + src_bytes, SOURCE_GUARD, page);
+   check_guard(dst + dst_bytes, COPY_GUARD, page);
+   assert(!memcmp(src, data, src_bytes));
+   return dst;
+}
+
+/* An application only has to provide the size it got from the query, and its
+ * own data or the end of the buffer can follow right behind it. */
+static void
+test_exact_copies(struct context *ctx, struct build *b, size_t page)
+{
+   memset(b->active, true, b->leaves);
+   test_build(ctx, b, 0xcd);
+   const uint8_t *image = ctx->map + IMAGE;
+
+   /* A compacting copy is the same as a clone. */
+   const uint8_t *copy = copy_exactly(ctx, b, HK_SOFT_COPY_CLONE, image,
+                                      b->size, b->size, false, page);
+   assert(!memcmp(copy, image, b->size));
+
+   static uint8_t blob[IMAGE_BYTES / 4];
+   const struct hk_bvh_header *header = (const void *)image;
+   const uint32_t bytes = header->serialization_size;
+   assert(bytes <= sizeof(blob));
+   copy = copy_exactly(ctx, b, HK_SOFT_COPY_SERIALIZE, image, b->size, bytes,
+                       false, page);
+   assert(!memcmp(copy + bytes - b->size, image, b->size));
+   memcpy(blob, copy, bytes);
+   copy = copy_exactly(ctx, b, HK_SOFT_COPY_DESERIALIZE, blob, bytes, b->size,
+                       false, page);
+   assert(!memcmp(copy, image, b->size));
+
+   if (b->update) {
+      const float shift = 0.25f;
+      write_leaves(ctx, b, shift);
+      copy = copy_exactly(ctx, b, HK_SOFT_COPY_CLONE, image, b->size, b->size,
+                          true, page);
+      ctx->fill = COPY_GUARD;
+      if (b->leaves && !page)
+         check_structure(ctx, b, copy, shift, false);
+   }
+}
+
+/* Only the number of primitives of an update has to be that of the build: the
+ * most they could have been can differ, and a destination has room for that of
+ * the update. The build here has `spare` places without a primitive, updates
+ * have `update_spare`, and the last of those hold leaves that no update should
+ * have. Nothing may be written past what the destination has room for, no such
+ * leaf may widen a box, and the updates must be complete. */
+static void
+test_other_counts(struct context *ctx, VkGeometryTypeKHR type, uint32_t count,
+                  uint32_t spare, uint32_t update_spare, uint8_t fill)
+{
+   struct build b = {.type = type, .update = true, .leaves = count + spare};
+   memset(b.active, true, count);
    test_build(ctx, &b, fill);
 
-   const uint8_t *image = ctx->map + IMAGE;
-   const uint32_t table_bytes = b.size - b.parent_table_offset;
-   uint8_t table[8 * MAX_LEAVES];
-   assert(table_bytes <= sizeof(table));
-   memcpy(table, image + b.parent_table_offset, table_bytes);
+   /* What hk_cmd_refit_soft() copies for an update into another structure. */
+   const uint32_t places = count + update_spare;
+   uint32_t unused;
+   const uint32_t room = as_size(&b, places, &unused);
+   assert(b.size <= room && room + GUARD_BYTES <= IMAGE_BYTES);
+   const struct hk_soft_copy_args copy = {
+      .src = ctx->address + IMAGE,
+      .dst = ctx->address + COPY,
+      .mode = HK_SOFT_COPY_CLONE,
+   };
+   run(ctx, ctx->copy, &copy, sizeof(copy), DIV_ROUND_UP(room, 16));
+   check_structure(ctx, &b, ctx->map + COPY, 0.5f, false);
 
-   const float far_away = 1e6f;
-   const uint32_t places = b.leaves + unused;
-   memset(ctx->map + IR, ctx->fill, IMAGE - IR);
-   memset(ctx->map + IDS, 0xff, places * sizeof(uint32_t));
-   for (uint32_t i = 0; i < b.leaves; ++i) {
-      const uint32_t place = i < first ? i : i + unused;
-      write_leaf(ctx, &b, place, i,
-                 leaf_box(i, place < b.leaves ? 0.5f : far_away));
+   static const uint32_t images[] = {IMAGE, COPY};
+   for (unsigned i = 0; i < 2; ++i) {
+      const float shift = 0.25f * i;
+      memset(ctx->map + IR, ctx->fill, IMAGE - IR);
+      memset(ctx->map + IDS, 0xff, places * sizeof(uint32_t));
+      for (uint32_t place = 0; place < places; ++place) {
+         if (place < count)
+            write_leaf(ctx, &b, place, place, leaf_box(place, shift));
+         else if (place >= count + update_spare / 2)
+            write_leaf(ctx, &b, place, place, leaf_box(place, 1e6f));
+      }
+      refit(ctx, &b, ctx->map + images[i], places);
+      check_structure(ctx, &b, ctx->map + images[i], shift, false);
    }
-   refit(ctx, &b, places);
-   assert(!memcmp(table, image + b.parent_table_offset, table_bytes));
-   for (unsigned i = 0; i < GUARD_BYTES; ++i)
-      assert(image[b.size + i] == ctx->fill);
-   const struct hk_bvh_header *header = (const void *)image;
-   const struct hk_bvh_box_node *nodes = (const void *)(header + 1);
-   assert(header->bounds.max.x < far_away);
-   for (uint32_t i = 0; i < header->internal_node_count; ++i)
-      for (unsigned c = 0; c < 2; ++c)
-         assert(!(nodes[i].bounds[c].max.x >= far_away));
-
-   write_leaves(ctx, &b, 0.25f);
-   refit(ctx, &b, b.leaves);
-   check_structure(ctx, &b, image, 0.25f, false);
 }
 
 /* Visits the structure at image like hk_build_ray_traversal() does for a ray
@@ -848,13 +963,17 @@ main(void)
       {VK_GEOMETRY_TYPE_AABBS_KHR, true},
       {VK_GEOMETRY_TYPE_INSTANCES_KHR, false},
    };
-   unsigned builds = 0;
+   const size_t page = sysconf(_SC_PAGESIZE);
+   unsigned builds = 0, tails = 0;
    for (unsigned k = 0; k < ARRAY_SIZE(kinds); ++k) {
       struct build b = {.type = kinds[k].type, .update = kinds[k].update};
       /* Every pattern of up to six primitives, then larger builds in which
        * from none to nearly all are inactive. */
       for (b.leaves = 0; b.leaves <= 6; ++b.leaves) {
          for (uint32_t pattern = 0; pattern < 1u << b.leaves; ++pattern) {
+            /* The primitives of an updateable structure have the first places. */
+            if (b.update && (pattern & (pattern + 1)))
+               continue;
             for (uint32_t i = 0; i < b.leaves; ++i)
                b.active[i] = pattern >> i & 1;
             test_build(&ctx, &b, 0xcd);
@@ -864,21 +983,35 @@ main(void)
       }
       for (unsigned round = 0; round < 40; ++round) {
          b.leaves = round < 4 ? MAX_LEAVES : 7 + rand() % (MAX_LEAVES - 6);
+         const uint32_t count = b.leaves * (8 - round % 8) / 8;
          for (uint32_t i = 0; i < b.leaves; ++i)
-            b.active[i] = rand() % 8 >= round % 8;
+            b.active[i] = b.update ? i < count : rand() % 8 >= round % 8;
          test_build(&ctx, &b, 0xcd);
          test_build(&ctx, &b, 0);
          builds += 2;
       }
+      static const uint32_t copied[] = {0, 1, 2, 3, 4, 5, 6, 59, 60};
+      for (unsigned i = 0; i < ARRAY_SIZE(copied); ++i) {
+         b.leaves = copied[i];
+         test_exact_copies(&ctx, &b, 0);
+         ++builds;
+         /* Larger pages do not fit into the regions. */
+         if (page <= IMAGE_BYTES / 4) {
+            test_exact_copies(&ctx, &b, page);
+            ++builds;
+         }
+         tails |= 1u << (b.size % 16);
+      }
    }
-   static const uint32_t firsts[] = {1, 5}, seconds[] = {1, 2, 10},
-                         unused[] = {1, 5, 40};
-   for (unsigned i = 0; i < 2 * 3 * 3 * 4; ++i) {
-      test_larger_update(&ctx,
-                         i & 1 ? VK_GEOMETRY_TYPE_AABBS_KHR
-                               : VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                         firsts[i / 4 % 2], seconds[i / 8 % 3], unused[i / 24],
-                         i & 2 ? 0 : 0xcd);
+   /* The copies ended at every word of a block. */
+   assert(tails == (1u << 0 | 1u << 4 | 1u << 8 | 1u << 12));
+   static const uint32_t counts[] = {1, 2, 15, 60}, spares[] = {0, 1, 40};
+   for (unsigned i = 0; i < 4 * 3 * 3 * 4; ++i) {
+      test_other_counts(&ctx,
+                        i & 1 ? VK_GEOMETRY_TYPE_AABBS_KHR
+                              : VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                        counts[i / 4 % 4], spares[i / 16 % 3], spares[i / 48],
+                        i & 2 ? 0 : 0xcd);
       ++builds;
    }
    printf("hk_soft_bvh: %u builds right\n", builds);

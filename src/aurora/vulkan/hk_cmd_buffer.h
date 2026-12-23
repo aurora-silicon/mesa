@@ -3988,6 +3988,12 @@ struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
    uint64_t geometry_va;
    bool can_overlap;
+   /* The shader writes images. No flush recorded before the batch is emitted
+    * covers those writes. */
+   bool writes_images;
+   /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
+    * hk_flush_pending_indirect() gives that site its record. */
+   uint32_t lazy_twin_site;
 };
 
 static inline unsigned
@@ -4921,12 +4927,32 @@ struct hk_copy_region {
 };
 
 /* The batch's regions and workgroups, and the bounds of the bytes they read
- * and write for the conflict check. */
+ * and write for the conflict check. overlap is set if the regions are those of
+ * buffer copies the application recorded (hk_xfer_overlap_begin()). */
 struct hk_copy_batch {
+   bool overlap;
    uint32_t count;
    uint32_t groups;
    uint64_t src_lo, src_hi;
    uint64_t dst_lo, dst_hi;
+};
+
+/* The bytes a buffer copy, fill or update reads and writes. A range whose ends
+ * are equal is empty. */
+struct hk_xfer_range {
+   uint64_t src_lo, src_hi;
+   uint64_t dst_lo, dst_hi;
+};
+
+/* The buffer copies, fills and updates of compute stream cs that may still run
+ * when its next launch starts (hk_xfer_overlap_begin()). The next one after
+ * HK_XFER_OVERLAP_MAX waits for them, which bounds the search for a conflict. */
+#define HK_XFER_OVERLAP_MAX 16u
+
+struct hk_xfer_overlap {
+   const struct hk_cs *cs;
+   uint32_t count;
+   struct hk_xfer_range ranges[HK_XFER_OVERLAP_MAX];
 };
 
 #define HK_COPY_PENDING_QCOPY_WRITES_MAX 16u
@@ -5419,8 +5445,9 @@ struct hk_cmd_buffer {
        * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
       uint8_t anatomy_as_mode;
 
-      /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
-       * whose consecutive launches may overlap on AGX3 CDM. */
+      /* Scoped around independent transfer meta dispatches (tiled uploads,
+       * buffer copies, fills and updates) whose consecutive launches may
+       * overlap on AGX3 CDM. */
       bool meta_overlap;
 
       /* Scoped around pure Buffer->Image transfer uploads so consecutive
@@ -5431,6 +5458,15 @@ struct hk_cmd_buffer {
       /* Scoped around a buffer copy or fill when each of its buffers has one
        * GPU address only (hk_buffer_has_one_address()). */
       bool xfer_one_address_recording;
+
+      /* Stores of earlier renders' shaders that a use of the same memory
+       * through another address does not see yet (enum hk_render_stores).
+       * Only where a flush can make them visible
+       * (hk_flush_render_stores()). */
+      uint8_t render_stores;
+      /* The last render pass instance was suspended: only the one that resumes
+       * it may follow, if need be in the next command buffer. */
+      bool render_suspended;
 
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
@@ -5721,6 +5757,7 @@ struct hk_cmd_buffer {
    struct hk_copy_pending copy_pending;
    /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
    struct hk_copy_region *copy_regions;
+   struct hk_xfer_overlap xfer_overlap;
 
    /* Tiled CopyBufferToImage regions queued across consecutive calls or
     * multi-region uploads (hk_cmd_meta.c). */
@@ -5808,6 +5845,8 @@ struct hk_cmd_buffer {
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
+      /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
+      uint8_t heap_slots;
    } submit_summary;
 
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
@@ -5914,6 +5953,21 @@ hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
 
+/* The shaders of a render may store to memory. Kept where a flush can make the
+ * stores visible at every address of the memory. */
+static inline void
+hk_note_render_stores(struct hk_cmd_buffer *cmd)
+{
+   if (agx_chip_cdm_flush_reaches_render_stores(
+          hk_cmd_buffer_device(cmd)->dev.chip))
+      cmd->state.render_stores |= HK_RENDER_STORES_PENDING;
+}
+
+/* Flush such stores before a dependency that lets later work use their memory,
+ * while memory may have a second address. */
+void hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *info);
+
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
  * buffer that waits for an event the host may set. Such a wait is the one way
@@ -6004,10 +6058,12 @@ bool hk_g17p_append_indirect_helper(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     const struct agx3_compute_program *helper);
 
 /* Queue an indirect launch whose geometry is, or by the end of the batch's
- * helpers will be, at geometry_va. Emits nothing. */
-void hk_g17p_queue_indirect(struct hk_cs *cs,
-                            const struct agx3_compute_program *launch,
-                            uint64_t geometry_va, bool can_overlap);
+ * helpers will be, at geometry_va. Emits nothing. The returned entry is valid
+ * until the next launch is queued or the batch is flushed. */
+struct hk_g17p_pending_indirect *
+hk_g17p_queue_indirect(struct hk_cs *cs,
+                       const struct agx3_compute_program *launch,
+                       uint64_t geometry_va, bool can_overlap);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
@@ -6050,6 +6106,8 @@ struct hk_lazy_twin_site {
    enum hk_lazy_twin_site_kind kind;
    struct hk_lazy_twin_ref *ref;
    struct hk_cs *cs;
+   /* The launch or state record to patch. NULL while an indirect launch waits
+    * in hk_cs::pending_indirect. */
    void *record;
 
    bool needs_border;
@@ -6190,6 +6248,11 @@ void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
                                        struct hk_lazy_twin_site *site,
                                        const struct hk_descriptor_state *desc,
                                        uint16_t minmax_set_mask);
+/* Add a patch site if a lazy twin may still replace its shader. Returns one
+ * more than the site's index in cmd->lazy_twin_sites, or 0 if none was added. */
+uint32_t hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                          const struct hk_lazy_twin_site *site);
+/* As above, for a record that is already in the stream. */
 void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
 
