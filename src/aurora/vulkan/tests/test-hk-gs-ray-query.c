@@ -14,12 +14,12 @@
 } } while (0)
 
 static bool
-check_variant(nir_shader *nir, bool raster, bool require_query, bool instances)
+check_variant(nir_shader *nir, bool raster, bool require_query)
 {
    if (!nir)
       return !require_query;
    nir_validate_shader(nir, "GS native query split");
-   unsigned intersects = 0, context_footers = 0, as_loads = 0, table_stores = 0;
+   unsigned intersects = 0, context_footers = 0, as_loads = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -37,22 +37,16 @@ check_variant(nir_shader *nir, bool raster, bool require_query, bool instances)
              intr->def.bit_size == 64 && nir_src_is_const(intr->src[0]) &&
              nir_src_as_uint(intr->src[0]) == 0x10003000000ull)
             ++as_loads;
-         if (intr->intrinsic == nir_intrinsic_store_global &&
-             intr->src[0].ssa->bit_size == 64)
-            ++table_stores;
       }
    }
    CHECK(nir->info.ray_queries == 0);
-   if (require_query) {
+   if (require_query)
       CHECK(intersects && context_footers && as_loads);
-      if (!instances)
-         CHECK(table_stores);
-   }
    return true;
 }
 
 static bool
-check_split(bool dynamic_count, bool instances)
+check_split(bool dynamic_count)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "GS AS descriptor query");
@@ -94,15 +88,13 @@ check_split(bool dynamic_count, bool instances)
    CHECK(b.shader->info.ray_queries == 1);
    agx_preprocess_nir_g17p(b.shader);
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
+      .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .launch_header = 0x210000,
+      .candidates = true,
       .compute_kernel = true,
       .graphics_stage = true,
    };
@@ -113,14 +105,14 @@ check_split(bool dynamic_count, bool instances)
                          NULL, false));
    CHECK(rast && rast->info.stage == MESA_SHADER_VERTEX);
    CHECK(!!count == dynamic_count);
-   CHECK(check_variant(rast, true, true, instances));
-   CHECK(check_variant(b.shader, false, dynamic_count, instances));
-   CHECK(check_variant(count, false, dynamic_count, instances));
+   CHECK(check_variant(rast, true, true));
+   CHECK(check_variant(b.shader, false, dynamic_count));
+   CHECK(check_variant(count, false, dynamic_count));
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
    ralloc_free(pre_gs);
-   printf("GS query split: dynamic=%u instances=%u PASS\n", dynamic_count, instances);
+   printf("GS query split: dynamic=%u PASS\n", dynamic_count);
    return true;
 }
 
@@ -134,7 +126,7 @@ static unsigned count_intrinsics(nir_shader *nir, nir_intrinsic_op op);
  */
 static bool
 check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
-                   bool instances, enum poly_gs_side_effects side_effects)
+                   bool candidates, enum poly_gs_side_effects side_effects)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "GS query atomic guard");
@@ -157,7 +149,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_push_if(&b, nir_ieq_imm(&b, flag, 0));
    nir_def *as = nir_load_global_constant(&b, 1, 64,
       nir_imm_int64(&b, 0x10003000000ull), .align_mul = 8);
-   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, instances ? 0 : 1),
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, candidates ? 0 : 1),
       nir_imm_int(&b, 255),
       nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 1),
       nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
@@ -167,7 +159,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
    nir_def *type = nir_rq_load(&b, 1, 32, rq,
       .ray_query_value = nir_ray_query_value_intersection_type,
-      .committed = !instances);
+      .committed = !candidates);
    nir_store_var(&b, found, nir_ior(&b, nir_load_var(&b, found),
       nir_ine_imm(&b, type, 0)), 1);
    nir_pop_loop(&b, NULL);
@@ -186,15 +178,13 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
+      .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .launch_header = 0x210000,
+      .candidates = true,
       .compute_kernel = true,
       .graphics_stage = true,
    };
@@ -246,7 +236,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_validate_shader(b.shader, "GS prepass query policy");
    nir_validate_shader(rast, "GS replay retains query election and success");
    if (native)
-      CHECK(check_variant(rast, true, true, instances));
+      CHECK(check_variant(rast, true, true));
    if (sw) {
       /* The replay keeps the election and runs the lowered traversal. */
       CHECK(count_intrinsics(rast, nir_intrinsic_rq_initialize) == 0);
@@ -254,8 +244,8 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
       CHECK(rast->info.ray_queries == 0 && b.shader->info.ray_queries == 0);
       CHECK(has_loop(rast));
    }
-   printf("GS query election: native=%u sw_mode=%u instances=%u PASS\n", native,
-          sw_mode, instances);
+   printf("GS query election: native=%u sw_mode=%u candidates=%u PASS\n", native,
+          sw_mode, candidates);
    ralloc_free(b.shader); ralloc_free(count); ralloc_free(rast); ralloc_free(pre);
    return true;
 }
@@ -1065,6 +1055,39 @@ check_no_unlowered_elect(nir_shader *nir)
    return true;
 }
 
+/* The main kernel of a geometry shader as the backend gets it on AGX3B. */
+static bool
+check_gs_main_compiles_g17p(nir_shader *gs)
+{
+   gs->info.stage = MESA_SHADER_COMPUTE;
+   gs->info.workgroup_size[0] = 32;
+   gs->info.workgroup_size[1] = 1;
+   gs->info.workgroup_size[2] = 1;
+   nir_foreach_block(block, nir_shader_get_entrypoint(gs)) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly ||
+             intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly) {
+            nir_builder lb = nir_builder_at(nir_before_instr(instr));
+            nir_def *p = nir_load_preamble(&lb, 1, 64, .base = 176);
+            nir_def_replace(&intr->def, p);
+         }
+      }
+   }
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(gs, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   return true;
+}
+
 static bool
 check_gen1_gs_rq_compile_g17p(void)
 {
@@ -1102,8 +1125,8 @@ check_gen1_gs_rq_compile_g17p(void)
 
    const struct agx_gen1_ray_query_layout rq_layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .launch_header = 0x210000, .instance_traversal = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
       .candidates = true, .graphics_stage = true, .compute_kernel = true,
    };
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
@@ -1117,34 +1140,145 @@ check_gen1_gs_rq_compile_g17p(void)
    CHECK(check_no_unlowered_elect(pre));
 
    CHECK(rast != NULL);
-   b.shader->info.stage = MESA_SHADER_COMPUTE;
-   b.shader->info.workgroup_size[0] = 32;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
-      nir_foreach_instr_safe(instr, block) {
+   CHECK(check_gs_main_compiles_g17p(b.shader));
+
+   printf("GS Gen1 RQ G17P compile: PASS\n");
+   ralloc_free(b.shader);
+   ralloc_free(count);
+   ralloc_free(rast);
+   ralloc_free(pre);
+   return true;
+}
+
+static bool
+is_indexed(nir_src src)
+{
+   nir_deref_instr *deref = nir_src_as_deref(src);
+   return deref && nir_deref_instr_has_indirect(deref);
+}
+
+static bool
+check_no_indexed_temp(nir_shader *nir)
+{
+   if (!nir)
+      return true;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly ||
-             intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly) {
-            nir_builder lb = nir_builder_at(nir_before_instr(instr));
-            nir_def *p = nir_load_preamble(&lb, 1, 64, .base = 176);
-            nir_def_replace(&intr->def, p);
-         }
+         if (intr->intrinsic == nir_intrinsic_load_deref ||
+             intr->intrinsic == nir_intrinsic_store_deref)
+            CHECK(!is_indexed(intr->src[0]));
       }
    }
-   struct agx_shader_key key = {
-      .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
-      .no_preamble = true,
-      .has_scratch = true,
-   };
-   struct agx_shader_part part = {0};
-   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
-   CHECK(part.info.uses_ray_traversal && part.info.main_size);
-   free(part.binary);
+   return true;
+}
 
-   printf("GS Gen1 RQ G17P compile: PASS\n");
+static nir_def *
+indexed_query(nir_builder *b, nir_variable *queries, nir_variable *i)
+{
+   return &nir_build_deref_array(b, nir_build_deref_var(b, queries),
+                                 nir_load_var(b, i))->def;
+}
+
+/* A loop counter picks the query. The lowering keeps the state of each query in
+ * an array of its own, which the same counter indexes: the main kernel must not
+ * reach the backend with those. 17 results are more than
+ * AGX_SCRATCH_ARRAY_THRESHOLD_B, so they take the way through scratch. */
+static bool
+check_gen1_gs_rq_array(unsigned length)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS Gen1 RQ array");
+   b.shader->info.io_lowered = true;
+   b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
+   b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
+   b.shader->info.gs.vertices_in = 1;
+   b.shader->info.gs.vertices_out = 1;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_variable *queries = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_uint64_t_type(), length, 0), "queries");
+   queries->data.ray_query = true;
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *sum =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+      nir_imm_int64(&b, 0x10004000100ull), .align_mul = 8);
+
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, i), length));
+   nir_def *origin = nir_vec3(&b, nir_u2f32(&b, nir_load_var(&b, i)),
+                              nir_imm_float(&b, 0), nir_imm_float(&b, 0));
+   nir_rq_initialize(&b, indexed_query(&b, queries, i), as,
+      nir_imm_int(&b, 1 /* opaque */), nir_imm_int(&b, 255), origin,
+      nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 9));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b,
+      nir_rq_proceed(&b, 1, indexed_query(&b, queries, i))));
+   nir_pop_loop(&b, NULL);
+   nir_store_var(&b, i, nir_iadd_imm(&b, nir_load_var(&b, i), 1), 1);
+   nir_pop_loop(&b, NULL);
+
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, sum, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, i), length));
+   nir_def *type = nir_rq_load(&b, 1, 32, indexed_query(&b, queries, i),
+      .ray_query_value = nir_ray_query_value_intersection_type,
+      .committed = true);
+   nir_store_var(&b, sum, nir_iadd(&b, nir_load_var(&b, sum), type), 1);
+   nir_store_var(&b, i, nir_iadd_imm(&b, nir_load_var(&b, i), 1), 1);
+   nir_pop_loop(&b, NULL);
+
+   nir_def *hits = nir_load_var(&b, sum);
+   nir_push_if(&b, nir_ine_imm(&b, hits, 0));
+   nir_store_output(&b, nir_vec4(&b, nir_u2f32(&b, hits), nir_imm_float(&b, 0),
+                                 nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   nir_emit_vertex(&b, 0);
+   nir_pop_if(&b, NULL);
+   nir_shader_gather_info(b.shader, b.impl);
+   agx_preprocess_nir_g17p(b.shader);
+
+   /* Without a query that is still indexed the rest shows nothing. */
+   bool indexed = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_rq_initialize)
+            indexed |= is_indexed(nir_instr_as_intrinsic(instr)->src[0]);
+      }
+   }
+   CHECK(indexed);
+
+   const struct agx_gen1_ray_query_layout rq_layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
+      .candidates = true, .graphics_stage = true, .compute_kernel = true,
+   };
+   nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+   struct poly_gs_info info;
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, &rq_layout,
+                         HK_GS_RAY_QUERY_NONE, POLY_GS_SIDE_EFFECTS_REPLAY,
+                         NULL, false));
+   CHECK(rast != NULL);
+   CHECK(check_no_indexed_temp(b.shader));
+   CHECK(check_no_indexed_temp(count));
+   CHECK(check_no_indexed_temp(rast));
+   CHECK((b.shader->scratch_size != 0) ==
+         (length * 16 > AGX_SCRATCH_ARRAY_THRESHOLD_B));
+   CHECK(check_gs_main_compiles_g17p(b.shader));
+
+   printf("GS Gen1 RQ array of %u: PASS\n", length);
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -1175,8 +1309,7 @@ main(void)
    valid &= check_atomic_guard(false, HK_GS_RAY_QUERY_M5_SW, false,
                                POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
    for (unsigned dynamic = 0; dynamic < 2; ++dynamic)
-      for (unsigned instances = 0; instances < 2; ++instances)
-         valid &= check_split(dynamic, instances);
+      valid &= check_split(dynamic);
    valid &= check_main_side_effects(false, false);
    valid &= check_main_side_effects(true, false);
    valid &= check_main_side_effects(true, true);
@@ -1191,6 +1324,8 @@ main(void)
    valid &= check_independent_fallback_quad_ballot();
    valid &= check_independent_fallback_unroll_mismatch();
    valid &= check_gen1_gs_rq_compile_g17p();
+   valid &= check_gen1_gs_rq_array(3);
+   valid &= check_gen1_gs_rq_array(17);
    glsl_type_singleton_decref();
    return valid ? 0 : 1;
 }

@@ -2732,7 +2732,9 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
       const uint64_t reserved = group ? group->reserved_halves : 0;
       bool placed = false;
       bool have_fallback = false;
+      bool fallback_own_slot = false;
       uint16_t fallback_coord = staging_base;
+      const uint16_t slot_bit = 1u << (slot - 1);
       for (unsigned c = 0; c < max_banks && !placed; ++c) {
          const uint16_t start = first + 8 * c;
          const uint16_t check_start = banked_read ? start : 0;
@@ -2741,8 +2743,10 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
             continue;
          const uint16_t conflict = agx3_staging_conflicts(
             banks, check_start, bank_span);
-         if (!have_fallback) {
+         const bool own_slot = conflict == slot_bit;
+         if (!have_fallback || (own_slot && !fallback_own_slot)) {
             have_fallback = true;
+            fallback_own_slot = own_slot;
             bank_retire = conflict;
             fallback_coord = banked_read ? start : staging_base;
          }
@@ -4804,6 +4808,9 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
  * back-to-back static TPS COPY stores onto one shared scoreboard slot. */
 #define AGX3_SPILL_STORE_JOIN_CLASS 3
 #define AGX3_SPILL_STORE_JOIN_LIMIT 8
+/* Allocator join class shared by the image loads of AGX3B compute kernels. */
+#define AGX3_IMAGE_LOAD_JOIN_CLASS 4
+#define AGX3_IMAGE_LOAD_JOIN_LIMIT 8
 
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
@@ -6202,9 +6209,10 @@ agx3_norm_srgb_mode(const agx_instr *I, bool two_lanes, uint8_t *srgb)
 }
 
 /*
- * `fltnorm`: pack two 32-bit floats, clamped and scaled, into the two halves
- * of one 16-bit register, one per channel pair before an 8-bit normalized
- * tile store (agx_pack_normalized_agx3()). A null second source selects the
+ * `fltnorm`: pack two floats, clamped and scaled, into the two halves of one
+ * 16-bit register, one per channel pair before an 8-bit normalized tile store
+ * (agx_pack_normalized_agx3()). Each register lane is a word, or, where
+ * allow_f16 is set, a half for an 8-bit target. A null second source selects the
  * single-lane form for an odd trailing channel. Both sources are marked
  * still live: RA drops kill/discard, so last use is unknown here, and "live"
  * is the conservative hint.
@@ -16161,8 +16169,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (I->dim != AGX_DIM_2D_ARRAY)
                e->transient_slots = 1u << 1;
          }
+         /* An image load on slot 1 waits for the one before it: its own
+          * coordinate COPYs signal the slot which that load still holds.
+          * Compute kernels rotate their image loads over the slots as they do
+          * texel fetches. A register LOD keeps slot 1 (above), and so does
+          * the read of a kernel that reads and writes one image each. */
+         const bool rotated_image_load =
+            enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_IMAGE_LOAD &&
+            ctx->stage == MESA_SHADER_COMPUTE && !g17p_storage_image_protocol;
          if ((enc == AGX_ISA_ENCODING_AGX3B &&
-              I->op == AGX_OPCODE_IMAGE_LOAD) ||
+              I->op == AGX_OPCODE_IMAGE_LOAD && !rotated_image_load) ||
               /* Keep compact reads in the established slot-1 block ending
                * at half 24. Reusing this slot retires its previous generation
                * through the normal dependency allocator. */
@@ -16206,6 +16222,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             e->preferred_slot = 1;
          if (I->agx3_tex_coords_staged && !partial_staged_pub)
             e->preferred_slot = 1;
+         if (rotated_image_load && !e->preferred_slot) {
+            e->join_class = AGX3_IMAGE_LOAD_JOIN_CLASS;
+            e->join_limit = AGX3_IMAGE_LOAD_JOIN_LIMIT;
+         }
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
                 enc, ctx->key->dev.emit_agx3d, ctx->stage, I)) {
@@ -19629,9 +19649,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                ctx->agx3_colour_link.opaque_pack ?
                   &ctx->agx3_colour_link.packs[g17p_link_packs_seen++] : NULL;
             if (!agx3_emit_fltnorm(emission, enc, I, wait, first,
-                                   enc == AGX_ISA_ENCODING_AGX3C &&
-                                      !ctx->key->dev.emit_agx3d,
-                                   link_desc))
+                                   !ctx->key->dev.emit_agx3d, link_desc))
                AGX3_REFUSE(I);
             ctx->agx3_fltnorm_start |= first;
             continue;
@@ -19981,11 +19999,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
             }
             /* Native C multisample stores retain a reused payload with
-             * f13=0 and release it only at its last use. B's raw32 stores
-             * retain their own policy. */
+             * f13=0 and release it only at its last use: a released payload
+             * reads back as zero, and the samples of a pixel often store the
+             * same one. That holds for every multisample shape, also for one
+             * that reads the tile or that no protocol above recognizes. B's
+             * raw32 stores retain their own policy. */
             const bool store_f13 = enc == AGX_ISA_ENCODING_AGX3C &&
-               ((!g17p_multi_background &&
-                 (!g17p_sample_colour_stores || ctx->key->fs.nr_samples <= 1)) ||
+               ((!g17p_multi_background && ctx->key->fs.nr_samples <= 1) ||
                 I->src[0].kill || I->src[0].discard);
             if (!agx3_emit_tile(emission, enc, I, slot, wait, first, last,
                                 g17p_multi_background ||

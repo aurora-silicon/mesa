@@ -29,7 +29,6 @@
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "hk_nir_sampler_bias.h"
-#include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
@@ -11022,9 +11021,9 @@ tex_ycbcr_sampler(nir_tex_instr *tex, const void *state)
 }
 
 /* The LOD bias of a sample's immutable sampler, for
- * hk_lower_g17p_sampler_bias(): the value hk_CreateSampler() stored in the
- * sampler descriptor, and its filters, all of which
- * hk_descriptor_set_layout_hash() keys the shader cache on. A dynamically
+ * hk_lower_g17p_sampler_bias() and hk_nir_fold_known_lod_bias(): the value
+ * hk_CreateSampler() stored in the sampler descriptor, and its filters, all of
+ * which hk_descriptor_set_layout_hash() keys the shader cache on. A dynamically
  * indexed, non-immutable or YCbCr sampler is not known. */
 static bool
 hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
@@ -12762,30 +12761,27 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
     * layout so mixed render passes never race on SCS[0x600c]. Every AGX3B
     * chip with Gen1 ray tracing allocates gen1_rq_compact_state and uses
     * the compact 88 B/thread Profile 1 layout for eligible compute shaders. */
-   const bool compact = dev->gen1_rq_instances &&
+   const bool compact = dev->gen1_native_rq &&
       agx_chip_gen1_rt(dev->dev.chip) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
-   const bool candidates = dev->gen1_rq_candidates && !compact;
+   const bool candidates = !compact;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
-      .status_uniform = candidates ? 128 :
-                        dev->gen1_rq_instances ? 130 : 128,
-      .instance_traversal = dev->gen1_rq_instances,
+      .status_uniform = candidates ? 128 : 130,
       .candidates = candidates,
-      .as_table_first = dev->gen1_rq_instances ? HK_GEN1_AS_TABLE_AS_SLOTS : 1,
       .launch_header = candidates ? 0x210000 : 0x110000,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .fragment_shader = dev->gen1_native_fragment_rq,
-      .graphics_stage = dev->gen1_native_graphics_rq &&
+      .fragment_shader = dev->gen1_native_rq,
+      .graphics_stage = dev->gen1_native_rq &&
          ((nir->info.stage == MESA_SHADER_VERTEX &&
            !(next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                                 VK_SHADER_STAGE_GEOMETRY_BIT))) ||
           (nir->info.stage == MESA_SHADER_TESS_EVAL &&
            !(next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT))),
-      .compute_kernel = dev->gen1_native_graphics_rq,
+      .compute_kernel = dev->gen1_native_rq,
       .position_fetch = position_fetch,
       .dispatch_group_count_offset = nir->info.stage == MESA_SHADER_COMPUTE
          ? hk_root_descriptor_offset(cs.group_count_addr) : 0,
@@ -12819,8 +12815,7 @@ hk_native_rq_profile(const struct hk_device *dev)
 bool
 hk_tes_ray_queries_in_compute(const struct hk_device *dev)
 {
-   return agx_chip_gen1_rt(dev->dev.chip) &&
-          dev->gen1_native_rq && dev->gen1_native_graphics_rq;
+   return agx_chip_gen1_rt(dev->dev.chip) && dev->gen1_native_rq;
 }
 
 /* Whether a G17P mesh shader gets a compute variant (HK_MESH_VARIANT_SW):
@@ -13179,21 +13174,22 @@ hk_nir_lod_bias_trigger_mask(struct hk_device *dev, const nir_shader *nir,
                              uint32_t set_layout_count,
                              struct vk_descriptor_set_layout *const *set_layouts)
 {
+   const struct lower_ycbcr_state layouts = {
+      .select_border_sampler =
+         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   const struct hk_sampler_bias_lookup lookup = {
+      .known = hk_immutable_sampler_bias,
+      .state = &layouts,
+      .immediate_level =
+         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B,
+   };
    if (agx_chip_agx3_path(dev->dev.chip) &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
-      const struct lower_ycbcr_state layouts = {
-         .select_border_sampler =
-            agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
-         .set_layout_count = set_layout_count,
-         .set_layouts = set_layouts,
-      };
-      const struct hk_sampler_bias_lookup lookup = {
-         .known = hk_immutable_sampler_bias,
-         .state = &layouts,
-      };
+       agx_chip_sampler_has_lod_bias(dev->dev.chip))
       return hk_nir_g17p_lod_bias_trigger_mask(nir, &lookup);
-   }
-   return hk_nir_has_lod_bias_ops(nir) ? HK_LOD_BIAS_EMU_ALL : 0;
+   return hk_nir_gen4_lod_bias_trigger_mask(nir, &lookup);
 }
 
 static bool
@@ -14026,10 +14022,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   agx_chip_descriptor_generation(dev->dev.chip));
       }
    }
-   if (agx_chip_agx3_path(dev->dev.chip) &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
-      NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
-   }
+   NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
    if (min_lod_mask) {
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
                agx_chip_descriptor_generation(dev->dev.chip), min_lod_mask);
@@ -14470,9 +14463,28 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * G17P txb is handled separately below: its two biases must be added
     * before the sampler/instruction's fixed-point quantization.
     */
-   const bool support_lod_bias =
-      !defer_lod_bias &&
+   const bool gen4_sampler =
       agx_chip_sampler_generation(dev->dev.chip) == AGX_SAMPLER_GENERATION_GEN4;
+   const bool support_lod_bias = !defer_lod_bias && gen4_sampler;
+
+   const struct lower_ycbcr_state layouts = {
+      .select_border_sampler =
+         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   /* An immutable sampler's bias is known here, so only the other samplers
+    * load theirs, below or in a twin compiled once a biased sampler exists.
+    * hk_nir_lod_bias_trigger_mask() uses the same lookup. */
+   if (gen4_sampler) {
+      const struct hk_sampler_bias_lookup lookup = {
+         .known = hk_immutable_sampler_bias,
+         .state = &layouts,
+         .immediate_level =
+            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B,
+      };
+      NIR_PASS(_, nir, hk_nir_fold_known_lod_bias, &lookup);
+   }
 
    /* G17P's texture_load has no witnessed integer-offset form, and a txf
     * offset is defined as plain integer coordinate addition, so fold it into
@@ -14497,12 +14509,6 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_texture_early,
                support_lod_bias);
 
-   const struct lower_ycbcr_state layouts = {
-      .select_border_sampler =
-         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
-      .set_layout_count = set_layout_count,
-      .set_layouts = set_layouts,
-   };
    if (agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
       const struct hk_sampler_bias_lookup lookup = {
@@ -18209,9 +18215,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
    bool default_layer = true;
-   if ((sw_stage == MESA_SHADER_FRAGMENT && dev->gen1_native_fragment_rq) ||
-       (sw_stage != MESA_SHADER_FRAGMENT && sw_stage != MESA_SHADER_COMPUTE &&
-        dev->gen1_native_graphics_rq)) {
+   if (sw_stage != MESA_SHADER_COMPUTE && dev->gen1_native_rq) {
       nir_foreach_function_impl(impl, nir) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -18783,7 +18787,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          }
 
          /* The query-state flag above was gathered before this lowering. */
-         if (dev->gen1_native_graphics_rq)
+         if (dev->gen1_native_rq)
             shader->info.agx3_gen1_fragment_rq = hk_nir_has_ray_query(nir);
       }
    }
@@ -21131,8 +21135,7 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
    const uint32_t dev_flags =
       ((uab & HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 0) : 0u) |
       ((uab & HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND) ? (1u << 1) : 0u) |
-      (rt && dev->gen1_native_rq ? (1u << 2) : 0u) |
-      (rt && dev->gen1_native_fragment_rq ? (1u << 3) : 0u) |
+      (rt && dev->gen1_native_rq ? (3u << 2) : 0u) |
       (rt && dev->m5_rt.enabled ? (1u << 4) : 0u) |
       (dev->dev.compute_placement ? (1u << 5) : 0u) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? (1u << 6) : 0u) |
@@ -25438,7 +25441,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct agx_gen1_ray_query_layout rq_layout =
          hk_gen1_ray_query_layout(dev, nir, 0);
       /* The raster replay is always a hardware vertex shader. */
-      rq_layout.graphics_stage = dev->gen1_native_graphics_rq;
+      rq_layout.graphics_stage = dev->gen1_native_rq;
       const enum poly_gs_side_effects side_effects =
          hk_gs_side_effects_mode(dev->dev.chip);
       /* Software queries (AGX2/generic and M5) are lowered per variant by the
@@ -25743,7 +25746,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                 * ABI then starts at 168, as the prolog key and the bound
                 * uniform ranges already assume. */
                const bool query_prefix =
-                  dev->gen1_native_graphics_rq && hk_nir_has_ray_query(clone);
+                  dev->gen1_native_rq && hk_nir_has_ray_query(clone);
                agx_nir_lower_non_monolithic_uniforms_at(clone, nr,
                                                         query_prefix ? 168 : 0);
             }
