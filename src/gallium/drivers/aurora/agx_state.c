@@ -19106,6 +19106,17 @@ agx_upload_draw_params(struct agx_batch *batch,
    }
 }
 
+/* Where the kernels that tessellate count. A draw that M5 repeats for each
+ * attachment counts once. */
+static uint64_t
+agx_tess_query_address(struct agx_batch *batch, struct agx_query *query)
+{
+   const struct agx_context *ctx = batch->ctx;
+   const bool repeated = ctx->g17g_mrt_split && ctx->g17g_mrt_pass;
+
+   return agx_get_query_address(batch, repeated ? NULL : query);
+}
+
 static void
 agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -19245,7 +19256,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct poly_tess_params params = {
       .heap = heap,
       .tcs_stride_el = tcs->tess.output_stride / 4,
-      .statistic = agx_get_query_address(
+      .statistic = agx_tess_query_address(
          batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_DS_INVOCATIONS]),
       .input_patch_size = patch_vertices,
       .output_patch_size = tcs->tess.output_patch_size,
@@ -19364,9 +19375,9 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    agx_launch(batch, tcs_grid, agx_workgroup(tcs->tess.output_patch_size, 1, 1),
               ctx->tcs, NULL, MESA_SHADER_TESS_CTRL, 0, 0);
 
-   uint64_t c_prims = agx_get_query_address(
+   uint64_t c_prims = agx_tess_query_address(
       batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES]);
-   uint64_t c_invs = agx_get_query_address(
+   uint64_t c_invs = agx_tess_query_address(
       batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]);
 
    /* Primitives generated: elsewhere a passthrough geometry shader counts
@@ -19374,7 +19385,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
     * poly_increment_counters() skips a null pointer. */
    uint64_t prims_generated =
       m5 && ctx->active_queries && ctx->prims_generated[0]
-         ? agx_get_query_address(batch, ctx->prims_generated[0])
+         ? agx_tess_query_address(batch, ctx->prims_generated[0])
          : 0;
 
    /* If there's a geometry shader, it will increment the clipper stats.

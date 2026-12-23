@@ -216,6 +216,10 @@ static void (*real_draw_vbo)(struct pipe_context *,
 static bool nested;
 static unsigned hw_draws, lost_draws, kernels;
 
+/* The query of query_draw(), and the draws that let a kernel write to it */
+static struct agx_query *active_query;
+static unsigned counted_draws;
+
 static void
 hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               unsigned drawid_offset,
@@ -228,7 +232,7 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    if (!nested) {
       const struct agx_context *ctx = agx_context(pctx);
-      const struct agx_batch *batch = ctx->batch;
+      struct agx_batch *batch = ctx->batch;
       const bool discard = ctx->rast->base.rasterizer_discard;
       hw_draws++;
       lost_draws += !batch || (!batch->draws && !discard) ||
@@ -236,6 +240,11 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (batch) {
          kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
                                                struct agx_cdm_dispatch);
+         if (active_query) {
+            const unsigned i = agx_batch_idx(batch);
+            counted_draws +=
+               active_query->writer_generation[i] == ctx->batches.generation[i];
+         }
       }
    }
    nested = true;
@@ -250,8 +259,10 @@ query_draw(struct pipe_context *pctx, unsigned type, unsigned index,
    struct pipe_query *query = pctx->create_query(pctx, type, index);
    CHECK(query && pctx->begin_query(pctx, query));
 
-   hw_draws = lost_draws = kernels = 0;
+   hw_draws = lost_draws = kernels = counted_draws = 0;
+   active_query = (struct agx_query *)query;
    pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   active_query = NULL;
    CHECK(pctx->end_query(pctx, query));
 
    union pipe_query_result result = {0};
@@ -398,6 +409,12 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
       expect(name, "number of kernels", kernels,
              tess_kernels + !(tess && clipper));
    }
+
+   /* The kernels that tessellate count these, too. Without them the CPU does. */
+   query_draw(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0, info, count);
+   expect(name, "number of draws on the GPU", hw_draws, passes);
+   expect(name, "number of draws whose kernels count generated primitives",
+          counted_draws, tess);
 }
 
 /* One query for more draws than the compute stream of a batch has room for: it
@@ -568,6 +585,10 @@ main(void)
       .mode = MESA_PRIM_PATCHES,
       .instance_count = 2,
    };
+   const struct pipe_draw_info patches_3x = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 3,
+   };
 
    test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1);
    test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1);
@@ -593,6 +614,10 @@ main(void)
       /* The driver adds the control shader. */
       pctx->bind_tes_state(pctx, tes);
       test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1);
+      bind_targets(pctx, ms, 2);
+      test_gpu_stages(pctx, "tessellation on the GPU, two attachments",
+                      &patches_3x, 8, 2);
+      bind_targets(pctx, &rt, 1);
       pctx->bind_tes_state(pctx, NULL);
    }
 
