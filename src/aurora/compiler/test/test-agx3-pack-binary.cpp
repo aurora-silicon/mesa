@@ -12069,13 +12069,78 @@ TEST_F(AGX3PackBinary, G17PAbsoluteMultiplierImmediateAddend)
    agx_stop(b);
 
    /* applegpu-nt v32023.255, -arch applegpu_g17p, for
-    * fma(a, fabs(b), 1.0f), followed by the canonical end. */
+    * fma(a, fabs(b), 1.0f), followed by the canonical end. Apple's specimen
+    * waits on slot 6 (0x80 in the tenth byte) for the load of its operands,
+    * and nothing is in flight here. */
    static const uint8_t native[] = {
-      0x09,0x01,0x1e,0x03,0x23,0xb0,0x02,0x00,0x00,0x80,0x02,0x00,
+      0x09,0x01,0x1e,0x03,0x23,0xb0,0x02,0x00,0x00,0x00,0x02,0x00,
       0x0e,0x00,0x00,0x00,
    };
    EXPECT_EQ(pack(b), std::vector<uint8_t>(std::begin(native),
                                             std::end(native)));
+}
+
+/* With every slot in flight, a multiply-add with an immediate waits for the
+ * producers of its own operands and for no other slot. */
+TEST_F(AGX3PackBinary, Agx3bImmediateFmaWaitsOnlyForItsOperands)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   uint16_t seen = 0;
+   for (unsigned form = 0; form < 5; ++form) {
+      /* Operand 6 is not written by any of the six producers. */
+      for (unsigned producer = 0; producer <= 6; ++producer) {
+         SCOPED_TRACE(::testing::Message() << form << " " << producer);
+         agx_builder *b = builder(enc);
+         for (unsigned n = 0; n < 6; ++n)
+            agx_get_sr_to(b, agx_register(16 + 2 * n, AGX_SIZE_32),
+                          AGX_SR_THREAD_POSITION_IN_GRID_X);
+         agx_index x = agx_register(producer < 6 ? 16 + 2 * producer : 2,
+                                    AGX_SIZE_32);
+         agx_index y = agx_register(4, AGX_SIZE_32);
+         agx_index dst = agx_register(0, AGX_SIZE_32);
+         agx_index k = agx_immediate(0x20);
+         if (form == 0)
+            agx_ffma_to(b, dst, x, y, k);
+         else if (form == 1)
+            agx_ffma_to(b, dst, x, agx_neg(y), k);
+         else if (form == 2)
+            agx_ffma_to(b, dst, x, agx_abs(y), k);
+         else if (form == 3)
+            agx_ffma_to(b, dst, x, k, agx_neg(y));
+         else
+            agx_ffma_to(b, dst, x, k, y)->saturate = true;
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+         unsigned fmas = 0;
+         for (size_t pos = 0; pos < code.size();) {
+            const char *op = nullptr;
+            const signed size = agx3b_instr_length(
+               code.data() + pos, code.size() - pos, &op);
+            ASSERT_GT(size, 0);
+            if (op && !strncmp(op, "f32fma", 6)) {
+               uint64_t fields[AGX3_MAX_FIELDS] = {0};
+               ASSERT_GE(agx3_decode(&agx3b_table, code.data() + pos, size,
+                                     AGX3_MN_f32fma, fields), 0);
+               uint16_t wait = 0;
+               for (unsigned s = 0; s < 6; ++s)
+                  wait |= (fields[97 + s] & 1) << s;
+               if (producer < 6) {
+                  EXPECT_EQ(__builtin_popcount(wait), 1);
+                  seen |= wait;
+               } else {
+                  EXPECT_EQ(wait, 0u);
+               }
+               ++fmas;
+            }
+            pos += size;
+         }
+         EXPECT_EQ(fmas, 1u);
+      }
+   }
+   /* The six producers did use all six slots. */
+   EXPECT_EQ(seen, 0x3fu);
 }
 
 TEST_F(AGX3PackBinary, FloatRegisterLivenessPreservedThroughBackend)

@@ -1284,7 +1284,7 @@ agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
       return false;
    const struct agx3_field_kv base[] = {
       {9,2},{10,2},{25,2},{26,2},{42,1},{43,2},{59,2},{60,2},{77,2},{91,2},
-      {102,1}, {95,3}, {96,55},
+      {95,3}, {96,55},
    };
    struct agx3_field_kv fields[19] = {
       {2,dest},{11,dest_cache},{18,src},{34,immediate},{52,addend},
@@ -1295,14 +1295,14 @@ agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
    unsigned n=11;
    /* Native G17G fma(x, 0.5, y), its two live-input variants and fma(x,
     * 0.5, -y) preserve these operand fields. The long endpoint needs its
-    * own opcode fields and all eight dependency slots. Override f102 too:
-    * G17P's negative-addend template must not introduce a G17G slot-6 wait. */
+    * own opcode fields and all eight dependency slots. f97 + slot are the
+    * only waits: the slot-6 wait of Apple's negated-addend and saturating
+    * specimens belongs to the load they consume, not to the form. */
    for (unsigned slot = 0; slot < (gpu1 ? 8 : 6); slot++)
-      if (gpu1 || (wait_mask & (1u << slot)))
-         fields[n++] = (struct agx3_field_kv){97 + slot,
-                                             !!(wait_mask & (1u << slot))};
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){97 + slot, 1};
    for (unsigned ep = 2; ep <= (gpu1 ? 7 : 4); ep++)
-      if(agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,gpu1 ? 13 : ((negate_addend || saturate) ? 11 : 10),
+      if(agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,gpu1 ? 12 : 10,
                            fields,n,out,len))
          return true;
    return false;

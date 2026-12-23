@@ -2554,9 +2554,21 @@ test_native_fma_minifloat(void)
             AGX_ISA_ENCODING_AGX3B, negative_addend[i].dest,
             negative_addend[i].src, negative_addend[i].immediate,
             negative_addend[i].addend, true, false, negative_addend[i].src_hint,
-            negative_addend[i].addend_hint, false, 0, out, &len));
+            negative_addend[i].addend_hint, false, 0x20, out, &len));
          exact(out, len, negative_addend[i].bytes);
       }
+      /* Those specimens wait on slot 6 for their loads. Without a producer
+       * the same form waits on nothing: only the final byte's top bits
+       * change, as in G17G's own fma(x, 0.5, -y) without a wait above. */
+      uint8_t out[16], len;
+      assert(agx3_alu_fma_minifloat_mod(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 64, 2, true, false,
+         AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, false, 0, out, &len));
+      exact(out, len, "09010ec191020202");
+      assert(agx3_alu_fma_minifloat_mod(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 224, 2, false, true,
+         AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_DISCARD, false, 0, out, &len));
+      exact(out, len, "09011ee1820202020002");
    }
    {const uint8_t native[]={0x49,0x11,0x2e,0xc1,0x81,0x08,0x02,0x42};uint8_t out[16],len;
     assert(agx3_alu_fma_minifloat(AGX_ISA_ENCODING_AGX3B,8,16,64,8,1,1,1,2,out,&len));
