@@ -471,6 +471,10 @@ test_streams_match(void)
    T("load-then-clear empty-tiles mismatch refuses",
      hk_render_pack_streams_match(a, b));
    b->cr.process_empty_tiles = false;
+   b->cr.split_empty_tiles = true;
+   T("empty tiles only if the hardware splits the render don't refuse",
+     !hk_render_pack_streams_match(a, b));
+   b->cr.split_empty_tiles = false;
    agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
       cfg.z_load = true;
       cfg.z_store = true;
@@ -1300,6 +1304,17 @@ test_fold(bool exact)
         cs->fragment_attachments.count == 2 &&
         cs->fragment_attachments.list[1].pointer == 0x20000 &&
         cs->fragment_attachments.complete);
+
+   /* A clear that a member doesn't store has to survive a hardware split of
+    * the packed render, whichever member it is. */
+   for (unsigned i = 0; i < 4; ++i) {
+      struct hk_cmd_buffer *members[] = {split(4), split(6)};
+      first_cs(members[0])->cr.split_empty_tiles = i & 1;
+      first_cs(members[1])->cr.split_empty_tiles = i & 2;
+      packet = pack(members, 2, &cs);
+      T(N("a member that needs empty tiles after a hardware split keeps them"),
+        cs->cr.split_empty_tiles == (i != 0) && !cs->cr.process_empty_tiles);
+   }
 
    /* A leading top-of-pipe stamp on the first member's vertex end and an
     * end stamp on the last member's fragment end ride on the packet. */
@@ -4636,6 +4651,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 4,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw small_fog = {.b = agx_3d(3, 64, 1)};
    T("small bounded GS layered quad draw returns exact 128-tri bound",
@@ -4660,6 +4676,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 6,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw large_gs = {.b = agx_3d(30000, 1, 1)};
    T("large bounded GS draw returns exact 40000-tri bound (> 12288)",
@@ -4702,10 +4719,35 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_LINE_STRIP,
       .max_indices = 5,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw adj_gs = {.b = agx_3d(18, 2, 1)};
    T("adjacency GS with line-strip output returns 3*2*4 = 24",
      hk_draw_primitive_bound(&cmd, &adj_gs) == 24);
+
+   /* 7. A dynamic topology also counts the restart index behind the last strip,
+    * which makes no primitive. From 64 indices on the larger bound stays. */
+   static const struct {
+      enum mesa_prim mode;
+      unsigned max_indices, primitives;
+   } dynamic[] = {
+      {MESA_PRIM_POINTS, 1, 1},          {MESA_PRIM_LINE_STRIP, 0, 0},
+      {MESA_PRIM_LINE_STRIP, 1, 0},      {MESA_PRIM_LINE_STRIP, 3, 1},
+      {MESA_PRIM_LINE_STRIP, 63, 61},    {MESA_PRIM_LINE_STRIP, 64, 63},
+      {MESA_PRIM_TRIANGLE_STRIP, 0, 0},  {MESA_PRIM_TRIANGLE_STRIP, 2, 0},
+      {MESA_PRIM_TRIANGLE_STRIP, 4, 1},  {MESA_PRIM_TRIANGLE_STRIP, 63, 60},
+      {MESA_PRIM_TRIANGLE_STRIP, 64, 62},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dynamic); ++i) {
+      gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+         .mode = dynamic[i].mode,
+         .max_indices = dynamic[i].max_indices,
+         .shape = POLY_GS_SHAPE_DYNAMIC_INDEXED,
+      };
+      T("dynamic GS topology does not count the last restart index",
+        hk_draw_primitive_bound(&cmd, &adj_gs) ==
+           3 * 2 * dynamic[i].primitives);
+   }
 
    free(tes);
    free(gs);
