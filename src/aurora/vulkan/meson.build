@@ -2564,6 +2564,15 @@ if with_tests
   )
 
   executable(
+    'aurora-viewport-edge',
+    files('tests/aurora_viewport_edge.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'aurora-restart-switch',
     files('tests/aurora_restart_switch.c'),
     include_directories : [inc_include],

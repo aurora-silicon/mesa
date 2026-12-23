@@ -144,6 +144,15 @@ if with_tests
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
     )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
+      'aurora-gl-viewport-edge',
+      files('tests/aurora_gl_viewport_edge.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_aurora_gles, dep_m],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
   endif
 endif
 
