@@ -591,16 +591,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s-kernel', 'g18g']
     test(
       'hk-' + chip + '-ray-query-aoa',
-  # Resubmitting a command buffer with a dynamic-count GS query (issue #3868).
-  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
-    test(
-      'hk-' + chip + '-gs-query-resubmit',
       prog_python,
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_ray_query_aoa,
-        hk_vulkan_gs_query_resubmit,
         '--shim',
       ],
       env : [
@@ -707,6 +702,29 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_m5_empty_eot,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Resubmitted command buffers with a geometry shader and a pipeline
+  # statistics or primitives-generated query must not accumulate counts across
+  # submits.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-gs-query-resubmit',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_gs_query_resubmit,
         '--shim',
       ],
       env : [

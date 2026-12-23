@@ -1247,7 +1247,8 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp'])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
@@ -3027,24 +3028,6 @@ if with_tests
     'hk-vulkan-ray-query-aoa',
     files('tests/hk_vulkan_ray_query_aoa.c'),
     hk_vulkan_ray_query_aoa_spv,
-  hk_vulkan_gs_query_resubmit_spv = []
-  foreach name, args : {
-    'vert' : ['-S', 'vert', '-DVERT=1'],
-    'geom' : ['-S', 'geom', '-DGEOM=1'],
-    'frag' : ['-S', 'frag', '-DFRAG=1'],
-  }
-    hk_vulkan_gs_query_resubmit_spv += custom_target(
-      'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
-      input : 'tests/hk_vulkan_gs_query_resubmit.glsl',
-      output : 'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
-      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
-                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
-                glslang_quiet)
-  endforeach
-  hk_vulkan_gs_query_resubmit = executable(
-    'hk-vulkan-gs-query-resubmit',
-    files('tests/hk_vulkan_gs_query_resubmit.c'),
-    hk_vulkan_gs_query_resubmit_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -3143,6 +3126,30 @@ if with_tests
     'hk-vulkan-m5-empty-eot',
     files('tests/hk_vulkan_m5_empty_eot.c'),
     hk_vulkan_m5_empty_eot_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_gs_query_resubmit_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_gs_query_resubmit_spv += custom_target(
+      'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gs_query_resubmit.glsl',
+      output : 'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gs_query_resubmit = executable(
+    'hk-vulkan-gs-query-resubmit',
+    files('tests/hk_vulkan_gs_query_resubmit.c'),
+    hk_vulkan_gs_query_resubmit_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
