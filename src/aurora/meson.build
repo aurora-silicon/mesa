@@ -1593,6 +1593,33 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # The same with the stream check, which wants the bit that drops a draw on just
+  # the discarded ones. It does not know the commands of mesh shaders, and those
+  # of draws with an indirect count come from the GPU and stay zero under
+  # drm-shim, so both are left out.
+  foreach chip : ['g17p', 't6041']
+    test(
+      'hk-' + chip + '-discard-side-effects-stream',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_discard_side_effects,
+        '--shim',
+        '--stream',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+        'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Indexed vec4 UBO element-bounds lowering: compile and submit across
   # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
   foreach chip : ['g14g', 'g17s']
