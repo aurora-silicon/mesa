@@ -665,11 +665,12 @@ drawn_color(unsigned color, unsigned channel)
 #define LOADED_DEPTH 0.875f
 #define LATE_DEPTH   0.75f
 #define DRAWN_DEPTH  0.5f
+#define OLD_DEPTH    0.25f
 
 static float
 old_depth(const struct test *t)
 {
-   return t->depth == LOADED ? LOADED_DEPTH : 0.0f;
+   return t->depth == LOADED ? LOADED_DEPTH : OLD_DEPTH;
 }
 
 /* The draws pass where stencil is 1. */
