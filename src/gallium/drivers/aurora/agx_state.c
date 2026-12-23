@@ -16198,6 +16198,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0,
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
+      /* The same rule as on M3 and M4 and in Borealis. Left at zero, it tells
+       * the hardware that every shader may change its depth. */
+      .fragment_depth_mode = agx_ppp_fragment_depth_mode(
+         agx_translate_depth_layout(ctx->fs->b.info.depth_layout),
+         ctx->fs->b.info.early_fragment_tests,
+         ctx->fs->so && ctx->fs->so->info.writes_memory),
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .general_varyings = general_varyings,
       .varying_counts_32 = counts_32,
@@ -17825,7 +17831,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
       .cull = IS_DIRTY(RS),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS),
       .fragment_shader =
          (IS_DIRTY(FS) || varyings_dirty || IS_DIRTY(SAMPLE_MASK)) &&
          !ctx->linked.fs->no_op,
@@ -17930,6 +17936,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = batch->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = ctx->rast->base.rasterizer_discard;
       }
    }
 
