@@ -118,6 +118,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Buffer copies, fills and updates run beside the launch before them unless a
+  # barrier or the bytes they share order the two.
+  foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-xfer-overlap',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_xfer_overlap_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Full-screen passes in one compute stream: a barrier from color attachment
   # output orders what an earlier pass samples before a later pass writes it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s']
@@ -134,6 +149,58 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'HK_FS2CS_STATS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Full-screen passes recorded in a secondary command buffer, as DXVK does.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-fs2cs-secondary',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_secondary_device_test,
+      ],
+      # The test reads the statistics.
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # What a render's shaders stored is flushed before memory with a second GPU
+  # address is used again, where a flush reaches it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-render-stores',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_render_stores_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # The tile-memory program of a fragment shader reads its PerVertexKHR inputs
+  # like the normal program does.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-local-read-per-vertex',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_local_read_per_vertex_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach
@@ -187,6 +254,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         libasahi_noop_drm_shim, hk_descriptor_chain_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A dependency on ALL_GRAPHICS orders indirect and predicated dispatches: they
+  # read their parameters in stages it includes. It orders no other dispatch.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-indirect-barrier',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_indirect_barrier_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach
@@ -309,6 +395,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
+  # The BVH planners solve the budgets of a node without a loop. For shaderdb
+  # the driver compiles its optimized binary at once, not a quick one first.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-plan-loops',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_plan_loops,
+      ],
+      env : [
+        'AGX_MESA_DEBUG=shaderdb',
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Pipelines whose ray queries the optimizer removes, all or none of them, on
   # kernels that admit the native queries of G15, G16G and G17P. M5 (G17S) has
   # another lowering.
@@ -369,6 +477,45 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Which draws make overlapping submissions of a simultaneous-use command
+  # buffer wait for each other, on each generation.
+  foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-simultaneous-draw',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_simultaneous_draw_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Draws of task shaders that write memory, on both M5 kernels with task
+  # shaders: what hk_m5_task_writes cannot see without a device.
+  foreach chip : ['g17s-kernel', 'g17s-task']
+    test(
+      'hk-' + chip + '-task-writes-draw',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_m5_task_writes_draw_test,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],
@@ -578,6 +725,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       suite : ['asahi'],
     )
   endforeach
+
+  # Multi-draws with more records than the USC window has room for programs, as
+  # GravityMark records them: nothing may be left for the CPU to expand.
+  test(
+    'hk-g16g-indirect-many',
+    prog_python,
+    args : [
+      files('../gallium/drivers/aurora/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      g17p_vulkan_indirect_multi,
+      '--shim',
+      '--many',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g16g-usc-inval',
+      'ASAHI_MESA_DEBUG=verify',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_aurora],
+    suite : ['asahi'],
+  )
 
   # Direct multi-draws write their Index Lists on the CPU, so the static stream
   # checks of HAL200 and M5 see every one of them.
