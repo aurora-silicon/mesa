@@ -16395,7 +16395,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
                                   !graphics_kernel &&
                                   nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool m5_compute_math = m5 && agx3_compute_math;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -17377,7 +17376,7 @@ pre_preamble:
    /* After the selects of trivial if-else statements exist and before
     * multiply-adds are fused.
     */
-   if (m5_compute_math && !fast_compile && !nir->info.internal) {
+   if (agx3_compute_math && !fast_compile && !nir->info.internal) {
       bool unswitched = false;
       NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
       if (unswitched) {
