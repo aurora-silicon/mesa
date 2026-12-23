@@ -133,7 +133,8 @@ test_fs_prolog_compile(void)
          .cf_base = 4,
       };
       agx_nir_fs_prolog(&b, &pkey);
-      NIR_PASS(_, b.shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0);
+      NIR_PASS(_, b.shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0,
+               false);
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_fs_root_test,
                nir_metadata_control_flow, NULL);
       assert(b.shader->info.fs.uses_discard);

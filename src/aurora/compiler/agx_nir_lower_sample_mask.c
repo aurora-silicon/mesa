@@ -1459,6 +1459,8 @@ agx_nir_coalesce_sample_mask_updates(nir_shader *shader, unsigned nr_samples)
  */
 struct g17p_tile_sample_state {
    unsigned samples;
+   /* Leave accesses with a constant empty mask in place. */
+   bool keep_empty;
    nir_def *coverage;
    nir_block *block;
 };
@@ -1674,6 +1676,9 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    const unsigned mask = nir_src_as_uint(intr->src[src]);
+   if (mask == 0 && state->keep_empty)
+      return false;
+
    if (mask == 0) {
       /* Static unrolling can prove that the API mask excludes this sample.
        * A zero-coverage tile access is dead, and keeping it would turn one
@@ -1730,6 +1735,23 @@ agx_nir_lower_g18_tile_samples(nir_shader *s, unsigned nr_samples)
       return false;
 
    struct g17p_tile_sample_state state = {.samples = nr_samples};
+   return nir_shader_intrinsics_pass(s, lower_g17p_tile_sample,
+                                     nir_metadata_control_flow, &state);
+}
+
+/* For a program with an unrolled epilog. G18G only draws several targets with
+ * complete sets of samples, so a sample that a constant discards keeps its
+ * accesses. Their mask is empty, as if it had been discarded at run time. */
+bool
+agx_nir_lower_g18_unrolled_tile_samples(nir_shader *s, unsigned nr_samples)
+{
+   if (nr_samples != 2 && nr_samples != 4)
+      return false;
+
+   struct g17p_tile_sample_state state = {
+      .samples = nr_samples,
+      .keep_empty = true,
+   };
    return nir_shader_intrinsics_pass(s, lower_g17p_tile_sample,
                                      nir_metadata_control_flow, &state);
 }

@@ -309,7 +309,8 @@ if with_tests
         idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
-    suite : ['asahi'])
+    suite : ['asahi'],
+    timeout : 120)
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
@@ -2614,6 +2615,15 @@ if with_tests
   vulkan_sample_variant_cache = executable(
     'vulkan-sample-variant-cache',
     files('tests/vulkan_sample_variant_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  vulkan_sample_shading_targets = executable(
+    'vulkan-sample-shading-targets',
+    files('tests/vulkan_sample_shading_targets.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

@@ -668,8 +668,8 @@ TEST_F(G17PMSAAEpilog, PerSampleKillsUseOneCoverageUpdate)
  * G17S at 2x and 4x. */
 TEST_F(G17PMSAAEpilog, M5PerSampleKillsUseOneTestingUpdate)
 {
-   /* hk_native_fs_registers() on M5: the whole register file (AGX_NUM_REGS). */
-   const unsigned m5_registers = 256;
+   /* hk_native_fs_registers() on M5. */
+   const unsigned m5_registers = 248;
    for (unsigned samples : {2u, 4u}) {
       SCOPED_TRACE(samples);
       nir_builder b = nir_builder_init_simple_shader(

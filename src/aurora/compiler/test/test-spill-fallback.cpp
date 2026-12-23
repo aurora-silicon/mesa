@@ -1080,6 +1080,53 @@ TEST(SpillBudget, InfeasibleBudgetFailsCleanlyWithoutEvictingSources)
    ralloc_free(mem);
 }
 
+/* A linked part starts with its inputs in fixed registers. If they do not all
+ * fit, spilling fails instead of storing the first between the others, which
+ * would no longer start the program. */
+TEST(SpillBudget, PreloadsThatDoNotFitFailCleanly)
+{
+   const unsigned count = 12, size = 2 * count;
+   for (unsigned k : {size - 2, size, size + 8}) {
+      SCOPED_TRACE(k);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index inputs[count], values[count];
+      for (unsigned i = 0; i < count; ++i)
+         inputs[i] = agx_preload(b, agx_register(2 * i, AGX_SIZE_32));
+      /* More demand than that of the inputs, so something is spilled. */
+      for (unsigned i = 0; i < count; ++i)
+         values[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+      for (unsigned i = 0; i < count; ++i) {
+         agx_unit_test(b, values[i]);
+         agx_unit_test(b, inputs[i]);
+      }
+
+      agx_compute_liveness(b->shader);
+      agx_test_spill(b->shader, k);
+      EXPECT_EQ(b->shader->ra_failed, k < size);
+
+      if (!b->shader->ra_failed) {
+         bool body = false, stores = false;
+         agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+            if (I->op == AGX_OPCODE_PRELOAD)
+               EXPECT_FALSE(body);
+            else
+               body = true;
+            stores |= I->op == AGX_OPCODE_MOV && I->dest[0].memory;
+         }
+         EXPECT_TRUE(stores);
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(SpillBudget, RematOnlyKeepsCurrentInstrRematSources)
 {
    void *mem = ralloc_context(NULL);

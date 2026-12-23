@@ -641,6 +641,9 @@ bool agx_nir_lower_g17p_sample_shading(
 bool agx_nir_lower_g17p_sample_shading_file(
    nir_shader *nir, struct agx_fs_epilog_link_info *link, unsigned samples,
    unsigned registers, bool eight_samples);
+void agx_nir_unroll_g17p_sample_shading(
+   nir_shader *nir, const struct agx_fs_epilog_link_info *link,
+   unsigned samples);
 void agx_nir_fs_prolog(struct nir_builder *b, const void *key_);
 
 /* Append a fragment epilog to the end of the fragment main `nir` it was built

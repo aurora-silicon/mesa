@@ -7,7 +7,9 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_nir.h"
 }
+#include <algorithm>
 #include <vector>
+#include "agx3_pixel_core.h"
 
 static bool
 compile_mrt(unsigned shape, unsigned targets)
@@ -873,5 +875,294 @@ TEST(MRTTerminalTail, PrefixMemoryWritesAndTailDepthMatchTheSplitProgram)
       f.op(f.prefix, AGX_OPCODE_SIGNAL_PIX)->writeout = 1;
       f.tail_depth();
       EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+}
+
+/* An unrolled epilog writes each sample's depth right before that sample's
+ * colour, in one transaction (agx_nir_hoist_g17p_zs_writes()). In one program
+ * with its main part, it keeps doing so in the reconverged tail. */
+struct InterleavedTail : TailFixture {
+   InterleavedTail(unsigned depth_writes = 4, unsigned zs = 1)
+   {
+      key.fs.nr_samples = 4;
+      key.fs.unrolled_samples = true;
+      /* The fixture's tail has the first colour wait and store. */
+      b->cursor = agx_before_block(tail);
+      agx_instr *wait = agx_alloc_instr(b, AGX_OPCODE_WAIT_PIX, 0, 0);
+      wait->writeout = 1;
+      agx_builder_insert(&b->cursor, wait);
+      agx_instr *first = agx_alloc_instr(b, AGX_OPCODE_ZS_EMIT_AGX3, 0, 0);
+      first->zs = zs;
+      agx_builder_insert(&b->cursor, first);
+      for (unsigned i = 1; i < depth_writes; ++i) {
+         before_stop(AGX_OPCODE_ZS_EMIT_AGX3)->zs = zs;
+         if (i + 1 == depth_writes)
+            before_stop(AGX_OPCODE_SIGNAL_PIX)->writeout = 1;
+         before_stop(AGX_OPCODE_ST_TILE);
+      }
+   }
+};
+
+TEST(MRTTerminalTail, InlineEpilogInterleavesDepthAndColour)
+{
+   {
+      InterleavedTail f;
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   for (enum agx_opcode op :
+        {AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_ATOMIC, AGX_OPCODE_IMAGE_WRITE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
+      SCOPED_TRACE(op);
+      InterleavedTail f;
+      f.op(f.prefix, op);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   for (enum agx_opcode op :
+        {AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_ATOMIC, AGX_OPCODE_IMAGE_WRITE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
+      /* The end of the main part, behind its last if. */
+      SCOPED_TRACE(op);
+      InterleavedTail f;
+      f.tail_start(op);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   {
+      /* The epilog runs out of registers between two samples. */
+      InterleavedTail f;
+      f.before_stop(AGX_OPCODE_STACK_STORE);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   {
+      /* Not with a sample's depth missing. */
+      InterleavedTail f(3);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* Depth only: writes of stencil go ahead of all colour. */
+      InterleavedTail f(4, 3);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* The transaction has to end. */
+      InterleavedTail f;
+      agx_foreach_instr_in_block_safe(f.tail, I) {
+         if (I->op == AGX_OPCODE_SIGNAL_PIX)
+            agx_remove_instruction(I);
+      }
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* No memory write inside it. */
+      InterleavedTail f;
+      f.before_stop(AGX_OPCODE_DEVICE_STORE);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* It starts with the first sample's depth, not its colour. */
+      InterleavedTail f;
+      f.tail_start(AGX_OPCODE_ST_TILE);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+   {
+      /* One sample has no order of samples to keep. */
+      InterleavedTail f;
+      f.key.fs.nr_samples = 1;
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+}
+
+/* Of the chips with an unrolled epilog, only M5 has eight samples. It writes
+ * the depth of all samples ahead of all colour. */
+TEST(MRTTerminalTail, InlineEpilogOfEightSamples)
+{
+   enum { M5, M5_INTERLEAVED, AGX3B, G18G };
+   for (unsigned shape : {M5, M5_INTERLEAVED, AGX3B, G18G}) {
+      for (bool writes : {false, true}) {
+         SCOPED_TRACE(shape);
+         SCOPED_TRACE(writes);
+         TailFixture f;
+         f.key.fs.nr_samples = 8;
+         f.key.fs.unrolled_samples = true;
+         f.key.dev.encoding =
+            shape == AGX3B ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+         f.key.dev.emit_agx3d = shape == G18G;
+         f.tail_depth();
+         if (shape == M5_INTERLEAVED) {
+            f.before_stop(AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+            f.before_stop(AGX_OPCODE_ST_TILE);
+         }
+         if (writes)
+            f.op(f.prefix, AGX_OPCODE_DEVICE_STORE);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx),
+                   shape == M5 ? f.tail : nullptr);
+      }
+   }
+}
+
+/* An interlock of the main part waits for the pixel classes ahead of the tail.
+ * The packer holds all of them from there. */
+TEST(MRTTerminalTail, InlineEpilogBehindAnInterlock)
+{
+   enum { INTERLOCK, NO_INTERLOCK, SPLIT_MAIN };
+   for (bool depth : {false, true}) {
+      for (unsigned shape : {INTERLOCK, NO_INTERLOCK, SPLIT_MAIN}) {
+         SCOPED_TRACE(depth);
+         SCOPED_TRACE(shape);
+         InterleavedTail f;
+         if (!depth) {
+            agx_foreach_instr_in_block_safe(f.tail, I) {
+               if (I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
+                   I->op == AGX_OPCODE_SIGNAL_PIX ||
+                   (I->op == AGX_OPCODE_WAIT_PIX && I->writeout == 1))
+                  agx_remove_instruction(I);
+            }
+         }
+
+         f.op(f.prefix, AGX_OPCODE_WAIT_PIX)->writeout = 12;
+         f.op(f.prefix, AGX_OPCODE_DEVICE_STORE);
+         f.ctx->any_interlock = shape != NO_INTERLOCK;
+         f.key.fs.unrolled_samples = shape != SPLIT_MAIN;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx),
+                   shape == INTERLOCK ? f.tail : nullptr);
+      }
+   }
+}
+
+/* Behind the last if or loop, the interlock begins in the tail. The critical
+ * section is still ahead of the colours. */
+TEST(MRTTerminalTail, InlineEpilogWithAnInterlockInTheTail)
+{
+   enum { INTERLOCK, NO_INTERLOCK, SPILLED_TARGETS, BEHIND_A_COLOUR };
+   for (enum agx_opcode op :
+        {AGX_OPCODE_DEVICE_STORE, AGX_OPCODE_ATOMIC, AGX_OPCODE_IMAGE_WRITE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3}) {
+      for (unsigned shape :
+           {INTERLOCK, NO_INTERLOCK, SPILLED_TARGETS, BEHIND_A_COLOUR}) {
+         SCOPED_TRACE(op);
+         SCOPED_TRACE(shape);
+         InterleavedTail f;
+         f.tail_start(op);
+         f.tail_start(AGX_OPCODE_WAIT_PIX)->writeout = 12;
+         f.ctx->any_interlock = shape != NO_INTERLOCK;
+         f.key.g17p_emrt = shape == SPILLED_TARGETS;
+         if (shape == BEHIND_A_COLOUR)
+            f.before_stop(op);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx),
+                   shape == INTERLOCK ? f.tail : nullptr);
+      }
+   }
+}
+
+/* The same through the whole backend. Each sample's depth write names only that
+ * sample, although its mask is a select and not an AND. A sample that a constant
+ * discard removes still has its depth write, with an empty mask. The program
+ * takes the pixel classes behind its loop or memory write, not at its start. */
+TEST(MRTTerminalTail, InlineEpilogTakesDepthAndColourInTheTail)
+{
+   enum { STRAIGHT, DEAD_SAMPLE, WRITE, BARRIER, INTERLOCK, LOOP };
+   for (unsigned samples : {2u, 4u}) {
+      for (unsigned shape :
+           {STRAIGHT, DEAD_SAMPLE, WRITE, BARRIER, INTERLOCK, LOOP}) {
+         SCOPED_TRACE(samples);
+         SCOPED_TRACE(shape);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "interleaved depth");
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         key.fs.nr_samples = samples;
+         key.fs.unrolled_samples = true;
+
+         nir_def *value = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *count = agx_test_load_preamble(&b, 1, 32, 2);
+         if (shape == WRITE || shape == BARRIER || shape == INTERLOCK) {
+            if (shape == INTERLOCK)
+               nir_begin_invocation_interlock(&b);
+            nir_push_if(&b, nir_ilt_imm(&b, count, 8));
+            nir_store_global(&b, value, agx_test_load_preamble(&b, 1, 64, 4),
+                             .write_mask = 1);
+            nir_pop_if(&b, NULL);
+            if (shape == BARRIER) {
+               nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                           .memory_scope = SCOPE_DEVICE,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_ssbo);
+            }
+            b.shader->info.writes_memory = true;
+         } else if (shape == LOOP) {
+            nir_variable *i =
+               nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+            nir_variable *sum =
+               nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+            nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, sum, value, 1);
+            nir_push_loop(&b);
+            nir_break_if(&b, nir_uge(&b, nir_load_var(&b, i), count));
+            nir_store_var(&b, sum, nir_fsin(&b, nir_load_var(&b, sum)), 1);
+            nir_store_var(&b, i, nir_iadd_imm(&b, nir_load_var(&b, i), 1), 1);
+            nir_pop_loop(&b, NULL);
+            value = nir_load_var(&b, sum);
+         }
+
+         nir_def *none =
+            nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 16, 7), 0);
+         for (unsigned s = 0; s < samples; ++s) {
+            nir_def *mask = nir_bcsel(&b, none, nir_imm_intN_t(&b, 0, 16),
+                                      nir_imm_intN_t(&b, 1u << s, 16));
+            nir_def *depth_mask = shape == DEAD_SAMPLE && s == 1
+                                     ? nir_imm_intN_t(&b, 0, 16) : mask;
+            nir_store_zs_agx(&b, depth_mask,
+                             nir_fadd_imm(&b, value, 0.125 * s),
+                             nir_undef(&b, 1, 16), .base = 1);
+            for (unsigned rt = 0; rt < 6; ++rt) {
+               nir_def *v = nir_fadd_imm(&b, value, rt + 8 * s);
+               agx_test_store_local_pixel_agx(
+                  &b, nir_vec4(&b, v, v, v, v), mask, nir_undef(&b, 2, 16),
+                  int(4 * rt), 0xf, PIPE_FORMAT_R8_UNORM);
+               BITSET_SET(key.g17p_tile_partitions, 4 * rt);
+               b.shader->info.outputs_written |=
+                  BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+            }
+         }
+         b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+
+         agx_preprocess_nir(b.shader);
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+         /* Depth's class 1 and the classes of all six targets. An interlock
+          * already holds those of the targets. */
+         uint8_t acquire[AGX3_PIXEL_MAX_LENGTH], entry[AGX3_PIXEL_MAX_LENGTH];
+         uint8_t acquire_size, entry_size;
+         ASSERT_TRUE(agx3_pixel_wait(AGX_ISA_ENCODING_AGX3B,
+                                     shape == INTERLOCK ? 252 : 252 | 1, 0,
+                                     acquire, &acquire_size));
+         ASSERT_TRUE(agx3_pixel_colour_entry(AGX_ISA_ENCODING_AGX3B, entry,
+                                             &entry_size));
+         const uint8_t *begin = (uint8_t *)part.binary + part.info.main_offset;
+         const uint8_t *end = begin + part.info.main_size;
+         const uint8_t *first =
+            std::search(begin, end, acquire, acquire + acquire_size);
+         ASSERT_NE(first, end);
+         EXPECT_EQ(std::search(first + 1, end, acquire, acquire + acquire_size),
+                   end);
+         ASSERT_TRUE(part.info.agx3_colour_link.entry_emitted);
+         const uint8_t *entry_end =
+            begin + part.info.agx3_colour_link.entry_offset + entry_size;
+         if (shape == STRAIGHT || shape == DEAD_SAMPLE)
+            EXPECT_EQ(first, entry_end);
+         else if (shape != INTERLOCK)
+            EXPECT_GT(first, entry_end);
+         if (shape == INTERLOCK) {
+            uint8_t depth[AGX3_PIXEL_MAX_LENGTH], depth_size;
+            ASSERT_TRUE(agx3_pixel_wait(AGX_ISA_ENCODING_AGX3B, 1, 0, depth,
+                                        &depth_size));
+            EXPECT_NE(std::search(first, end, depth, depth + depth_size), end);
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 }

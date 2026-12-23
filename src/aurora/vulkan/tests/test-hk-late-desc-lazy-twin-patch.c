@@ -2645,22 +2645,6 @@ broadcast_colour(nir_shader *nir, unsigned count)
    }
 }
 
-/* Give the main shader constants in uniforms. M5 refuses an inline program that
- * puts constants in uniforms the main shader does not have. One that writes
- * spilled targets would, unless the main shader has constants of its own: then
- * it uses only those. */
-static nir_shader *
-use_uniform_constants(nir_shader *nir)
-{
-   nir_intrinsic_instr *store = final_store(nir);
-   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
-   nir_def *colour = store->src[1].ssa;
-   for (unsigned i = 0; i < 4; ++i)
-      colour = nir_fadd_imm(&b, nir_fmul_imm(&b, colour, 0.7f), 0.3f);
-   nir_src_rewrite(&store->src[1], colour);
-   return nir;
-}
-
 /* The tilebuffer layout that a pass with RGBA32F targets gets. */
 static struct agx_tilebuffer_layout
 rgba32f_tilebuffer(enum agx_chip chip, unsigned count, unsigned samples)
@@ -2688,10 +2672,10 @@ enum epilog_uniforms {
    EPILOG_BLEND_CONSTANTS,
    /* The table of spilled render targets, and the blend constants. */
    EPILOG_SPILL_TABLE,
-   /* The table in a program that has its epilog inline, as M5 needs for eight
-    * shaded samples of six targets. It takes halves 8..11, which every fragment
-    * shader leaves free. */
-   EPILOG_INLINE_SPILL_TABLE,
+   /* Both in a program that has its epilog inline, as sample shading needs if
+    * the colours of all samples do not fit in the register file. The table
+    * takes halves 8..11, which every fragment shader leaves free. */
+   EPILOG_INLINE,
 };
 
 /* The program must load `address`, which only its epilog reads, into uniforms
@@ -2702,22 +2686,22 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
                       uint64_t address, unsigned size_halfs)
 {
    const struct agx_shader_info *info = &fs->b.info;
-   const bool in_gap = fs->info.fs.m5_inline_sample_shading;
+   /* The program does not have the uniforms of its main shader then. */
+   const bool own_layout = fs->info.fs.inline_sample_shading;
    const struct agx3_ioto_uniform_range *r = find_range(loads, address);
    CHECK(r && r->size_halfs == size_halfs);
    /* What the main shader reads is not recorded on M5 and later, so there the
     * size of its uniforms alone has to do. */
    CHECK(info->agx3_uniform_halfs_valid || agx_chip_hal300_path(chip));
    /* Halves 8..11 are free only if the root pointer follows them. */
-   CHECK(!in_gap || fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT);
+   CHECK(!own_layout || fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT);
 
    unsigned read = 0;
    for (unsigned half = r->start_halfs; half < r->start_halfs + size_halfs;
         ++half)
       read += (info->agx3_uniform_halfs[half / 64] >> (half % 64)) & 1;
 
-   if ((in_gap ? r->start_halfs != 8 : r->start_halfs < info->push_count) ||
-       read) {
+   if (!own_layout && (r->start_halfs < info->push_count || read)) {
       fprintf(stderr,
               "FAIL: chip %u: the %s in halves %u..%u overlap the uniforms "
               "0..%u of the main shader, known to read %u of them\n",
@@ -2731,15 +2715,11 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
 /* Draw a late-bound texture to RGBA32F targets with an epilog that has uniforms
  * of its own, then need the emulating twin at submit. */
 static void
-test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
+test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode,
+                               unsigned rt_count, unsigned samples)
 {
-   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE;
+   const bool inline_samples = mode == EPILOG_INLINE;
    const bool spills = mode != EPILOG_BLEND_CONSTANTS;
-   const unsigned rt_count = inline_samples ? 6 : spills ? 8 : 1;
-   /* M5 and later spill eight such targets only if they are multisampled. */
-   const unsigned samples = inline_samples                          ? 8
-                            : spills && agx_chip_hal300_path(chip) ? 4
-                                                                    : 1;
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
@@ -2754,15 +2734,14 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
                     build_sampled_2d_vertex_shader(), 1, layouts);
    nir_shader *fs_nir = build_sampled_2d_fragment_shader();
-   if (inline_samples)
-      use_uniform_constants(fs_nir)->info.fs.uses_sample_shading = true;
+   fs_nir->info.fs.uses_sample_shading = inline_samples;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
    CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
    struct hk_shader *fs = hk_fs_variant(fs_api, samples);
-   CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
+   CHECK(fs->info.fs.inline_sample_shading == inline_samples);
 
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
    struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
@@ -2788,14 +2767,9 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
       gfx->render.color_att[i].iview = rt;
       gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
       dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
-         /* An inline epilog has no blend constants. */
-         .blend_enable = !inline_samples,
-         .src_color_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
-         .src_alpha_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .blend_enable = true,
+         .src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_CONSTANT_ALPHA,
          .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
          .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
          .color_blend_op = VK_BLEND_OP_ADD,
@@ -2814,7 +2788,24 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    CHECK(fs_key.epilog.native_spills == spills);
    struct hk_linked_shader *linked_fs =
       hk_get_fast_linked(&f->dev, fs, &fs_key);
-   CHECK(linked_fs);
+   if (!linked_fs) {
+      fprintf(stderr,
+              "FAIL: chip %u: no fragment program for %u targets with %u "
+              "samples\n",
+              chip, rt_count, samples);
+      abort();
+   }
+   if (inline_samples) {
+      /* The main shader has no constants. Its samples and the stores to spilled
+       * targets do: they are in uniforms that only the inline program has. */
+      CHECK(fs->b.info.rodata.size_16 == 0);
+      CHECK(linked_fs->g17p_layout);
+      if (samples == 8) {
+         CHECK(linked_fs->g17p_layout->b.info.rodata.size_16 != 0);
+         CHECK(linked_fs->g17p_layout->b.info.push_count >
+               fs->b.info.push_count);
+      }
+   }
    gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
    gfx->fast_link_fs.key = fs_key;
    gfx->fast_link_fs.valid = true;
@@ -2868,12 +2859,13 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    if (spills) {
       check_epilog_uniforms(chip, fs, &recorded, "spill table", table, 4);
       check_epilog_uniforms(chip, twin, &captured[1], "spill table", table, 4);
+      if (inline_samples) {
+         CHECK(find_range(&recorded, table)->start_halfs == 8);
+         CHECK(find_range(&captured[1], table)->start_halfs == 8);
+      }
    }
-   if (!inline_samples) {
-      check_epilog_uniforms(chip, fs, &recorded, "blend constants", blend, 8);
-      check_epilog_uniforms(chip, twin, &captured[1], "blend constants", blend,
-                            8);
-   }
+   check_epilog_uniforms(chip, fs, &recorded, "blend constants", blend, 8);
+   check_epilog_uniforms(chip, twin, &captured[1], "blend constants", blend, 8);
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
@@ -5601,13 +5593,27 @@ main(int argc, char **argv)
    test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G17P);
    for (enum epilog_uniforms mode = EPILOG_BLEND_CONSTANTS;
         mode <= EPILOG_SPILL_TABLE; ++mode) {
-      test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, mode);
-      test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, mode);
-      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, mode);
-      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, mode);
-      test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
+      const bool spills = mode == EPILOG_SPILL_TABLE;
+      const unsigned rt_count = spills ? 8 : 1;
+      /* M5 and later spill eight such targets only if they are multisampled. */
+      const unsigned m5_samples = spills ? 4 : 1;
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, mode, rt_count, 1);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, mode, rt_count, 1);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, mode, rt_count, 1);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, mode, rt_count, m5_samples);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode, rt_count, m5_samples);
    }
-   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   /* The fewest and the most RGBA32F targets that need an inline epilog. */
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G15S, EPILOG_INLINE, 6, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G15S, EPILOG_INLINE, 8, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, EPILOG_INLINE, 6, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, EPILOG_INLINE, 8, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, EPILOG_INLINE, 6, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, EPILOG_INLINE, 8, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE, 8, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, EPILOG_INLINE, 8, 4);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE, 6, 8);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE, 8, 8);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);

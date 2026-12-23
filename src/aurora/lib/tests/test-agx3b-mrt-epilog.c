@@ -1275,8 +1275,18 @@ named_samples(nir_scalar mask, bool *live)
    return ~0u;
 }
 
-enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
-#define LATE_API_MASK 0xa5
+enum late_mask { LATE_NONE, LATE_API, LATE_API_FIRST_TWO, LATE_SHADER };
+static const uint8_t late_api_masks[] = {
+   [LATE_API] = 0xa5,
+   /* Not to be taken for all samples of a 2x pixel. */
+   [LATE_API_FIRST_TWO] = 0x3,
+};
+
+static bool
+late_api_mask(enum late_mask late)
+{
+   return late == LATE_API || late == LATE_API_FIRST_TWO;
+}
 
 /* What a draw does with one of its colours. The last two keep the target. */
 enum colour_use { STORED, BLENDED, MASK_NONE, WRITE_OFF };
@@ -1316,9 +1326,10 @@ print_kept_draw(const struct kept_draw *d)
            d->a2c ? " alpha to coverage," : "",
            d->no_op ? " logic op NO_OP," : "",
            d->narrow_tile ? " narrow tile," : "", d->zs,
-           d->late == LATE_NONE  ? "no late mask"
-           : d->late == LATE_API ? "API mask 0xa5"
-                                 : "mask from the shader");
+           d->late == LATE_NONE            ? "no late mask"
+           : d->late == LATE_API           ? "API mask 0xa5"
+           : d->late == LATE_API_FIRST_TWO ? "API mask 0x3"
+                                           : "mask from the shader");
 }
 
 /* Logic ops do not apply to float and sRGB targets. */
@@ -1354,9 +1365,10 @@ kept_draw_key(const struct kept_draw *d)
       .blend.alpha_to_coverage = d->a2c,
       .blend.logicop_enable = d->no_op,
       .blend.logicop_func = d->no_op ? PIPE_LOGICOP_NOOP : 0,
-      .defer_api_sample_mask = d->late == LATE_API,
+      .defer_api_sample_mask = late_api_mask(d->late),
       .api_sample_mask =
-         d->late == LATE_API ? LATE_API_MASK & BITFIELD_MASK(d->samples) : 0,
+         late_api_mask(d->late)
+            ? late_api_masks[d->late] & BITFIELD_MASK(d->samples) : 0,
       .link.sample_mask_after_force_early = d->late == LATE_SHADER,
       .link.write_z = d->zs & 1,
       .link.write_s = d->zs >> 1,
@@ -1857,7 +1869,8 @@ check_kept_draw(const struct kept_draw *d, const struct kept_epilog *other,
    const struct agx_tilebuffer_layout tib =
       agx_fs_epilog_tilebuffer_layout(&key);
    const unsigned wanted = BITFIELD_MASK(d->samples) &
-                           (d->late == LATE_API ? LATE_API_MASK : 0xff);
+                           (late_api_mask(d->late) ? late_api_masks[d->late]
+                                                   : 0xff);
 
    /* The targets in the tile that the draw stores. With NO_OP a target that is
     * put back is enough beside the ones that the logic op leaves alone. A target
@@ -2029,17 +2042,20 @@ check_kept_pass(const struct kept_pass *pass, enum agx_chip chip,
       const unsigned targets = strlen(pass->uses[u]);
       /* Alpha to coverage, depth/stencil write and late mask: all of them
        * together with one or two targets, and some with more. */
-      for (unsigned side = 0; side < 2 * 4 * 3; ++side) {
+      for (unsigned side = 0; side < 2 * 4 * 4; ++side) {
          const bool a2c = side & 1;
          const unsigned zs = (side >> 1) & 3;
          const enum late_mask late = side >> 3;
-         const bool some = (zs == 0 && late != LATE_SHADER) ||
-                           (zs == 1 && late == LATE_SHADER && !a2c) ||
+         const bool some = (zs == 0 && late < LATE_API_FIRST_TWO) ||
+                           (zs == 1 && late >= LATE_API_FIRST_TWO && !a2c) ||
                            (zs == 3 && late == LATE_NONE && a2c);
          if (!some && (targets > 2 || pass->narrow_tile))
             continue;
          /* These epilogs are long, and the API mask only leaves samples out. */
-         if (pass->narrow_tile && late == LATE_API)
+         if (pass->narrow_tile && late_api_mask(late))
+            continue;
+         /* The mask of a whole pixel is not a late one. */
+         if (late == LATE_API_FIRST_TWO && samples == 2)
             continue;
 
          struct kept_draw d = {
@@ -2116,9 +2132,9 @@ test_kept_beside_memory(void)
          const struct kept_pass *pass = m5 ? &passes_m5[i] : &passes[i];
          for (unsigned samples = m5 ? 4 << i : 2; samples <= (m5 ? 4 << i : 4);
               samples *= 2) {
-            for (unsigned side = 0; side < ARRAY_SIZE(pass->uses) * 4 * 3;
+            for (unsigned side = 0; side < ARRAY_SIZE(pass->uses) * 4 * 4;
                  ++side) {
-               const char *uses = pass->uses[side / 12];
+               const char *uses = pass->uses[side / 16];
                if (!uses)
                   break;
                struct kept_draw d = {
@@ -2126,7 +2142,7 @@ test_kept_beside_memory(void)
                   .samples = samples,
                   .narrow_tile = pass->narrow_tile,
                   .zs = side & 3,
-                  .late = (side >> 2) % 3,
+                  .late = (side >> 2) & 3,
                };
                memcpy(d.formats, pass->formats, sizeof(d.formats));
                for (unsigned rt = 0; uses[rt]; ++rt) {

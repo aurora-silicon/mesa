@@ -110,15 +110,21 @@ TEST(InlineMRT, DiscardsBeforeColourTail)
 /* A combined program that keeps or blends one colour and writes the same value
  * of another to every sample of a pixel. A tile store that releases its payload
  * leaves zero in the register, so only the last store of the value may release
- * it: an earlier release makes the later samples black. The depth that each
- * sample writes between the tile accesses keeps the program out of the
- * multi-target protocol, which has its own rule for the release. */
+ * it: an earlier release makes the later samples black.
+ *
+ * The driver writes the depth of all samples ahead of the tile accesses. Depth
+ * between the tile accesses keeps the program out of the multi-target protocol.
+ * It would then name no class pair, and later fragments would not wait for the
+ * second colour, so the packer has to refuse it. */
 TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 {
-   for (unsigned samples : {2u, 4u}) {
-      for (bool blended : {false, true}) {
-         SCOPED_TRACE(::testing::Message() << samples << " samples, "
-                                          << (blended ? "blended" : "kept"));
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned variant = 0; variant < 4; ++variant) {
+         const bool blended = variant & 1, depth_between = variant & 2;
+         SCOPED_TRACE(::testing::Message()
+                      << samples << " samples, "
+                      << (blended ? "blended" : "kept")
+                      << (depth_between ? ", depth between the colours" : ""));
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_FRAGMENT, &agx_nir_options, "kept and shared colour");
          agx_shader_key key = {};
@@ -136,9 +142,15 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
             nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
          nir_def *depth =
             nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
-         for (unsigned s = 0; s < samples; ++s) {
+         for (unsigned s = 0; s < samples && !depth_between; ++s) {
             nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
                              depth, nir_undef(&b, 1, 16), .base = 1);
+         }
+         for (unsigned s = 0; s < samples; ++s) {
+            if (depth_between) {
+               nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                                depth, nir_undef(&b, 1, 16), .base = 1);
+            }
             nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
             nir_def *kept = nir_load_local_pixel_agx(
                &b, 4, 32, sample, .base = int(kept_B),
@@ -161,8 +173,15 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 
          agx_preprocess_nir(b.shader);
          agx_shader_part part = {};
-         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-            << agx3_last_pack_refusal();
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         if (depth_between) {
+            EXPECT_FALSE(compiled);
+            free(part.binary);
+            ralloc_free(b.shader);
+            continue;
+         }
+         ASSERT_TRUE(compiled) << agx3_last_pack_refusal();
+         EXPECT_EQ(part.info.agx3_colour_link.colour_classes, 3u);
 
          /* Fields of a tile store: 2 is the payload register, 13 releases it,
           * 57 is the offset in the tile. */
@@ -191,6 +210,92 @@ TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
          EXPECT_EQ(release, once);
          free(part.binary);
          ralloc_free(b.shader);
+      }
+   }
+}
+
+/* A sample-shaded program with an interlock and no control flow. Its critical
+ * section and its colours are in one block, and the first colour wait is the
+ * interlock's. Barriers and memory writes may follow it up to the first tile
+ * access, but not between the colours. */
+TEST(InlineMRT, InterlockInOneBlockWithTheColours)
+{
+   enum { FENCES, STORE, ATOMIC, NUM_SECTIONS };
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      const bool agx3c = chip == AGX_CHIP_G17S;
+      for (unsigned samples = 2; samples <= (agx3c ? 8 : 4); samples *= 2) {
+         for (unsigned i = 0; i < NUM_SECTIONS * 4; ++i) {
+            const unsigned section = i / 4;
+            const bool blend = i & 1, between_colours = i & 2;
+            SCOPED_TRACE(::testing::Message()
+                         << "chip " << chip << ", " << samples
+                         << " samples, section " << section
+                         << (blend ? ", blend" : "")
+                         << (between_colours ? ", between the colours" : ""));
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "interlock and MRT");
+            agx_shader_key key = {};
+            key.dev.encoding =
+               agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.reserved_preamble = 16;
+            key.fs.nr_samples = samples;
+            key.fs.unrolled_samples = true;
+
+            nir_def *address = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *colour = agx_test_load_preamble(&b, 4, 32, 4);
+            nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+            auto critical_section = [&]() {
+               const nir_variable_mode modes = nir_var_mem_ssbo;
+               nir_scoped_memory_barrier(&b, SCOPE_DEVICE, NIR_MEMORY_ACQUIRE,
+                                         modes);
+               if (section == STORE) {
+                  nir_store_global(&b, colour, address);
+               } else if (section == ATOMIC) {
+                  nir_global_atomic(&b, 32, address, nir_imm_int(&b, 1),
+                                    .atomic_op = nir_atomic_op_iadd);
+               }
+               nir_scoped_memory_barrier(&b, SCOPE_DEVICE, NIR_MEMORY_RELEASE,
+                                         modes);
+            };
+
+            nir_begin_invocation_interlock(&b);
+            if (!between_colours)
+               critical_section();
+            nir_end_invocation_interlock(&b);
+            for (unsigned s = 0; s < samples; ++s) {
+               nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+               for (unsigned rt = 0; rt < 6; ++rt) {
+                  nir_def *value = nir_fadd_imm(&b, colour, rt + 8 * s);
+                  if (blend) {
+                     nir_def *old = nir_load_local_pixel_agx(
+                        &b, 4, 32, sample, .base = int(4 * rt),
+                        .format = PIPE_FORMAT_R8_UNORM, .target = rt);
+                     value = nir_fadd(&b, value, old);
+                  }
+                  nir_store_local_pixel_agx(
+                     &b, value, sample, nir_undef(&b, 2, 16),
+                     .base = int(4 * rt), .write_mask = 0xf,
+                     .format = PIPE_FORMAT_R8_UNORM, .target = rt);
+                  BITSET_SET(key.g17p_tile_partitions, 4 * rt);
+                  b.shader->info.outputs_written |=
+                     BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+               }
+               if (between_colours && s == 0)
+                  critical_section();
+            }
+            agx_preprocess_nir(b.shader);
+            /* Only now, for this would add the late depth test of the API. */
+            b.shader->info.writes_memory = section != FENCES;
+            agx_shader_part part = {};
+            const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+            EXPECT_EQ(compiled, !between_colours) << agx3_last_pack_refusal();
+            if (compiled)
+               EXPECT_EQ(part.info.agx3_colour_link.colour_classes, 7u);
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
       }
    }
 }

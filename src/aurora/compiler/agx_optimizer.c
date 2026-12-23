@@ -1096,16 +1096,22 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
          continue;
       /* G17P tile stores only encode the whole-pixel 0xff mask as an
        * immediate. Keep all other masks, including zero coverage, in the
-       * 16-bit register already produced by instruction selection.
+       * 16-bit register already produced by instruction selection. So do the
+       * stores and loads of multisample fragments on G18G.
        */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_ST_TILE && s == 1 && def->imm != 0xff)
+      const bool tile_mask_in_reg =
+         ctx->key && (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                      (agx_is_g18g(&ctx->key->dev) &&
+                       ctx->stage == MESA_SHADER_FRAGMENT &&
+                       ctx->key->fs.nr_samples > 1));
+      if (tile_mask_in_reg && I->op == AGX_OPCODE_ST_TILE && s == 1 &&
+          def->imm != 0xff)
          continue;
       /* Tile loads likewise: a per-sample load (multisample framebuffer
        * fetch) names its sample mask in a register, as Apple's multisample
        * LLDCol does; only the whole-pixel 0xff mask is an immediate. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_LD_TILE && s == 0 && def->imm != 0xff)
+      if (tile_mask_in_reg && I->op == AGX_OPCODE_LD_TILE && s == 0 &&
+          def->imm != 0xff)
          continue;
       if (I->op == AGX_OPCODE_ZS_EMIT && s != 0)
          continue;

@@ -367,12 +367,22 @@ agx_g17p_sample_exports_end(const struct agx_g17p_colour_layout *l,
    return agx_g17p_sample_zs_base_layout(l, nr_samples, nr_samples);
 }
 
+/* The most that agx_g17p_sample_exports_end() can return: eight samples of
+ * eight colour slots. The register file has fewer halves, so such exports only
+ * exist until the epilog joins the same program. */
+#define AGX_G17P_MAX_SAMPLE_EXPORTS                                            \
+   (AGX_ABI_FOUT_COLOUR(0) + (8 * (AGX_ABI_FOUT_COLOUR(8) -                    \
+                                   AGX_ABI_FOUT_COLOUR(0))) + (4 * 7))
+
 void agx_nir_lower_sample_exports_to_end(struct nir_shader *shader);
 bool agx_nir_needs_sample_count(const struct nir_shader *shader);
 bool agx_nir_specialize_sample_count(struct nir_shader *shader, unsigned samples);
 bool agx_nir_unroll_g17p_samples(struct nir_shader *shader,
                                  unsigned nr_samples, uint8_t loc_written);
 bool agx_nir_unroll_g17p_samples_layout(
+   struct nir_shader *shader, unsigned nr_samples,
+   const struct agx_g17p_colour_layout *layout);
+bool agx_nir_fold_g17p_sample_exports(
    struct nir_shader *shader, unsigned nr_samples,
    const struct agx_g17p_colour_layout *layout);
 bool agx_nir_unroll_g17p_samples_equiv(

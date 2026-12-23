@@ -5994,8 +5994,11 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
        MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size) >
           max_scratch_B ||
        s->b.info.texture_state_count != 0 ||
+       /* A program with its epilog inline counts the sampler of the texture
+        * loads that read spilled targets as its own. */
        (s->b.info.sampler_state_count != 0 &&
-        !(s->info.agx3_indexed_sampler_valid &&
+        !((s->info.agx3_indexed_sampler_valid ||
+           (native_spills && linked->b.uses_txf)) &&
           s->b.info.sampler_state_count == 1)) ||
        s->b.info.uses_sampler_heap ||
        (linked->b.uses_txf && !s->info.agx3_indexed_sampler_valid && !native_spills) ||

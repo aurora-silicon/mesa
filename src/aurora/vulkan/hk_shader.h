@@ -247,7 +247,12 @@ struct hk_shader_info {
          /* G17P: the shader may leave pixels unwritten: it discards, demotes
           * or writes the sample mask. */
          bool may_kill;
-         bool m5_inline_sample_shading;
+         /* AGX3: this main part runs per sample, and the colours of all
+          * samples do not fit in the registers between it and an epilog. It
+          * only draws in one program with its epilog, from g17p_mono_nir,
+          * which has its copy per sample already. Its own code just describes
+          * the resources. */
+         bool inline_sample_shading;
          /* G17P: the main part applies alpha-to-coverage in the coverage
           * update that tests (agx_fs_epilog_key::a2c_in_main). */
          bool a2c_in_main;
@@ -2146,7 +2151,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 }
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
-                        unsigned nr_vbos, unsigned uniform_base);
+                        unsigned nr_vbos, unsigned uniform_base,
+                        bool keep_api_sample_mask);
 bool hk_lower_uvs_index_local_read(nir_shader *s);
 bool hk_nir_fold_tests_zs(nir_shader *s, bool tests);
 bool hk_nir_fold_api_sample_mask(nir_shader *s, unsigned mask);

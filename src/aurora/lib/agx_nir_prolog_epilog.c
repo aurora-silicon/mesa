@@ -2445,8 +2445,27 @@ agx_nir_fs_epilog_g17p(nir_builder *b, const void *key_)
    agx_nir_fs_epilog_g17p_ex(b, key_, NULL);
 }
 
+/* Give a sample-shaded main one copy of its body per sample, each with its own
+ * exports. They need not fit in the register file if an epilog that is unrolled
+ * the same way (agx_nir_fs_epilog_g17p()) compiles in the same program. */
+void
+agx_nir_unroll_g17p_sample_shading(nir_shader *nir,
+                                   const struct agx_fs_epilog_link_info *link,
+                                   unsigned samples)
+{
+   struct agx_g17p_colour_layout layout;
+   agx_g17p_colour_layout_init(&layout, link->loc_written, link->size_32,
+                               link->colour_comps, link->packed_colour);
+
+   NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
+   NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout, samples, &layout);
+   nir->info.fs.uses_sample_shading = false;
+}
+
 /* Both API frontends use the same bounded register ABI for an unrolled main
  * and its epilog. Keep layout selection and the register-file limit together.
+ * Returns false if the exports of all samples exceed the limit; they have the
+ * packed layout then.
  */
 bool
 agx_nir_lower_g17p_sample_shading_file(nir_shader *nir,
@@ -2468,9 +2487,7 @@ agx_nir_lower_g17p_sample_shading_file(nir_shader *nir,
    if (agx_g17p_sample_exports_end(&layout, samples) > registers)
       return false;
 
-   NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
-   NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout, samples, &layout);
-   nir->info.fs.uses_sample_shading = false;
+   agx_nir_unroll_g17p_sample_shading(nir, link, samples);
    return true;
 }
 
@@ -2506,8 +2523,6 @@ agx_nir_lower_g17p_sample_shading(nir_shader *nir,
  * epilog reads a register nothing wrote, and the single program reads an
  * undefined value.
  */
-#define AGX_EXPORT_HALFS 256
-
 bool
 agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 {
@@ -2516,9 +2531,9 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_block *last = nir_impl_last_block(impl);
-   nir_scalar value[AGX_EXPORT_HALFS];
-   uint8_t width[AGX_EXPORT_HALFS] = {0};
-   bool written[AGX_EXPORT_HALFS] = {false};
+   nir_scalar value[AGX_G17P_MAX_SAMPLE_EXPORTS];
+   uint8_t width[AGX_G17P_MAX_SAMPLE_EXPORTS] = {0};
+   bool written[AGX_G17P_MAX_SAMPLE_EXPORTS] = {false};
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
@@ -2538,7 +2553,7 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
          const unsigned step = v->bit_size / 16;
          for (unsigned c = 0; c < v->num_components; ++c) {
             const unsigned h = nir_intrinsic_base(intr) + c * step;
-            if (h + step > AGX_EXPORT_HALFS)
+            if (h + step > AGX_G17P_MAX_SAMPLE_EXPORTS)
                return false;
 
             for (unsigned i = 0; i < step; ++i) {
@@ -2586,7 +2601,7 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 
          for (unsigned c = 0; c < def->num_components; ++c) {
             const unsigned h = nir_intrinsic_base(intr) + c * step;
-            if (h + step > AGX_EXPORT_HALFS)
+            if (h + step > AGX_G17P_MAX_SAMPLE_EXPORTS)
                return false;
 
             if (width[h] == def->bit_size) {

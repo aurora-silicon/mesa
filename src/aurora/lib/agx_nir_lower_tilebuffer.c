@@ -257,14 +257,14 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
                                        nir_trim_vector(b, size, 2)));
 
    if (nr_samples > 1) {
-      nir_def *coverage = nir_load_sample_mask(b);
+      nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_u2u32(b, sample));
 
+      /* Combine the constants first. Where the samples are unrolled, that
+       * removes the stores of a sample that the API's mask excludes. */
       if (samples != NULL)
-         coverage = nir_iand(b, coverage, nir_u2u32(b, samples));
+         bit = nir_iand(b, nir_u2u32(b, samples), bit);
 
-      nir_def *covered = nir_ubitfield_extract(
-         b, coverage, nir_u2u32(b, sample), nir_imm_int(b, 1));
-
+      nir_def *covered = nir_iand(b, nir_load_sample_mask(b), bit);
       cond = nir_iand(b, cond, nir_ine_imm(b, covered, 0));
    } else if (samples != NULL) {
       cond = nir_iand(b, cond, nir_ine_imm(b, samples, 0));
@@ -665,6 +665,31 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Where to access a target at `offset_B` in the tile, such that the program
+ * accesses its targets in descending order, as a G17P or M5 epilog with spilled
+ * targets does (agx_nir_fs_epilog_native). The compiler cannot always restore
+ * that order: a tile load can follow a coverage read that has to stay in its
+ * place.
+ */
+static nir_cursor
+descending_tile_cursor(nir_function_impl *impl, unsigned offset_B)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic == nir_intrinsic_load_local_pixel_agx ||
+              intr->intrinsic == nir_intrinsic_store_local_pixel_agx) &&
+             nir_intrinsic_base(intr) < offset_B)
+            return nir_before_instr(instr);
+      }
+   }
+
+   return nir_after_impl(impl);
+}
+
 bool
 agx_nir_lower_tilebuffer_with_conversions_info(
    nir_shader *shader, struct agx_tilebuffer_layout *tib, uint8_t *colormasks,
@@ -737,7 +762,7 @@ agx_nir_lower_tilebuffer_with_conversions_info(
        * multisample eMRT epilog that leaves a partition unstored
        * (agx3_pack_binary.c). agx_nir_fs_epilog_native() gives every attachment
        * a store in its turn, also one that the fragment shader never writes.
-       * One without a store is preserved here, behind the others.
+       * One without a store is preserved here, also in its turn.
        *
        * Scoped to spilling multisample on purpose. Without spilling, an
        * unwritten attachment beside a written one is left alone: the native
@@ -749,7 +774,11 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       if (preserve_zero_mask && exists && !written && !tib->spilled[i] &&
           (ctx.outputs_written == 0 || emrt_multisample)) {
          nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-         nir_builder b = nir_builder_at(nir_after_impl(impl));
+         /* G18G's samples load their targets in any order. */
+         nir_builder b = nir_builder_at(
+            emrt_multisample && !ms_whole_sample
+               ? descending_tile_cursor(impl, agx_tilebuffer_offset_B(tib, i))
+               : nir_after_impl(impl));
          enum pipe_format logical = tib->logical_format[i];
          const bool raw_r11g11b10 =
             (lower_r11g11b10 &&

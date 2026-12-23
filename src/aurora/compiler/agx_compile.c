@@ -1697,32 +1697,66 @@ agx_emit_zs_word_agx3(agx_builder *b, nir_intrinsic_instr *instr,
 /*
  * Bits a run-time depth/stencil sample mask can still set. Per-sample lowering
  * hands the backend expressions like `exported_mask & (1 << id)`, whose value
- * is unknown but whose reach is not: an AND can only clear bits. Anything else
- * may set every sample.
+ * is unknown but whose reach is not: an AND can only clear bits. In one program
+ * with the main part, which computed the mask, the AND may be folded into the
+ * select or the bitwise operations that feed it. Anything else may set every
+ * sample.
  */
 static unsigned
-agx_possible_zs_samples(nir_def *def)
+agx_possible_zs_samples_depth(nir_def *def, unsigned depth)
 {
-   if (def->num_components != 1)
+   if (def->num_components != 1 || depth > 8)
       return UINT_MAX;
 
    nir_instr *instr = nir_def_instr(def);
    if (instr->type == nir_instr_type_load_const)
       return nir_src_as_uint(nir_src_for_ssa(def));
 
-   if (instr->type == nir_instr_type_alu) {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (nir_op_infos[alu->op].num_inputs == 1 &&
-          (alu->op == nir_op_mov || alu->op == nir_op_u2u16 ||
-           alu->op == nir_op_u2u32))
-         return agx_possible_zs_samples(alu->src[0].src.ssa);
+   if (instr->type != nir_instr_type_alu)
+      return UINT_MAX;
 
-      if (alu->op == nir_op_iand)
-         return agx_possible_zs_samples(alu->src[0].src.ssa) &
-                agx_possible_zs_samples(alu->src[1].src.ssa);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1);
+   case nir_op_iand:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1) &
+             agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1);
+   case nir_op_ior:
+   case nir_op_ixor:
+      return agx_possible_zs_samples_depth(alu->src[0].src.ssa, depth + 1) |
+             agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1);
+   case nir_op_bcsel:
+      return agx_possible_zs_samples_depth(alu->src[1].src.ssa, depth + 1) |
+             agx_possible_zs_samples_depth(alu->src[2].src.ssa, depth + 1);
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+      return 1;
+   default:
+      return UINT_MAX;
    }
+}
 
-   return UINT_MAX;
+static unsigned
+agx_possible_zs_samples(nir_def *def)
+{
+   return agx_possible_zs_samples_depth(def, 0);
+}
+
+/*
+ * The samples to write a depth/stencil word for, given those that the mask can
+ * reach. Each word names one sample and is empty if that sample is not covered,
+ * as at the edge of a triangle, where it writes nothing. A mask that reaches no
+ * sample is a discarded sample of an unrolled shader. Give it one empty word, no
+ * matter for which sample: the depth transaction stays balanced and has a word
+ * per sample, as if the discard were not a constant.
+ */
+static unsigned
+agx_zs_word_samples(unsigned reach)
+{
+   return reach ? reach : 1;
 }
 
 static agx_instr *
@@ -1748,9 +1782,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * The exports share one class-1 transaction. Unlike G17P, the
        * G18 word is not formed by shifting the upper coverage nibble. */
       const unsigned sample_mask = BITFIELD_MASK(b->shader->key->fs.nr_samples);
-      unsigned reach = agx_possible_zs_samples(instr->src[0].ssa) & sample_mask;
-      if (!reach)
-         reach = sample_mask; /* Empty coverage still balances the transaction. */
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & sample_mask);
 
       agx_index keep = agx_temp(b->shader, AGX_SIZE_16);
       agx_mov_to(b, keep, agx_src_index(&instr->src[0]));
@@ -1922,11 +1955,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * the former and select one covered sample per payload. The target
        * mask and optional stencil reference are added by the shared word
        * builder, independently of this coverage pair. */
-      unsigned reach = agx_possible_zs_samples(instr->src[0].ssa) &
-                       BITFIELD_MASK(samples);
-      if (!reach)
-         reach = BITFIELD_MASK(samples);
-
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples));
       agx_index keep = dynamic_mask
          ? agx_and(b, agx_src_index(&instr->src[0]),
                       agx_immediate(BITFIELD_MASK(samples)))
@@ -1948,9 +1978,11 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
       return last;
    }
    if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-       samples > 1 && dynamic_mask) {
-      /* A split late shader keeps its discard predicate in a register. Fold
-       * that predicate into the same per-sample words a compile-time mask
+       samples > 1 && !sample_words) {
+      /* A split late shader keeps its discard predicate in a register. In one
+       * program with its epilog, that predicate may be a constant, which can
+       * remove a sample altogether (discard if gl_SampleID == 1). Fold it into
+       * the same per-sample words a compile-time mask of one sample
        * produces below: one DEPTHF per sample, each naming that sample alone
        * in the coverage nibble. Collapsing them into a single word whose
        * coverage nibble names several samples is not a form Apple emits, and
@@ -1959,15 +1991,8 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
        * kept the clear and sample 0 alone held the written value. A sample
        * the predicate excludes gets an empty coverage nibble, exactly as a
        * sample an earlier kill removed from SR39 does. */
-      unsigned reach =
-         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples);
-
-      /* A mask that provably reaches nothing still needs a word for the
-       * transaction to stay balanced; every sample's coverage is empty, so
-       * which samples it names does not matter. */
-      if (!reach)
-         reach = BITFIELD_MASK(samples);
-
+      const unsigned reach = agx_zs_word_samples(
+         agx_possible_zs_samples(instr->src[0].ssa) & BITFIELD_MASK(samples));
       agx_index keep = agx_and(b, agx_src_index(&instr->src[0]),
                                agx_immediate(BITFIELD_MASK(samples)));
       agx_instr *last = NULL;
@@ -1987,12 +2012,7 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
       }
       return last;
    }
-   if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && samples == 1)) &&
-       !sample_words) {
-      /* At several samples, only a mask known at compile time has a
-       * witnessed word; any other reads the one-sample coverage, which the
-       * packer refuses there. */
+   if (agx_isa_is_agx3(b->shader->key->dev.encoding) && samples == 1) {
       agx_index sr2 = agx_temp(b->shader, AGX_SIZE_16);
       agx_get_coverage_1x_agx3_to(b, sr2);
       agx_index coverage = b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C
@@ -4989,7 +5009,9 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           (b->shader->key->fs.background ||
            b->shader->key->fs.ignore_tib_dependencies ||
            b->shader->key->g17p_emrt ||
-           (agx_is_g18g(&b->shader->key->dev) && b->shader->key->secondary)))
+           (agx_is_g18g(&b->shader->key->dev) &&
+            (b->shader->key->secondary ||
+             agx_fs_inlines_unrolled_epilog(b->shader->key)))))
          return agx_get_sr_native_width_to(b, dst, AGX_SR_BACKGROUND_LAYER_ID);
       return agx_get_sr_to(b, dst, AGX_SR_THREADGROUP_POSITION_IN_GRID_Z);
 
@@ -20634,7 +20656,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    if (agx_is_g18g(&ctx->key->dev) && ctx->stage == MESA_SHADER_FRAGMENT &&
-       ctx->key->secondary && !ctx->key->fs.ignore_tib_dependencies &&
+       (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
+       !ctx->key->fs.ignore_tib_dependencies &&
        (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4))
       return agx3_order_g18_msaa_tile_ops(ctx);
    /* G18's native two-target fragment uses the same descending stores and
@@ -20644,7 +20667,8 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
-   if (ctx->key->g17p_emrt && ctx->key->secondary &&
+   if (ctx->key->g17p_emrt &&
+       (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->fs.nr_samples >= 1 &&
        list_length(&ctx->blocks) > 1 && !tail) {
@@ -20749,6 +20773,13 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * register (agx_nir_lower_g17p_tile_samples). */
    const bool multisample_stores =
       ctx->key->fs.nr_samples > 1 && !ctx->key->fs.ignore_tib_dependencies;
+   /* The main part and such an epilog in one program. */
+   const bool inline_epilog =
+      multisample_stores && agx_fs_inlines_unrolled_epilog(ctx->key);
+   /* Such a program's first colour wait may be the one that begins the
+    * interlock of its main part. */
+   const bool inline_interlock = inline_epilog && ctx->any_interlock;
+   bool interlock_begun = false;
    agx_instr *loads[AGX_MAX_RTS * 8] = {0};
    agx_instr *stores[AGX_MAX_RTS * 8] = {0};
    agx_instr *stop = NULL;
@@ -20759,8 +20790,13 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * unchanged. Admit exactly that leading wait, depth write and signal. */
    unsigned depth_ops = 0, sample_masks = 0, testing_masks = 0;
    agx_foreach_block(ctx, block) {
-      if (tail && block != tail)
+      if (tail && block != tail) {
+         agx_foreach_instr_in_block(block, I) {
+            interlock_begun |= inline_interlock &&
+                               I->op == AGX_OPCODE_WAIT_PIX && I->writeout != 1;
+         }
          continue;
+      }
       agx_foreach_instr_in_block(block, I) {
          const bool colour_started = first_wait || load_count || store_count;
          switch (I->op) {
@@ -20783,7 +20819,14 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
                  !((ctx->key->g17p_emrt || agx3_g17p_interleaved_zs(ctx)) &&
                    multisample_stores)))
                return false;
-            if (!first_wait)
+            /* An interlock's wait begins the critical section, not the
+             * colours. The rest of the main part and the depth write follow
+             * it, in this block if no control flow is in between. The packer
+             * takes the classes there and holds them to the end of the
+             * program. */
+            if (inline_interlock)
+               interlock_begun = true;
+            else if (!first_wait)
                first_wait = I;
             break;
          case AGX_OPCODE_ZS_EMIT_AGX3:
@@ -20819,7 +20862,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * (agx_nir_lower_sample_mask.c). Kill-only updates take no pixel
              * class, so any number may precede the colour transaction, as in
              * native G17P kill fragments; a SIMD group runs at most one
-             * testing update. */
+             * testing update. With force-early tests, that is the update which
+             * ends the class-1 transaction of the main part. */
+            if (inline_epilog && ctx->nir->info.fs.early_fragment_tests &&
+                depth_ops == 1 && I->imm == 3)
+               depth_ops = 0;
             if (colour_started || depth_ops ||
                 ((I->imm & 2) && testing_masks++))
                return false;
@@ -20847,8 +20894,21 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
          case AGX_OPCODE_LD_TILE:
             /* The loads move to the first wait below. One ahead of it reads
              * under a class that the main part still holds, which a depth
-             * write of this part would then follow. */
-            if (!first_wait)
+             * write of this part would then follow.
+             *
+             * An interlock in one program with its epilog is the exception.
+             * Its wait runs on every path, maybe ahead of the tail, and covers
+             * all targets until the final release, so these loads, which are
+             * per sample and stay in place, have none of their own.
+             *
+             * The API puts the critical section before the depth write, so
+             * class 1 is taken with the colour classes held. The program does
+             * so once: behind the interlock's wait, ahead of the first tile
+             * access (a depth wait behind a load is refused above), and for
+             * all samples. An epilog that hung had one coverage update per
+             * sample, each of which took class 1 again between the colours of
+             * the samples (hk_get_prolog_epilog_locked()). */
+            if (!first_wait && !interlock_begun)
                return false;
             if (load_count >= ARRAY_SIZE(loads) || I->nr_dests != 1 ||
                 I->nr_srcs != 2 || I->explicit_coords ||
@@ -20867,8 +20927,19 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             }
             loads[load_count++] = I;
             break;
+         case AGX_OPCODE_IMAGE_WRITE:
+         case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+            /* The end of the main part, ahead of the epilog. An interlock's
+             * critical section is part of it. */
+            if (!inline_epilog || colour_started || depth_ops == 1 ||
+                depth_ops == 2)
+               return false;
+            break;
          case AGX_OPCODE_ATOMIC:
          case AGX_OPCODE_DEVICE_STORE:
+            if (inline_epilog && !colour_started && depth_ops != 1 &&
+                depth_ops != 2)
+               break;
             if (tail || depth_ops != 3 || colour_started ||
                 multisample_stores ||
                 ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
@@ -32821,9 +32892,14 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
     * the same coverage-aware register-mask lowering for the main program. */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && key->dev.emit_agx3d &&
        nir->info.stage == MESA_SHADER_FRAGMENT &&
-       (key->fs.nr_samples == 2 || key->fs.nr_samples == 4))
-      NIR_PASS(post_opt_progress, nir, agx_nir_lower_g18_tile_samples,
-               key->fs.nr_samples);
+       (key->fs.nr_samples == 2 || key->fs.nr_samples == 4)) {
+      if (agx_fs_inlines_unrolled_epilog(key))
+         NIR_PASS(post_opt_progress, nir,
+                  agx_nir_lower_g18_unrolled_tile_samples, key->fs.nr_samples);
+      else
+         NIR_PASS(post_opt_progress, nir, agx_nir_lower_g18_tile_samples,
+                  key->fs.nr_samples);
+   }
 
    if (is_agx3 && source_imul64) {
       bool lowered_imul64 = false;

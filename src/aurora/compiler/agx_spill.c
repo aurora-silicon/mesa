@@ -5173,10 +5173,16 @@ agx_spill_min_registers(const agx_context *ctx)
       }
    }
 
-   unsigned max_k = 0;
+   unsigned max_k = 0, preloaded = 0;
    agx_foreach_instr_global(ctx, I) {
       max_k = MAX2(max_k, instr_min_spill_k(ctx, I, widths));
+
+      /* A linked part starts with its inputs in fixed registers, all at once.
+       * Nothing can be spilled before the last of them. */
+      if (I->op == AGX_OPCODE_PRELOAD)
+         preloaded += widths[I->dest[0].value];
    }
+   max_k = MAX2(max_k, preloaded);
 
    if (widths != stack_widths)
       free(widths);

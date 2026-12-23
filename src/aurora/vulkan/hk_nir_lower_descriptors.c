@@ -1501,7 +1501,8 @@ struct lower_uvs_args {
    mesa_shader_stage sw_stage;
    unsigned nr_vbos;
    unsigned uniform_base;
-   bool keep_draw_key_sysvals;
+   bool keep_tests_zs;
+   bool keep_api_sample_mask;
 };
 
 static bool
@@ -1521,7 +1522,7 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    }
 
    case nir_intrinsic_load_shader_part_tests_zs_agx:
-      if (args->keep_draw_key_sysvals)
+      if (args->keep_tests_zs)
          return false;
 
       return lower_sysval_to_root_table(b, intrin, draw.no_epilog_discard);
@@ -1530,7 +1531,7 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return lower_sysval_to_root_table(b, intrin, clip_z_coeff);
 
    case nir_intrinsic_load_api_sample_mask_agx:
-      if (args->keep_draw_key_sysvals)
+      if (args->keep_api_sample_mask)
          return false;
 
       return lower_sysval_to_root_table(b, intrin, draw.api_sample_mask);
@@ -1716,14 +1717,17 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    }
 }
 
+/* With keep_api_sample_mask, the caller folds load_api_sample_mask_agx with
+ * hk_nir_fold_api_sample_mask(). */
 bool
 hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos,
-                   unsigned uniform_base)
+                   unsigned uniform_base, bool keep_api_sample_mask)
 {
    struct lower_uvs_args args = {
       .sw_stage = sw_stage,
       .nr_vbos = nr_vbos,
       .uniform_base = uniform_base,
+      .keep_api_sample_mask = keep_api_sample_mask,
    };
    return nir_shader_intrinsics_pass(s, lower_uvs_index,
                                      nir_metadata_control_flow, &args);
@@ -1737,7 +1741,8 @@ hk_lower_uvs_index_local_read(nir_shader *s)
 {
    struct lower_uvs_args args = {
       .sw_stage = MESA_SHADER_FRAGMENT,
-      .keep_draw_key_sysvals = true,
+      .keep_tests_zs = true,
+      .keep_api_sample_mask = true,
    };
    return nir_shader_intrinsics_pass(s, lower_uvs_index,
                                      nir_metadata_control_flow, &args);

@@ -971,10 +971,25 @@ agx_op_is_async_load(enum agx_opcode op)
           op == AGX_OPCODE_STACK_LOAD;
 }
 
+/* Whether a bank-constrained value cannot make room below `limit`: with
+ * `evict_banked`, one that may also live above it can move there. */
+static bool
+ssa_is_pinned_below(const struct ra_ctx *rctx, unsigned ssa, unsigned limit,
+                    bool evict_banked)
+{
+   if (!ssa_has_bank_constraint(rctx, ssa))
+      return false;
+
+   unsigned bank_floor, bank_limit;
+   ssa_bank_range(rctx, ssa, &bank_floor, &bank_limit);
+   return !evict_banked || bank_limit <= limit;
+}
+
 static bool
 find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                         unsigned limit, bool avoid_half_copies,
-                        unsigned *base_out, unsigned *span_out)
+                        bool evict_banked, unsigned *base_out,
+                        unsigned *span_out)
 {
    unsigned best = ~0u, best_moves = ~0u, best_span = 0;
 
@@ -1009,7 +1024,7 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                /* G17P's grounded half COPY has a seven-bit destination. A
                 * constrained result shuffle cannot preserve a half victim in
                 * the high bank, so choose another initial victim region. */
-               if (ssa_has_bank_constraint(rctx, ssa) ||
+               if (ssa_is_pinned_below(rctx, ssa, limit, evict_banked) ||
                    (avoid_half && rctx->sizes[ssa] == AGX_SIZE_16)) {
                   valid = false;
                   break;
@@ -1076,10 +1091,10 @@ assign_regs_by_copying(struct ra_ctx *rctx, agx_index dest, const agx_instr *I,
        * victim anyway and let find_best_region_to_evict() keep its new home
        * under AGX3_COPY_REG16_DEST_HALVES. */
       bool found =
-         find_constrained_region(rctx, count, minimum, limit, avoid_half, &base,
-                                 &span) ||
+         find_constrained_region(rctx, count, minimum, limit, avoid_half, false,
+                                 &base, &span) ||
          (avoid_half && find_constrained_region(rctx, count, minimum, limit,
-                                                false, &base, &span));
+                                                false, false, &base, &span));
 
       /* The tile-store bank (agx3_tile_store_bank()) is sized per colour
        * target, one live payload each. A fragment can hold two payloads for
@@ -1100,9 +1115,19 @@ assign_regs_by_copying(struct ra_ctx *rctx, agx_index dest, const agx_instr *I,
          if (!tile_bank || limit >= wide || wide > rctx->bound[RA_GPR])
             continue;
          found = find_constrained_region(rctx, count, minimum, wide, true,
-                                         &base, &span) ||
+                                         false, &base, &span) ||
                  find_constrained_region(rctx, count, minimum, wide, false,
-                                         &base, &span);
+                                         false, &base, &span);
+      }
+
+      /* Values that may also live above this bank can fill it. A fragment that
+       * stores four samples of two RGBA32F targets had texture coordinates all
+       * over halves 16..63, no room for its second payload there, and halves
+       * 64..103 almost empty. It did not spill, so a smaller spill budget could
+       * not help either. Move such values up. */
+      if (!found) {
+         found = find_constrained_region(rctx, count, minimum, limit, false,
+                                         true, &base, &span);
       }
 
       if (!found) {
@@ -4421,7 +4446,8 @@ agx3_tile_store_bank(agx_context *ctx)
       (ctx->key->secondary || ctx->key->g17p_mrt_bg || monolithic_mrt);
    const bool sample_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
+      ctx->stage == MESA_SHADER_FRAGMENT &&
+      (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key)) &&
       ctx->agx3_mrt_tile_ops_ordered && ctx->key->fs.nr_samples > 1 &&
       targets >= 2;
    return mrt_bank && targets > 4 ? 64
@@ -4634,7 +4660,8 @@ agx3_register_budget(agx_context *ctx)
     * only lowers this further, so 184 leaves the word at half 186 at the very
     * highest under either 8- or 16-half alignment. A fragment of this shape
     * that used halves 184..191 now spills them instead; one that did not, and
-    * every fragment without such a read, keeps the whole file.
+    * every fragment without such a read, keeps the whole file. In AGX3C's
+    * larger file, 248 leaves the word at half 250.
     */
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->key->dev.emit_agx3d &&
@@ -4643,7 +4670,7 @@ agx3_register_budget(agx_context *ctx)
          if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
               I->op == AGX_OPCODE_IMAGE_LOAD) &&
              I->dim == AGX_DIM_2D_MS_ARRAY) {
-            budget = MIN2(budget, 184);
+            budget = MIN2(budget, narrow_file ? 184 : 248);
             break;
          }
       }
@@ -5004,11 +5031,24 @@ agx_ra(agx_context *ctx)
    const unsigned uncut_regs = max_possible_regs;
    const bool budget_cut =
       ctx->ra_budget_cut && ctx->key->has_scratch && !ctx->key->is_helper;
-   if (budget_cut)
+   if (budget_cut) {
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
                                                 max_possible_regs / 2),
                        16);
+
+      /* A linked part starts with its inputs in fixed registers, all at once,
+       * and nothing can be spilled before that. */
+      unsigned size = AGX2_SPILL_PCOPY_PREFIX, end = 0;
+      agx_foreach_instr_in_block(agx_start_block(ctx), I) {
+         if (I->op == AGX_OPCODE_PRELOAD) {
+            size += agx_index_size_16(I->dest[0]);
+            end = MAX2(end, I->src[0].value + agx_size_align_16(I->src[0].size));
+         }
+      }
+      const unsigned inputs = ALIGN_POT(MAX2(size, end), 16);
+      max_possible_regs = MIN2(MAX2(max_possible_regs, inputs), uncut_regs);
+   }
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.

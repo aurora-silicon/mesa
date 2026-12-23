@@ -547,6 +547,54 @@ agx_nir_unroll_g17p_samples_layout(nir_shader *shader, unsigned nr_samples,
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/*
+ * Reduce the exports of an unrolled main (agx_nir_unroll_g17p_samples_layout())
+ * to those of its first sample, and add the values of the other samples to
+ * them. The result shades nothing useful, but it still needs every input and
+ * resource of the main, and its exports fit in the register file.
+ */
+bool
+agx_nir_fold_g17p_sample_exports(nir_shader *shader, unsigned nr_samples,
+                                 const struct agx_g17p_colour_layout *layout)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   const unsigned colour = AGX_ABI_FOUT_COLOUR(0);
+   const unsigned zs = colour + nr_samples * layout->stride;
+   nir_def *sum[256] = {NULL};
+   assert(colour + layout->stride <= ARRAY_SIZE(sum));
+
+   /* The unroll left all exports at the end, first sample first. */
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_export_agx)
+            continue;
+
+         unsigned base = nir_intrinsic_base(intr);
+         if (base >= zs)
+            base = AGX_ABI_FOUT_Z + (base - zs) % 4;
+         else if (base >= colour)
+            base = colour + (base - colour) % layout->stride;
+
+         nir_def *value = intr->src[0].ssa;
+         assert(!sum[base] || (sum[base]->bit_size == value->bit_size &&
+                               sum[base]->num_components ==
+                                  value->num_components));
+         sum[base] = sum[base] ? nir_iadd(&b, sum[base], value) : value;
+         nir_instr_remove(instr);
+      }
+   }
+
+   for (unsigned base = 0; base < ARRAY_SIZE(sum); ++base) {
+      if (sum[base])
+         nir_export_agx(&b, sum[base], .base = base);
+   }
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool
 agx_nir_unroll_g17p_samples(nir_shader *shader, unsigned nr_samples,
                             uint8_t loc_written)
@@ -1796,11 +1844,14 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 
          /* Static sample unrolling can prove that an API mask excludes this
           * sample. A zero-coverage Z/S store is no operation; retaining it
-          * would instead make the backend issue a DEPTHF for that sample. */
+          * would instead make the backend issue a DEPTHF for that sample. What
+          * is left is not a complete sample set, even if it looks like one:
+          * the first two samples of four are not a 2x pixel. */
          if (nir_src_is_const(intr->src[0]) &&
              nir_src_as_uint(intr->src[0]) == 0) {
             nir_instr_remove(instr);
             progress = true;
+            interleave_depth = false;
             continue;
          }
 

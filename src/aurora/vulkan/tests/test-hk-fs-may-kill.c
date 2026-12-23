@@ -3482,6 +3482,102 @@ local_read_msaa_force_early_ssbo_fs(struct hk_device *dev, unsigned samples)
    return fs;
 }
 
+/* Sample shading of eight targets, whose colours do not fit in the registers
+ * between the shader and its epilog, so the two are one program. With early
+ * tests and a memory write, the shader tests the samples of pSampleMask, and no
+ * others. Every mask has to compile, there is no other program. */
+static void
+check_inline_force_early_api_mask(struct hk_device *dev)
+{
+   const unsigned samples = 4;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "inline force early");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = true;
+   nir_def *sid = nir_load_sample_id(&b);
+   nir_deref_instr *memory =
+      nir_build_deref_cast(&b, nir_imm_int64(&b, 0x10000), nir_var_mem_global,
+                           glsl_uint_type(), 4);
+   nir_store_deref(&b, memory, sid, 0x1);
+   for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), NULL);
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_def *value = nir_fadd_imm(&b, nir_u2f32(&b, sid), rt);
+      nir_store_var(&b, out, nir_replicate(&b, value, 4), 0xf);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   CHECK(b.shader->info.writes_memory);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = samples,
+      .sample_shading_enable = true,
+      .min_sample_shading = 1.0f,
+      .sample_mask = BITFIELD_MASK(samples),
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &api) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(api, samples);
+   CHECK(fs && fs->info.fs.inline_sample_shading);
+
+   VkFormat formats[HK_MAX_RTS];
+   struct vk_dynamic_graphics_state dyn;
+   vk_dynamic_graphics_state_init(&dyn);
+   dyn.ms.rasterization_samples = samples;
+   dyn.cb.attachment_count = HK_MAX_RTS;
+   dyn.cb.color_write_enables = BITFIELD_MASK(HK_MAX_RTS);
+   for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+      formats[rt] = VK_FORMAT_R8G8B8A8_UNORM;
+      dyn.cb.attachments[rt] =
+         (struct vk_color_blend_attachment_state){.write_mask = 0xf};
+      dyn.cal.color_map[rt] = rt;
+   }
+   const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+      dev, formats, sizeof(formats[0]), HK_MAX_RTS, samples, false, false, 0);
+   const struct hk_fs_link_inputs in = {
+      .dyn = &dyn,
+      .tib = &tib,
+      .color_formats = formats,
+      .color_formats_stride = sizeof(formats[0]),
+      .color_att_count = HK_MAX_RTS,
+      .active_color_mask = BITFIELD_MASK(HK_MAX_RTS),
+      .depth_attachment = true,
+   };
+
+   const unsigned masks[] = {BITFIELD_MASK(samples), UINT32_MAX, 0x5, 0x4, 0};
+   struct agx_shader_part *parts[ARRAY_SIZE(masks)];
+   for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+      dyn.ms.sample_mask = masks[m];
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      /* No other part of the program knows the mask. */
+      CHECK(key.prolog.api_sample_mask == 0xff);
+      CHECK(!key.epilog.defer_api_sample_mask);
+
+      BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+      hk_fs_tile_partitions(dev, &key.epilog, partitions);
+      struct hk_g16_host_prog host;
+      parts[m] = hk_g17p_inline_epilog_part(dev, fs, &key.epilog, partitions,
+                                            false, &host, NULL);
+      CHECK(parts[m]);
+      for (unsigned i = 0; i < m; ++i)
+         CHECK(same_part(parts[i], parts[m]) == (m == 1));
+   }
+
+   for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+      free(parts[m]->binary);
+      ralloc_free(parts[m]);
+   }
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+}
+
 /* Early fragment tests + buffer write + 2x/4x MSAA local_read must keep the
  * on-chip tile-read program across all-ones, partial, and zero pSampleMask on
  * M3/M4 (G15S/G16G/G17P) and M5 (G17S). On native AGX3B, pSampleMask is folded
@@ -3573,6 +3669,8 @@ check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
       }
       hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    }
+   if (agx_chip_native_agx3(chip))
+      check_inline_force_early_api_mask(dev);
 
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    while (bo_count)

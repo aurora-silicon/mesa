@@ -11131,6 +11131,44 @@ agx3_g17p_mrt_class_pair(unsigned partition)
    return partition < 3 ? partition : 0;
 }
 
+/* Class pair of the colour partition that a tile load or store accesses, or -1
+ * if the partition is unknown. */
+static int
+agx3_g17p_tile_op_pair(const agx_context *ctx, const agx_instr *I)
+{
+   const BITSET_WORD *partitions = ctx->key->g17p_tile_partitions;
+   if (__bitset_is_empty(partitions,
+                         BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE)))
+      return agx3_g17p_mrt_class_pair(I->colour_target);
+
+   if (I->pixel_offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE ||
+       !BITSET_TEST(partitions, I->pixel_offset))
+      return -1;
+   unsigned ordinal = 0;
+   for (unsigned offset = 0; offset < I->pixel_offset; ++offset)
+      ordinal += BITSET_TEST(partitions, offset) ? 1 : 0;
+   return agx3_g17p_mrt_class_pair(ordinal);
+}
+
+/* The state loader releases the class pairs that a program does not name, and
+ * keeps pair 0 for one that names none, as an M5 epilog that only blends
+ * target 0 does. If the program accesses another pair, later fragments do not
+ * wait for it. */
+static bool
+agx3_colour_pairs_are_kept(agx_context *ctx, unsigned named)
+{
+   const unsigned kept = MAX2(named, BITFIELD_BIT(0));
+   agx_foreach_instr_global(ctx, I) {
+      if ((I->op != AGX_OPCODE_LD_TILE && I->op != AGX_OPCODE_ST_TILE) ||
+          I->sample_groups)
+         continue;
+      const int pair = agx3_g17p_tile_op_pair(ctx, I);
+      if (pair < 0 || !(kept & BITFIELD_BIT(pair)))
+         return false;
+   }
+   return true;
+}
+
 /* Class pair of the one colour partition a non-MRT colour transaction (the
  * single-store colour or one-load/one-store blend protocol) touches.
  *
@@ -11157,20 +11195,10 @@ agx3_g17p_lone_colour_pair(agx_context *ctx, unsigned *pair)
    if (!tile)
       return true;
 
-   const BITSET_WORD *partitions = ctx->key->g17p_tile_partitions;
-   if (__bitset_is_empty(partitions,
-                         BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE))) {
-      *pair = agx3_g17p_mrt_class_pair(tile->colour_target);
-      return true;
-   }
-
-   if (tile->pixel_offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE ||
-       !BITSET_TEST(partitions, tile->pixel_offset))
+   const int tile_pair = agx3_g17p_tile_op_pair(ctx, tile);
+   if (tile_pair < 0)
       return false;
-   unsigned ordinal = 0;
-   for (unsigned offset = 0; offset < tile->pixel_offset; ++offset)
-      ordinal += BITSET_TEST(partitions, offset) ? 1 : 0;
-   *pair = agx3_g17p_mrt_class_pair(ordinal);
+   *pair = tile_pair;
    return true;
 }
 
@@ -12038,7 +12066,9 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       return agx3_g17p_local_read_protocol(ctx);
    const bool interleaved_zs = agx3_g17p_interleaved_zs(ctx);
    struct agx3_g17p_mrt_protocol p = {0};
-   const bool g18_ms = agx3_g18_msaa4_tile_shader(ctx) && ctx->key->secondary;
+   const bool g18_ms =
+      agx3_g18_msaa4_tile_shader(ctx) &&
+      (ctx->key->secondary || agx_fs_inlines_unrolled_epilog(ctx->key));
    const bool g18 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                     ctx->key->dev.emit_agx3d &&
                     (ctx->key->fs.nr_samples <= 1 || g18_ms);
@@ -12204,8 +12234,14 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    const bool single_target_emrt =
       ctx->key->fs.nr_samples > 1 && multi_block;
 
+   /* So may a sample-shaded program with its epilog, whose interlock already
+    * holds the classes when the first of the target's samples is stored. */
+   const bool single_target_interlock =
+      !g18 && ctx->any_interlock && agx_fs_inlines_unrolled_epilog(ctx->key);
+
    if (!p.count || (p.count == 1 && p.targets[0] == 0 && !single_target_blend &&
-                    !single_target_emrt && !interleaved_zs))
+                    !single_target_emrt && !single_target_interlock &&
+                    !interleaved_zs))
       return agx3_g17p_mrt_refused();
 
    /* Only the witnessed partial-mask shapes: native1094 mask2 reloads and
@@ -12285,6 +12321,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
          if (stores_started && !multi_block &&
              (!p.multisample ||
               (!agx_opcodes_info[I->op].can_eliminate &&
+               I->op != AGX_OPCODE_STACK_STORE &&
                !(interleaved_zs &&
                  (I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
                   (I->op == AGX_OPCODE_SIGNAL_PIX && I->writeout == 1))))))
@@ -15647,8 +15684,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    /* Multiple colour stores need an attachment-specific pixel transaction.
     * Emitting individual tile operations without a proven partition graph
     * produces a syntactically valid shader that writes only partition zero. */
-   if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
-        (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->fs.nr_samples <= 1)) &&
+   if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
        ctx->stage == MESA_SHADER_FRAGMENT &&
        tile_stores_left > 1 && !g17p_mrt.valid && !g17p_multi_background &&
        !g17p_msaa_background_stores && !g17p_sample_colour_stores &&
@@ -15792,6 +15828,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      : (g17p_colour_protocol || g17p_blend_protocol
                            ? BITFIELD_BIT(g17p_lone_pair)
                            : 0);
+   if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+       ctx->stage == MESA_SHADER_FRAGMENT &&
+       !ctx->key->fs.ignore_tib_dependencies && tile_stores_left &&
+       !agx3_colour_pairs_are_kept(ctx,
+                                   ctx->agx3_colour_link.colour_classes)) {
+      char *first = agx3_refusal_buffer(true);
+      if (first && !first[0])
+         snprintf(first, AGX3_REFUSAL_SIZE,
+                  "at agx3_pack_binary.c:%u, colour stored outside the class "
+                  "pairs 0x%x", __LINE__, ctx->agx3_colour_link.colour_classes);
+      AGX3_PACK_FAIL();
+   }
    ctx->agx3_colour_link.interlock = interlock;
    /* The interlock's own bracket, for a program that also accesses the tile
     * or needs a final release: the classes acquired at its wait and released
@@ -17027,15 +17075,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       fragment_input_started = true;
    }
 
-   if (interleaved_zs) {
+   /* An epilog takes depth and colour together at its start. In one program
+    * with its main part, it starts at the first wait of the reconverged tail:
+    * the main's loops and memory writes stay ahead of the transaction, as in a
+    * split program. */
+   const bool interleaved_zs_in_tail =
+      interleaved_zs && agx_reconverged_mrt_tail(ctx) != NULL;
+   /* Together with the depth class, only one pair or a leading run of pairs is
+    * known. Two pairs with a gap take all three; the final release ends every
+    * class held. */
+   const uint32_t interleaved_zs_classes =
+      1 | (g17p_mrt.combined_classes == 204 || g17p_mrt.combined_classes == 240
+              ? 252 : g17p_mrt.combined_classes);
+   if (interleaved_zs && !interleaved_zs_in_tail) {
       uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
-      /* Together with the depth class, only one pair or a leading run of pairs
-       * is known. Two pairs with a gap take all three; the final release ends
-       * every class held. */
-      const uint32_t classes =
-         g17p_mrt.combined_classes == 204 || g17p_mrt.combined_classes == 240
-            ? 252 : g17p_mrt.combined_classes;
-      if (!agx3_pixel_wait(enc, classes | 1, 0, bytes, &len) ||
+      if (!agx3_pixel_wait(enc, interleaved_zs_classes, 0, bytes, &len) ||
           !agx3_append(emission, bytes, len))
          AGX3_PACK_FAIL();
       g17p_mrt_acquired = true;
@@ -19547,6 +19601,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
                if (g17p_deferred_zs_wait || wait != 0)
                   AGX3_REFUSE(I);
+               if (interleaved_zs_in_tail) {
+                  /* An interlock already holds the classes of colour. */
+                  const uint32_t classes =
+                     g17p_mrt_acquired ? 1 : interleaved_zs_classes;
+                  uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
+                  if (!g17p_colour_open ||
+                      !agx3_pixel_wait(enc, classes, 0, bytes, &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+                  g17p_mrt_acquired = true;
+               }
                g17p_deferred_zs_wait = I;
                continue;
             }

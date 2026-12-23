@@ -546,6 +546,11 @@ struct agx_fs_shader_key {
     */
    bool generated_blend;
 
+   /* A complete program that holds a main part and its colour epilog, each
+    * with one copy per sample already, as the two parts of a linked program
+    * would. The epilog keeps the protocol of a separate one. */
+   bool unrolled_samples;
+
    /* Base coefficient register. 0 for API shaders but nonzero for FS prolog */
    uint8_t cf_base;
 
@@ -876,6 +881,14 @@ struct agx_shader_key {
       struct agx_fs_shader_key fs;
    };
 };
+
+/* Whether a complete fragment program has a colour epilog unrolled per sample
+ * behind its main part (agx_fs_shader_key::unrolled_samples). */
+static inline bool
+agx_fs_inlines_unrolled_epilog(const struct agx_shader_key *key)
+{
+   return key->fs.unrolled_samples && !key->secondary && !key->no_stop;
+}
 
 #ifdef __cplusplus
 extern "C" {
