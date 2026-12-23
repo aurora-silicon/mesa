@@ -320,8 +320,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # What a render pass clears but doesn't store survives a split of the pass.
-  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
-                  'g18g']
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g18g']
     test(
       'hk-' + chip + '-split-clear',
       prog_python,
