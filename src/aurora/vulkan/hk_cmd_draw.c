@@ -6862,6 +6862,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             const uint64_t added_bloom = hk_m5_non_aliased_att_bloom(cmd, image);
             if (!hk_sync_image_class(cmd) ||
                 hk_m5_attachment_image_aliasable(iview) ||
+                shares_memory ||
                 added_bloom == UINT64_MAX ||
                 cs->m5_read_img_view_bloom == UINT64_MAX ||
                 (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
@@ -6871,7 +6872,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                return false;
             }
          } else if ((ordered || non_local_src) &&
-                    hk_m5_attachment_image_aliasable(iview)) {
+                    (hk_m5_attachment_image_aliasable(iview) ||
+                     shares_memory)) {
             hk_frame_anatomy_note(dev, "pass-merge end: color-add layout");
             return false;
          }

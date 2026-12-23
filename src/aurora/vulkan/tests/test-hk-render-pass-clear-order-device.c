@@ -191,6 +191,9 @@ enum added_by {
    /* From the fragment shader and tests to attachment accesses alone. */
    FROM_GENERAL,
    FROM_UNDEFINED,
+   /* Already in COLOR_ATTACHMENT_OPTIMAL (no initial-layout transition info,
+    * as in dynamic rendering or a same-layout VkRenderPass). */
+   FROM_COLOR_ATT,
    /* From the depth writes to the fragment shader as well: one that the driver
     * has to keep if it continues the depth-only render. */
    AFTER_DEPTH,
@@ -327,6 +330,10 @@ static const struct added_color_test added_color_tests[] = {
     CLEAR_EXTERNAL_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, false},
    {"samples a non-att image, clear a linear image in its memory", CLEARED,
     KNOWN, CLEAR_LINEAR_SHARED_WITH_IMAGE, FROM_UNDEFINED, KNOWN, false},
+   {"reads a buffer, clear a linear image in COLOR_ATTACHMENT_OPTIMAL", CLEARED,
+    KNOWN, CLEAR_LINEAR_SHARED_WITH_BUFFER, FROM_COLOR_ATT, KNOWN, false},
+   {"reads a buffer, clear a shared optimal image in COLOR_ATTACHMENT_OPTIMAL",
+    CLEARED, KNOWN, CLEAR_SHARED_WITH_BUFFER, FROM_COLOR_ATT, KNOWN, false},
 
    /* It did not. */
    {"samples another image, clear W", SOURCE, KNOWN, CLEAR_W, FROM_GENERAL,
@@ -341,6 +348,8 @@ static const struct added_color_test added_color_tests[] = {
     CLEAR_W, FROM_UNDEFINED, KNOWN, true},
    {"reads a buffer, clear a swapchain image", OTHER_BUFFER, KNOWN,
     CLEAR_SWAPCHAIN, FROM_UNDEFINED, KNOWN, true},
+   {"reads a buffer, clear an unaliased optimal image in COLOR_ATTACHMENT_OPTIMAL",
+    OTHER_BUFFER, KNOWN, CLEAR_W, FROM_COLOR_ATT, KNOWN, true},
    {"samples none, buffer bound, clear W", NOTHING, BUFFER, CLEAR_W,
     FROM_UNDEFINED, KNOWN, true},
 
@@ -1457,8 +1466,9 @@ create_added_color_objects(VkSampler sampler, VkShaderModule vs,
    for (enum added_by i = 0; i < NUM_ADDED_BY; ++i) {
       add_color_passes[i] = create_render_pass(
          COLOR, VK_ATTACHMENT_LOAD_OP_CLEAR,
-         i == FROM_GENERAL ? VK_IMAGE_LAYOUT_GENERAL
-                           : VK_IMAGE_LAYOUT_UNDEFINED,
+         i == FROM_GENERAL     ? VK_IMAGE_LAYOUT_GENERAL
+         : i == FROM_COLOR_ATT ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_UNDEFINED,
          true, VK_ATTACHMENT_LOAD_OP_LOAD,
          i == AFTER_DEPTH ? late_tests
                           : fragment_shader | early_tests | late_tests,
