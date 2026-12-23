@@ -3880,6 +3880,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->anatomy_bar.buf += dep->bufferMemoryBarrierCount;
       cmd->anatomy_bar.img += dep->imageMemoryBarrierCount;
       cmd->anatomy_bar.count++;
+      if (cmd->current_cs.cs)
+         cmd->current_cs.cs->anatomy_bar_in++;
    }
 
    if (pDependencyInfo->memoryBarrierCount == 0 &&
