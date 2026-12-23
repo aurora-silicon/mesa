@@ -167,12 +167,6 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
 }
 
 bool
-is_finite(vec3 v)
-{
-   return !any(isnan(v)) && !any(isinf(v));
-}
-
-bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
    REF(vk_ir_instance_node) node = REF(vk_ir_instance_node)(dst_ptr);
@@ -222,21 +216,30 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
-   /* The bounds of an empty BLAS are NaN, and a transform can take those of any
-    * other past FLT_MAX. Do not let either into the bounds of the scene: a
-    * structure whose bounds are not finite cannot be encoded at all.
+   /* Infinite bounds are not empty: rays can hit an instance that reaches from
+    * -inf to inf. Only leave it out where it would cost the whole structure.
     */
-   if (!is_finite(bounds.min) || !is_finite(bounds.max)) {
+   bool out_of_range = VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+                       (any(isinf(bounds.min)) || any(isinf(bounds.max)));
+
+   if (out_of_range || any(isnan(bounds.min)) || any(isnan(bounds.max))) {
       if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
          return false;
 
-      /* Such an instance is degenerate, not inactive. Retain its origin, where
-       * that is finite, so an update can give it finite bounds. Do not multiply
-       * by the transform here: zero times an infinite scale is NaN.
+      /* An instance of an empty BLAS is degenerate, not inactive. Retain
+       * its origin so an update can replace it with a non-empty BLAS.
        */
-      for (uint32_t i = 0; i < 3; i++) {
-         float origin = instance.transform[i].w;
-         bounds.min[i] = isnan(origin) || isinf(origin) ? 0.0 : origin;
+      bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+
+      /* The origin of an instance that is out of range can be far enough out to
+       * make the scene too wide, and that of an invalid transform may not be
+       * finite. Keep the leaf at zero, and rays out of it with an empty mask,
+       * until an update brings the instance back.
+       */
+      if (VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+          (out_of_range || any(isnan(bounds.min)) || any(isinf(bounds.min)))) {
+         bounds.min = vec3(0.0);
+         instance.custom_instance_and_mask &= 0xffffffu;
       }
       bounds.max = bounds.min;
    }
