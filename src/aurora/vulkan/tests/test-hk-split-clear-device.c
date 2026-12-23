@@ -12,9 +12,9 @@
  * stream of a split pass has to do that if it clears anything this way. A pass
  * in one piece must not, unless it stores what it clears.
  *
- * The hardware can split a stream as well, if the tiler heap runs out. So a pass
- * in one piece asks for empty tiles in that case only, also if it turns out
- * later that nobody needs a depth or stencil store that it was recorded with.
+ * The hardware can split a stream as well, if the tiler heap runs out. So every
+ * pass that clears anything this way asks for empty tiles in that case, whether
+ * it stores the clear or not.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -377,12 +377,11 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool drawn_clear = t->wide && (t->cleared & C) && samples > 1 &&
                             agx_chip_uncovered_tile_ms_defect(chip);
    const bool stores_clear = cleared & stored & ~(drawn_clear ? C : 0);
-   const bool unstored_clear =
-      !drawn_clear && (cleared & ~stored & ~t->untouched);
-   const bool keeps_clear = streams > 1 && unstored_clear;
+   const bool keeps_clear =
+      streams > 1 && !drawn_clear && (cleared & ~stored & ~t->untouched);
    const bool empty = first->cr.process_empty_tiles;
    /* What a split by the hardware needs. */
-   const bool if_split = !empty && first->cr.split_empty_tiles;
+   const bool if_split = first->cr.split_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
       !dropped && keeps_planes &&
@@ -390,17 +389,15 @@ check_pass(VkCommandPool pool, const struct test *t,
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
       empty == (in_one_piece || keeps_clear) &&
-      if_split == (!empty && unstored_clear) &&
+      if_split == (!drawn_clear && (cleared & (stored | ~t->untouched))) &&
       (last == first ||
        !(last->cr.process_empty_tiles || last->cr.split_empty_tiles)) &&
       (!t->resumes || before->cr.process_empty_tiles);
-   printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s\n",
+   printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
           closed ? ", closed" : "", merged ? ", merged" : "",
-          dropped    ? "lost"
-          : empty    ? "processed"
-          : if_split ? "processed after a split"
-                     : "skipped",
+          dropped ? "lost" : empty ? "processed" : "skipped",
+          if_split ? ", hardware split keeps clears" : "",
           ok ? "" : "   WRONG");
    failures += !ok;
 
@@ -459,18 +456,17 @@ check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
 
    agx_unpack(NULL, &streams[0]->cr.zls_control, ZLS_CONTROL, control);
    const bool empty = streams[0]->cr.process_empty_tiles;
-   const bool if_split = !empty && streams[0]->cr.split_empty_tiles;
+   const bool if_split = streams[0]->cr.split_empty_tiles;
    const bool ok = control.z_store == !(drops && (again & Z)) &&
                    control.s_store == !(drops && (again & S)) &&
-                   empty == !(drops && again == ZS) && if_split == !empty;
-   printf("%s %ux %s%s cleared again, first pass: empty tiles %s%s\n",
+                   empty == !(drops && again == ZS) && if_split;
+   printf("%s %ux %s%s cleared again, first pass: empty tiles %s%s%s\n",
           agx_chip_name(dev->dev.chip), samples, again & Z ? "depth" : "",
           again == ZS  ? " and stencil"
           : again == S ? "stencil"
                        : "",
-          empty      ? "processed"
-          : if_split ? "processed after a split"
-                     : "skipped",
+          empty ? "processed" : "skipped",
+          if_split ? ", hardware split keeps clears" : "",
           ok ? "" : "   WRONG");
    failures += !ok;
 

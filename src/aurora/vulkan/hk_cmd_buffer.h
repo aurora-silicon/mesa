@@ -1355,8 +1355,8 @@ struct hk_render_registers {
    /* The render area is every attachment's full extent: the tile stores
     * write no pixel outside it. */
    bool whole_attachments;
-   /* Process empty tiles only if the tiler heap runs out and the hardware
-    * splits the render: see hk_keep_unstored_clears(). */
+   /* If the tiler heap runs out and the hardware splits the render, the first
+    * segment processes empty tiles: see hk_split_pass_keeps_clears(). */
    bool split_empty_tiles;
    enum u_tristate dbias_is_int;
 
@@ -1489,9 +1489,10 @@ struct hk_rendering_state {
    bool color_tib_touched;
 
    /* Aspects of attachments that the background program or the depth hardware
-    * clears, but that the end of the pass doesn't store. Tiles without geometry
-    * miss that clear, which only matters if the pass is split: see
-    * hk_keep_unstored_clears(). */
+    * clears, and those of them that the end of the pass doesn't store. Tiles
+    * without geometry miss the clear of the latter, which only matters if the
+    * pass is split: see hk_split_pass_keeps_clears(). */
+   uint8_t tile_clears;
    uint8_t unstored_clears;
 
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
@@ -7281,12 +7282,6 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
    const VkImageAspectFlags kill = p->aspects & kill_aspects;
    if (!p->cs || !kill)
       return;
-
-   /* A clear that isn't stored any more still has to outlive a split by the
-    * hardware: see hk_keep_unstored_clears(). */
-   if ((p->empty_tiles_z && (kill & VK_IMAGE_ASPECT_DEPTH_BIT)) ||
-       (p->empty_tiles_s && (kill & VK_IMAGE_ASPECT_STENCIL_BIT)))
-      p->cs->cr.split_empty_tiles = true;
 
    agx_unpack(NULL, &p->cs->cr.zls_control, ZLS_CONTROL, control);
    if (kill & VK_IMAGE_ASPECT_DEPTH_BIT) {

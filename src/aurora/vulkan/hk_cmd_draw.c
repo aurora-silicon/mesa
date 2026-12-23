@@ -4392,23 +4392,29 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
 }
 
 /* A pass that clears an attachment and doesn't store it skips the tiles that
- * have no geometry: nobody could see the clear there. If the pass is split,
- * though, its first part stores every attachment and the next one loads them,
+ * have no geometry: nobody could see the clear there. If the pass was split,
+ * though, its first stream stores every attachment and the next one loads them,
  * so the first one has to write the clear to all tiles. Otherwise the next one
  * finds what was in memory before the pass, and for example its depth tests
  * fail in tiles that nothing was drawn into before the split.
  *
- * If the driver split the pass, its first stream processes empty tiles. The
- * hardware also splits a stream if the tiler heap runs out. Nobody knows that
- * here, so ask for empty tiles in that case only. */
+ * The hardware splits a stream the same way if the tiler heap runs out. Nobody
+ * knows that here, so ask for empty tiles in that case. That includes a clear
+ * that the pass stores, because the first segment doesn't always process the
+ * empty tiles that the last one does. */
 static void
-hk_keep_unstored_clears(struct hk_cmd_buffer *cmd, bool driver_split)
+hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd, const struct hk_cs *last,
+                           VkImageAspectFlags dropped)
 {
-   const void *first = cmd->state.gfx.render.zls_first_cs;
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (!last || !(render->tile_clears & ~dropped))
+      return;
+
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs == first) {
+      if (cs == render->zls_first_cs) {
          cs->cr.split_empty_tiles = true;
-         cs->cr.process_empty_tiles |= driver_split;
+         if (cs != last && (render->unstored_clears & ~dropped))
+            cs->cr.process_empty_tiles = true;
          return;
       }
    }
@@ -6961,6 +6967,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             }
          }
          if (vk_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            if (!need_boundary_color_clear)
+               render->tile_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
             if (is_attachment_stored(vk_att))
                added_color_clear_stored = true;
             else if (!need_boundary_color_clear)
@@ -9549,6 +9557,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
 
       resolved_clear |= stored;
+      render->tile_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
       if (!stored)
          render->unstored_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
    }
@@ -9570,6 +9579,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          fui(attach_z->clearValue.depthStencil.depth);
 
       resolved_clear_z = suspending || is_attachment_stored(attach_z);
+      render->tile_clears |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (!resolved_clear_z)
          render->unstored_clears |= VK_IMAGE_ASPECT_DEPTH_BIT;
    }
@@ -9585,6 +9595,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          attach_s->clearValue.depthStencil.stencil & 0xff;
 
       resolved_clear_s = suspending || is_attachment_stored(attach_s);
+      render->tile_clears |= VK_IMAGE_ASPECT_STENCIL_BIT;
       if (!resolved_clear_s)
          render->unstored_clears |= VK_IMAGE_ASPECT_STENCIL_BIT;
    }
@@ -9682,6 +9693,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cmd->in_begin_rendering_clear = false;
       /* The draw gives geometry to every tile that needs a clear, so no tile
        * misses what the background program and the depth hardware clear. */
+      render->tile_clears = 0;
       render->unstored_clears = 0;
    } else {
       /* If a tile is empty, we do not want to process it, as the redundant
@@ -9977,8 +9989,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    /* The last stream may have ended already, with no draw after it. */
    const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
-   if (last && (render->unstored_clears & ~zls_elided))
-      hk_keep_unstored_clears(cmd, last != render->zls_first_cs);
+   hk_split_pass_keeps_clears(cmd, last, zls_elided);
 
    /* Depth/stencil stores of a single-stream pass on a whole 2D single-mip
     * single-layer image (depth-only, stencil-only, or combined D32S8/D24S8)

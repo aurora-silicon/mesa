@@ -1785,8 +1785,8 @@ enum drm_asahi_render_flags {
 	 * the hardware splits the render, the first segment also processes the
 	 * tiles that have no geometry yet: it clears or loads every attachment
 	 * there and stores all of them. A render that isn't split ignores the
-	 * flag. DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES includes it. Requires
-	 * DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES.
+	 * flag. DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES doesn't include it.
+	 * Requires DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES.
 	 */
 	DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES = (1U << 27),
 };
