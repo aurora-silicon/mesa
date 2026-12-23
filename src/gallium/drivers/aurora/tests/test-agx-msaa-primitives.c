@@ -110,8 +110,9 @@ build_fs(enum shader shader)
       MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", names[shader]);
    nir_def *color = nir_imm_vec4(&b, 0.25, 0.5, 0.75, 0.5);
    if (shader == DISCARD_SAMPLES) {
-      nir_def *odd = nir_iand_imm(&b, nir_load_sample_id(&b), 1);
-      nir_demote_if(&b, nir_ine_imm(&b, odd, 0));
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0));
+      nir_def *sum = nir_iadd(&b, x, nir_load_sample_id(&b));
+      nir_demote_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, sum, 1), 0));
    } else if (shader == READ_TARGET) {
       nir_def *target =
          nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,
