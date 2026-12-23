@@ -3920,6 +3920,27 @@ check_agx3b_block_store_rmw_draw_shape(void)
    CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
    CHECK(cmd->state.fs2cs.pending);
 
+   /* A 1024x640 pass is within the pixel cap, and one more row is not. */
+   const enum agx_chip cap_chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17G};
+   imgs[0]->planes[0].layout.compressed = false;
+   iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   render->color_att_count = 1;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   for (unsigned c = 0; c < ARRAY_SIZE(cap_chips); ++c) {
+      dev->dev.chip = cap_chips[c];
+      for (uint32_t h = 640; h <= 641; ++h) {
+         imgs[0]->vk.extent = (VkExtent3D){1024, h, 1};
+         render->area = (VkRect2D){{0, 0}, {1024, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] =
+            (VkViewport){0.0f, 0.0f, 1024.0f, (float)h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               (h == 640));
+         CHECK(cmd->state.fs2cs.pending == (h == 640));
+      }
+   }
+
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);
       free(imgs[i]);
