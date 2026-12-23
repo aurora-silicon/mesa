@@ -2897,6 +2897,13 @@ struct hk_cs {
     * emitting two adjacent barriers. */
    void *weak_barrier_end;
 
+   /* AGX3 CDM: the value of current just after the last grid helper of the
+    * open pending_indirect batch, NULL while the batch has none. Only that
+    * helper's barrier may give way to the next helper: a batch that opened
+    * with indirect-local launches has put nothing in the stream, and the
+    * barrier it follows orders the writer of their geometry. */
+   void *indirect_helper_end;
+
    /* AGX3 CDM: weak_barrier_end kept in place for a pure compute SSBO barrier.
     * Upgraded in place to a strong flush if the immediately following launch
     * accesses images, textures, samplers, indirect args, or meta shaders. */
@@ -2942,6 +2949,12 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: set alongside pending_xfer_requires_global_store when the
+    * barrier was recorded while memory may have a second GPU address
+    * (hk_cmd_alias_scope()). Its writes are then visible only at the address
+    * they were made through, so only launches that use no other
+    * (hk_cmd_xfer_one_address()) may proceed before the flush. */
+   bool pending_xfer_one_address;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
     * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
@@ -2967,6 +2980,14 @@ struct hk_cs {
     * driver's own (hk_cdm_cache_flush()). A patch site written later
     * (struct hk_alias_site) does not move it. */
    void *memory_flush_end;
+
+   /* AGX3 CDM: while this equals stats.cmds, every launch of the stream is
+    * a buffer transfer between addresses that are the only ones of their
+    * memory (hk_cmd_xfer_one_address()) or precedes a memory-scoped flush
+    * that a transfer of that kind directly followed. Only those transfers
+    * advance it, and every launch advances stats.cmds, so any other launch
+    * and any merged stream leaves the two apart until the next such flush. */
+   uint32_t one_address_cmds;
 
    /* The vertex stages read the hoisted preamble after this stream. */
    bool pre_gfx_writes_preamble;
@@ -4369,6 +4390,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    } else {
@@ -4394,6 +4416,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
@@ -5329,6 +5352,10 @@ struct hk_cmd_buffer {
       bool xfer_upload_recording;
       bool xfer_global_store_recording;
 
+      /* Scoped around a buffer copy or fill when each of its buffers has one
+       * GPU address only (hk_buffer_has_one_address()). */
+      bool xfer_one_address_recording;
+
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
        * hk_resolve_pending_oq_available(). */
@@ -5849,11 +5876,62 @@ bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
+
+/* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
+ * hk_cmd_xfer_one_address() describes. Such a launch ends with
+ * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool needs_flush, bool writes_images,
+                                bool one_address);
+
+/* Whether the meta launch being recorded is a buffer copy or fill that reads
+ * and writes application memory with global loads and stores, all of them
+ * through the only GPU address of that memory. Deferred clears that recording
+ * it may flush first are not part of it. */
+static inline bool
+hk_cmd_xfer_one_address(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->in_meta && cmd->state.xfer_one_address_recording &&
+          cmd->state.xfer_global_store_recording &&
+          !cmd->state.deferred_clear_flushing;
+}
+
+/* Counts a launch prepared with hk_agx3_prepare_cdm_launch(). */
+static inline void
+hk_cdm_count_launch(struct hk_cs *cs, bool one_address)
+{
+   if (one_address && cs->one_address_cmds == cs->stats.cmds)
+      cs->one_address_cmds++;
+   cs->stats.cmds++;
+}
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
 bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
+                                       const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+
+/* Whether an indirect compute launch of this mode may join
+ * hk_cs::pending_indirect. An acceleration-structure build orders every launch
+ * that depends on another with a pipeline barrier, which flushes the batch, so
+ * its indirect-local launches may wait there as well. */
+static inline bool
+hk_g17p_batches_indirect_mode(enum agx_cdm_mode mode, bool as_build)
+{
+   return mode == AGX_CDM_MODE_INDIRECT_GLOBAL ||
+          (mode == AGX_CDM_MODE_INDIRECT_LOCAL && as_build);
+}
+
+/* Emit the grid helper of an indirect-global launch that is about to join
+ * cs->pending_indirect. */
+bool hk_g17p_append_indirect_helper(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                    const struct agx3_compute_program *helper);
+
+/* Queue an indirect launch whose geometry is, or by the end of the batch's
+ * helpers will be, at geometry_va. Emits nothing. */
+void hk_g17p_queue_indirect(struct hk_cs *cs,
+                            const struct agx3_compute_program *launch,
+                            uint64_t geometry_va, bool can_overlap);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
@@ -5913,8 +5991,8 @@ struct hk_lazy_twin_site {
    const void *root_cpu;
    uint32_t root_size;
 
-   /* The uniform block that recording uploaded for a graphics program with
-    * Gen1 native ray queries. The twin's program loads the same one. */
+   /* The uniform block that recording uploaded for a program with Gen1 native
+    * ray queries, or empty. The twin's program loads the same one. */
    struct agx3_ioto_uniform_range rq_range;
 
    union {
@@ -9338,6 +9416,12 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
  * GPU VA. Sparse application buffers must use the public entrypoint. */
 void hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
                                    VkDeviceAddress address);
+
+/* Likewise for a launch geometry the GPU wrote, {global threads[3], workgroup
+ * size[3]}, which the launch consumes without a grid helper. The workgroup
+ * size must be the shader's, and the shader may not read gl_NumWorkGroups. */
+void hk_cmd_dispatch_indirect_local_addr(VkCommandBuffer command_buffer,
+                                         VkDeviceAddress address);
 
 /* Whether a compute launch on this device can take the scratch frame its
  * shader's register spills need. hk_dispatch_g17g_native() carries G18G

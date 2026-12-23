@@ -83,6 +83,7 @@ vk_bvh_include_dir = dir_source_root + '/src/vulkan/runtime/bvh'
 
 vk_bvh_includes = files(
   'leaf.h',
+  'leaf_morton.h',
   'pair_triangles.h',
   'vk_bvh_defines.h',
   'vk_bvh_helpers.h',
@@ -139,3 +140,6 @@ foreach s : bvh_shaders
     depend_files: vk_bvh_includes
   )
 endforeach
+
+# Drivers reuse the name bvh_spv for their own shaders.
+vk_bvh_spv = bvh_spv

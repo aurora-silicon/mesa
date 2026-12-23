@@ -18469,6 +18469,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       default_layer = !key->vs.no_default_layer;
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.writes_memory = nir->info.writes_memory;
+      agx_nir_link_unread_distances(nir, nir->info.inputs_read);
       shader->info.fs.interp.linear = nir->info.linear_varyings;
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
@@ -22882,6 +22883,9 @@ hk_shared_base_to_offset(nir_builder *b, nir_intrinsic_instr *intr,
 void
 hk_g17p_lower_task_kernel(nir_shader *nir)
 {
+   /* The launch ends the invocation. Lowering that return inside a loop
+    * repairs SSA. */
+   agx_nir_rematerialize_handles_in_use_blocks(nir_shader_get_entrypoint(nir));
    NIR_PASS(_, nir, nir_lower_task_shader,
             (nir_lower_task_shader_options){
                .payload_to_shared_for_atomics = true,
@@ -28741,10 +28745,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
       nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
                             UINT32_MAX, nir_opts, NULL, NULL);
+      const nir_shader *last = active_shaders[active_count - 1];
+      if (active_count > 1 && last->info.stage == MESA_SHADER_FRAGMENT) {
+         agx_nir_link_unread_distances(active_shaders[active_count - 2],
+                                       last->info.inputs_read);
+      }
       if (fs_for_sw) {
          nir_shader *sw_pair[2] = {mesh_sw_nirs[mesh_sw_idx], fs_for_sw};
          nir_opt_varyings_bulk(sw_pair, 2, true, UINT32_MAX, UINT32_MAX,
                                nir_opts, NULL, NULL);
+         agx_nir_link_unread_distances(sw_pair[0], fs_for_sw->info.inputs_read);
          ralloc_free(fs_for_sw);
       }
    }
@@ -28797,6 +28807,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          last->info.known_interpolation_qualifiers = true;
          last->info.linear_varyings = 0;
          last->info.perspective_varyings = 0;
+         agx_nir_link_unread_distances(last, 0);
       }
    }
 

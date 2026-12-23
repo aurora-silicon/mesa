@@ -5523,6 +5523,21 @@ hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
    return ret != -ETIME;
 }
 
+/* The G18 resources a recorded compute stream submits with, or NULL for the
+ * plain command: those its launches merged, or for a stream that holds only
+ * flushes or timestamps those of a command without a launch. */
+static const struct drm_asahi_g18_compute_resources *
+hk_queue_stream_g18_resources(const struct agx_device *dev,
+                              const struct hk_cs *cs)
+{
+   if (cs->g18_compute_resources.version)
+      return &cs->g18_compute_resources;
+
+   return !cs->stats.cmds && hk_queue_g18_describes_no_launch(dev)
+             ? &hk_queue_no_launch_g18_resources
+             : NULL;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -5634,12 +5649,14 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (dcs->g18_compute_resources.version &&
+   const struct drm_asahi_g18_compute_resources *g18_resources =
+      hk_queue_stream_g18_resources(&dev->dev, dcs);
+   if (g18_resources &&
        hk_drm_compute_command_g18_pack_priors(
           dev->dev.params.features, &cmd.legacy,
           queue->sync.exact_prior ? cmd.prior_vdm : 0,
           queue->sync.exact_prior ? cmd.prior_cdm : 0,
-          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
+          g18_resources, &g18, &g18_header.size)) {
       util_dynarray_append(payload, g18_header);
       util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
       (*nr_cdm)++;
@@ -7663,8 +7680,9 @@ check_ts_aliases:
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -8214,12 +8232,14 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (cs->g18_compute_resources.version &&
+            const struct drm_asahi_g18_compute_resources *g18_resources =
+               hk_queue_stream_g18_resources(&dev->dev, cs);
+            if (g18_resources &&
                 hk_drm_compute_command_g18_pack_priors(
                    dev->dev.params.features, &cmd.legacy,
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
-                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
+                   g18_resources, &g18, &g18_header.size)) {
                if (cs->m5_native_rq && dev->m5_rt.enabled)
                   hk_m5_rt_fill_compute(dev, &g18.base);
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
@@ -8700,8 +8720,9 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -9214,6 +9235,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
  *   aliased mappings exist (hk_cdm_alias_scope()). The last member's tail
  *   stays as recorded unless alias scope became active after recording on a
  *   part with a memory-scoped flush, in which case it is upgraded in place.
+ *
+ * On a device where memory could get a second address later
+ * (host_alias.dynamic), the recordings hold patch sites that are written when
+ * that happens, also after the submission. A packet's bytes are out of reach
+ * by then, so its copies of the sites and its boundaries get the memory scope
+ * as the packet is built (hk_pack_scope_alias_sites(), hk_pack_runs()). A
+ * packet may therefore be submitted again from the cache, or start after an
+ * alias appeared, whichever the scope was when it was built.
  *
  * Work in a packet waits for whatever any member waited for, and work after
  * it waits for the whole packet. On the compute subqueue that adds no
@@ -13986,7 +14015,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
 
             if (!fused) {
-               if (!hk_pack_stream_copy_eligible(item, hk_cdm_alias_scope(dev))) {
+               if (!hk_pack_stream_copy_eligible(item)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
@@ -14008,11 +14037,13 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   return false;
                }
                const size_t unique = cs->compute_resources.size;
+               void *copy = cs->current;
                if (!hk_cs_merge_cdm_until(cs, item, emit_end)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
                }
+               hk_pack_scope_alias_sites(cs, copy, item, emit_end);
                hk_pack_dedup_resources(&cs->compute_resources, unique);
             }
 
@@ -14035,8 +14066,27 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             const bool eff_last = next_idx == UINT32_MAX;
 
+            /* A resource created or bound after this submission may give memory
+             * a second address before the packet runs, and nothing patches the
+             * packet then (hk_pack_scope_alias_sites()). So the record between
+             * two members, and the packet's last one, take the memory scope
+             * that patching the recordings would have given them.
+             *
+             * Two members with complete footprints are the exception and keep
+             * the decision below. Each is one dispatch that reaches memory only
+             * through storage buffer descriptors without binding flags, written
+             * before it was recorded, of buffers that have no address of their
+             * own and whose memory is neither shareable nor imported
+             * (hk_buffer::storage_backing_handle). Both therefore use the
+             * memory's own address, whatever comes later. The boundary to
+             * the first member that may use another address flushes with memory
+             * scope for all of them. Query resets write only the driver's
+             * memory and pack only with each other. */
+            const bool late_alias =
+               dev->host_alias.dynamic && !members[idx].query_reset;
+
             if (eff_last) {
-               if (visible_completion) {
+               if (visible_completion || late_alias) {
                   hk_cdm_visibility_flush(dev, cs, true);
                } else if (hk_cdm_memory_scope_form(dev) &&
                           hk_cdm_alias_scope(dev) &&
@@ -14057,10 +14107,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                const bool mandatory_strong =
                   bridged_barrier ||
                   (!visible_completion && cs->current == cs->memory_flush_end) ||
-                  (!cur_fp.known && cs->current == cs->strong_flush_end);
+                  (!cur_fp.known &&
+                   (late_alias || cs->current == cs->strong_flush_end));
                if (mandatory_strong) {
                   hk_pack_hazard_record(&hazard, &cur_fp, true);
-                  if (visible_completion &&
+                  if (visible_completion && !late_alias &&
                       cs->current == cs->memory_flush_end &&
                       cs->current == cs->strong_flush_end) {
                      uint8_t *word =
@@ -14070,7 +14121,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                  ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                      cs->memory_flush_end = NULL;
                   }
-                  hk_cdm_visibility_flush(dev, cs, false);
+                  hk_cdm_visibility_flush(dev, cs, late_alias);
                } else {
                   hk_pack_hazard_record(&hazard, &cur_fp, false);
 
@@ -14146,7 +14197,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   } else if (action == HK_PACK_BOUNDARY_KEEP_WEAK) {
                      flushes_elided++;
                   } else {
-                     if (visible_completion &&
+                     const bool memory = late_alias && !next_fp.known;
+                     if (visible_completion && !memory &&
                          cs->current == cs->memory_flush_end &&
                          cs->current == cs->strong_flush_end) {
                         uint8_t *word =
@@ -14156,7 +14208,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                     ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                         cs->memory_flush_end = NULL;
                      }
-                     hk_cdm_visibility_flush(dev, cs, false);
+                     hk_cdm_visibility_flush(dev, cs, memory);
                   }
                }
             }
@@ -15924,7 +15976,7 @@ struct hk_pack_cache_entry {
    uint64_t hash;
    uint64_t lru_tick;
    uint32_t n;
-   uint16_t render_kinds;
+   uint32_t render_state;
    bool atomics;
    bool has_atomics;
    bool alias_scope;
@@ -15952,13 +16004,22 @@ struct hk_pack_cache {
    unsigned scratch_cap;
 };
 
+/* What the planner takes from the queue (hk_pack_describe_submit()). */
+static uint32_t
+hk_pack_cache_render_state(const struct hk_sync_queue *sync)
+{
+   static_assert(HK_SYNC_NUM_KINDS <= 16, "two kind masks in one word");
+   return hk_sync_queue_kinds(sync, HK_SYNC_VDM) |
+          (uint32_t)hk_sync_queue_carried(sync, HK_SYNC_VDM) << 16;
+}
+
 static uint64_t
-hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
+hk_pack_cache_hash(uint32_t n, uint32_t render_state, bool atomics,
                    bool alias_scope, bool sparse_used, bool frame_anatomy,
                    struct vk_command_buffer *const *cmds, uint64_t *gens_out)
 {
    uint64_t h = 0xcbf29ce484222325ull;
-   const uint64_t meta = ((uint64_t)n << 24) | ((uint64_t)render_kinds << 8) |
+   const uint64_t meta = ((uint64_t)n << 40) | ((uint64_t)render_state << 8) |
                          ((uint64_t)sparse_used << 3) |
                          ((uint64_t)atomics << 2) |
                          ((uint64_t)alias_scope << 1) |
@@ -16022,7 +16083,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
-                     uint16_t render_kinds, bool atomics, bool alias_scope,
+                     uint32_t render_state, bool atomics, bool alias_scope,
                      bool sparse_used, bool frame_anatomy,
                      struct vk_command_buffer *const *cmds,
                      const uint64_t *gens)
@@ -16033,7 +16094,7 @@ hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       struct hk_pack_cache_entry *e = &cache->entries[i];
       if (!e->valid || e->hash != hash || e->n != n ||
-          e->render_kinds != render_kinds || e->atomics != atomics ||
+          e->render_state != render_state || e->atomics != atomics ||
           e->alias_scope != alias_scope || e->sparse_used != sparse_used ||
           e->frame_anatomy != frame_anatomy)
          continue;
@@ -16062,7 +16123,7 @@ hk_pack_clone_dynarray(struct util_dynarray *dst,
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
-                    uint64_t hash, uint32_t n, uint16_t render_kinds,
+                    uint64_t hash, uint32_t n, uint32_t render_state,
                     bool atomics, bool alias_scope, bool sparse_used,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
@@ -16184,7 +16245,7 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
    e->hash = hash;
    e->lru_tick = ++cache->tick;
    e->n = n;
-   e->render_kinds = render_kinds;
+   e->render_state = render_state;
    e->atomics = atomics;
    e->has_atomics = runs->has_atomics;
    e->alias_scope = alias_scope;
@@ -16253,7 +16314,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
-   const uint16_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
+   const uint32_t render_state = hk_pack_cache_render_state(&queue->sync);
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, &done_cache, submit);
    const bool alias_scope = hk_cdm_alias_scope(dev);
@@ -16266,11 +16327,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    if (submit == original && !submit->is_protected &&
        n <= HK_PACK_CACHE_MAX_CMDS) {
       cache_hash =
-         hk_pack_cache_hash(n, render_kinds, atomics, alias_scope, sparse_used,
+         hk_pack_cache_hash(n, render_state, atomics, alias_scope, sparse_used,
                             frame_anatomy, submit->command_buffers, stack_gens);
       if (cache_hash) {
          cached_entry = hk_pack_cache_lookup(
-            queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens);
       }
    }
@@ -16288,7 +16349,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
           (uint64_t)runs.bo_total + runs.ioto_total + runs.root_total <=
              HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
          cached_entry = hk_pack_cache_store(
-            dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            dev, queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
             &runs);
          if (cached_entry)
