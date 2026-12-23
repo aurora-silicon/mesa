@@ -18395,6 +18395,33 @@ agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
    }
 }
 
+/* Count a direct draw that has nothing else for the GPU to do. */
+static void
+agx_ia_update_without_draw(struct agx_context *ctx,
+                           const struct pipe_draw_info *info,
+                           const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
+      agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
+      batch = agx_get_batch(ctx);
+   }
+   if (unlikely(!batch))
+      return;
+
+   uint64_t ib = 0;
+   size_t ib_range_el = 1;
+   if (info->index_size) {
+      size_t ib_extent = 0;
+      ib = agx_index_buffer_ptr(batch, info, draw, &ib_extent);
+      ib_range_el = ib_extent / info->index_size;
+   }
+
+   const uint32_t desc[] = {draw->count, info->instance_count, 0};
+   agx_ia_update(batch, info, agx_pool_upload(&batch->pool, desc, sizeof(desc)),
+                 ib, ib_range_el);
+}
+
 static uint64_t
 agx_batch_heap(struct agx_batch *batch)
 {
@@ -23031,8 +23058,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    /* With rasterization discarded, a G17G draw whose vertex shader writes no
-    * memory has nothing left for the GPU. Only the primitives-generated count
-    * remains. */
+    * memory has nothing left for the GPU. Only the queries that count the draw
+    * remain. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->rast->base.rasterizer_discard && !indirect &&
        !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory &&
@@ -23042,6 +23069,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
         !agx_last_uncompiled_vgt(ctx)->has_xfb_info)) {
       if (ctx->active_queries && ctx->prims_generated[0])
          agx_primitives_update_direct(ctx, info, draws);
+      if (agx_draw_needs_ia_update(ctx))
+         agx_ia_update_without_draw(ctx, info, draws);
       return;
    }
 

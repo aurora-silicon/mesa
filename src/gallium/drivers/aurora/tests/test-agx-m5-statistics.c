@@ -7,7 +7,8 @@
  * With a geometry shader, and with tessellation if the draw module has LLVM,
  * the draw module runs these stages on the CPU. So the results are right under
  * the no-op DRM shim, too. For other draws a kernel counts on the GPU, which
- * does not run here: check that it is launched, and that the draw stays.
+ * does not run here: check that it is launched, and that the draw stays. With
+ * rasterizer discard, that kernel is all that is left of the draw.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -226,10 +227,12 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    real_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
 
    if (!nested) {
-      const struct agx_batch *batch = agx_context(pctx)->batch;
+      const struct agx_context *ctx = agx_context(pctx);
+      const struct agx_batch *batch = ctx->batch;
+      const bool discard = ctx->rast->base.rasterizer_discard;
       hw_draws++;
-      lost_draws += !batch || !batch->draws || batch->draws_refused ||
-                    batch->native_rejected;
+      lost_draws += !batch || (!batch->draws && !discard) ||
+                    batch->draws_refused || batch->native_rejected;
       if (batch) {
          kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
                                                struct agx_cdm_dispatch);
@@ -497,11 +500,14 @@ main(void)
       .rt[1].colormask = 0xf,
    };
    const struct pipe_depth_stencil_alpha_state depth = {0};
+   struct pipe_rasterizer_state discard = rast;
+   discard.rasterizer_discard = true;
    void *cso_rast = pctx->create_rasterizer_state(pctx, &rast);
+   void *cso_discard = pctx->create_rasterizer_state(pctx, &discard);
    void *cso_blend = pctx->create_blend_state(pctx, &blend);
    void *cso_depth = pctx->create_depth_stencil_alpha_state(pctx, &depth);
    void *cso_ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
-   CHECK(cso_rast && cso_blend && cso_depth && cso_ve);
+   CHECK(cso_rast && cso_discard && cso_blend && cso_depth && cso_ve);
    pctx->bind_rasterizer_state(pctx, cso_rast);
    pctx->bind_blend_state(pctx, cso_blend);
    pctx->bind_depth_stencil_alpha_state(pctx, cso_depth);
@@ -572,7 +578,16 @@ main(void)
    bind_targets(pctx, ms, 2);
    test_gpu_stages(pctx, "vertex shader, two attachments", &triangles, 6, 2);
    test_many_draws(pctx, "many draws, two attachments", &triangles, 6, 2);
+
+   /* Nothing is drawn, so once for both attachments. */
+   pctx->bind_rasterizer_state(pctx, cso_discard);
+   test_gpu_stages(pctx, "discard, two attachments", &triangles, 6, 1);
    bind_targets(pctx, &rt, 1);
+   test_gpu_stages(pctx, "discard", &triangles, 6, 1);
+   test_gpu_stages(pctx, "discard, indices", &indexed, 6, 1);
+   test_gpu_stages(pctx, "discard, restart", &restart, 7, 1);
+   test_many_draws(pctx, "many draws, discard", &triangles, 6, 1);
+   pctx->bind_rasterizer_state(pctx, cso_rast);
 
    if (!cpu_tess) {
       /* The driver adds the control shader. */
@@ -644,6 +659,7 @@ main(void)
    pctx->delete_gs_state(pctx, gs);
    pctx->delete_gs_state(pctx, stream_gs);
    pctx->delete_rasterizer_state(pctx, cso_rast);
+   pctx->delete_rasterizer_state(pctx, cso_discard);
    pctx->delete_blend_state(pctx, cso_blend);
    pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
    pctx->delete_vertex_elements_state(pctx, cso_ve);
