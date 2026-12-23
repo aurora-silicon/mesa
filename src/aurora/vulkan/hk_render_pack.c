@@ -2275,7 +2275,6 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
       hk_sync_stream_vtx_gates(&cs->sync);
-   cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
@@ -2293,15 +2292,34 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(left, packet->sync.req, sizeof(left));
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
-                              item->sync.dep[sq].rpack_vdm_img_bloom);
-      const uint16_t ta_prior =
-         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
-                       : item->sync.dep_ta[sq].prior;
-      const uint64_t ta_bloom =
-         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
-                       : item->sync.dep_ta[sq].rpack_vdm_img_bloom;
-      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ta_prior, ta_bloom);
+      /* What the member itself waits for chains to the tails of the members
+       * before it, like its own tail below. Of what that names, the packet
+       * waits for the work before it. hk_render_pack_boundary() has ordered
+       * the members. */
+      const struct hk_sync_dep whole =
+         render_pack_chain(left, &item->sync.dep[sq], sq);
+      hk_sync_dep_merge_prior(&cs->sync.dep[sq], whole.prior,
+                              whole.rpack_vdm_img_bloom);
+      const struct hk_sync_dep ta = {
+         .prior = strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
+                                : item->sync.dep_ta[sq].prior,
+         .rpack_vdm_img_bloom = strip_lead_ts
+                                   ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
+                                   : item->sync.dep_ta[sq].rpack_vdm_img_bloom,
+      };
+      const struct hk_sync_dep vertex = render_pack_chain(left, &ta, sq);
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], vertex.prior,
+                              vertex.rpack_vdm_img_bloom);
+      if (sq == HK_SYNC_VDM) {
+         /* Not for dep_ta_cdm_img_prior: the barriers behind it name images
+          * that the vertex shaders do not read, whatever they chain to. */
+         const struct hk_sync_dep images = {
+            .prior = item->sync.dep_ta_img_prior,
+            .rpack_vdm_img_bloom = UINT64_MAX,
+         };
+         cs->sync.dep_ta_img_prior |=
+            render_pack_chain(left, &images, sq).prior;
+      }
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
        * against the prefix slice. */

@@ -5,9 +5,10 @@
  * Barrier chains through command buffers packed into one render. Records
  * programs of barriers and work, submits them packed and unpacked through the
  * real packer and resolver, and compares what each piece of work waits for,
- * directly or through other work. Packing may add waits, never lose one.
+ * directly or through other work. Packing may add waits, never lose one, and
+ * no barrier keeps renders apart that only write attachments.
  *
- *    test-hk-render-pack-chain CHIP
+ *    test-hk-render-pack-chain CHIP [attachments]
  *
  * No device or GPU.
  */
@@ -130,8 +131,9 @@ struct member {
    struct barrier head[2];
    /* The render writes memory from a shader. */
    bool writes;
-   /* Its shaders sample the first image. */
-   bool samples;
+   /* Its vertex shaders sample the first image, and the driver knows that they
+    * sample no other. */
+   bool samples, known;
    /* The render is two render passes in one stream, with this between. */
    struct barrier inside;
    struct barrier tail[2];
@@ -145,11 +147,13 @@ struct member {
 #define MAX_MEMBERS 3
 struct program {
    unsigned count;
+   /* At the end of the command buffer before the run. */
+   struct barrier before;
    struct member m[MAX_MEMBERS];
    /* Before the work after the run. */
    struct barrier later;
-   /* The shaders of the render after the run sample the second image. */
-   bool later_samples;
+   /* The vertex shaders of the render after the run sample the second image. */
+   bool later_samples, later_known;
    /* The render before the run only draws to its attachment. */
    bool before_draws;
    /* The copy before the run comes before the dispatch, not after it. */
@@ -282,7 +286,7 @@ init_pass(struct hk_render_pack_pass *p)
 static void
 record_render(struct hk_cmd_buffer *cmd, unsigned work,
               const struct hk_image *target, bool writes,
-              const struct hk_image *sampled)
+              const struct hk_image *sampled, bool known)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    struct hk_cs *cs = test_alloc(sizeof(*cs));
@@ -321,7 +325,10 @@ record_render(struct hk_cmd_buffer *cmd, unsigned work,
    }
    if (sampled) {
       cs->sync.read_img_bloom = hk_image_att_bloom(&sampled->vk);
-      hk_sync_vertex_images(cmd, cs);
+      if (known)
+         hk_sync_vertex_images_bloom(cmd, cs, cs->sync.read_img_bloom);
+      else
+         hk_sync_vertex_images(cmd, cs);
    }
    hk_sync_end_rendering(cmd, false);
 
@@ -378,11 +385,13 @@ record(struct hk_device *dev, const struct program *p,
    struct hk_cmd_buffer *cmds[2 * MAX_MEMBERS + 2];
    unsigned n = 0;
    struct hk_cmd_buffer *before = cmds[n++] = new_cmd(dev);
-   record_render(before, RENDER_BEFORE, &images[0], !p->before_draws, NULL);
+   record_render(before, RENDER_BEFORE, &images[0], !p->before_draws, NULL,
+                 false);
    for (unsigned i = 0; i < 2; ++i) {
       const bool copy = p->copy_first != i;
       record_compute(before, copy ? COPY_BEFORE : DISPATCH_BEFORE, copy);
    }
+   record_barrier(before, &p->before);
    for (unsigned i = 0; i < p->count; ++i) {
       const struct member *m = &p->m[i];
       struct hk_cmd_buffer *cmd = cmds[n++] = new_cmd(dev);
@@ -396,7 +405,7 @@ record(struct hk_device *dev, const struct program *p,
       assert(e->head_open);
       e->head_open = false;
       record_render(cmd, MEMBER + i, &images[1], m->writes,
-                    m->samples ? &images[0] : NULL);
+                    m->samples ? &images[0] : NULL, m->known);
       hk_render_pack_order_instance(e, false, false);
       e->tail_open = true;
       if (m->inside.set) {
@@ -423,7 +432,7 @@ record(struct hk_device *dev, const struct program *p,
    record_compute(after, DISPATCH_AFTER, false);
    record_compute(after, COPY_AFTER, true);
    record_render(after, RENDER_AFTER, &images[2], false,
-                 p->later_samples ? &images[1] : NULL);
+                 p->later_samples ? &images[1] : NULL, p->later_known);
    assert(n <= ARRAY_SIZE(cmds));
 
    for (unsigned i = 0; i < n; ++i) {
@@ -568,6 +577,7 @@ print_program(const struct program *p)
 {
    printf("  %s, %s;", p->before_draws ? "render" : "memory render",
           p->copy_first ? "copy, dispatch" : "dispatch, copy");
+   print_barrier("", &p->before);
    for (unsigned i = 0; i < p->count; ++i) {
       const struct member *m = &p->m[i];
       printf(" |");
@@ -576,7 +586,8 @@ print_program(const struct program *p)
          printf(" dispatch;");
       print_barrier("", &m->head[0]);
       print_barrier("", &m->head[1]);
-      printf(" %s%s %u;", m->samples ? "sampling " : "",
+      printf(" %s%s%s %u;", m->known ? "known " : "",
+             m->samples ? "sampling " : "",
              m->writes ? "memory render" : "render", i);
       print_barrier("(", &m->inside);
       print_barrier("", &m->tail[0]);
@@ -589,13 +600,73 @@ print_program(const struct program *p)
    }
    printf(" |");
    print_barrier("", &p->later);
-   printf("%s\n", p->later_samples ? " sampling render" : "");
+   printf("%s%s\n", p->later_known ? " known" : "",
+          p->later_samples ? " sampling render" : "");
 }
 
-/* The waits that packing loses. */
+/* Whether barriers make what work `from` wrote visible to the vertex shaders
+ * of render `to`, which only read one image. The last barrier of the chain has
+ * to name that image or all memory. */
+static bool
+image_visible(const struct program *p, unsigned from, unsigned to)
+{
+   struct {
+      unsigned work;
+      struct barrier barrier;
+   } steps[1 + MAX_MEMBERS * 9 + 1];
+   unsigned n = 0;
+#define WORK(w)    steps[n++].work = 1 + (w)
+#define BARRIER(b) steps[n++].barrier = (b)
+   memset(steps, 0, sizeof(steps));
+   BARRIER(p->before);
+   for (unsigned i = 0; i < p->count; ++i) {
+      const struct member *m = &p->m[i];
+      BARRIER(m->first);
+      WORK(MEMBER_DISPATCH + i);
+      BARRIER(m->head[0]);
+      BARRIER(m->head[1]);
+      WORK(MEMBER + i);
+      BARRIER(m->inside);
+      BARRIER(m->tail[0]);
+      BARRIER(m->tail[1]);
+      BARRIER(m->bridge);
+   }
+   BARRIER(p->later);
+#undef WORK
+#undef BARRIER
+   assert(n <= ARRAY_SIZE(steps));
+
+   const uint8_t image = to == RENDER_AFTER ? 2 : 1;
+   const uint16_t kind =
+      from == COPY_BEFORE ? HK_SYNC_XFER
+      : from == DISPATCH_BEFORE ||
+            (from >= MEMBER_DISPATCH && from < MEMBER_DISPATCH + MAX_MEMBERS)
+         ? HK_SYNC_COMPUTE
+         : HK_SYNC_GFX;
+   uint16_t after = from < MEMBER ? kind : 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (steps[i].work == 1 + to)
+         return false;
+      if (steps[i].work == 1 + from)
+         after = kind;
+      const struct barrier *b = &steps[i].barrier;
+      if (!b->set || !(hk_sync_kinds_src(scopes[b->src].stages) & after))
+         continue;
+      const uint16_t kinds = hk_sync_kinds_dst(scopes[b->dst].stages);
+      if ((kinds & HK_SYNC_GFX) && (!b->image || b->image == image))
+         return true;
+      after |= kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      if (kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG))
+         after |= HK_SYNC_GFX;
+   }
+   return false;
+}
+
+/* The waits that packing loses. `other_image` counts those it drops because
+ * the barriers are for an image that the vertex shaders do not read. */
 static unsigned
 lost_waits(const struct program *p, const struct result *unpacked,
-           const struct result *packed)
+           const struct result *packed, unsigned *other_image)
 {
    static unsigned shown;
    unsigned lost = 0;
@@ -610,6 +681,19 @@ lost_waits(const struct program *p, const struct result *unpacked,
             for (unsigned i = 0; i < p->count; ++i) {
                if (!p->m[i].writes && !(w == RENDER_AFTER && p->later_samples))
                   need &= ~BITFIELD_BIT(MEMBER + i);
+            }
+         }
+         /* If the driver knows the image that the vertex shaders read, it skips
+          * work that barriers only order before accesses to another one. When
+          * command buffers resolve on their own it merges the images of their
+          * barriers, and can wait for such work after all. */
+         if (half && (member ? p->m[w - MEMBER].known
+                             : w == RENDER_AFTER && p->later_known)) {
+            u_foreach_bit(o, need & ~packed->waits[w][half]) {
+               if (!image_visible(p, o, w)) {
+                  need &= ~BITFIELD_BIT(o);
+                  ++*other_image;
+               }
             }
          }
          /* One render orders its members only as far as nothing can tell. */
@@ -637,7 +721,7 @@ lost_waits(const struct program *p, const struct result *unpacked,
 }
 
 struct tally {
-   unsigned programs, packed, lost;
+   unsigned programs, packed, lost, other_image;
 };
 
 static struct result
@@ -650,7 +734,9 @@ check(struct hk_device *dev, struct program *p, struct tally *t)
       packed = run(dev, p, true);
       t->programs++;
       t->packed += packed.renders == 1;
-      t->lost += lost_waits(p, &unpacked, &packed) != 0;
+      unsigned other_image = 0;
+      t->lost += lost_waits(p, &unpacked, &packed, &other_image) != 0;
+      t->other_image += other_image != 0;
    }
    return packed;
 }
@@ -691,6 +777,85 @@ test_shapes(struct hk_device *dev)
         !((BITFIELD_RANGE(MEMBER, 2) | BITFIELD_BIT(shapes[i].waits)) &
           ~r.waits[shapes[i].later][0]));
    }
+}
+
+/* A full barrier before or after the first render, then one that only names
+ * compute work, which chains to all work before the full one. The kinds of work
+ * alone do not tell whether the first render is part of that. */
+static void
+test_full_barriers(struct hk_device *dev)
+{
+   for (unsigned after = 0; after < 2; ++after) {
+      for (unsigned writes = 0; writes < 2; ++writes) {
+         printf("ALL -> ALL %s a render%s | COMPUTE -> FRAGMENT:\n",
+                after ? "after" : "before",
+                writes ? " that writes memory" : "");
+         struct program p = {.count = 2};
+         p.m[0].writes = writes;
+         *(after ? &p.m[0].tail[0] : &p.m[0].head[0]) =
+            (struct barrier)B(ALL, ALL);
+         p.m[1].head[0] = (struct barrier)B(COMPUTE, FRAGMENT);
+         struct tally t = {0};
+         const struct result r = check(dev, &p, &t);
+         if (after && writes)
+            T("the second render stays apart", !t.packed);
+         else
+            T("the two renders form one", t.packed == t.programs);
+         T("which keeps every wait", !t.lost);
+         T("the second render waits for all work before the run",
+           !(BITFIELD_RANGE(RENDER_BEFORE, 3) & ~r.waits[MEMBER + 1][0]));
+      }
+   }
+}
+
+/* The chain starts in the command buffer before the run, at a render that
+ * writes memory. No barrier of the run names a render. */
+static void
+test_chain_from_before(struct hk_device *dev)
+{
+   struct program p = {.count = 2, .before = B(FRAGMENT, COMPUTE)};
+   p.m[0].tail[0] = (struct barrier)B(COMPUTE, COPY);
+   p.m[1].head[0] = (struct barrier)B(COPY, ALL);
+   struct tally t = {0};
+   const struct result r = check(dev, &p, &t);
+   T("a chain from before the run leaves the renders one",
+     t.packed == t.programs);
+   T("which keeps every wait", !t.lost);
+   T("and waits for the start of the chain, with its vertex half too",
+     r.waits[MEMBER + 1][0] & r.waits[MEMBER + 1][1] &
+        BITFIELD_BIT(RENDER_BEFORE));
+}
+
+/* The vertex shaders of the second render sample the first image and no other,
+ * so its vertex half only waits for work on that image. */
+static void
+test_known_images(struct hk_device *dev)
+{
+   /* The render before the run draws to it. The barrier on it names copies. */
+   struct program p = {.count = 2, .before_draws = true};
+   p.m[0].tail[0] = (struct barrier)B(COLOR, COPY);
+   p.m[1].head[0] = (struct barrier){true, COPY, VERTEX_FRAGMENT, 1};
+   p.m[1].samples = p.m[1].known = true;
+   struct tally t = {0};
+   struct result r = check(dev, &p, &t);
+   T("a chain to an image that a vertex shader samples leaves the renders one",
+     t.packed == t.programs);
+   T("which keeps every wait", !t.lost);
+   T("and whose vertex half waits for the render of that image",
+     r.waits[MEMBER + 1][1] & BITFIELD_BIT(RENDER_BEFORE));
+
+   /* The first member has the barrier on it, the second one on another. */
+   p = (struct program){.count = 2, .before_draws = true};
+   p.m[0].tail[0] = (struct barrier){true, COMPUTE, VERTEX_FRAGMENT, 1};
+   p.m[1].head[0] = (struct barrier){true, COPY, VERTEX_FRAGMENT, 2};
+   p.m[1].samples = p.m[1].known = true;
+   t = (struct tally){0};
+   r = check(dev, &p, &t);
+   T("barriers on that image and on another leave the renders one",
+     t.packed == t.programs);
+   T("which keeps every wait", !t.lost);
+   T("and whose vertex half waits for the compute work on that image",
+     r.waits[MEMBER + 1][1] & BITFIELD_BIT(DISPATCH_BEFORE));
 }
 
 static void
@@ -892,9 +1057,10 @@ test_timestamp(struct hk_device *dev)
      r.waits[MEMBER_STAMP][0] & BITFIELD_BIT(DISPATCH_BEFORE));
 }
 
-/* Every pair of barriers at two places of a run. */
+/* Every pair of barriers at two places of a run. Its renders write memory, or
+ * nothing but their attachments, so that no order between them shows. */
 static void
-test_pairs(struct hk_device *dev, unsigned count)
+test_pairs(struct hk_device *dev, unsigned count, bool writes)
 {
    for (unsigned a = 0; a < 2 * count; ++a) {
       for (unsigned b = a + 1; b < 2 * count; ++b) {
@@ -902,19 +1068,22 @@ test_pairs(struct hk_device *dev, unsigned count)
          for (unsigned i = 0; i < 49 * 49; ++i) {
             struct program p = {.count = count};
             for (unsigned m = 0; m < count; ++m)
-               p.m[m].writes = true;
+               p.m[m].writes = writes;
             const struct barrier x = B(i % 7, i / 7 % 7);
             const struct barrier y = B(i / 49 % 7, i / 343);
             *(a & 1 ? &p.m[a / 2].tail[0] : &p.m[a / 2].head[0]) = x;
             *(b & 1 ? &p.m[b / 2].tail[0] : &p.m[b / 2].head[0]) = y;
             check(dev, &p, &t);
          }
-         printf("%u members, member %u's %s and member %u's %s: %u programs, "
+         printf("%u members%s, member %u's %s and member %u's %s: %u programs, "
                 "%u in one render, %u lose a wait\n",
-                count, a / 2, a & 1 ? "end" : "start", b / 2,
-                b & 1 ? "end" : "start", t.programs, t.packed, t.lost);
+                count, writes ? " that write memory" : "", a / 2,
+                a & 1 ? "end" : "start", b / 2, b & 1 ? "end" : "start",
+                t.programs, t.packed, t.lost);
          T("packing loses no wait", !t.lost);
-         if (a == 0 && b == 2 * count - 1)
+         if (!writes)
+            T("no pair of barriers splits the run", t.packed == t.programs);
+         else if (a == 0 && b == 2 * count - 1)
             T("barriers around the run keep it one", t.packed == t.programs);
       }
    }
@@ -949,6 +1118,7 @@ random_program(bool images)
 {
    struct program p = {.count = 2 + (rnd(4) != 0)};
    const unsigned sparse = 1 + rnd(3);
+   p.before = random_barrier(sparse, images);
    for (unsigned i = 0; i < p.count; ++i) {
       struct member *m = &p.m[i];
       m->dispatch = !rnd(4);
@@ -958,6 +1128,7 @@ random_program(bool images)
       m->head[1] = random_barrier(2 * sparse, images);
       m->writes = !rnd(4);
       m->samples = images && !rnd(3);
+      m->known = m->samples && rnd(2);
       m->tail[0] = random_barrier(sparse, images);
       m->tail[1] = random_barrier(2 * sparse, images);
       if (i + 1 < p.count && !rnd(4)) {
@@ -969,6 +1140,7 @@ random_program(bool images)
    }
    p.later = random_barrier(1, images);
    p.later_samples = images && rnd(2);
+   p.later_known = p.later_samples && rnd(2);
    return p;
 }
 
@@ -982,9 +1154,9 @@ test_random(struct hk_device *dev, unsigned count, bool images)
    }
    for (unsigned n = 2; n <= MAX_MEMBERS; ++n) {
       printf("random programs of %u members%s: %u, %u in one render, %u lose a "
-             "wait\n",
+             "wait, %u drop one for another image\n",
              n, images ? " with image barriers" : "", t[n].programs,
-             t[n].packed, t[n].lost);
+             t[n].packed, t[n].lost, t[n].other_image);
       T("packing random programs loses no wait", !t[n].lost);
       T("and forms runs of all of their renders", t[n].packed);
    }
@@ -993,10 +1165,13 @@ test_random(struct hk_device *dev, unsigned count, bool images)
 int
 main(int argc, char **argv)
 {
-   static const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P,
-                                         AGX_CHIP_G17S};
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S,
+                                         AGX_CHIP_G18G};
    struct hk_device *dev = calloc(1, sizeof(*dev));
-   assert(dev && argc == 2);
+   assert(dev && (argc == 2 || argc == 3));
+   const bool attachments = argc == 3;
+   assert(!attachments || !strcmp(argv[2], "attachments"));
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       if (!strcmp(argv[1], agx_chip_name(chips[i])))
          dev->dev.chip = chips[i];
@@ -1008,16 +1183,24 @@ main(int argc, char **argv)
    dev->load_hazard_frag = true;
 
    init_images();
-   test_shapes(dev);
-   test_bridge(dev);
-   test_three_members(dev);
-   test_one_command_buffer(dev);
-   test_dispatches(dev);
-   test_timestamp(dev);
-   test_pairs(dev, 2);
-   test_pairs(dev, 3);
-   test_random(dev, 20000, false);
-   test_random(dev, 20000, true);
+   if (attachments) {
+      test_pairs(dev, 2, false);
+      test_pairs(dev, 3, false);
+   } else {
+      test_shapes(dev);
+      test_full_barriers(dev);
+      test_chain_from_before(dev);
+      test_known_images(dev);
+      test_bridge(dev);
+      test_three_members(dev);
+      test_one_command_buffer(dev);
+      test_dispatches(dev);
+      test_timestamp(dev);
+      test_pairs(dev, 2, true);
+      test_pairs(dev, 3, true);
+      test_random(dev, 20000, false);
+      test_random(dev, 20000, true);
+   }
    free(arena);
    free(dev);
    printf("%u tests, %u failures\n", tests, failures);

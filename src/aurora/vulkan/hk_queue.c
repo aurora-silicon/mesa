@@ -14833,11 +14833,22 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                why = "barrier chain";
             hk_sync_note_tails(&tmp_barriers, cmds[t]);
          }
-         /* The packed render waits for every hoisted compute stream, and so for
-          * all compute work before it. */
+         /* The packed render takes over what a member's render chains to before
+          * the run (hk_render_pack_add_ex()), and hk_render_pack_boundary()
+          * orders the members. That leaves the streams in front of the first
+          * member in its own command buffer, which the packet does not know,
+          * and post-graphics work, which moves behind the packed render. A
+          * layout transition has chains of its own. The packed render waits for
+          * every hoisted compute stream, and so for all compute work before
+          * it. */
          const unsigned all_sqs = BITFIELD_MASK(HK_SYNC_NUM_SQ);
-         const unsigned render_sqs =
-            run_pre || bs_pre ? BITFIELD_BIT(HK_SYNC_VDM) : all_sqs;
+         unsigned render_sqs = 0;
+         if (run.first_multi || bs->sync.brl_transition)
+            render_sqs = all_sqs;
+         else if (run_post)
+            render_sqs = BITFIELD_BIT(HK_SYNC_CDM);
+         if (run_pre || bs_pre)
+            render_sqs &= ~BITFIELD_BIT(HK_SYNC_CDM);
          if (!why &&
              (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
               (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
