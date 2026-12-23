@@ -233,6 +233,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A render pass object that only reads an input attachment waits for the render
+  # that drew it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-input-attachment-wait',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_input_attachment_wait_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A render pass object that clears an attachment waits for an earlier render
   # that samples it: the transition of the attachment comes without a barrier.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
@@ -319,15 +335,100 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Records the passes of the program that checks on a Mac what survives if the
+  # hardware splits a pass. The shim's G18G takes no submissions.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-hardware-split',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_vulkan_hardware_split, '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # What a render pass clears but doesn't store survives a split of the pass.
-  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
-                  'g18g']
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g18g']
     test(
       'hk-' + chip + '-split-clear',
       prog_python,
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_split_clear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that stores to memory and splits its render pass: the render it lands
+  # in counts as one that wrote memory.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-split-draw-stores',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_split_draw_stores_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that reads what its pass cleared, as an input attachment and without
+  # a barrier, gets the clear.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-read-cleared-input',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_read_cleared_input_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that reads what an earlier pass left, as an input attachment, gets it
+  # although the driver can run both passes in the same tiles.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-read-merged-input',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_read_merged_input_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that samples what its pass cleared, in a feedback loop and after a
+  # barrier, gets the clear.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-feedback-loop-clear',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_feedback_loop_clear_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -352,6 +453,23 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       suite : ['asahi'],
       timeout : 120,
+    )
+  endforeach
+
+  # A compute stream starts with a flush for the host's writes while earlier work
+  # may still run, on the chips that need it.
+  foreach chip : ['g13g', 'g13x', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p',
+                  'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-host-write-flush',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_host_write_flush_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
     )
   endforeach
 
@@ -570,6 +688,55 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Pipeline statistics with no fragment shader (issue #4021).
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-null-fs-stats',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_null_fs_stats,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Arrays of arrays of ray queries in compute, tessellation evaluation and
+  # geometry shaders (issue #3986).
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s-kernel', 'g18g']
+    test(
+      'hk-' + chip + '-ray-query-aoa',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_ray_query_aoa,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1',
+        'ASAHI_SHIM_G18_GRAPHICS_SCRATCH=1',
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Ray queries in tessellation and geometry shaders, and in vertex shaders
   # ahead of them: direct and indirect draws must record on the chips that run
   # these stages with native queries. An M3 launches a compute kernel with a
@@ -603,8 +770,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Ray queries in vertex shaders, in renders and in compute kernels, with and
-  # without a texture, and a draw without a whole triangle in front of a geometry
-  # shader with a query: all must record on the same chips.
+  # without a texture, with direct and indirect draws, and a draw without a whole
+  # triangle in front of a geometry shader with a query: all must record on the
+  # same chips.
   foreach chip : ['g15s', 'g16g', 'g17p']
     test(
       'hk-' + chip + '-vertex-ray-query',
@@ -619,6 +787,29 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'ASAHI_SHIM_CHIP=' + chip,
         'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
         'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A pipeline statistics query around tessellated draws: direct, indexed,
+  # indirect, with a count buffer and in a secondary command buffer. All must
+  # record on each generation. What the query counts shows only on a GPU.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-patch-statistics',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_patch_statistics,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
         'MESA_SHADER_CACHE_DISABLE=true',
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
       ],
@@ -648,6 +839,139 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Colour passes that store no colour (layered, multiview, MSAA, spilled):
+  # HAL300 empty EOT and every other generation must record all cases.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-m5-empty-eot',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_m5_empty_eot,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Layered and multiview passes that store or resolve only one colour at a
+  # non-zero tile offset must compile and record across all generations.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-layered-single-store',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_layered_single_store,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # 2x/4x MSAA passes mixing RGBA8/RGBA16F with RGBA32F that spill attachments:
+  # G18G must pad intermediate 24/32/40-byte spilled layouts to 48 bytes.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-msaa-mixed-spill',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_msaa_mixed_spill,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Merged passes must not sample an earlier pass attachment that an image
+  # barrier moved to a descriptor-readable layout before being stored to memory.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-barrier-layout',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_pass_merge_barrier_layout,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Pipeline-library fragment shader reading input attachment 0 when the
+  # subpass lists its depth/stencil attachment twice (0 & 1, or 0 & 8).
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-gpl-dup-zs-input',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_gpl_dup_zs_input,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Resubmitted command buffers with a geometry shader and a pipeline
+  # statistics or primitives-generated query must not accumulate counts across
+  # submits.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-gs-query-resubmit',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_gs_query_resubmit,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # 16-bit outputs of vertex and evaluation shaders in the draws for which the
   # driver adds a geometry shader: all must record on each generation.
   foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
@@ -658,6 +982,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_vertex_output16,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Tessellated draws whose last patch lacks vertices: all must record on each
+  # generation.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-leftover-vertices',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_leftover_vertices,
         '--shim',
       ],
       env : [
@@ -710,8 +1056,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Indirect count draws that the driver adds a geometry shader to: the kernels
-  # of the draws behind the count must not run, on each generation.
+  # Draws that the driver adds a geometry shader to, on each generation: the
+  # kernels of indirect draws behind the count must not run, and the first
+  # direct draw must count the primitives that the shader can emit.
   foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
     test(
       'hk-' + chip + '-count-added-gs',
@@ -1568,6 +1915,106 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
       timeout : 120,
+    )
+  endforeach
+
+  # Passes with a discarded draw beside one that is not, whose vertex and
+  # fragment shaders store to buffers or capture transform feedback.
+  foreach chip : ['g15s', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-discard-side-effects',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_discard_side_effects,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # AGX2 (M1, M2): verify Cull 2 sets rasterizer_discard and re-emits when
+  # dynamic rasterizerDiscardEnable toggles with unchanged varyings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-discard-cull2',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_discard_cull2_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Merged subpass changing duplicate depth/stencil input-attachment indices
+  # without changing the last mapped index must still re-select fbl_fs.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-merged-subpass-zs-ia',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_merged_subpass_zs_ia_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Multisample depth/stencil with loadOp=NONE, storeOp=NONE and a resolve mode
+  # must load its tile before storing so untouched memory contents survive.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-zls-none-resolve',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_zls_none_resolve_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
+  # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
+  # tell which draws should be. Left out:
+  # - mesh shaders, whose commands it does not know
+  # - draws with an indirect count, whose commands come from the GPU and stay
+  #   zero under drm-shim
+  # - the base M4 (g16g): the check reads its compute commands as those of an
+  #   A18 Pro and stops, most likely at a barrier that an A18 Pro does not have
+  foreach chip : ['g17p', 't6041']
+    test(
+      'hk-' + chip + '-discard-side-effects-stream',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_discard_side_effects,
+        '--shim',
+        '--stream',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+        'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
     )
   endforeach
 

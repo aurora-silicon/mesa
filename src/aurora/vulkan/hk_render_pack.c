@@ -113,7 +113,8 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          return "layout";
       /* Nothing in B may read the attachment's memory, which A's store would
        * have written and the merged pass writes only at its end. Feedback
-       * loops and aliases are the ways it could without a descriptor. An
+       * loops and aliases are the ways it could without a descriptor, but for
+       * input attachments (hk_render_pack_boundary()). An
        * alias needs a dependency that makes A's attachment writes visible to
        * B's shaders, which only an ordered one does: after a
        * framebuffer-local one, a read through an alias races with A's
@@ -505,6 +506,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .pushed_attachment =
          pushes_attachment(cmd, &cmd->render_pack.tail_pass),
       .has_g17p_storage_dirty = cmd->render_pack.tail_has_g17p_storage_dirty,
+      .written_atts = cmd->render_pack.tail_written_atts,
       .after = HK_SYNC_GFX,
    };
 }
@@ -618,6 +620,7 @@ run_eval_next(const struct hk_render_pack_run_state *run,
    next.unsafe |= bs->render_pack_unsafe;
    next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
    next.has_g17p_storage_dirty |= eb->tail_has_g17p_storage_dirty;
+   next.written_atts |= eb->tail_written_atts;
    next.tail_applied = false;
    return next;
 }
@@ -664,6 +667,13 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                                               att_visible);
    if (why)
       return why;
+
+   /* Load operations come before every access of a pass, so without any barrier
+    * for it B's draws may read as input attachments what A left. The packed
+    * render has that only in its tiles. In one command buffer, such a draw
+    * splits the pass (hk_cs::stale_atts). */
+   if (run->written_atts & bs->memory_input_atts)
+      return "input attachment read from memory";
 
    /* hk_m5_ordered_refusal() and hk_m5_ordered_draw_hazard(), over every
     * member's whole stream: none writes memory but its attachments, none of
@@ -2223,6 +2233,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (cs->cr.dbias_is_int == U_TRISTATE_UNSET)
       cs->cr.dbias_is_int = item->cr.dbias_is_int;
    cs->cr.process_empty_tiles |= item->cr.process_empty_tiles;
+   cs->cr.split_empty_tiles |= item->cr.split_empty_tiles;
    cs->tile_resources.primary_bytes =
       MAX2(cs->tile_resources.primary_bytes, item->tile_resources.primary_bytes);
    cs->tile_resources.secondary_bytes =
@@ -3140,6 +3151,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const bool g18_res = agx_g18_compute_resources(&dev->dev);
    const uint32_t att_limit = hk_compute_attachment_limit(dev);
+   const size_t lead = dev->cdm_host_write_flush ? HK_HOST_WRITE_FLUSH_SIZE : 0;
    size_t total = 0;
    unsigned ng = 0;
 
@@ -3213,12 +3225,13 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
             written += elide_bar ? (body - AGX3_CDM_BARRIER_SIZE) : body;
          }
          written += terminate_size;
-         const size_t span = ALIGN_POT(written + HK_CS_SPACE_PADDING, 64u);
+         const size_t span =
+            ALIGN_POT(lead + written + HK_CS_SPACE_PADDING, 64u);
          if (groups) {
             groups[ng] = (struct hk_rpack_pre_group){
                .first = i,
                .count = count,
-               .offset = base_offset + total,
+               .offset = base_offset + total + lead,
                .bytes = written,
             };
          }
@@ -3303,6 +3316,9 @@ hk_render_pack_pre_cs_coalesce(
          const struct hk_rpack_pre_group *g = &groups[g_idx++];
          uint8_t *dst_buf = buf_cpu + g->offset;
          uint8_t *p = dst_buf;
+         if (dev->cdm_host_write_flush)
+            agx3_cmdstream_store_le32(dst_buf - HK_HOST_WRITE_FLUSH_SIZE,
+                                      dev->cdm_host_write_flush);
          for (unsigned m = 0; m < g->count; ++m) {
             const struct hk_cs *s = &pre_cs[i + m];
             const size_t body =
@@ -3326,6 +3342,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.node = (struct list_head){0};
          merged.addr = buf_gpu + g->offset;
          merged.start = dst_buf;
+         merged.host_write_flush = dev->cdm_host_write_flush != 0;
          merged.current = p;
          merged.end = p + HK_CS_SPACE_PADDING;
          merged.stream_owner = NULL;
@@ -3338,7 +3355,8 @@ hk_render_pack_pre_cs_coalesce(
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
          merged.pending_att_flush = false;
-         merged.leading_barrier_end = NULL;
+         merged.leading_barrier_end =
+            merged.leading_barrier_end ? dst_buf + AGX3_CDM_BARRIER_SIZE : NULL;
          merged.alias_sites = 0;
          merged.alias_pin = NULL;
          merged.sparse_sites = 0;

@@ -4012,7 +4012,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * (G18G, where every native launch already ends in a flags=5 strong
        * flush and batches up to HK_G18_BATCH_LAUNCHES). Sealed streams,
        * fullcdmbarrier, host-access barriers, and open graphics batches still
-       * end the compute stream. */
+       * end the compute stream.
+       *
+       * On G18G a host-access barrier does no more than that. The flush of a
+       * dispatch or copy has no memory scope, unless hk_cmd_alias_scope() or,
+       * at the end of an unsealed stream, hk_cdm_visible_completion() asks for
+       * it. A render gets no flush for the host. Whether G18G needs more than
+       * this has not been measured (mesa#3860). */
       uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
@@ -4028,8 +4034,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* On serialized AGX2 queues, the submit wire header preserves full
        * prefix ordering on both engines; record the barrier's exact stage
        * classes so queue->sync.stage_overlap can keep fragment-only
-       * dependencies out of the tiling prefix. Other non-native chips keep
-       * the conservative HK_SYNC_ALL barrier. */
+       * dependencies out of the tiling prefix. G18G records the dependency
+       * like the native chips below. Any other chip here keeps the
+       * conservative HK_SYNC_ALL barrier. */
       uint16_t init_dst;
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
@@ -4417,6 +4424,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       else if (!alias_scope)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
+              !fs2cs_stream &&
               !cmd->state.cs.cdm_stream_has_images &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
               (!alias_scope || one_address_xfer) &&
@@ -13486,6 +13494,17 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static void
+hk_drop_empty_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                  struct hk_cs *keep_cdm)
+{
+   hk_sync_forget_stream(cmd, cs);
+   if (keep_cdm && !cs->g17p_pass_ends && cmd->sync.in_pass)
+      hk_sync_note_pass_pre_gfx_wait(cmd, keep_cdm);
+   list_del(&cs->node);
+   hk_cs_recycle_for_cmd(cmd, cs);
+}
+
 bool
 hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 {
@@ -13576,9 +13595,10 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
          hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep);
          hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep_ta);
       }
-      hk_sync_forget_stream(cmd, cs);
-      list_del(&cs->node);
-      hk_cs_recycle_for_cmd(cmd, cs);
+      struct hk_cs *keep_cdm = cmd->current_cs.post_gfx
+                                  ? cmd->current_cs.post_gfx
+                                  : cmd->current_cs.pre_gfx;
+      hk_drop_empty_vdm(cmd, cs, keep_cdm);
       return true;
    }
 
@@ -13597,9 +13617,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
          hk_init_empty_vdm_render_state(cs);
          return false;
       }
-      hk_sync_forget_stream(cmd, cs);
-      list_del(&cs->node);
-      hk_cs_recycle_for_cmd(cmd, cs);
+      hk_drop_empty_vdm(cmd, cs, cmd->current_cs.pre_gfx);
       return true;
    }
 
@@ -13625,6 +13643,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
                              VK_IMAGE_ASPECT_STENCIL_BIT);
 
    cmd->sync.kind_override = 0;
+   bool replaced_with_fills = false;
    if (cmd->current_cs.cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       const bool alias_scope = hk_cmd_alias_scope(cmd);
@@ -13638,14 +13657,16 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
        * need deferred compute->read-only image waits. */
       hk_sync_replace_render_ex(cmd, cs, before_fills, 0, 0);
       hk_cmd_buffer_end_compute(cmd);
+      replaced_with_fills = true;
    }
 
    /* Remove the VDM control stream from the command buffer, now that it is
-    * replaced by equivalent other operations.
-    */
-   hk_sync_forget_stream(cmd, cs);
-   list_del(&cs->node);
-   hk_cs_recycle_for_cmd(cmd, cs);
+    * replaced by equivalent other operations. If a mid-pass split drops an
+    * empty render without fills while a pre-graphics compute stream is open,
+    * record it on pass_pre_gfx_wait so the next render waits on it with both
+    * vertex and fragment halves without clobbering pass_tile_first/last. */
+   hk_drop_empty_vdm(cmd, cs,
+                     replaced_with_fills ? NULL : cmd->current_cs.pre_gfx);
    return true;
 }
 

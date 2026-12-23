@@ -644,25 +644,25 @@ test_local_read(void)
          kept_local_read_barrier, 1);
    check("deferred split: draw without input attachments keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                false, false),
+                                                false, false, false),
          0);
    check("deferred split: on-chip local_read draw keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, true),
+                                                false, true, true),
          0);
    check("deferred split: meta draw keeps pass",
-         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, true,
-                                                true, false),
+         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
+                                                true, true, false),
          0);
    check("deferred split: texture-path input-attachment draw splits",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          1);
    /* Ending graphics clears kept_local_read_barrier. */
    kept_local_read_barrier = false;
    check("deferred split: after split, subsequent fallback draw does not split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
 
    /* Unrelated kept barrier with INPUT_ATTACHMENT_READ does not arm a split. */
@@ -672,8 +672,44 @@ test_local_read(void)
       kept_local_read_barrier = true;
    check("deferred split: unrelated barrier does not arm split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
+
+   /* What the pass cleared at its start needs no barrier. */
+   check("tile clear: texture-path input-attachment draw splits",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true,
+                                                false),
+         1);
+   check("tile clear: on-chip local_read draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true, true),
+         0);
+   check("tile clear: meta draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, true, true, false),
+         0);
+}
+
+/* Which attachments of the pass a fragment shader may read. */
+static void
+test_input_attachment_may_read(void)
+{
+   check("input read: mapped index the shader reads",
+         hk_input_attachment_may_read(true, 1, 0x2), 1);
+   check("input read: mapped index the shader does not read",
+         hk_input_attachment_may_read(true, 0, 0x2), 0);
+   check("input read: index beyond the mask",
+         hk_input_attachment_may_read(true, 0xfe, 0x2), 0);
+   check("input read: reads not known",
+         hk_input_attachment_may_read(true, 3, 0), 1);
+   check("input read: not mapped",
+         hk_input_attachment_may_read(false, 0xff, 0), 0);
+
+   check("input reads: all of them in the map",
+         hk_input_attachment_known_reads(0x3, 0x7), 0x3);
+   /* An attachment that is listed as 1 and 2 is only in the map as 2. */
+   check("input reads: one that isn't in the map",
+         hk_input_attachment_known_reads(0x2, 0x5), 0);
+   check("input reads: not known",
+         hk_input_attachment_known_reads(0, 0x7), 0);
 }
 
 /* Which draws read their own depth/stencil attachment through the
@@ -704,6 +740,33 @@ test_local_read_zs_loop(void)
          hk_local_read_zs_aspect_read(true, false, 3, 0), 0);
    check("zs loop: aspect not in the pass",
          hk_local_read_zs_aspect_read(false, true, 3, 0xf), 0);
+
+   /* Duplicate subpass input attachments: depth/stencil listed at 0 and 1
+    * (mask 0x3) must still trigger when the shader reads index 0, while a
+    * shader reading only an unrelated earlier-subpass input (index 0 when
+    * depth is at 1 and 2, mask 0x6) keeps early depth/stencil. */
+   check("zs loop mask: duplicate indices 0 and 1, shader reads 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x3, 0x1), 1);
+   check("zs loop mask: duplicate indices 0 and 1, shader reads 1",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x3, 0x2), 1);
+   check("zs loop mask: depth at 1 and 2, shader reads unrelated input 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x6, 0x1), 0);
+   /* Depth listed at 0 and 8 (ial->depth_att == 8, mapped == true, mask 0x1):
+    * reading 0 or unknown reads must trigger; reading unrelated 2 must not. */
+   check("zs loop mask: duplicate at 0 and >=8, shader reads 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0x1), 1);
+   check("zs loop mask: duplicate at 0 and >=8, unknown reads",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0), 1);
+   check("zs loop mask: duplicate at 0 and >=8, shader reads unrelated 2",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0x4), 0);
+   /* Separate depth/stencil input aspects (e.g. input 0 depth-only, input 1
+    * stencil-only): writable stencil does not trigger on a depth-only read. */
+   check("zs loop mask: stencil at 1 only, shader reads depth-only input 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x2, 0x1), 0);
+   check("zs loop mask: mapped false or inactive never triggers",
+         hk_local_read_zs_aspect_read_mask(true, false, 0x3, 0x1), 0);
+   check("zs loop mask: inactive aspect never triggers",
+         hk_local_read_zs_aspect_read_mask(false, true, 0x3, 0x1), 0);
 }
 
 
@@ -1542,6 +1605,58 @@ test_deferrable_xfer_visibility(void)
    xfer_all_mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
    check("coherent_xfer: DESCRIPTOR_BUFFER_READ rejected",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+
+   /* Explicit non-host read-only and coherent shader-write srcAccessMask bits
+    * (as emitted by D3D12->Vulkan translation layers alongside TRANSFER_WRITE)
+    * are subsets of MEMORY_READ | MEMORY_WRITE and stay admitted, while
+    * attachment and host writes remain rejected. */
+   VkMemoryBarrier2 batched_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_INDEX_READ_BIT |
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   VkDependencyInfo batched_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &batched_mb,
+   };
+   check("coherent_xfer: batched read + shader/xfer write srcAccess admitted",
+         hk_dependency_is_coherent_xfer_barrier(&batched_dep), 1);
+
+   batched_mb.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   check("coherent_xfer: COLOR_ATTACHMENT_WRITE srcAccess rejected",
+         hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
+   batched_mb.srcAccessMask &= ~VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+   batched_mb.srcAccessMask |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   check("coherent_xfer: DEPTH_STENCIL_ATTACHMENT_WRITE srcAccess rejected",
+         hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
+   batched_mb.srcAccessMask &= ~VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+   batched_mb.srcAccessMask |= VK_ACCESS_2_HOST_WRITE_BIT;
+   check("coherent_xfer: HOST_WRITE srcAccess rejected",
+         hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
 }
 
 /* When a dependency lets later work use what the shaders of a render stored
@@ -1706,6 +1821,7 @@ main(int argc, char **argv)
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
+   test_input_attachment_may_read();
    test_local_read_zs_loop();
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();

@@ -39,7 +39,8 @@
  *
  * Usage: hk-vulkan-geometry-ray-query [--shim] [--arrays]
  * Prints the name of the GPU, a line for each case, then "pass" or "FAIL".
- * Exit status 0 = pass, 1 = fail, 77 = no Apple GPU, or not supported on it.
+ * Exit status 0 = pass, 1 = fail, 77 = no Apple GPU, or not supported on it (1
+ * with --shim).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -661,6 +662,7 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
    if (result != VK_SUCCESS) {
       printf("%s: FAIL, vkCreateGraphicsPipelines returned %d\n", cases[c].name,
              result);
+      fflush(stdout);
       return VK_NULL_HANDLE;
    }
    return pipeline;
@@ -747,14 +749,20 @@ expected(unsigned c, enum draw draw, uint32_t pixel)
    return x < SIZE / 2 ? cases[c].hit : cases[c].miss;
 }
 
-/* An overestimated column may cover a pixel of the one beside it. That shows
- * where the two do not have the same value. */
+/* An overestimated column may cover a pixel of the one beside it. Columns are
+ * drawn from left to right. So that shows on the last pixel ahead of another
+ * value, and on the first one behind the last column. */
 static bool
 ambiguous(unsigned c, enum draw draw, uint32_t pixel)
 {
    const uint32_t x = pixel % SIZE;
-   return cases[c].conservative && x > 0 && x < SIZE - 1 &&
-          expected(c, draw, x - 1) != expected(c, draw, x + 1);
+   const float here = expected(c, draw, pixel);
+   if (!cases[c].conservative)
+      return false;
+   if (here == CLEAR)
+      return x > 0 && expected(c, draw, pixel - 1) != CLEAR;
+   return x < SIZE - 1 && expected(c, draw, pixel + 1) != here &&
+          expected(c, draw, pixel + 1) != CLEAR;
 }
 
 /* Print the result of a case and which program is at fault. */
@@ -850,11 +858,11 @@ main(int argc, char **argv)
    pdev = find_apple_gpu(instance);
    if (!pdev) {
       printf("no Apple GPU\n");
-      return 77;
+      return shim ? 1 : 77;
    }
    if (!supported()) {
       printf("not supported\n");
-      return 77;
+      return shim ? 1 : 77;
    }
 
    VkPhysicalDeviceRayQueryFeaturesKHR ray_query = {

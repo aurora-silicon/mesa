@@ -1247,7 +1247,8 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp'])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
@@ -1389,6 +1390,19 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_input_attachment_wait_device_test = executable(
+    'hk_input_attachment_wait_device_test',
+    [files('tests/test-hk-input-attachment-wait-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_render_pass_clear_order_device_test = executable(
     'hk_render_pass_clear_order_device_test',
     [files('tests/test-hk-render-pass-clear-order-device.c'), libagx[1],
@@ -1461,6 +1475,57 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_split_draw_stores_device_test = executable(
+    'hk_split_draw_stores_device_test',
+    [files('tests/test-hk-split-draw-stores-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_read_cleared_input_device_test = executable(
+    'hk_read_cleared_input_device_test',
+    [files('tests/test-hk-read-cleared-input-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_read_merged_input_device_test = executable(
+    'hk_read_merged_input_device_test',
+    [files('tests/test-hk-read-merged-input-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  hk_feedback_loop_clear_device_test = executable(
+    'hk_feedback_loop_clear_device_test',
+    [files('tests/test-hk-feedback-loop-clear-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
     files('tests/test-hk-as-batch-memory.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1468,6 +1533,12 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_import'])
+  hk_host_write_flush_test = executable('hk_host_write_flush_test',
+    files('tests/test-hk-host-write-flush.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2996,6 +3067,57 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_null_fs_stats_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_empty' : ['-S', 'frag', '-DFRAG_EMPTY=1'],
+  }
+    hk_vulkan_null_fs_stats_spv += custom_target(
+      'hk_vulkan_null_fs_stats_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_null_fs_stats.glsl',
+      output : 'hk_vulkan_null_fs_stats_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_null_fs_stats = executable(
+    'hk-vulkan-null-fs-stats',
+    files('tests/hk_vulkan_null_fs_stats.c'),
+    hk_vulkan_null_fs_stats_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_ray_query_aoa_spv = []
+  foreach name, args : {
+    'comp_const' : ['-S', 'comp', '-DCOMP_CONST=1'],
+    'comp_dyn' : ['-S', 'comp', '-DCOMP_DYN=1'],
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese_aoa' : ['-S', 'tese', '-DTESE_AOA=1'],
+    'geom_aoa' : ['-S', 'geom', '-DGEOM_AOA=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_ray_query_aoa_spv += custom_target(
+      'hk_vulkan_ray_query_aoa_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_ray_query_aoa.glsl',
+      output : 'hk_vulkan_ray_query_aoa_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', '-w', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_ray_query_aoa = executable(
+    'hk-vulkan-ray-query-aoa',
+    files('tests/hk_vulkan_ray_query_aoa.c'),
+    hk_vulkan_ray_query_aoa_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_vertex_ray_query_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
@@ -3004,6 +3126,8 @@ if with_tests
     'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1', '-DCAPTURE=1'],
     'vert_texture_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1',
                               '-DTEXTURE=1', '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
     'geom_folded' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3'],
     'geom_kept' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=4'],
     'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3', '-DQUERY=1'],
@@ -3021,6 +3145,31 @@ if with_tests
     'hk-vulkan-vertex-ray-query',
     files('tests/hk_vulkan_vertex_ray_query.c'),
     hk_vulkan_vertex_ray_query_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_patch_statistics_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_patch_statistics_spv += custom_target(
+      'hk_vulkan_patch_statistics_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_patch_statistics.glsl',
+      output : 'hk_vulkan_patch_statistics_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_patch_statistics = executable(
+    'hk-vulkan-patch-statistics',
+    files('tests/hk_vulkan_patch_statistics.c'),
+    hk_vulkan_patch_statistics_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -3064,6 +3213,178 @@ if with_tests
     hk_vulkan_vertex_output16_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_leftover_vertices_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'tese_capture' : ['-S', 'tese', '-DTESE=1', '-DCAPTURE=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_leftover_vertices_spv += custom_target(
+      'hk_vulkan_leftover_vertices_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_leftover_vertices.glsl',
+      output : 'hk_vulkan_leftover_vertices_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_leftover_vertices = executable(
+    'hk-vulkan-leftover-vertices',
+    files('tests/hk_vulkan_leftover_vertices.c'),
+    hk_vulkan_leftover_vertices_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_m5_empty_eot_spv = []
+  foreach name, args : {
+    'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
+    'vert_multiview' : ['-S', 'vert', '-DVERT_MULTIVIEW=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_m5_empty_eot_spv += custom_target(
+      'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_m5_empty_eot.glsl',
+      output : 'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_m5_empty_eot = executable(
+    'hk-vulkan-m5-empty-eot',
+    files('tests/hk_vulkan_m5_empty_eot.c'),
+    hk_vulkan_m5_empty_eot_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_layered_single_store_spv = []
+  foreach name, args : {
+    'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
+    'vert_multiview' : ['-S', 'vert', '-DVERT_MULTIVIEW=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_layered_single_store_spv += custom_target(
+      'hk_vulkan_layered_single_store_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_layered_single_store.glsl',
+      output : 'hk_vulkan_layered_single_store_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_layered_single_store = executable(
+    'hk-vulkan-layered-single-store',
+    files('tests/hk_vulkan_layered_single_store.c'),
+    hk_vulkan_layered_single_store_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_msaa_mixed_spill_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+    'comp_read' : ['-S', 'comp', '-DCOMP_READ=1'],
+  }
+    hk_vulkan_msaa_mixed_spill_spv += custom_target(
+      'hk_vulkan_msaa_mixed_spill_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_msaa_mixed_spill.glsl',
+      output : 'hk_vulkan_msaa_mixed_spill_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_msaa_mixed_spill = executable(
+    'hk-vulkan-msaa-mixed-spill',
+    files('tests/hk_vulkan_msaa_mixed_spill.c'),
+    hk_vulkan_msaa_mixed_spill_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_pass_merge_barrier_layout_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write2' : ['-S', 'frag', '-DFRAG_WRITE2=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_sample' : ['-S', 'frag', '-DFRAG_SAMPLE=1'],
+  }
+    hk_vulkan_pass_merge_barrier_layout_spv += custom_target(
+      'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_barrier_layout.glsl',
+      output : 'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_barrier_layout = executable(
+    'hk-vulkan-pass-merge-barrier-layout',
+    files('tests/hk_vulkan_pass_merge_barrier_layout.c'),
+    hk_vulkan_pass_merge_barrier_layout_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_gpl_dup_zs_input_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_depth' : ['-S', 'frag', '-DFRAG_DEPTH=1'],
+    'frag_stencil' : ['-S', 'frag', '-DFRAG_STENCIL=1'],
+  }
+    hk_vulkan_gpl_dup_zs_input_spv += custom_target(
+      'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gpl_dup_zs_input.glsl',
+      output : 'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gpl_dup_zs_input = executable(
+    'hk-vulkan-gpl-dup-zs-input',
+    files('tests/hk_vulkan_gpl_dup_zs_input.c'),
+    hk_vulkan_gpl_dup_zs_input_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_gs_query_resubmit_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_gs_query_resubmit_spv += custom_target(
+      'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gs_query_resubmit.glsl',
+      output : 'hk_vulkan_gs_query_resubmit_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gs_query_resubmit = executable(
+    'hk-vulkan-gs-query-resubmit',
+    files('tests/hk_vulkan_gs_query_resubmit.c'),
+    hk_vulkan_gs_query_resubmit_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -3117,6 +3438,15 @@ if with_tests
   hk_vulkan_heap_overflow = executable(
     'hk-vulkan-heap-overflow',
     files('tests/hk_vulkan_heap_overflow.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_hardware_split = executable(
+    'hk-vulkan-hardware-split',
+    files('tests/hk_vulkan_hardware_split.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -3191,6 +3521,15 @@ if with_tests
     files('tests/hk_vulkan_conservative_clip.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_discard_side_effects = executable(
+    'hk-vulkan-discard-side-effects',
+    files('tests/hk_vulkan_discard_side_effects.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -3615,6 +3954,44 @@ if with_tests
 
   # Runs on a device under the no-op DRM shim (src/aurora/meson.build). As in
   # hk_agx3c_rt_overlap, -u links the weak entry points for the traces.
+  hk_discard_cull2_device_test = executable(
+    'hk_discard_cull2_device_test',
+    [files('tests/test-hk-discard-cull2-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+
+  hk_merged_subpass_zs_ia_device_test = executable(
+    'hk_merged_subpass_zs_ia_device_test',
+    [files('tests/test-hk-merged-subpass-zs-ia-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+
+  hk_zls_none_resolve_device_test = executable(
+    'hk_zls_none_resolve_device_test',
+    [files('tests/test-hk-zls-none-resolve-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_indirect_barrier_device_test = executable(
     'hk_indirect_barrier_device_test',
     files('tests/test-hk-indirect-barrier-device.c'),
