@@ -8597,7 +8597,10 @@ check_ts_aliases:
              * send the narrower tiling prefix via a staged render instead of
              * stalling tiling on the whole prefix. A staged render never takes
              * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
-             * raising ta_cover through `vertex` for later tiling kicks. */
+             * raising ta_cover through `vertex` for later tiling kicks. One
+             * that is staged for its compute prefix names no render for its
+             * tiling when that order covers `vertex`. */
+            uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
@@ -8610,7 +8613,12 @@ check_ts_aliases:
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                if (g17p_staged) {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
+                  if (hk_drm_g17p_tiling_drop_covered(
+                         base, nr_vdm, whole, vertex, &ta_vdm_barrier,
+                         &ta_command_prior[HK_SYNC_VDM],
+                         &queue->sync.ta_cover))
+                     perf_debug_dev(&dev->dev,
+                                    "HAL200 staged render, tiling covered");
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
                   if (hk_drm_g17p_tiling_ordered(
@@ -8723,7 +8731,7 @@ check_ts_aliases:
                   .stage_prefixes = {
                      .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                     .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };

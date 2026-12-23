@@ -2427,6 +2427,44 @@ test_g17p_tiling_order(void)
      hk_drm_g17p_tiling_ordered(40, 1, 41, 35, false, &c) && c == 35);
    T("render after staged render keeps prefix when vertex > staged vertex",
      !hk_drm_g17p_tiling_ordered(40, 1, 41, 36, false, &c) && c == 41);
+
+   /* A render staged for its narrower compute prefix: its tiling names no
+    * render under the condition that gives an unstaged one
+    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, and keeps its prefix otherwise. */
+   uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+   uint64_t prior = 35;
+   c = 35;
+   T("staged render drops a covered tiling prefix",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+   barrier = 1;
+   prior = 0;
+   c = 41;
+   T("staged render drops a covered prefix of its own submission",
+     hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 41);
+   barrier = 0;
+   prior = 0;
+   c = 40;
+   T("staged render drops a covered prefix of earlier submissions",
+     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 40, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 40);
+   barrier = 1;
+   prior = 7;
+   c = 40;
+   T("staged render keeps an uncovered tiling prefix and raises the cover",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
+     barrier == 1 && prior == 7 && c == 41);
+   barrier = DRM_ASAHI_BARRIER_NONE;
+   prior = 35;
+   c = 35;
+   T("staged render without the latest earlier render keeps its prefix",
+     !hk_drm_g17p_tiling_drop_covered(40, 2, 41, 35, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 35 && c == 35);
+   prior = 0;
+   T("staged render that names no render stays as it is",
+     !hk_drm_g17p_tiling_drop_covered(40, 1, 41, 0, &barrier, &prior, &c) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary
