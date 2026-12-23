@@ -346,20 +346,28 @@ struct hk_pass_merge_order {
    /* Chains from a graphics stage other than the attachment ones
     * (hk_m5_pass_merge_non_local_src()). */
    VkPipelineStageFlags2 non_local;
+   /* Chains from graphics work that may have written memory other than its
+    * attachments. */
+   VkPipelineStageFlags2 writes;
+   /* The next instance comes after such work. */
+   bool after_write;
 };
 
 /* Classify one barrier as hk_m5_pass_merge_dependency() and
  * hk_m5_pass_merge_non_local_src() do, together with the barriers recorded
  * before its command (`before`), and add what it orders to `after`. The
  * barriers of one command do not chain with each other, so they all take the
- * same `before`. */
+ * same `before`. `wrote_memory` is whether the graphics work recorded before
+ * the barrier may have written memory other than its attachments: work recorded
+ * later is not in the barrier's first scope, nor in a chain from it. */
 static inline enum hk_m5_merge_dep
 hk_pass_merge_order_barrier(const struct hk_pass_merge_order *before,
                             struct hk_pass_merge_order *after,
                             VkPipelineStageFlags2 src_stages,
                             VkPipelineStageFlags2 dst_stages,
                             VkAccessFlags2 dst_access, bool buffer,
-                            bool transition, bool *non_local_src)
+                            bool transition, bool wrote_memory,
+                            bool *non_local_src)
 {
    /* A first scope that continues a chain covers what the chain began at. */
    const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
@@ -368,16 +376,28 @@ hk_pass_merge_order_barrier(const struct hk_pass_merge_order *before,
    const VkPipelineStageFlags2 from_non_local =
       src_stages & before->non_local ? src_stages | all_gfx : src_stages;
 
+   const bool after_write =
+      (src_stages & before->writes) ||
+      (wrote_memory && (hk_sync_kinds_src(src_stages) & HK_SYNC_GFX));
+
+   /* hk_sync orders no GPU work after HOST, so a separate render would not wait
+    * for a chain through it either. */
    const VkPipelineStageFlags2 reach =
-      hk_pass_merge_stage_after_mask(dst_stages);
+      hk_pass_merge_stage_after_mask(dst_stages) &
+      ~VK_PIPELINE_STAGE_2_HOST_BIT;
    if (hk_sync_kinds_src(from) & HK_SYNC_GFX)
       after->gfx |= reach;
+   if (after_write)
+      after->writes |= reach;
    if (hk_pass_merge_from_non_local_gfx(from_non_local))
       after->non_local |= reach;
 
    *non_local_src |= hk_m5_pass_merge_non_local_src(from_non_local, dst_stages);
-   return hk_m5_pass_merge_dependency(from, dst_stages, dst_access, buffer,
-                                      transition);
+   const enum hk_m5_merge_dep dep = hk_m5_pass_merge_dependency(
+      from, dst_stages, dst_access, buffer, transition);
+   if (dep == HK_M5_MERGE_DEP_ORDERED)
+      after->after_write |= after_write;
+   return dep;
 }
 
 #define HK_PASS_MERGE_CHAIN_MAX 8u

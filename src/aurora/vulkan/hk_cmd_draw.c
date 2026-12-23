@@ -5588,8 +5588,11 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd,
       dst, dst_access, buffer, orig_transition, unrelated_local_image,
       external_image, true, true);
 
+   /* Only host tests have a valid candidate without a stream. */
+   const bool wrote_memory = m->cs && m->cs->m5_shader_writes_memory;
    switch (hk_pass_merge_order_barrier(before, &m->order, src, dst, dst_access,
-                                       buffer, transition, &m->non_local_src)) {
+                                       buffer, transition, wrote_memory,
+                                       &m->non_local_src)) {
    case HK_M5_MERGE_DEP_LOCAL:
       return;
    case HK_M5_MERGE_DEP_ORDERED:
@@ -5759,12 +5762,15 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
  * An ordered continuation (HK_M5_MERGE_DEP_ORDERED) is memory-equivalent to
  * the two instances when:
  *
- *  - the first instance's stream wrote no memory but its attachments: no
- *    graphics program in it writes external memory (storage buffers and
- *    images, atomics, transform feedback), and it has no pre/post-graphics
- *    streams (hk_m5_pass_merge_refusal()). The second instance's vertex
- *    work, which the tile pass runs before the first instance's fragment
- *    work, then reads what it would have read after it;
+ *  - the work the second instance is ordered after wrote no memory but its
+ *    attachments: no graphics program in it writes external memory (storage
+ *    buffers and images, atomics, transform feedback), and the first
+ *    instance's stream has no pre/post-graphics streams
+ *    (hk_m5_pass_merge_refusal()). The second instance's vertex work, which
+ *    the tile pass runs before the first instance's fragment work, then reads
+ *    what it would have read after it. An earlier instance in the stream may
+ *    write memory if no dependency starts at it
+ *    (hk_pass_merge_order::after_write);
  *  - the second instance writes no memory but its attachments either, so
  *    nothing the first instance reads can change under it; every draw of the
  *    continuation is checked (hk_m5_ordered_draw_hazard()) and the stream
@@ -5948,14 +5954,14 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
                       const struct hk_pass_merge_pass_desc *prev_desc,
                       const struct hk_pass_merge_pass_desc *next_desc,
                       const struct hk_rendering_state *prev,
-                      const struct hk_cs *cs, bool att_available,
+                      bool att_available,
                       const struct vk_image *const *ordered_att_imgs,
                       uint8_t ordered_att_img_count,
                       uint64_t ordered_att_bloom, bool *layout_proof_out)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
-   if (cs->m5_shader_writes_memory)
+   if (cmd->pass_merge.order.after_write)
       return "first instance writes memory";
    if (cmd->state.gfx.xfb_enabled)
       return "transform feedback";
@@ -6498,7 +6504,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       why = any_resolve
                ? "resolve"
                : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc_ordered,
-                                       prev, cs, att_available,
+                                       prev, att_available,
                                        ordered_att_imgs, ordered_att_img_count,
                                        ordered_att_bloom, &layout_proof);
       if (why) {

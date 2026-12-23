@@ -43,6 +43,7 @@ static unsigned checks, failures;
 #define BUILD  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
 #define COPY   VK_PIPELINE_STAGE_2_COPY_BIT
 #define XFER   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+#define HOST   VK_PIPELINE_STAGE_2_HOST_BIT
 #define ALL    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
 #define TOP    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
 #define BOTTOM VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
@@ -86,6 +87,7 @@ static const struct sequence chains[] = {
     {{FS, CS}, {CS, BUILD}, {BUILD, RT}, {RT, FS}}, true, true},
    {"FS>CS COPY>CS CS>FS", {{FS, CS}, {COPY, CS}, {CS, FS}}, true, true},
    {"FS>CS|COPY COPY>FS", {{FS, CS | COPY}, {COPY, FS}}, true, true},
+   {"FS>HOST|CS CS>FS", {{FS, HOST | CS}, {CS, FS}}, true, true},
    /* A barrier starts a chain in one command and ends it in the next, which
     * also has another barrier. */
    {"{FS>CS COPY>COPY} {COPY>CS CS>FS}",
@@ -108,6 +110,10 @@ static const struct sequence no_chains[] = {
    {"CS>FS FS>CS", {{CS, FS}, {FS, CS}}},
    {"COPY>FS CS>COPY FS>CS", {{COPY, FS}, {CS, COPY}, {FS, CS}}},
    {"FS>BOTTOM TOP>FS", {{FS, BOTTOM}, {TOP, FS}}},
+   /* hk_sync orders no GPU work after HOST: a stream of its own would not make
+    * the second instance wait. */
+   {"FS>HOST HOST>FS", {{FS, HOST}, {HOST, FS}}},
+   {"FS>HOST HOST>CS CS>FS", {{FS, HOST}, {HOST, CS}, {CS, FS}}},
    /* The barriers of one command do not chain, in any order. */
    {"{FS>CS CS>FS}", {{FS, CS}, {CS, FS, true}}},
    {"{CS>FS FS>CS}", {{CS, FS}, {FS, CS, true}}},
@@ -361,8 +367,9 @@ continues(struct fixture *f)
 
 /* Ends the instance that continues() began. */
 static void
-end_instance(struct fixture *f)
+end_instance(struct fixture *f, bool writes_memory)
 {
+   f->cs->m5_shader_writes_memory |= writes_memory;
    const VkRenderingEndInfoKHR end = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
    };
@@ -419,36 +426,86 @@ test_attachment_read(enum agx_chip chip)
    }
 }
 
-/* A chain from the first instance to the third, across the second. */
+/* Whether a draw with a fragment shader that writes memory would end the open
+ * stream first (hk_flush_gfx_state()). */
+static bool
+writing_draw_splits(struct fixture *f)
+{
+   struct hk_api_shader *fs = calloc(
+      1, sizeof(*fs) + sizeof(struct hk_shader));
+   if (!fs)
+      abort();
+   fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs->variants[0].info.writes_external_memory = true;
+
+   struct hk_api_shader **slot =
+      &f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   *slot = fs;
+   const bool splits =
+      f->cs->m5_ordered && hk_m5_ordered_draw_hazard(&f->cmd) != NULL;
+   *slot = NULL;
+   free(fs);
+   return splits;
+}
+
+/* Three instances A, B and C, with B continuing in A's stream. C needs a stream
+ * of its own only if it comes after an instance that wrote memory. */
 static void
 test_across_instance(enum agx_chip chip)
 {
+   enum { A = 1, B = 2 };
    static const struct {
-      struct barrier first, second;
-      bool ordered;
+      const char *name;
+      struct barrier ab, bc[2];
+      /* The instances that C comes after. */
+      unsigned after;
    } cases[] = {
-      {{FS, CS}, {CS, FS}, true},
-      {{FS, COPY}, {XFER, VS}, true},
-      {{FS, CS}, {COPY, FS}, false},
-      {{CS, CS}, {CS, FS}, false},
+      /* From A across B: B comes after the first barrier. */
+      {"FS>CS B CS>FS", {FS, CS}, {{CS, FS}}, A},
+      {"FS>COPY B XFER>VS", {FS, COPY}, {{XFER, VS}}, A},
+      {"FS>CS B CS>COPY COPY>VS", {FS, CS}, {{CS, COPY}, {COPY, VS}}, A},
+      /* A second chain starts at B, but ends elsewhere. */
+      {"FS>CS B {FS>COPY CS>FS}",
+       {FS, CS}, {{FS, COPY}, {CS, FS, true}}, A},
+      {"FS>CS B FS>COPY CS>FS", {FS, CS}, {{FS, COPY}, {CS, FS}}, A},
+      /* From B, and so from A too. */
+      {"FS>CS B FS>FS", {FS, CS}, {{FS, FS}}, A | B},
+      {"CS>CS B FS>VS", {CS, CS}, {{FS, VS}}, A | B},
+      {"FS>CS B FS>COPY COPY>FS", {FS, CS}, {{FS, COPY}, {COPY, FS}}, A | B},
+      {"FS>CS B FS>CS CS>FS", {FS, CS}, {{FS, CS}, {CS, FS}}, A | B},
+      /* None. */
+      {"FS>CS B COPY>FS", {FS, CS}, {{COPY, FS}}, 0},
+      {"CS>CS B CS>FS", {CS, CS}, {{CS, FS}}, 0},
+      {"FS>HOST B HOST>FS", {FS, HOST}, {{HOST, FS}}, 0},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-      struct fixture *f =
-         fixture_create(chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true);
-      record(f, &cases[i].first, 1, MEMORY);
-      const bool second = continues(f);
-      CHECK(second, "chip %u, case %u", chip, i);
-      if (second) {
-         end_instance(f);
-         CHECK(f->cmd.vk.record_result == VK_SUCCESS, "chip %u, case %u", chip,
-               i);
-         CHECK(f->cmd.pass_merge.valid && f->cmd.pass_merge.cs == f->cs,
-               "chip %u, case %u", chip, i);
-         record(f, &cases[i].second, 1, MEMORY);
-         CHECK(continues(f) == !cases[i].ordered, "chip %u, case %u", chip, i);
+      for (unsigned writers = 0; writers <= (A | B); ++writers) {
+         const char *name = cases[i].name;
+         struct fixture *f = fixture_create(
+            chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, writers & A);
+         record(f, &cases[i].ab, 1, MEMORY);
+         const bool second = continues(f);
+         CHECK(second, "chip %u, %s, writers %u", chip, name, writers);
+         if (second) {
+            end_instance(f, writers & B);
+            CHECK(f->cmd.vk.record_result == VK_SUCCESS,
+                  "chip %u, %s, writers %u", chip, name, writers);
+            CHECK(f->cmd.pass_merge.valid && f->cmd.pass_merge.cs == f->cs,
+                  "chip %u, %s, writers %u", chip, name, writers);
+            record(f, cases[i].bc, ARRAY_SIZE(cases[i].bc), MEMORY);
+            CHECK(f->cmd.pass_merge.ordered == (cases[i].after != 0),
+                  "chip %u, %s, writers %u", chip, name, writers);
+            const bool third = continues(f);
+            CHECK(third == !(cases[i].after & writers),
+                  "chip %u, %s, writers %u", chip, name, writers);
+            /* Merged, C still must not write what an earlier instance reads. */
+            if (third)
+               CHECK(writing_draw_splits(f) == (cases[i].after != 0),
+                     "chip %u, %s, writers %u", chip, name, writers);
+         }
+         fixture_destroy(f);
       }
-      fixture_destroy(f);
    }
 }
 
