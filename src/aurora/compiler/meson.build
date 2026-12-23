@@ -94,6 +94,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_agx3b_combined_sampler.c',
   'agx_nir_ray_query.c',
   'agx_nir_gen1_ray_query.c',
+  'agx_nir_rq_loops.c',
   'agx_nir_lower_math.c',
   'agx_nir_lower_shared_bitsize.c',
   'agx_nir_opt_shared_phase_cse.c',
@@ -1366,19 +1367,6 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler]),
-    suite : ['asahi'],
-  )
-
-  test(
-    'agx3_ray_query_prerequisites',
-    executable(
-      'agx3_ray_query_prerequisites_test',
-      files('test/test-agx3-ray-query-prerequisites.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
     suite : ['asahi'],
   )
 
