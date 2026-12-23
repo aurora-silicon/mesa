@@ -944,14 +944,18 @@ gen1_rq_hw_commit_distance(nir_builder *b, nir_def *base, nir_def *ray_off,
  * committed), so candidate pruning and confirmation compare against the
  * closest hit so far. Traversal clears query word 256 first, so a hit tag
  * there is this query's. With TerminateOnFirstHit the merged hit ends the
- * query, as a software commit of an opaque triangle does. */
+ * query, as a software commit of an opaque triangle does.
+ *
+ * With `hw_only` the shader commits no hits of its own. Take what hardware has
+ * committed even at the same distance as before: it replaced the earlier hit in
+ * SCS, where deferred loads look for the rest of it. */
 static void
 gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                         nir_def *lane, nir_deref_instr *flags,
                         nir_deref_instr *active,
                         nir_deref_instr *result[4], unsigned fields,
                         bool skip_distance, bool initial_launch,
-                        bool term_always)
+                        bool hw_only, bool term_always)
 {
    nir_push_if(b, gen1_rq_hw_commits(b, flags));
    nir_def *hit = nir_load_scs_indexed_agx(b, 2, 32, query, lane, .base = 256, .component = 3);
@@ -986,8 +990,11 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
             nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
             ray_flags, nir_imm_true(b));
          nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
-         nir_def *committed = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
-         nir_def *closer = nir_bcsel(b, committed, nir_flt(b, distance, best), nir_fge(b, best, distance));
+         nir_def *closer = nir_fge(b, best, distance);
+         if (!hw_only) {
+            nir_def *committed = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
+            closer = nir_bcsel(b, committed, nir_flt(b, distance, best), closer);
+         }
          nir_push_if(b, closer);
       }
    }
@@ -1006,17 +1013,15 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                                           zero, zero), 15);
    nir_store_deref(b, result[3], nir_vec4(b, nir_channel(b, uv, 0), nir_channel(b, uv, 1),
                                           zero, zero), 15);
-   if (!skip_distance) {
-      if (term_always) {
-         nir_store_deref(b, active, nir_imm_false(b), 1);
-      } else {
-         nir_push_if(b, term);
-         nir_store_deref(b, active, nir_imm_false(b), 1);
-         nir_pop_if(b, NULL);
-      }
-      if (!initial_launch)
-         nir_pop_if(b, NULL);
+   if (term_always) {
+      nir_store_deref(b, active, nir_imm_false(b), 1);
+   } else {
+      nir_push_if(b, term);
+      nir_store_deref(b, active, nir_imm_false(b), 1);
+      nir_pop_if(b, NULL);
    }
+   if (!skip_distance && !initial_launch)
+      nir_pop_if(b, NULL);
    nir_pop_if(b, NULL);
    nir_pop_if(b, NULL);
 }
@@ -1273,7 +1278,7 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
       b, query, lane, id, nir_channel(b, nir_load_deref(b, result[1]), 2), control);
    nir_store_deref(b, active, completed, 1);
    gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                           state->hw_fields, false, false,
+                           state->hw_fields, false, false, false,
                            (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
    nir_if *refill_active_if = nir_push_if(b, nir_load_deref(b, active));
    nir_store_deref(b, ctrl_deref,
@@ -1441,7 +1446,7 @@ gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
       gen1_rq_refill_with_control(b, query, lane, id, best, control);
    nir_store_deref(b, active, completed, 1);
    gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                           state->hw_fields, false, false,
+                           state->hw_fields, false, false, false,
                            (state->common_flags &
                             SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
    nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
@@ -2709,6 +2714,7 @@ gen1_rq_emit_launch(nir_builder *b,
          !state->needs_candidates && state->no_candidates;
       gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
                               eager_hw_fields, skip_distance, !state->restart,
+                              !state->needs_candidates,
                               (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
       if (state->needs_candidates) {
          if (state->eager_launch) {
@@ -2726,31 +2732,43 @@ gen1_rq_emit_launch(nir_builder *b,
             nir_pop_if(b, NULL);
          }
       } else {
-         if (!state->no_candidates) {
-            /* No candidate is ever exposed to the shader. If hardware
-             * suspended traversal (e.g. on an ignored AABB or unconfirmed
-             * non-opaque triangle), refill until traversal completes or
-             * TerminateOnFirstHit ends the query. */
-            nir_push_if(b, nir_load_deref(b, active));
-            nir_push_loop(b);
-            nir_def *control = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
-                                                        .base = 1792, .component = 2);
-            nir_def *refill = nir_iadd_imm(b, nir_load_deref(b, refills), 1);
-            nir_store_deref(b, refills, refill, 1);
-            nir_break_if(b, nir_ior(b,
-               nir_ieq_imm(b, nir_iand_imm(b, control, 1), 0),
-               nir_ugt_imm(b, refill, AGX_GEN1_CANDIDATE_REFILL_BOUND)));
-            nir_def *refill_ok = gen1_rq_refill_with_control(
-               b, query, lane, id,
-               nir_channel(b, nir_load_deref(b, result[1]), 2), control);
-            nir_store_deref(b, active, refill_ok, 1);
-            gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                                    state->hw_fields, false, false,
-                                    (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
-            nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
-            nir_pop_loop(b, NULL);
-            nir_pop_if(b, NULL);
+         /* No candidate is ever exposed to the shader. If hardware suspended
+          * traversal (e.g. on an ignored AABB or unconfirmed non-opaque
+          * triangle), refill until traversal completes or TerminateOnFirstHit
+          * ends the query. Ray flags that leave no candidate do not prevent
+          * this: hardware queues AABBs in spite of SkipAABBs. */
+         nir_push_if(b, nir_load_deref(b, active));
+         nir_push_loop(b);
+         nir_def *control = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
+                                                     .base = 1792, .component = 2);
+         nir_def *refill = nir_iadd_imm(b, nir_load_deref(b, refills), 1);
+         nir_store_deref(b, refills, refill, 1);
+         nir_break_if(b, nir_ior(b,
+            nir_ieq_imm(b, nir_iand_imm(b, control, 1), 0),
+            nir_ugt_imm(b, refill, AGX_GEN1_CANDIDATE_REFILL_BOUND)));
+         if (skip_distance) {
+            /* The ray is suspended, so the distance that the launch skipped is
+             * needed after all: it is the tmax of the refill. Only hardware
+             * commits hits of this query, and a hit with TerminateOnFirstHit
+             * does not get here, so the world tmax is the committed distance,
+             * or still the tmax of the ray. */
+            nir_def *zero = nir_imm_int(b, 0);
+            nir_def *distance = gen1_rq_hw_commit_distance(b,
+               nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
+               ray_flags, nir_imm_false(b));
+            nir_store_deref(b, result[1],
+                            nir_vec4(b, zero, zero, distance, zero), 15);
          }
+         nir_def *refill_ok = gen1_rq_refill_with_control(
+            b, query, lane, id,
+            nir_channel(b, nir_load_deref(b, result[1]), 2), control);
+         nir_store_deref(b, active, refill_ok, 1);
+         gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
+                                 eager_hw_fields, false, false, true,
+                                 (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
+         nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
+         nir_pop_loop(b, NULL);
+         nir_pop_if(b, NULL);
          nir_store_deref(b, active, nir_imm_false(b), 1);
       }
    } else if (layout->instance_traversal) {
@@ -3123,6 +3141,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->defer_cand_geo = can_defer_cand &&
          (state->cand_fields & GEN1_RQ_CAND_GEO) &&
          !state->cand_geo_uncond;
+      /* Without candidates only hardware commits hits, and SCS keeps the last
+       * one across refills. */
       const bool can_defer_committed = layout->instance_traversal &&
          state->exclusive_committed_scs &&
          (!layout->candidates || (!state->needs_candidates && state->no_candidates));
