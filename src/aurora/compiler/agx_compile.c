@@ -13785,7 +13785,9 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops || fast_compile)
-      active &= ~((1u << OPT_LOOP_UNROLL) | (1u << OPT_SELECT_TO_PHI));
+      active &= ~(1u << OPT_LOOP_UNROLL);
+   if (single_block || fast_compile)
+      active &= ~(1u << OPT_SELECT_TO_PHI);
    if (fast_compile)
       active &= ~((1u << OPT_CSE) | (1u << OPT_PHI_PRECISION));
    if (single_block)
