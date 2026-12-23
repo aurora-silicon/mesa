@@ -11,6 +11,10 @@
  * geometry are skipped unless the stream processes empty tiles. So the first
  * stream of a split pass has to do that if it clears anything this way. A pass
  * in one piece must not, unless it stores what it clears.
+ *
+ * The hardware can split a stream as well, if the tiler heap runs out. So every
+ * pass that clears anything this way asks for empty tiles in that case, whether
+ * it stores the clear or not.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -61,8 +65,11 @@ static const struct test {
    /* Load and store operation NONE: no draw writes it, and what is in memory
     * has to stay. */
    VkImageAspectFlags kept;
-   /* RGBA32F: at 4x some chips clear it with a draw if the pass stores it. */
+   /* RGBA32F: with several samples some chips clear it with a draw if the pass
+    * stores it. */
    bool wide;
+   /* 0 for one */
+   unsigned layers;
    /* Follows a pass that only has the depth image. From G15 on the driver
     * merges the two: the clear of the color goes into its stream. */
    bool follows;
@@ -97,12 +104,23 @@ static const struct test {
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
    {"wide color loaded, nothing stored", C | Z, Z, 0, .wide = true},
    {"wide color kept, nothing stored", C | Z, Z, 0, .wide = true, .kept = C},
+   /* Draws only test what is kept. */
+   {"depth kept, stencil not stored", C | ZS, S, C, .kept = Z},
+   {"stencil kept, depth not stored", C | ZS, Z, C, .kept = S},
+   {"stencil kept, untouched", C | ZS, Z, C, .kept = S, .untouched = S},
    {"color not stored, second pass", C | Z, C, Z, .follows = true},
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
    {"depth not stored, marker", C | Z, Z, C, .marker = true},
    {"nothing stored, marker", C | ZS, C | ZS, 0, .marker = true},
    {"depth not stored, timestamp", C | Z, Z, C, .timestamp = true},
    {"nothing stored, timestamp", C | ZS, C | ZS, 0, .timestamp = true},
+   {"depth not stored, layers", C | Z, Z, C, .layers = 3},
+   {"color stored, depth not, layers", C | Z, C | Z, C, .layers = 3},
+   {"nothing stored, layers", C | ZS, C | ZS, 0, .layers = 3},
+   {"loaded and stored, layers", C | ZS, 0, C | ZS, .layers = 3},
+   {"depth not stored, part, layers", C | Z, Z, C, .part = true, .layers = 3},
+   {"wide color loaded, layers", C | Z, Z, C, .wide = true, .layers = 3},
+   {"wide color stored, layers", C | ZS, C | ZS, C, .wide = true, .layers = 3},
    {"nothing stored, resumed", C | ZS, C | ZS, 0, .resumes = SAME_BUFFER},
    {"nothing stored, next buffer", C | ZS, C | ZS, 0, .resumes = NEXT_BUFFER},
 };
@@ -114,7 +132,7 @@ struct target {
 };
 
 static struct target
-create_target(VkFormat format, VkSampleCountFlagBits samples)
+create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
 {
    struct target t;
    const VkImageAspectFlags aspects = vk_format_aspects(format);
@@ -124,7 +142,7 @@ create_target(VkFormat format, VkSampleCountFlagBits samples)
       .format = format,
       .extent = {SIZE, SIZE, 1},
       .mipLevels = 1,
-      .arrayLayers = 1,
+      .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = aspects & ZS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -143,9 +161,10 @@ create_target(VkFormat format, VkSampleCountFlagBits samples)
    const VkImageViewCreateInfo view = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .viewType =
+         layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
       .format = format,
-      .subresourceRange = {aspects, 0, 1, 0, 1},
+      .subresourceRange = {aspects, 0, 1, 0, layers},
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
@@ -240,7 +259,7 @@ draw(struct hk_cmd_buffer *cmd, const struct test *t)
    cs->stats.cmds++;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    render->g17p_zls_touched |= t->attached & ZS & ~t->untouched;
-   render->g17p_zls_written |= t->attached & ZS & ~t->untouched;
+   render->g17p_zls_written |= t->attached & ZS & ~t->untouched & ~t->kept;
    render->color_written = !!(t->attached & C & ~t->kept);
    return cs;
 }
@@ -252,10 +271,12 @@ check_pass(VkCommandPool pool, const struct test *t,
            VkSampleCountFlagBits samples, unsigned streams, bool closed)
 {
    const enum agx_chip chip = dev->dev.chip;
+   const unsigned layers = MAX2(t->layers, 1);
    struct target color =
       create_target(t->wide ? VK_FORMAT_R32G32B32A32_SFLOAT
-                            : VK_FORMAT_R8G8B8A8_UNORM, samples);
-   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
+                            : VK_FORMAT_R8G8B8A8_UNORM, samples, layers);
+   struct target zs =
+      create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples, layers);
    const VkRenderingAttachmentInfo color_att = attachment(t, color.view, C);
    const VkRenderingAttachmentInfo z_att = attachment(t, zs.view, Z);
    const VkRenderingAttachmentInfo s_att = attachment(t, zs.view, S);
@@ -263,7 +284,7 @@ check_pass(VkCommandPool pool, const struct test *t,
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = t->part ? (VkRect2D){{40, 24}, {SIZE / 2, SIZE / 2}}
                             : (VkRect2D){{0, 0}, {SIZE, SIZE}},
-      .layerCount = 1,
+      .layerCount = layers,
       .colorAttachmentCount = !!(t->attached & C),
       .pColorAttachments = &color_att,
       .pDepthAttachment = t->attached & Z ? &z_att : NULL,
@@ -300,11 +321,15 @@ check_pass(VkCommandPool pool, const struct test *t,
    CHECK(!cmd->current_cs.gfx == (t->resumes == NEXT_BUFFER));
    struct hk_cs *first = hk_cmd_buffer_get_cs(cmd, false), *last = first;
    CHECK(first);
-   /* If tiles without geometry can't load a wide color, it stays in memory. */
-   if (t->wide && !(t->cleared & C) && samples > 1 &&
-       agx_chip_uncovered_tile_ms_reload_defect(
-          chip, dev->dev.params.chip_id, samples))
-      CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
+   /* If tiles without geometry can't load a wide color, it stays in memory. At
+    * 2x that depends on the chip. */
+   if (t->wide && !(t->cleared & C) && samples > 1) {
+      CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) ==
+            agx_chip_uncovered_tile_ms_reload_defect(
+               chip, dev->dev.params.chip_id, samples));
+   }
+   /* With several layers the submission asks for both flags. */
+   CHECK(first->cr.layers == layers);
    const bool merged = first == before;
    CHECK(merged || !t->follows || samples > 1 || !agx_chip_agx3_path(chip));
    CHECK(!t->resumes || merged == (t->resumes == SAME_BUFFER));
@@ -341,12 +366,23 @@ check_pass(VkCommandPool pool, const struct test *t,
    /* Why it matters: the first stream stores what draws use, and the next one
     * loads it, whatever the pass asks for. */
    if (last != first && !dropped) {
-      const VkImageAspectFlags used = t->attached & ~t->untouched;
+      const VkImageAspectFlags used = t->attached & ~t->untouched & ~t->kept;
       agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, stored);
       agx_unpack(NULL, &last->cr.zls_control, ZLS_CONTROL, loaded);
       CHECK(!(used & Z) || (stored.z_store && loaded.z_load));
       CHECK(!(used & S) || (stored.s_store && loaded.s_load));
    }
+
+   /* If the hardware splits a stream, it stores every plane that the stream
+    * has, so a plane that has to survive the pass is loaded. One that no draw
+    * uses isn't there at all. */
+   agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, zls);
+   const VkImageAspectFlags loads = (zls.z_load ? Z : 0) | (zls.s_load ? S : 0);
+   const VkImageAspectFlags has = (first->cr.depth.buffer ? Z : 0) |
+                                  (first->cr.stencil.buffer ? S : 0);
+   const VkImageAspectFlags tested = t->kept & ZS & ~t->untouched;
+   const bool keeps_planes = (loads & t->kept & ZS) == tested &&
+                             (has & t->kept & ZS) == tested;
 
    /* What the clear needs: a tile without geometry has to be written if the
     * pass stores the attachment, or if a later stream loads it again. A
@@ -361,19 +397,24 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool keeps_clear =
       streams > 1 && !drawn_clear && (cleared & ~stored & ~t->untouched);
    const bool empty = first->cr.process_empty_tiles;
+   /* What a split by the hardware needs. */
+   const bool if_split = first->cr.split_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
-      !dropped &&
+      !dropped && keeps_planes &&
       in_one_piece ==
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
       empty == (in_one_piece || keeps_clear) &&
-      (last == first || !last->cr.process_empty_tiles) &&
+      if_split == (!drawn_clear && (cleared & (stored | ~t->untouched))) &&
+      (last == first ||
+       !(last->cr.process_empty_tiles || last->cr.split_empty_tiles)) &&
       (!t->resumes || before->cr.process_empty_tiles);
-   printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s\n",
+   printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
           closed ? ", closed" : "", merged ? ", merged" : "",
           dropped ? "lost" : empty ? "processed" : "skipped",
+          if_split ? ", hardware split keeps clears" : "",
           ok ? "" : "   WRONG");
    failures += !ok;
 
@@ -381,6 +422,73 @@ check_pass(VkCommandPool pool, const struct test *t,
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    if (previous)
       PROC(FreeCommandBuffers)(device, pool, 1, &previous);
+   destroy_target(&color);
+   destroy_target(&zs);
+}
+
+/* A pass that clears and stores depth and stencil, and a second one that clears
+ * the given aspects again. Where the driver sees that nobody can read what the
+ * first one stored, it drops those stores, and with them the empty tiles. The
+ * draws of the first pass still need its clear after a hardware split. */
+static void
+check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
+                    VkImageAspectFlags again)
+{
+   const struct test first_pass = {.attached = C | ZS, .cleared = ZS,
+                                   .stored = C | ZS};
+   const struct test second_pass = {.attached = C | ZS, .cleared = again,
+                                    .stored = C | ZS};
+   struct target color = create_target(VK_FORMAT_R8G8B8A8_UNORM, samples, 1);
+   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples, 1);
+   VkCommandBuffer cb = begin_command_buffer(pool);
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+
+   struct hk_cs *streams[2];
+   bool processed = false, drops = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct test *t = i ? &second_pass : &first_pass;
+      const VkRenderingAttachmentInfo color_att = attachment(t, color.view, C);
+      const VkRenderingAttachmentInfo z_att = attachment(t, zs.view, Z);
+      const VkRenderingAttachmentInfo s_att = attachment(t, zs.view, S);
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_att,
+         .pDepthAttachment = &z_att,
+         .pStencilAttachment = &s_att,
+      };
+      PROC(CmdBeginRendering)(cb, &info);
+      streams[i] = draw(cmd, t);
+      if (i == 0)
+         drops = cmd->state.gfx.render.zls_precise;
+      PROC(CmdEndRendering)(cb);
+      if (i == 0)
+         processed = streams[0]->cr.process_empty_tiles;
+   }
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   CHECK(streams[0] != streams[1] && recorded(cmd, streams[0]));
+   CHECK(processed);
+
+   agx_unpack(NULL, &streams[0]->cr.zls_control, ZLS_CONTROL, control);
+   const bool empty = streams[0]->cr.process_empty_tiles;
+   const bool if_split = streams[0]->cr.split_empty_tiles;
+   const bool ok = control.z_store == !(drops && (again & Z)) &&
+                   control.s_store == !(drops && (again & S)) &&
+                   empty == !(drops && again == ZS) && if_split;
+   printf("%s %ux %s%s cleared again, first pass: empty tiles %s%s%s\n",
+          agx_chip_name(dev->dev.chip), samples, again & Z ? "depth" : "",
+          again == ZS  ? " and stencil"
+          : again == S ? "stencil"
+                       : "",
+          empty ? "processed" : "skipped",
+          if_split ? ", hardware split keeps clears" : "",
+          ok ? "" : "   WRONG");
+   failures += !ok;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    destroy_target(&color);
    destroy_target(&zs);
 }
@@ -448,7 +556,7 @@ main(void)
    CHECK(PROC(CreateQueryPool)(device, &query_info, NULL, &query_pool) ==
          VK_SUCCESS);
 
-   for (unsigned samples = 1; samples <= 4; samples *= 4) {
+   for (unsigned samples = 1; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
          for (unsigned streams = 1; streams <= 3; ++streams) {
@@ -456,6 +564,11 @@ main(void)
             check_pass(pool, &tests[i], samples, streams, true);
          }
       }
+
+      context = "dropped store";
+      check_dropped_store(pool, samples, ZS);
+      check_dropped_store(pool, samples, Z);
+      check_dropped_store(pool, samples, S);
    }
 
    context = "teardown";

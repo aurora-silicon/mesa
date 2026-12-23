@@ -2538,6 +2538,14 @@ agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
    return false;
 }
 
+/* The depth and stencil planes that a batch loads, clears, draws or stores. */
+static unsigned
+agx_batch_used_zs(const struct agx_batch *batch)
+{
+   return (batch->load | batch->clear | batch->draw | batch->resolve) &
+          PIPE_CLEAR_DEPTHSTENCIL;
+}
+
 static void
 agx_apply_zls_depth_only(const struct agx_device *dev,
                          const struct agx_batch *batch,
@@ -2615,6 +2623,17 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
       if (zsres->separate_stencil)
          sres = zsres->separate_stencil;
+
+      /* If the hardware splits the render because the tiler heap is full, the
+       * kernel stores every plane that has an address. A plane the batch
+       * doesn't use isn't loaded either, so its contents would be lost. Leave
+       * it out.
+       */
+      const unsigned used = agx_batch_used_zs(batch);
+      if (!(used & PIPE_CLEAR_DEPTH))
+         zres = NULL;
+      if (!(used & PIPE_CLEAR_STENCIL))
+         sres = NULL;
 
       unsigned level = zsbuf->level;
       unsigned first_layer = zsbuf->first_layer;
@@ -3040,8 +3059,15 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    uint8_t stop[5 + 64] = {0x00, 0x00, 0x00, 0xc0, 0x00};
    memcpy(batch->vdm.current, stop, sizeof(stop));
 
+   /* A colour whose load was elided isn't loaded in any tile, as only the tiles
+    * in the scissor box are expected to be processed. That doesn't hold for a
+    * render with a depth or stencil plane: if the tiler heap runs out, all
+    * tiles can be stored half way (seen on M3 Pro and M5 Pro), and those outside
+    * the box would lose their colour. Load it in that case.
+    */
    if (batch->elided_load_mask &&
-       ((batch->clear & batch->resolve) || batch->key.resolve)) {
+       ((batch->clear & batch->resolve) || batch->key.resolve ||
+        batch->key.zsbuf.texture)) {
       batch->load |= batch->elided_load_mask;
       batch->elided_load_mask = 0;
    }

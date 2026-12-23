@@ -1355,6 +1355,9 @@ struct hk_render_registers {
    /* The render area is every attachment's full extent: the tile stores
     * write no pixel outside it. */
    bool whole_attachments;
+   /* If the tiler heap runs out and the hardware splits the render, the first
+    * segment processes empty tiles: see hk_split_pass_keeps_clears(). */
+   bool split_empty_tiles;
    enum u_tristate dbias_is_int;
 
    struct hk_render_depth_state depth;
@@ -1486,9 +1489,10 @@ struct hk_rendering_state {
    bool color_tib_touched;
 
    /* Aspects of attachments that the background program or the depth hardware
-    * clears, but that the end of the pass doesn't store. Tiles without geometry
-    * miss that clear, which only matters if the pass is split: see
-    * hk_split_pass_keeps_clears(). */
+    * clears, and those of them that the end of the pass doesn't store. Tiles
+    * without geometry miss the clear of the latter, which only matters if the
+    * pass is split: see hk_split_pass_keeps_clears(). */
+   uint8_t tile_clears;
    uint8_t unstored_clears;
 
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
@@ -3338,6 +3342,9 @@ struct hk_cs {
     * descriptor sets bound for graphics need not end an ordered continuation
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
+   /* M5: a barrier between continued instances moved a resident attachment
+    * (or an aliasing image) to a layout that descriptors may name. */
+   bool m5_att_descriptor_reachable;
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
@@ -5446,6 +5453,10 @@ struct hk_cmd_buffer {
       /* A recorded image barrier between this instance and the next performed
        * a layout transition or queue-family ownership transfer. */
       bool any_image_transition;
+      /* A recorded image barrier between this instance and the next moved a
+       * resident attachment (or an aliasing image) to a layout that
+       * descriptors may name. */
+      bool att_descriptor_reachable;
       /* A recorded barrier between this instance and the next had a first
        * scope covering colour-attachment output (or ALL_GRAPHICS/ALL_COMMANDS/
        * BOTTOM_OF_PIPE). */
@@ -5746,6 +5757,7 @@ struct hk_cmd_buffer {
       struct hk_pass_merge_chain saved_m5_chain;
       struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
+      bool saved_m5_att_descriptor_reachable;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
