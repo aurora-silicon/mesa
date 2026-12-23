@@ -831,7 +831,8 @@ check_passes(const struct test *t, const struct setup *s,
    const bool together = two_buffers ? packed(cbs, 2) : same;
    /* On M1 and M2, the dispatch for a count draw keeps command buffers
     * apart. */
-   const bool may_stay_apart = two_buffers && kind >= 2;
+   const bool may_stay_apart =
+      two_buffers && kind >= 2 && agx_chip_is_agx2(chip);
    /* A barrier for the read lets the passes join until the draw. */
    const bool joins = two_buffers || t->full_barrier || joined == may_join;
    /* A stream that was split stores what the draw reads. One that nothing
