@@ -12,6 +12,7 @@
 #include "nir_constant_expressions.h"
 
 extern "C" {
+#include "util/format/u_format.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -208,6 +209,9 @@ struct interpreter {
       case nir_intrinsic_load_subgroup_id:
          def[0].u32 = in.shift;
          break;
+      case nir_intrinsic_load_preamble:
+         def[0].u32 = nir_intrinsic_base(intr) == 0 ? in.x : in.shift;
+         break;
       case nir_intrinsic_load_global_bounded:
       case nir_intrinsic_load_global_constant_bounded: {
          const uint64_t offset = u(intr->src[1]), bound = u(intr->src[2]);
@@ -217,8 +221,30 @@ struct interpreter {
          break;
       }
       case nir_intrinsic_load_global:
-      case nir_intrinsic_load_global_constant: {
-         const uint64_t address = u(intr->src[0]);
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_constant_agx: {
+         uint64_t address;
+         if (intr->intrinsic == nir_intrinsic_load_agx ||
+             intr->intrinsic == nir_intrinsic_load_constant_agx) {
+            const uint64_t base = u(intr->src[0]);
+            const uint32_t idx = (uint32_t)u(intr->src[1]);
+            const uint64_t ext = nir_intrinsic_sign_extend(intr)
+                                    ? (uint64_t)(int64_t)(int32_t)idx
+                                    : (uint64_t)idx;
+            const unsigned mem_base = nir_intrinsic_base(intr);
+            const enum pipe_format format = nir_intrinsic_format(intr);
+            const unsigned fs =
+               util_logbase2(util_format_get_blocksize(format));
+            const unsigned scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                                      ? 0
+                                      : fs + (mem_base & 7);
+            address = base + (ext << scale) +
+                      (uint64_t)(int64_t)(int16_t)(
+                         mem_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         } else {
+            address = u(intr->src[0]);
+         }
 
          if (address == DESC) {
             def[0].u32 = (uint32_t)BASE;
@@ -410,4 +436,229 @@ TEST_F(ClampedWords, DependentGroups)
    nir_validate_shader(b.shader, "dependent clamped words");
    EXPECT_EQ(count_ifs(b.shader), 2u);
    ralloc_free(b.shader);
+}
+
+/* The fast-path guard tests the wrapped 32-bit offset before tagging the
+ * vector loads ACCESS_IN_BOUNDS. Untrusted SPIR-V NoUnsignedWrap flags and
+ * 32-bit amul on the checked index or shift must be cleared so
+ * agx_nir_lower_address() with checked offsets cannot widen a wrapping shift
+ * or multiply into a 64-bit out-of-bounds read.
+ */
+TEST_F(ClampedWords, WrappingIndexClearsNowrapForCheckedAddressLowering)
+{
+   enum index_kind {
+      KIND_ISHL_NUW,
+      KIND_IAND_ISHL_NUW,
+      KIND_IOR_ISHL_NUW,
+      KIND_AMUL,
+   };
+
+   auto build_case = [](enum index_kind kind, enum shape shape,
+                        const std::vector<word> &words, nir_def **idx_op_out) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "clamped words nowrap");
+
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_imm_int64(&b, DESC), .align_mul = 16);
+      nir_def *base = nir_pack_64_2x32(&b, nir_channels(&b, desc, 0x3));
+      nir_def *size = nir_channel(&b, desc, 2);
+      /* Unbounded 32-bit index so range analysis cannot prove the shift safe. */
+      nir_def *i = nir_load_preamble(&b, 1, 32, .base = 0);
+
+      nir_def *x = NULL;
+      nir_def *idx_op = NULL;
+      switch (kind) {
+      case KIND_ISHL_NUW:
+         idx_op = nir_ishl_imm(&b, i, 4);
+         nir_def_as_alu(idx_op)->no_unsigned_wrap = true;
+         x = idx_op;
+         break;
+      case KIND_IAND_ISHL_NUW:
+         idx_op = nir_ishl_imm(&b, i, 4);
+         nir_def_as_alu(idx_op)->no_unsigned_wrap = true;
+         x = nir_iand_imm(&b, idx_op, ~3u);
+         break;
+      case KIND_IOR_ISHL_NUW:
+         idx_op = nir_ishl_imm(&b, i, 4);
+         nir_def_as_alu(idx_op)->no_unsigned_wrap = true;
+         x = nir_ior_imm(&b, idx_op, 4u);
+         break;
+      case KIND_AMUL:
+         idx_op = nir_amul_imm(&b, i, 16);
+         x = idx_op;
+         break;
+      }
+      if (idx_op_out)
+         *idx_op_out = idx_op;
+
+      nir_def *limit = nir_imm_int(&b, CLAMP);
+      for (unsigned w = 0; w < words.size(); ++w) {
+         nir_def *o =
+            nir_umin(&b, nir_iadd_imm(&b, x, words[w].c), limit);
+         if (shape == SHAPE_CONST_LIMIT)
+            o = nir_iand_imm(&b, o, ~3u);
+         o = nir_iadd_imm(&b, o, words[w].k);
+
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, o, size,
+            .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                            ACCESS_CAN_REORDER),
+            .align_mul = 4);
+         nir_store_shared(&b, v, nir_imm_int(&b, w * 4), .align_mul = 4);
+      }
+
+      nir_opt_constant_folding(b.shader);
+      nir_opt_copy_prop(b.shader);
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+      return b;
+   };
+
+   const std::vector<word> zero_based = {{0, 0}, {4, 0}, {8, 0}, {12, 0}};
+   const std::vector<word> offset_based = {
+      {0x10, 0}, {0x14, 0}, {0x18, 0}, {0x1c, 0},
+   };
+
+   struct test_case {
+      enum index_kind kind;
+      enum shape shape;
+      const std::vector<word> *words;
+      uint32_t wrap_i;
+   };
+
+   const test_case cases[] = {
+      {KIND_ISHL_NUW, SHAPE_UNALIGNED, &zero_based, 0x10000000u},
+      {KIND_ISHL_NUW, SHAPE_CONST_LIMIT, &zero_based, 0x10000000u},
+      {KIND_IAND_ISHL_NUW, SHAPE_UNALIGNED, &zero_based, 0x10000000u},
+      {KIND_IOR_ISHL_NUW, SHAPE_UNALIGNED, &zero_based, 0x10000000u},
+      {KIND_AMUL, SHAPE_UNALIGNED, &zero_based, 0x10000000u},
+      {KIND_AMUL, SHAPE_UNALIGNED, &offset_based, 0x0fffffffu},
+   };
+
+   for (const test_case &tc : cases) {
+      for (bool agx3 : {true, false}) {
+         nir_builder ref = build_case(tc.kind, tc.shape, *tc.words, NULL);
+         nir_def *idx_op = NULL;
+         nir_builder opt = build_case(tc.kind, tc.shape, *tc.words, &idx_op);
+
+         ASSERT_TRUE(agx_nir_opt_clamped_words(opt.shader));
+         nir_validate_shader(opt.shader, "clamped words nowrap opt");
+         EXPECT_EQ(count_ifs(opt.shader), 1u);
+
+         nir_alu_instr *alu = nir_def_as_alu(idx_op);
+         EXPECT_FALSE(alu->no_unsigned_wrap);
+         EXPECT_FALSE(alu->no_signed_wrap);
+         if (tc.kind == KIND_AMUL) {
+            EXPECT_EQ(alu->op, nir_op_imul);
+         }
+
+         nir_opt_algebraic(opt.shader);
+         agx_nir_fold_aligned_masks(opt.shader);
+         nir_opt_copy_prop(opt.shader);
+         nir_opt_constant_folding(opt.shader);
+         nir_opt_dce(opt.shader);
+         agx_nir_lower_address(opt.shader, agx3, agx3, true);
+         nir_validate_shader(opt.shader, "clamped words nowrap lowered");
+
+         const uint32_t test_indices[] = {tc.wrap_i, tc.wrap_i + 1u, 0u, 1u,
+                                          256u};
+         for (uint32_t idx : test_indices) {
+            const struct inputs in = {idx, 0, 4096};
+            interpreter before(ref.shader, in), after(opt.shader, in);
+            EXPECT_EQ(before.out, after.out)
+               << "kind " << tc.kind << " shape " << tc.shape << " agx3 "
+               << agx3 << " i " << std::hex << idx;
+            if (idx == tc.wrap_i) {
+               EXPECT_EQ(after.loads, 1u);
+            }
+         }
+
+         ralloc_free(ref.shader);
+         ralloc_free(opt.shader);
+      }
+   }
+}
+
+TEST_F(ClampedWords, WrappingShiftClearsNowrapForCheckedAddressLowering)
+{
+   for (bool uniform_shift : {true, false}) {
+      for (bool use_amul : {false, true}) {
+         auto build_shift_case = [&](nir_def **shift_op_out) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "clamped words shift");
+
+            nir_def *desc = nir_load_global_constant(
+               &b, 4, 32, nir_imm_int64(&b, DESC), .align_mul = 16);
+            nir_def *base = nir_pack_64_2x32(&b, nir_channels(&b, desc, 0x3));
+            nir_def *size = nir_channel(&b, desc, 2);
+            nir_def *raw_s =
+               uniform_shift
+                  ? nir_load_global_constant(
+                       &b, 1, 32, nir_imm_int64(&b, SHIFT), .align_mul = 4)
+                  : nir_load_preamble(&b, 1, 32, .base = 4);
+            nir_def *shift = use_amul ? nir_amul_imm(&b, raw_s, 4)
+                                      : nir_ishl_imm(&b, raw_s, 2);
+            if (!use_amul)
+               nir_def_as_alu(shift)->no_unsigned_wrap = true;
+            if (shift_op_out)
+               *shift_op_out = shift;
+
+            nir_def *x = nir_load_local_invocation_index(&b);
+            nir_def *limit =
+               nir_iadd(&b, nir_imm_int(&b, CLAMP), nir_ineg(&b, shift));
+
+            for (unsigned w = 0; w < 4; ++w) {
+               nir_def *o = nir_umin(&b, nir_iadd_imm(&b, x, w * 4), limit);
+               o = nir_iand_imm(&b, o, ~3u);
+               o = nir_iadd(&b, o, shift);
+
+               nir_def *v = nir_load_global_bounded(
+                  &b, 1, 32, base, o, size,
+                  .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                  ACCESS_CAN_REORDER),
+                  .align_mul = 4);
+               nir_store_shared(&b, v, nir_imm_int(&b, w * 4), .align_mul = 4);
+            }
+
+            nir_opt_constant_folding(b.shader);
+            nir_opt_copy_prop(b.shader);
+            nir_opt_cse(b.shader);
+            nir_opt_dce(b.shader);
+            return b;
+         };
+
+         nir_builder ref = build_shift_case(NULL);
+         nir_def *shift_op = NULL;
+         nir_builder opt = build_shift_case(&shift_op);
+
+         ASSERT_TRUE(agx_nir_opt_clamped_words(opt.shader));
+         nir_validate_shader(opt.shader, "clamped words shift opt");
+         EXPECT_EQ(count_ifs(opt.shader), 1u);
+
+         nir_alu_instr *alu = nir_def_as_alu(shift_op);
+         EXPECT_FALSE(alu->no_unsigned_wrap);
+         EXPECT_FALSE(alu->no_signed_wrap);
+         if (use_amul) {
+            EXPECT_EQ(alu->op, nir_op_imul);
+         }
+
+         nir_opt_algebraic(opt.shader);
+         agx_nir_fold_aligned_masks(opt.shader);
+         nir_opt_copy_prop(opt.shader);
+         nir_opt_constant_folding(opt.shader);
+         nir_opt_dce(opt.shader);
+         agx_nir_lower_address(opt.shader, true, true, true);
+         nir_validate_shader(opt.shader, "clamped words shift lowered");
+
+         /* raw_s = 0x40000001 wraps raw_s * 4 to 4 in 32-bit arithmetic. */
+         const struct inputs in = {0u, 0x40000001u, 4096u};
+         interpreter before(ref.shader, in), after(opt.shader, in);
+         EXPECT_EQ(before.out, after.out)
+            << "uniform_shift " << uniform_shift << " use_amul " << use_amul;
+         EXPECT_EQ(after.loads, 1u);
+
+         ralloc_free(ref.shader);
+         ralloc_free(opt.shader);
+      }
+   }
 }

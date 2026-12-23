@@ -28,6 +28,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
 
@@ -392,6 +393,72 @@ is_profitable(const struct word_group *g)
    return loads * 2 <= g->n;
 }
 
+/* Clear untrusted 32-bit no-wrap flags and demote 32-bit amul to wrapping
+ * imul on an offset expression whose wrapped 32-bit value is checked by the
+ * fast-path guard, so backend address lowering on the ACCESS_IN_BOUNDS loads
+ * never widens a wrapping shift, multiply or add past 32 bits.
+ */
+static void
+clear_checked_nowrap_rec(nir_scalar s, unsigned depth, struct set *visited)
+{
+   if (!s.def)
+      return;
+
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || _mesa_set_search(visited, s.def))
+      return;
+   _mesa_set_add(visited, s.def);
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_phi) {
+      if (depth > 0) {
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         nir_foreach_phi_src(src, phi) {
+            for (unsigned c = 0; c < s.def->num_components; ++c) {
+               clear_checked_nowrap_rec(nir_get_scalar(src->src.ssa, c),
+                                        depth - 1, visited);
+            }
+         }
+      }
+      return;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_amul)
+      alu->op = nir_op_imul;
+   alu->no_unsigned_wrap = false;
+   alu->no_signed_wrap = false;
+
+   if (depth == 0)
+      return;
+
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      const nir_alu_type base_type =
+         nir_alu_type_get_base_type(info->input_types[i]);
+      if (base_type == nir_type_float || base_type == nir_type_bool)
+         continue;
+
+      const unsigned comps = nir_ssa_alu_instr_src_components(alu, i);
+      for (unsigned c = 0; c < comps; ++c) {
+         clear_checked_nowrap_rec(
+            nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[c]),
+            depth - 1, visited);
+      }
+   }
+}
+
+static void
+clear_checked_nowrap(nir_scalar s)
+{
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   clear_checked_nowrap_rec(s, 16, visited);
+   _mesa_set_destroy(visited, NULL);
+}
+
 static nir_def *
 load_words(nir_builder *b, const nir_intrinsic_instr *like, unsigned comps,
            nir_def *addr)
@@ -426,6 +493,10 @@ version_group(nir_shader *shader, struct word_group *g)
    nir_def *limit = nir_mov_scalar(b, w0->limit);
    nir_def *shift = w0->shift.def ? nir_mov_scalar(b, w0->shift) : NULL;
    nir_def *x = nir_iadd_imm(b, nir_mov_scalar(b, w0->x), g->c_min);
+
+   clear_checked_nowrap(w0->x);
+   if (w0->shift.def)
+      clear_checked_nowrap(w0->shift);
 
    nir_def *room = shift ? nir_usub_sat(b, size, shift) : size;
    nir_def *end = nir_umin(b, nir_usub_sat(b, limit, nir_imm_int(b, g->d_max)),
