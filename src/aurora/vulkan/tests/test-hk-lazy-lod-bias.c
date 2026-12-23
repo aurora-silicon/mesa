@@ -2143,10 +2143,13 @@ same_code(struct hk_api_shader *a, struct hk_api_shader *b)
           memcmp(av->b.binary, bv->b.binary, av->b.info.binary_size) == 0;
 }
 
-/* One implicit or level-zero sample of binding 0. */
+/* One sample of binding 0 with implicit LOD, explicit constant level, or
+ * explicit constant bias. */
 static nir_shader *
-build_shape_fs(enum glsl_sampler_dim dim, bool array, bool shadow, bool level0)
+build_shape_fs(enum glsl_sampler_dim dim, bool array, bool shadow,
+               nir_texop op, float lod_val)
 {
+   const bool has_lod = (op == nir_texop_txl || op == nir_texop_txb);
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "lod_bias_shape_fs");
    b.shader->info.internal = false;
@@ -2167,9 +2170,9 @@ build_shape_fs(enum glsl_sampler_dim dim, bool array, bool shadow, bool level0)
 
    nir_deref_instr *deref = nir_build_deref_var(&b, var);
    nir_tex_instr *tex =
-      nir_tex_instr_create(b.shader, 3 + (shadow ? 1 : 0) + (level0 ? 1 : 0));
+      nir_tex_instr_create(b.shader, 3 + (shadow ? 1 : 0) + (has_lod ? 1 : 0));
    unsigned n = 0;
-   tex->op = level0 ? nir_texop_txl : nir_texop_tex;
+   tex->op = op;
    tex->sampler_dim = dim;
    tex->is_array = array;
    tex->is_shadow = shadow;
@@ -2182,9 +2185,11 @@ build_shape_fs(enum glsl_sampler_dim dim, bool array, bool shadow, bool level0)
       nir_tex_src_coord, nir_trim_vector(&b, coord, tex->coord_components));
    if (shadow)
       tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ref);
-   if (level0)
-      tex->src[n++] =
-         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   if (has_lod) {
+      tex->src[n++] = nir_tex_src_for_ssa(
+         op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias,
+         nir_imm_float(&b, lod_val));
+   }
    nir_def_init(&tex->instr, &tex->def, shadow ? 1 : 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
 
@@ -2315,19 +2320,58 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    /* Every shape compiles with a biased immutable sampler. The +1/64 of a
     * comparison sampler counts at level 0 too, and a cube comparison takes a
     * level or bias only in a register, so it still loads it. */
-   for (unsigned shape = 0; shape < 16; ++shape) {
+   const struct {
+      nir_texop op;
+      float lod_val;
+      bool needs_reg_on_cube_shadow;
+   } lod_forms[] = {
+      {nir_texop_tex, 0.0f, false},
+      {nir_texop_txl, 0.0f, false},
+      {nir_texop_txl, 2.0f, true},
+      {nir_texop_txb, 1.0f, true},
+   };
+   for (unsigned shape = 0; shape < 8; ++shape) {
       const bool cube = shape & 1, array = shape & 2, shadow = shape & 4;
-      const bool level0 = shape & 8;
-      VK_FROM_HANDLE(hk_sampler, sampler, shadow ? nearest_compare : biased);
-      layout->binding[0].immutable_samplers = &sampler;
-      struct hk_api_shader *s = compile_fragment(
-         dev,
-         build_shape_fs(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D,
-                        array, shadow, level0),
-         layouts, 1);
-      CHECK(s->lod_bias_emulating == (!immediate_level || (cube && shadow)));
-      destroy_shader(dev, s);
+      for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         VK_FROM_HANDLE(hk_sampler, sampler,
+                        shadow ? nearest_compare : biased);
+         layout->binding[0].immutable_samplers = &sampler;
+         struct hk_api_shader *s = compile_fragment(
+            dev,
+            build_shape_fs(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D,
+                           array, shadow, lod_forms[f].op,
+                           lod_forms[f].lod_val),
+            layouts, 1);
+         CHECK(s->lod_bias_emulating == (!immediate_level || (cube && shadow)));
+         destroy_shader(dev, s);
+      }
    }
+
+   /* Unbiased immutable comparison sampler: on AGX3B, cube/cube-array shadow
+    * with a constant nonzero level or constant bias still loads the zero bias
+    * so the operand stays in a register; implicit level and level 0 fold. */
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+   info.mipLodBias = 0.0f;
+   info.compareEnable = VK_TRUE;
+   info.compareOp = VK_COMPARE_OP_LESS;
+   VkSampler unbiased_compare;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL,
+                          &unbiased_compare) == VK_SUCCESS);
+   for (unsigned array = 0; array < 2; ++array) {
+      for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         VK_FROM_HANDLE(hk_sampler, sampler, unbiased_compare);
+         layout->binding[0].immutable_samplers = &sampler;
+         struct hk_api_shader *s = compile_fragment(
+            dev,
+            build_shape_fs(GLSL_SAMPLER_DIM_CUBE, array, true, lod_forms[f].op,
+                           lod_forms[f].lod_val),
+            layouts, 1);
+         CHECK(s->lod_bias_emulating ==
+               (immediate_level && lod_forms[f].needs_reg_on_cube_shadow));
+         destroy_shader(dev, s);
+      }
+   }
+   hk_DestroySampler(hk_device_to_handle(dev), unbiased_compare, NULL);
 
    for (unsigned i = 0; i < ARRAY_SIZE(samplers); ++i) {
       destroy_shader(dev, fixed[0][i]);

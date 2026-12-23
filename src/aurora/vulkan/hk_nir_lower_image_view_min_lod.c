@@ -600,16 +600,33 @@ known_lod_bias(const nir_tex_instr *tex,
    const bool noop =
       known.nearest_mip_adjustment_only && hk_tex_level_is_zero(tex);
    *bias = noop ? 0.0f : known.bias;
-   if (*bias == 0.0f)
+   const bool cube_shadow =
+      tex->is_shadow && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   if (*bias == 0.0f) {
+      /* On AGX3B, g17p_sample_shape() rejects an immediate level or bias on a
+       * cube comparison; a loaded zero bias keeps it in a register instead of
+       * leaving the application's constant as an immediate. Keep folding
+       * implicit level, explicit level 0, and per-lane level or bias. */
+      if (lookup->immediate_level && cube_shadow) {
+         if (tex->op == nir_texop_txl && !hk_tex_level_is_zero(tex)) {
+            const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+            if (lod >= 0 && nir_src_is_const(tex->src[lod].src))
+               return false;
+         } else if (tex->op == nir_texop_txb) {
+            const int b = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            if (b >= 0 && nir_src_is_const(tex->src[b].src))
+               return false;
+         }
+      }
       return true;
+   }
 
    /* AGX2 reads the level from a uniform, which the preamble fills from the
     * descriptor, while a constant would take a register. AGX3B has an
     * immediate, but g17p_sample_shape() takes a cube comparison's level or bias
     * only in a register and otherwise refuses the whole shader. Load the bias
     * in both cases. */
-   return lookup->immediate_level &&
-          !(tex->is_shadow && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
+   return lookup->immediate_level && !cube_shadow;
 }
 
 static bool
