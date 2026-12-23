@@ -979,6 +979,8 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    }
    gfx->root = sim_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
+   /* hk_refresh_pre_gfx_cs() gets the stream from here again. */
+   cmd->current_cs.pre_gfx = &sim->cs;
    draw = gfx->conservative_gs
              ? hk_launch_gs_conservative(cmd, &sim->cs, draw)
              : hk_launch_gs_prerast(cmd, &sim->cs, draw, false);
@@ -1819,7 +1821,8 @@ test_full_interface(void)
             CHECK(prim < 2);
             for (unsigned v = 0; v < 3; ++v) {
                const struct sim_vertex *out = &r->tri[t][v];
-               const struct sim_vertex *in = &verts[3 * prim + (conservative ? 0 : v)];
+               const struct sim_vertex *in =
+                  &verts[3 * prim + (conservative ? 0 : v)];
                CHECK(!memcmp(out->more, in->more, sizeof(in->more)));
                CHECK(!read || out->prim == (cases[i].patch ? in->prim : prim));
                CHECK(!view || out->layer == in->layer);
