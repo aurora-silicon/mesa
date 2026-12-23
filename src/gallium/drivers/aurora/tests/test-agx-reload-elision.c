@@ -1437,6 +1437,24 @@ check_draw_elision(void)
       CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
       pctx->flush(pctx, NULL, 0);
 
+      /* The same, but the clear isn't stored. The batch then asks for empty
+       * tiles only if the hardware splits the render. */
+      const uint64_t features = dev->params.features;
+      dev->params.features |= DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
+      pctx->set_framebuffer_state(pctx, &fb256_z);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->invalidate_resource(pctx, zs256);
+      reset_captured_renders();
+      pctx->flush(pctx, NULL, 0);
+      CHECK(captured_render_count == 1);
+      CHECK(captured_renders[0].flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES);
+      CHECK(!(captured_renders[0].flags &
+              DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES));
+      dev->params.features = features;
+
       /* A depth plane without any clear: if the tiler heap runs out, tiles
        * outside the box can be stored too, so the submitted background program
        * MUST load the colour like the partial one does. Without a depth plane
@@ -1581,13 +1599,35 @@ check_draw_elision(void)
          CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
          pctx->bind_depth_stencil_alpha_state(pctx, uses[use]);
          pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
          reset_captured_renders();
          pctx->flush(pctx, NULL, 0);
          CHECK(captured_render_count == 1);
+         /* The submitted batch still has its masks. HAL300 can only be checked
+          * like this. */
+         CHECK(((b->load & PIPE_CLEAR_COLOR0) != 0) == (use != 0));
          CHECK((captured_renders[0].depth.base != 0) == (use == 1));
          CHECK((captured_renders[0].stencil.base != 0) == (use == 2));
          if (!agx_chip_hal300_path(dev->chip))
             CHECK(bg_like_partial(&captured_renders[0]) == (use != 0));
+      }
+
+      /* The tests can be on without an image. Nothing is attached then, so the
+       * load stays skipped. */
+      pctx->set_framebuffer_state(pctx, &fb256);
+      for (unsigned use = 1; use < ARRAY_SIZE(uses); ++use) {
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         pctx->bind_depth_stencil_alpha_state(pctx, uses[use]);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->elided_load_mask & PIPE_CLEAR_COLOR0) != 0);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK(captured_renders[0].depth.base == 0);
+         CHECK(captured_renders[0].stencil.base == 0);
+         CHECK((b->load & PIPE_CLEAR_COLOR0) == 0);
       }
       pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
 
