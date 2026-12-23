@@ -3986,6 +3986,9 @@ struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
    uint64_t geometry_va;
    bool can_overlap;
+   /* The shader writes images. No flush recorded before the batch is emitted
+    * covers those writes. */
+   bool writes_images;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;

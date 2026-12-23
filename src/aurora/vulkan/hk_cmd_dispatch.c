@@ -2623,6 +2623,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   bool writes_images = false;
    for (unsigned k = 0; k < count; ++k) {
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -2647,6 +2648,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          assert(site->cs == cs && !site->record);
          site->record = sink.data;
       }
+      writes_images |= entries[k].writes_images;
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       if (!elide_barrier)
          cs->weak_barrier_end = cs->current;
@@ -2655,6 +2657,12 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
+   /* hk_agx3_prepare_cdm_launch() set this when it queued the launch, but a
+    * strong flush recorded since then cleared it: the G15 one above, or one
+    * that a later launch of the batch needed. Both precede the launch in the
+    * stream, so its image writes still need a flush. */
+   if (writes_images && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
 }
 
 bool
@@ -5433,6 +5441,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
+   const bool writes_images =
+      internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s);
    if (!cmd->m5_rt_capture) {
       const bool indirect_needs_flush =
          indirect &&
@@ -5446,8 +5456,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cmd, cs,
          indirect_needs_flush || xfer_needs_flush || internal_graphics ||
             hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
-         internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s),
-         one_address);
+         writes_images, one_address);
    }
 
    if (batch_indirect) {
@@ -5470,6 +5479,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
       struct hk_g17p_pending_indirect *entry =
          hk_g17p_queue_indirect(cs, &program.launch, geometry_va, can_overlap);
+      entry->writes_images = writes_images;
       if (unlikely(late_lazy)) {
          const struct hk_lazy_twin_site site = hk_g17p_indirect_lazy_twin_site(
             cmd, cs, NULL, root_ptr, texture_pointers, local_size, rq_range);

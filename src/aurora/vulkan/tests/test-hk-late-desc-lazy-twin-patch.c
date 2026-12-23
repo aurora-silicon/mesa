@@ -34,7 +34,8 @@
  *     block that was uploaded for it, whether it was recorded by a direct or an
  *     indirect dispatch or as a trace-rays template.
  *  9. Indirect dispatches of such a compute shader batch like any others on
- *     native AGX3, and the launches of a batch are patched one by one. This
+ *     native AGX3, and the launches of a batch are patched one by one. The
+ *     images they write are flushed before a later dispatch reads them. This
  *     is a test of its own, hk_batch_indirect_late_lazy, which runs this
  *     program with the argument "batched_indirect".
  */
@@ -283,33 +284,49 @@ __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* A layout with one binding for each of `types`. */
+static struct hk_descriptor_set_layout *
+create_late_layout_bindings(struct hk_physical_device *pdev,
+                            const VkDescriptorType *types, uint32_t count,
+                            VkDescriptorSetLayoutCreateFlags set_flags,
+                            VkDescriptorBindingFlags binding_flags)
+{
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + count * sizeof(layout->binding[0]));
+   CHECK(layout);
+   vk_object_base_init(NULL, &layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   layout->vk.flags = set_flags;
+   layout->descriptor_generation = agx_chip_descriptor_generation(pdev->dev.chip);
+   layout->binding_count = count;
+   layout->has_update_after_bind = binding_flags != 0;
+   uint32_t size = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      uint32_t stride = 0, alignment = 0;
+      hk_descriptor_stride_align_for_type(pdev, types[i], NULL, &stride,
+                                          &alignment);
+      CHECK(stride > 0 && alignment > 0);
+      const uint32_t offset = ALIGN_POT(size, alignment);
+      layout->binding[i] = (struct hk_descriptor_set_binding_layout){
+         .type = types[i],
+         .flags = binding_flags,
+         .array_size = 1,
+         .offset = offset,
+         .stride = stride,
+      };
+      size = offset + stride;
+   }
+   layout->non_variable_descriptor_buffer_size = size;
+   layout->max_buffer_size = size;
+   return layout;
+}
+
 static struct hk_descriptor_set_layout *
 create_late_layout(struct hk_physical_device *pdev, VkDescriptorType type,
                    VkDescriptorSetLayoutCreateFlags set_flags,
                    VkDescriptorBindingFlags binding_flags)
 {
-   struct hk_descriptor_set_layout *layout =
-      calloc(1, sizeof(*layout) + sizeof(layout->binding[0]));
-   CHECK(layout);
-   vk_object_base_init(NULL, &layout->vk.base,
-                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
-   uint32_t stride = 0, alignment = 0;
-   hk_descriptor_stride_align_for_type(pdev, type, NULL, &stride, &alignment);
-   CHECK(stride > 0);
-   layout->vk.flags = set_flags;
-   layout->descriptor_generation = agx_chip_descriptor_generation(pdev->dev.chip);
-   layout->binding_count = 1;
-   layout->non_variable_descriptor_buffer_size = stride;
-   layout->max_buffer_size = stride;
-   layout->has_update_after_bind = binding_flags != 0;
-   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
-      .type = type,
-      .flags = binding_flags,
-      .array_size = 1,
-      .offset = 0,
-      .stride = stride,
-   };
-   return layout;
+   return create_late_layout_bindings(pdev, &type, 1, set_flags, binding_flags);
 }
 
 static struct hk_descriptor_set_layout *
@@ -4490,6 +4507,34 @@ build_plain_compute_shader(void)
    return b.shader;
 }
 
+/* Sample the texture at binding 0 and write the storage image at binding 1. */
+static nir_shader *
+build_sampled_2d_image_write_compute_shader(void)
+{
+   nir_shader *nir = build_sampled_2d_compute_shader();
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+
+   nir_variable *img = nir_variable_create(
+      nir, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT), "img");
+   img->data.descriptor_set = 0;
+   img->data.binding = 1;
+   img->data.image.format = PIPE_FORMAT_R32_UINT;
+   img->data.access = ACCESS_NON_READABLE;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *texel = nir_vec4(&b, tid, zero, zero, zero);
+   nir_image_deref_store(&b, &nir_build_deref_var(&b, img)->def, texel,
+                         nir_undef(&b, 1, 32), texel, zero,
+                         .image_dim = GLSL_SAMPLER_DIM_2D,
+                         .format = PIPE_FORMAT_R32_UINT,
+                         .access = ACCESS_NON_READABLE,
+                         .src_type = nir_type_uint32);
+   return nir;
+}
+
 static struct patch_fixture *
 batch_fixture_create(enum agx_chip chip)
 {
@@ -4508,6 +4553,18 @@ batch_fixture_destroy(struct patch_fixture *f)
                          &f->dev.vk.alloc);
    fixture_finish(f);
    free(f);
+}
+
+/* Bind a descriptor buffer as set 0. */
+static void
+bind_late_set(struct patch_fixture *f, bool embedded_samplers)
+{
+   struct hk_descriptor_state *desc = &f->cmd.state.cs.descriptors;
+   desc->root.sets[0] = UINT64_C(0x75000000);
+   desc->set_sizes[0] = 4096;
+   desc->buffer_active = BITFIELD_BIT(0);
+   desc->embedded_samplers_mask = embedded_samplers ? BITFIELD_BIT(0) : 0;
+   hk_root_mark_dirty(desc);
 }
 
 /* Compile and bind a shader with late-bound descriptors that `source` alone
@@ -4545,13 +4602,8 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
    CHECK(api->minmax_source || source != LAZY_MINMAX);
    CHECK(!emulates(api, source));
 
-   struct hk_descriptor_state *desc = &f->cmd.state.cs.descriptors;
    f->cmd.state.cs.shader = api;
-   desc->root.sets[0] = UINT64_C(0x75000000);
-   desc->set_sizes[0] = 4096;
-   desc->buffer_active = BITFIELD_BIT(0);
-   desc->embedded_samplers_mask = source == LAZY_MINMAX ? 0 : BITFIELD_BIT(0);
-   hk_root_mark_dirty(desc);
+   bind_late_set(f, source != LAZY_MINMAX);
    *layout_out = layout;
    return api;
 }
@@ -5220,6 +5272,137 @@ test_batched_indirect_failed_recording(enum agx_chip chip)
 }
 
 static void
+record_direct(struct patch_fixture *f, unsigned i)
+{
+   push_for_launch(f, i);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+}
+
+static void
+record_compute_barrier(struct patch_fixture *f)
+{
+   const VkMemoryBarrier2 memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &memory,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+}
+
+/* Launch A waits in a batch while launch B, which joins it, records a strong
+ * flush that an earlier barrier deferred. That flush precedes A in the stream.
+ * If A writes an image, the barrier before dispatch C, which samples it, still
+ * has to record a strong flush. If A writes only buffers, the barrier keeps
+ * the weak ordering record. Returns whether the barrier did as expected. */
+static bool
+test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
+{
+   struct patch_fixture *f = batch_fixture_create(chip);
+   static const VkDescriptorType image_types[] = {
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   };
+   struct hk_descriptor_set_layout *image_layout = create_late_layout_bindings(
+      &f->pdev, image_types, ARRAY_SIZE(image_types),
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct hk_descriptor_set_layout *texel_layout = create_late_layout(
+      &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *image_layouts[1] = {&image_layout->vk};
+   struct vk_descriptor_set_layout *texel_layouts[1] = {&texel_layout->vk};
+
+   struct hk_api_shader *plain = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_plain_compute_shader(), 0, NULL);
+   struct hk_api_shader *image_write = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_image_write_compute_shader(), 1, image_layouts);
+   struct hk_api_shader *texel_read =
+      compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                    build_texel_buffer_compute_shader(), 1, texel_layouts);
+   struct hk_api_shader *image_read =
+      compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                    build_sampled_2d_compute_shader(), 1, image_layouts);
+   CHECK(image_write->late_desc_lazy_twin);
+   CHECK(hk_only_variant(image_write)->info.writes_images);
+   CHECK(!hk_only_variant(plain)->info.writes_images);
+   CHECK(!hk_only_variant(texel_read)->info.writes_images);
+   CHECK(hk_only_variant(texel_read)->info.reads_texel_buffers);
+   CHECK(!hk_only_variant(image_read)->info.writes_images);
+
+   /* No memory has a second address, and no buffer aliases an image. A shader
+    * that samples or writes images then takes no flush of its own: where a
+    * later import patches the stream (hk_CreateDevice()), always, and
+    * elsewhere on a device without update-after-bind. */
+   f->dev.host_alias.dynamic = hk_va_tagged_caches(chip);
+   if (!f->dev.host_alias.dynamic) {
+      f->dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind =
+         false;
+   }
+   f->cmd.current_cs.gfx = NULL;
+   bind_late_set(f, true);
+
+   f->cmd.state.cs.shader = plain;
+   record_direct(f, 0);
+   record_compute_barrier(f);
+   CHECK(f->cs.pending_ssbo_image_flush);
+
+   /* A */
+   f->cmd.state.cs.shader = writes_image ? image_write : plain;
+   record_indirect(f, 1);
+   check_batched(chip, &f->cs, 1, "with a flush deferred");
+   CHECK(f->cs.pending_ssbo_image_flush);
+   CHECK(f->cmd.state.cs.cdm_stream_has_images == writes_image);
+
+   /* B */
+   f->cmd.state.cs.shader = texel_read;
+   record_indirect(f, 2);
+   check_batched(chip, &f->cs, 2, "behind the deferred flush");
+   CHECK(!f->cs.pending_ssbo_image_flush);
+
+   record_compute_barrier(f);
+   check_batched(chip, &f->cs, 0, "after the barrier");
+
+   /* C */
+   f->cmd.state.cs.shader = image_read;
+   record_direct(f, 3);
+   CHECK(f->cmd.current_cs.cs == &f->cs);
+
+   /* The earlier dispatch, the helpers of A and B, A and B, and C. */
+   const struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
+   check_kinds(&r, "DBDBDBIIBDB");
+   uint8_t strong[AGX3_CDM_BARRIER_SIZE];
+   CHECK(hk_cdm_pack_visibility_flush(&f->dev, false, strong));
+   CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
+   CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
+   const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
+   if (flushed != writes_image) {
+      fprintf(stderr,
+              "FAIL: chip %u: %s flush between a batched launch that writes "
+              "%s and the dispatch behind the barrier\n",
+              chip, flushed ? "a needless" : "no",
+              writes_image ? "an image" : "buffers");
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &image_read->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &texel_read->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &image_write->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &plain->vk, &f->dev.vk.alloc);
+   free(texel_layout);
+   free(image_layout);
+   batch_fixture_destroy(f);
+   return flushed == writes_image;
+}
+
+static void
 test_batched_indirect(void)
 {
    /* One chip for each command stream and GPR file of the native path. */
@@ -5243,6 +5426,14 @@ test_batched_indirect(void)
       test_batched_indirect_failed_recording(chip);
       fprintf(stderr, "chip %u batched indirect lazy twins OK\n", chip);
    }
+
+   /* Report every chip before failing. */
+   bool image_writes_ok = true;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      image_writes_ok &= test_batched_indirect_image_write(chips[c], false);
+      image_writes_ok &= test_batched_indirect_image_write(chips[c], true);
+   }
+   CHECK(image_writes_ok);
 }
 
 int
