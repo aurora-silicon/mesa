@@ -3857,10 +3857,14 @@ struct hk_stamp_redirect {
    uint32_t count;
    uint64_t offset_B;
    uint64_t stride_B;
+   /* The copy polls until its queries are available
+    * (VK_QUERY_RESULT_WAIT_BIT). */
+   bool wait;
 };
 
-/* Largest copy that gets a table: profilers resolve a few queries at once. */
-#define HK_STAMP_REDIRECT_MAX_QUERIES 64u
+/* Largest copy that gets a table. D3D12 titles resolve a frame's whole range
+ * of a query heap with one copy; 8 KiB of table covers a heap of 1024. */
+#define HK_STAMP_REDIRECT_MAX_QUERIES 1024u
 
 /* The table entry of the query at (handle, offset_B), or NULL. */
 static inline uint64_t *
@@ -6825,7 +6829,10 @@ hk_uses_blend_constant(const struct vk_color_blend_state *cb)
 
 /* Upper bound on rasterized output primitives emitted per input primitive by a
  * geometry shader, or UINT64_MAX if unbounded (multistream or unknown mode).
- * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices. */
+ * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices.
+ *
+ * A dynamic topology also counts the restart index behind the last strip,
+ * which makes no primitive. Long lists keep the larger bound. */
 static inline uint64_t
 hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
 {
@@ -6833,17 +6840,21 @@ hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
       return UINT64_MAX;
 
    const uint64_t idx = gsi->max_indices;
+   const uint64_t last_restart = gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
+                                 idx < ARRAY_SIZE(gsi->topology);
+   /* One long strip makes the most primitives. */
+   const uint64_t strip = idx - MIN2(idx, last_restart);
    switch (gsi->mode) {
    case MESA_PRIM_POINTS:
       return idx;
    case MESA_PRIM_LINES:
       return idx / 2;
    case MESA_PRIM_LINE_STRIP:
-      return idx >= 1 ? idx - 1 : 0;
+      return strip >= 1 ? strip - 1 : 0;
    case MESA_PRIM_TRIANGLES:
       return idx / 3;
    case MESA_PRIM_TRIANGLE_STRIP:
-      return idx >= 2 ? idx - 2 : 0;
+      return strip >= 2 ? strip - 2 : 0;
    default:
       return UINT64_MAX;
    }
@@ -8174,6 +8185,52 @@ struct hk_query_access_range {
    uint64_t start_B;
    uint64_t end_B;
 };
+
+/* The number of ranges that touch one 64-bit query word. */
+static inline unsigned
+hk_query_ranges_on_word(const struct util_dynarray *ranges, uint32_t handle,
+                        uint64_t offset_B)
+{
+   unsigned count = 0;
+   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
+      count += r->handle == handle &&
+               r->start_B < offset_B + sizeof(uint64_t) && r->end_B > offset_B;
+   }
+   return count;
+}
+
+/* What the launches of a stream do with one 64-bit query word. */
+enum hk_query_word_use {
+   HK_QUERY_WORD_UNUSED,
+   /* Only copies that read it through a table (struct hk_stamp_redirect). */
+   HK_QUERY_WORD_COPIED,
+   /* Anything else, or unknown. */
+   HK_QUERY_WORD_OTHER,
+};
+
+/* Streams are joined when they are recorded, so next to such a copy there may
+ * be launches that use other queries, like copies of occlusion queries and the
+ * stores of their availability. They do not matter here. Every copy records
+ * one range, and a descriptor if it has a table: with as many descriptors as
+ * ranges on the word, nothing else uses it. */
+static inline enum hk_query_word_use
+hk_cs_query_word_use(const struct hk_cs *cs, uint32_t handle, uint64_t offset_B)
+{
+   if (cs->query_access_untracked || cs->imm_write_query_untracked ||
+       hk_query_ranges_on_word(&cs->imm_write_query_ranges, handle, offset_B))
+      return HK_QUERY_WORD_OTHER;
+
+   const unsigned uses =
+      hk_query_ranges_on_word(&cs->query_access_ranges, handle, offset_B);
+   if (!uses)
+      return HK_QUERY_WORD_UNUSED;
+
+   unsigned copies = 0;
+   util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r)
+      copies += hk_stamp_redirect_entry(r, handle, offset_B) != NULL;
+   return cs->type == HK_CS_CDM && copies == uses ? HK_QUERY_WORD_COPIED
+                                                  : HK_QUERY_WORD_OTHER;
+}
 
 /* Record a bound query-pool byte range in ranges. Handle 0 (no kernel
  * timestamp binding) and empty ranges have nothing the kernel publishes and

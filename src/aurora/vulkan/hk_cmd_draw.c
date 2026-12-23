@@ -2550,6 +2550,16 @@ hk_m5_has_color(const struct agx_tilebuffer_layout *tib)
 }
 
 static bool
+hk_m5_has_resident_color(const struct agx_tilebuffer_layout *tib)
+{
+   for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE && !tib->spilled[rt])
+         return true;
+   }
+   return false;
+}
+
+static bool
 hk_m5_empty_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
 {
    if (hk_m5_has_color(tib) || agx_tilebuffer_spills(tib))
@@ -2567,18 +2577,21 @@ hk_m5_empty_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
 }
 
 /* Colour tile allocations an image-operation-free tile program can carry:
- * the same SpecLM imageblock geometry every M5 colour program encodes. */
+ * the same SpecLM imageblock geometry every M5 colour program encodes.
+ * Layered and spilled passes keep valid imageblock geometry here; the empty
+ * STOP program touches no image and hk_m5_tile_program() enforces the
+ * per-chip sample-size limits. */
 static bool
 hk_m5_color_imageblock_supported(const struct agx_tilebuffer_layout *tib)
 {
-   if (!hk_m5_has_color(tib) || tib->layered || agx_tilebuffer_spills(tib) ||
+   if (!hk_m5_has_color(tib) ||
        !tib->sample_size_B || (tib->sample_size_B & 7) ||
        tib->sample_size_B > 248)
       return false;
-   return (tib->nr_samples == 1 && tib->tile_size == 32 * 32) ||
-          (tib->nr_samples == 2 && tib->tile_size == 32 * 32) ||
-          (tib->nr_samples == 4 && tib->tile_size == 32 * 16) ||
-          (tib->nr_samples == 8 && tib->tile_size == 16 * 16);
+   return (tib->nr_samples == 1 || tib->nr_samples == 2 ||
+           tib->nr_samples == 4 || tib->nr_samples == 8) &&
+          (tib->tile_size == 32 * 32 || tib->tile_size == 32 * 16 ||
+           tib->tile_size == 16 * 16);
 }
 
 static bool
@@ -3187,22 +3200,26 @@ hk_build_m5_empty_bg_eot(struct hk_cmd_buffer *cmd,
     * its launch's imageblock is the colour allocation, as G17P's empty
     * (no-resource) tile program carries key->tib. */
    const bool color = hk_m5_has_color(&key->tib);
-   /* The STOP program performs no image operation; a layered pass differs
-    * only in its imageblock and in render-command layer state. */
-   if (color ? !store || !hk_m5_color_imageblock_supported(&key->tib)
+   const bool resident_color = hk_m5_has_resident_color(&key->tib);
+   /* The STOP program performs no image operation; a layered or spilled pass
+    * differs only in its imageblock and in render-command state. */
+   if (color ? ((!store && resident_color) ||
+                !hk_m5_color_imageblock_supported(&key->tib))
              : !hk_m5_empty_tile_layout_supported(&render->tilebuffer))
       goto unsupported;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       if (key->op[rt] != AGX_BG_EOT_NONE)
          goto unsupported;
    }
-   /* This program has no image operations. Reuse the same STOP shader for
-    * every sample count; its launch still carries the real tile allocation. */
-   struct agx_bg_eot_key shader_key = *key;
-   shader_key.tib.nr_samples = 1;
-   shader_key.tib.sample_size_B = 0;
-   shader_key.tib.tile_size = 32 * 32;
-   shader_key.tib.layered = false;
+   /* This program has no image operations. Reuse the single canonical STOP
+    * shader across every sample count, layer count, and spill layout; its
+    * launch still carries the real tile allocation. */
+   struct agx_bg_eot_key shader_key = {
+      .tib = {
+         .nr_samples = 1,
+         .tile_size = 32 * 32,
+      },
+   };
    struct agx_bg_eot_shader *shader =
       hk_get_bg_eot_shader(cmd, &shader_key);
    if (!shader || shader->info.binary_size != 4 ||
@@ -3262,7 +3279,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (in_device)
       *in_device = false;
-   if (!hk_m5_has_color(&key->tib))
+   if (!hk_m5_has_resident_color(&key->tib))
       return hk_build_m5_empty_bg_eot(cmd, key, store, dc, in_device);
    if (store) {
       bool stores = false;
@@ -3976,10 +3993,22 @@ hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
 /* An attachment whose layout the pass itself changes, with no image barrier. */
 static inline void
 hk_note_initial_transition(struct hk_cmd_buffer *cmd,
-                           const struct hk_attachment *att)
+                           const struct hk_attachment *att,
+                           uint32_t pass_layers)
 {
-   if (att->initial_transition && att->iview)
-      hk_sync_pass_transition(cmd, att->iview->vk.image);
+   if (!att->initial_transition || !att->iview)
+      return;
+
+   hk_sync_pass_transition(cmd, att->iview->vk.image);
+
+   if (att->iview->vk.image) {
+      struct hk_image *img =
+         container_of(att->iview->vk.image, struct hk_image, vk);
+      const uint32_t layers = MIN2(pass_layers, att->iview->vk.layer_count);
+      hk_g17p_storage_cmd_note_initial_transition(
+         cmd, img, att->iview->vk.base_mip_level,
+         att->iview->vk.base_array_layer, layers, att->layout);
+   }
 }
 
 static inline void
@@ -4232,6 +4261,96 @@ hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
           hk_render_has_active_depth(render);
 }
 
+/* The input attachments that a shader reads, by their index in the
+ * input-attachment map; 0 if not known. That map has one index per attachment
+ * (mapped: all of them). A render pass can list an attachment twice, then it is
+ * the last one. */
+static uint8_t
+hk_input_attachment_reads(const struct hk_cmd_buffer *cmd, uint8_t read_mask,
+                          uint8_t mapped)
+{
+   if (!cmd->vk.render_pass || cmd->in_meta)
+      return hk_input_attachment_known_reads(read_mask, mapped);
+
+   const struct vk_subpass *subpass =
+      &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+   uint8_t reads = 0;
+   u_foreach_bit(i, read_mask) {
+      if (i >= subpass->input_count)
+         return 0;
+      uint32_t last = i;
+      for (uint32_t j = i + 1; j < subpass->input_count; ++j) {
+         if (subpass->input_attachments[j].attachment ==
+             subpass->input_attachments[i].attachment)
+            last = j;
+      }
+      if (last >= 8 * sizeof(reads))
+         return 0;
+      reads |= BITFIELD_BIT(last);
+   }
+   return reads;
+}
+
+/* The aspects of the attachments that the pass cleared at its start and that a
+ * draw may read as input attachments. Load operations come before every access
+ * of the pass, so the application needs no barrier before such a read, and none
+ * tells the driver to store the clear.
+ *
+ * read_mask: the input attachment indices that the shader reads, 0 if not
+ * known. */
+static VkImageAspectFlags
+hk_input_reads_clears(const struct hk_cmd_buffer *cmd, uint8_t read_mask)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_input_attachment_location_state *ial =
+      &cmd->vk.dynamic_graphics_state.ial;
+   const struct {
+      const struct hk_attachment *att;
+      uint8_t index;
+      VkImageAspectFlags aspect;
+   } zs[] = {
+      {&render->depth_att, ial->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT},
+      {&render->stencil_att, ial->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT},
+   };
+
+   uint8_t mapped = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].iview && ial->color_map[i] < 8)
+         mapped |= BITFIELD_BIT(ial->color_map[i]);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
+      if (zs[i].att->iview && zs[i].index < 8)
+         mapped |= BITFIELD_BIT(zs[i].index);
+   }
+   const uint8_t reads = hk_input_attachment_reads(cmd, read_mask, mapped);
+
+   VkImageAspectFlags aspects = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          render->color_att[i].iview &&
+          hk_input_attachment_may_read(
+             ial->color_map[i] != MESA_VK_ATTACHMENT_UNUSED, ial->color_map[i],
+             reads))
+         aspects |= VK_IMAGE_ASPECT_COLOR_BIT;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
+      if (zs[i].att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          zs[i].att->iview &&
+          hk_input_attachment_may_read(zs[i].index != MESA_VK_ATTACHMENT_UNUSED,
+                                       zs[i].index, reads))
+         aspects |= zs[i].aspect;
+   }
+   return aspects;
+}
+
+static VkImageAspectFlags
+hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
+{
+   return fs->info.fs.has_input_attachments
+             ? hk_input_reads_clears(cmd, fs->local_read.ia_mask)
+             : 0;
+}
+
 static inline void
 hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
 {
@@ -4268,6 +4387,13 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
        dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS);
    if (stencil_reads || stencil_writes)
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   /* A draw that reads the clear as an input attachment gets it from memory. So
+    * the first stream has to store it, whatever splits the pass. */
+   struct hk_api_shader *fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely(fs && fs->variants[0].info.fs.has_input_attachments))
+      render->g17p_zls_touched |=
+         hk_fs_reads_clears(cmd, &fs->variants[0]) & ~VK_IMAGE_ASPECT_COLOR_BIT;
 
    if (depth_writes)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -4483,17 +4609,17 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool direct_resolve =
       !hal300 && (render->g17p_direct_color_resolve || render->agx2_resolve_mask);
-   /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
-    * an empty end-of-tile program only for single-layer, non-spilling colour
-    * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
+   /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G)
+    * requires a supported colour imageblock for its empty end-of-tile program
+    * (hk_build_m5_empty_bg_eot()), multisampled ones included. */
    HK_COVER_REJECT_IF(!(agx_chip_agx3_path(dev->dev.chip) ||
                         agx_chip_is_agx2(dev->dev.chip)), "chip");
    HK_COVER_REJECT_IF(cs != render->zls_first_cs, "stream");
    HK_COVER_REJECT_IF(cmd->in_meta, "meta");
    HK_COVER_REJECT_IF(render->color_read, "color_read");
    HK_COVER_REJECT_IF(render->view_mask || render->layer_count > 1, "layers");
-   HK_COVER_REJECT_IF(hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
-                             : agx_tilebuffer_spills(&render->tilebuffer),
+   HK_COVER_REJECT_IF(agx_tilebuffer_spills(&render->tilebuffer) ||
+                      (hal300 && !hk_m5_color_imageblock_supported(&render->tilebuffer)),
                       "tilebuffer");
    HK_COVER_REJECT_IF(render->flags & (VK_RENDERING_SUSPENDING_BIT |
                                        VK_RENDERING_RESUMING_BIT), "resume");
@@ -6938,6 +7064,15 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    render->active_depth = subset.active_depth;
    render->active_stencil = subset.active_stencil;
 
+   if (!color_added) {
+      u_foreach_bit(i, subset.active_color_mask)
+         render->color_att[i].layout = info->pColorAttachments[i].imageLayout;
+   }
+   if (subset.active_depth && info->pDepthAttachment)
+      render->depth_att.layout = info->pDepthAttachment->imageLayout;
+   if (subset.active_stencil && info->pStencilAttachment)
+      render->stencil_att.layout = info->pStencilAttachment->imageLayout;
+
    if (color_added) {
       render->color_att_count = info->colorAttachmentCount;
       render->g17p_direct_color_resolve = false;
@@ -7326,6 +7461,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
                                   att->layout, render->area,
                                   MAX2(pass_layers, 1), preserve_layers, false);
+         hk_note_initial_transition(cmd, att, pass_layers);
       }
    }
    if (render->g17p_direct_color_resolve) {
@@ -8749,9 +8885,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
    for (unsigned i = 0; i < render->color_att_count; ++i)
-      hk_note_initial_transition(cmd, &render->color_att[i]);
-   hk_note_initial_transition(cmd, depth);
-   hk_note_initial_transition(cmd, stencil);
+      hk_note_initial_transition(cmd, &render->color_att[i], layer_count);
+   hk_note_initial_transition(cmd, depth, layer_count);
+   hk_note_initial_transition(cmd, stencil, layer_count);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
@@ -11274,6 +11410,37 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Tell hk_nir_passthrough_gs_conservative() how large half a pixel is. That
+ * depends on the viewport, which a stage before it that writes gl_ViewportIndex
+ * selects. `outputs` are those of that stage. Drawing to a viewport that is not
+ * set is undefined, so its size does not matter. */
+static bool
+hk_set_conservative_half_px(struct hk_cmd_buffer *cmd, uint64_t outputs,
+                            struct poly_geometry_params *params)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   float half[HK_MAX_VIEWPORTS][2] = {0};
+   for (unsigned i = 0; i < MIN2(dyn->vp.viewport_count, HK_MAX_VIEWPORTS);
+        ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      half[i][0] = hk_conservative_ndc_half_px(vp->width);
+      half[i][1] = hk_conservative_ndc_half_px(vp->height);
+   }
+
+   params->conservative_ndc_half_x = half[0][0];
+   params->conservative_ndc_half_y = half[0][1];
+   if (!(outputs & VARYING_BIT_VIEWPORT))
+      return true;
+
+   params->conservative_ndc_half = hk_pool_upload(cmd, half, sizeof(half), 8);
+   if (!params->conservative_ndc_half) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   return true;
+}
+
 static uint64_t
 hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -11297,17 +11464,11 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    poly_geometry_params_init(&params, mode, wg_size);
 
    params.flat_outputs = fs->info.fs.interp.flat;
-   {
-      const struct vk_dynamic_graphics_state *dyn =
-         &cmd->vk.dynamic_graphics_state;
-      if (dyn->rs.conservative_mode ==
-             VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
-          dyn->vp.viewport_count > 0) {
-         const VkViewport *vp = &dyn->vp.viewports[0];
-         params.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-         params.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-      }
-   }
+   if (cmd->vk.dynamic_graphics_state.rs.conservative_mode ==
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+       !hk_set_conservative_half_px(
+          cmd, hk_bound_sw_vs_before_gs(gfx)->b.info.outputs, &params))
+      return 0;
 
    if (gfx->xfb_enabled) {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
@@ -12145,8 +12306,6 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *cons_count = hk_count_gs_variant(cons_gs);
    struct poly_gs_info *cons_gsi = &cons_count->info.gs;
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    const uint32_t wg_size[3] = {64, 1, 1};
    const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
 
@@ -12179,11 +12338,8 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, mode2, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return (struct agx_draw){0};
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
@@ -12382,15 +12538,17 @@ hk_launch_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 /*
- * On G17P, TES ray queries read back zero both from the post-tessellation
- * vertex program (an indexed indirect draw) and from Poly's TES-before-GS
- * kernel (an indirect dispatch), even with a null acceleration structure.
- * Queries issued from direct draws and dispatches (VS, TCS, GS, compute)
- * work, and no other launch property distinguishes the TES. Give the TES
- * kernel a direct grid: the tessellator decides the invocation count on the
- * GPU, but every patch emits at most HK_TES_MAX_PATCH_INDICES of them, and
- * the kernel skips invocations past the count it is given. Indirect API
- * draws keep the indirect grid.
+ * The size of a direct grid for Poly's TES-before-GS kernel if the TES has
+ * native ray queries, or 0 for the indirect grid. The tessellator decides the
+ * invocation count on the GPU, but every patch emits at most
+ * HK_TES_MAX_PATCH_INDICES of them, and the kernel skips invocations past the
+ * count it is given. Indirect API draws, primitive restart, and draws with too
+ * many patches keep the indirect grid.
+ *
+ * The direct grid came in because TES ray queries read back zero on the
+ * indirect one on G17P. On an A18 Pro, indirect API draws now get the right
+ * results on it (mesa#3984). Whether other draws still need the direct grid
+ * has not been tested.
  */
 #define HK_TES_MAX_PATCH_INDICES (4u * 64u * 64u * 3u)
 #define HK_TES_DIRECT_QUERY_MAX_THREADS (1u << 24)
@@ -12958,6 +13116,34 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
              stencil_written,
              ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
              main->local_read.ia_mask);
+}
+
+/* Whether a draw may read, as an input attachment, what the pass cleared at its
+ * start and what no stream has stored yet. Every split stores the attachments,
+ * and the next stream loads them. */
+static bool
+hk_fs_reads_tile_clear(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                       const struct hk_shader *fs)
+{
+   return cs && cs->g17p_pass_begins && hk_fs_reads_clears(cmd, fs) != 0;
+}
+
+/* Whether hk_flush_gfx_state() may split the pass before the next draw because
+ * of the input attachments that its shader reads. The variant to draw with
+ * isn't selected yet. So this can't tell which ones it reads, nor whether it
+ * reads them from the tile. cs: the open stream, if there is one. */
+static bool
+hk_next_draw_may_split_for_input(const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *cs)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (likely(!fs || !fs->variants[0].info.fs.has_input_attachments) ||
+       cmd->in_meta)
+      return false;
+
+   return gfx->render.kept_local_read_barrier ||
+          (cs && cs->g17p_pass_begins && hk_input_reads_clears(cmd, 0) != 0);
 }
 
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
@@ -25036,12 +25222,30 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
 
    nir_def *gp = nir_load_geometry_param_buffer_poly(b);
-   nir_def *half_px = nir_load_global(
-      b, 2, 32,
-      nir_iadd_imm(b, gp,
-                   offsetof(struct poly_geometry_params,
-                            conservative_ndc_half_x)),
-      .align_mul = 4);
+   nir_def *half_px_addr = nir_iadd_imm(
+      b, gp, offsetof(struct poly_geometry_params, conservative_ndc_half_x));
+   if (inputs & VARYING_BIT_VIEWPORT) {
+      /* The triangle goes to the viewport of its provoking vertex, as
+       * hk_conservative_emit_vertex() writes it. Its pixels are not those of
+       * the first viewport. */
+      nir_def *vertex =
+         nir_bcsel(b, nir_i2b(b, nir_load_provoking_last(b)),
+                   nir_imm_int(b, 2 * step), nir_imm_int(b, 0));
+      nir_def *viewport = nir_umin_imm(
+         b,
+         hk_conservative_load_input(b, key, VARYING_SLOT_VIEWPORT, vertex),
+         HK_MAX_VIEWPORTS - 1);
+      nir_def *table = nir_load_global(
+         b, 1, 64,
+         nir_iadd_imm(
+            b, gp,
+            offsetof(struct poly_geometry_params, conservative_ndc_half)),
+         .align_mul = 8);
+      half_px_addr = nir_iadd(
+         b, table,
+         nir_u2u64(b, nir_imul_imm(b, viewport, 2 * sizeof(float))));
+   }
+   nir_def *half_px = nir_load_global(b, 2, 32, half_px_addr, .align_mul = 4);
    nir_def *hx = nir_channel(b, half_px, 0);
    nir_def *hy = nir_channel(b, half_px, 1);
    nir_def *flat_outputs = nir_load_global(
@@ -25669,6 +25873,63 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
    return words;
 }
 
+/* The words that the hardware vertex program of an added geometry shader has
+ * beside its outputs. Line stipple has a vec2 of its own
+ * (AGX_LINE_STIPPLE_SLOT), and the fragment shader tests one word for each cull
+ * distance (agx_nir_lower_cull_distance_vs()). Dilation leaves no lines and
+ * does the test itself. */
+static unsigned
+hk_added_gs_driver_words(const struct poly_passthrough_gs_key *key,
+                         bool conservative, bool line_stipple)
+{
+   if (conservative)
+      return 0;
+   return key->cull_distance_array_size + (line_stipple ? 2 : 0);
+}
+
+/* Set the size of each output that a geometry shader added by the driver passes
+ * on from `last`, the software variant of the stage before it.
+ *
+ * A user output counts as a vec4 whatever its size, so that most draws share a
+ * few shaders. But 32 vec3 would take 128 words then, more than the hardware
+ * interpolates, instead of 96. If those of the last added shader do not fit,
+ * pass on only the components that are written (issue #3770). `outputs` and
+ * `per_vertex` are as for hk_added_gs_words(), and `extra` the words that the
+ * shader needs beside them. */
+static void
+hk_added_gs_set_components(struct poly_passthrough_gs_key *key,
+                           const struct hk_shader *last, uint64_t outputs,
+                           uint64_t per_vertex, unsigned extra)
+{
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+
+      /* We don't care about VS varying types in AGX, just set everything to
+       * uint32 to improve cache hits. */
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   if (hk_added_gs_words(key, outputs, per_vertex) + extra <=
+       HK_MAX_INTERPOLATED_WORDS)
+      return;
+
+   /* An output without a store left is undefined, but can still be read. */
+   const uint8_t *written = last->info.output_components;
+   u_foreach_bit64(slot, key->outputs & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32))
+      key->output_components[slot] = MAX2(written[slot], 1);
+}
+
 /* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
  * the fragment shader reads it: the index of the patch, which the last stage
  * writes after tessellation (poly_nir_write_tes_patch_id()), or that of the
@@ -25713,21 +25974,8 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   hk_added_gs_set_components(key, rast_sw, key->outputs, per_vertex,
+                              !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons = hk_meta_shader(
@@ -25735,6 +25983,46 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
    if (!cons)
       vk_command_buffer_set_error(&cmd->vk, result);
    return cons;
+}
+
+/* Whether the next draw needs a geometry shader that the application did not
+ * bind: to emulate XFB, stippled Bresenham lines, conservative overestimate
+ * rasterization, for PerVertexKHR inputs, or to rasterize a TES whose native
+ * ray queries run in its compute variant (the queries and the application's
+ * stores then execute before rasterization, and the passthrough's raster
+ * program replays outputs only).
+ *
+ * hk_handle_passthrough_gs() binds it while the draw is recorded. Code that
+ * runs ahead of that has to ask here, gfx->shaders does not show it yet. */
+static bool
+hk_needs_passthrough_gs(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
+                                gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader *fs =
+      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   if (!last)
+      return false;
+
+   if (hk_line_stipple_active(cmd) || hk_conservative_rast_active(cmd) ||
+       (fs && fs->info.fs.per_vertex_inputs))
+      return true;
+
+   const struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
+   if (last_sw->info.xfb_info.output_count)
+      return true;
+
+   if (gfx->shaders[MESA_SHADER_TESS_EVAL] && last_sw->compiled &&
+       last_sw->info.agx3_gen1_fragment_rq &&
+       hk_tes_ray_queries_in_compute(dev))
+      return true;
+
+   /* A spilling VS/TES on a queue without vertex scratch runs once on the
+    * compute engine. The passthrough rasterizes its saved outputs. */
+   return hk_vertex_scratch_needs_compute(&dev->dev,
+                                          &last->variants[HK_VS_VARIANT_HW]);
 }
 
 static void
@@ -25770,11 +26058,6 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return;
    }
 
-   /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
-    * lines, conservative overestimate rasterization, or to rasterize a TES
-    * whose native ray queries run in its compute variant (the queries and the
-    * application's stores then execute before rasterization, and the
-    * passthrough's raster program replays outputs only). */
    const bool line_stipple = hk_line_stipple_active(cmd);
    const bool conservative = hk_conservative_rast_active(cmd);
    /* A fragment shader reading PerVertexKHR inputs reads them from the
@@ -25807,20 +26090,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
    struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
    uint32_t xfb_outputs = last_sw->info.xfb_info.output_count;
-   const bool tes_rq = gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-                       last_sw->compiled &&
-                       last_sw->info.agx3_gen1_fragment_rq &&
-                       hk_tes_ray_queries_in_compute(
-                          hk_cmd_buffer_device(cmd));
-   /* A spilling VS/TES on a queue without vertex scratch runs once on the
-    * compute engine. The passthrough rasterizes its saved outputs. */
-   bool needs_gs = xfb_outputs || tes_rq || line_stipple || conservative ||
-      hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
-                                      &last->variants[HK_VS_VARIANT_HW]);
-   needs_gs |= per_vertex != 0;
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
-   if (!needs_gs) {
+   if (!hk_needs_passthrough_gs(cmd)) {
       hk_set_conservative_gs(gfx, NULL);
       if (gs != NULL) {
          assert(gs->is_passthrough);
@@ -25861,32 +26133,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (!xfb_outputs)
       key->outputs &= ~per_vertex_only;
 
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-
-      /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
-   }
-
-   /* The chained stage does not pass on what is read per vertex only. Line
-    * stipple has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
-   const uint64_t chained_outputs = key->outputs & ~per_vertex_only;
-   const unsigned words = hk_added_gs_words(
-      key, capture_first ? chained_outputs : key->outputs, per_vertex);
+   /* The chained stage does not pass on what is read per vertex only. */
+   const uint64_t passed_outputs =
+      capture_first ? key->outputs & ~per_vertex_only : key->outputs;
+   const unsigned driver_words =
+      hk_added_gs_driver_words(key, conservative, line_stipple);
+   hk_added_gs_set_components(key, last_sw, passed_outputs, per_vertex,
+                              driver_words + hk_fs_reads_primitive_id(gfx));
    hk_added_gs_set_primitive_id(
-      gfx, key, words + (line_stipple && !conservative ? 2 : 0));
+      gfx, key,
+      hk_added_gs_words(key, passed_outputs, per_vertex) + driver_words);
 
    if (xfb_outputs) {
       typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,
@@ -25980,28 +26236,18 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   const bool line_stipple = !conservative && hk_line_stipple_active(cmd);
+   hk_added_gs_set_components(
+      key, mesh_sw, key->outputs, per_vertex,
+      hk_added_gs_driver_words(key, conservative, line_stipple) +
+         !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons_gs =
       hk_meta_shader(dev,
-                     conservative                  ? HK_META_GS_CONSERVATIVE
-                     : hk_line_stipple_active(cmd) ? HK_META_GS_LINE_STIPPLE
-                                                   : HK_META_GS_NATIVE,
+                     conservative   ? HK_META_GS_CONSERVATIVE
+                     : line_stipple ? HK_META_GS_LINE_STIPPLE
+                                    : HK_META_GS_NATIVE,
                      key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
@@ -26525,10 +26771,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * render pass on the assumption that subsequent input-attachment reads will
     * consume on-chip tile memory. If a draw's fragment shader reads input
     * attachments via the DRAM texture path instead, split the pass now before
-    * any draw records are emitted so its texture fetch sees the flushed writes. */
-   if (unlikely(gfx->render.kept_local_read_barrier) && !cmd->in_meta) {
+    * any draw records are emitted so its texture fetch sees the flushed writes.
+    * The same goes for what the pass cleared at its start, without a barrier. */
+   const struct hk_api_shader *input_fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta) {
       struct hk_shader *fs = hk_bound_fs(cmd);
-      if (fs && fs->info.fs.has_input_attachments) {
+      const bool reads_tile_clear = fs && hk_fs_reads_tile_clear(cmd, cs, fs);
+      if (fs && (gfx->render.kept_local_read_barrier || reads_tile_clear)) {
          bool on_chip = false;
          bool lr_enabled = false;
          if (fs->local_read_nir) {
@@ -26559,8 +26810,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             }
          }
          if (hk_barrier_local_read_draw_needs_split(
-                gfx->render.kept_local_read_barrier, cmd->in_meta,
-                fs->info.fs.has_input_attachments, on_chip)) {
+                gfx->render.kept_local_read_barrier, reads_tile_clear,
+                cmd->in_meta, fs->info.fs.has_input_attachments, on_chip)) {
             perf_debug(cmd, "Splitting pass for DRAM input-attachment read (lr_nir=%u lr_en=%u)",
                        fs->local_read_nir != NULL, lr_enabled);
             hk_end_graphics_for_draw(cmd, batch);
@@ -29587,9 +29838,6 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    }
    const struct agx_draw api_draw = draw_;
    bool conditional_direct_indexed = false;
-   const uint64_t primitive_bound =
-      agx_chip_is_admitted(dev->dev.chip)
-         ? hk_draw_primitive_bound(cmd, &api_draw) : 0;
 
    /* There is no native conditional-render packet on AGX. Lower the command
     * to the API's indirect record and let an ordered compute kernel either
@@ -29749,11 +29997,16 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          return;
       hk_g17p_note_stream_draw(cmd, cs, draw_);
 
-      /* Each view's draw counts: multiview replays the draw per view. */
-      cs->g17p_primitive_bound =
-         primitive_bound > UINT64_MAX - cs->g17p_primitive_bound
-            ? UINT64_MAX
-            : cs->g17p_primitive_bound + primitive_bound;
+      /* Each view's draw counts: multiview replays the draw per view. Count
+       * after the flush, which binds the geometry shader the driver adds to
+       * some draws. */
+      if (agx_chip_is_admitted(dev->dev.chip)) {
+         const uint64_t bound = hk_draw_primitive_bound(cmd, &api_draw);
+         cs->g17p_primitive_bound =
+            bound > UINT64_MAX - cs->g17p_primitive_bound
+               ? UINT64_MAX
+               : cs->g17p_primitive_bound + bound;
+      }
 
       struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
       bool geom = cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
@@ -30756,16 +31009,11 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
 
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, sw_prim, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return;
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
@@ -31558,7 +31806,8 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
        ((fs->local_read_nir &&
          gfx->fast_link_fs.desc_gen != desc->generation) ||
         hk_barrier_local_read_draw_needs_split(
-           gfx->render.kept_local_read_barrier, cmd->in_meta,
+           gfx->render.kept_local_read_barrier,
+           hk_fs_reads_tile_clear(cmd, cmd->current_cs.gfx, fs), cmd->in_meta,
            fs->info.fs.has_input_attachments,
            gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)))
       return false;
@@ -34003,11 +34252,17 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
       return false;
 
+   /* The flush of draw 0 would swap these shaders after the checks below. */
+   if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
+      hk_flush_gfx_late_emulation_slow(cmd);
+
    /* Exclude draws that dispatch per-draw pre-graphics compute work, split the
-    * graphics control stream, use multiview, or emit transform feedback. */
+    * graphics control stream, use multiview, or emit transform feedback. The
+    * link skips only what is in the control stream: the compute work of the
+    * draws behind the count would still run. */
    if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || hk_needs_passthrough_gs(cmd) ||
        mesa_prim_has_adjacency(
           vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -34047,6 +34302,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * reuse the same tail, and rejecting only on an actual dbias_is_int
     * representation mismatch with the open stream. */
    struct hk_cs *existing = cmd->current_cs.gfx;
+   if (hk_next_draw_may_split_for_input(cmd, existing))
+      return false;
    if (existing) {
       if (existing->has_sample_locations && !cmd->in_meta &&
           dyn->ms.rasterization_samples != 0 &&
