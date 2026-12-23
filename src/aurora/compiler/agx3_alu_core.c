@@ -595,7 +595,7 @@ agx3_alu_fmul_minifloat_narrow(
        immediate > 0xff ||
        (unsigned)hint > AGX3_ALU_HINT_CACHE ||
        (wait_mask & ~(gpu1 ? UINT16_C(0xff) : UINT16_C(0x3f))) ||
-       (!gpu1 && ((src_abs && !saturate) || (dest_half && saturate))))
+       (!gpu1 && dest_half && (src_abs || saturate)))
       return false;
 
    /* f10 is the DESTINATION width and f26 the source's; they are independent,
@@ -616,10 +616,10 @@ agx3_alu_fmul_minifloat_narrow(
     *   o[i] = half(a[i] * 0.5f)  (half  o)  11 a1 15 03 80 c0   f10 = 1
     *   o[i] = half(a[i] * 2.0f)             11 c1 15 03 80 c0   f17 = 64
     *
-    * The recovered six-byte endpoint fixes bits 32:33. There is no grounded
-    * fused ABS form on G17P: hardware testing showed that mutating bit 33
-    * executes incorrectly. G17G instead carries ABS in field47 of the longer
-    * form, retaining its source lifetime and dependency wait. */
+    * The recovered six-byte endpoint fixes bits 32:33: hardware testing on
+    * G17P showed that mutating bit 33 executes incorrectly, and the composer
+    * never selects it for ABS. ABS is field47 of the longest form (ep3) on
+    * both encodings, retaining its source lifetime and dependency wait. */
 
    /* Fresh Apple mul_scale: 0983150180c0 is loaded f32 * minifloat0x02
     * (1/32), wait6. mul_reuse: 0983050380c0 retains its half2 source.
@@ -648,10 +648,10 @@ agx3_alu_fmul_minifloat_narrow(
 
    uint8_t encoded[AGX3_ALU_MAX_LENGTH], encoded_len = 0;
    bool composed = false;
-   /* Unsaturated AGX3B stays on ep1; saturated AGX3B uses ep2 (8B) for plain
-    * sources and ep3 (12B) for f47 abs, carrying all six wait bits natively.
-    * Native G17G scale kernels use ep1..ep3. */
-   for (unsigned ep = 1; ep <= ((gpu1 || saturate) ? 3 : 1); ++ep) {
+   /* ep1 (6B) carries a plain source and no wait, one slot, or slots 1 and 2.
+    * ep2 (8B) adds saturation and an independent bit for each slot, and ep3
+    * (12B) adds f47 abs. */
+   for (unsigned ep = 1; ep <= 3; ++ep) {
       if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, gpu1 ? 10 : 8,
                              fields, n, encoded, &encoded_len)) {
          composed = true;
@@ -760,10 +760,12 @@ agx3_alu_fadd_minifloat(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       if (wait_mask & (1u << slot))
          fields[n++] = (struct agx3_field_kv){52 + slot, 1};
 
-   /* This encoding point rejects unsupported wait combinations. Do not
-    * silently clear waits or switch to an unwitnessed long-form variant.
-    */
-   return agx3_bind_compose(enc, AGX3_MN_f32add, 1, base, 6, fields, n, out, len);
+   /* The six-byte ep1 names no wait, one slot, or slots 1 and 2. Any other
+    * combination takes the eight-byte ep2, which has the same operand routing
+    * and a bit for each slot. Apple's saturating adds use it (sat_add in
+    * agx3_alu_fadd_minifloat_mod()). */
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_f32add, 1, 2, -1, 0, false,
+                                     base, 6, fields, n, out, len);
 }
 
 /* G18G (M6), which compiles as agx3c: also the compact agx3c
@@ -849,8 +851,10 @@ agx3_alu_fadd_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
       if (wait_mask & (1u << slot))
          fields[n++] = (struct agx3_field_kv){52 + slot, 1};
 
-   return agx3_bind_compose(enc, AGX3_MN_f32add, saturate ? 2 : 1,
-                            base, 6, fields, n, out, len);
+   /* ep2 also carries the wait combinations that ep1 cannot name. */
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_f32add, saturate ? 2 : 1, 2,
+                                     -1, 0, false, base, 6, fields, n, out,
+                                     len);
 }
 
 /* G18G (M6), which compiles as agx3c: also the agx3c modified
