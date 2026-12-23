@@ -1974,6 +1974,185 @@ test_uav_barrier_coalesce(bool gen1)
    fixture_fini(&f);
 }
 
+/* One memory object can be bound at two addresses, which the intervals show as
+ * disjoint. Every address a build names counts, in the pending build and in
+ * the new one: with one of them in memory that can have a second address, a
+ * barrier splits the batch. Other memory, right next to it, does not. */
+static void
+test_second_address(bool gen1)
+{
+   enum { DST, SRC, SCRATCH, VERTEX, INDEX, TRANSFORM, BOX_DST, BOX_SCRATCH,
+          BOX_AABB, ADDRESSES };
+   static const uint64_t addr[ADDRESSES] = {
+      [DST] = 0x1000000ULL,       [SRC] = 0x2000000ULL,
+      [SCRATCH] = 0x3000000ULL,   [VERTEX] = 0x4000000ULL,
+      [INDEX] = 0x5000000ULL,     [TRANSFORM] = 0x6000000ULL,
+      [BOX_DST] = 0x7000000ULL,   [BOX_SCRATCH] = 0x8000000ULL,
+      [BOX_AABB] = 0x9000000ULL,
+   };
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   const VkDependencyInfo drain_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   struct vk_acceleration_structure dst, src, box_dst;
+   init_as(&dst, addr[DST], 0x8000ULL);
+   init_as(&src, addr[SRC], 0x8000ULL);
+   init_as(&box_dst, addr[BOX_DST], 0x8000ULL);
+   const VkAccelerationStructureGeometryKHR tri = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .geometry.triangles = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+         .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+         .vertexData.deviceAddress = addr[VERTEX],
+         .vertexStride = 12,
+         .maxVertex = 64,
+         .indexType = VK_INDEX_TYPE_UINT16,
+         .indexData.deviceAddress = addr[INDEX],
+         .transformData.deviceAddress = addr[TRANSFORM],
+      },
+   };
+   const VkAccelerationStructureGeometryKHR box = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .geometry.aabbs = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+         .data.deviceAddress = addr[BOX_AABB],
+         .stride = sizeof(VkAabbPositionsKHR),
+      },
+   };
+   const VkAccelerationStructureBuildGeometryInfoKHR build[2] = {
+      make_blas_info(&dst, &src,
+                     VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+                     VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+                     addr[SCRATCH], &tri, NULL),
+      make_blas_info(&box_dst, NULL,
+                     VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, 0,
+                     addr[BOX_SCRATCH], &box, NULL),
+   };
+   const VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = 16};
+   const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+
+   /* where 0: over the first bytes of the address, 1: right before it,
+    * 2: over it, but no barrier between the builds. */
+   for (unsigned test = 0; test < ADDRESSES * 2 * 3; ++test) {
+      const unsigned which = test / 6, first = (test / 3) & 1, where = test % 3;
+      struct test_fixture f;
+      fixture_init(&f);
+      if (gen1) {
+         f.dev.dev.chip = AGX_CHIP_G17P;
+         f.dev.m5_native_as = false;
+         f.dev.g17p_native_as = true;
+      }
+      u_rwlock_init(&f.dev.alias_ranges.lock);
+      /* The real flush, whichever linker (see above). */
+      g_flush_passthrough = true;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct hk_alias_range far = {0}, near = {0};
+      hk_alias_range_add(&f.dev, &far, 0xf000000ULL, 0x1000);
+      hk_alias_range_add(&f.dev, &near,
+                         where == 1 ? addr[which] - 0x100 : addr[which], 0x100);
+
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[first], &range_ptr);
+      if (where != 2)
+         hk_CmdPipelineBarrier2(cb, &dep);
+      assert(g_batch_count == 0);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[!first], &range_ptr);
+      if (where == 0) {
+         /* Split, with the barrier between the two. */
+         assert(g_batch_count == 1 && g_batches[0].info_count == 1);
+         assert(g_batches[0].dst[0] == build[first].dstAccelerationStructure);
+         assert(strcmp(g_events, "ID") == 0);
+         assert(g_emitted_bars[0].dstAccessMask == bar.dstAccessMask);
+      } else {
+         assert(g_batch_count == 0);
+      }
+      hk_CmdPipelineBarrier2(cb, &drain_dep);
+      assert(g_batch_count == (where == 0 ? 2 : 1));
+      assert(g_batches[g_batch_count - 1].info_count == (where == 0 ? 1 : 2));
+
+      /* The memory is gone: ordinary builds join again. */
+      hk_alias_range_remove(&f.dev, &near);
+      hk_alias_range_remove(&f.dev, &near);
+      assert(f.dev.alias_ranges.count == 1);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[first], &range_ptr);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[!first], &range_ptr);
+      hk_CmdPipelineBarrier2(cb, &drain_dep);
+      assert(g_batches[g_batch_count - 1].info_count == 2);
+
+      hk_alias_range_remove(&f.dev, &far);
+      assert(!f.dev.alias_ranges.count && !f.dev.alias_ranges.tree.root);
+      u_rwlock_destroy(&f.dev.alias_ranges.lock);
+      fixture_fini(&f);
+   }
+
+   /* A joined build runs ahead of the queries and query copies in the batch,
+    * so their memory counts too. */
+   for (unsigned test = 0; test < 3; ++test) {
+      struct test_fixture f;
+      fixture_init(&f);
+      if (gen1) {
+         f.dev.dev.chip = AGX_CHIP_G17P;
+         f.dev.m5_native_as = false;
+         f.dev.g17p_native_as = true;
+      }
+      u_rwlock_init(&f.dev.alias_ranges.lock);
+      g_flush_passthrough = true;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct vk_acceleration_structure other;
+      init_as(&other, 0xa000000ULL, 0x8000ULL);
+      VkAccelerationStructureKHR h_other =
+         vk_acceleration_structure_to_handle(&other);
+      struct hk_query_pool qp;
+      init_query_pool(
+         &qp, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, 4);
+      struct hk_buffer copy_dst;
+      init_buffer(&copy_dst, 0xb000000ULL, 0x1000ULL);
+      struct hk_alias_range near = {0};
+      if (test)
+         hk_alias_range_add(&f.dev, &near, test == 1 ? other.addr : 0xb000000ULL,
+                            0x100);
+
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[0], &range_ptr);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      hk_CmdWriteAccelerationStructuresPropertiesKHR(
+         cb, 1, &h_other,
+         VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+         hk_query_pool_to_handle(&qp), 0);
+      hk_CmdCopyQueryPoolResults(
+         cb, hk_query_pool_to_handle(&qp), 0, 1, hk_buffer_to_handle(&copy_dst),
+         0, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(g_batch_count == 0 && f.cmd.as_build_pending.qcopies.size);
+      hk_CmdBuildAccelerationStructuresKHR(cb, 1, &build[1], &range_ptr);
+      assert(g_batch_count == (test ? 1 : 0));
+
+      hk_CmdPipelineBarrier2(cb, &drain_dep);
+      hk_alias_range_remove(&f.dev, &near);
+      u_rwlock_destroy(&f.dev.alias_ranges.lock);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -1991,6 +2170,8 @@ main(void)
    test_pre_batch_barrier_ordering(true);
    test_uav_barrier_coalesce(false);
    test_uav_barrier_coalesce(true);
+   test_second_address(false);
+   test_second_address(true);
    test_input_interval_fastpath_and_qcopy_hazard();
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;

@@ -5066,6 +5066,9 @@ struct hk_as_build_pending {
    VkAccelerationStructureTypeKHR type;
    bool has_type;
    bool has_unbounded_inputs;
+   /* Some of the memory can have a second address (struct hk_alias_range),
+    * so the intervals do not show every overlap. */
+   bool may_alias;
    bool had_kept_barrier;
    VkPipelineStageFlags2 kept_src_stages;
    VkAccessFlags2 kept_src_access;
@@ -5099,6 +5102,7 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -5131,6 +5135,7 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    p->inputs_max_end = 0;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
