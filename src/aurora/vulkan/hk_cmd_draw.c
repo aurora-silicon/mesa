@@ -4243,7 +4243,17 @@ hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
       {&render->stencil_att, ial->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT},
    };
 
-   const uint8_t reads = fs->local_read.ia_mask;
+   uint8_t mapped = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].iview && ial->color_map[i] < 8)
+         mapped |= BITFIELD_BIT(ial->color_map[i]);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
+      if (zs[i].att->iview && zs[i].index < 8)
+         mapped |= BITFIELD_BIT(zs[i].index);
+   }
+   const uint8_t reads =
+      hk_input_attachment_known_reads(fs->local_read.ia_mask, mapped);
 
    VkImageAspectFlags aspects = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {

@@ -89,6 +89,16 @@ hk_input_attachment_may_read(bool mapped, unsigned index, uint8_t read_mask)
    return index < 8 * sizeof(read_mask) && (read_mask & (1u << index));
 }
 
+/* The input-attachment map has one index per attachment (mapped: all of them).
+ * If a render pass lists an attachment twice, that is the last one. So if the
+ * shader reads an index that the map doesn't have, it may read any attachment
+ * that is in the map: return 0, "not known", instead of read_mask then. */
+static inline uint8_t
+hk_input_attachment_known_reads(uint8_t read_mask, uint8_t mapped)
+{
+   return read_mask & ~mapped ? 0 : read_mask;
+}
+
 /* Whether a draw's fragment shader may read the pass's depth or stencil
  * attachment (one aspect) as an input attachment: a depth/stencil feedback
  * loop that the input-attachment map declares (dynamic rendering local read,

@@ -702,6 +702,14 @@ test_input_attachment_may_read(void)
          hk_input_attachment_may_read(true, 3, 0), 1);
    check("input read: not mapped",
          hk_input_attachment_may_read(false, 0xff, 0), 0);
+
+   check("input reads: all of them in the map",
+         hk_input_attachment_known_reads(0x3, 0x7), 0x3);
+   /* An attachment that is listed as 1 and 2 is only in the map as 2. */
+   check("input reads: one that isn't in the map",
+         hk_input_attachment_known_reads(0x2, 0x5), 0);
+   check("input reads: not known",
+         hk_input_attachment_known_reads(0, 0x7), 0);
 }
 
 /* Which draws read their own depth/stencil attachment through the
