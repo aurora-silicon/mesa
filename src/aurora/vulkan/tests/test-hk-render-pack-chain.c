@@ -120,6 +120,8 @@ struct barrier {
    uint8_t image;
    /* The image changes its layout. */
    bool transition;
+   /* A buffer memory barrier instead of a global memory barrier. */
+   bool buffer;
 };
 #define B(src, dst) {true, src, dst}
 
@@ -131,6 +133,8 @@ struct member {
    struct barrier head[2];
    /* The render writes memory from a shader. */
    bool writes;
+   /* A pre-rasterization stage writes external memory (vtx_exec). */
+   bool vtx_exec;
    /* Its vertex shaders sample the first image, and the driver knows that they
     * sample no other. */
    bool samples, known;
@@ -286,7 +290,7 @@ init_pass(struct hk_render_pack_pass *p)
 static void
 record_render(struct hk_cmd_buffer *cmd, unsigned work,
               const struct hk_image *target, bool writes,
-              const struct hk_image *sampled, bool known)
+              const struct hk_image *sampled, bool known, bool vtx_exec)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    struct hk_cs *cs = test_alloc(sizeof(*cs));
@@ -330,6 +334,8 @@ record_render(struct hk_cmd_buffer *cmd, unsigned work,
       else
          hk_sync_vertex_images(cmd, cs);
    }
+   if (vtx_exec)
+      hk_sync_vertex_exec(cmd, cs);
    hk_sync_end_rendering(cmd, false);
 
    if (work >= MEMBER && work < MEMBER + MAX_MEMBERS) {
@@ -351,6 +357,17 @@ record_barrier(struct hk_cmd_buffer *cmd, const struct barrier *b)
       .dstStageMask = scopes[b->dst].stages,
       .dstAccessMask = scopes[b->dst].reads,
    };
+   const VkBufferMemoryBarrier2 buffer = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = scopes[b->src].stages,
+      .srcAccessMask = scopes[b->src].writes,
+      .dstStageMask = b->dst == VERTEX ? VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
+                                       : scopes[b->dst].stages,
+      .dstAccessMask = b->dst == VERTEX
+                          ? VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT
+                          : scopes[b->dst].reads,
+      .size = VK_WHOLE_SIZE,
+   };
    const VkImageMemoryBarrier2 image = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = scopes[b->src].stages,
@@ -366,8 +383,10 @@ record_barrier(struct hk_cmd_buffer *cmd, const struct barrier *b)
    };
    const VkDependencyInfo info = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-      .memoryBarrierCount = !b->image,
+      .memoryBarrierCount = !b->image && !b->buffer,
       .pMemoryBarriers = &memory,
+      .bufferMemoryBarrierCount = b->buffer != 0,
+      .pBufferMemoryBarriers = &buffer,
       .imageMemoryBarrierCount = b->image != 0,
       .pImageMemoryBarriers = &image,
    };
@@ -386,7 +405,7 @@ record(struct hk_device *dev, const struct program *p,
    unsigned n = 0;
    struct hk_cmd_buffer *before = cmds[n++] = new_cmd(dev);
    record_render(before, RENDER_BEFORE, &images[0], !p->before_draws, NULL,
-                 false);
+                 false, false);
    for (unsigned i = 0; i < 2; ++i) {
       const bool copy = p->copy_first != i;
       record_compute(before, copy ? COPY_BEFORE : DISPATCH_BEFORE, copy);
@@ -405,7 +424,7 @@ record(struct hk_device *dev, const struct program *p,
       assert(e->head_open);
       e->head_open = false;
       record_render(cmd, MEMBER + i, &images[1], m->writes,
-                    m->samples ? &images[0] : NULL, m->known);
+                    m->samples ? &images[0] : NULL, m->known, m->vtx_exec);
       hk_render_pack_order_instance(e, false, false);
       e->tail_open = true;
       if (m->inside.set) {
@@ -432,7 +451,7 @@ record(struct hk_device *dev, const struct program *p,
    record_compute(after, DISPATCH_AFTER, false);
    record_compute(after, COPY_AFTER, true);
    record_render(after, RENDER_AFTER, &images[2], false,
-                 p->later_samples ? &images[1] : NULL, p->later_known);
+                 p->later_samples ? &images[1] : NULL, p->later_known, false);
    assert(n <= ARRAY_SIZE(cmds));
 
    for (unsigned i = 0; i < n; ++i) {
@@ -879,6 +898,37 @@ test_bridge(struct hk_device *dev)
    check(dev, &p, &t);
    T("the same barriers without a chain do not",
      t.packed == t.programs && !t.lost);
+
+   /* Two attachment-only renders with a barrier-only command buffer between
+    * them still pack into one render even when the barriers chain. */
+   p = (struct program){.count = 2};
+   p.m[0].tail[0] = (struct barrier)B(ALL, ALL);
+   p.m[0].bridge = (struct barrier)B(FRAGMENT, FRAGMENT);
+   t = (struct tally){0};
+   check(dev, &p, &t);
+   T("a barrier-only command buffer does not split attachment-only renders",
+     t.packed == t.programs && !t.lost);
+
+   /* A buffer-barrier bridge COPY -> VERTEX_INPUT chains an earlier
+    * FRAGMENT -> COPY into a packed member whose pre-rasterization stage
+    * writes external memory (vtx_exec): render_pack_fold_bridge_reqs() must
+    * include HK_SYNC_GFX_FRAG in ta_carry so B's vertex half still waits for
+    * the attachment-only render before the run. */
+   p = (struct program){.count = 2, .before_draws = true};
+   p.m[0].head[0] = (struct barrier)B(FRAGMENT, COPY);
+   p.m[0].bridge = (struct barrier){
+      .set = true,
+      .src = COPY,
+      .dst = VERTEX,
+      .buffer = true,
+   };
+   p.m[1].writes = true;
+   p.m[1].vtx_exec = true;
+   t = (struct tally){0};
+   const struct result r = check(dev, &p, &t);
+   T("a buffer-barrier bridge preserves vtx_exec wait on an earlier render",
+     t.packed == t.programs && !t.lost &&
+        (r.waits[MEMBER + 1][1] & BITFIELD_BIT(RENDER_BEFORE)));
 }
 
 static void
@@ -1089,6 +1139,43 @@ test_pairs(struct hk_device *dev, unsigned count, bool writes)
    }
 }
 
+/* Every pair of barriers with a barrier-only command buffer between two
+ * renders that only write attachments. */
+static void
+test_bridge_pairs(struct hk_device *dev)
+{
+   static const char *const names[3] = {
+      "member 0's end and the bridge",
+      "the bridge and member 1's start",
+      "before the run and the bridge",
+   };
+   for (unsigned k = 0; k < 3; ++k) {
+      struct tally t = {0};
+      for (unsigned i = 0; i < 49 * 49; ++i) {
+         struct program p = {.count = 2};
+         const struct barrier x = B(i % 7, i / 7 % 7);
+         const struct barrier y = B(i / 49 % 7, i / 343);
+         if (k == 0) {
+            p.m[0].tail[0] = x;
+            p.m[0].bridge = y;
+         } else if (k == 1) {
+            p.m[0].bridge = x;
+            p.m[1].head[0] = y;
+         } else {
+            p.before = x;
+            p.m[0].bridge = y;
+         }
+         check(dev, &p, &t);
+      }
+      printf("2 attachment-only members with bridge, %s: %u programs, "
+             "%u in one render, %u lose a wait\n",
+             names[k], t.programs, t.packed, t.lost);
+      T("packing with a barrier-only command buffer loses no wait", !t.lost);
+      T("no barrier-only command buffer splits attachment-only renders",
+        t.packed == t.programs);
+   }
+}
+
 static uint32_t rng_state = 1;
 
 static uint32_t
@@ -1186,6 +1273,7 @@ main(int argc, char **argv)
    if (attachments) {
       test_pairs(dev, 2, false);
       test_pairs(dev, 3, false);
+      test_bridge_pairs(dev);
    } else {
       test_shapes(dev);
       test_full_barriers(dev);

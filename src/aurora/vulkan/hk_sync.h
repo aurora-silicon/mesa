@@ -1834,7 +1834,9 @@ struct hk_sync_tails {
  * barriers of its members (hk_render_pack_add_ex()). For the compute work it
  * moves, and for work it does not know, a chain from one member to the next can
  * lose a wait. Note the barriers of each member, and end the run before a
- * stream, or before a command buffer of barriers alone, that would lose one.
+ * stream that would lose one. Barrier-only command buffers are folded into the
+ * packet directly by render_pack_fold_bridge_reqs(); hk_sync_tails_chain() is
+ * kept for unit-test coverage of raw tail chaining.
  * `inside` are the kinds of the members' work on each subqueue that the merged
  * command does not order by itself, and `sqs` the subqueues on which the stream
  * can lose a wait. The kinds of work do not tell a member from work before the

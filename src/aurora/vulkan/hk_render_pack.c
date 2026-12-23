@@ -1722,6 +1722,7 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
       hk_sync_stream_vtx_gates(&cs->sync);
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)

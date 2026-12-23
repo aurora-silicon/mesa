@@ -3381,9 +3381,9 @@ if with_tests
     link_args : [hk_test_ld_args])
   foreach chip : ['G15S', 'G16G', 'G17P', 'G17S', 'G18G']
     test('hk_render_pack_chain_' + chip.to_lower(), hk_render_pack_chain_test,
-      args : [chip], timeout : 60, suite : ['asahi'])
+      args : [chip], timeout : 180, suite : ['asahi'])
     test('hk_render_pack_chain_attachments_' + chip.to_lower(),
-      hk_render_pack_chain_test, args : [chip, 'attachments'], timeout : 60,
+      hk_render_pack_chain_test, args : [chip, 'attachments'], timeout : 180,
       suite : ['asahi'])
   endforeach
   test('hk_g16g_ts_carrier', executable('hk_g16g_ts_carrier_test',

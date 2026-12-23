@@ -14827,12 +14827,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
          struct hk_sync_tails tmp_barriers = run_barriers;
-         for (unsigned t = next; t < b && !why; ++t) {
-            if (list_is_empty(&cmds[t]->control_streams) &&
-                hk_sync_tails_chain(&tmp_barriers, run_kinds, cmds[t]))
-               why = "barrier chain";
+         for (unsigned t = next; t < b; ++t)
             hk_sync_note_tails(&tmp_barriers, cmds[t]);
-         }
          /* The packed render takes over what a member's render chains to before
           * the run (hk_render_pack_add_ex()), and hk_render_pack_boundary()
           * orders the members. That leaves the streams in front of the first
@@ -14849,12 +14845,11 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             render_sqs = BITFIELD_BIT(HK_SYNC_CDM);
          if (run_pre || bs_pre)
             render_sqs &= ~BITFIELD_BIT(HK_SYNC_CDM);
-         if (!why &&
-             (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
-              (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
-                                               all_sqs)) ||
-              (bs_post && hk_sync_stream_chains(&tmp_barriers, run_kinds,
-                                                bs_post, all_sqs))))
+         if (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
+             (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
+                                              all_sqs)) ||
+             (bs_post && hk_sync_stream_chains(&tmp_barriers, run_kinds,
+                                               bs_post, all_sqs)))
             why = "barrier chain";
          /* The barriers of a command buffer that goes on after its first
           * render stay with the rest of it. */
