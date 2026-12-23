@@ -512,6 +512,8 @@ agx_batch_init(struct agx_context *ctx,
    batch->waited_flush_gen = 0;
    batch->g17p_fragment_program = 0;
    batch->vs_root_valid = false;
+   batch->viewport_remap_count = 0;
+   batch->uniforms.viewport_remap = 0;
    batch->uploaded_attribs = 0;
    memset(batch->uniforms.attrib_base, 0, sizeof(batch->uniforms.attrib_base));
    memset(batch->uniforms.attrib_clamp, 0, sizeof(batch->uniforms.attrib_clamp));

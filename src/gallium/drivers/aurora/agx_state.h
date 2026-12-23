@@ -146,6 +146,10 @@ struct PACKED agx_draw_uniforms {
    /* Address of polygon stipple mask if used */
    uint64_t polygon_stipple;
 
+   /* Address of struct agx_viewport_remap table when any viewport exceeds the
+    * hardware window-coordinate range, else 0 (agx_nir_lower_viewport_remap). */
+   uint64_t viewport_remap;
+
    /* Blend constant if any */
    float blend_constant[4];
 
@@ -854,6 +858,7 @@ struct agx_batch {
    /* CPU snapshot: never read back the write-combined GPU root upload. */
    struct agx_draw_uniforms vs_root;
    bool vs_root_valid;
+   unsigned viewport_remap_count;
    unsigned uploaded_attribs;
    struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
 
@@ -1024,6 +1029,8 @@ struct asahi_vs_shader_key {
    /* Evaluation shader only: export the index of the patch, as the fragment
     * shader reads gl_PrimitiveID. */
    bool write_patch_id;
+   /* Remap clip-space x/y when a viewport's guard band exceeds hardware range. */
+   bool viewport_remap;
 
    /* G17G has no UVS store with a register index, so its vertex shaders
     * take the UVS layout linked against the bound fragment shader's
@@ -1090,8 +1097,9 @@ struct asahi_gs_shader_key {
     * and is not affected. */
    uint64_t rast_varyings;
    uint64_t trim_rast_varyings;
+   uint64_t viewport_remap;
 };
-static_assert(sizeof(struct asahi_gs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_gs_shader_key) == 48, "no holes");
 
 union asahi_shader_key {
    struct asahi_vs_shader_key vs;
@@ -1408,6 +1416,9 @@ struct agx_context {
    struct pipe_viewport_state viewport[AGX_MAX_VIEWPORTS];
    /* Whether any viewport has an edge between two pixels */
    bool viewport_fractional;
+   /* Bitmask of viewports whose guard band exceeds hardware window coordinates */
+   uint16_t viewport_remap_mask;
+   bool vs_viewport_remap;
    struct pipe_scissor_state scissor[AGX_MAX_VIEWPORTS];
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;
