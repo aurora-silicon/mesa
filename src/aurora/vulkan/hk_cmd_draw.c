@@ -8425,6 +8425,7 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_render_pack_pass_from_render(&e->tail_pass, render);
    e->tail_msaa = hk_render_pack_samples(&e->tail_pass) > 1;
    e->tail_has_g17p_storage_dirty = hk_render_marks_g17p_storage_dirty(render);
+   e->tail_written_atts = hk_render_written_atts(render);
    /* An ordered dependency recorded before an earlier continuation of the
     * stream counts for a later one too (hk_m5_pass_merge_begin()). */
    e->tail_dep = cs->m5_ordered ? HK_M5_MERGE_DEP_ORDERED
@@ -26898,6 +26899,14 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
                           g17p_native_bind_tail_emitted);
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      const struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_FRAGMENT];
+      if (fs && !(linked && linked->uses_local_read_tile))
+         cs->memory_input_atts |= hk_fs_input_atts(cmd, fs);
+   }
    if (unlikely(gfx->shaders_write_memory || gfx->xfb_enabled)) {
       cmd->state.gfx.render.barrier_shader_writes = true;
       hk_note_render_stores(cmd);

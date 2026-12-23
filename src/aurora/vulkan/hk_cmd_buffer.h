@@ -3459,6 +3459,10 @@ struct hk_cs {
     * earlier pass in this stream cleared or drew. No barrier in the pass tells
     * of a draw that reads one of them (hk_fs_reads_stale_atts()). */
    uint16_t stale_atts;
+   /* Attachments that a draw in this stream may read from memory as input
+    * attachments. Submit-time render packing keeps such a stream away from one
+    * that writes them. */
+   uint16_t memory_input_atts;
 
    /* Partial-MRT HSR per-stream tracking:
     * - bg_live_mask: bound colour attachments whose stream BG shader (bg.main
