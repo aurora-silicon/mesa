@@ -32313,7 +32313,7 @@ static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected);
 
-/* On AGX3C compute/vertex shaders, expanding the general preamble uniform cap
+/* On AGX3 compute/vertex shaders, expanding the general preamble uniform cap
  * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
  * spilling shaders an extra preamble promotion can occasionally add spills at
  * unchanged occupancy. Roll back to the 480-half cap when the 504-half compile
@@ -32475,7 +32475,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       maybe_coarse_rollback ? nir_shader_clone(NULL, nir) : NULL;
    const bool maybe_preamble_480_rollback =
       !key->fast_compile && !post_opt_skip && !key->secondary &&
-      !key->no_preamble && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->no_preamble && is_agx3_early &&
       (nir->info.stage == MESA_SHADER_COMPUTE ||
        nir->info.stage == MESA_SHADER_VERTEX) &&
       (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
@@ -32742,7 +32742,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       blob_finish(&base_blob);
    }
 
-   /* When the expanded 504-half AGX3C general preamble budget still leaves a
+   /* When the expanded 504-half general preamble budget still leaves a
     * spilling shader (above the 480-half threshold), compare against the
     * legacy 480-half cap and roll back if the wider budget added spills at
     * unchanged occupancy or lost occupancy. Promoted constants are part of
