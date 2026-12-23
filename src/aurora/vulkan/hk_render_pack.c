@@ -960,13 +960,14 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
       if (!is_first && cs->render_pack_compute_internal)
          return "api compute internal";
       const uint16_t allowed =
-         HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM |
-         (is_first ? HK_SYNC_XFER : 0);
+         HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX |
+         HK_SYNC_GFX_MEM | (is_first ? HK_SYNC_XFER : 0);
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
    } else if (is_first && cs->stats.cmds) {
       const uint16_t allowed =
-         HK_SYNC_XFER | HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         HK_SYNC_XFER | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX |
+         HK_SYNC_GFX_MEM;
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
    } else if (cs->sync.kind != (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) {
@@ -3240,6 +3241,7 @@ hk_render_pack_pre_cs_coalesce(
 
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
+            merged.anatomy_strong_tails += s->anatomy_strong_tails;
             merged.scratch.cs.main |= s->scratch.cs.main;
             merged.scratch.cs.preamble |= s->scratch.cs.preamble;
             merged.uses_sampler_heap |= s->uses_sampler_heap;
