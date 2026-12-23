@@ -993,7 +993,7 @@ test_fs_root_slice(bool by_address)
 
    /* A set change with the push constants still ahead of the root uploads the
     * root, and both programs read that one. */
-   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
