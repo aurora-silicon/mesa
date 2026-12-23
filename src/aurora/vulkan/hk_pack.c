@@ -833,7 +833,13 @@ hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
    uint16_t kinds = prior;
    u_foreach_bit(k, hk_sync_chain_kinds(prior) & left->any)
       kinds |= left->prior[k];
-   /* A vertex half takes over only the renders that wrote memory. */
+   /* Of the renders transfer work waits for, a dependency narrowed to memory
+    * writers takes over those, as the resolver does (chain_writers()). */
+   if ((prior & HK_SYNC_XFER_MEM) &&
+       (left->prior[util_logbase2(HK_SYNC_XFER)] &
+        (HK_SYNC_GFX | HK_SYNC_COMPUTE)))
+      kinds |= HK_SYNC_GFX_MEM;
+   /* The same for a vertex half and what the compute stages wait for. */
    if (prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
       u_foreach_bit(k, (HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) & left->any)
          kinds |= hk_sync_vertex_prior(left->prior[k]);

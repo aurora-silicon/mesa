@@ -380,13 +380,15 @@ hk_sync_chain_kinds_any(uint16_t prior)
 
 /* What the vertex half of a render takes of a dependency on the render
  * subqueue: the renders that wrote memory. HK_SYNC_GFX_MEM is every one of
- * them, transfer renders included, so where it stands for HK_SYNC_GFX no
- * chain can add another. */
+ * them, transfer renders and the compute work of this subqueue included, so
+ * where it stands for HK_SYNC_GFX no chain can add another. Naming the compute
+ * work as well would chain to whole renders. */
 static inline uint16_t
 hk_sync_vertex_prior(uint16_t prior)
 {
    if (prior & HK_SYNC_GFX) {
-      prior = (prior & ~(HK_SYNC_GFX | HK_SYNC_CHAIN_GFX)) | HK_SYNC_GFX_MEM;
+      prior = (prior & ~(HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_CHAIN_GFX)) |
+              HK_SYNC_GFX_MEM;
       if (prior & HK_SYNC_XFER)
          prior = (prior & ~HK_SYNC_XFER) | HK_SYNC_XFER_MEM;
    }
@@ -558,7 +560,7 @@ struct hk_sync_footprint {
     * transition, so narrowed COLOR_ATTACHMENT_OUTPUT barriers must check
     * earlier renders' read_img_bloom for WAR ordering. Attachment-optimal
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
-    * without an explicit VkImageMemoryBarrier2 transition. */
+    * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
@@ -1265,7 +1267,8 @@ struct hk_sync_state {
     * srcStageMask = NONE or attachment-only paired with a color-attachment
     * memory barrier), so narrowed attachment barriers still check WAR
     * against read_img_bloom for those images even in attachment-optimal
-    * layouts. */
+    * layouts. Also of images a render pass transitions as it begins, with no
+    * image barrier (hk_sync_pass_transition()). */
    uint64_t att_transition_bloom;
    /* Latest VDM stream present when att_transition_bloom was last populated.
     * Layout transitions only order WAR against renders at or before this
@@ -1908,6 +1911,13 @@ void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
+
+/* The pass instance being begun changes the layout of an attachment with no
+ * image barrier (hk_attachment::initial_transition): record the transition as
+ * if one had, before hk_sync_pass_footprints_done(). */
+void hk_sync_pass_transition(struct hk_cmd_buffer *cmd,
+                             const struct vk_image *image);
+
 /* The open pass instance's clear of the layers [layer0, layer1) of this
  * attachment level is done as a compute fill, before
  * hk_sync_replace_render(). */
@@ -1993,8 +2003,9 @@ bool hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
                                       const uint64_t wait_floor[HK_SYNC_NUM_SQ],
                                       bool host_flush);
 
-/* The driver's own resolve pass after a render: waits on the render. */
-void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd);
+/* The driver's own resolve pass after a render: waits on the render, also on
+ * the parts of a resumed one in earlier command buffers. */
+void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed);
 void hk_sync_resolve_end(struct hk_cmd_buffer *cmd);
 
 struct hk_image;
@@ -2047,6 +2058,37 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
+
+/* What the barriers of command buffers merged into one command make each
+ * destination class wait for on each subqueue. */
+struct hk_sync_tails {
+   /* The kinds the barriers name, and those they chain to, with the stages that
+    * chains to work before the run continue from (HK_SYNC_CHAIN_STAGES). */
+   uint16_t kinds[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   /* Those that a barrier only chains to, in an earlier member. */
+   uint16_t chained[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+};
+
+/* Command buffers merged into one command resolve as one. For later work and
+ * for the renders in it, the merged command keeps the chains between the
+ * barriers of its members (hk_render_pack_add_ex()). For the compute work it
+ * moves, and for work it does not know, a chain from one member to the next can
+ * lose a wait. Note the barriers of each member, and end the run before a
+ * stream that would lose one. Barrier-only command buffers are folded into the
+ * packet directly by render_pack_fold_bridge_reqs(); hk_sync_tails_chain() is
+ * kept for unit-test coverage of raw tail chaining.
+ * `inside` are the kinds of the members' work on each subqueue that the merged
+ * command does not order by itself, and `sqs` the subqueues on which the stream
+ * can lose a wait. The kinds of work do not tell a member from work before the
+ * run, so this can end a run that loses nothing. */
+void hk_sync_note_tails(struct hk_sync_tails *tails,
+                        const struct hk_cmd_buffer *cmd);
+bool hk_sync_stream_chains(const struct hk_sync_tails *tails,
+                           const uint16_t inside[HK_SYNC_NUM_SQ],
+                           const struct hk_cs *cs, unsigned sqs);
+bool hk_sync_tails_chain(const struct hk_sync_tails *tails,
+                         const uint16_t inside[HK_SYNC_NUM_SQ],
+                         const struct hk_cmd_buffer *cmd);
 
 /* The barrier fields of the compute command that ends a submission with the
  * host flush its command buffers deferred (hk_sync_defer_host_flush()),
