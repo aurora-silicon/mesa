@@ -2032,17 +2032,26 @@ test_gen4_fold_known_bias_nir(void)
          CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, NULL) ==
                HK_LOD_BIAS_EMU_MASK);
 
-         /* Without an immediate level, only a zero bias is known. So it is for
-          * a cube comparison, whose level has to be in a register. */
+         /* Without an immediate level, only a zero bias is known. For a cube
+          * comparison on AGX3B, whose level or bias has to be in a register,
+          * constant nonzero txl and constant txb also keep loading a zero bias.
+          */
          const uint8_t loaded = biases[c] == 0.0f ? 0 : HK_LOD_BIAS_EMU_MASK;
+         const uint8_t cube_shadow_loaded =
+            (loaded || op == nir_texop_txb || op == nir_texop_txl)
+               ? HK_LOD_BIAS_EMU_MASK
+               : 0;
          CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &no_immediate) ==
                loaded);
          tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
          CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &lookup) ==
-               (shadow ? loaded : 0));
+               (shadow ? cube_shadow_loaded : 0));
          if (loaded) {
             CHECK(!hk_nir_fold_known_lod_bias(b.shader, &no_immediate));
-            CHECK(!shadow || !hk_nir_fold_known_lod_bias(b.shader, &lookup));
+            CHECK(tex->backend_flags == 0);
+         }
+         if (shadow && cube_shadow_loaded) {
+            CHECK(!hk_nir_fold_known_lod_bias(b.shader, &lookup));
             CHECK(tex->backend_flags == 0);
          }
          tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
