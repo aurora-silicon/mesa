@@ -16524,7 +16524,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          agx3b && nir->info.stage == MESA_SHADER_COMPUTE;
       NIR_PASS(unrolled, nir, agx_nir_unroll_runtime_loops_ex, m5_unroll_factor,
                320, m5_unroll_widest, rotate_main,
-               m5 && nir->info.stage == MESA_SHADER_COMPUTE);
+               (agx3b || m5) && nir->info.stage == MESA_SHADER_COMPUTE);
       if (unrolled)
          agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
                                loop_nir_opts);
