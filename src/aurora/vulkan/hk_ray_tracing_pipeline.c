@@ -41,6 +41,7 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_rt_dedup.h"
 #include "hk_rt_inlining.h"
+#include "hk_rt_payload.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/lib/agx_bo.h"
 
@@ -3417,6 +3418,14 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
    unsigned next_pc = HK_RT_CONT_PC_FIRST_PART, object = 0;
    unsigned next_leaf = HK_RT_CONT_PC_FIRST_LEAF;
 
+   struct hk_rt_payload_use *payloads = rzalloc(ctx, struct hk_rt_payload_use);
+   for (unsigned i = 0; i < pipeline->stage_count; ++i) {
+      nir_shader *stage = pipeline->stages[i]->nir;
+      if (!only_raygen || stage->info.stage != MESA_SHADER_RAYGEN ||
+          stage == only_raygen)
+         hk_rt_payload_gather(stage, payloads);
+   }
+
    for (unsigned i = 0; i < pipeline->stage_count; ++i) {
       nir_shader *stage = pipeline->stages[i]->nir;
       const uint32_t own = stage->scratch_size;
@@ -3435,6 +3444,9 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
       }
 
       nir_shader *entry = nir_shader_clone(ctx, stage);
+      /* The stack is in memory, where nothing else finds these stores. */
+      if (hk_rt_payload_remove_dead_stores(entry, payloads))
+         NIR_PASS(_, entry, nir_opt_dce);
       NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
                nir_metadata_control_flow, &compiler->m5_rt);
       nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(entry)) {
@@ -5146,6 +5158,11 @@ hk_compile_ray_tracing_stages(
 
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_function_temp,
                nir_address_format_32bit_offset);
+
+      /* Array elements are at `index * stride`.  hk_rt_payload_gather() needs
+       * to see which word that is. */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
 
       /* A shaderRecordEXT block is not a variable.  vtn builds a deref_cast of
        * nir_load_shader_record_ptr() in nir_var_mem_constant
