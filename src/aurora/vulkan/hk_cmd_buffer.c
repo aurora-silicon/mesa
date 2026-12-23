@@ -3356,7 +3356,7 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, info)) {
       cmd->g17p_storage.barrier_buf_alias_flush = true;
       src_kinds |= HK_SYNC_ALL;
-      *dst_kinds |= HK_SYNC_ALL;
+      *dst_kinds |= hk_sync_second_scope(HK_SYNC_ALL);
       any = true;
    }
 
@@ -3580,63 +3580,16 @@ hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
                          VK_ACCESS_2_MEMORY_READ_BIT));
 }
 
-/* The stages (enum hk_chain_stages) that a barrier takes a dependency chain to,
- * or none if it starts from no stage in from. A first scope takes in the stages
- * before the ones it names and a second scope the stages after them, so COPY ->
- * VERTEX_SHADER then VERTEX_INPUT -> COPY form no chain, but COPY ->
- * VERTEX_INPUT then VERTEX_SHADER -> COPY do. A graphics stage in none of the
- * three groups below counts as all of them. */
+/* The stages (hk_sync_chain_dst()) that a barrier takes a dependency chain to,
+ * or none if it starts from no stage in from. COPY -> VERTEX_SHADER then
+ * VERTEX_INPUT -> COPY form no chain, but COPY -> VERTEX_INPUT then
+ * VERTEX_SHADER -> COPY do. */
 static uint16_t
 hk_barrier_chain_link(uint16_t from, VkPipelineStageFlags2 src_stages,
                       VkPipelineStageFlags2 dst_stages)
 {
-   const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-   const VkPipelineStageFlags2 input =
-      indirect |
-      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
-   const VkPipelineStageFlags2 geom =
-      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
-   const VkPipelineStageFlags2 frag =
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-   const uint16_t other = HK_CHAIN_COMPUTE | HK_CHAIN_XFER;
-   const uint16_t gfx = HK_SYNC_GFX | HK_SYNC_GFX_FRAG;
-
-   /* Draw indirect is the first stage of a dispatch too. It does not wait for
-    * the compute shader, so as a first scope it stands for graphics alone. */
-   uint16_t src = hk_sync_kinds_src(src_stages & ~indirect) & other;
-   if (hk_sync_kinds_src(src_stages) & gfx)
-      src |= HK_CHAIN_INPUT;
-   if (hk_sync_kinds_src(src_stages & ~input) & gfx)
-      src |= HK_CHAIN_GEOM;
-   if (hk_sync_kinds_src(src_stages & ~(input | geom)) & gfx)
-      src |= HK_CHAIN_FRAG;
-   if (!(src & from))
-      return 0;
-
-   /* As a second scope it takes in the compute shader, and ALL_GRAPHICS holds
-    * it. */
-   if (dst_stages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
-      dst_stages |= indirect;
-   uint16_t dst = hk_sync_kinds_dst(dst_stages) & other;
-   if (hk_sync_kinds_dst(dst_stages) & gfx)
-      dst |= HK_CHAIN_FRAG;
-   if (hk_sync_kinds_dst(dst_stages & ~frag) & gfx)
-      dst |= HK_CHAIN_GEOM;
-   if (hk_sync_kinds_dst(dst_stages & ~(geom | frag)) & gfx)
-      dst |= HK_CHAIN_INPUT;
-   return dst;
+   return hk_sync_chain_src(src_stages) & from ? hk_sync_chain_dst(dst_stages)
+                                               : 0;
 }
 
 /* The same for a whole dependency. Its barriers do not continue each other, so
@@ -3843,14 +3796,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
-      if (agx_chip_is_agx3d(dev->dev.chip))
+      if (agx_chip_is_agx3d(dev->dev.chip)) {
          hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
-      else if (agx_chip_command_stream_generation(dev->dev.chip) ==
-               AGX_CS_GENERATION_AGX2)
+      } else if (agx_chip_command_stream_generation(dev->dev.chip) ==
+                 AGX_CS_GENERATION_AGX2) {
+         hk_sync_dependency_chains(pDependencyInfo, &src_kinds, &dst_kinds);
          hk_sync_barrier(cmd, src_kinds, dst_kinds);
-      else
+      } else {
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      }
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       if (unlikely(cmd->pass_merge.valid))
@@ -3980,7 +3935,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                                      &chain_fetch)
          : 0;
    const bool xfer_chain =
-      (chain_links & HK_CHAIN_XFER) &&
+      (chain_links & HK_SYNC_XFER) &&
       ((exec_only && !hk_sync_dependency_has_host_access(pDependencyInfo)) ||
        !(src_kinds &
          (HK_SYNC_COMPUTE | HK_SYNC_XFER | (fs2cs_stream ? HK_SYNC_GFX : 0))));
@@ -4275,19 +4230,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->pending_xfer_reaches |= chain_links;
       if (!exec_only) {
          cs->pending_xfer_reaches |= hk_dependency_chain_links(
-            pDependencyInfo, HK_CHAIN_XFER, &chain_fetch);
+            pDependencyInfo, HK_SYNC_XFER, &chain_fetch);
       }
       cs->pending_xfer_chain |= chain_fetch;
    }
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
-   /* hk_sync maps ALL_GRAPHICS as render work only, so it misses a chain
-    * through DRAW_INDIRECT. Record what the chain adds up to, a
-    * transfer-to-transfer dependency, or the next upload may start a stream
-    * that does not wait for the ones before. */
-   if (xfer_chain)
-      hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_XFER);
    hk_sync_note_gfx_chain(cs, pDependencyInfo);
 
    /* The dependency was dealt with in the stream above: it is flushed or

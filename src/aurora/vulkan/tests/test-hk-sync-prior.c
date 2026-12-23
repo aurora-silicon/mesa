@@ -5243,6 +5243,7 @@ stage_barrier(struct hk_cmd_buffer *cmd, bool agx2, VkPipelineStageFlags2 src,
    }
    uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(&info, false, &src_kinds, &dst_kinds);
+   hk_sync_dependency_chains(&info, &src_kinds, &dst_kinds);
    hk_sync_barrier(cmd, src_kinds, dst_kinds);
 }
 

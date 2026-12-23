@@ -582,7 +582,9 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                                        event->ts_offset_B, HK_EVENT_SLOT_SIZE);
             }
          }
-         hk_sync_after_stream(cmd, cs, dst_kinds);
+         uint16_t poll_src = 0, poll_dst = dst_kinds;
+         hk_sync_dependency_chains(&pDependencyInfos[i], &poll_src, &poll_dst);
+         hk_sync_after_stream(cmd, cs, poll_dst);
          hk_cmd_buffer_end_compute(cmd);
          brl_sync_event_poll(cmd, cs);
       }
@@ -652,7 +654,8 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
                            imageMemoryBarrierCount, pImageMemoryBarriers);
    if (cmd->sync.brl_event_poll) {
-      const uint16_t dst_kinds = hk_sync_kinds_dst(dstStageMask);
+      const uint16_t dst_kinds = hk_sync_kinds_dst(dstStageMask) |
+                                 hk_sync_chain_classes(dstStageMask);
       if (dst_kinds)
          hk_sync_after_stream(cmd, cmd->sync.brl_event_poll, dst_kinds);
    }

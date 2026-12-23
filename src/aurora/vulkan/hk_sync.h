@@ -160,9 +160,34 @@ enum hk_sync_kind {
     * once it draws with a pre-rasterization shader that may read a UBO
     * (hk_sync_vertex_ubo()). */
    HK_SYNC_GFX_VTX_UBO = 1 << 11,
+
+   /* How far a dependency chain has got, for the stages that the classes above
+    * do not tell apart. Never a stream's kind, and no stream waits for a
+    * requirement on one: only a later dependency that starts there takes it
+    * over (hk_sync_chain_kinds()). In a requirement's first scope they say
+    * where in the pipeline its graphics stages end, next to HK_SYNC_GFX
+    * (hk_sync_first_scope()). */
+
+   /* Draw indirect, index and vertex input. */
+   HK_SYNC_CHAIN_INPUT = 1 << 12,
+   /* The shaders before the fragment shader. */
+   HK_SYNC_CHAIN_GEOM = 1 << 13,
+   /* The compute shader. ALL_GRAPHICS and DRAW_INDIRECT as a second scope
+    * reach it, since a dispatch reads its indirect parameters first, but they
+    * do not make dispatches wait as HK_SYNC_COMPUTE does. */
+   HK_SYNC_CHAIN_COMPUTE = 1 << 14,
 };
 
-#define HK_SYNC_NUM_KINDS 12
+#define HK_SYNC_NUM_KINDS 15
+
+/* The destination classes that only chains read. */
+#define HK_SYNC_CHAIN_CLASSES                                                  \
+   (HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM | HK_SYNC_CHAIN_COMPUTE)
+
+/* The graphics stages a first scope ends with. It takes in the ones before
+ * them, so it has their bits too. */
+#define HK_SYNC_CHAIN_GFX                                                      \
+   (HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM | HK_SYNC_GFX_FRAG)
 
 /* The graphics stages in the order of the pipeline, as coarse as a dependency
  * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
@@ -226,18 +251,60 @@ hk_sync_full_kinds(uint16_t kinds)
              : kinds;
 }
 
+/* A first scope with the stages its chains continue from. Scopes that come from
+ * Vulkan stages name them (hk_sync_chain_src()); one that has only kinds may
+ * hold any stage of its work. Requirements are merged by OR, so every scope
+ * that names graphics or compute work has to say this. */
+static inline uint16_t
+hk_sync_first_scope(uint16_t src_kinds)
+{
+   if (src_kinds & (HK_SYNC_CHAIN_GFX | HK_SYNC_CHAIN_COMPUTE))
+      return src_kinds;
+   return src_kinds | (src_kinds & HK_SYNC_GFX ? HK_SYNC_CHAIN_GFX : 0) |
+          (src_kinds & HK_SYNC_COMPUTE ? HK_SYNC_CHAIN_COMPUTE : 0);
+}
+
+/* A second scope with the classes that carry its chains, in the same way: from
+ * hk_sync_chain_dst(), or everything its kinds may stand for. */
+static inline uint16_t
+hk_sync_second_scope(uint16_t dst_kinds)
+{
+   const uint16_t pre_raster = HK_SYNC_GFX | HK_SYNC_GFX_IMG |
+                               HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                               HK_SYNC_GFX_VTX_UBO;
+   if (!(dst_kinds & HK_SYNC_CHAIN_CLASSES) && (dst_kinds & pre_raster))
+      dst_kinds |= HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM;
+   return dst_kinds;
+}
+
 /* The classes whose carried requirements a dependency on the kinds in prior
  * takes over. What earlier command buffers made work of those kinds wait for
  * comes before this dependency's first scope, so it comes before its second
  * scope too, whether or not such work was recorded in between: COPY ->
  * FRAGMENT at the end of one command buffer and FRAGMENT -> COPY at the start
  * of the next order the two copies. barrier_source_dependencies_from_req()
- * does the same within a command buffer. Timestamps and query resets are in
- * no pipeline barrier's scope and start no chain. */
+ * does the same within a command buffer.
+ *
+ * A graphics stage takes over only what it or an earlier stage waits for: COPY
+ * -> VERTEX_SHADER then INDEX_INPUT -> COPY form no chain. Every graphics
+ * dependency reaches the fragment stages, so a scope that holds them reads the
+ * classes of graphics work, which image barriers may have narrowed, and not
+ * the chain classes. Timestamps and query resets are in no pipeline barrier's
+ * scope and start no chain. */
 static inline uint16_t
 hk_sync_chain_kinds(uint16_t prior)
 {
-   return hk_sync_full_kinds(prior & ~(HK_SYNC_STAMP | HK_SYNC_QRESET));
+   const uint16_t scope = hk_sync_first_scope(prior);
+   uint16_t kinds = scope & HK_SYNC_XFER;
+   if (scope & HK_SYNC_GFX_FRAG)
+      kinds |= hk_sync_full_kinds(HK_SYNC_GFX);
+   else if (scope & HK_SYNC_CHAIN_GEOM)
+      kinds |= HK_SYNC_CHAIN_GEOM;
+   else if (scope & HK_SYNC_CHAIN_INPUT)
+      kinds |= HK_SYNC_CHAIN_INPUT;
+   if (scope & HK_SYNC_CHAIN_COMPUTE)
+      kinds |= HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE;
+   return kinds;
 }
 
 /* Subqueue index: 0 render (VDM), 1 compute (CDM). */
@@ -1406,6 +1473,25 @@ void brl_sync_transition_end(struct hk_cmd_buffer *cmd, uint16_t dst_kinds);
 void hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
                               uint16_t *src, uint16_t *dst);
 
+/* The stages a dependency chain can continue from in a first scope, and those
+ * it reaches in a second one: HK_SYNC_CHAIN_INPUT, HK_SYNC_CHAIN_GEOM and
+ * HK_SYNC_GFX_FRAG for the graphics stages in the order they run,
+ * HK_SYNC_CHAIN_COMPUTE and HK_SYNC_XFER. A first scope takes in the stages
+ * before the ones it names and a second scope the stages after them. Two
+ * barriers form a chain if hk_sync_chain_dst() of the first and
+ * hk_sync_chain_src() of the second have a stage in common. */
+uint16_t hk_sync_chain_src(VkPipelineStageFlags2 stages);
+uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
+
+/* The chain classes a second scope raises besides its kinds
+ * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
+uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
+
+/* Add the chains of all barriers of a dependency to the scopes that
+ * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
+void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
+                               uint16_t *dst);
+
 /* Whether a dependency performs a device-to-host memory domain operation: a
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
  * stage in its destination scope. */
@@ -1446,7 +1532,9 @@ struct hk_cs *hk_sync_host_flush(struct hk_cmd_buffer *cmd,
 uint16_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
 
 /* Record an execution dependency: all earlier streams of the source kinds
- * complete before any later stream of the destination kinds starts. */
+ * complete before any later stream of the destination kinds starts. Kinds
+ * without the stages of hk_sync_chain_src() and hk_sync_chain_dst() chain as
+ * any stage of that work. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
