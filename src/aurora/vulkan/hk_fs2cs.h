@@ -45,7 +45,9 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
-#define HK_FS2CS_MAX_PIXELS 600000u
+/* Includes a 1024x640 target, the largest level of a common bloom chain, so
+ * that the first and last pass join the smaller levels in one compute stream. */
+#define HK_FS2CS_MAX_PIXELS (1024u * 640u)
 
 #define HK_FS2CS_MAX_RTS 4
 
