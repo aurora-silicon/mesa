@@ -217,30 +217,30 @@ test_mesh_line_stipple_lowering(void)
 }
 
 /* The record of a stippled line: the column (row, if y-major) its pattern
- * starts at, and how many columns it draws. A fragment's position in the
- * pattern is its distance from the start (agx_nir_lower_line_stipple()). */
+ * starts at, how many columns it draws, and whether it goes toward lower
+ * coordinates. A fragment's position in the pattern is its distance from the
+ * start in that direction (agx_nir_lower_line_stipple()). */
 struct line_record {
    int32_t start;
    uint32_t steps;
-   bool y_major;
+   bool y_major, backward;
+   uint32_t words[2];
 };
 
 struct test_line {
    float x0, y0, x1, y1;
 };
 
-/* The rows of a viewport. */
 struct test_viewport {
-   float top, height;
+   float left, top, width, height;
 };
 
 #define RECORD_ROOT_B   64
-#define RECORD_SCALE    512.0f
-#define RECORD_VIEWPORT ((struct test_viewport){0.0f, 2 * RECORD_SCALE})
+#define RECORD_VIEWPORT ((struct test_viewport){0.0f, 0.0f, 1024.0f, 1024.0f})
 
 struct record_root {
    uint32_t flags;
-   float scale_y, trans_y;
+   float scale_x, scale_y, trans_x, trans_y;
 };
 
 static bool
@@ -257,8 +257,8 @@ lower_record_root(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!nir_src_is_const(intr->src[0]))
       return false;
    if (nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B) {
-      nir_def_replace(&intr->def, nir_imm_vec4(b, RECORD_SCALE, root->scale_y,
-                                               RECORD_SCALE, root->trans_y));
+      nir_def_replace(&intr->def, nir_imm_vec4(b, root->scale_x, root->scale_y,
+                                               root->trans_x, root->trans_y));
    } else {
       assert(nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B + 16);
       nir_def_replace(&intr->def, nir_imm_int(b, root->flags));
@@ -276,6 +276,7 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
                       struct line_record *out)
 {
    /* As the driver computes it from the API's viewport. */
+   const float scale_x = vp.width * 0.5f, trans_x = vp.left + scale_x;
    const float scale_y = (flip ? -vp.height : vp.height) * 0.5f;
    const float trans_y = (flip ? vp.top + vp.height : vp.top) + scale_y;
    nir_builder b = nir_builder_init_simple_shader(
@@ -283,11 +284,11 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
    for (unsigned i = 0; i < count; ++i) {
       /* The viewport maps multiples of 1/1024 pixel exactly. */
       const float w = i & 1 ? 2.0f : 1.0f;
-      const float sx = w / RECORD_SCALE, sy = w / scale_y;
+      const float sx = w / scale_x, sy = w / scale_y;
       nir_def *p[2] = {
-         nir_imm_vec4(&b, (lines[i].x0 - RECORD_SCALE) * sx,
+         nir_imm_vec4(&b, (lines[i].x0 - trans_x) * sx,
                       (lines[i].y0 - trans_y) * sy, 0.5f * w, w),
-         nir_imm_vec4(&b, (lines[i].x1 - RECORD_SCALE) * sx,
+         nir_imm_vec4(&b, (lines[i].x1 - trans_x) * sx,
                       (lines[i].y1 - trans_y) * sy, 0.5f * w, w),
       };
       nir_def *record;
@@ -295,17 +296,19 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
          record = agx_nir_mesh_line_stipple_record(&b, p[0], p[1],
                                                    RECORD_ROOT_B, false);
       } else {
-         nir_def *half = nir_imm_float(&b, RECORD_SCALE);
          record = libagx_line_stipple_segment_record(
-            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide), half,
-            nir_imm_float(&b, scale_y), half, nir_imm_float(&b, trans_y));
+            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide),
+            nir_imm_float(&b, scale_x), nir_imm_float(&b, scale_y),
+            nir_imm_float(&b, trans_x), nir_imm_float(&b, trans_y));
       }
       nir_store_global(&b, record, nir_imm_int64(&b, i * 8), .align_mul = 4);
    }
 
    struct record_root root = {
       .flags = 1u | (wide ? 4u : 0u),
+      .scale_x = scale_x,
       .scale_y = scale_y,
+      .trans_x = trans_x,
       .trans_y = trans_y,
    };
    bool progress;
@@ -332,11 +335,14 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
          assert(intr->intrinsic == nir_intrinsic_store_global);
          assert(nir_src_is_const(intr->src[0]) &&
                 nir_src_is_const(intr->src[1]));
-         const uint32_t word = nir_src_comp_as_uint(intr->src[0], 1);
+         const int32_t start = nir_src_comp_as_int(intr->src[0], 0);
+         const uint32_t steps = nir_src_comp_as_uint(intr->src[0], 1);
          out[nir_src_as_uint(intr->src[1]) / 8] = (struct line_record){
-            .start = nir_src_comp_as_int(intr->src[0], 0),
-            .steps = mesh ? 0 : word >> 1,
-            .y_major = word & 1,
+            .start = start >> 1,
+            .steps = mesh ? 0 : steps >> 1,
+            .y_major = steps & 1,
+            .backward = start & 1,
+            .words = {start, steps},
          };
          stores++;
       }
@@ -378,7 +384,7 @@ reference_record(const struct test_line *l)
    const int dir = u[0] < u[1] ? 1 : -1;
    const int rows[2] = {floorf(MIN2(v[0], v[1])) - 1,
                         floorf(MAX2(v[0], v[1])) + 1};
-   struct line_record r = {.y_major = y_major};
+   struct line_record r = {.y_major = y_major, .backward = dir < 0};
    for (int c = floorf(u[0]) - 2 * dir; c != (int)floorf(u[1]) + 3 * dir;
         c += dir) {
       bool drawn = false;
@@ -433,6 +439,7 @@ reference_wide_record(const struct test_line *l)
       .start = u0 < u1 ? first : end - 1,
       .steps = end - first,
       .y_major = y_major,
+      .backward = u1 < u0,
    };
 }
 
@@ -456,12 +463,14 @@ check_line_record(const char *path, const struct test_line *l, bool wide,
    if (!want->steps && (!has_steps || !got->steps))
       return true;
    if (got->start == want->start && got->y_major == want->y_major &&
+       got->backward == want->backward &&
        (!has_steps || got->steps == want->steps))
       return true;
 
-   fprintf(stderr, "FAIL %s, width %s%s: line %g,%g -> %g,%g: starts at %d",
+   fprintf(stderr,
+           "FAIL %s, width %s%s: line %g,%g -> %g,%g: starts at %d, goes %s",
            path, wide ? "2 or more" : "1", flip ? ", flipped viewport" : "",
-           l->x0, l->y0, l->x1, l->y1, got->start);
+           l->x0, l->y0, l->x1, l->y1, got->start, got->backward ? "-" : "+");
    if (has_steps)
       fprintf(stderr, ", draws %u", got->steps);
    const int dir = l->x1 + l->y1 > l->x0 + l->y0 ? 1 : -1;
@@ -660,10 +669,10 @@ test_viewport_edges(void)
    static const float outside[] = {10.0f, 0.25f, 0.0f},
                       slopes[] = {0.0f, 0.25f};
    static const struct test_viewport viewports[] = {
-      {0.0f, 1024.0f},
-      {64.0f, 1024.0f},
+      RECORD_VIEWPORT,
+      {0.0f, 64.0f, 1024.0f, 1024.0f},
       /* 100 + height / 2 - height / 2 is less than 100 here. */
-      {100.0f, 1012.7f},
+      {0.0f, 100.0f, 1024.0f, 1012.7f},
    };
    struct test_line lines[128];
    struct line_record want[ARRAY_SIZE(lines)], got[ARRAY_SIZE(lines)];
@@ -695,7 +704,8 @@ test_viewport_edges(void)
          const struct test_line line =
             up ? (struct test_line){down.x1, down.y1, down.x0, down.y0} : down;
          const struct line_record all = reference_record(&line);
-         struct line_record r = {.y_major = all.y_major};
+         struct line_record r = {.y_major = all.y_major,
+                                 .backward = all.backward};
          for (unsigned s = 0; s < all.steps; ++s) {
             const int row = all.start + (up ? -1 : 1) * (int)s;
             if (row >= top && row < bottom && !r.steps++)
@@ -721,6 +731,171 @@ test_viewport_edges(void)
          }
       }
    }
+   assert(!failures);
+}
+
+/* What the prolog of the fragment shader knows about a fragment. */
+struct prolog_inputs {
+   uint32_t record[2];
+   unsigned x, y;
+   uint16_t pattern;
+};
+
+static bool
+lower_prolog_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct prolog_inputs *in = data;
+   nir_def *value;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_coefficients_agx: {
+      assert(nir_intrinsic_io_semantics(intr).location ==
+             AGX_LINE_STIPPLE_SLOT);
+      nir_def *word = nir_imm_int(b, in->record[nir_intrinsic_component(intr)]);
+      value = nir_vec3(b, nir_imm_int(b, 0), nir_imm_int(b, 0), word);
+      break;
+   }
+   case nir_intrinsic_load_pixel_coord:
+      value = nir_vec2(b, nir_imm_intN_t(b, in->x, 16),
+                       nir_imm_intN_t(b, in->y, 16));
+      break;
+   case nir_intrinsic_load_line_stipple_params_agx:
+      value = nir_imm_int(b, in->pattern);
+      break;
+   case nir_intrinsic_load_line_stipple_recip_agx:
+      value = nir_imm_int(b, 0);
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+/* Whether the prolog leaves a fragment alive, by folding it. */
+static bool
+prolog_shows_fragment(struct prolog_inputs in)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "line_stipple_prolog");
+   const struct agx_fs_prolog_key key = {
+      .api_sample_mask = 0xff,
+      .line_stipple = true,
+      .run_zs_tests = true,
+      .nr_samples = 1,
+      .cf_base = 4,
+   };
+   agx_nir_fs_prolog(&b, &key);
+   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_prolog_inputs,
+            nir_metadata_control_flow, &in);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+
+   unsigned live = 0xff, updates = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         assert(intr->intrinsic == nir_intrinsic_sample_mask_agx);
+         live &= ~nir_src_as_uint(intr->src[0]) | nir_src_as_uint(intr->src[1]);
+         updates++;
+      }
+   }
+   assert(updates && (live == 0 || live == 0xff));
+   ralloc_free(b.shader);
+   return live;
+}
+
+/* A line that comes in over an edge of the viewport starts there. If the edge
+ * is between two pixels, the scissor has to show the pixel that it goes
+ * through, and the hardware draws that pixel. It is not a part of the line if
+ * the line starts after its center, so the fragment shader has to hide it. This
+ * goes from the line to its fragments, in all four directions. */
+static void
+test_fragments_at_viewport_edges(void)
+{
+   static const struct test_viewport viewports[] = {
+      /* From 10.7 to 100.2, from 10.3 to 100.6, and with whole edges. */
+      {10.7f, 10.7f, 89.5f, 89.5f},
+      {10.3f, 10.3f, 90.3f, 90.3f},
+      {10.0f, 10.0f, 90.0f, 90.0f},
+   };
+   const uint16_t pattern = 0x3b0b;
+   unsigned failures = 0, hidden = 0;
+
+   for (unsigned view = 0; view < 2 * ARRAY_SIZE(viewports); ++view) {
+      const struct test_viewport vp = viewports[view / 2];
+      const bool flip = view & 1;
+      const float low = vp.left, high = vp.left + vp.width;
+      struct test_line lines[4 * 4];
+      struct line_record want[ARRAY_SIZE(lines)], got[ARRAY_SIZE(lines)];
+
+      for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i) {
+         const bool y_major = i & 1, backward = i & 2;
+         const float v = 50.0f + (i >> 2) * 0.25f, from = backward ? 110 : 2,
+                     edge = backward ? high : low;
+         lines[i] = y_major ? (struct test_line){v, from, v, 50.0f}
+                            : (struct test_line){from, v, 50.0f, v};
+         const struct test_line inside =
+            snapped(y_major ? &(struct test_line){v, edge, v, 50.0f}
+                            : &(struct test_line){edge, v, 50.0f, v});
+         want[i] = reference_record(&inside);
+         /* A line down from the top edge starts in the bottom tip of the row
+          * above. The viewport hides that row, and the pattern does not count
+          * it (test_viewport_edges()). */
+         if (want[i].start + 1 == low) {
+            want[i].start++;
+            want[i].steps--;
+         }
+         assert(want[i].y_major == y_major && want[i].steps > 30);
+      }
+
+      for (int mesh = 1; mesh >= 0; --mesh) {
+         evaluate_line_records(lines, ARRAY_SIZE(lines), false, mesh, flip, vp,
+                               got);
+         for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i) {
+            const struct line_record *w = &want[i];
+            unsigned first, end;
+            agx_viewport_pixel_range(low, high, 0, 0, 128, &first, &end);
+
+            for (int pos = -2; pos < 18; ++pos) {
+               const unsigned u = w->start + (w->backward ? -pos : pos);
+               const unsigned v = 50, s0 = i;
+               if (u < first || u >= end)
+                  continue;
+
+               const bool shown = prolog_shows_fragment((struct prolog_inputs){
+                  .record = {got[i].words[0], (s0 << 1) | w->y_major},
+                  .x = w->y_major ? v : u,
+                  .y = w->y_major ? u : v,
+                  .pattern = pattern,
+               });
+               const bool wanted =
+                  pos >= 0 && (pattern >> ((s0 + pos) & 15) & 1);
+               hidden += pos < 0;
+               if (shown == wanted)
+                  continue;
+               fprintf(
+                  stderr,
+                  "FAIL %s%s: line %g,%g -> %g,%g in a viewport from %g to "
+                  "%g: %s %u is %s, position %d\n",
+                  mesh ? "mesh" : "kernel", flip ? ", flipped viewport" : "",
+                  lines[i].x0, lines[i].y0, lines[i].x1, lines[i].y1, low, high,
+                  w->y_major ? "row" : "column", u, shown ? "shown" : "hidden",
+                  pos);
+               failures++;
+            }
+         }
+      }
+   }
+   /* The scissor shows some pixels that the lines do not have. */
+   assert(hidden >= 16);
    assert(!failures);
 }
 
@@ -886,11 +1061,12 @@ main(void)
    test_fs_prolog_compile();
    test_mesh_line_stipple_lowering();
    test_line_is_wide();
+   test_fragments_at_viewport_edges();
    test_line_record_start();
    test_strip_joints();
    test_viewport_edges();
    test_stipple_table_size_bounds();
    puts(
-      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport edges, table bounds passed");
+      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, fragments at viewport edges, record start, strip joints, viewport edges, table bounds passed");
    return 0;
 }
