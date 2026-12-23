@@ -3004,8 +3004,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
    }
 
-   if (layout->candidates)
-      gen1_rq_find_overwritten(impl, &queries, &ops);
+   gen1_rq_find_overwritten(impl, &queries, &ops);
 
    /* Prove per-query SCS exclusivity via forward dataflow over basic blocks so
     * candidate instance pointers (SCS 9152) and BVH leaf geometry indices (SCS
@@ -3142,9 +3141,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          (state->cand_fields & GEN1_RQ_CAND_GEO) &&
          !state->cand_geo_uncond;
       /* Without candidates only hardware commits hits, and SCS keeps the last
-       * one across refills. */
+       * one across refills, unless another query overwrote SCS in between. */
       const bool can_defer_committed = layout->instance_traversal &&
-         state->exclusive_committed_scs &&
+         state->exclusive_committed_scs && !state->overwritten &&
          (!layout->candidates || (!state->needs_candidates && state->no_candidates));
       state->defer_committed_uv = can_defer_committed &&
          state->committed_uv_loads == 1;
