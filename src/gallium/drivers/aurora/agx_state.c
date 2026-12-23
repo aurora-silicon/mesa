@@ -16099,11 +16099,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linear counts live at bits 16..23 and its position-only reads carry no
        * varying components, so those shapes name their counts explicitly rather
        * than falling into the single-mode shift. The single-mode shape also
-       * stops at eight varying components and three coefficient bindings
-       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
-       * takes the linker's counts instead. */
+       * stops at eight varying components and three coefficient bindings, or
+       * two flat ones, and has no flat form for a render without colour
+       * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
+       * takes the linker's counts instead. For flat varyings within them, both
+       * ways give the same record. */
       if (color_varying &&
-          (mixed_cf || (!color->perspective && color->smooth) ||
+          (mixed_cf || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
