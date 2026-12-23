@@ -929,21 +929,6 @@ d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
  * GEM_CREATE / GEM_CLOSE.
  * ------------------------------------------------------------------------- */
 static void
-d3dkmt_evict(struct agx_d3dkmt_winsys *ws, agx_kmt_handle allocation)
-{
-   if (!ws->policy.needs_residency || ws->fns.Evict == NULL || allocation == 0)
-      return;
-
-   const agx_kmt_handle list[1] = {allocation};
-   struct agx_kmt_evict ev = {
-      .hDevice = ws->device,
-      .NumAllocations = 1,
-      .AllocationList = list,
-   };
-   (void)ws->fns.Evict(&ev);
-}
-
-static void
 d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
                       const struct agx_d3dkmt_allocation_record *record)
 {
@@ -952,15 +937,12 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
       return;
 
    /* The outer D3D runtime owns same-process imports. This winsys owns only
-    * the BO wrapper, GPUVA binding, and its own MakeResident ref (if taken),
-    * so balance MakeResident with Evict and stop before DestroyAllocation2. */
-   if (record->borrowed) {
-      if (record->made_resident && record->allocation != 0) {
-         (void)d3dkmt_wait_pending_va(ws);
-         d3dkmt_evict(ws, record->allocation);
-      }
+    * the BO wrapper and GPUVA binding, so stop before DestroyAllocation2.
+    * Do not Evict to balance MakeResident either: a BO is often freed after
+    * the runtime destroyed the allocation, and dxgkrnl answers an Evict of a
+    * dead handle by failing the whole device. Destruction drops residency. */
+   if (record->borrowed)
       return;
-   }
 
    (void)d3dkmt_wait_pending_va(ws);
 
@@ -1671,7 +1653,6 @@ agx_d3dkmt_bo_import_local_known(struct agx_device *dev,
               (unsigned)allocation, errno);
       return NULL;
    }
-   record.made_resident = true;
 
    enum agx_bo_flags flags = AGX_BO_NO_CACHE;
    if (kmd_flags & (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
@@ -1749,7 +1730,6 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
               (unsigned)allocation, errno);
       return NULL;
    }
-   record.made_resident = true;
 
    enum agx_bo_flags flags = AGX_BO_NO_CACHE;
    if (kmd.flags & (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
