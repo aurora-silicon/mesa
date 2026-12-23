@@ -18,6 +18,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -10934,9 +10935,11 @@ TEST_F(AGX3PackBinary, SkippedArmLandsOnTheJoinedPop)
 }
 
 /* Build: if (r0 < r2) { r6 = load } else { r6 = load } store r6; with each
- * arm's exec-none skip. */
+ * arm's exec-none skip. With `use`, store what it returns for r6 instead. */
 static void
-build_if_else_loads(agx_builder *b)
+build_if_else_loads(
+   agx_builder *b,
+   const std::function<agx_index(agx_builder *, agx_index)> &use = nullptr)
 {
    b->shader->stage = MESA_SHADER_COMPUTE;
    agx_block *entry = agx_start_block(b->shader);
@@ -10965,6 +10968,8 @@ build_if_else_loads(agx_builder *b)
 
    agx_builder pb = agx_init_builder(b->shader, agx_after_block(pop));
    agx_pop_exec(&pb, 1);
+   if (use)
+      value = use(&pb, value);
    agx_device_store(&pb, value, agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
                     AGX_FORMAT_I32, 1, 0, false);
    agx_stop(&pb);
@@ -10981,6 +10986,67 @@ TEST_F(AGX3PackBinary, IfElseArmsJoinWithoutDrains)
       build_if_else_loads(b);
       EXPECT_FALSE(pack(b).empty());
       EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+   }
+}
+
+/* An instruction that names one slot, after arms that each load its operand.
+ * One of the two slots has to be retired ahead of it, but an identity on the
+ * operand that names only that slot would race the load of the other. Whichever
+ * slots the loads get, one carrier on the destination names both. */
+TEST_F(AGX3PackBinary, JoinedArmLoadsRetireTogether)
+{
+   for (int e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+
+      /* Earlier loads, each used at once, move the next slot along */
+      for (unsigned before = 0; before < 9; ++before) {
+         SCOPED_TRACE(::testing::Message() << "enc=" << enc << " " << before);
+         agx_builder *b = builder(enc);
+         for (unsigned i = 0; i < before; ++i) {
+            agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(i),
+                               AGX_FORMAT_I32, 1, 0, false);
+            agx_iadd_to(b, agx_register(22, AGX_SIZE_32),
+                        agx_register(20, AGX_SIZE_32), agx_immediate(1), 0);
+         }
+
+         const agx_index result = agx_register(8, AGX_SIZE_32);
+         build_if_else_loads(b, [&](agx_builder *pb, agx_index value) {
+            agx_instr *sub =
+               agx_iadd_to(pb, result, agx_abs(value),
+                           agx_neg(agx_abs(agx_register(10, AGX_SIZE_32))), 0);
+            sub->saturate = true;
+            return result;
+         });
+
+         const std::vector<uint8_t> code = pack(b);
+         ASSERT_FALSE(code.empty());
+         EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+
+         auto has = [&](const uint8_t *bytes, uint8_t len) {
+            return std::search(code.begin(), code.end(), bytes, bytes + len) !=
+                   code.end();
+         };
+         const unsigned slots = enc == AGX_ISA_ENCODING_AGX3C ? 8 : 6;
+         const uint16_t src[2] = {6, 6};
+         const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_NONE,
+                                              AGX3_ALU_HINT_NONE};
+         unsigned together = 0;
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+         for (unsigned a = 0; a < slots; ++a) {
+            ASSERT_TRUE(agx3_alu_bit_reg(enc, AGX3_ALU_BAND, 6, src, hints,
+                                         1u << a, bytes, &len));
+            EXPECT_FALSE(has(bytes, len)) << "partial wait on slot " << a + 1;
+
+            for (unsigned c = a + 1; c < slots; ++c) {
+               ASSERT_TRUE(agx3_alu_band_identity_wait(
+                  enc, result.value, (1u << a) | (1u << c), bytes, &len));
+               together += has(bytes, len);
+            }
+         }
+         EXPECT_EQ(together, 1u);
+      }
    }
 }
 
