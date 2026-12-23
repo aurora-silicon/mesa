@@ -2358,7 +2358,10 @@ agx_nir_fs_epilog_g17p_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
          if (key->m5_coverage)
             NIR_PASS(opt_progress, b->shader, nir_opt_dead_cf);
       } while (opt_progress);
-      NIR_PASS(_, b->shader, agx_nir_hoist_g17p_zs_writes);
+      if (key->m5_coverage)
+         NIR_PASS(_, b->shader, agx_nir_hoist_m5_zs_writes);
+      else
+         NIR_PASS(_, b->shader, agx_nir_hoist_g17p_zs_writes);
    } else {
       /* A tile load returns one value however many samples its mask names, so
        * an epilog that reads the tile, to blend or to put a colour back, goes
