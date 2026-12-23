@@ -1460,8 +1460,11 @@ agx_pressure_schedule(agx_context *ctx)
                      /* Uncapped dynamic compute sample hoisting in
                       * agx_ilp_schedule() rewrites texture-sample-only compute
                       * blocks immediately after pressure scheduling; avoid
-                      * perturbing their pre-ILP order. */
-                     if (ctx->stage == MESA_SHADER_COMPUTE) {
+                      * perturbing their pre-ILP order. A pressure-first trial
+                      * never runs that uncapped hoist, so it keeps the retry. */
+                     if (ctx->stage == MESA_SHADER_COMPUTE &&
+                         ctx->sample_sched_mode !=
+                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST) {
                         unsigned nr_tex = 0, nr_dev = 0;
                         agx_foreach_instr_in_block(block, I) {
                            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
