@@ -672,7 +672,13 @@ test_viewport_edges(void)
       const struct test_viewport vp = viewports[view / 2];
       const float top = vp.top, bottom = vp.top + vp.height;
       const bool whole = bottom == floorf(bottom), flip = view & 1;
-      unsigned count = 0, tips = 0;
+      unsigned count = 0, tips = 0, first_row, end_row;
+
+      /* The scissor has to show the rows that the pattern counts. */
+      hk_viewport_pixel_range(flip ? vp.top + vp.height : vp.top,
+                              flip ? -vp.height : vp.height, 16384, &first_row,
+                              &end_row);
+      assert(first_row == (unsigned)top && end_row == (unsigned)bottom);
 
       for (unsigned i = 0; i < 3 * 3 * 2 * 4; ++i) {
          /* Where the line meets the edge, and how far it goes past it. */
@@ -716,6 +722,32 @@ test_viewport_edges(void)
       }
    }
    assert(!failures);
+}
+
+static void
+test_viewport_pixel_range(void)
+{
+   static const struct {
+      float start, size;
+      unsigned min, max;
+   } tests[] = {
+      {0.0f, 64.0f, 0, 64},
+      {64.0f, -64.0f, 0, 64},
+      {-10.0f, 50.0f, 0, 40},
+      {-50.0f, 10.0f, 0, 0},
+      {2000.0f, 10.0f, 1024, 1024},
+      {100.7f, 10.0f, 100, 110},
+      /* y + height is 99.99994. */
+      {1112.7f, -1012.7f, 100, 1024},
+      /* Less than 1/512 pixel before a whole row, and more. */
+      {99.999f, 100.0f, 100, 200},
+      {99.997f, 100.0f, 99, 199},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
+      unsigned min, max;
+      hk_viewport_pixel_range(tests[i].start, tests[i].size, 1024, &min, &max);
+      assert(min == tests[i].min && max == tests[i].max);
+   }
 }
 
 /* Hardware switches to the wide-line column rule above packed 1.0 px (15). */
@@ -880,11 +912,12 @@ main(void)
    test_fs_prolog_compile();
    test_mesh_line_stipple_lowering();
    test_line_is_wide();
+   test_viewport_pixel_range();
    test_line_record_start();
    test_strip_joints();
    test_viewport_edges();
    test_stipple_table_size_bounds();
    puts(
-      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport edges, table bounds passed");
+      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport range, viewport edges, table bounds passed");
    return 0;
 }

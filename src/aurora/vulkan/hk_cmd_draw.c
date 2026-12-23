@@ -16022,17 +16022,12 @@ hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
    const unsigned api_viewports = MIN2(dyn->vp.viewport_count, count);
    const unsigned api_scissors = MIN2(dyn->vp.scissor_count, count);
 
-   /* We implicitly scissor to the viewport. Clamp float coordinates before
-    * converting to unsigned so negative minimums clip to zero instead of
-    * wrapping to huge unsigned coordinates.
-    */
+   /* We implicitly scissor to the viewport. */
    for (uint32_t i = 0; i < api_viewports; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      minx[i] = CLAMP(MIN2(vp->x, vp->x + vp->width), 0.0f, (float)fb_width);
-      miny[i] = CLAMP(MIN2(vp->y, vp->y + vp->height), 0.0f, (float)fb_height);
-      maxx[i] = CLAMP(MAX2(vp->x, vp->x + vp->width), 0.0f, (float)fb_width);
-      maxy[i] = CLAMP(MAX2(vp->y, vp->y + vp->height), 0.0f, (float)fb_height);
+      hk_viewport_pixel_range(vp->x, vp->width, fb_width, &minx[i], &maxx[i]);
+      hk_viewport_pixel_range(vp->y, vp->height, fb_height, &miny[i], &maxy[i]);
    }
 
    /* Additionally clamp to the framebuffer so we don't rasterize
