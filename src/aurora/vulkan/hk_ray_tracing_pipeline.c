@@ -4865,6 +4865,11 @@ hk_compile_ray_tracing_stages(
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
 
+      /* Drop what specialization constants turn off.  A trace that is still
+       * there counts as one that runs, and nir_lower_shader_calls() must not
+       * lose one after it has counted them. */
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+
       /* nir_lower_vars_to_ssa promotes most locals to SSA but leaves their
        * declarations behind, and nir_lower_vars_to_explicit_types below
        * assigns a frame slot to every surviving function_temp declaration,
