@@ -55,6 +55,11 @@ static const enum agx_chip chips[] = {
 #define TASKS 12
 static const uint32_t grid[3] = {3, 2, 2};
 
+/* The grid a task shader leaves in the draw's indirect buffer, and the entries
+ * of a task record that indexing with it reaches. */
+static const uint32_t changed_grid[3] = {64, 1, 1};
+#define ENTRIES (2 + 64 * (1 + 1 * 1) + 1)
+
 #define MAX_THREADS 64
 #define MAX_WORDS   1500
 
@@ -63,6 +68,8 @@ static struct {
    uint32_t counter;
    uint32_t input;
    uint32_t hits[TASKS * MAX_THREADS];
+   /* The draw's indirect arguments. */
+   uint32_t grid[3];
 } mem;
 
 enum write {
@@ -81,6 +88,8 @@ struct test_case {
    unsigned words;
    /* That one is counted with payload atomics, else in shared memory. */
    bool payload_atomic;
+   /* Every invocation also writes changed_grid over the draw's grid. */
+   bool changes_grid;
 };
 
 static const struct test_case cases[] = {
@@ -96,6 +105,8 @@ static const struct test_case cases[] = {
    {"compare and swap", ATOMIC_SWAP, {16, 1, 1}, 32},
    {"64-bit atomic", ATOMIC64, {16, 1, 1}, 32},
    {"store", STORE, {32, 1, 1}, 32},
+   {"store, 1 thread, to its grid", STORE, {1, 1, 1}, 32, .changes_grid = true},
+   {"store, to its grid", STORE, {32, 1, 1}, 32, .changes_grid = true},
    /* Shared memory, barriers and the payload are the workgroup's own. */
    {"read-only, 1 thread", READ_ONLY, {1, 1, 1}, 32},
    {"read-only, 32 threads", READ_ONLY, {32, 1, 1}, 32},
@@ -254,7 +265,10 @@ build_task(const struct test_case *c)
 
    nir_def *lane = nir_load_local_invocation_index(&b);
    nir_def *wg = nir_load_workgroup_id(&b);
-   nir_def *groups = nir_load_num_workgroups(&b);
+   /* gl_NumWorkGroups would follow a change of the grid. */
+   nir_def *groups = c->changes_grid
+                        ? nir_imm_ivec3(&b, grid[0], grid[1], grid[2])
+                        : nir_load_num_workgroups(&b);
    nir_def *task = nir_iadd(&b, nir_channel(&b, wg, 0),
       nir_imul(&b, nir_channel(&b, groups, 0),
                nir_iadd(&b, nir_channel(&b, wg, 1),
@@ -300,6 +314,12 @@ build_task(const struct test_case *c)
       nir_global_atomic(&b, 64, nir_imm_int64(&b, (uintptr_t)mem.hits),
                         nir_imm_int64(&b, 1), .atomic_op = nir_atomic_op_iadd);
       break;
+   }
+   if (c->changes_grid) {
+      nir_store_global(&b,
+         nir_imm_ivec3(&b, changed_grid[0], changed_grid[1], changed_grid[2]),
+         nir_imm_int64(&b, (uintptr_t)mem.grid), .align_mul = 4,
+         .write_mask = 0x7);
    }
 
    nir_push_if(&b, nir_ult_imm(&b, lane, c->words));
@@ -553,8 +573,9 @@ check_draw(const struct test_case *c, uint32_t sw_stride_B)
 
    memset(&mem, 0, sizeof(mem));
    mem.input = 7;
+   memcpy(mem.grid, grid, sizeof(grid));
    memset(&sim, 0, sizeof(sim));
-   sim.root.mesh_grid_addr = (uintptr_t)grid;
+   sim.root.mesh_grid_addr = (uintptr_t)mem.grid;
 
    struct libagx_task_record rec = {
       .task_count = TASKS,
@@ -563,7 +584,8 @@ check_draw(const struct test_case *c, uint32_t sw_stride_B)
    };
    uint8_t *entries = NULL;
    if (kernel) {
-      entries = calloc(TASKS, sw_stride_B);
+      /* Only the first TASKS are the draw's. */
+      entries = calloc(ENTRIES, sw_stride_B);
       CHECK(entries);
       rec.entries = (uintptr_t)entries;
       sim.root.mesh_task_flag = (uintptr_t)&rec;
@@ -578,6 +600,20 @@ check_draw(const struct test_case *c, uint32_t sw_stride_B)
          (sim.stats[0] | (uint64_t)sim.stats[1] << 32) - (UINT32_MAX - threads);
       if (counted != invocations)
          ok = fail(c, "task invocations counted", counted, invocations);
+      if (memcmp(mem.grid, c->changes_grid ? changed_grid : grid, sizeof(grid)))
+         ok = fail(c, "grid after the kernel", mem.grid[0],
+                   c->changes_grid ? changed_grid[0] : grid[0]);
+      /* Every workgroup recorded its children in its own entry. */
+      for (unsigned i = 0; i < ENTRIES; ++i) {
+         uint32_t children;
+         memcpy(&children, entries + i * sw_stride_B, sizeof(children));
+         if (children != (i < TASKS ? i + 2 : 0)) {
+            ok = fail(c, i < TASKS ? "children in an entry"
+                                   : "children past the entries",
+                      children, i < TASKS ? i + 2 : 0);
+            break;
+         }
+      }
    }
 
    /* The grid, then the payload: total, then the words. */

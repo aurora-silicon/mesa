@@ -76,9 +76,11 @@ static struct {
 static VkDevice dev;
 static VkPhysicalDeviceMemoryProperties mem_props;
 
-/* What the task stage of the draws recorded, in order: S and D resolve a grid
- * on the GPU, for the kernel and for the object program, K runs the kernel, C
- * counts the invocations of an object program. */
+/* What the task stage of the draws recorded, in order: S, s and D resolve a
+ * grid on the GPU, for the kernel and for the object program, K runs the
+ * kernel, C counts the invocations of an object program. S also takes the
+ * kernel's entries from the geometry heap; those of any other kernel were
+ * allocated with the recording. */
 static char events[32];
 static unsigned event_count;
 
@@ -111,7 +113,8 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            void *data, size_t data_size)
 {
    if (idx == LIBAGX_TASK_SETUP)
-      note_event('S');
+      note_event(((const struct libagx_task_setup_args *)data)->heap ? 'S'
+                                                                     : 's');
    else if (idx == LIBAGX_M5_TASK_DISPATCH)
       note_event('D');
    else if (idx == LIBAGX_M5_COUNT_TASK_INVOCATIONS)
@@ -156,6 +159,10 @@ enum kind {
    MULTIVIEW,
    SECONDARY,
    STATISTICS,
+   REUSABLE,
+   SIMULTANEOUS,
+   SIMULTANEOUS_PRIMARY,
+   SIMULTANEOUS_SECONDARY,
    KINDS,
 };
 
@@ -170,12 +177,40 @@ static const struct {
    [INDIRECT] = {"indirect", "SKD", "D", 1},
    /* One of the two draws is past the count. */
    [INDIRECT_COUNT] = {"indirect count", "SKDSKD", "DD", 1},
-   [CONDITIONAL] = {"conditional", "SKD", "D", 1},
-   [DISABLED] = {"conditional, disabled", "SKD", "D", 0},
+   [CONDITIONAL] = {"conditional", "sKD", "D", 1},
+   [DISABLED] = {"conditional, disabled", "sKD", "D", 0},
    [MULTIVIEW] = {"two views", "KK", "", 2},
    [SECONDARY] = {"secondary command buffer", "K", "", 1},
    [STATISTICS] = {"statistics", "K", "C", 1},
+   /* The submissions of a command buffer that may be pending twice at once
+    * must not share entries. Those of any other cannot overlap. */
+   [REUSABLE] = {"reusable command buffer", "K", "", 1},
+   [SIMULTANEOUS] = {"simultaneous use", "SKD", "", 1},
+   /* A secondary command buffer is recorded again into its primary, whose use
+    * alone counts. */
+   [SIMULTANEOUS_PRIMARY] = {"simultaneous use, secondary without", "SKD", "",
+                             1},
+   [SIMULTANEOUS_SECONDARY] = {"simultaneous use of the secondary only", "K",
+                               "", 1},
 };
+
+static bool
+has_secondary(enum kind kind)
+{
+   return kind == SECONDARY || kind == SIMULTANEOUS_PRIMARY ||
+          kind == SIMULTANEOUS_SECONDARY;
+}
+
+static VkCommandBufferUsageFlags
+usage(enum kind kind, bool secondary)
+{
+   if (kind == REUSABLE)
+      return 0;
+   if (secondary ? kind == SIMULTANEOUS_SECONDARY
+                 : kind == SIMULTANEOUS || kind == SIMULTANEOUS_PRIMARY)
+      return VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   return VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+}
 
 #define SIZE  64
 #define TASKS 4
@@ -402,7 +437,7 @@ record(VkCommandBuffer cmd, VkCommandBuffer secondary, enum kind kind,
 {
    const uint32_t view_mask = kind == MULTIVIEW ? 3 : 0;
    struct hk_api_shader *task = NULL;
-   if (kind == SECONDARY) {
+   if (has_secondary(kind)) {
       const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
       const VkCommandBufferInheritanceRenderingInfo rendering = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
@@ -416,7 +451,7 @@ record(VkCommandBuffer cmd, VkCommandBuffer secondary, enum kind kind,
       };
       const VkCommandBufferBeginInfo begin = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+         .flags = usage(kind, true) |
                   VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
          .pInheritanceInfo = &inheritance,
       };
@@ -427,7 +462,7 @@ record(VkCommandBuffer cmd, VkCommandBuffer secondary, enum kind kind,
 
    const VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      .flags = usage(kind, false),
    };
    VK(vk.BeginCommandBuffer(cmd, &begin));
    for (unsigned i = 0; i < IMAGES; ++i) {
@@ -471,7 +506,7 @@ record(VkCommandBuffer cmd, VkCommandBuffer secondary, enum kind kind,
    };
    const VkRenderingInfo rendering = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .flags = kind == SECONDARY
+      .flags = has_secondary(kind)
                   ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0,
       .renderArea = {.extent = {SIZE, SIZE}},
       .layerCount = 1,
@@ -480,7 +515,7 @@ record(VkCommandBuffer cmd, VkCommandBuffer secondary, enum kind kind,
       .pColorAttachments = &color,
    };
    vk.CmdBeginRendering(cmd, &rendering);
-   if (kind == SECONDARY)
+   if (has_secondary(kind))
       vk.CmdExecuteCommands(cmd, 1, &secondary);
    else
       task = draw(cmd, kind, pipeline);

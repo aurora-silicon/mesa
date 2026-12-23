@@ -22876,19 +22876,18 @@ hk_shared_base_to_offset(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 /* The entry of this task workgroup in a task record: entries are in the order
- * of the API grid. */
+ * of the API grid. That is the grid in the record, which the entries were
+ * allocated for: the task shader may write to the draw's own, in the
+ * application's indirect buffer. */
 static nir_def *
 hk_task_entry_addr(nir_builder *b, nir_def *rec, nir_def *stride)
 {
    nir_def *entries = nir_load_global(b, 1, 64, nir_iadd_imm(b, rec,
       offsetof(struct libagx_task_record, entries)), .align_mul = 8,
       .access = ACCESS_NON_WRITEABLE);
-   nir_def *grid_ptr = nir_load_global_constant(b, 1, 64,
-      nir_iadd_imm(b, nir_load_root_agx(b),
-                   hk_root_descriptor_offset(mesh_grid_addr)),
-      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
-   nir_def *groups = nir_load_global_constant(b, 3, 32, grid_ptr,
-      .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+   nir_def *groups = nir_load_global(b, 2, 32, nir_iadd_imm(b, rec,
+      offsetof(struct libagx_task_record, dispatch)), .align_mul = 8,
+      .access = ACCESS_NON_WRITEABLE);
    nir_def *wg = nir_load_workgroup_id(b);
    nir_def *task = nir_iadd(b, nir_channel(b, wg, 0),
       nir_imul(b, nir_channel(b, groups, 0),

@@ -29585,7 +29585,10 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 
 /* A known grid's entries are allocated at recording (a large allocation gets
  * its own BO); a grid only the GPU knows allocates them from the geometry
- * heap. */
+ * heap. So does every grid of a command buffer that may be pending twice at
+ * once: with entries allocated at recording, one submission would write those
+ * that another still reads. Submissions to a queue that use the same heap slot
+ * wait for each other (hk_sync_heap_slot_used()). */
 #define HK_TASK_POOL_ENTRIES_B (1u << 30)
 
 /* Allocate the record of a software task draw. mesh_threads: invocations of a
@@ -29604,7 +29607,9 @@ hk_upload_task_record(struct hk_cmd_buffer *cmd, const struct hk_shader *task,
    };
    const uint64_t tasks = cpu_grid
       ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
-   *pool_entries = cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
+   *pool_entries =
+      cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B &&
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
    if (*pool_entries) {
       struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
       if (!entries.cpu) {
@@ -29637,6 +29642,10 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
                         uint32_t draw_id, uint64_t count_address,
                         bool conditional, bool gpu_setup, bool pool_entries)
 {
+   /* Flushing the draw may have split the render pass and given up the heap
+    * that hk_upload_task_record() leased. */
+   if (!pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
+      return;
    struct hk_cs *ccs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
    if (!ccs)
@@ -30383,7 +30392,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       desc->root.mesh_task_flag = task_flag;
       hk_root_mark_dirty(desc);
    }
-   if ((mesh_info->reads_num_workgroups || task_kernel ||
+   if ((mesh_info->reads_num_workgroups ||
         (task && task->info.mesh.reads_num_workgroups)) &&
        desc->root.mesh_grid_addr != grid) {
       desc->root.mesh_grid_addr = grid;
@@ -30450,9 +30459,6 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
    if (task_kernel) {
-      /* The flush may have split the render pass and leased another heap. */
-      if (!task_pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
-         return;
       hk_dispatch_task_kernel(cmd, task_kernel, task_flag, grid, cpu_grid,
                               draw_id, count_address, conditional,
                               task_gpu_dispatch, task_pool_entries);
