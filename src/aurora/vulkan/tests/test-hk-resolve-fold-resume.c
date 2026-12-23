@@ -1466,6 +1466,14 @@ test_barrier_last_opens_stream_to_resolve(void)
       _Alignas(1024) uint8_t streams[0x20000];
       f.cmd.uploader.streams.map = streams;
       f.cmd.uploader.streams.capacity = sizeof(streams);
+      /* A stream uploads its scissors and depth biases when it ends. */
+      _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
 
       struct hk_rendering_state *render = &f.cmd.state.gfx.render;
       if (kind != NO_RESOLVE) {
