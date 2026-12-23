@@ -265,22 +265,6 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # A draw that stores to memory and splits its render pass: the render it lands
-  # in counts as one that wrote memory.
-  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
-                  'g18g']
-    test(
-      'hk-' + chip + '-split-draw-stores',
-      prog_python,
-      args : [
-        files('../gallium/drivers/aurora/tests/run-shim.py'),
-        libasahi_noop_drm_shim, hk_split_draw_stores_device_test,
-      ],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
-      suite : ['asahi'],
-    )
-  endforeach
-
   # A pass that resolves in the tile resolves every tile, also those without
   # geometry after a partial render.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
@@ -365,6 +349,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_split_clear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A draw that stores to memory and splits its render pass: the render it lands
+  # in counts as one that wrote memory.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-split-draw-stores',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_split_draw_stores_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
