@@ -16694,7 +16694,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * fast variants, which are more likely to spill the extra live values.
        */
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
-      if (m5 && !fast_compile &&
+      if (!fast_compile &&
           (profile->kind == AGX_PROFILE_LIGHT ||
            profile->remat == AGX_REMAT_COMPOSITE ||
            nir->info.stage == MESA_SHADER_VERTEX))
