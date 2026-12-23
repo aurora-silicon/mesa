@@ -9533,9 +9533,10 @@ agx3_find_wait_operands(enum agx_isa_encoding enc,
  * but the highest through an identity on the exact operand that slot writes
  * or late-reads, leaving the instruction the single wait Apple's forms carry.
  *
- * Joined arms can leave one operand waiting for a slot from each. No identity
- * on an operand names only one of those, so carry the whole wait on the
- * destination, as a select does.
+ * Joined arms can leave one operand waiting for a slot from each, and multiple
+ * pending late readers can share the overwritten destination. No single-slot
+ * identity on an operand can retire one of those alone, so carry the whole wait
+ * on the destination, as a select does.
  */
 static bool
 agx3_retire_extra_waits(struct util_dynarray *emission,
@@ -9544,6 +9545,9 @@ agx3_retire_extra_waits(struct util_dynarray *emission,
                         const agx_instr *I, uint16_t *wait)
 {
    assert(agx3_waits_by_operand(enc, I));
+
+   if (util_bitcount(*wait) <= 1)
+      return true;
 
    u_foreach_bit(s, *wait & ~(1u << (util_last_bit(*wait) - 1))) {
       if (!wait_operand[s]) {
