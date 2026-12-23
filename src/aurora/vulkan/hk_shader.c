@@ -15840,14 +15840,13 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
       !nir->info.layer_viewport_relative &&
       !(nir->info.outputs_written & VARYING_BIT_LAYER);
 
-   /* The words that the driver adds to the outputs of the application, such as
-    * gl_PrimitiveID in a geometry shader of the driver, can leave none for
-    * Layer. The rasterizer does not need it, as it reads the layer from a word
-    * of its own. A fragment shader that reads gl_Layer takes zero for a default
-    * one that is missing (lower_default_input_fs()). With multiview, Layer is
-    * the view, and Vulkan does not let a fragment shader read it. */
+   /* The outputs of the application can leave no word for Layer. The rasterizer
+    * does not need it, as it reads the layer from a word of its own. A fragment
+    * shader that reads gl_Layer takes zero for a default one that is missing
+    * (lower_default_input_fs()). With multiview, Layer is the view, and Vulkan
+    * does not let a fragment shader read it. */
    const bool writes_layer = nir->info.outputs_written & VARYING_BIT_LAYER;
-   if (agx_nir_user_words(nir) + !writes_layer > HK_AGX3_G17P_MAX_USER_WORDS)
+   if (agx_nir_user_words(nir) + !writes_layer > HK_MAX_INTERPOLATED_WORDS)
       layer_as_varying = false;
    if (layer_as_varying && default_layer)
       NIR_PASS(_, nir, agx_nir_lower_default_layer);
@@ -24964,7 +24963,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Nor may the layer word take the user words past what a draw links
        * (hk_g17p_smooth_varyings_supported_uncached()). */
       layout_ok &= !m5_without_layer ||
-         shader->info.uvs.user_size <= HK_AGX3_G17P_MAX_USER_WORDS;
+         shader->info.uvs.user_size <= HK_MAX_INTERPOLATED_WORDS;
       if (!layout_ok ||
           !(m5_mesh ? agx_nir_lower_m5_task_payload(nir,
                          hk_m5_task_payload_limit(dev->dev.params.features),

@@ -1714,17 +1714,20 @@ test_primitive_id_of_draw(void)
    }
 }
 
-/* Whether a fragment shader that reads 31 flat vec4 inputs, and those that are
- * asked for, links to the bound hardware vertex program. */
+/* Whether a draw is accepted whose fragment shader reads `vec4s` flat vec4
+ * inputs, and those that are asked for. `generated` tells whether the hardware
+ * numbers the triangles for it. */
 static bool
-sim_links_full_interface(bool primitive_id, bool layer)
+sim_links_interface(unsigned vec4s, bool primitive_id, bool layer,
+                    bool *generated)
 {
    struct hk_cmd_buffer *cmd = &sim->cmd;
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct agx_unlinked_uvs_layout *uvs = &hk_bound_hw_vs(gfx)->info.uvs;
    static struct hk_linked_shader fs;
    struct agx_varyings_fs *cf = &fs.b.cf;
    memset(cf, 0, sizeof(*cf));
-   const uint64_t read = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 31) |
+   const uint64_t read = BITFIELD64_RANGE(VARYING_SLOT_VAR0, vec4s) |
                          (primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0) |
                          (layer ? VARYING_BIT_LAYER : 0);
    u_foreach_bit64(slot, read) {
@@ -1738,26 +1741,43 @@ sim_links_full_interface(bool primitive_id, bool layer)
    gfx->topology = translate_hw_primitive_topology(hk_rast_prim(cmd));
    gfx->provoking =
       hk_provoking_selector(&cmd->vk.dynamic_graphics_state, gfx->topology);
-   agx_assign_uvs(&gfx->linked_varyings, &hk_bound_hw_vs(gfx)->info.uvs, read,
-                  0);
+   agx_assign_uvs(&gfx->linked_varyings, uvs, read, 0);
+
+   uint32_t cf_words[(AGX_CF_BINDING_HEADER_LENGTH +
+                      ARRAY_SIZE(cf->bindings) * AGX_CF_BINDING_LENGTH) /
+                     4];
+   *generated = false;
+   if (cf->nr_bindings) {
+      agx_link_varyings_vs_fs(cf_words, &gfx->linked_varyings, uvs->user_size,
+                              cf, gfx->provoking, 0, generated);
+   }
    return hk_g17p_smooth_varyings_supported(cmd, &fs);
 }
 
 /* gl_Position and 31 vec4 outputs are the 128 components that the API allows,
- * which leaves AGX3 one user word. An added geometry shader needs it for
- * gl_PrimitiveID, or for the patch index of tessellation. Then there is none
- * for Layer, whether that is the default or the view of multiview, and the
- * draw has to work without. */
+ * and 124 words the most that the hardware interpolates: M4 and M5 Pro lose the
+ * device with 125 (#1558, #3763). So there is no word for what the driver adds,
+ * which is Layer, gl_PrimitiveID and the patch index of tessellation. With 30
+ * vec4 outputs there is. */
 static void
 test_full_interface(void)
 {
+   /* Dilate the triangles, or capture them, or both. A shader that dilates this
+    * many outputs takes long to compile, so this uses only two of them. */
+   enum { DILATE = 1, CAPTURE = 2, BOTH = 4, ALL = 7 };
    static const struct {
+      unsigned vec4s, tests, words;
       bool read, patch, view;
    } cases[] = {
-      {.read = false},
-      {.read = true},
-      {.read = true, .patch = true},
-      {.read = true, .view = true},
+      {31, ALL, 124},
+      {31, ALL, 124, .read = true},
+      {31, ALL, 124, .patch = true},
+      {31, ALL, 124, .read = true, .patch = true},
+      {31, CAPTURE, 124, .read = true, .view = true},
+      /* The outputs and Layer, and the ID if it is read. */
+      {30, DILATE | CAPTURE, 122, .read = true},
+      {30, CAPTURE, 122, .read = true, .patch = true},
+      {30, CAPTURE, 121, .patch = true},
    };
 
    struct sim_vertex verts[6];
@@ -1772,9 +1792,10 @@ test_full_interface(void)
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const unsigned vec4s = cases[i].vec4s;
       const bool read = cases[i].read, view = cases[i].view;
-      /* Dilate the triangles, or capture them, or both. */
-      for (unsigned test = 0; test < 3; ++test) {
+      const bool passed = read && vec4s < 31;
+      u_foreach_bit(test, cases[i].tests) {
          const bool xfb = test != 0, conservative = test != 1;
          const struct sim_draw draw = {
             .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
@@ -1784,7 +1805,7 @@ test_full_interface(void)
             .vs =
                {
                   .outputs = VARYING_BIT_POS |
-                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, 31) |
+                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, vec4s) |
                              (cases[i].patch ? VARYING_BIT_PRIMITIVE_ID : 0) |
                              (view ? VARYING_BIT_LAYER : 0),
                   .xfb = xfb,
@@ -1797,23 +1818,34 @@ test_full_interface(void)
          struct sim_result *r = &result[0];
          sim_run_draw(&draw, r);
 
-         const struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
-         const struct agx_unlinked_uvs_layout *uvs = &hw->info.uvs;
-         if (uvs->user_size != 125)
+         struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
+         struct agx_unlinked_uvs_layout *uvs = &hw->info.uvs;
+         if (uvs->user_size != cases[i].words)
             fprintf(stderr, "case %u test %u: %u\n", i, test, uvs->user_size);
-         CHECK(uvs->user_size == 125);
+         CHECK(uvs->user_size == cases[i].words);
          CHECK(hw->agx3_vdm_state_update.source_layout ==
                AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
-         CHECK(!!(uvs->written & VARYING_BIT_LAYER) == !read);
+         CHECK(!!(uvs->written & VARYING_BIT_LAYER) == (vec4s < 31));
+         CHECK(!!(uvs->written & VARYING_BIT_PRIMITIVE_ID) == passed);
 
          /* The rasterizer has a word of its own for a layer that is written. */
          CHECK(uvs->group_offs[UVS_CLIP_DIST] -
                   uvs->group_offs[UVS_LAYER_VIEWPORT] ==
-               (view || !read));
+               (view || vec4s < 31));
 
          /* A default Layer reads as zero. The view must not be taken for one. */
-         CHECK(sim_links_full_interface(read, false));
-         CHECK(sim_links_full_interface(read, true) == !view);
+         bool generated;
+         CHECK(sim_links_interface(vec4s, read, false, &generated));
+         CHECK(generated == (read && !passed));
+         CHECK(sim_links_interface(vec4s, read, true, &generated) == !view);
+
+         /* One word more is refused, unless nothing is interpolated. */
+         if (vec4s == 31) {
+            uvs->user_size++;
+            CHECK(!sim_links_interface(vec4s, read, false, &generated));
+            CHECK(sim_links_interface(0, false, false, &generated));
+            uvs->user_size--;
+         }
 
          CHECK(conservative ? r->tris > 4 : r->tris == 4);
          for (unsigned t = 0; t < r->tris; ++t) {
@@ -1823,8 +1855,10 @@ test_full_interface(void)
                const struct sim_vertex *out = &r->tri[t][v];
                const struct sim_vertex *in =
                   &verts[3 * prim + (conservative ? 0 : v)];
-               CHECK(!memcmp(out->more, in->more, sizeof(in->more)));
-               CHECK(!read || out->prim == (cases[i].patch ? in->prim : prim));
+               CHECK(!memcmp(out->more, in->more,
+                             (vec4s - 1) * sizeof(in->more[0])));
+               CHECK(!passed ||
+                     out->prim == (cases[i].patch ? in->prim : prim));
                CHECK(!view || out->layer == in->layer);
             }
          }

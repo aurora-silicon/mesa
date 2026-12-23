@@ -25196,17 +25196,9 @@ hk_set_conservative_gs(struct hk_graphics_state *gfx,
    gfx->dirty |= HK_DIRTY_VARYINGS;
 }
 
-/* Whether the first geometry shader that the driver adds after `last` has to
- * number the primitives of the draw for the fragment shader. The hardware
- * would number those that are rasterized. After tessellation, `last` writes
- * the index of the patch. */
 static bool
-hk_added_gs_writes_primitive_id(const struct hk_graphics_state *gfx,
-                                const struct hk_shader *last)
+hk_fs_reads_primitive_id(const struct hk_graphics_state *gfx)
 {
-   if (last->b.info.outputs & VARYING_BIT_PRIMITIVE_ID)
-      return false;
-
    const struct agx_varyings_fs *fs =
       &hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->b.info.varyings.fs;
    for (unsigned i = 0; i < fs->nr_bindings; ++i) {
@@ -25214,6 +25206,52 @@ hk_added_gs_writes_primitive_id(const struct hk_graphics_state *gfx,
          return true;
    }
    return false;
+}
+
+/* The words beside gl_PrimitiveID that the last geometry shader that the driver
+ * adds passes on to be interpolated: `outputs`, and what stands in for the
+ * per-vertex inputs. */
+static unsigned
+hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
+                  uint64_t per_vertex)
+{
+   const uint64_t others =
+      VARYING_BIT_POS | VARYING_BIT_PSIZ | VARYING_BIT_PRIMITIVE_ID |
+      VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1;
+   const uint64_t distances = VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                              VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1;
+   const uint64_t weights = BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) |
+                            BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT);
+
+   unsigned words = 0;
+   u_foreach_bit64(slot, outputs & ~(others | distances))
+      words += key->output_components[slot];
+   if (outputs & distances)
+      words += key->clip_distance_array_size + key->cull_distance_array_size;
+   if (per_vertex)
+      words += 3 + 2 * util_bitcount64(per_vertex & weights);
+   return words;
+}
+
+/* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
+ * the fragment shader reads it: the index of the patch, which the last stage
+ * writes after tessellation (poly_nir_lower_tes()), or that of the primitive.
+ * The hardware would number the primitives that are rasterized.
+ *
+ * 31 vec4 outputs leave no word for it. The fragment shader then does get the
+ * number of the hardware, as one more word would lose the device. `words` are
+ * those that the last added shader passes on without it. */
+static void
+hk_added_gs_set_primitive_id(const struct hk_graphics_state *gfx,
+                             struct poly_passthrough_gs_key *key,
+                             unsigned words)
+{
+   const bool pass =
+      hk_fs_reads_primitive_id(gfx) && words < HK_MAX_INTERPOLATED_WORDS;
+
+   key->primitive_id = pass && !(key->outputs & VARYING_BIT_PRIMITIVE_ID);
+   if (!pass)
+      key->outputs &= ~VARYING_BIT_PRIMITIVE_ID;
 }
 
 /* The conservative geometry shader to chain after `gs`. It reads the triangles
@@ -25380,7 +25418,6 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
              ? 2
              : 0),
-      .primitive_id = hk_added_gs_writes_primitive_id(gfx, last_sw),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
@@ -25407,6 +25444,14 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        * uint32 to improve cache hits. */
       key->output_types[i] = nir_type_uint32;
    }
+
+   /* The chained stage does not pass on what is read per vertex. Line stipple
+    * has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
+   const uint64_t chained_outputs = key->outputs & ~per_vertex;
+   const unsigned words = hk_added_gs_words(
+      key, capture_first ? chained_outputs : key->outputs, per_vertex);
+   hk_added_gs_set_primitive_id(
+      gfx, key, words + (line_stipple && !conservative ? 2 : 0));
 
    if (xfb_outputs) {
       typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,
