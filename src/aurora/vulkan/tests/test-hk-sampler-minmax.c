@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "aurora/compiler/agx_compiler.h"
+#include "aurora/compiler/agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
@@ -471,18 +472,25 @@ sim_run(struct sim *sim, nir_function_impl *impl)
    free(ssa);
 }
 
-/* As lower_uniforms() in hk_shader.c: the root address, then the sets. */
+/* As lower_uniforms() in hk_shader.c: the root address, then the sets. They
+ * start at uniform 0, or at the one that data points to. */
 static bool
 lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const unsigned root = data ? *(const unsigned *)data : 0;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_root_agx:
       b->cursor = nir_before_instr(&intr->instr);
-      nir_def_replace(&intr->def, nir_load_preamble(b, 1, 64, .base = 0));
+      nir_def_replace(&intr->def, nir_load_preamble(b, 1, 64, .base = root));
+      return true;
+   case nir_intrinsic_load_descriptor_set_agx:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_load_preamble(b, 1, 64, .base = root + 4));
       return true;
    case nir_intrinsic_bindless_image_agx:
    case nir_intrinsic_bindless_sampler_agx:
-      nir_intrinsic_set_desc_set(intr, 4);
+      nir_intrinsic_set_desc_set(intr, root + 4);
       return true;
    default:
       return false;
@@ -498,6 +506,7 @@ struct sample {
    bool offset;
    bool unnormalized;
    bool seamful;
+   bool nan; /* some texels are NaN */
 };
 
 static const int sample_offset[3] = {-3, 2, 1};
@@ -835,6 +844,8 @@ mip_texel(unsigned level, unsigned layer, const int *pos, unsigned c,
    }
 
    const uint32_t value = ((id + texel) * mul[c]) & 4095;
+   if (mip.sample.nan && (value & 8))
+      return hk_eval_f2u(NAN);
    switch (nir_alu_type_get_base_type(mip.sample.type)) {
    case nir_type_float:
       return hk_eval_f2u((float)value - 2048.0f);
@@ -927,13 +938,24 @@ less(uint32_t a, uint32_t b)
    }
 }
 
+static bool
+is_nan(uint32_t v)
+{
+   return nir_alu_type_get_base_type(mip.sample.type) == nir_type_float &&
+          isnan(hk_eval_u2f(v));
+}
+
 struct coverage {
-   unsigned points, samples, two_levels, one_texel, partial, borders, edges;
+   unsigned points, samples, two_levels, one_texel, partial, borders, edges,
+      nans;
 };
 
 /* The texels Vulkan reduces for a sample at `coord`, already on its cube face,
  * at level of detail `lod`. False where a cube corner leaves the footprint to
- * the implementation. */
+ * the implementation.
+ *
+ * This folds the texels one after another and the shader reduces them in pairs.
+ * Both must agree, also where a number has to win over a NaN on either side. */
 static bool
 expect(const VkSamplerCreateInfo *info, bool max, const float *coord,
        unsigned layer, float lod, const uint32_t *border, uint32_t *want,
@@ -993,7 +1015,9 @@ expect(const VkSamplerCreateInfo *info, bool max, const float *coord,
          for (unsigned c = 0; c < 4; ++c) {
             const uint32_t v = mip_texel(level, texel_layer, pos, c, border[c]);
             cov->borders += v == border[c];
-            if (!any || (max ? less(want[c], v) : less(v, want[c])))
+            cov->nans += any && is_nan(want[c]) != is_nan(v);
+            if (!any || is_nan(want[c]) ||
+                (max ? less(want[c], v) : less(v, want[c])))
                want[c] = v;
          }
          any = true;
@@ -1141,6 +1165,8 @@ check_filters(struct hk_device *dev, enum agx_chip chip)
       {"2D gradient", {nir_texop_txd, DIM(2D), .type = nir_type_float32}},
       {"3D", {TXL, DIM(3D)}},
       {"3D offset border", {TXL, DIM(3D), .offset = true, .border = true}},
+      {"3D NaN", {TXL, DIM(3D), .nan = true}},
+      {"3D NaN border", {TXL, DIM(3D), .nan = true, .border = true}},
       {"cube", {TXL, DIM(CUBE)}},
       {"cube array", {TXL, DIM(CUBE), .array = true}},
       {"cube seamful", {TXL, DIM(CUBE), .seamful = true}},
@@ -1226,6 +1252,7 @@ check_filters(struct hk_device *dev, enum agx_chip chip)
       assert(cov.samples && cov.partial);
       assert(sample->unnormalized || (cov.one_texel && cov.two_levels));
       assert(!sample->border || cov.borders);
+      assert(!sample->nan || cov.nans);
       assert(sample->dim != GLSL_SAMPLER_DIM_CUBE || cov.edges);
       ralloc_free(nir);
    }
@@ -1299,12 +1326,114 @@ check_cost(enum agx_chip chip)
    }
 }
 
+/*
+ * A shader runs as many threads as its registers allow at their peak, so the
+ * emulation costs the whole shader threads if it keeps too many taps live. Take
+ * the most taps, a 3D sample's, with other values live across them.
+ */
+static void
+check_occupancy(enum agx_chip chip)
+{
+   /* AGX3 has the texture and sampler heaps in uniforms 0 to 7. */
+   const bool agx2 = agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
+   unsigned root = agx2 ? 0 : AGX_G17P_TXF_ROOT_HALFS;
+   for (unsigned i = 0; i < 6; ++i) {
+      const bool border = i & 1;
+      const unsigned num_live = i / 2;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "minmax occupancy");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr =
+         nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = root + 8),
+                  nir_u2u64(&b, nir_ishl_imm(&b, id, 6)));
+      nir_def *in = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
+      nir_def *live[2];
+      for (unsigned v = 0; v < num_live; ++v) {
+         live[v] = nir_load_global(
+            &b, 4, 32, nir_iadd_imm(&b, addr, 16 * (v + 1)), .align_mul = 16);
+      }
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 3;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, in, 3));
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, in, 3));
+      tex->src[2] = nir_tex_src_for_ssa(
+         nir_tex_src_texture_handle,
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0));
+      tex->src[3] = nir_tex_src_for_ssa(
+         nir_tex_src_sampler_handle,
+         nir_bindless_sampler_agx(
+            &b,
+            nir_imm_int(&b, hk_texture_descriptor_size(
+                               agx_chip_descriptor_generation(chip))),
+            nir_imm_intN_t(&b, 1, 16), .desc_set = 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_def *out = &tex->def;
+      for (unsigned v = 0; v < num_live; ++v)
+         out = nir_fadd(&b, nir_fmul(&b, out, live[v]), live[v]);
+      nir_store_global(&b, out, addr, .align_mul = 16);
+
+      /* As hk_lower_nir() and hk_compile_nir(). */
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip, border));
+      agx_nir_lower_texture_for_generation(
+         b.shader, agx_chip_descriptor_generation(chip));
+      if (agx2)
+         agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX2);
+      else
+         agx_preprocess_nir_native(b.shader, chip);
+      if (!agx2)
+         assert(agx_nir_lower_g17p_indexed_samplers(b.shader, true));
+      nir_shader_intrinsics_pass(b.shader, lower_uniforms,
+                                 nir_metadata_control_flow, &root);
+
+      struct agx_shader_key key = {
+         .reserved_preamble = root + 12,
+         .has_scratch = true,
+         .promote_constants = true,
+         .promote_textures = true,
+         .agx3_native_cprog = !agx2,
+         .g17p_native_uniforms = !agx2,
+         .g17p_uniform_dma = !agx2,
+         .g17p_dma_root = root,
+         .g17p_dma_set_mask = 1,
+      };
+      agx_device_key_set_target(&key.dev, chip);
+      struct agx_shader_part part = {0};
+      assert(agx_compile_shader_nir(b.shader, &key, &part));
+
+      const struct agx2_stats *stats = &part.info.stats;
+      const unsigned most = agx_occupancy_for_register_count(0).max_threads;
+      printf("%s 3D%s, %u live vec4: %u half registers, %u threads, "
+             "%u spills\n",
+             agx_chip_name(chip), border ? " border" : "", num_live,
+             (unsigned)stats->gprs, (unsigned)stats->threads,
+             (unsigned)stats->spills);
+      if (stats->threads < most || stats->spills) {
+         printf("expected %u threads and no spills\n", most);
+         failures++;
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
    static struct hk_instance instance;
    static struct hk_physical_device pdev;
    static struct hk_device dev;
+   glsl_type_singleton_init_or_ref();
    instance.vk.base.client_visible = true;
    list_inithead(&instance.vk.debug_utils.callbacks);
    list_inithead(&instance.vk.debug_report.callbacks);
@@ -1342,6 +1471,7 @@ main(void)
       }
       check_filters(&dev, gen4_chips[i]);
       check_cost(gen4_chips[i]);
+      check_occupancy(gen4_chips[i]);
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(gen5_chips); ++i) {
@@ -1355,5 +1485,6 @@ main(void)
    }
 
    vk_object_base_finish(&dev.vk.base);
+   glsl_type_singleton_decref();
    return failures ? 1 : 0;
 }

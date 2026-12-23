@@ -575,15 +575,21 @@ sample_level_minmax(nir_builder *b, const struct minmax_tap_ctx *ctx,
       }
    }
 
-   for (unsigned i = 0; i < num_taps; ++i)
-      taps[i] = emit_point_tap(b, ctx, taps[i], level_f, offset_src);
-
-   for (; num_taps > 1; num_taps /= 2) {
-      for (unsigned i = 0; i < num_taps / 2; ++i) {
-         taps[i] = reduce_pair(b, taps[2 * i], taps[2 * i + 1], ctx->is_max,
-                               ctx->orig->dest_type, ctx->orig->is_sparse);
+   /* Reduce each pair as soon as it is complete. At most log2(num_taps) + 1
+    * results are then live, not all of them, which would cost the whole shader
+    * threads. Later scheduling cannot do this: with custom borders, every tap
+    * ends in its own if. The results replace the coordinates already used. */
+   unsigned depth = 0;
+   for (unsigned i = 0; i < num_taps; ++i) {
+      taps[depth++] = emit_point_tap(b, ctx, taps[i], level_f, offset_src);
+      for (unsigned n = i + 1; !(n & 1); n >>= 1) {
+         --depth;
+         taps[depth - 1] =
+            reduce_pair(b, taps[depth - 1], taps[depth], ctx->is_max,
+                        ctx->orig->dest_type, ctx->orig->is_sparse);
       }
    }
+   assert(depth == 1);
    return taps[0];
 }
 
