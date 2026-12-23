@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -21,6 +22,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "poly/tessellator.h"
 #include "util/driconf.h"
 #include "util/u_dynarray.h"
 #include "util/u_inlines.h"
@@ -216,9 +218,43 @@ static void (*real_draw_vbo)(struct pipe_context *,
 static bool nested;
 static unsigned hw_draws, lost_draws, kernels;
 
-/* The query of query_draw(), and the draws that let a kernel write to it */
+/* The query of query_draw(), the draws that let a kernel write to it, and those
+ * where it is a kernel that tessellates */
 static struct agx_query *active_query;
-static unsigned counted_draws;
+static unsigned counted_draws, tess_counted_draws;
+
+/*
+ * Whether the kernels that tessellate got the address of the active query. For
+ * the evaluation shader it is in their parameters, for the clipper it is an
+ * argument that follows the address of these parameters.
+ */
+static bool
+tess_kernels_count(struct agx_batch *batch)
+{
+   const uint64_t params = batch->uniforms.tess_params;
+   const uint64_t query = active_query->ptr.gpu;
+
+   util_dynarray_foreach(&batch->pool.bos, struct agx_bo *, it) {
+      struct agx_bo *bo = *it;
+      const uint8_t *map = agx_bo_map(bo);
+      CHECK(map);
+
+      if (params >= bo->va->addr && params < bo->va->addr + bo->size) {
+         struct poly_tess_params p;
+         memcpy(&p, map + (params - bo->va->addr), sizeof(p));
+         if (p.statistic == query)
+            return true;
+      }
+
+      uint64_t args[3];
+      for (size_t i = 0; i + sizeof(args) <= bo->size; i += 4) {
+         memcpy(args, map + i, sizeof(args));
+         if (args[0] == params && (args[1] == query || args[2] == query))
+            return true;
+      }
+   }
+   return false;
+}
 
 static void
 hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
@@ -244,6 +280,7 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             const unsigned i = agx_batch_idx(batch);
             counted_draws +=
                active_query->writer_generation[i] == ctx->batches.generation[i];
+            tess_counted_draws += ctx->in_tess && tess_kernels_count(batch);
          }
       }
    }
@@ -259,7 +296,7 @@ query_draw(struct pipe_context *pctx, unsigned type, unsigned index,
    struct pipe_query *query = pctx->create_query(pctx, type, index);
    CHECK(query && pctx->begin_query(pctx, query));
 
-   hw_draws = lost_draws = kernels = counted_draws = 0;
+   hw_draws = lost_draws = kernels = counted_draws = tess_counted_draws = 0;
    active_query = (struct agx_query *)query;
    pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
    active_query = NULL;
@@ -408,6 +445,15 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
                            counters[i] == PIPE_STAT_QUERY_C_PRIMITIVES;
       expect(name, "number of kernels", kernels,
              tess_kernels + !(tess && clipper));
+      expect(name, "number of draws whose tessellation counts",
+             tess_counted_draws, tess && clipper);
+   }
+
+   if (tess) {
+      query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                 PIPE_STAT_QUERY_DS_INVOCATIONS, info, count);
+      expect(name, "number of draws whose tessellation counts",
+             tess_counted_draws, 1);
    }
 
    /* The kernels that tessellate count these, too. Without them the CPU does. */
