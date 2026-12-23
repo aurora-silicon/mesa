@@ -1218,6 +1218,7 @@ expect_m6_per_sample_discard(bool in_branch)
       nir_export_agx(&b, nir_imm_float(&b, 1.0), .base = 8);
       b.shader->info.fs.uses_discard = true;
 
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
       EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
                lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
