@@ -5218,6 +5218,262 @@ waits_for(const struct hk_cs *cs, unsigned sq, const struct hk_cs *earlier)
    return cs->sync.resolved.barrier[sq] == earlier->sync.resolved.index;
 }
 
+/* A barrier for all memory between two sets of stages, recorded as
+ * hk_CmdPipelineBarrier2() does on AGX3, or on AGX2. */
+static void
+stage_barrier(struct hk_cmd_buffer *cmd, bool agx2, VkPipelineStageFlags2 src,
+              VkPipelineStageFlags2 dst)
+{
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   if (!agx2) {
+      hk_sync_pipeline_barrier_info(cmd, &info, true);
+      return;
+   }
+   uint16_t src_kinds, dst_kinds;
+   hk_sync_dependency_kinds(&info, false, &src_kinds, &dst_kinds);
+   hk_sync_barrier(cmd, src_kinds, dst_kinds);
+}
+
+/* Two copies with COPY -> first and second -> COPY between them. The barriers
+ * form a chain only if the stages the first one reaches, with those after
+ * them, meet the stages the second one starts from, with those before them.
+ * Where the command buffer ends does not matter. */
+static void
+test_barrier_chain_stages(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 index = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+   const VkPipelineStageFlags2 input = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+   const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first, second;
+      bool chain;
+   } cases[] = {
+      {"shaders, then index input: no chain", vert | frag, index, false},
+      {"shaders, then vertex input: no chain", vert | frag, input, false},
+      {"shaders, then draw indirect: no chain", vert | frag, indirect, false},
+      {"fragment, then vertex shader: no chain", frag, vert, false},
+      {"index input, then index input", index, index, true},
+      {"vertex input, then vertex shader", input, vert, true},
+      {"vertex input, then color output", input, color, true},
+      {"vertex shader, then vertex shader", vert, vert, true},
+      {"vertex shader, then fragment shader", vert, frag, true},
+      {"fragment shader, then all graphics", frag, all_gfx, true},
+      {"all graphics, then vertex input", all_gfx, input, true},
+      /* Draw indirect is a stage of dispatches too, their first. */
+      {"all graphics, then compute", all_gfx, comp, true},
+      {"draw indirect, then compute", indirect, comp, true},
+      {"vertex input, then compute: no chain", input, comp, false},
+      {"shaders, then compute: no chain", vert | frag, comp, false},
+      {"compute, then draw indirect: no chain", comp, indirect, false},
+      {"compute, then all graphics: no chain", comp, all_gfx, false},
+      {"compute, then compute", comp, comp, true},
+      {"all commands, then index input", all, index, true},
+      {"all commands, then compute", all, comp, true},
+   };
+
+   enum { JOINT, SEPARATE, LEGACY, MODES };
+   static const char *const modes[] = {"one submission", "two submissions",
+                                       "legacy queue"};
+   enum { M5, M4, AGX2, PATHS };
+   static const char *const paths[] = {"G17C", "G16G", "AGX2"};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      unsigned wrong = 0;
+      /* The first command buffer has this many of the four commands. */
+      for (unsigned split = 1; split <= 4; ++split) {
+         for (unsigned path = 0; path < PATHS; ++path) {
+            for (unsigned mode = 0; mode < MODES; ++mode) {
+               struct hk_queue *q = new_queue(mode != LEGACY);
+               struct hk_cmd_buffer *cmds[2];
+               for (unsigned i = 0; i < 2; ++i) {
+                  cmds[i] = path == M5   ? color_att_cmd()
+                            : path == M4 ? timestamp_cmd(AGX_CHIP_G16G, true)
+                                         : new_cmd();
+               }
+               struct hk_cs *last = NULL;
+               for (unsigned step = 0; step < 4; ++step) {
+                  struct hk_cmd_buffer *cmd = cmds[step >= split];
+                  if (step == 1)
+                     stage_barrier(cmd, path == AGX2, copy, cases[c].first);
+                  else if (step == 2)
+                     stage_barrier(cmd, path == AGX2, cases[c].second, copy);
+                  else
+                     last = add_copy(cmd);
+               }
+
+               bool ok = true;
+               uint64_t base = 0;
+               if (mode == SEPARATE) {
+                  ok &= submit(q, cmds[0]);
+                  base = split == 4 ? 0 : q->sync.submitted[HK_SYNC_CDM];
+                  ok &= submit(q, cmds[1]);
+               } else {
+                  ok &= hk_sync_resolve_submit(q, cmds, 2, false, false, 0,
+                                               NULL);
+               }
+               ok &= cdm_wait(last, base) == (cases[c].chain ? 1 : 0);
+               if (!ok && wrong++ < 4) {
+                  printf("%s: %s, %s, first command buffer has %u commands\n",
+                         cases[c].name, paths[path], modes[mode], split);
+               }
+            }
+         }
+      }
+      T(cases[c].name, !wrong);
+   }
+
+   /* The chain through draw indirect is for later barriers. Alone, COPY ->
+    * ALL_GRAPHICS holds back graphics and no dispatch. */
+   for (unsigned after = 0; after < 2; ++after) {
+      struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
+      add_copy(cmds[0]);
+      stage_barrier(cmds[after], false, copy, all_gfx);
+      struct hk_cs *dispatch = add(cmds[1], true);
+      struct hk_cs *draw = add(cmds[1], false);
+      T("work after a copy for graphics resolves",
+        hk_sync_resolve_submit(new_queue(true), cmds, 2, false, false, 0,
+                               NULL));
+      T("a dispatch does not wait for a copy for graphics",
+        cdm_wait(dispatch, 0) == 0);
+      T("a draw waits for a copy for graphics", cdm_wait(draw, 0) == 1);
+   }
+
+   /* The stages only decide what a barrier chains with. The renders before it
+    * are always waited for whole: both halves of a later render follow them,
+    * whichever graphics stages the barrier starts from. */
+   const VkPipelineStageFlags2 from[] = {indirect, index, vert, frag, color,
+                                         all_gfx};
+   for (unsigned i = 0; i < ARRAY_SIZE(from); ++i) {
+      for (unsigned after = 0; after < 2; ++after) {
+         struct hk_queue *q = new_queue(true);
+         struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
+         struct hk_cs *writer = add(cmds[0], false);
+         hk_sync_note_memory_write(cmds[0], writer);
+         stage_barrier(cmds[after], false, from[i], vert | frag);
+         struct hk_cs *reader = add(cmds[1], false);
+         T("render after render resolves",
+           submit(q, cmds[0]) && submit(q, cmds[1]));
+         T("a render waits for the one before it, by any graphics stage",
+           reader->sync.resolved.prior[HK_SYNC_VDM] == 1);
+         T("so does its vertex half",
+           reader->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+      }
+   }
+
+   /* The same by a chain through the stages of a dispatch, without one. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
+      add(cmds[0], false);
+      stage_barrier(cmds[0], false, color, all_gfx);
+      stage_barrier(cmds[1], false, comp, vert | frag);
+      struct hk_cs *reader = add(cmds[1], false);
+      T("render chain through draw indirect resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a chain through draw indirect orders the renders",
+        reader->sync.resolved.prior[HK_SYNC_VDM] == 1);
+      T("a chain through draw indirect orders the vertex half",
+        reader->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* A layout transition is a link like any other barrier. */
+   VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .dstStageMask = comp,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDependencyInfo bar_info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmds[] = {timestamp_cmd(AGX_CHIP_G17S, true),
+                                      timestamp_cmd(AGX_CHIP_G17S, true)};
+      add(cmds[0], false)->stats.cmds = 1;
+      stage_barrier(cmds[0], false, color, all_gfx);
+      struct hk_cs *clear = transition(cmds[1], &bar_info, &bar, false, false);
+      T("transition after a chain through draw indirect resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a transition takes a chain through draw indirect",
+        clear->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+   bar.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+   bar.dstStageMask = vert;
+   for (unsigned chain = 0; chain < 2; ++chain) {
+      struct hk_cmd_buffer *cmds[] = {timestamp_cmd(AGX_CHIP_G17S, true),
+                                      timestamp_cmd(AGX_CHIP_G17S, true)};
+      transition(cmds[0], &bar_info, &bar, false, false);
+      stage_barrier(cmds[1], false, chain ? vert : index, copy);
+      struct hk_cs *last = add_copy(cmds[1]);
+      T("copy after a transition for the vertex shader resolves",
+        hk_sync_resolve_submit(new_queue(true), cmds, 2, false, false, 0,
+                               NULL));
+      T(chain ? "a chain leads on from a transition"
+              : "a transition for the vertex shader does not reach index input",
+        cdm_wait(last, 0) == chain);
+   }
+
+   /* An image barrier for graphics waits for the copies that use its image. The
+    * others are in its first scope too, so a chain still leads to them. */
+   struct hk_image img[2] = {0};
+   uint64_t addr = 0x30000000ULL, seen = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(img); ++i) {
+      img[i].vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img[i].plane_count = 1;
+      do {
+         addr += 0x10000;
+      } while (hk_sync_image_bloom(addr) & seen);
+      img[i].planes[0].addr = addr;
+      seen |= hk_sync_image_bloom(addr);
+   }
+   const VkPipelineStageFlags2 then[] = {index, vert, frag};
+   for (unsigned next = 0; next < 2; ++next) {
+      for (unsigned i = 0; i < ARRAY_SIZE(then); ++i) {
+         struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
+         exec_scope_copy(cmds[0], &img[1]);
+         exec_scope_barrier(cmds[0], &img[0], copy, vert | frag);
+         /* hk_EndCommandBuffer() */
+         if (next)
+            hk_sync_fold_barrier_skip(cmds[0]);
+         exec_scope_barrier(cmds[next], &img[0], then[i], copy);
+         struct hk_cs *last = exec_scope_copy(cmds[next], &img[1]);
+         T("copy, image barriers, copy resolves",
+           hk_sync_resolve_submit(new_queue(true), cmds, 2, false, false, 0,
+                                  NULL));
+         T(then[i] == index
+              ? "image barriers that do not meet form no chain"
+              : "a chain leads to a copy that its image barrier leaves out",
+           cdm_wait(last, 0) == (then[i] == index ? 0 : 1));
+      }
+   }
+}
+
 /* An image barrier limits its memory dependency to the image. Its execution
  * dependency covers all earlier work in its source stages (Vulkan 1.4, 7.1),
  * which is what a write after a read needs. */
@@ -16144,6 +16400,7 @@ main(void)
       }
    }
    test_color_att_only_barrier_narrowing();
+   test_barrier_chain_stages();
    test_image_barrier_execution_scope();
    test_usc_inval_elision();
    test_xfer_mem_vdm_provenance();

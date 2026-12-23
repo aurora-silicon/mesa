@@ -1217,6 +1217,27 @@ test_folds(void)
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
 }
 
+/* A barrier for all memory between two sets of stages. */
+static void
+stage_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+              VkPipelineStageFlags2 dst)
+{
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &info, false);
+}
+
 /* A dependency chain between members, or from before the packet, as between
  * separate command buffers (hk_sync_chain_kinds()). */
 static void
@@ -1252,6 +1273,39 @@ test_chains(void)
    hk_pack_fold_empty_member(packet, cs, bridge, &preceding);
    T("a chain through a barrier-only member keeps the wait for the packet",
      packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* Copy work, then COPY -> first at the end of its member and second -> COPY
+    * in the next: later copies follow the packet if the two form a chain. */
+   const VkPipelineStageFlags2 shaders =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first, second;
+      bool chain;
+   } links[] = {
+      {"members chain through draw indirect",
+       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true},
+      {"members chain from vertex input to the vertex shader",
+       VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, true},
+      {"members do not chain from the shaders to index input", shaders,
+       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(links); ++i) {
+      struct hk_cmd_buffer *run[2] = {new_cmd(), new_cmd()};
+      run[0]->sync.kind_override = HK_SYNC_XFER;
+      add_plain(run[0], 1);
+      run[0]->sync.kind_override = 0;
+      stage_barrier(run[0], VK_PIPELINE_STAGE_2_COPY_BIT, links[i].first);
+      stage_barrier(run[1], links[i].second, VK_PIPELINE_STAGE_2_COPY_BIT);
+      add_plain(run[1], 1);
+      packet = pack(run, 2, &cs);
+      T(links[i].name, (packet->sync.req[__builtin_ctz(HK_SYNC_XFER)]
+                                        [HK_SYNC_CDM].cut == cs) ==
+                          links[i].chain);
+   }
 
    /* A chain inside the run that leads to a render the first member already
     * waits for adds nothing; one to a render it does not wait for does. */
