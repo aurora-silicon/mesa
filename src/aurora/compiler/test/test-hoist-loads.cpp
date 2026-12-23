@@ -3399,9 +3399,12 @@ TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
       0xa0, 0xf6, 0xc8, 0x93, 0x01, 0xf7, 0x21, 0x07,
       0xd7, 0xde, 0x04, 0xaf, 0x8f, 0x2d, 0x9c, 0x29,
    };
-   for (bool fog : {false, true}) {
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      const bool fog = mode & 1;
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.encoding =
+         mode & 2 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
       agx_builder *b = agx_test_builder(mem_ctx);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
