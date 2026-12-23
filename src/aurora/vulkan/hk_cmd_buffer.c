@@ -13457,6 +13457,17 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static void
+hk_drop_empty_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                  struct hk_cs *keep_cdm)
+{
+   hk_sync_forget_stream(cmd, cs);
+   if (keep_cdm && !cs->g17p_pass_ends && cmd->sync.in_pass)
+      hk_sync_note_pass_pre_gfx_wait(cmd, keep_cdm);
+   list_del(&cs->node);
+   hk_cs_recycle_for_cmd(cmd, cs);
+}
+
 bool
 hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 {
@@ -13547,19 +13558,10 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
          hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep);
          hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep_ta);
       }
-      struct hk_cs *keep_cdm =
-         (!cs->g17p_pass_ends && cmd->sync.in_pass)
-            ? (cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx
-                                        : cmd->current_cs.pre_gfx)
-            : NULL;
-      hk_sync_forget_stream(cmd, cs);
-      if (keep_cdm) {
-         if (!cmd->sync.pass_tile_first)
-            cmd->sync.pass_tile_first = keep_cdm;
-         cmd->sync.pass_tile_last = keep_cdm;
-      }
-      list_del(&cs->node);
-      hk_cs_recycle_for_cmd(cmd, cs);
+      struct hk_cs *keep_cdm = cmd->current_cs.post_gfx
+                                  ? cmd->current_cs.post_gfx
+                                  : cmd->current_cs.pre_gfx;
+      hk_drop_empty_vdm(cmd, cs, keep_cdm);
       return true;
    }
 
@@ -13578,17 +13580,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
          hk_init_empty_vdm_render_state(cs);
          return false;
       }
-      struct hk_cs *keep_pre_gfx =
-         (!cs->g17p_pass_ends && cmd->sync.in_pass) ? cmd->current_cs.pre_gfx
-                                                    : NULL;
-      hk_sync_forget_stream(cmd, cs);
-      if (keep_pre_gfx) {
-         if (!cmd->sync.pass_tile_first)
-            cmd->sync.pass_tile_first = keep_pre_gfx;
-         cmd->sync.pass_tile_last = keep_pre_gfx;
-      }
-      list_del(&cs->node);
-      hk_cs_recycle_for_cmd(cmd, cs);
+      hk_drop_empty_vdm(cmd, cs, cmd->current_cs.pre_gfx);
       return true;
    }
 
@@ -13631,26 +13623,13 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
       replaced_with_fills = true;
    }
 
-   /* If a mid-pass split drops an empty render without fills while a
-    * pre-graphics compute stream (such as an indirect count or byte-count
-    * setup job) is open, hand that stream to pass_tile_first/last so the next
-    * render in the pass waits on it with both vertex and fragment halves. */
-   struct hk_cs *keep_pre_gfx =
-      (!replaced_with_fills && !cs->g17p_pass_ends && cmd->sync.in_pass)
-         ? cmd->current_cs.pre_gfx
-         : NULL;
-
    /* Remove the VDM control stream from the command buffer, now that it is
-    * replaced by equivalent other operations.
-    */
-   hk_sync_forget_stream(cmd, cs);
-   if (keep_pre_gfx) {
-      if (!cmd->sync.pass_tile_first)
-         cmd->sync.pass_tile_first = keep_pre_gfx;
-      cmd->sync.pass_tile_last = keep_pre_gfx;
-   }
-   list_del(&cs->node);
-   hk_cs_recycle_for_cmd(cmd, cs);
+    * replaced by equivalent other operations. If a mid-pass split drops an
+    * empty render without fills while a pre-graphics compute stream is open,
+    * record it on pass_pre_gfx_wait so the next render waits on it with both
+    * vertex and fragment halves without clobbering pass_tile_first/last. */
+   hk_drop_empty_vdm(cmd, cs,
+                     replaced_with_fills ? NULL : cmd->current_cs.pre_gfx);
    return true;
 }
 
