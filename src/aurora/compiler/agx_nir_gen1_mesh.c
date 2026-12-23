@@ -663,6 +663,8 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
       libagx_line_stipple_col_exits(b, u0, v0, u1, v1, i0, wide, is_y_major);
 
    nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
+   start_coord = libagx_line_stipple_visible_col(b, start_coord, u0, u1,
+                                                 is_y_major, sy, ty);
    return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
 }
 

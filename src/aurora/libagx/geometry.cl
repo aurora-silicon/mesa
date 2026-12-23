@@ -426,6 +426,23 @@ libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col,
           !line_stipple_in_diamond(u1, v1, cu, y_major);
 }
 
+/* The first column of a line that is not above the viewport, where col is the
+ * first one it draws. u0 and u1 are the major coordinates of its ends.
+ *
+ * A line of width 1 that goes down from a bottom tip draws the pixel above it
+ * too. On the top edge of the viewport nobody sees that pixel, so the pattern
+ * must not count it. Lines that cross the edge start there after clipping. The
+ * edge is rounded like the ends, as a fractional height can make it inexact.
+ * Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_visible_col(int col, float u0, float u1, bool y_major,
+                                float vp_scale_y, float vp_trans_y)
+{
+   float top = libagx_line_stipple_snap(vp_trans_y - fabs(vp_scale_y));
+   return y_major && u0 < u1 && (float)(col + 1) <= top ? col + 1 : col;
+}
+
 /* Compute {start_coord, (step_count << 1) | is_y_major} for a single clip-space
  * line segment (p0 -> p1). Returns step_count == 0 when clipped or empty.
  * Not static, so that tests can evaluate it. */
@@ -482,6 +499,15 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
    float v1 = is_y_major ? x1 : y1;
 
    int dir = (u1 > u0) ? 1 : -1;
+
+   /* The hardware does not clip lines at the edges of the viewport. A line that
+    * crosses the bottom edge does not end in the last row, even if the clipped
+    * end is on the bottom tip of a diamond there. Move it past the tip.
+    */
+   if (is_y_major && dir > 0 && t1 < 1.0f && u1 == floor(u1) &&
+       u1 >= libagx_line_stipple_snap(vp_trans_y + fabs(vp_scale_y)))
+      u1 += 0.5f;
+
    int i0 = libagx_line_stipple_col(u0, is_y_major);
    int i1 = libagx_line_stipple_col(u1, is_y_major);
 
@@ -493,6 +519,9 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
       start_c = i0 + dir;
    else
       return (uint2)((uint)i0, is_y_major ? 1u : 0u);
+
+   start_c = libagx_line_stipple_visible_col(start_c, u0, u1, is_y_major,
+                                             vp_scale_y, vp_trans_y);
 
    int end_c;
    if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide, is_y_major))

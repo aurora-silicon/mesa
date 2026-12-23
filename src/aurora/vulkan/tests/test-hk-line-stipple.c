@@ -228,12 +228,18 @@ struct test_line {
    float x0, y0, x1, y1;
 };
 
-#define RECORD_ROOT_B 64
-#define RECORD_SCALE  512.0f
+/* The rows of a viewport. */
+struct test_viewport {
+   float top, height;
+};
+
+#define RECORD_ROOT_B   64
+#define RECORD_SCALE    512.0f
+#define RECORD_VIEWPORT ((struct test_viewport){0.0f, 2 * RECORD_SCALE})
 
 struct record_root {
    uint32_t flags;
-   float scale_y;
+   float scale_y, trans_y;
 };
 
 static bool
@@ -251,7 +257,7 @@ lower_record_root(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    if (nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B) {
       nir_def_replace(&intr->def, nir_imm_vec4(b, RECORD_SCALE, root->scale_y,
-                                               RECORD_SCALE, RECORD_SCALE));
+                                               RECORD_SCALE, root->trans_y));
    } else {
       assert(nir_src_as_uint(intr->src[0]) == RECORD_ROOT_B + 16);
       nir_def_replace(&intr->def, nir_imm_int(b, root->flags));
@@ -265,9 +271,12 @@ lower_record_root(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * the same place in the window. */
 static void
 evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
-                      bool mesh, bool flip, struct line_record *out)
+                      bool mesh, bool flip, struct test_viewport vp,
+                      struct line_record *out)
 {
-   const float scale_y = flip ? -RECORD_SCALE : RECORD_SCALE;
+   /* As the driver computes it from the API's viewport. */
+   const float scale_y = (flip ? -vp.height : vp.height) * 0.5f;
+   const float trans_y = (flip ? vp.top + vp.height : vp.top) + scale_y;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "line_stipple_record");
    for (unsigned i = 0; i < count; ++i) {
@@ -276,19 +285,19 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
       const float sx = w / RECORD_SCALE, sy = w / scale_y;
       nir_def *p[2] = {
          nir_imm_vec4(&b, (lines[i].x0 - RECORD_SCALE) * sx,
-                      (lines[i].y0 - RECORD_SCALE) * sy, 0.5f * w, w),
+                      (lines[i].y0 - trans_y) * sy, 0.5f * w, w),
          nir_imm_vec4(&b, (lines[i].x1 - RECORD_SCALE) * sx,
-                      (lines[i].y1 - RECORD_SCALE) * sy, 0.5f * w, w),
+                      (lines[i].y1 - trans_y) * sy, 0.5f * w, w),
       };
       nir_def *record;
       if (mesh) {
          record = agx_nir_mesh_line_stipple_record(&b, p[0], p[1],
                                                    RECORD_ROOT_B, false);
       } else {
-         nir_def *vp = nir_imm_float(&b, RECORD_SCALE);
+         nir_def *half = nir_imm_float(&b, RECORD_SCALE);
          record = libagx_line_stipple_segment_record(
-            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide), vp,
-            nir_imm_float(&b, scale_y), vp, vp);
+            &b, p[0], p[1], nir_imm_int(&b, 1), nir_imm_bool(&b, wide), half,
+            nir_imm_float(&b, scale_y), half, nir_imm_float(&b, trans_y));
       }
       nir_store_global(&b, record, nir_imm_int64(&b, i * 8), .align_mul = 4);
    }
@@ -296,6 +305,7 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
    struct record_root root = {
       .flags = 1u | (wide ? 4u : 0u),
       .scale_y = scale_y,
+      .trans_y = trans_y,
    };
    bool progress;
    do {
@@ -307,6 +317,9 @@ evaluate_line_records(const struct test_line *lines, unsigned count, bool wide,
       NIR_PASS(progress, b.shader, nir_opt_dead_cf);
       NIR_PASS(progress, b.shader, nir_opt_remove_phis);
       NIR_PASS(progress, b.shader, nir_opt_dce);
+      /* Constant folding keeps selects that have an undefined source, even if
+       * the condition is constant and picks the other one. */
+      NIR_PASS(progress, b.shader, nir_opt_algebraic);
    } while (progress);
 
    unsigned stores = 0;
@@ -581,7 +594,8 @@ test_line_record_start(void)
       for (int mesh = 1; mesh >= 0; --mesh) {
          for (unsigned i = 0; i < count; i += BATCH) {
             evaluate_line_records(lines + i, MIN2(count - i, BATCH), wide, mesh,
-                                  IN_FLIPPED_BATCH(i), got + i);
+                                  IN_FLIPPED_BATCH(i), RECORD_VIEWPORT,
+                                  got + i);
          }
          unsigned shown = 0;
          for (unsigned i = 0; i < count; ++i) {
@@ -623,7 +637,8 @@ test_strip_joints(void)
          lines[3 * d + 1] = (struct test_line){jx, jy, x1, y1};
          lines[3 * d + 2] = (struct test_line){x0, y0, x1, y1};
       }
-      evaluate_line_records(lines, ARRAY_SIZE(lines), wide, false, false, r);
+      evaluate_line_records(lines, ARRAY_SIZE(lines), wide, false, false,
+                            RECORD_VIEWPORT, r);
       for (unsigned d = 0; d < ARRAY_SIZE(dirs); ++d) {
          const struct line_record *a = &r[3 * d], *b = a + 1, *whole = a + 2;
          const float du = whole->y_major ? dirs[d][1] : dirs[d][0];
@@ -633,6 +648,74 @@ test_strip_joints(void)
          assert(a->steps + b->steps == whole->steps);
       }
    }
+}
+
+/* The pattern counts only rows inside the viewport, for lines that start, end
+ * or cross at its top and bottom edges. The hardware does not clip lines there.
+ * It draws the rows outside too, where the scissor cuts them off. */
+static void
+test_viewport_edges(void)
+{
+   static const float outside[] = {10.0f, 0.25f, 0.0f},
+                      slopes[] = {0.0f, 0.25f};
+   static const struct test_viewport viewports[] = {
+      {0.0f, 1024.0f},
+      {64.0f, 1024.0f},
+      /* 100 + height / 2 - height / 2 is less than 100 here. */
+      {100.0f, 1012.7f},
+   };
+   struct test_line lines[128];
+   struct line_record want[ARRAY_SIZE(lines)], got[ARRAY_SIZE(lines)];
+   unsigned failures = 0;
+
+   for (unsigned view = 0; view < 2 * ARRAY_SIZE(viewports); ++view) {
+      const struct test_viewport vp = viewports[view / 2];
+      const float top = vp.top, bottom = vp.top + vp.height;
+      const bool whole = bottom == floorf(bottom), flip = view & 1;
+      unsigned count = 0, tips = 0;
+
+      for (unsigned i = 0; i < 3 * 3 * 2 * 4; ++i) {
+         /* Where the line meets the edge, and how far it goes past it. */
+         const float x = 479.25f + (i % 3) * 0.25f, out = outside[i / 3 % 3];
+         const float slope = slopes[i / 9 % 2];
+         const bool at_bottom = i / 18 & 1, up = i / 36;
+         const float edge = at_bottom ? bottom : top;
+         if (at_bottom && !whole)
+            continue;
+         const struct test_line down = {x + slope * (at_bottom ? -5.5f : -out),
+                                        edge + (at_bottom ? -5.5f : -out),
+                                        x + slope * (at_bottom ? out : 5.5f),
+                                        edge + (at_bottom ? out : 5.5f)};
+         const struct test_line line =
+            up ? (struct test_line){down.x1, down.y1, down.x0, down.y0} : down;
+         const struct line_record all = reference_record(&line);
+         struct line_record r = {.y_major = all.y_major};
+         for (unsigned s = 0; s < all.steps; ++s) {
+            const int row = all.start + (up ? -1 : 1) * (int)s;
+            if (row >= top && row < bottom && !r.steps++)
+               r.start = row;
+         }
+         assert(r.y_major && r.steps);
+         tips += !up && x == 479.5f && (!at_bottom || out > 0.0f);
+         lines[count] = line;
+         want[count++] = r;
+      }
+      /* Lines going down that meet an edge on the tips of two diamonds. */
+      assert(tips == (whole ? 10 : 6));
+
+      for (int mesh = 1; mesh >= 0; --mesh) {
+         for (unsigned i = 0; i < count; i += BATCH) {
+            evaluate_line_records(lines + i, MIN2(count - i, BATCH), false,
+                                  mesh, flip, vp, got + i);
+         }
+         for (unsigned i = 0; i < count; ++i) {
+            failures +=
+               !check_line_record(mesh ? "mesh" : "kernel", &lines[i], false,
+                                  flip, &got[i], &want[i], !mesh);
+         }
+      }
+   }
+   assert(!failures);
 }
 
 /* Hardware switches to the wide-line column rule above packed 1.0 px (15). */
@@ -799,8 +882,9 @@ main(void)
    test_line_is_wide();
    test_line_record_start();
    test_strip_joints();
+   test_viewport_edges();
    test_stipple_table_size_bounds();
    puts(
-      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, table bounds passed");
+      "line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, wide lines, record start, strip joints, viewport edges, table bounds passed");
    return 0;
 }
