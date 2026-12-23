@@ -1049,6 +1049,44 @@ test_full_classes(void)
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
 }
 
+/* A member's COMPUTE -> graphics tail chains through the packet as it does
+ * through separate command buffers: the fragment half of a later render waits
+ * for the render behind the member before it, the vertex half only if that
+ * render wrote memory. */
+static void
+test_vertex_half_tail(bool exact)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool writes = i & 1, packed = i & 2;
+      struct hk_cmd_buffer *c[4];
+      for (unsigned m = 0; m < ARRAY_SIZE(c); ++m) {
+         c[m] = new_cmd();
+         c[m]->vk.base.device = &dev_with(AGX_CHIP_G16G, 0)->vk;
+      }
+      struct hk_cs *render = add(c[0], false);
+      if (writes)
+         hk_sync_note_memory_write(c[0], render);
+      add_plain(c[1], 1);
+      hk_sync_barrier(c[1], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      add_plain(c[2], 1);
+      hk_sync_barrier(c[2], HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      struct hk_cs *draw = add(c[3], false);
+
+      struct hk_cs *cs;
+      struct hk_cmd_buffer *folded[] = {c[0], pack(c + 1, 2, &cs), c[3]};
+      T(packed ? "a render after a packet resolves"
+               : "a render after separate members resolves",
+        packed ? resolve(new_queue(exact), folded, 3)
+               : resolve(new_queue(exact), c, 4));
+      T("a chain through members orders the fragment half",
+        draw->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("a chain through members orders the vertex half after memory writes",
+        draw->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              (writes ? 1 : DRM_ASAHI_BARRIER_NONE) &&
+           draw->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+   }
+}
+
 /* M5: where memory has no second address, a command buffer recorded as
  * {dispatch, COMPUTE -> COMPUTE barrier} ends with the application's strong
  * flush without memory scope. Those streams are members too (the packet's
@@ -3410,6 +3448,8 @@ main(int argc, char **argv)
    test_forget(true);
    test_forget_history();
    test_full_classes();
+   test_vertex_half_tail(true);
+   test_vertex_half_tail(false);
    test_random();
    test_history();
    test_compute_pair_stream_safety();

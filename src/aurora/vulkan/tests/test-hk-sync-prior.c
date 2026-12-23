@@ -5247,6 +5247,247 @@ stage_barrier(struct hk_cmd_buffer *cmd, bool agx2, VkPipelineStageFlags2 src,
    hk_sync_barrier(cmd, src_kinds, dst_kinds);
 }
 
+/* The latest render a half of a render waits for, by its position on a queue
+ * that ran nothing before these command buffers, or 0. */
+static uint64_t
+vdm_wait(const struct hk_cs *cs, bool vertex)
+{
+   const struct hk_sync_resolved *r = &cs->sync.resolved;
+   const uint16_t barrier =
+      vertex ? r->barrier_ta[HK_SYNC_VDM] : r->barrier[HK_SYNC_VDM];
+   if (barrier != DRM_ASAHI_BARRIER_NONE)
+      return barrier;
+   return vertex ? r->prior_ta[HK_SYNC_VDM] : r->prior[HK_SYNC_VDM];
+}
+
+/* A render, and a later one that only a chain through the stages of a dispatch
+ * orders after it. The fragment half follows the first render in any case. On
+ * AGX3 the vertex half follows it only if it can read what that render wrote:
+ * memory, or an attachment that a vertex shader reads as an image. */
+static void
+test_vertex_half_chains(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 shaders = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first, src, dst;
+   } chains[] = {
+      {"draw indirect, then compute", all_gfx, comp, shaders},
+      {"compute, then compute", comp, comp, shaders},
+      {"draw indirect, then all commands", all_gfx, all, all},
+   };
+
+   enum { ONE, JOINT, SEPARATE, LEGACY, MODES };
+   static const char *const modes[] = {"one command buffer", "one submission",
+                                       "two submissions", "legacy queue"};
+   enum { M5, M4, AGX2, PATHS };
+   static const char *const paths[] = {"G17C", "G16G", "AGX2"};
+   /* What the vertex shader of the later render does. */
+   enum { PLAIN, IMAGES, WRITES, SHADERS };
+   static const char *const shader[] = {"plain", "reads images",
+                                        "writes memory"};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chains); ++c) {
+      unsigned bad_frag = 0, bad_vertex[2] = {0};
+      for (unsigned i = 0; i < PATHS * MODES * SHADERS * 2; ++i) {
+         const bool writes = i & 1;
+         const unsigned path = i / 2 % PATHS;
+         const unsigned mode = i / (2 * PATHS) % MODES;
+         const unsigned vs = i / (2 * PATHS * MODES);
+
+         struct hk_cmd_buffer *cmds[2];
+         for (unsigned b = 0; b < 2; ++b) {
+            cmds[b] = path == M5   ? color_att_cmd()
+                      : path == M4 ? timestamp_cmd(AGX_CHIP_G16G, true)
+                                   : new_cmd();
+         }
+         if (mode == ONE)
+            cmds[1] = cmds[0];
+
+         struct hk_cs *first = add(cmds[0], false);
+         if (writes)
+            hk_sync_note_memory_write(cmds[0], first);
+         stage_barrier(cmds[0], path == AGX2, color, chains[c].first);
+         stage_barrier(cmds[1], path == AGX2, chains[c].src, chains[c].dst);
+         struct hk_cs *later = add(cmds[1], false);
+         if (vs == IMAGES)
+            hk_sync_vertex_images(cmds[1], later);
+         else if (vs == WRITES)
+            hk_sync_vertex_exec(cmds[1], later);
+
+         struct hk_queue *q = new_queue(mode != LEGACY);
+         const bool ok =
+            mode == SEPARATE
+               ? submit(q, cmds[0]) && submit(q, cmds[1])
+               : hk_sync_resolve_submit(q, cmds, mode == ONE ? 1 : 2, false,
+                                        false, 0, NULL);
+         const uint64_t vertex = writes || vs != PLAIN || path == AGX2;
+         const bool frag_ok = ok && vdm_wait(later, false) == 1;
+         const bool vertex_ok = ok && vdm_wait(later, true) == vertex;
+         if (!frag_ok || !vertex_ok) {
+            printf("%s: %s, %s, first render %s, vertex shader %s: waits for "
+                   "%u and %u\n",
+                   chains[c].name, paths[path], modes[mode],
+                   writes ? "writes memory" : "has attachments alone",
+                   shader[vs], (unsigned)vdm_wait(later, false),
+                   (unsigned)vdm_wait(later, true));
+         }
+         bad_frag += !frag_ok;
+         bad_vertex[writes] += !vertex_ok;
+      }
+      char name[160];
+      snprintf(name, sizeof(name), "%s: orders the fragment half",
+               chains[c].name);
+      T(name, !bad_frag);
+      snprintf(name, sizeof(name),
+               "%s: orders the vertex half after a memory write",
+               chains[c].name);
+      T(name, !bad_vertex[1]);
+      snprintf(name, sizeof(name),
+               "%s: holds no vertex half back for attachments alone",
+               chains[c].name);
+      T(name, !bad_vertex[0]);
+   }
+
+   /* The vertex half waits for the latest render in the chain that wrote
+    * memory, not for renders after it. One that wrote memory after the chain
+    * ends hides which render that is: the wait then stops where the chain
+    * does. */
+   for (unsigned i = 0; i < 8; ++i) {
+      const bool unrelated = i & 1, exact = i & 2, separate = exact && (i & 4);
+      struct hk_queue *q = new_queue(exact);
+      struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd(),
+                                      color_att_cmd()};
+      hk_sync_note_memory_write(cmds[0], add(cmds[0], false));
+      add(cmds[0], false);
+      stage_barrier(cmds[0], false, color, comp);
+      struct hk_cs *after = add(cmds[1], false);
+      if (unrelated)
+         hk_sync_note_memory_write(cmds[1], after);
+      stage_barrier(cmds[2], false, comp, shaders);
+      struct hk_cs *later = add(cmds[2], false);
+      T("renders before and after the end of a chain resolve",
+        separate ? submit(q, cmds[0]) && submit(q, cmds[1]) &&
+                      submit(q, cmds[2])
+                 : hk_sync_resolve_submit(q, cmds, 3, false, false, 0, NULL));
+      T("the fragment half waits as far as the chain goes",
+        vdm_wait(later, false) == 2);
+      T("the vertex half waits for the last memory write in the chain",
+        vdm_wait(later, true) == (unrelated ? 2 : 1));
+   }
+
+   /* The chain may go through a copy before it gets to the compute stage. */
+   for (unsigned split = 1; split <= 3; ++split) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
+      hk_sync_note_memory_write(cmds[0], add(cmds[0], false));
+      stage_barrier(cmds[0], false, color, copy);
+      stage_barrier(cmds[split < 2], false, copy, comp);
+      stage_barrier(cmds[split < 3], false, comp, shaders);
+      struct hk_cs *later = add(cmds[1], false);
+      T("a chain through a copy resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a chain through a copy orders both halves",
+        vdm_wait(later, false) == 1 && vdm_wait(later, true) == 1);
+   }
+}
+
+/* The stages of a first scope say what a dependency chains with, not which
+ * work it waits for. A dispatch goes into the open compute stream if that
+ * already waits for the same kinds of renders, and the stream takes over the
+ * chains. */
+static void
+test_compute_stream_stages(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17S,
+                                  AGX_CHIP_G17C};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      const VkPipelineStageFlags2 first[] = {vert, vert | comp};
+      for (unsigned f = 0; f < ARRAY_SIZE(first); ++f) {
+         /* COPY -> FRAGMENT_SHADER, which only the second barrier continues. */
+         struct hk_queue *q = new_queue(true);
+         struct hk_cmd_buffer *before = timestamp_cmd(chips[i], true);
+         add_copy(before);
+         stage_barrier(before, false, copy, frag);
+         T("the copy before the dispatches resolves", submit(q, before));
+
+         struct hk_cmd_buffer *cmd = timestamp_cmd(chips[i], true);
+         stage_barrier(cmd, false, first[f], comp);
+         struct hk_cs *a = add(cmd, true);
+         cmd->current_cs.cs = a;
+         a->stats.cmds = 1;
+         stage_barrier(cmd, false, frag, comp);
+         hk_sync_check_cs(cmd);
+         T("dispatches behind the same renders share a stream",
+           cmd->current_cs.cs == a);
+         T("the dispatches resolve", submit(q, cmd));
+         T("the shared stream keeps the chain of the second barrier",
+           cdm_wait(a, 1) == 1);
+
+         cmd = timestamp_cmd(chips[i], true);
+         stage_barrier(cmd, false, first[f], comp);
+         struct hk_cs *c1 = add(cmd, true);
+         c1->stats.cmds = 1;
+         stage_barrier(cmd, false, frag, comp);
+         struct hk_cs *c2 = add(cmd, true);
+         c2->stats.cmds = 1;
+         T("streams behind the same renders can merge",
+           !hk_sync_merge_delays(cmd, c1, c2));
+      }
+
+      /* Other kinds of renders still split: the first dispatch would wait for
+       * work it does not need. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(chips[i], true);
+      stage_barrier(cmd, false, copy, comp);
+      struct hk_cs *a = add(cmd, true);
+      cmd->current_cs.cs = a;
+      a->stats.cmds = 1;
+      stage_barrier(cmd, false, frag, comp);
+      hk_sync_check_cs(cmd);
+      T("a dispatch behind more renders gets its own stream",
+        cmd->current_cs.cs == NULL);
+
+      const struct {
+         VkPipelineStageFlags2 dispatch, host;
+      } flushes[] = {{vert, frag}, {vert | comp | copy, all}};
+      for (unsigned f = 0; f < ARRAY_SIZE(flushes); ++f) {
+         cmd = timestamp_cmd(chips[i], true);
+         stage_barrier(cmd, false, flushes[f].dispatch, comp);
+         a = add(cmd, true);
+         cmd->current_cs.cs = a;
+         a->stats.cmds = 1;
+         const VkMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = flushes[f].host,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         };
+         const VkDependencyInfo info = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &bar,
+         };
+         T("a host flush behind the same renders goes into the open stream",
+           hk_sync_host_flush(cmd, &info) == a && !cmd->sync.host_flush_kinds);
+      }
+   }
+}
+
 /* Two copies with COPY -> first and second -> COPY between them. The barriers
  * form a chain only if the stages the first one reaches, with those after
  * them, meet the stages the second one starts from, with those before them.
@@ -5381,22 +5622,6 @@ test_barrier_chain_stages(void)
          T("so does its vertex half",
            reader->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
       }
-   }
-
-   /* The same by a chain through the stages of a dispatch, without one. */
-   {
-      struct hk_queue *q = new_queue(true);
-      struct hk_cmd_buffer *cmds[] = {color_att_cmd(), color_att_cmd()};
-      add(cmds[0], false);
-      stage_barrier(cmds[0], false, color, all_gfx);
-      stage_barrier(cmds[1], false, comp, vert | frag);
-      struct hk_cs *reader = add(cmds[1], false);
-      T("render chain through draw indirect resolves",
-        submit(q, cmds[0]) && submit(q, cmds[1]));
-      T("a chain through draw indirect orders the renders",
-        reader->sync.resolved.prior[HK_SYNC_VDM] == 1);
-      T("a chain through draw indirect orders the vertex half",
-        reader->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
    }
 
    /* A layout transition is a link like any other barrier. */
@@ -7842,6 +8067,40 @@ test_usc_inval_elision(void)
            cmd->sync.has_usc_inval_elided);
          T("enabled chip ordered r3 elides USC inval",
            b3 == word_plain && r3->sync.usc_inval_elided);
+      }
+   }
+
+   /* 1b. The stages a wait chains from count through the classes it carries.
+    * The fragment half of a render takes every graphics class, and all of them
+    * together cover the earlier stages'. A vertex half that chains from a later
+    * stage than the anchor's may follow a copy that the anchor did not. */
+   {
+      const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+      const VkPipelineStageFlags2 frag =
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkPipelineStageFlags2 all_gfx =
+         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      const struct {
+         const char *name;
+         VkPipelineStageFlags2 src[2], dst[2];
+         bool elide;
+      } cases[] = {
+         {"a fragment wait from a later stage elides USC inval",
+          {vert, frag}, {frag, frag}, true},
+         {"a wait from an earlier stage elides USC inval",
+          {all_gfx, vert}, {all_gfx, vert | frag}, true},
+         {"a vertex wait from a later stage keeps USC inval",
+          {vert, all_gfx}, {vert | frag, all_gfx}, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct hk_cmd_buffer *cmd = usc_inval_cmd(AGX_CHIP_G17C);
+         uint32_t b1 = 0, b2 = 0;
+         stage_barrier(cmd, false, cases[i].src[0], cases[i].dst[0]);
+         add_vdm_with_barrier(cmd, &b1);
+         stage_barrier(cmd, false, cases[i].src[1], cases[i].dst[1]);
+         struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+         T(cases[i].name, b1 == word_inval &&
+                             r2->sync.usc_inval_elided == cases[i].elide);
       }
    }
 
@@ -16402,6 +16661,8 @@ main(void)
    }
    test_color_att_only_barrier_narrowing();
    test_barrier_chain_stages();
+   test_vertex_half_chains();
+   test_compute_stream_stages();
    test_image_barrier_execution_scope();
    test_usc_inval_elision();
    test_xfer_mem_vdm_provenance();

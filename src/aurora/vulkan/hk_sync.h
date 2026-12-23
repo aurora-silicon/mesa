@@ -176,9 +176,16 @@ enum hk_sync_kind {
     * reach it, since a dispatch reads its indirect parameters first, but they
     * do not make dispatches wait as HK_SYNC_COMPUTE does. */
    HK_SYNC_CHAIN_COMPUTE = 1 << 14,
+
+   /* First scopes on the render subqueue only: HK_SYNC_CHAIN_COMPUTE for the
+    * vertex half of a render, which takes the chain only as far as the latest
+    * render that wrote memory (HK_SYNC_GFX_MEM). The others wrote attachments
+    * alone, and a vertex shader that reads those as images waits through
+    * HK_SYNC_GFX_IMG. */
+   HK_SYNC_CHAIN_COMPUTE_MEM = 1 << 15,
 };
 
-#define HK_SYNC_NUM_KINDS 15
+#define HK_SYNC_NUM_KINDS 16
 
 /* The destination classes that only chains read. */
 #define HK_SYNC_CHAIN_CLASSES                                                  \
@@ -188,6 +195,11 @@ enum hk_sync_kind {
  * them, so it has their bits too. */
 #define HK_SYNC_CHAIN_GFX                                                      \
    (HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM | HK_SYNC_GFX_FRAG)
+
+/* Everything in a first scope that only says what it chains with. The other
+ * bits are the kinds of work it waits for. */
+#define HK_SYNC_CHAIN_STAGES                                                   \
+   (HK_SYNC_CHAIN_GFX | HK_SYNC_CHAIN_COMPUTE | HK_SYNC_CHAIN_COMPUTE_MEM)
 
 /* The graphics stages in the order of the pipeline, as coarse as a dependency
  * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
@@ -258,7 +270,7 @@ hk_sync_full_kinds(uint16_t kinds)
 static inline uint16_t
 hk_sync_first_scope(uint16_t src_kinds)
 {
-   if (src_kinds & (HK_SYNC_CHAIN_GFX | HK_SYNC_CHAIN_COMPUTE))
+   if (src_kinds & HK_SYNC_CHAIN_STAGES)
       return src_kinds;
    return src_kinds | (src_kinds & HK_SYNC_GFX ? HK_SYNC_CHAIN_GFX : 0) |
           (src_kinds & HK_SYNC_COMPUTE ? HK_SYNC_CHAIN_COMPUTE : 0);
@@ -290,7 +302,9 @@ hk_sync_second_scope(uint16_t dst_kinds)
  * dependency reaches the fragment stages, so a scope that holds them reads the
  * classes of graphics work, which image barriers may have narrowed, and not
  * the chain classes. Timestamps and query resets are in no pipeline barrier's
- * scope and start no chain. */
+ * scope and start no chain. HK_SYNC_CHAIN_COMPUTE_MEM takes over a part of the
+ * compute classes only, so it is not in the result
+ * (hk_sync_chain_kinds_any()). */
 static inline uint16_t
 hk_sync_chain_kinds(uint16_t prior)
 {
@@ -305,6 +319,46 @@ hk_sync_chain_kinds(uint16_t prior)
    if (scope & HK_SYNC_CHAIN_COMPUTE)
       kinds |= HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE;
    return kinds;
+}
+
+/* The same with the classes it takes over in part. */
+static inline uint16_t
+hk_sync_chain_kinds_any(uint16_t prior)
+{
+   return hk_sync_chain_kinds(prior) |
+          (prior & HK_SYNC_CHAIN_COMPUTE_MEM
+              ? HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE
+              : 0);
+}
+
+/* What the vertex half of a render takes of a dependency on the render
+ * subqueue: the renders that wrote memory. HK_SYNC_GFX_MEM is every one of
+ * them, transfer renders included, so where it stands for HK_SYNC_GFX no
+ * chain can add another. */
+static inline uint16_t
+hk_sync_vertex_prior(uint16_t prior)
+{
+   if (prior & HK_SYNC_GFX) {
+      prior = (prior & ~(HK_SYNC_GFX | HK_SYNC_CHAIN_GFX)) | HK_SYNC_GFX_MEM;
+      if (prior & HK_SYNC_XFER)
+         prior = (prior & ~HK_SYNC_XFER) | HK_SYNC_XFER_MEM;
+   }
+   if (prior & HK_SYNC_CHAIN_COMPUTE)
+      prior = (prior & ~HK_SYNC_CHAIN_COMPUTE) | HK_SYNC_CHAIN_COMPUTE_MEM;
+   return prior;
+}
+
+/* A dependency's first scope with what else a wait for it covers: every
+ * HK_SYNC_XFER_MEM render also carries HK_SYNC_GFX_MEM, and
+ * HK_SYNC_CHAIN_COMPUTE_MEM is at most either of the two that imply it. */
+static inline uint16_t
+hk_sync_prior_cover(uint16_t prior)
+{
+   if (prior & HK_SYNC_GFX_MEM)
+      prior |= HK_SYNC_XFER_MEM | HK_SYNC_CHAIN_COMPUTE_MEM;
+   if (prior & HK_SYNC_CHAIN_COMPUTE)
+      prior |= HK_SYNC_CHAIN_COMPUTE_MEM;
+   return prior;
 }
 
 /* Subqueue index: 0 render (VDM), 1 compute (CDM). */
