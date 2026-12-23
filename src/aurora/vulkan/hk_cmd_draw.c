@@ -4401,7 +4401,13 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
  * The hardware splits a stream the same way if the tiler heap runs out. Nobody
  * knows that here, so ask for empty tiles in that case. That includes a clear
  * that the pass stores, because the first segment doesn't always process the
- * empty tiles that the last one does. */
+ * empty tiles that the last one does.
+ *
+ * On chips with agx_chip_uncovered_tile_ms_defect(), such a tile can lose what a
+ * multisample colour has beyond byte 8. That damages nothing that has to survive
+ * the pass: a colour that is loaded, or neither loaded nor stored, is in memory
+ * then, and a stored clear of such a colour is a draw. What can still be wrong is
+ * a clear that isn't stored, as it is without this. */
 static void
 hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd, const struct hk_cs *last,
                            VkImageAspectFlags dropped)
