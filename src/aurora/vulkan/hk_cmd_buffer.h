@@ -3639,6 +3639,10 @@ struct hk_cs {
     * recorded between passes merged into this render stream. */
    struct hk_pass_merge_chain m5_chain;
 
+   /* What the barriers between passes merged into this render stream order
+    * after its work: a later one can continue a chain across a pass. */
+   struct hk_pass_merge_order m5_order;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -5325,6 +5329,9 @@ struct hk_cmd_buffer {
       VkPipelineStageFlags2 att_local_avail_stages;
       /* Ordered execution/visibility chain edges recorded since this pass ended. */
       struct hk_pass_merge_chain chain;
+      /* What the recorded barriers, and those between the passes already
+       * merged into the stream, order after its graphics work. */
+      struct hk_pass_merge_order order;
       /* The render state the instance ended with. */
       struct hk_rendering_state render;
    } pass_merge, suspended_pass;
@@ -5399,6 +5406,10 @@ struct hk_cmd_buffer {
       /* vkCmdBindDescriptorBuffersEXT() */
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
       struct hk_conditional_render_state conditional;
+
+      /* How the subpass being recorded gets its commands. The runtime begins
+       * it with vkCmdBeginRendering() and leaves this out of the flags. */
+      VkSubpassContents subpass_contents;
 
       uint8_t deferred_clear_count;
       bool deferred_clear_flushing;
@@ -5596,6 +5607,7 @@ struct hk_cmd_buffer {
       bool saved_m5_att_available;
       VkPipelineStageFlags2 saved_m5_att_local_avail_stages;
       struct hk_pass_merge_chain saved_m5_chain;
+      struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
@@ -8498,7 +8510,7 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
       return false;
 
    const uint16_t allowed_kinds =
-      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE;
+      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
 
    return (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) &&
           !(cs->sync.kind & ~allowed_kinds) &&

@@ -4638,7 +4638,8 @@ stream_kind(struct hk_cmd_buffer *cmd, struct hk_cs **slot, bool compute)
    if (!compute || slot == &cmd->current_cs.pre_gfx ||
        slot == &cmd->current_cs.post_gfx)
       return HK_SYNC_GFX;
-   return HK_SYNC_COMPUTE;
+   return cmd->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT
+                             : HK_SYNC_COMPUTE;
 }
 
 static void
@@ -5492,7 +5493,8 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
 
    if (dev && hk_fs2cs_supported_chip(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
        (!(kinds & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) ||
-        (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE)) ||
+        (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE |
+                   HK_SYNC_GFX_INDIRECT)) ||
         cmd->state.as_build_recording)) {
       hk_cmd_buffer_end_compute(cmd);
       return;
@@ -9158,7 +9160,6 @@ resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
                            const struct hk_sync_dep *t)
 {
    const struct hk_sync_queue *q = &ss->queue->sync;
-   const uint64_t base = q->submitted[HK_SYNC_VDM];
 
    uint64_t v_base = resolve_absolute(ss, t, HK_SYNC_VDM);
    u_foreach_bit(k, kind)

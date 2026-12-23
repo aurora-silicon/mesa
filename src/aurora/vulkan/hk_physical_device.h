@@ -204,6 +204,12 @@ struct hk_physical_device {
  * shader's accesses is an integer one. */
 #define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
+
+   /* Which of border_emulation, min_lod_emulation_mask, sparse_bda_residency,
+    * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
+    * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
+    * a disk cache. */
+   struct disk_cache *hints_disk_cache;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,

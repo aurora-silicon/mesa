@@ -1742,7 +1742,8 @@ check_next_run(const bool *types, unsigned count)
       init_fake_device(AGX_CHIP_G17S, false, &instance, &pdev, &dev);
       init_texel_heap(dev);
       pdev->vk.disk_cache = disk_cache_create("hk-long-texel", "test", 0);
-      CHECK(pdev->vk.disk_cache);
+      pdev->hints_disk_cache = disk_cache_create("hk-long-texel", "hints", 0);
+      CHECK(pdev->vk.disk_cache && pdev->hints_disk_cache);
       hk_long_texel_buffer_recall(pdev);
       CHECK(p_atomic_read(&pdev->long_texel_buffer) == described);
 
@@ -1779,6 +1780,9 @@ check_next_run(const bool *types, unsigned count)
       disk_cache_wait_for_idle(pdev->vk.disk_cache);
       disk_cache_destroy(pdev->vk.disk_cache);
       pdev->vk.disk_cache = NULL;
+      disk_cache_wait_for_idle(pdev->hints_disk_cache);
+      disk_cache_destroy(pdev->hints_disk_cache);
+      pdev->hints_disk_cache = NULL;
       finish_texel_heap(dev);
       destroy_fake_device(instance, pdev, dev);
    }
