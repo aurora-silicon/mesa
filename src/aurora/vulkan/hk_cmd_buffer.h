@@ -3176,7 +3176,8 @@ struct hk_cs {
     * stream is canonical on its own; but concatenating it after a stream that
     * already ends in a barrier leaves two adjacent barriers with no launch
     * between them, which Apple never emits. hk_cs_merge_cdm() uses this to
-    * fold the leading record into the destination's trailing one. */
+    * fold the leading record into the destination's trailing one, and
+    * hk_queue_flush_host_writes() to put no flush in front of the same one. */
    void *leading_barrier_end;
 
    /* AGX3 CDM: weak_barrier_end when that barrier ends an application
@@ -3189,6 +3190,10 @@ struct hk_cs {
     * launches (such as batched query resets) to overlap. */
    void *overlap_precomp_end;
 
+   /* The word in front of start is a flush (hk_device::cdm_host_write_flush).
+    * A submission that may need it starts the stream there instead of at addr
+    * (hk_queue_flush_host_writes()); nothing else sees it. */
+   bool host_write_flush;
    /* Whether there is more than just the root chunk */
    bool stream_linked;
    /* Whether stream_linked came exclusively from hk_ensure_cs_has_space()
@@ -3356,6 +3361,11 @@ struct hk_cs {
     * this render pass (excludes VkBufferView texel buffers). */
    uint64_t m5_read_img_view_bloom;
    uint32_t m5_read_img_view_desc_gen;
+   /* Whether any graphics shader recorded into this depth-only / lazy-clear
+    * render pass may read external memory (buffers or images). Used when a
+    * later pass adds an untracked non-swapchain image (linear/external) whose
+    * memory aliasing with buffers or non-attachment images is unknown. */
+   bool m5_shader_reads_external;
 
    /* Whether descriptor set/buffer binds or attachment push descriptors while
     * this ordered continuation is open must split the stream (true when
@@ -3460,6 +3470,16 @@ struct hk_cs {
     * (vkCmdEndRendering without SUSPENDING) its render pass: it is the whole
     * pass, not a part split off or continued. */
    bool g17p_pass_begins, g17p_pass_ends;
+
+   /* Attachments (a mask of HK_RENDER_PACK_SLOTS) whose memory is older than
+    * what the current pass loads: those that it clears, and those that an
+    * earlier pass in this stream cleared or drew. No barrier in the pass tells
+    * of a draw that reads one of them (hk_fs_reads_stale_atts()). */
+   uint16_t stale_atts;
+   /* Attachments that a draw in this stream may read from memory as input
+    * attachments. Submit-time render packing keeps such a stream away from one
+    * that writes them. */
+   uint16_t memory_input_atts;
 
    /* Partial-MRT HSR per-stream tracking:
     * - bg_live_mask: bound colour attachments whose stream BG shader (bg.main
@@ -7408,6 +7428,22 @@ hk_cs_record_dbias_scissor_site(struct hk_cs *cs, uint32_t *word,
    util_dynarray_append(&cs->dbias_scissor_sites, site);
 }
 
+/* Puts the flush that a submission may start with at the start of an empty
+ * compute stream, and the stream behind it. */
+static inline void
+hk_cs_put_host_write_flush(const struct hk_device *dev, struct hk_cs *cs)
+{
+   if (!dev->cdm_host_write_flush)
+      return;
+
+   assert(cs->current == cs->start);
+   agx3_cmdstream_store_le32(cs->start, dev->cdm_host_write_flush);
+   cs->start = cs->current = (uint8_t *)cs->start + HK_HOST_WRITE_FLUSH_SIZE;
+   cs->addr += HK_HOST_WRITE_FLUSH_SIZE;
+   cs->root_size -= HK_HOST_WRITE_FLUSH_SIZE;
+   cs->host_write_flush = true;
+}
+
 static inline struct hk_cs *
 hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
 {
@@ -7487,6 +7523,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    cs->chunk = root;
    cs->current = root.cpu;
    cs->end = root.cpu + initial_size;
+   if (compute)
+      hk_cs_put_host_write_flush(dev, cs);
    list_inithead(&cs->node);
    /* Only known meta destinations are collected so far. */
    cs->compute_attachments.count = 0;
@@ -9365,6 +9403,17 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
+   if (cmd->state.gfx.render.color_att_count == 0 ||
+       cmd->state.gfx.render.lazy_clears.count > 0) {
+      if (!cs->m5_shader_reads_external &&
+          (pre_raster_complex ||
+           (hw_vs && (hw_vs->info.reads_external_memory ||
+                      hw_vs->info.reads_ubo || hw_vs->info.reads_images ||
+                      hw_vs->info.reads_texel_buffers)) ||
+           (fs && (fs->info.reads_external_memory || fs->info.reads_ubo ||
+                   fs->info.reads_images || fs->info.reads_texel_buffers))))
+         cs->m5_shader_reads_external = true;
+   }
    if ((cmd->state.gfx.render.color_att_count == 0 ||
         cmd->state.gfx.render.lazy_clears.count > 0) &&
        cs->m5_read_img_view_bloom != UINT64_MAX &&
@@ -9700,6 +9749,9 @@ hk_cdm_publish_flush(struct hk_device *dev, struct hk_cs *cs)
  * where the chip has no grounded encoding. */
 bool hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
                                   uint8_t packed[AGX3_CDM_BARRIER_SIZE]);
+
+/* hk_device::cdm_host_write_flush. */
+uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 
 /* Whether hk_cdm_visibility_flush(dev, cs, memory) would record anything. */
 bool hk_cdm_visibility_flush_needed(const struct hk_device *dev,

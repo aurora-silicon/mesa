@@ -4277,6 +4277,60 @@ hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
           hk_render_has_active_depth(render);
 }
 
+/* Masks of attachments have a bit for each of HK_RENDER_PACK_SLOTS. */
+
+/* The attachments that the pass cleared at its start. A resumed pass doesn't
+ * clear them again. */
+static uint16_t
+hk_render_cleared_atts(const struct hk_rendering_state *render)
+{
+   if (render->flags & VK_RENDERING_RESUMING_BIT)
+      return 0;
+
+   uint16_t atts = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].iview &&
+          render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         atts |= BITFIELD_BIT(i);
+   }
+   if (render->depth_att.iview &&
+       render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      atts |= BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   if (render->stencil_att.iview &&
+       render->stencil_att.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      atts |= BITFIELD_BIT(HK_RENDER_PACK_STENCIL);
+   return atts;
+}
+
+/* The attachments that the passes in the stream cleared or may have drawn. */
+static uint16_t
+hk_render_written_atts(const struct hk_rendering_state *render)
+{
+   uint16_t atts = hk_render_cleared_atts(render) | render->color_written;
+   const struct {
+      const struct hk_attachment *att;
+      unsigned slot;
+      VkImageAspectFlags aspect;
+   } zs[] = {
+      {&render->depth_att, HK_RENDER_PACK_DEPTH, VK_IMAGE_ASPECT_DEPTH_BIT},
+      {&render->stencil_att, HK_RENDER_PACK_STENCIL,
+       VK_IMAGE_ASPECT_STENCIL_BIT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
+      /* hk_g17p_note_depth_use() only looks at the draws of a pass that can
+       * leave out a depth or stencil plane. */
+      const bool written =
+         render->g17p_zls_elide_mask
+            ? (render->g17p_zls_written & zs[i].aspect) != 0
+            : hk_barrier_attachment_may_write(zs[i].att->layout, zs[i].aspect,
+                                              VK_ATTACHMENT_LOAD_OP_LOAD,
+                                              VK_RESOLVE_MODE_NONE);
+      if (zs[i].att->iview && written)
+         atts |= BITFIELD_BIT(zs[i].slot);
+   }
+   return atts;
+}
+
 /* The input attachments that a shader reads, by their index in the
  * input-attachment map; 0 if not known. That map has one index per attachment
  * (mapped: all of them). A render pass can list an attachment twice, then it is
@@ -4307,63 +4361,61 @@ hk_input_attachment_reads(const struct hk_cmd_buffer *cmd, uint8_t read_mask,
    return reads;
 }
 
-/* The aspects of the attachments that the pass cleared at its start and that a
- * draw may read as input attachments. Load operations come before every access
- * of the pass, so the application needs no barrier before such a read, and none
- * tells the driver to store the clear.
- *
+/* The attachments of the stream that a draw may read as input attachments.
  * read_mask: the input attachment indices that the shader reads, 0 if not
  * known. */
-static VkImageAspectFlags
-hk_input_reads_clears(const struct hk_cmd_buffer *cmd, uint8_t read_mask)
+static uint16_t
+hk_input_atts(const struct hk_cmd_buffer *cmd, uint8_t read_mask)
 {
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    const struct vk_input_attachment_location_state *ial =
       &cmd->vk.dynamic_graphics_state.ial;
-   const struct {
-      const struct hk_attachment *att;
-      uint8_t index;
-      VkImageAspectFlags aspect;
-   } zs[] = {
-      {&render->depth_att, ial->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT},
-      {&render->stencil_att, ial->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT},
+   uint8_t index[HK_RENDER_PACK_SLOTS] = {
+      [HK_RENDER_PACK_DEPTH] = ial->depth_att,
+      [HK_RENDER_PACK_STENCIL] = ial->stencil_att,
    };
+   /* Those of the current pass, which are in the map, and those that only an
+    * earlier pass in the stream has. */
+   uint16_t current = render->active_color_mask;
+   if (render->active_depth)
+      current |= BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   if (render->active_stencil)
+      current |= BITFIELD_BIT(HK_RENDER_PACK_STENCIL);
+   uint16_t earlier = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      index[i] = ial->color_map[i];
+      if (render->color_att[i].iview)
+         earlier |= BITFIELD_BIT(i);
+   }
+   if (render->depth_att.iview)
+      earlier |= BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   if (render->stencil_att.iview)
+      earlier |= BITFIELD_BIT(HK_RENDER_PACK_STENCIL);
+   earlier &= ~current;
 
    uint8_t mapped = 0;
-   for (uint32_t i = 0; i < render->color_att_count; ++i) {
-      if (render->color_att[i].iview && ial->color_map[i] < 8)
-         mapped |= BITFIELD_BIT(ial->color_map[i]);
-   }
-   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
-      if (zs[i].att->iview && zs[i].index < 8)
-         mapped |= BITFIELD_BIT(zs[i].index);
+   u_foreach_bit(i, current) {
+      if (index[i] < 8)
+         mapped |= BITFIELD_BIT(index[i]);
    }
    const uint8_t reads = hk_input_attachment_reads(cmd, read_mask, mapped);
 
-   VkImageAspectFlags aspects = 0;
-   for (uint32_t i = 0; i < render->color_att_count; ++i) {
-      if (render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          render->color_att[i].iview &&
-          hk_input_attachment_may_read(
-             ial->color_map[i] != MESA_VK_ATTACHMENT_UNUSED, ial->color_map[i],
-             reads))
-         aspects |= VK_IMAGE_ASPECT_COLOR_BIT;
+   /* An index that the map doesn't have can also be an image that is only an
+    * input attachment of this pass, and another attachment of an earlier one. */
+   uint16_t atts = !reads || (reads & ~mapped) ? earlier : 0;
+   u_foreach_bit(i, current) {
+      if (hk_input_attachment_may_read(index[i] != MESA_VK_ATTACHMENT_UNUSED,
+                                       index[i], reads))
+         atts |= BITFIELD_BIT(i);
    }
-   for (unsigned i = 0; i < ARRAY_SIZE(zs); ++i) {
-      if (zs[i].att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          zs[i].att->iview &&
-          hk_input_attachment_may_read(zs[i].index != MESA_VK_ATTACHMENT_UNUSED,
-                                       zs[i].index, reads))
-         aspects |= zs[i].aspect;
-   }
-   return aspects;
+   return atts;
 }
 
-static VkImageAspectFlags
-hk_fs_reads_clears(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
+static uint16_t
+hk_fs_input_atts(const struct hk_cmd_buffer *cmd, const struct hk_shader *fs)
 {
    return fs->info.fs.has_input_attachments
-             ? hk_input_reads_clears(cmd, fs->local_read.ia_mask)
+             ? hk_input_atts(cmd, fs->local_read.ia_mask)
              : 0;
 }
 
@@ -4407,9 +4459,14 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
    /* A draw that reads the clear as an input attachment gets it from memory. So
     * the first stream has to store it, whatever splits the pass. */
    struct hk_api_shader *fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
-   if (unlikely(fs && fs->variants[0].info.fs.has_input_attachments))
-      render->g17p_zls_touched |=
-         hk_fs_reads_clears(cmd, &fs->variants[0]) & ~VK_IMAGE_ASPECT_COLOR_BIT;
+   if (unlikely(fs && fs->variants[0].info.fs.has_input_attachments)) {
+      const uint16_t atts = hk_fs_input_atts(cmd, &fs->variants[0]) &
+                            hk_render_cleared_atts(render);
+      if (atts & BITFIELD_BIT(HK_RENDER_PACK_DEPTH))
+         render->g17p_zls_touched |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (atts & BITFIELD_BIT(HK_RENDER_PACK_STENCIL))
+         render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   }
 
    if (depth_writes)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -6942,13 +6999,19 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          if (!att_only_layout)
             layout_proof = false;
          /* The bloom leaves out buffers and images that cannot be attachments,
-          * but those can share the memory of this one. The driver does not
-          * track that for external and swapchain images. */
+          * but those can share the memory of this one. For tracked images,
+          * has_va_alias tells whether any buffer or other image overlaps this
+          * memory. Untracked non-swapchain images (such as linear or external
+          * images) can share memory with a buffer or non-attachment image read
+          * by an earlier shader in the open render; swapchain memory is owned
+          * by WSI and cannot alias application buffers. */
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
          const bool shares_memory =
-            hk_img->va_bind_tracked &&
-            __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0;
+            (hk_img->va_bind_tracked &&
+             __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0) ||
+            (!hk_img->va_bind_tracked && !hk_img->swapchain_memory &&
+             cs->m5_shader_reads_external);
          /* A shader of the reopened stream may have read the image, or what
           * shares its memory, before a transition to that layout. That of an
           * image barrier ends the merge above (any_image_transition), but that
@@ -6963,6 +7026,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             const uint64_t added_bloom = hk_m5_non_aliased_att_bloom(cmd, image);
             if (!hk_sync_image_class(cmd) ||
                 hk_m5_attachment_image_aliasable(iview) ||
+                shares_memory ||
                 added_bloom == UINT64_MAX ||
                 cs->m5_read_img_view_bloom == UINT64_MAX ||
                 (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
@@ -6972,7 +7036,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                return false;
             }
          } else if ((ordered || non_local_src) &&
-                    hk_m5_attachment_image_aliasable(iview)) {
+                    (hk_m5_attachment_image_aliasable(iview) ||
+                     shares_memory)) {
             hk_frame_anatomy_note(dev, "pass-merge end: color-add layout");
             return false;
          }
@@ -7124,6 +7189,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cs->m5_continued_pass = true;
+   cs->stale_atts |= hk_render_written_atts(prev) | added_color_clear_mask;
    cs->m5_ordered = ordered;
    cs->m5_non_local_src = non_local_src;
    cs->m5_color_att_src = color_att_src;
@@ -8506,6 +8572,7 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_render_pack_pass_from_render(&e->tail_pass, render);
    e->tail_msaa = hk_render_pack_samples(&e->tail_pass) > 1;
    e->tail_has_g17p_storage_dirty = hk_render_marks_g17p_storage_dirty(render);
+   e->tail_written_atts = hk_render_written_atts(render);
    /* An ordered dependency recorded before an earlier continuation of the
     * stream counts for a later one too (hk_m5_pass_merge_begin()). */
    e->tail_dep = cs->m5_ordered ? HK_M5_MERGE_DEP_ORDERED
@@ -9594,6 +9661,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    cs->cr.zls_control = render->cr.zls_control;
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
    cs->g17p_pass_begins = true;
+   cs->stale_atts = hk_render_cleared_atts(render);
    if (unlikely(cmd->zclear.pending.use)) {
       cs->zclear = cmd->zclear.pending;
       cmd->zclear.has_passes = true;
@@ -13263,13 +13331,16 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
 }
 
 /* Whether a draw may read, as an input attachment, what the pass cleared at its
- * start and what no stream has stored yet. Every split stores the attachments,
- * and the next stream loads them. */
+ * start, or what an earlier pass in the same stream cleared or drew. Load
+ * operations come before every access of the pass, so the application needs no
+ * barrier before such a read, only one before the pass that covers its load
+ * operations. Every split stores the attachments, and the next stream loads
+ * them. */
 static bool
-hk_fs_reads_tile_clear(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+hk_fs_reads_stale_atts(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                        const struct hk_shader *fs)
 {
-   return cs && cs->g17p_pass_begins && hk_fs_reads_clears(cmd, fs) != 0;
+   return cs && cs->stale_atts && (cs->stale_atts & hk_fs_input_atts(cmd, fs));
 }
 
 /* Whether hk_flush_gfx_state() may split the pass before the next draw because
@@ -13287,7 +13358,7 @@ hk_next_draw_may_split_for_input(const struct hk_cmd_buffer *cmd,
       return false;
 
    return gfx->render.kept_local_read_barrier ||
-          (cs && cs->g17p_pass_begins && hk_input_reads_clears(cmd, 0) != 0);
+          (cs && cs->stale_atts && (cs->stale_atts & hk_input_atts(cmd, 0)));
 }
 
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
@@ -26926,14 +26997,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * consume on-chip tile memory. If a draw's fragment shader reads input
     * attachments via the DRAM texture path instead, split the pass now before
     * any draw records are emitted so its texture fetch sees the flushed writes.
-    * The same goes for what the pass cleared at its start, without a barrier. */
+    * The same goes, without a barrier, for what the pass cleared at its start
+    * and for what an earlier pass left in the tiles. */
    const struct hk_api_shader *input_fs = gfx->shaders[MESA_SHADER_FRAGMENT];
    if (unlikely(input_fs &&
                 input_fs->variants[0].info.fs.has_input_attachments) &&
        !cmd->in_meta) {
       struct hk_shader *fs = hk_bound_fs(cmd);
-      const bool reads_tile_clear = fs && hk_fs_reads_tile_clear(cmd, cs, fs);
-      if (fs && (gfx->render.kept_local_read_barrier || reads_tile_clear)) {
+      const bool reads_stale_atts = fs && hk_fs_reads_stale_atts(cmd, cs, fs);
+      if (fs && (gfx->render.kept_local_read_barrier || reads_stale_atts)) {
          bool on_chip = false;
          bool lr_enabled = false;
          if (fs->local_read_nir) {
@@ -26964,7 +27036,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             }
          }
          if (hk_barrier_local_read_draw_needs_split(
-                gfx->render.kept_local_read_barrier, reads_tile_clear,
+                gfx->render.kept_local_read_barrier, reads_stale_atts,
                 cmd->in_meta, fs->info.fs.has_input_attachments, on_chip)) {
             perf_debug(cmd, "Splitting pass for DRAM input-attachment read (lr_nir=%u lr_en=%u)",
                        fs->local_read_nir != NULL, lr_enabled);
@@ -27025,6 +27097,14 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
                           g17p_native_bind_tail_emitted);
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      const struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_FRAGMENT];
+      if (fs && !(linked && linked->uses_local_read_tile))
+         cs->memory_input_atts |= hk_fs_input_atts(cmd, fs);
+   }
    if (unlikely(gfx->shaders_write_memory || gfx->xfb_enabled)) {
       cmd->state.gfx.render.barrier_shader_writes = true;
       hk_note_render_stores(cmd);
@@ -31961,7 +32041,7 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
          gfx->fast_link_fs.desc_gen != desc->generation) ||
         hk_barrier_local_read_draw_needs_split(
            gfx->render.kept_local_read_barrier,
-           hk_fs_reads_tile_clear(cmd, cmd->current_cs.gfx, fs), cmd->in_meta,
+           hk_fs_reads_stale_atts(cmd, cmd->current_cs.gfx, fs), cmd->in_meta,
            fs->info.fs.has_input_attachments,
            gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)))
       return false;
