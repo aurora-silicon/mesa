@@ -3959,6 +3959,15 @@ hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
    }
 }
 
+/* An attachment whose layout the pass itself changes, with no image barrier. */
+static inline void
+hk_note_initial_transition(struct hk_cmd_buffer *cmd,
+                           const struct hk_attachment *att)
+{
+   if (att->initial_transition && att->iview)
+      hk_sync_pass_transition(cmd, att->iview->vk.image);
+}
+
 static inline void
 hk_note_render_footprint(struct hk_cmd_buffer *cmd,
                          const struct hk_image_view *view,
@@ -6577,8 +6586,13 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             hk_frame_anatomy_note(dev, "pass-merge end: color-add aliases prev");
             return false;
          }
+         /* No shader reads an image in an attachment-only layout, but one of
+          * the reopened stream may have before a transition to it. That of an
+          * image barrier ends the merge above (any_image_transition). */
          const bool att_only_layout =
-            hk_pass_merge_layout_excludes_descriptors(att->imageLayout);
+            hk_pass_merge_layout_excludes_descriptors(att->imageLayout) &&
+            !vk_find_struct_const(
+               att->pNext, RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
          if (!att_only_layout) {
             layout_proof = false;
             const uint64_t added_bloom = hk_m5_non_aliased_att_bloom(cmd, image);
@@ -8529,6 +8543,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      hk_note_initial_transition(cmd, &render->color_att[i]);
+   hk_note_initial_transition(cmd, depth);
+   hk_note_initial_transition(cmd, stencil);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
