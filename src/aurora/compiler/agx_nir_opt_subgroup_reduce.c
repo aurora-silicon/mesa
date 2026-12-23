@@ -189,6 +189,19 @@ parse_tid_linear(const struct tid_info *t, nir_scalar s, unsigned depth,
    }
 }
 
+/* Shared addresses are 16 bits wide, but parse_tid_linear() does not wrap: it
+ * reads tid + 0xfff0, which addresses tid - 16, as a displacement far past the
+ * allocation. Up to 64 KiB nothing can have wrapped. Past that, the range says
+ * nothing about the bytes accessed. */
+static bool
+shared_range_is_exact(const struct tid_info *t, uint64_t base, uint64_t stride,
+                      uint64_t access_bytes)
+{
+   return base <= UINT16_MAX && stride <= UINT16_MAX &&
+          base + (uint64_t)(t->invocations - 1) * stride + access_bytes <=
+             UINT16_MAX + 1;
+}
+
 struct shared_addr {
    uint32_t base_bytes;
    uint32_t tid_stride_bytes;
@@ -230,8 +243,7 @@ parse_shared_access(const nir_shader *shader, const struct tid_info *t,
    uint64_t stride_bytes = scale * unit_bytes;
    uint64_t access_bytes = (uint64_t)comps * (bit_size / 8);
 
-   if (byte_off > UINT32_MAX || stride_bytes > UINT32_MAX ||
-       byte_off + access_bytes > UINT32_MAX)
+   if (!shared_range_is_exact(t, byte_off, stride_bytes, access_bytes))
       return false;
 
    *out = (struct shared_addr){
@@ -448,7 +460,7 @@ parse_shared_atomic_range(const struct tid_info *t,
    uint64_t stride_bytes = scale * unit_bytes;
    uint64_t access_bytes = bit_size / 8;
    uint64_t span = (uint64_t)(t->invocations - 1) * stride_bytes + access_bytes;
-   if (byte_off > UINT32_MAX || byte_off + span > UINT32_MAX)
+   if (!shared_range_is_exact(t, byte_off, stride_bytes, access_bytes))
       return false;
 
    *lo_out = (uint32_t)byte_off;

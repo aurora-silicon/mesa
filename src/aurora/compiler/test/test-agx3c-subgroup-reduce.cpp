@@ -2472,4 +2472,48 @@ TEST(Agx3cSubgroupReduce, SinkInvertedSingleLaneSelectAndFastOuts)
    }
 }
 
+TEST(Agx3cSubgroupReduce, WrappedReaderOfReducedSlotsRefused)
+{
+   /* Invocations 16 to 31 read slot tid - 16 through an offset that wraps. It
+    * must not pass for an access far past the reduced slots. */
+   for (bool wrapped : {false, true}) {
+      SCOPED_TRACE(wrapped);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "tree-reduce-wrapped-reader");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 128;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_store_shared(&b, tid, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      emit_shared_barrier(&b);
+      emit_subgroup0_tree_steps(&b, tid, off, true);
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *total = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                       .align_mul = 4);
+      nir_store_global(&b, total, out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      if (wrapped) {
+         nir_push_if(&b, nir_uge_imm(&b, tid, 16));
+         nir_def *slot = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, off, -64),
+                                         .base = 0, .align_mul = 4);
+         nir_store_global(&b, slot, nir_iadd(&b, out_addr, nir_u2u64(&b, off)),
+                          .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_validate_shader(b.shader, "tree reduction with a wrapped reader");
+      EXPECT_EQ(agx_nir_opt_shared_tree_reduce(b.shader), !wrapped);
+      nir_validate_shader(b.shader, "after the tree reduction");
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
