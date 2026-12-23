@@ -167,6 +167,12 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
 }
 
 bool
+is_finite(vec3 v)
+{
+   return !any(isnan(v)) && !any(isinf(v));
+}
+
+bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
    REF(vk_ir_instance_node) node = REF(vk_ir_instance_node)(dst_ptr);
@@ -216,14 +222,22 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+   /* The bounds of an empty BLAS are NaN, and a transform can take those of any
+    * other past FLT_MAX. Do not let either into the bounds of the scene: a
+    * structure whose bounds are not finite cannot be encoded at all.
+    */
+   if (!is_finite(bounds.min) || !is_finite(bounds.max)) {
       if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
          return false;
 
-      /* An instance of an empty BLAS is degenerate, not inactive. Retain
-       * its origin so an update can replace it with a non-empty BLAS.
+      /* Such an instance is degenerate, not inactive. Retain its origin, where
+       * that is finite, so an update can give it finite bounds. Do not multiply
+       * by the transform here: zero times an infinite scale is NaN.
        */
-      bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+      for (uint32_t i = 0; i < 3; i++) {
+         float origin = instance.transform[i].w;
+         bounds.min[i] = isnan(origin) || isinf(origin) ? 0.0 : origin;
+      }
       bounds.max = bounds.min;
    }
 
