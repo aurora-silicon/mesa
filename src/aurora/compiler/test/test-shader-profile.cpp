@@ -1257,7 +1257,7 @@ TEST(ShaderProfile, FogInputsRequireIdenticalReadsAndPrivateSlots)
          bool pre = q == &p;
          return nir_load_constant_agx(
             q, n, 32, nir_load_preamble(q, 1, 64,
-               .base = (unsigned)(pre && mode == OtherRoot ? 4 : 0)),
+               .base = (int)(pre && mode == OtherRoot ? 4 : 0)),
             nir_imm_int(q, off),
             .access = (enum gl_access_qualifier)(
                ACCESS_CAN_SPECULATE | (pre ? ACCESS_IS_SPECULATED : 0) |
