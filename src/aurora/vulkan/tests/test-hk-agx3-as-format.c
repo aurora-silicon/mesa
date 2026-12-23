@@ -312,10 +312,15 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    /* The plan writes the indirect encode dispatch after its state. */
    assert(l->node_status == l->state + 48);
    assert(l->envelope_status == l->node_status + nodes * 4);
-   const uint64_t refit_levels = (l->envelope_status + 4 + 7) & ~7u;
-   assert(l->refit_levels == refit_levels);
-   assert(l->encode_bytes == refit_levels +
-          (format == HK_AGX3_AS_FORMAT_GEN1 ? 16 * 12 : 0));
+   const uint64_t refit_grids = (l->envelope_status + 4 + 7) & ~7u;
+   assert(l->refit_grids == refit_grids);
+   /* Encode, propagate and HK_AGX3_REFIT_LEVELS level launches, each a
+    * six-word geometry. */
+   static_assert(HK_AGX3_REFIT_GRID_BYTES == 24 && HK_AGX3_REFIT_GRID_ENCODE == 0 &&
+                 HK_AGX3_REFIT_GRID_PROPAGATE == 1 && HK_AGX3_REFIT_GRID_LEVEL == 2 &&
+                 HK_AGX3_REFIT_GRID_COUNT == 18, "refit launch geometries");
+   assert(l->encode_bytes == refit_grids +
+          (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0));
    assert(l->as_bytes == slots * HK_AGX3_AS_SLOT_B + 184 +
           (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) +
                             (align == 16384 ? 0 : align - 1));
@@ -602,6 +607,7 @@ check_m5_updateable_hploc_config(void)
 }
 
 static struct vk_build_config agx3b_build_config_probe;
+static uint32_t agx3b_sort_workgroups_probe, agx3b_sort_passes_probe;
 
 static VkDeviceSize
 probe_agx3b_as_size(VkDevice _device,
@@ -617,6 +623,8 @@ static VkDeviceSize
 probe_agx3b_encode_scratch_size(VkDevice _device,
                                 const struct vk_acceleration_structure_build_state *state)
 {
+   agx3b_sort_workgroups_probe = state->morton_sort_dispatch_size;
+   agx3b_sort_passes_probe = state->morton_sort_passes;
    struct hk_agx3_as_layout layout;
    assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
    return layout.encode_bytes;
@@ -650,9 +658,10 @@ check_agx3b_updateable_hploc_config(void)
          .subgroup_size = 32,
          .bvh_bounds_offset = 0x50,
          .morton_sort_workgroup_size = 512,
-         .morton_sort_kvs_per_thread = 2,
+         .morton_sort_kvs_per_thread = 4,
          .morton_phase_dispatch = true,
          .hploc_shuffle_max_leaves = 4096,
+         .hploc_short_search_tlas = true,
          .has_update = true,
       },
    };
@@ -704,6 +713,26 @@ check_agx3b_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+
+      /* The largest fused build, then every key format above it. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -731,7 +760,26 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* Top-level builds too large for the fused leaf and Morton pass sort by
+       * 64-bit keys, with one Morton cell size for all axes. */
+      const bool sorts_tlas =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      assert(agx3b_build_config_probe.packed_u64_keys ==
+             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.u64_keys ==
+             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+      assert(((agx3b_build_config_probe.build_flags &
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
       assert(sizes.accelerationStructureSize > 0);
+      /* 2048 keys per workgroup, then one pass for each doubling. */
+      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      assert(agx3b_sort_workgroups_probe == sort_workgroups);
+      assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
+      assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
+                                  : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
    }
 }
 
@@ -1347,6 +1395,67 @@ check_m5_static_envelopes(void)
    assert(!hk_m5_can_batch_static_envelopes(states, N));
 }
 
+/* Calls that update structures on both sides of the fused size, batched as
+ * hk_cmd_refit_agx3() batches them. Whatever large updates a call has, its
+ * small ones launch as they would without: several of them from an exact grid.
+ * The large ones always encode beside prepare, with a job per triangle. */
+static void
+check_mixed_direct_refits(void)
+{
+   enum { BATCHES = HK_AGX3_DIRECT_REFIT_BATCH_COUNT };
+   static const struct {
+      uint32_t large_count, large, small_count, small;
+   } calls[] = {
+      {1, 9000, 32, 6000}, {1, 9000, 32, 2000}, {1, 60000, 32, 2000},
+      {3, 8193, 2, 8192},  {1, 9000, 1, 6000},  {0, 0, 32, 6000},
+      {1, 9000, 0, 0},     {4, 1u << 18, 0, 0},
+   };
+   for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+      const enum hk_agx3_direct_refit_mode mode = (enum hk_agx3_direct_refit_mode)m;
+      const unsigned small = hk_agx3_direct_refit_batch(mode, true);
+      const unsigned large = hk_agx3_direct_refit_batch(mode, false);
+      assert(small != large && small < BATCHES && large < BATCHES);
+      assert(hk_agx3_direct_refit_batch_mode(small) == mode &&
+             hk_agx3_direct_refit_batch_mode(large) == mode);
+      assert(hk_agx3_direct_refit_batch_fused_all(small) &&
+             !hk_agx3_direct_refit_batch_fused_all(large));
+
+      for (unsigned c = 0; c < ARRAY_SIZE(calls); ++c) {
+         const uint32_t updates = calls[c].large_count + calls[c].small_count;
+         uint32_t count[BATCHES] = {0}, groups[BATCHES] = {0}, prepares[BATCHES] = {0};
+         for (uint32_t i = 0; i < updates; ++i) {
+            const uint32_t leaves =
+               i < calls[c].small_count ? calls[c].small : calls[c].large;
+            assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, leaves, leaves));
+            const unsigned b =
+               hk_agx3_direct_refit_batch(mode, hk_agx3_refit_fused_all(leaves));
+            count[b]++;
+            groups[b] += hk_agx3_refit_direct_leaf_invocations(leaves) /
+                         HK_AGX3_GEN1_NODE_GROUP_LANES;
+            prepares[b] += hk_agx3_refit_needs_prepare(true, leaves);
+         }
+         for (unsigned b = 0; b < BATCHES; ++b) {
+            const bool grid = hk_agx3_refit_uses_direct_grid(
+               count[b], hk_agx3_direct_refit_batch_fused_all(b));
+            const bool batched = hk_agx3_refit_uses_batch_direct(count[b], false);
+            /* The grid pass sizes the launch of the batched encoder. */
+            assert(!grid || batched);
+            if (b == small) {
+               assert(count[b] == calls[c].small_count && !prepares[b]);
+               assert(grid == (calls[c].small_count > 1));
+            } else if (b == large) {
+               assert(count[b] == calls[c].large_count && prepares[b] == count[b]);
+               assert(!grid && batched == (calls[c].large_count > 1));
+               assert(groups[b] ==
+                      calls[c].large_count * DIV_ROUND_UP(calls[c].large, 4));
+            } else {
+               assert(!count[b] && !grid && !batched);
+            }
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -1481,6 +1590,17 @@ main(void)
       }
    }
 
+   /* A fused update's prepare has nothing of the leaf pass to wait for: no
+    * arrival counters where the leaf ids are, and its state past them. */
+   for (uint32_t leaves = 1; leaves <= 2 * HK_AGX3_REFIT_FUSED_MAX_LEAVES; ++leaves) {
+      assert(hk_agx3_refit_orders_leaves_before_prepare(leaves) ==
+             (leaves > HK_AGX3_REFIT_FUSED_MAX_LEAVES));
+      struct hk_agx3_as_layout l;
+      assert(hk_gen1_as_layout_init(leaves, &l));
+      /* The runtime aligns the ids to 16 bytes, the driver its scratch to 8. */
+      assert(l.nodes == 0 && l.state >= 8 + (uint64_t)leaves * sizeof(uint32_t));
+   }
+
    /* Direct leaf-job refit dispatch sizing and single-geometry triangle fast
     * path predicates. */
    assert(hk_agx3_refit_direct_leaf_invocations(0) == 32u);
@@ -1498,7 +1618,21 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 0, 0));
-   assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_triangles(true, true, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(true, false, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(false, true, 1, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, (1u << 20) - 1, 1u << 20));
+   /* A job per triangle at most, also for the largest structure. */
+   assert(hk_agx3_refit_direct_leaf_invocations(1u << 20) == 8u << 20);
+   {
+      uint32_t leaves = 1u << 31;
+      struct hk_agx3_as_layout l;
+      while (!hk_gen1_as_layout_init(leaves, &l))
+         leaves >>= 1;
+      leaves *= 2; /* no more than this fits */
+      assert(hk_agx3_refit_direct_leaf_invocations(leaves) == (uint64_t)leaves * 8);
+   }
    static_assert(sizeof(struct hk_agx3_envelope_args) == 64,
                  "batched envelope task ABI");
    static_assert(sizeof(struct hk_agx3_envelope_batch_args) == 16,
@@ -1514,11 +1648,31 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_multi_triangles(false, true, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
-   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 3, 1u << 20, 1u << 20));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 3, 1u << 19, 1u << 20));
+   /* Only a fused update whose encoder is direct does without prepare: a
+    * larger one still launches its levels from prepare's geometries. */
+   assert(!hk_agx3_refit_needs_prepare(true, 1));
+   assert(!hk_agx3_refit_needs_prepare(true, 8192));
+   assert(hk_agx3_refit_needs_prepare(true, 8193));
+   assert(hk_agx3_refit_needs_prepare(true, 1u << 20));
+   assert(hk_agx3_refit_needs_prepare(false, 1));
+   assert(hk_agx3_refit_needs_prepare(false, 1u << 20));
+   /* The exact grid pass is for batches of fused updates only. */
+   assert(!hk_agx3_refit_uses_direct_grid(0, true));
+   assert(!hk_agx3_refit_uses_direct_grid(1, true));
+   assert(hk_agx3_refit_uses_direct_grid(2, true));
+   assert(!hk_agx3_refit_uses_direct_grid(1, false));
+   assert(!hk_agx3_refit_uses_direct_grid(2, false));
+   check_mixed_direct_refits();
    /* Single update with two raw geometries [0, 128] (one non-empty):
-    * direct_single is false (raw geometryCount == 2) while direct_multi is
-    * true, so batch_direct must run to avoid falling through to the ordinary
-    * leaf encoder with skipped prepare/place scratch state. */
+    * direct_single is false (raw geometryCount == 2) while direct_leaf is
+    * true, so batch_direct must run: the single-geometry encoder would load
+    * the first, empty geometry, and the ordinary leaf encoder would read
+    * scratch state that no pass wrote, as a direct update places no triangles
+    * and one this small skips prepare too. */
    {
       const bool single_0_128 =
          hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);

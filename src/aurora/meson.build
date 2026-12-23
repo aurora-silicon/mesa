@@ -71,6 +71,23 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Submit packing while memory may get a second GPU address: compute command
+  # buffers still become one command, whose barriers do not depend on whether an
+  # alias existed when it was built.
+  foreach chip : ['g15s', 'g16g', 'g17p']
+    test(
+      'hk-' + chip + '-pack-alias',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_pack_alias_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # The flush before a query's availability and an event, which the host polls
   # while the submission runs, has memory scope where the chip has it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
@@ -117,6 +134,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       )
     endforeach
   endif
+
+  # Descriptors written on the GPU are flushed before a dispatch fetches them,
+  # also when the barriers in between go through graphics stages.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-descriptor-chain',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_descriptor_chain_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
@@ -413,6 +445,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
                'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
                'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
              ]),
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Descriptors used on both sides of a split shader (mesa#3700): a padded M5
+  # mesh workgroup around a barrier, a task launch inside a loop, a discard in
+  # an if.
+  foreach chip : ['g17p', 'g16g-mesh', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-descriptor-handles',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_descriptor_handles,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
     )

@@ -4,7 +4,8 @@
  *
  * Transform feedback with conservative overestimate rasterization captures the
  * primitive that the vertex stage writes, not its dilated polygon, and leaves
- * culling by gl_CullDistance to that primitive (issues #3622 and #3658).
+ * culling by gl_CullDistance to that primitive (issues #3622 and #3658). The
+ * stages that do so hand on the patch index of tessellation (issue #3675).
  *
  * The driver selects, compiles and launches the geometry stages. This file
  * replaces the GPU below it: each dispatch and the final draw run the NIR of
@@ -46,15 +47,22 @@ static void sim_unroll_restart(const struct libagx_unroll_restart_args *args,
                                enum mesa_prim prim);
 static void
 sim_gs_setup_indirect(const struct libagx_gs_setup_indirect_args *args);
+static void sim_increment_ia(uint64_t ia_vertices, uint64_t ia_prims,
+                             uint64_t vs_invocations, uint64_t c_prims,
+                             uint64_t c_inv, uint64_t draw, enum mesa_prim prim,
+                             unsigned verts_per_patch);
 
 #undef libagx_prefix_sum_geom
 #undef libagx_unroll_restart_struct
 #undef libagx_gs_setup_indirect_struct
+#undef libagx_increment_ia
 #define libagx_prefix_sum_geom(cmd, grid, barrier, p) sim_prefix_sum(p)
 #define libagx_unroll_restart_struct(cmd, grid, barrier, args, mode)           \
    sim_unroll_restart(&(args), poly_uncompact_prim(mode))
 #define libagx_gs_setup_indirect_struct(cmd, grid, barrier, args)              \
    sim_gs_setup_indirect(&(args))
+#define libagx_increment_ia(cmd, grid, barrier, ...)                           \
+   sim_increment_ia(__VA_ARGS__)
 #define hk_compile_meta_shader              sim_compile_meta_shader
 #define hk_dispatch_with_local_size         sim_dispatch
 #define hk_dispatch_with_usc                sim_dispatch_usc
@@ -130,6 +138,7 @@ struct sim_vertex {
    float dist[8];
    float var[4];
    float psiz;
+   uint32_t prim;     /* VARYING_SLOT_PRIMITIVE_ID */
    uint32_t index[3]; /* POLY_VERTEX_INDEX_SLOT */
 };
 
@@ -179,7 +188,7 @@ struct sim_result {
 
    uint8_t xfb[XFB_SIZE];
    uint32_t xfb_offset;
-   uint64_t written, needed;
+   uint64_t written, needed, generated;
    uint64_t gs_invocations, gs_primitives, clip_invocations, clip_primitives;
 
    /* The vertices that PerVertexKHR inputs are read from. */
@@ -344,6 +353,8 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return v->var;
    case VARYING_SLOT_PSIZ:
       return &v->psiz;
+   case VARYING_SLOT_PRIMITIVE_ID:
+      return (float *)&v->prim;
    case POLY_VERTEX_INDEX_SLOT:
       return (float *)v->index;
    default:
@@ -492,8 +503,10 @@ sim_vertex_stage(const struct hk_root_descriptor_table *root,
       v.var[3] += 100.0f * (i / draw->count);
       unsigned el = i * slots;
       u_foreach_bit64(slot, vp->outputs) {
+         const bool scalar =
+            slot == VARYING_SLOT_PSIZ || slot == VARYING_SLOT_PRIMITIVE_ID;
          memcpy(sim_ptr(vp->output_buffer + 16 * el++, 16, true),
-                sim_slot(&v, slot), slot == VARYING_SLOT_PSIZ ? 4 : 16);
+                sim_slot(&v, slot), scalar ? 4 : 16);
       }
    }
 }
@@ -613,6 +626,22 @@ sim_gs_setup_indirect(const struct libagx_gs_setup_indirect_args *args)
       sim_heap_alloc(args->heap, 4 * p->input_primitives * args->max_indices);
    p->draw.first_index = index_offset / 4;
    p->output_index_buffer = base + index_offset;
+}
+
+/* libagx_increment_ia(), which counts what a geometry stage reads. */
+static void
+sim_increment_ia(uint64_t ia_vertices, uint64_t ia_prims,
+                 uint64_t vs_invocations, uint64_t c_prims, uint64_t c_inv,
+                 uint64_t draw, enum mesa_prim prim, unsigned verts_per_patch)
+{
+   CHECK(ia_vertices == AGX_SCRATCH_PAGE_ADDRESS);
+   CHECK(vs_invocations == AGX_SCRATCH_PAGE_ADDRESS);
+   const uint32_t *args = sim_ptr(draw, 8, false);
+   const uint32_t prims =
+      u_decomposed_prims_for_vertices(prim, args[0]) * args[1];
+   const uint64_t counters[] = {ia_prims, c_prims, c_inv};
+   for (unsigned i = 0; i < ARRAY_SIZE(counters); ++i)
+      *(uint32_t *)sim_ptr(counters[i], sizeof(uint32_t), true) += prims;
 }
 
 static struct hk_api_shader *
@@ -882,10 +911,10 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    struct agx_ptr xfb = hk_pool_alloc(cmd, XFB_SIZE, 16);
    memset(xfb.cpu, XFB_FILL, XFB_SIZE);
    uint32_t *offset = hk_pool_alloc(cmd, 16, 16).cpu;
-   uint64_t *query = hk_pool_alloc(cmd, 16, 16).cpu;
+   uint64_t *query = hk_pool_alloc(cmd, 32, 16).cpu;
    uint64_t *stats = hk_pool_alloc(cmd, 32, 16).cpu;
    memset(offset, 0, 16);
-   memset(query, 0, 16);
+   memset(query, 0, 32);
    memset(stats, 0, 32);
    gfx->xfb_enabled = in->capture;
    if (in->capture) {
@@ -894,6 +923,7 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
       gfx->xfb_offsets = (uintptr_t)offset;
    }
    gfx->xfb_query[0] = (uintptr_t)query;
+   gfx->prims_generated_query[0] = (uintptr_t)&query[2];
    desc->root.draw.pipeline_stats = (uintptr_t)stats;
    desc->root.draw.pipeline_stats_flags = SIM_STATS;
    desc->root.draw.provoking = in->provoking_last ? 2 : 0;
@@ -942,6 +972,7 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    r->xfb_offset = *offset;
    r->written = query[0];
    r->needed = query[1];
+   r->generated = query[2];
    r->clip_invocations = stats[2];
    r->clip_primitives = stats[3];
    r->gs_invocations = stats[0];
@@ -1335,33 +1366,127 @@ test_capture(void)
    }
 }
 
-/* Only a geometry shader of the application counts for the statistics, also
- * one that was folded into the vertex shader. */
+/* Vertices of which no three are on a line. */
+static void
+circle_vertices(struct sim_vertex *verts, unsigned count)
+{
+   memset(verts, 0, count * sizeof(*verts));
+   for (unsigned v = 0; v < count; ++v) {
+      const float angle = 2.0f * (float)M_PI * v / count;
+      verts[v].pos[0] = 0.8f * cosf(angle);
+      verts[v].pos[1] = 0.8f * sinf(angle);
+      verts[v].pos[3] = 1.0f;
+      for (unsigned c = 0; c < 4; ++c)
+         verts[v].var[c] = 10.0f * v + c;
+   }
+}
+
+/* The queries count the triangles of the draw, not those that the driver emits
+ * for each (issue #3678). Only a geometry shader of the application counts for
+ * its own statistics, also one that was folded into the vertex shader. */
 static void
 test_statistics(void)
 {
-   const struct sim_vertex verts[3] = {
-      {.pos = {-0.5f, -0.5f, 0, 1}},
-      {.pos = {0.5f, -0.5f, 0, 1}},
-      {.pos = {-0.5f, 0.5f, 0, 1}},
+   struct sim_vertex verts[18];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   static const struct {
+      VkPrimitiveTopology topology;
+      unsigned count, instances, prims;
+   } cases[] = {
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 1, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 8, 3, 6},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 6, 1, 4},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 5, 2, 6},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 18, 1, 3},
    };
-   for (unsigned folded = 0; folded < 2; ++folded) {
-      const struct sim_draw draw = {
-         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-         .verts = verts,
-         .count = 3,
-         .instances = 1,
-         .vs = captured_stage,
-         .conservative = true,
-         .capture = true,
-         .flat = ~UINT64_C(0),
-         .folded_gs = folded,
-      };
-      sim_run_draw(&draw, &result[0]);
-      CHECK(result[0].gs_invocations == folded);
-      CHECK(result[0].gs_primitives == folded);
-      CHECK(result[0].clip_invocations == 1);
-      CHECK(result[0].clip_primitives == 1);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < 2 * 3; ++test) {
+         const bool folded = test % 2;
+         /* Without conservative rasterization, only the capture has a geometry
+          * stage. */
+         const bool xfb = test / 2 != 0, conservative = test / 2 != 2;
+         const unsigned prims = cases[i].prims;
+         struct sim_draw draw = {
+            .topology = cases[i].topology,
+            .verts = verts,
+            .count = cases[i].count,
+            .instances = cases[i].instances,
+            .vs = captured_stage,
+            .conservative = conservative,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+            .folded_gs = folded,
+         };
+         draw.vs.xfb = xfb;
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+         CHECK(conservative ? r->tris > prims : r->tris == prims);
+         CHECK(r->generated == prims);
+         CHECK(r->clip_invocations == prims && r->clip_primitives == prims);
+         CHECK(r->gs_invocations == (folded ? prims : 0));
+         CHECK(r->gs_primitives == (folded ? prims : 0));
+         CHECK(r->written == (xfb ? prims : 0));
+         CHECK(r->needed == (xfb ? prims : 0));
+      }
+   }
+}
+
+/* Issue #3677: every triangle that is emitted for an input triangle has the
+ * flat inputs of its provoking vertex. */
+static void
+test_provoking_vertex(void)
+{
+   struct sim_vertex verts[18];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   /* The provoking vertex of triangle i is step * i + provoking[mode]. */
+   static const struct {
+      VkPrimitiveTopology topology;
+      unsigned count, step, provoking[2];
+   } cases[] = {
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 3, {0, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 5, 1, {0, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 5, 1, {1, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 18, 6, {0, 4}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, 10, 2, {0, 4}},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < 2 * 2; ++test) {
+         const bool last = test % 2, xfb = test / 2;
+         struct sim_draw draw = {
+            .topology = cases[i].topology,
+            .verts = verts,
+            .count = cases[i].count,
+            .instances = 1,
+            .vs = captured_stage,
+            .conservative = true,
+            .provoking_last = last,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+         };
+         draw.vs.xfb = xfb;
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         /* Neighbouring triangles have different provoking vertices. */
+         unsigned prims = 0;
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const float *var = r->tri[t][0].var;
+            for (unsigned v = 1; v < 3; ++v)
+               CHECK(!memcmp(r->tri[t][v].var, var, sizeof(verts[0].var)));
+            if (t && !memcmp(r->tri[t - 1][0].var, var, sizeof(verts[0].var)))
+               continue;
+
+            const unsigned vertex =
+               cases[i].step * prims++ + cases[i].provoking[last];
+            CHECK(vertex < cases[i].count);
+            CHECK(!memcmp(var, verts[vertex].var, sizeof(verts[0].var)));
+         }
+         CHECK(prims == 3 && r->tris > prims);
+      }
    }
 }
 
@@ -1415,6 +1540,96 @@ test_per_vertex(void)
          }
       }
       CHECK(seen == 0x3);
+   }
+}
+
+/* Whether a fragment shader that reads gl_PrimitiveID links to the word that
+ * the bound hardware vertex program writes, and the draw is accepted. */
+static bool
+sim_links_primitive_id(void)
+{
+   struct hk_cmd_buffer *cmd = &sim->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   static struct hk_linked_shader fs;
+   fs.b.cf = (struct agx_varyings_fs){
+      .nr_cf = 1,
+      .nr_bindings = 1,
+      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
+   };
+
+   gfx->topology = translate_hw_primitive_topology(hk_rast_prim(cmd));
+   gfx->provoking =
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, gfx->topology);
+   agx_assign_uvs(&gfx->linked_varyings, &vs->info.uvs,
+                  VARYING_BIT_PRIMITIVE_ID, 0);
+
+   uint32_t cf[(AGX_CF_BINDING_HEADER_LENGTH + AGX_CF_BINDING_LENGTH) / 4];
+   bool generated;
+   agx_link_varyings_vs_fs(cf, &gfx->linked_varyings,
+                           vs->info.uvs.user_size, &fs.b.cf, gfx->provoking, 0,
+                           &generated);
+   return !generated && (!agx_chip_native_agx3(sim->dev.dev.chip) ||
+                         hk_g17p_smooth_varyings_supported(cmd, &fs));
+}
+
+/* The evaluation shader writes its patch index with each vertex for the
+ * geometry stages that the driver adds (poly_nir_lower_tes()). To them it is
+ * one more output of the last vertex stage. Every triangle must keep it. */
+static void
+test_primitive_id(void)
+{
+   /* Three patches of two triangles each. */
+   struct sim_vertex verts[18] = {0};
+   unsigned order[ARRAY_SIZE(verts)];
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v) {
+      const unsigned corner = v % 3, patch = v / 6;
+      verts[v].pos[0] = -0.8f + 0.25f * (v / 3) + (corner == 1 ? 0.2f : 0.0f);
+      verts[v].pos[1] = corner == 2 ? 0.5f : -0.5f;
+      verts[v].pos[3] = 1.0f;
+      verts[v].var[0] = patch;
+      verts[v].prim = patch;
+      order[v] = v;
+   }
+
+   /* Without either, no stage is added. */
+   for (unsigned test = 1; test < 3 * 2; ++test) {
+      const bool conservative = test % 2;
+      /* No outputs captured; outputs declared; and captured. */
+      const unsigned xfb = test / 2;
+      const struct sim_draw draw = {
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .verts = verts,
+         .count = ARRAY_SIZE(verts),
+         .instances = 1,
+         .vs =
+            {
+               .outputs = VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_ID |
+                          VARYING_BIT_VAR(0),
+               .xfb = xfb != 0,
+            },
+         .conservative = conservative,
+         .capture = xfb == 2,
+         .flat = ~UINT64_C(0),
+      };
+      struct sim_result *r = &result[0];
+      sim_run_draw(&draw, r);
+      if (xfb == 2)
+         check_capture(r, &draw, order, 6, 6);
+
+      unsigned seen = 0;
+      CHECK(conservative ? r->tris > 6 : r->tris == 6);
+      for (unsigned t = 0; t < r->tris; ++t) {
+         for (unsigned v = 0; v < 3; ++v)
+            CHECK(r->tri[t][v].prim == r->tri[t][0].var[0]);
+         seen |= BITFIELD_BIT(r->tri[t][0].prim);
+      }
+      CHECK(seen == 0x7);
+
+      const bool linked = sim_links_primitive_id();
+      if (!linked)
+         fprintf(stderr, "conservative %u xfb %u\n", conservative, xfb);
+      CHECK(linked);
    }
 }
 
@@ -1556,7 +1771,9 @@ main(int argc, char **argv)
       test_capture();
       test_cull_distance();
       test_statistics();
+      test_provoking_vertex();
       test_per_vertex();
+      test_primitive_id();
       sim_fini();
       tested++;
    }

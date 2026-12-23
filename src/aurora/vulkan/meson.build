@@ -291,6 +291,21 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
     suite : ['asahi'])
 
+  test('hk_spilled_blend_order',
+    executable('hk_spilled_blend_order_test',
+      files('tests/test-hk-spilled-blend-order.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_libagx,
+        idep_libagx_shaders_h, idep_agx_pack,
+        idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
+    suite : ['asahi'])
+
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
     include_directories : include_directories('.')),
@@ -1194,6 +1209,17 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp'])
+  hk_pack_alias_device_test = executable('hk_pack_alias_device_test',
+    [files('tests/test-hk-pack-alias-device.c'), libagx[1], libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_pack_finish_sync'])
   hk_query_publish_device_test = executable('hk_query_publish_device_test',
     files('tests/test-hk-query-publish-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1929,11 +1955,13 @@ if with_tests and ld_args_gc_sections.length() > 0
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
       suite : ['asahi'], timeout : 120)
+    # Node encoding and the fused leaf shader need eight lanes, which llvmpipe has
+    # on Arm if told.
     test('hk_agx3c_build', executable('hk_agx3c_build_test',
-      files('tests/test-hk-agx3c-build.c'), hk_bvh_spv,
+      files('tests/test-hk-agx3c-build.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
-      suite : ['asahi'], timeout : 120)
+      env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
     test('hk_as_refused_bounds', executable('hk_as_refused_bounds_test',
       files('tests/test-hk-as-refused-bounds.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
@@ -2587,6 +2615,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_descriptor_handles = executable(
+    'hk-vulkan-descriptor-handles',
+    files('tests/hk_vulkan_descriptor_handles.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_descriptor_buffer_texel = executable(
     'hk-vulkan-descriptor-buffer-texel',
     files('tests/hk_vulkan_descriptor_buffer_texel.c'),
@@ -3076,6 +3113,15 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
+
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
+  hk_descriptor_chain_device_test = executable(
+    'hk_descriptor_chain_device_test',
+    files('tests/test-hk-descriptor-chain-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
 
   test('hk_cdm_barrier_stream', executable('hk_cdm_barrier_stream_test',
     files('tests/test-hk-cdm-barrier-stream.c'),

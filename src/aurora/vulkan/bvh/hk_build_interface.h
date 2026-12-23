@@ -75,13 +75,12 @@ TYPE(libagx_gen1_as_metadata, 8);
  * first position plus the child's index. Positions number the children of
  * all inner jobs, so they run to job_count - 2; the root's is job_count - 1.
  *
- * Inner jobs have levels, a third of the binary depth of the job's IR node:
- * an inner job's inner children are one level deeper. After the child
- * offsets (room for every leaf) come the inner jobs of the first
- * HK_AGX3_REFIT_LEVELS levels by level: a count and a fill cursor per
- * level, then the jobs of level 0, of level 1, and so on. An update encodes
- * those a level per dispatch, deepest first, with no arrivals; refit
- * propagation encodes any deeper ones.
+ * Inner jobs have levels, the number of inner jobs above them: an inner job's
+ * inner children are one level deeper. After the child offsets (room for
+ * every leaf) come the inner jobs of the first HK_AGX3_REFIT_LEVELS levels by
+ * level: a count and a fill cursor per level, then the jobs of level 0, of
+ * level 1, and so on. An update encodes those a level per dispatch, deepest
+ * first, with no arrivals; refit propagation encodes any deeper ones.
  *
  * Last come the slots of the leaves of a triangle structure: for each IR
  * leaf, the index of its child offset, or ~0 for a leaf in no leaf job. A
@@ -141,7 +140,12 @@ TYPE(hk_agx3_retained_job, 4);
 #define HK_AGX3_RETAINED_LEVEL_BYTES (HK_AGX3_REFIT_LEVELS * 8u)
 /* Where the retained jobs of a structure with `jobs` jobs and `leaves`
  * leaves keep their child offsets, level table (and the inner jobs by level
- * after it) and leaf slots, and their size. */
+ * after it) and leaf slots, and their size.
+ *
+ * A structure reserves room for a job per plan node (node_bound). That is
+ * enough for any plan, by area or not: each job encodes a plan node of its
+ * own, each leaf is a child of at most one leaf job, and each job but the
+ * root is a child of one inner job. */
 #define HK_AGX3_RETAINED_OFFSETS(jobs)                                         \
    (HK_AGX3_RETAINED_STATE_BYTES + (jobs) * HK_AGX3_RETAINED_JOB_BYTES)
 #define HK_AGX3_RETAINED_LEVELS(jobs, leaves)                                  \
@@ -170,19 +174,29 @@ TYPE(hk_agx3_retained_job, 4);
 
 /* Written by the prepare phase in encode scratch, read by refit encoding. */
 struct hk_agx3_refit_state {
-   /* Refit encoding dispatch (VkDispatchIndirectCommand, workgroups of
-    * HK_AGX3_NODE_JOBS_PER_GROUP jobs). */
+   /* Refit encoding, in workgroups of HK_AGX3_NODE_JOBS_PER_GROUP jobs. The
+    * encoder bounds its workgroup index by the first word; an indirect launch
+    * takes its size from HK_AGX3_REFIT_GRID_ENCODE. */
    uint32_t dispatch[3];
    uint32_t job_count;
    /* Retained jobs this update encodes from. */
    uint64_t retained;
-   /* Refit propagation dispatch, one thread per job. */
-   uint32_t propagate[3];
    uint32_t end_slot;
+   uint32_t padding;
 };
 
-#define HK_AGX3_REFIT_PROPAGATE_DISPATCH 24u /* bytes into hk_agx3_refit_state */
 #define HK_AGX3_REFIT_GROUP_SIZE 64u
+#define HK_AGX3_REFIT_ENCODE_GROUP_SIZE (8u * HK_AGX3_NODE_JOBS_PER_GROUP)
+/* The refit dispatches the GPU sizes, each the launch geometry an
+ * indirect-local compute launch consumes as it is: six words, the global
+ * thread counts and then the workgroup size. Prepare writes one for encoding,
+ * one for propagation and one per level after the node statuses in encode
+ * scratch; the direct encoder's grid pass writes its own. */
+#define HK_AGX3_REFIT_GRID_BYTES 24u
+#define HK_AGX3_REFIT_GRID_ENCODE 0u
+#define HK_AGX3_REFIT_GRID_PROPAGATE 1u
+#define HK_AGX3_REFIT_GRID_LEVEL 2u
+#define HK_AGX3_REFIT_GRID_COUNT (HK_AGX3_REFIT_GRID_LEVEL + HK_AGX3_REFIT_LEVELS)
 /* Single-workgroup fused inner-level + envelope pass (bvh/agx3_refit.comp). */
 #define HK_AGX3_REFIT_TOP_GROUP_SIZE 256u
 #define HK_AGX3_REFIT_TOP_KEEP_RETAINED 1u
@@ -190,7 +204,8 @@ struct hk_agx3_refit_state {
 
 struct hk_agx3_refit_top_args {
    /* Nonzero: refit state written by prepare; zero: read retained jobs from
-    * metadata directly (in-place update that skipped prepare). */
+    * metadata directly (in-place update whose leaf encoder loaded the vertices
+    * itself, with or without a prepare pass beside it). */
    VOID_REF refit;
    VOID_REF counters;
    VOID_REF bounds;
@@ -251,9 +266,9 @@ struct hk_agx3_refit_args {
     * plan job's first child offset or position, then its retained id, in
     * the node statuses, which node encoding has finished with. */
    REF(uint32_t) status;
-   /* Prepare: the level dispatches (VkDispatchIndirectCommands, workgroups
-    * of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs) to write. */
-   VOID_REF levels;
+   /* Prepare: the HK_AGX3_REFIT_GRID_COUNT launch geometries to write, or
+    * zero when the update dispatches nothing indirectly. */
+   VOID_REF grids;
    /* Prepare and propagate: the levels the update encodes by level; inner:
     * the level to encode. */
    uint32_t level;
@@ -482,9 +497,12 @@ struct hk_agx3_refit_encode_batch_args {
 };
 
 /* Push constants of direct single-geometry in-place triangle refit encoding
- * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips prepare and
- * triangle placement by loading vertices directly from the application's
- * buffers using the source structure's retained child offsets. */
+ * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips triangle placement
+ * by loading vertices directly from the application's buffers using the source
+ * structure's retained child offsets. The encoder needs nothing from prepare
+ * either: an update of up to HK_AGX3_REFIT_FUSED_MAX_LEAVES (8192) triangles
+ * skips it, while a larger one runs it beside the encoder for the arrival
+ * counters and launch geometries of its inner levels. */
 struct hk_agx3_refit_direct_args {
    VOID_REF metadata;
    VOID_REF bounds;
@@ -515,7 +533,8 @@ TYPE(hk_agx3_refit_direct_task, 8);
 struct hk_agx3_refit_direct_grid_args {
    REF(hk_agx3_refit_direct_task) tasks;
    REF(uint32_t) group_ends;
-   VOID_REF dispatch;
+   /* The batch's launch geometry (HK_AGX3_REFIT_GRID_BYTES) to write. */
+   VOID_REF grid;
    uint32_t count;
    uint32_t padding;
 };
@@ -762,7 +781,7 @@ struct hk_agx3_envelope_args {
    uint32_t build_flags;
    uint32_t node_bound;
    uint32_t keep_retained;
-   /* A refit: the prepare phase cleared the instance pointers already. */
+   /* Nonzero if the instance pointers are clear already: planning does that. */
    uint32_t refit;
 };
 
@@ -804,27 +823,30 @@ struct hk_agx3_plan_node {
    uint32_t leaf_count; /* saturated at nine */
    /* Between phases 0 and 2 the multi-phase planner keeps an internal node's
     * child links in these two words (see agx3_plan.comp /
-    * agx3c_legacy_plan.comp). */
+    * agx3c_legacy_plan.comp). After that, GEN1 keeps only the
+    * HK_AGX3_PLAN_PAIR flags in depth. */
    uint32_t depth;
    uint32_t job;
 };
 
 /* A plan by area chooses the binary nodes that become native inner nodes by
- * surface area. An update refits the tree level by level and so needs whole
- * levels of three; and any build that prefers fast build keeps binary collapse
- * so per-frame rebuilds do not pay the extra planner cost. */
+ * surface area; any other collapses whole levels of three. On M5, builds that
+ * allow updates do not plan by area, and neither do builds that prefer fast
+ * build, so per-frame rebuilds do not pay the extra planner cost. AGX3B has
+ * HK_AGX3B_PLAN_BY_AREA(). */
 #define HK_AGX3_PLAN_BUILD_ALLOW_UPDATE      1u
 #define HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD 8u
 #define HK_AGX3_PLAN_BY_AREA(build_flags, geometry_type)                        \
    (((build_flags) & (HK_AGX3_PLAN_BUILD_ALLOW_UPDATE |                         \
                       HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD)) == 0u)
 
-/* On AGX3B, top level builds still plan by area under PREFER_FAST_BUILD: all
- * rays traverse the TLAS and it has far fewer nodes than bottom level builds. */
+/* On AGX3B, builds that allow updates plan by area as well: the level of a
+ * retained job counts the jobs above it (see hk_agx3_retained_state), not
+ * binary levels. Top level builds still do under PREFER_FAST_BUILD: all rays
+ * traverse the TLAS and it has far fewer nodes than bottom level builds. */
 #define HK_AGX3B_PLAN_BY_AREA(build_flags, geometry_type)                       \
-   (((build_flags) & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) == 0u &&                  \
-    ((geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR ||                       \
-     ((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u))
+   ((geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR ||                        \
+    ((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
 
 /* The phase of a plan by area between phases 1 and 2, over the internal
  * nodes. */

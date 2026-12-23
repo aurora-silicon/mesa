@@ -88,6 +88,7 @@ libasahi_agx_files = files(
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
+  'agx_nir_rematerialize_handles.c',
   'agx_nir_lower_discard_zs_emit.c',
   'agx_nir_lower_interpolation.c',
   'agx_nir_lower_agx3b_combined_sampler.c',
@@ -1545,6 +1546,22 @@ if with_tests
       include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  # Register use against outstanding loads and discards in the gen1
+  # intersector bodies as they are emitted.
+  test(
+    'agx3b_gen1_scoreboard',
+    executable(
+      'agx3b_gen1_scoreboard_test',
+      files('test/test-agx3b-gen1-scoreboard.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
   )

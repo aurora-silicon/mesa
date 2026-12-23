@@ -2937,8 +2937,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * commands recorded before it (hk_cdm_alias_scope()), or through
           * another device's, process's or API's mapping of the same pages,
           * which Vulkan orders after this work only at a submission
-          * boundary. Submit packing keeps the scope only at a packet's end
-          * while no resource may alias. The end of a G17P command already
+          * boundary. Submit packing keeps the scope at a packet's end, and
+          * between two members unless both use only the memory's own address
+          * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
           * streams end with their own records. */
@@ -3945,6 +3946,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!defer_att)
       hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
+   /* A chain such as COPY -> FRAGMENT then FRAGMENT -> COMPUTE starts at this
+    * stream even though its last barrier names only graphics stages. Shaders
+    * that use only buffers may skip a flush the stream still owes, but the
+    * fetch of their descriptors may not. */
+   const bool chains_fetch =
+      hk_sync_dependency_chains_cdm_fetch(cs, pDependencyInfo);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
@@ -4239,8 +4246,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
    } else if (cs &&
-              (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                            (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
+              ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                             (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
+               chains_fetch) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
@@ -4270,12 +4278,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
-   /* That sees each barrier on its own, and ALL_GRAPHICS as render work only,
-    * so it misses a chain through DRAW_INDIRECT. Record what the chain adds up
-    * to, a transfer-to-transfer dependency, or the next upload may start a
-    * stream that does not wait for the ones before. */
+   /* hk_sync maps ALL_GRAPHICS as render work only, so it misses a chain
+    * through DRAW_INDIRECT. Record what the chain adds up to, a
+    * transfer-to-transfer dependency, or the next upload may start a stream
+    * that does not wait for the ones before. */
    if (xfer_chain)
       hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_XFER);
+   hk_sync_note_gfx_chain(cs, pDependencyInfo);
+
    /* The dependency was dealt with in the stream above: it is flushed or
     * pending_att_flush stands for it. */
    if (cs && cs == cmd->current_cs.cs &&
@@ -5608,27 +5618,24 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
          const bool clip_slot = b->slot == VARYING_SLOT_CLIP_DIST0 ||
                                 b->slot == VARYING_SLOT_CLIP_DIST1;
-         /* gl_PrimitiveID that no vertex shader writes is not a UVS word at
-          * all: agx_link_varyings_vs_fs() gives its binding
+         /* gl_PrimitiveID that the hardware vertex program does not write is
+          * not a UVS word at all: agx_link_varyings_vs_fs() gives its binding
           * AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID and asks the VDM to generate
           * the value, which hk_flush_dynamic_state() already plumbs through
           * generate_primitive_id. Admit it as a system coefficient beside
           * FragCoord Z and 1/W -- scalar, flat, and indexing no vertex
-          * output. A VS-written gl_PrimitiveID would take the ordinary user
-          * word path instead and stays refused, having no witness. A mesh
-          * shader's per-primitive gl_PrimitiveID is a flat user word of the
-          * primitive's private vertices (agx_m5_mesh_gather_varyings) and
-          * links like any other user word below. */
-         const bool mesh_primitive_id =
-            ((mesh && vs->info.stage == MESA_SHADER_MESH) ||
-             gfx->conservative_gs != NULL) &&
-            b->slot == VARYING_SLOT_PRIMITIVE_ID &&
-            gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] &&
-            b->count == 1 && b->offset == 0 && !b->smooth && !b->perspective;
-         if (b->slot == VARYING_SLOT_PRIMITIVE_ID && !mesh_primitive_id) {
-            if (gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] ||
-                b->count != 1 || b->offset != 0 || b->smooth || b->perspective)
-               return false;
+          * output.
+          *
+          * One that it writes is a flat user word and links like any other
+          * below. Mesh shaders write one, and so do geometry shaders: the
+          * application's, and those that the driver adds, which pass on the
+          * patch index from the evaluation shader (poly_nir_lower_tes()). */
+         const bool primitive_id = b->slot == VARYING_SLOT_PRIMITIVE_ID;
+         if (primitive_id &&
+             (b->count != 1 || b->offset != 0 || b->smooth || b->perspective))
+            return false;
+         if (primitive_id &&
+             !gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID]) {
             ++user_bindings;
             next_cf += b->count;
             continue;
@@ -5696,7 +5703,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool stipple_slot =
             b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
             b->count == 2 && !b->smooth && !b->perspective;
-         const bool user_slot = primitive_page || mesh_primitive_id ||
+         const bool user_slot = primitive_page || primitive_id ||
                                 stipple_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||
