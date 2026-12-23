@@ -23432,7 +23432,7 @@ after_schedule:
 
    if ((ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        !ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if (ctx->stage == MESA_SHADER_FRAGMENT && profile->remat == AGX_REMAT_OPAQUE) {
          AGX_PASS(ctx, agx3_space_material_reads, 9);
