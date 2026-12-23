@@ -1247,8 +1247,7 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_dispatch_precomp'])
+    link_args : [hk_test_ld_args])
   hk_m5_task_writes_draw_test = executable('hk_m5_task_writes_draw_test',
     [files('tests/test-hk-m5-task-writes-draw.c'), libagx[1],
       libagx_shaders[0]],
