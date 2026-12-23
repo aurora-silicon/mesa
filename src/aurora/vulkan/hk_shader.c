@@ -19743,6 +19743,8 @@ hk_first_fan_variant_sync(struct hk_shader *main)
 
    variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
    variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
+   variant->info.reads_external_memory = main->info.reads_external_memory;
+   variant->info.reads_ubo = main->info.reads_ubo;
 }
 
 struct hk_shader *
@@ -25814,11 +25816,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                ralloc_free(nir);
             return result;
          }
-         if (sw_stage == MESA_SHADER_VERTEX) {
+         if (sw_stage == MESA_SHADER_VERTEX ||
+             sw_stage == MESA_SHADER_FRAGMENT) {
             shader->info.reads_external_memory =
                api_reads_external_memory ||
                shader->info.writes_external_memory ||
                shader->info.reads_images ||
+               shader->info.reads_texel_buffers ||
                shader->info.agx3_gen1_fragment_rq;
             shader->info.reads_ubo = api_reads_ubo;
          }
@@ -26209,6 +26213,22 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading) {
       hk_only_variant(obj)->info.fs.uses_sample_shading = true;
       hk_first_fan_variant_sync(hk_only_variant(obj));
+   }
+
+   if (sw_stage == MESA_SHADER_FRAGMENT) {
+      hk_foreach_variant(obj, v) {
+         v->info.reads_external_memory =
+            api_reads_external_memory || v->info.writes_external_memory ||
+            v->info.reads_images || v->info.reads_texel_buffers ||
+            v->info.agx3_gen1_fragment_rq;
+         v->info.reads_ubo = api_reads_ubo;
+         hk_first_fan_variant_sync(v);
+         if (v->static_tests_variant) {
+            v->static_tests_variant->info.reads_external_memory =
+               v->info.reads_external_memory;
+            v->static_tests_variant->info.reads_ubo = v->info.reads_ubo;
+         }
+      }
    }
 
    hk_foreach_variant(obj, v) {
@@ -28491,9 +28511,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          }
       }
 
-      if (nir->info.stage == MESA_SHADER_VERTEX) {
-         if (agx_chip_agx3_path(dev->dev.chip) ||
-             agx_chip_is_agx2(dev->dev.chip))
+      if (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_FRAGMENT) {
+         if (nir->info.stage == MESA_SHADER_VERTEX &&
+             (agx_chip_agx3_path(dev->dev.chip) ||
+              agx_chip_is_agx2(dev->dev.chip)))
             vs_covers[i] = hk_vs_analyze_coverage(nir, dev->cover_notes);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);

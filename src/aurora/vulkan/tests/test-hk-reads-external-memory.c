@@ -658,7 +658,8 @@ check_chip(enum agx_chip chip)
          container_of(vk_shaders[1], struct hk_api_shader, vk);
       CHECK(!pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       CHECK(pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
-      CHECK(hk_only_variant(pipe_fs)->info.reads_external_memory);
+      CHECK(!hk_only_variant(pipe_fs)->info.reads_external_memory);
+      CHECK(!hk_only_variant(pipe_fs)->info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &pipe_vs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &pipe_fs->vk, &f.dev->vk.alloc);
       free(ubo_layout);
