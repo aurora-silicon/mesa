@@ -1461,6 +1461,19 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_read_cleared_input_device_test = executable(
+    'hk_read_cleared_input_device_test',
+    [files('tests/test-hk-read-cleared-input-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
     files('tests/test-hk-as-batch-memory.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2992,6 +3005,28 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_ray_query_aoa_spv = []
+  foreach name, args : {
+    'comp_const' : ['-S', 'comp', '-DCOMP_CONST=1'],
+    'comp_dyn' : ['-S', 'comp', '-DCOMP_DYN=1'],
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese_aoa' : ['-S', 'tese', '-DTESE_AOA=1'],
+    'geom_aoa' : ['-S', 'geom', '-DGEOM_AOA=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_ray_query_aoa_spv += custom_target(
+      'hk_vulkan_ray_query_aoa_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_ray_query_aoa.glsl',
+      output : 'hk_vulkan_ray_query_aoa_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', '-w', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_ray_query_aoa = executable(
+    'hk-vulkan-ray-query-aoa',
+    files('tests/hk_vulkan_ray_query_aoa.c'),
+    hk_vulkan_ray_query_aoa_spv,
   hk_vulkan_null_fs_stats_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
@@ -3023,6 +3058,8 @@ if with_tests
     'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1', '-DCAPTURE=1'],
     'vert_texture_capture' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1',
                               '-DTEXTURE=1', '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
     'geom_folded' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3'],
     'geom_kept' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=4'],
     'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DVERTICES=3', '-DQUERY=1'],
@@ -3083,6 +3120,30 @@ if with_tests
     hk_vulkan_vertex_output16_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_m5_empty_eot_spv = []
+  foreach name, args : {
+    'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
+    'vert_multiview' : ['-S', 'vert', '-DVERT_MULTIVIEW=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_m5_empty_eot_spv += custom_target(
+      'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_m5_empty_eot.glsl',
+      output : 'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_m5_empty_eot = executable(
+    'hk-vulkan-m5-empty-eot',
+    files('tests/hk_vulkan_m5_empty_eot.c'),
+    hk_vulkan_m5_empty_eot_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -3210,6 +3271,15 @@ if with_tests
     files('tests/hk_vulkan_conservative_clip.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_discard_side_effects = executable(
+    'hk-vulkan-discard-side-effects',
+    files('tests/hk_vulkan_discard_side_effects.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
