@@ -47,7 +47,7 @@ enum shader {
    ONE_COLOR,
    /* Leaves out every other sample */
    DISCARD_SAMPLES,
-   /* Reads each sample of the target, as for glBlendEquation(GL_MULTIPLY_KHR) */
+   /* Reads each sample of the target, as advanced blending does */
    READ_TARGET,
    NUM_SHADERS,
 };
