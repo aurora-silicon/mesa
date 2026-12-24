@@ -2669,8 +2669,10 @@ check_lazy_border_tail_merge(enum agx_chip chip)
    /* Compute stage: same branchy border-emulation pattern must stay removable
     * when border_emulation == 0 and promote cleanly on 0 -> 1 transition. */
    p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager_cs = compile_compute_with_layouts(
       dev, build_branchy_sampled_2d_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(!eager_cs->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2765,8 +2767,10 @@ check_lazy_border_tail_merge(enum agx_chip chip)
     * diamond still runs tail-merge in agx_optimize_nir without regressing
     * instructions, GPRs, or occupancy, and promotes cleanly on 0 -> 1. */
    p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *mix_eager = compile_compute_with_layouts(
       dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    p_atomic_set(&pdev->border_emulation, 0);
    struct hk_api_shader *mix_lazy = compile_compute_with_layouts(
       dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
