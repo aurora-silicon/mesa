@@ -29072,7 +29072,10 @@ agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
           trial->spill_base_B <= current->spill_base_B &&
           trial->stats.texture_operations <=
              current->stats.texture_operations &&
-          trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->stats.loop_cf_drains <=
+             current->stats.loop_cf_drains +
+                current->stats.native /
+                   AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT &&
           trial->shared_loads <= current->shared_loads &&
           trial->device_loads <=
              current->device_loads + current->device_loads / 16u &&
