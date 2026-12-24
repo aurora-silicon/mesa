@@ -948,11 +948,6 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
       return false;
 
-   /* Keep D16_UNORM plain on G18G for a separate switch; stencil plane 1 of
-    * D32_SFLOAT_S8_UINT compresses on drm/aurora. */
-   if (agx_chip_is_agx3d(chip) && info->format == VK_FORMAT_D16_UNORM)
-      return false;
-
    /* Read the chain as hk_g17p_compression_eligible() does. */
    for (const void *next = info->pNext; next;) {
       VkStructureType type;

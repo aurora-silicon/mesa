@@ -2057,14 +2057,18 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       pipe_resource_reference(&ctx->framebuffer.resolve, NULL);
 
    for (unsigned i = 0; i < state->nr_cbufs; ++i) {
-      agx_legalize_compression(ctx,
-                               agx_resource(ctx->framebuffer.cbufs[i].texture),
-                               ctx->framebuffer.cbufs[i].format);
+      struct agx_resource *cb = agx_resource(ctx->framebuffer.cbufs[i].texture);
+      if (cb && !ctx->blitter->running)
+         cb->rendered_to = true;
+      agx_legalize_compression(ctx, cb, ctx->framebuffer.cbufs[i].format);
    }
 
-   if (state->resolve)
-      agx_legalize_compression(ctx, agx_resource(state->resolve),
-                               state->resolve->format);
+   if (state->resolve) {
+      struct agx_resource *res = agx_resource(state->resolve);
+      if (!ctx->blitter->running)
+         res->rendered_to = true;
+      agx_legalize_compression(ctx, res, state->resolve->format);
+   }
 
    agx_legalize_compression(ctx, agx_resource(ctx->framebuffer.zsbuf.texture),
                             ctx->framebuffer.zsbuf.format);
@@ -6067,8 +6071,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
        * (GL 4.6, 8.6) and the hardware fetch is memory-safe. Shader packs'
        * full-screen passes spent 5-7 instructions on every fetch. */
       NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata_cb,
-               descriptor_generation, agx_buffer_texture_metadata,
-               robust);
+               descriptor_generation | AGX_NIR_TEXTURE_NO_LONG_BUFFER,
+               agx_buffer_texture_metadata, robust);
    }
    else
       NIR_PASS(_, nir, agx_nir_lower_texture_for_generation,
@@ -15722,6 +15726,9 @@ agx_batch_init_state(struct agx_batch *batch)
       if (batch->key.cbufs[i].texture) {
          struct agx_resource *rsrc = agx_resource(batch->key.cbufs[i].texture);
          unsigned level = batch->key.cbufs[i].level;
+
+         if (!batch->ctx->blitter->running)
+            rsrc->rendered_to = true;
 
          if (!ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format)) {
             if (agx_resource_is_gen9_shared_compressed(rsrc)) {

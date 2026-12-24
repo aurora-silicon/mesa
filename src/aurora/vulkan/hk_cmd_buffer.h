@@ -1919,6 +1919,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t lod_bias_free_stages;
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
+   uint8_t long_texel_trigger_mask;
    uint32_t bind_tail_compact;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
@@ -2156,8 +2157,10 @@ struct hk_graphics_state {
 
    /* Stages bound to an AGX3 shader compiled without long-texel-buffer
     * lowering that has a long-texel twin to switch to once a > 2^28-element
-    * texel buffer view exists. */
+    * texel buffer view of a type it accesses is described, and the union of
+    * those trigger bits across bound stages. */
    uint32_t long_texel_free_stages;
+   uint8_t long_texel_trigger_mask;
 
    /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
    bool viewport_misfit;
@@ -6075,13 +6078,13 @@ struct hk_cmd_buffer {
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
    uint8_t lazy_twin_lod_bias_mask;
-   bool lazy_twin_needs_long_texel;
+   uint8_t lazy_twin_long_texel_mask;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias_mask;
-   uint32_t lazy_twin_patched_long_texel;
+   uint32_t lazy_twin_patched_long_texel_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -6323,7 +6326,7 @@ struct hk_lazy_twin_site {
    bool needs_border;
    bool needs_minmax;
    uint8_t lod_bias_trigger_mask;
-   bool needs_long_texel;
+   uint8_t long_texel_trigger_mask;
    bool minmax_scoped;
    bool minmax_desc_buf;
    bool patched_minmax;
@@ -6403,6 +6406,8 @@ struct hk_lazy_twin_site {
          uint16_t local_size[3];
          uint8_t vs_lod_bias_trigger_mask;
          uint8_t fs_lod_bias_trigger_mask;
+         uint8_t vs_long_texel_trigger_mask;
+         uint8_t fs_long_texel_trigger_mask;
       } fs2cs;
    };
 };
@@ -8705,6 +8710,7 @@ hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
+   cmd->state.fs2cs.prev_refused_standalone = false;
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
 }
 
@@ -10109,6 +10115,22 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+/* Compute the render command bounds submitted to the kernel. Under legacy
+ * drm/asahi, G18G validates depth_dimensions against full render bounds, so
+ * expand sub-rectangle depth/stencil passes to the ZLS surface size; drm/aurora
+ * accepts sub-rectangle render bounds directly. */
+static inline void
+hk_vdm_render_bounds(const struct agx_device *dev, const struct hk_cs *cs,
+                     uint32_t *width_px, uint32_t *height_px, uint32_t *layers)
+{
+   hk_attachmentless_vdm_bounds(cs, width_px, height_px, layers);
+   if (agx_chip_zls_full_render_bounds(dev->chip) && !dev->aurora_v2 &&
+       (cs->cr.depth.buffer || cs->cr.stencil.buffer)) {
+      *width_px = MAX2(*width_px, cs->cr.zls_width);
+      *height_px = MAX2(*height_px, cs->cr.zls_height);
+   }
+}
 
 bool hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
                                      VkImageType image_type,
