@@ -865,20 +865,19 @@ test_g18g_meta_loop_split(const char *log_path)
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_STORAGE_BIT;
 
-   /* 1. HK_G18_BATCH_LAUNCHES + 1 layers crosses the batch cap, rotating
-    *    the compute stream inside
-    *    hk_g17p_copy_uncompressed_buffer_to_image()'s tiled slice loop.
-    *    Use R32_UINT (atomic-capable storage, always uncompressed
-    *    on Gen10) so the upload takes the uncompressed tiled compute path.
-    *    Every emitted compute stream must carry the destination image in
-    *    DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
+   /* 1. HK_G18_BATCH_LAUNCHES + 1 conflicting tiled uploads (same layer, so
+    *    each flushes its own launch instead of batching) cross the batch cap
+    *    and rotate the compute stream. Use R32_UINT (atomic-capable storage,
+    *    always uncompressed on Gen10) so the upload takes the uncompressed
+    *    tiled compute path. Every emitted compute stream must carry the
+    *    destination image in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
    {
-      const uint32_t layers = HK_G18_BATCH_LAUNCHES + 1;
+      const uint32_t count = HK_G18_BATCH_LAUNCHES + 1;
       VkDeviceMemory img_mem, buf_mem;
-      VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, layers,
+      VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 1,
                                     plain_usage, &img_mem);
       uint64_t buf_addr = 0;
-      VkBuffer buf = buffer_create_bda((VkDeviceSize)layers * 64 * 64 * 4,
+      VkBuffer buf = buffer_create_bda((VkDeviceSize)64 * 64 * 4,
                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                        &buf_mem, &buf_addr);
       transition_images_to_general(&img, 1);
@@ -889,11 +888,12 @@ test_g18g_meta_loop_split(const char *log_path)
       CHECK(vkBeginCommandBuffer(cmd, &bi));
       const VkBufferImageCopy region = {
          .bufferOffset = 0,
-         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
          .imageExtent = {64, 64, 1},
       };
-      vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
-                             &region);
+      for (uint32_t i = 0; i < count; ++i)
+         vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
+                                &region);
       CHECK(vkEndCommandBuffer(cmd));
 
       const VkSubmitInfo si = {
@@ -914,23 +914,23 @@ test_g18g_meta_loop_split(const char *log_path)
       vkFreeMemory(dev, img_mem, NULL);
    }
 
-   /* 2. HK_G18_BATCH_LAUNCHES - 1 layer tiled upload to img_a followed by
-    *    a 2-layer tiled upload to img_b in the same command buffer: img_b's
-    *    slice 0 is launch HK_G18_BATCH_LAUNCHES and seals stream 1, while
-    *    slice 1 rotates to stream 2. Stream 1 must carry both img_a and
-    *    img_b (2 attachments) and stream 2 must carry img_b (1). Without
-    *    per-dispatch recording, stream 1 only carries img_a. */
+   /* 2. HK_G18_BATCH_LAUNCHES - 1 conflicting tiled uploads to img_a (flushed
+    *    by a transfer barrier) followed by 2 conflicting tiled uploads to
+    *    img_b in the same command buffer: img_b's first upload is launch
+    *    HK_G18_BATCH_LAUNCHES and seals stream 1, while its second rotates to
+    *    stream 2. Stream 1 must carry both img_a and img_b (2 attachments) and
+    *    stream 2 must carry img_b (1). Without per-dispatch recording, stream 1
+    *    only carries img_a. */
    {
       VkDeviceMemory a_mem, b_mem, buf_mem;
-      VkImage img_a = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1,
-                                      HK_G18_BATCH_LAUNCHES - 1,
+      VkImage img_a = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 1,
                                       plain_usage, &a_mem);
-      VkImage img_b = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 2,
+      VkImage img_b = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 1,
                                       plain_usage, &b_mem);
       uint64_t buf_addr = 0;
-      VkBuffer buf = buffer_create_bda(
-         (VkDeviceSize)(HK_G18_BATCH_LAUNCHES - 1) * 64 * 64 * 4,
-         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf_mem, &buf_addr);
+      VkBuffer buf = buffer_create_bda((VkDeviceSize)64 * 64 * 4,
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       &buf_mem, &buf_addr);
       const VkImage imgs[2] = {img_a, img_b};
       transition_images_to_general(imgs, 2);
 
@@ -938,21 +938,25 @@ test_g18g_meta_loop_split(const char *log_path)
       VkCommandBuffer cmd;
       CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
       CHECK(vkBeginCommandBuffer(cmd, &bi));
-      const VkBufferImageCopy reg_a = {
+      const VkBufferImageCopy region = {
          .bufferOffset = 0,
-         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0,
-                              HK_G18_BATCH_LAUNCHES - 1},
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
          .imageExtent = {64, 64, 1},
       };
-      const VkBufferImageCopy reg_b = {
-         .bufferOffset = 0,
-         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
-         .imageExtent = {64, 64, 1},
+      for (uint32_t i = 0; i < HK_G18_BATCH_LAUNCHES - 1; ++i)
+         vkCmdCopyBufferToImage(cmd, buf, img_a, VK_IMAGE_LAYOUT_GENERAL, 1,
+                                &region);
+      const VkMemoryBarrier xfer_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
       };
-      vkCmdCopyBufferToImage(cmd, buf, img_a, VK_IMAGE_LAYOUT_GENERAL, 1,
-                             &reg_a);
-      vkCmdCopyBufferToImage(cmd, buf, img_b, VK_IMAGE_LAYOUT_GENERAL, 1,
-                             &reg_b);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &xfer_barrier,
+                           0, NULL, 0, NULL);
+      for (uint32_t i = 0; i < 2; ++i)
+         vkCmdCopyBufferToImage(cmd, buf, img_b, VK_IMAGE_LAYOUT_GENERAL, 1,
+                                &region);
       CHECK(vkEndCommandBuffer(cmd));
 
       const VkSubmitInfo si = {
@@ -989,6 +993,64 @@ test_g18g_meta_loop_split(const char *log_path)
       vkDestroyImage(dev, img_b, NULL);
       vkFreeMemory(dev, a_mem, NULL);
       vkFreeMemory(dev, b_mem, NULL);
+   }
+
+   /* 3. Non-conflicting HK_G18_BATCH_LAUNCHES + 1 layer tiled upload now
+    *    batches into 2 compute dispatches inside a single compute stream and
+    *    still carries the destination image attachment. */
+   {
+      const uint32_t layers = HK_G18_BATCH_LAUNCHES + 1;
+      VkDeviceMemory img_mem, buf_mem;
+      VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, layers,
+                                    plain_usage, &img_mem);
+      uint64_t buf_addr = 0;
+      VkBuffer buf = buffer_create_bda((VkDeviceSize)layers * 64 * 64 * 4,
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       &buf_mem, &buf_addr);
+      transition_images_to_general(&img, 1);
+
+      truncate_log(log_path);
+      VkCommandBuffer cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+      CHECK(vkBeginCommandBuffer(cmd, &bi));
+      const VkBufferImageCopy region = {
+         .bufferOffset = 0,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+         .imageExtent = {64, 64, 1},
+      };
+      vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
+                             &region);
+      CHECK(vkEndCommandBuffer(cmd));
+
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+      struct submit_log_summary log;
+      parse_submit_log(log_path, &log);
+      if (log.compute_cmds != 1 || log.render_cmds != 0 || log.att_cmds != 1 ||
+          log.empty_att_cmds != 0 || log.min_att_per_cmd != 1) {
+         fprintf(stderr,
+                 "FAIL: g18g-tiled-upload-batched-single-stream: compute=%u "
+                 "(want 1) render=%u (want 0) att_cmds=%u empty=%u "
+                 "min_att=%u (want 1)\n",
+                 log.compute_cmds, log.render_cmds, log.att_cmds,
+                 log.empty_att_cmds, log.min_att_per_cmd);
+         exit(1);
+      }
+      printf("PASS: g18g-tiled-upload-batched-single-stream (compute=%u, "
+             "min_att=%u)\n",
+             log.compute_cmds, log.min_att_per_cmd);
+
+      vkDestroyBuffer(dev, buf, NULL);
+      vkFreeMemory(dev, buf_mem, NULL);
+      vkDestroyImage(dev, img, NULL);
+      vkFreeMemory(dev, img_mem, NULL);
    }
 }
 

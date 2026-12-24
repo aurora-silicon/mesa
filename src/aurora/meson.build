@@ -153,7 +153,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
 
   # Dispatching queued tiled uploads keeps the state of the meta operation that
   # is being recorded.
-  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
     test(
       'hk-' + chip + '-tiled-batch-drain',
       prog_python,

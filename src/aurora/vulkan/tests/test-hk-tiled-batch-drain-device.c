@@ -244,6 +244,116 @@ check(VkImage queued, VkImage compressed, uint32_t levels, bool open)
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
+/* Queue 2, 5, and 17 non-overlapping tiled upload regions across every element
+ * size (1, 2, 4, 8, and 16 bytes) to exercise all three batch binary-search
+ * depths (search_steps = 2, 4, 8) and verify each batches into one dispatch. */
+static void
+check_batch_all_blocks(void)
+{
+   static const struct {
+      VkFormat format;
+      uint32_t block_px;
+      uint32_t block_B;
+   } formats[] = {
+      {VK_FORMAT_R8_UNORM, 1, 1},
+      {VK_FORMAT_R16_UNORM, 1, 2},
+      {VK_FORMAT_R32_UINT, 1, 4},
+      {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 4, 8},
+      {VK_FORMAT_BC3_UNORM_BLOCK, 4, 16},
+   };
+   static const uint32_t counts[] = {2, 5, 17};
+
+   const VkCommandBufferAllocateInfo cai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      const VkImageUsageFlags extra =
+         formats[f].block_px == 1 ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+      const VkImageCreateInfo image_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = formats[f].format,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 17,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | extra,
+      };
+      VkImage img;
+      CHECK(PROC(CreateImage)(device, &image_info, NULL, &img) == VK_SUCCESS);
+      const VkDeviceMemory mem = bind_image(img);
+      CHECK(!hk_image_from_handle(img)->planes[0].layout.compressed);
+
+      for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
+         const uint32_t n = counts[ci];
+         VkBufferImageCopy2 regions[17];
+         const uint32_t extent = 8 * formats[f].block_px;
+         for (uint32_t i = 0; i < n; ++i) {
+            regions[i] = (VkBufferImageCopy2){
+               .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+               .bufferOffset = i * 64u * formats[f].block_B,
+               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1},
+               .imageOffset = {0, 0, 0},
+               .imageExtent = {extent, extent, 1},
+            };
+         }
+
+         VkCommandBuffer cb;
+         CHECK(PROC(AllocateCommandBuffers)(device, &cai, &cb) == VK_SUCCESS);
+         const VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         };
+         CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+
+         const VkImageMemoryBarrier2 barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 17},
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrier,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &dep);
+
+         hook.dispatches = hook.lost_push = hook.lost_descriptors = 0;
+         const VkCopyBufferToImageInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            .srcBuffer = buffer,
+            .dstImage = img,
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = n,
+            .pRegions = regions,
+         };
+         PROC(CmdCopyBufferToImage2)(cb, &info);
+         CHECK(cmd->tiled_upload_pending.count == n);
+         CHECK(hook.dispatches == 0);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         CHECK(!cmd->tiled_upload_pending.count);
+         CHECK(hook.dispatches == 1);
+         CHECK(!hook.lost_push && !hook.lost_descriptors);
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+
+      PROC(DestroyImage)(device, img, NULL);
+      PROC(FreeMemory)(device, mem, NULL);
+   }
+}
+
 int
 main(void)
 {
@@ -317,18 +427,37 @@ main(void)
    hook.dispatch = dev->vk.dispatch_table.CmdDispatch;
    dev->vk.dispatch_table.CmdDispatch = hook_CmdDispatch;
 
-   for (uint32_t levels = 1; levels <= MAX_LEVELS; ++levels) {
-      const VkImage compressed = create_image(
-         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, levels);
-      const VkDeviceMemory memory = bind_image(compressed);
-      CHECK(hk_image_from_handle(compressed)->planes[0].layout.compressed);
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      /* G18G uploads compressed RGBA8 through graphics (not a compute
+       * dispatch), so use a padded-RGB compute upload to test draining an open
+       * tiled-upload queue inside a meta-compute dispatch. */
+      for (uint32_t levels = 1; levels <= MAX_LEVELS; ++levels) {
+         const VkImage padded = create_image(VK_FORMAT_R8G8B8_UNORM, 0, levels);
+         const VkDeviceMemory memory = bind_image(padded);
 
-      check(queued, compressed, levels, false);
-      check(queued, compressed, levels, true);
+         check(queued, padded, levels, false);
+         check(queued, padded, levels, true);
 
-      PROC(DestroyImage)(device, compressed, NULL);
-      PROC(FreeMemory)(device, memory, NULL);
+         PROC(DestroyImage)(device, padded, NULL);
+         PROC(FreeMemory)(device, memory, NULL);
+      }
+   } else {
+      for (uint32_t levels = 1; levels <= MAX_LEVELS; ++levels) {
+         const VkImage compressed = create_image(
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            levels);
+         const VkDeviceMemory memory = bind_image(compressed);
+         CHECK(hk_image_from_handle(compressed)->planes[0].layout.compressed);
+
+         check(queued, compressed, levels, false);
+         check(queued, compressed, levels, true);
+
+         PROC(DestroyImage)(device, compressed, NULL);
+         PROC(FreeMemory)(device, memory, NULL);
+      }
    }
+
+   check_batch_all_blocks();
 
    dev->vk.dispatch_table.CmdDispatch = hook.dispatch;
    PROC(DestroyImage)(device, queued, NULL);

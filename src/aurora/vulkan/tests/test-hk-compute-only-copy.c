@@ -3920,6 +3920,7 @@ main(void)
    test_g15_legacy_msaa_color_to_stencil_copy(true);
    test_compressed_tiled_upload(AGX_CHIP_G17P);
    test_compressed_tiled_upload(AGX_CHIP_G17S);
+   test_compressed_tiled_upload(AGX_CHIP_G18G);
 
    test_m5_compressed_copy_avoids_raw_cdm();
    test_large_compressed_copy_uses_tile_pass();
