@@ -33,6 +33,8 @@ hk_files = files(
   'hk_fs2cs.c',
   'hk_fs2cs.h',
   'hk_nir_fs2cs.c',
+  'hk_nir_single_instance.c',
+  'hk_nir_single_instance.h',
   'hk_g16_host_use.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
@@ -1632,6 +1634,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_clear_image_device_test = executable('hk_clear_image_device_test',
+    [files('tests/test-hk-clear-image-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,--wrap=hk_dispatch_precomp'])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_marker_batch_device_test = executable('hk_marker_batch_device_test',
     [files('tests/test-hk-marker-batch-device.c'), libagx[1],
       libagx_shaders[0]],
@@ -2246,6 +2260,14 @@ if with_tests
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_fs_mono_prelink', executable('hk_fs_mono_prelink_test',
     files('tests/test-hk-fs-mono-prelink.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_single_instance_flat', executable('hk_single_instance_flat_test',
+    files('tests/test-hk-single-instance-flat.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -3083,6 +3105,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_single_instance_flat = executable(
+    'brl-vulkan-single-instance-flat',
+    files('tests/brl_vulkan_single_instance_flat.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_inline_blend_mrt_effects = executable(
     'brl-vulkan-inline-blend-mrt-effects',
     files('tests/brl_vulkan_inline_blend_mrt_effects.c'),
@@ -3761,6 +3792,15 @@ if with_tests
   g17p_vulkan_clear_pass_load = executable(
     'g17p-vulkan-clear-pass-load',
     files('tests/agx3b_vulkan_clear_pass_load.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_clear_then_sample = executable(
+    'hk-vulkan-clear-then-sample',
+    files('tests/hk_vulkan_clear_then_sample.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -4496,6 +4536,14 @@ if with_tests
     timeout : 30, suite : ['asahi'])
   test('hk_draw_ppp_dedup', executable('hk_draw_ppp_dedup_test',
     files('tests/test-hk-draw-ppp-dedup.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_draw_cpu_wave2', executable('hk_draw_cpu_wave2_test',
+    files('tests/test-hk-draw-cpu-wave2.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
