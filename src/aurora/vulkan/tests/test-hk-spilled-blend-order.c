@@ -90,7 +90,7 @@ struct draw {
    uint8_t written; /* attachments the fragment shader writes */
    uint8_t masked;  /* attachments with an empty write mask */
    bool blend, write_z;
-   bool write_s, sample_shading, partial_mask;
+   bool write_s, sample_shading, alpha_to_coverage, partial_mask;
 };
 
 static const struct draw draws[] = {
@@ -112,9 +112,13 @@ static const struct draw draws[] = {
    {"opaque of targets 0 and 1", 1, 0x03, 0x00, false, false},
    {"opaque of targets 0..3", 1, 0x0f, 0x00, false, false},
    {"blend of targets 0..3", 1, 0x0f, 0x00, true, false},
-   {"blend of target 1, RGB mask", 1, 0x02, 0x00, true, false, false, false, true},
-   {"opaque of targets 0 and 1, RGB mask", 1, 0x03, 0x00, false, false, false, false, true},
-   {"blend of targets 0 and 1, RGB mask", 1, 0x03, 0x00, true, false, false, false, true},
+   {"blend of target 1, RGB mask", 1, 0x02, 0x00, true, false, .partial_mask = true},
+   {"opaque of targets 0 and 1, RGB mask", 1, 0x03, 0x00, false, false, .partial_mask = true},
+   {"blend of targets 0 and 1, RGB mask", 1, 0x03, 0x00, true, false, .partial_mask = true},
+   {"opaque targets 0 and 1 with alpha-to-coverage", 1, 0x03, 0x00, false, false, .alpha_to_coverage = true},
+   {"blend targets 0 and 1 with alpha-to-coverage", 1, 0x03, 0x00, true, false, .alpha_to_coverage = true},
+   {"opaque targets 0 and 1 with alpha-to-coverage and depth", 1, 0x03, 0x00, false, true, .alpha_to_coverage = true},
+   {"blend targets 0 and 1 with alpha-to-coverage and depth", 1, 0x03, 0x00, true, true, .alpha_to_coverage = true},
    {"blend of target 7", 1, 0x80, 0x00, true, false},
    {"blend of target 7 with depth", 1, 0x80, 0x00, true, true},
    {"blend of targets 1 and 7", 1, 0x82, 0x00, true, false},
@@ -199,6 +203,7 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    key.link.write_z = d->write_z;
    key.link.write_s = d->write_s;
    key.link.sample_shading = d->sample_shading;
+   key.blend.alpha_to_coverage = d->alpha_to_coverage;
    key.g18_native_mixed =
       agx_chip_native_mixed_epilog(chip) &&
       (agx_g18g_native_mixed_layered_mask(tib) != 0 ||
