@@ -30787,6 +30787,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     *    the dominance LCA of uses (same or enclosing loop for ALU/constants;
     *    exact same innermost loop for textures) across hot (>= 96-half) blocks
     *    on spilling or non-max-occupancy (> 104 halves) shaders.
+    *    Spilling shaders also sink reorderable buffer loads. Others do not, as
+    *    a later load can cost more time than its registers save.
     * 2) agx_nir_opt_hoist_fanin_alu: pure fan-in ALU hoisting on spilling or
     *    high-GPR (>= 152 halves) shaders.
     * 3) agx_nir_opt_sink_past_loops_ex(..., aggressive=true): recursive
@@ -30866,8 +30868,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (changed)
                nir_opt_dce(cand_nir);
          } else if (pi == 1) {
-            changed =
-               agx_nir_opt_sink_to_lca_for_encoding(cand_nir, key->dev.encoding);
+            changed = agx_nir_opt_sink_to_lca_ex(cand_nir, key->dev.encoding,
+                                                 is_spilling);
          } else if (pi == 2) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
