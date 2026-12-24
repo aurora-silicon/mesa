@@ -156,7 +156,7 @@ finish_sparse_table(struct hk_gen1_sparse_table *t)
    util_dynarray_fini(&t->pages);
 }
 
-static void
+static VkCommandBuffer
 seed_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint32_t *stream,
          size_t stream_words, uint8_t *upload_buf, size_t upload_bytes)
 {
@@ -176,18 +176,23 @@ seed_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint32_t *stream,
    cs->current = stream;
    cs->end = stream + stream_words;
    cmd->current_cs.cs = cs;
+   return hk_cmd_buffer_to_handle(cmd);
 }
+
+static struct hk_buffer as_buffers[16];
+static unsigned as_buffer_count;
 
 static VkAccelerationStructureKHR
 create_as(uint64_t addr, uint64_t offset, uint64_t size)
 {
-   static struct hk_buffer buffer;
-   memset(&buffer, 0, sizeof(buffer));
-   buffer.vk.device_address = addr;
-   vk_object_base_init(&dev.vk, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
+   assert(as_buffer_count < ARRAY_SIZE(as_buffers));
+   struct hk_buffer *buffer = &as_buffers[as_buffer_count++];
+   memset(buffer, 0, sizeof(*buffer));
+   buffer->vk.device_address = addr;
+   vk_object_base_init(&dev.vk, &buffer->vk.base, VK_OBJECT_TYPE_BUFFER);
    const VkAccelerationStructureCreateInfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-      .buffer = hk_buffer_to_handle(&buffer),
+      .buffer = hk_buffer_to_handle(buffer),
       .offset = offset,
       .size = size,
       .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
@@ -195,7 +200,6 @@ create_as(uint64_t addr, uint64_t offset, uint64_t size)
    VkAccelerationStructureKHR out = VK_NULL_HANDLE;
    assert(hk_CreateAccelerationStructureKHR(hk_device_to_handle(&dev), &info,
                                             NULL, &out) == VK_SUCCESS);
-   vk_object_base_finish(&buffer.vk.base);
    return out;
 }
 
@@ -239,15 +243,14 @@ test_gen1_as_barriers(void)
    const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       dev.dev.chip = chips[c];
-      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
 
       /* 1. Empty-AS batch uses AGX_BARRIER_OVERLAP under xfer_global_store +
        *    as_build_recording, clears overlap_precomp_end before the trailing
        *    barrier, and respects FULLCDMBARRIER. */
       for (unsigned full = 0; full < 2; ++full) {
          dev.perftest = full ? HK_PERF_FULLCDMBARRIER : 0;
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          VkAccelerationStructureBuildGeometryInfoKHR infos[3];
          VkAccelerationStructureBuildRangeInfoKHR ranges[3];
          const VkAccelerationStructureBuildRangeInfoKHR *range_ptrs[3];
@@ -296,8 +299,8 @@ test_gen1_as_barriers(void)
                : AGX_BARRIER_NONE;
 
          /* Serialize with non-zero slot bias: serialize -> rebase -> restore. */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyAccelerationStructureToMemoryInfoKHR ser_biased = {
             .sType =
@@ -320,8 +323,8 @@ test_gen1_as_barriers(void)
          vk_object_base_finish(&cmd->vk.base);
 
          /* Serialize with zero slot bias: single launch keeps AGX_BARRIER_ALL. */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyAccelerationStructureToMemoryInfoKHR ser_aligned = {
             .sType =
@@ -341,8 +344,8 @@ test_gen1_as_barriers(void)
 
          /* Deserialize with non-zero slot bias:
           * deserialize -> refs -> rebase -> restore_records. */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyMemoryToAccelerationStructureInfoKHR deser_biased = {
             .sType =
@@ -368,8 +371,8 @@ test_gen1_as_barriers(void)
 
          /* Deserialize with zero slot bias:
           * deserialize (chain) -> refs (final AGX_BARRIER_ALL). */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyMemoryToAccelerationStructureInfoKHR deser_aligned = {
             .sType =
@@ -456,7 +459,6 @@ test_m5_and_g18_as_barriers(void)
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       dev.dev.chip = chips[c].chip;
-      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
 
       for (unsigned mode = 0; mode < 3; ++mode) {
          dev.may_alias_memory = (mode == 1);
@@ -466,8 +468,8 @@ test_m5_and_g18_as_barriers(void)
                                                   : AGX_BARRIER_ALL;
 
          /* Copy: indirect setup -> indirect copy (marks as_build_recording). */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyAccelerationStructureInfoKHR copy_info = {
             .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
@@ -492,8 +494,8 @@ test_m5_and_g18_as_barriers(void)
 
          /* Serialize: indirect setup -> indirect serialize (buffer write, not
           * an AS-build target). */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyAccelerationStructureToMemoryInfoKHR ser_info = {
             .sType =
@@ -518,8 +520,8 @@ test_m5_and_g18_as_barriers(void)
          vk_object_base_finish(&cmd->vk.base);
 
          /* Deserialize: indirect setup -> deserialize -> relink. */
-         seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream), upload_buf,
-                  sizeof(upload_buf));
+         const VkCommandBuffer cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
+                                             upload_buf, sizeof(upload_buf));
          launch_count = 0;
          const VkCopyMemoryToAccelerationStructureInfoKHR deser_info = {
             .sType =
@@ -583,6 +585,8 @@ main(void)
    test_gen1_as_barriers();
    test_m5_and_g18_as_barriers();
 
+   for (unsigned i = 0; i < as_buffer_count; ++i)
+      vk_object_base_finish(&as_buffers[i].vk.base);
    vk_object_base_finish(&dev.vk.base);
    vk_object_base_finish(&pdev.vk.base);
    vk_object_base_finish(&instance.base);

@@ -359,7 +359,8 @@ test_trace_rays_indirect_setup_barriers(enum agx_chip chip)
    const unsigned setup_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
    const unsigned indirect_words =
       (AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE + 12u + AGX3_CDM_BARRIER_SIZE) / 4;
-   const uint32_t weak = 0x60000160, strong_memory = 0x6000157c;
+   const uint32_t weak = 0x60000160, weak_memory = 0x60000170,
+                  strong_memory = 0x6000157c;
    const bool single_die = chip != AGX_CHIP_G17D;
 
    uint32_t *start = f.cs.current;
@@ -367,7 +368,8 @@ test_trace_rays_indirect_setup_barriers(enum agx_chip chip)
    assert(!vk_command_buffer_has_error(&cmd->vk));
    assert(f.cs.current == start + setup_words + indirect_words);
    assert(start[setup_words - 1] == (single_die ? weak : strong_memory));
-   assert(((const uint32_t *)f.cs.current)[-1] == weak);
+   assert(((const uint32_t *)f.cs.current)[-1] ==
+          (single_die ? weak : weak_memory));
    assert(f.cs.anatomy_m5_strong_tails == (single_die ? 0u : 1u));
    assert(!cmd->state.cs.cdm_stream_has_images);
 
