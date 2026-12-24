@@ -13460,6 +13460,60 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
                   att->clear_colour, &range, false /* partially clear 3D */);
 }
 
+/* Whether hk_clear_image() of this level writes compression metadata that later
+ * texture reads may miss (agx_chip_raw_metadata_writes_stale()): they decode
+ * the cleared pixels with the metadata of what the image held before. A clear
+ * that a render makes has no such problem. */
+static bool
+hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
+                                     const struct hk_image *image,
+                                     VkImageAspectFlags aspects, uint32_t level)
+{
+   if (!agx_chip_raw_metadata_writes_stale(dev->dev.chip))
+      return false;
+
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const bool cleared =
+         image->plane_count == 1 || !(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            ? p == 0
+            : p == 1 || (aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+      if (cleared &&
+          ail_is_level_logically_compressed(&image->planes[p].layout, level))
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_attachment_clear_leaves_stale_metadata(const struct hk_device *dev,
+                                          const struct hk_attachment *att,
+                                          VkImageAspectFlags aspect)
+{
+   if (!att->clear || !att->iview)
+      return false;
+
+   const struct hk_image_view *view = att->iview;
+   return hk_image_clear_leaves_stale_metadata(
+      dev, container_of(view->vk.image, struct hk_image, vk), aspect,
+      view->vk.base_mip_level);
+}
+
+/* The same for the clears of a render pass, done as images. */
+static bool
+hk_render_clears_leave_stale_metadata(const struct hk_device *dev,
+                                      const struct hk_rendering_state *render)
+{
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      if (hk_attachment_clear_leaves_stale_metadata(dev, &render->color_att[i],
+                                                    VK_IMAGE_ASPECT_COLOR_BIT))
+         return true;
+   }
+   return hk_attachment_clear_leaves_stale_metadata(
+             dev, &render->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT) ||
+          hk_attachment_clear_leaves_stale_metadata(
+             dev, &render->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT);
+}
+
 static bool
 hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
                         VkImageAspectFlags aspects, VkFormat format,
@@ -13855,11 +13909,28 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * hk_take_deferred_clears() drops it; if a later pass with different
     * attachments flushes it, the clear stays on VDM instead of a compute fill
     * between two renders (VDM->CDM->VDM); any other flush (for example
-    * vkEndCommandBuffer()) drops it and fills the image as before. */
+    * vkEndCommandBuffer()) drops it and fills the image as before, unless a
+    * fill can't stand in for the render. */
    const bool keep_vdm =
       native_eot && cs->cr.process_empty_tiles && cs->g17p_pass_ends;
-   if (hk_try_defer_empty_render_clears(cmd, cs, keep_vdm)) {
+   const bool only_render_clears =
+      hk_render_clears_leave_stale_metadata(dev, render);
+   if ((keep_vdm || !only_render_clears) &&
+       hk_try_defer_empty_render_clears(cmd, cs, keep_vdm)) {
       if (keep_vdm) {
+         hk_init_empty_vdm_render_state(cs);
+         return false;
+      }
+      hk_drop_empty_vdm(cmd, cs, cmd->current_cs.pre_gfx);
+      return true;
+   }
+
+   /* If the pass goes on in another stream, that one also loads the clears
+    * that the pass doesn't store. If it ends here, those need no clear. */
+   if (only_render_clears) {
+      if (!cs->g17p_pass_ends && render->unstored_clears)
+         cs->cr.process_empty_tiles = true;
+      if (cs->cr.process_empty_tiles) {
          hk_init_empty_vdm_render_state(cs);
          return false;
       }
@@ -14387,10 +14458,28 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
    cmd->state.deferred_clear_hold = true;
 }
 
+/* Whether a fill of any clear that this kept render makes would leave stale
+ * metadata. The render then has to stay, for all of its clears. */
+static bool
+hk_deferred_clear_vdm_must_stay(const struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *vdm_cs)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->vdm_cs == vdm_cs &&
+          hk_image_clear_leaves_stale_metadata(dev, e->image, e->aspects,
+                                               e->base_mip_level))
+         return true;
+   }
+   return false;
+}
+
 /* Unless a render pass follows, turn the kept clear-only VDM renders back
  * into deferred fills: a clear-only command buffer, or a clear that compute,
  * a transfer or a barrier flushes, is cheaper as a compute fill than as a
- * render of its own. Every entry of a dropped render is filled. */
+ * render of its own. Every entry of a dropped render is filled. A render that
+ * no fill can stand in for stays where it was recorded. */
 static void
 hk_unkeep_deferred_clear_vdms(struct hk_cmd_buffer *cmd)
 {
@@ -14398,7 +14487,7 @@ hk_unkeep_deferred_clear_vdms(struct hk_cmd_buffer *cmd)
    unsigned vdm_count = 0;
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-      if (!e->vdm_cs)
+      if (!e->vdm_cs || hk_deferred_clear_vdm_must_stay(cmd, e->vdm_cs))
          continue;
       bool seen = false;
       for (unsigned k = 0; k < vdm_count; ++k)
