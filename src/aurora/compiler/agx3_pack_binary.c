@@ -12093,7 +12093,10 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    else if (!g18 && !ctx->key->secondary &&
             !ctx->key->fs.ignore_tib_dependencies &&
             (ctx->key->no_stop ||
-             !(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND)))
+             (!(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND) &&
+              !(ctx->key->g17p_emrt &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                ctx->key->fs.nr_samples > 1))))
       declined = __LINE__;
    else if (!multi_block && list_length(&ctx->blocks) != 1 && !tail)
       declined = __LINE__;
