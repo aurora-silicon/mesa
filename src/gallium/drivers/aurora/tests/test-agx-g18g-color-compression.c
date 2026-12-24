@@ -52,10 +52,7 @@ main(void)
    CHECK(fd >= 0);
 
    static const driOptionDescription descriptions[] = {
-      DRI_CONF_SECTION_DEBUG
-         DRI_CONF_DISABLE_THROTTLING(false)
-         DRI_CONF_MESA_NO_ERROR(false)
-      DRI_CONF_SECTION_END
+#include "driinfo_asahi.h"
    };
    driOptionCache info, options;
    driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
