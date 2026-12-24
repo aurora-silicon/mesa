@@ -996,6 +996,13 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
       if (!format_ok)
          return false;
 
+      /* On G18G, agx_g18_layered_d16_native() admits layered D16 renders only
+       * when the depth layout is uncompressed, so keep multi-layer Z16_UNORM
+       * plain. */
+      if (agx3d && templ->format == PIPE_FORMAT_Z16_UNORM &&
+          templ->array_size > 1)
+         return false;
+
       if (templ->target == PIPE_TEXTURE_2D)
          return templ->array_size <= 1;
       if (templ->target == PIPE_TEXTURE_2D_ARRAY)

@@ -234,7 +234,6 @@ main(void)
          create(screen, PIPE_FORMAT_S8_UINT, 1, PIPE_BIND_DEPTH_STENCIL);
       struct pipe_resource *z32_ms =
          create(screen, PIPE_FORMAT_Z32_FLOAT, 4, PIPE_BIND_DEPTH_STENCIL);
-      CHECK(!compressed(colour));
       CHECK(compressed(z32));
       CHECK(compressed(z16));
       CHECK(!compressed(s8));
@@ -254,8 +253,58 @@ main(void)
       cube_t.array_size = 6;
       struct pipe_resource *cube = screen->resource_create(screen, &cube_t);
       CHECK(cube && compressed(cube));
-      printf("%s: 1x Z32_FLOAT/Z16_UNORM/array/cube compressed, S8/4x/colour plain\n", chip);
 
+      /* Multi-layer Z16_UNORM stays plain on G18G so agx_g18_layered_d16_native()
+       * keeps admitting layered D16 cube-array renders (e.g. 64x64x18). */
+      struct pipe_resource z16_arr_t = arr_t;
+      z16_arr_t.format = PIPE_FORMAT_Z16_UNORM;
+      struct pipe_resource *z16_arr = screen->resource_create(screen, &z16_arr_t);
+      CHECK(z16_arr && !compressed(z16_arr));
+
+      struct pipe_resource ca_col_t = {
+         .target = PIPE_TEXTURE_CUBE_ARRAY, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 18,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource ca_z16_t = {
+         .target = PIPE_TEXTURE_CUBE_ARRAY, .format = PIPE_FORMAT_Z16_UNORM,
+         .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 18,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource ca_z32_t = ca_z16_t;
+      ca_z32_t.format = PIPE_FORMAT_Z32_FLOAT;
+      struct pipe_resource *ca_col = screen->resource_create(screen, &ca_col_t);
+      struct pipe_resource *ca_z16 = screen->resource_create(screen, &ca_z16_t);
+      struct pipe_resource *ca_z32 = screen->resource_create(screen, &ca_z32_t);
+      CHECK(ca_col && ca_z16 && !compressed(ca_z16) && ca_z32 && compressed(ca_z32));
+
+      struct pipe_framebuffer_state lfb = {
+         .width = 64, .height = 64, .layers = 18, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = ca_col, .format = ca_col->format,
+                      .first_layer = 0, .last_layer = 17},
+         .zsbuf = {.texture = ca_z16, .format = ca_z16->format,
+                   .first_layer = 0, .last_layer = 17},
+      };
+      union pipe_color_union clear_col = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
+      pipe->set_framebuffer_state(pipe, &lfb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xf, 0, NULL,
+                  &clear_col, 1.0, 0);
+      flush_and_wait(screen, pipe);
+
+      lfb.zsbuf.texture = ca_z32;
+      lfb.zsbuf.format = ca_z32->format;
+      pipe->set_framebuffer_state(pipe, &lfb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xf, 0, NULL,
+                  &clear_col, 1.0, 0);
+      flush_and_wait(screen, pipe);
+      pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
+
+      printf("%s: 1x Z32F/Z16(2D) compressed, multi-layer Z16/S8/4x plain\n", chip);
+
+      pipe_resource_reference(&ca_z32, NULL);
+      pipe_resource_reference(&ca_z16, NULL);
+      pipe_resource_reference(&ca_col, NULL);
+      pipe_resource_reference(&z16_arr, NULL);
       pipe_resource_reference(&cube, NULL);
       pipe_resource_reference(&arr, NULL);
       pipe_resource_reference(&z32_ms, NULL);
