@@ -224,6 +224,7 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
    unsigned sweep_touches = 0;
    bool saw_mask_1792 = false;
    bool saw_inst_2432 = false;
+   bool saw_leaf_1024 = false;
    bool saw_control = false;
    bool saw_candidate_offset = false;
    const bool expect_level1_dist =
@@ -264,6 +265,10 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
                   sweep_touches++;
                if (base == 2432)
                   saw_inst_2432 = true;
+               if (base == 1024) {
+                  CHECK(intr->def.num_components == 2);
+                  saw_leaf_1024 = true;
+               }
                if (base == 8320 || base == 8960 || base == 9152)
                   saw_candidate_offset = true;
             }
@@ -277,7 +282,8 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
    CHECK(saw_control);
    CHECK(!saw_candidate_offset);
    CHECK(sweep_touches == 12);
-   CHECK(saw_inst_2432 == (load_instance_and_uv || load_positions));
+   CHECK(saw_inst_2432 == load_instance_and_uv);
+   CHECK(saw_leaf_1024 == load_positions);
 
    /* After SSA + constant folding, only flag16 queries (TerminateOnFirstHit
     * without NoOpaque or dual opacity cull) select the level-1 (+0x20000)
