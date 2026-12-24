@@ -156,6 +156,7 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
       static_assert(sizeof(cmd->state.gfx.shaders) == sizeof(save->shaders));
       memcpy(save->shaders, cmd->state.gfx.shaders, sizeof(save->shaders));
+      save->single_instance_vs = cmd->state.gfx.single_instance_vs;
       save->folded_gs = cmd->state.gfx.folded_gs;
       cmd->state.gfx.folded_gs = false;
 
@@ -354,6 +355,8 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
          cmd->state.gfx.folded_gs = save->folded_gs;
          cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
       }
+      /* A draw in the middle of being recorded goes on with its program. */
+      hk_set_single_instance_vs(&cmd->state.gfx, save->single_instance_vs);
 
       hk_cmd_bind_vertex_buffer(cmd, 0, save->vb0);
 

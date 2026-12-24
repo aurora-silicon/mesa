@@ -102,6 +102,8 @@ hk_files = files(
   'hk_nir_fold_passthrough_gs.h',
   'hk_nir_vertex_preamble.c',
   'hk_nir_vertex_preamble.h',
+  'hk_nir_vs_single_instance.c',
+  'hk_nir_vs_single_instance.h',
   'hk_nir_root_size.c',
   'hk_nir_opt_ordered_tile_reduction.c',
   'hk_nir_tile_2d_stencil.c',
@@ -2137,6 +2139,14 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_single_instance_vs', executable('hk_single_instance_vs_test',
+    files('tests/test-hk-single-instance-vs.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_shared_atomic64_root', executable('hk_shared_atomic64_root_test',
     files('tests/test-hk-shared-atomic64-root.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2988,6 +2998,15 @@ if with_tests
   brl_vulkan_inline_blend_async = executable(
     'brl-vulkan-inline-blend-async',
     files('tests/brl_vulkan_inline_blend_async.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_single_instance_vs = executable(
+    'brl-vulkan-single-instance-vs',
+    files('tests/brl_vulkan_single_instance_vs.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
     c_args : [c_msvc_compat_args],

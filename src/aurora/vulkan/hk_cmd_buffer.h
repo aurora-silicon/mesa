@@ -2030,6 +2030,10 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;
+   /* The vertex shader has another program for draws of one instance, and
+    * whether that is the one here (hk_agx3_fast_vs_draws()). */
+   bool vs_by_instances;
+   bool single_instance_vs;
    bool dynbuf_bypass_ready;
    bool vb_has_base_source;
    bool vb_has_clamp_source;
@@ -2253,6 +2257,11 @@ struct hk_graphics_state {
     * the fragment main's first_fan_variant (hk_bound_fs()). Set before the
     * shaders are flushed, from the topology that later sets provoking. */
    bool first_fan;
+
+   /* The draw being recorded is a direct one of one instance: bind the vertex
+    * shader's single_instance_variant, if any (hk_bound_hw_vs()). Stays as the
+    * last draw left it. Set with hk_set_single_instance_vs(). */
+   bool single_instance_vs;
 
    struct {
       enum agx_visibility_mode mode;
@@ -7157,12 +7166,29 @@ hk_bound_hw_vs(struct hk_graphics_state *gfx)
     * native mesh variant is the hardware vertex program. */
    if (mesh)
       return &mesh->variants[HK_MESH_VARIANT_MAIN];
-   else if (gs)
+   if (gs)
       return &gs->variants[HK_GS_VARIANT_RAST];
-   else if (tes)
+   if (tes)
       return &tes->variants[HK_VS_VARIANT_HW];
-   else
-      return &vs->variants[HK_VS_VARIANT_HW];
+
+   struct hk_shader *hw = &vs->variants[HK_VS_VARIANT_HW];
+   if (gfx->single_instance_vs && vs && hw->single_instance_variant)
+      return hw->single_instance_variant;
+   return hw;
+}
+
+/* Choose the vertex program for the number of instances of the coming draw.
+ * Every draw has to, before anything looks at its shaders. */
+static inline void
+hk_set_single_instance_vs(struct hk_graphics_state *gfx, bool single)
+{
+   if (likely(gfx->single_instance_vs == single))
+      return;
+
+   gfx->single_instance_vs = single;
+   const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+   if (vs && vs->variants[HK_VS_VARIANT_HW].single_instance_variant)
+      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_VERTEX);
 }
 
 static inline struct hk_shader *
@@ -7176,7 +7202,8 @@ hk_bound_sw_vs(struct hk_graphics_state *gfx)
    if (!vs)
       return hw_vs;
 
-   if (hw_vs == &vs->variants[HK_VS_VARIANT_HW])
+   if (hw_vs == &vs->variants[HK_VS_VARIANT_HW] ||
+       hw_vs == vs->variants[HK_VS_VARIANT_HW].single_instance_variant)
       return hw_vs;
    else
       return hk_api_shader_sw_vs(vs);
@@ -10052,6 +10079,7 @@ struct hk_meta_save {
    struct vk_dynamic_graphics_state dynamic;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
    bool folded_gs;
+   bool single_instance_vs;
    struct hk_addr_range vb0;
    struct hk_descriptor_set *desc0;
    uint32_t desc0_update_seq;

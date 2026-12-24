@@ -21726,11 +21726,13 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
                            MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
               state->rs->provoking_vertex ==
                  VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
-         hk_vs_link_key_build(dev, hw, true, prim, flatshade_first, false,
-                              AGX_INDEX_SIZE_U32, false, vi, vi_strides, NULL,
-                              vi_robustness, &key);
-         hk_uvs_fs_masks(hw, fs, &key.uvs_flat, &key.uvs_linear);
-         hk_prelink_fast_linked(dev, hw, &key);
+         for (struct hk_shader *s = hw; s; s = s->single_instance_variant) {
+            hk_vs_link_key_build(dev, s, true, prim, flatshade_first, false,
+                                 AGX_INDEX_SIZE_U32, false, vi, vi_strides,
+                                 NULL, vi_robustness, &key);
+            hk_uvs_fs_masks(s, fs, &key.uvs_flat, &key.uvs_linear);
+            hk_prelink_fast_linked(dev, s, &key);
+         }
       }
    }
 
@@ -28674,6 +28676,10 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->dynbuf_range_count = 0;
 
    fast->hw_vs = hw_vs;
+   fast->vs_by_instances =
+      hw_vs->single_instance_variant ||
+      hw_vs != &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW];
+   fast->single_instance_vs = gfx->single_instance_vs;
    fast->linked_vs = linked_vs;
    fast->fs = fs_src;
    fast->linked_fs = linked_fs;
@@ -30204,6 +30210,15 @@ hk_agx3_fast_direct_draw_indexed_record(
                                   fast->restart_index);
 }
 
+/* Whether the cached vertex program is the one for this many instances. */
+static ALWAYS_INLINE bool
+hk_agx3_fast_vs_draws(const struct hk_agx3_direct_draw_fast *fast,
+                      uint32_t instance_count)
+{
+   return !fast->vs_by_instances ||
+          fast->single_instance_vs == (instance_count == 1);
+}
+
 static ALWAYS_INLINE bool
 hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
                              uint32_t instanceCount, uint32_t firstVertex,
@@ -30213,6 +30228,9 @@ hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
       return true;
 
    struct hk_agx3_direct_draw_fast *fast = &cmd->state.gfx.direct_draw_fast;
+   if (unlikely(!hk_agx3_fast_vs_draws(fast, instanceCount)))
+      return false;
+
    uint8_t *out;
    if (!hk_agx3_fast_direct_draw_begin(cmd, false, firstVertex, firstInstance,
                                        HK_AGX3_FAST_DRAW_MAX_B, &out))
@@ -30242,6 +30260,7 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
    const enum agx_index_size new_index_size = gfx->index.size;
    if (unlikely(!fast->valid || !fast->indexed ||
+                !hk_agx3_fast_vs_draws(fast, instanceCount) ||
                 new_index_size > AGX_INDEX_SIZE_U32))
       return false;
 
@@ -30495,6 +30514,10 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    /* This draw consumes the dirty state the cached direct draw relies on
     * seeing; it re-arms at the end if it is a plain direct draw. */
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
+
+   /* Whatever a direct draw is lowered to below, it keeps its instances. */
+   hk_set_single_instance_vs(
+      &cmd->state.gfx, !agx_is_indirect(draw_.b) && draw_.b.count[1] == 1);
 
    /* G17P: before anything is recorded for the draw, order a transfer the
     * application did not order before graphics work if the draw may access
@@ -34301,6 +34324,8 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+   /* The GPU knows how many instances there are, not the driver. */
+   hk_set_single_instance_vs(&cmd->state.gfx, false);
 
    /* From the Vulkan 1.3.238 spec:
     *
@@ -34498,6 +34523,8 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+   /* The GPU knows how many instances there are, not the driver. */
+   hk_set_single_instance_vs(&cmd->state.gfx, false);
 
    /* From the Vulkan 1.3.238 spec:
     *
@@ -35371,6 +35398,8 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+   /* The GPU knows how many instances there are, not the driver. */
+   hk_set_single_instance_vs(&cmd->state.gfx, false);
 
    perf_debug(cmd, "Draw indirect count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect count draw");
