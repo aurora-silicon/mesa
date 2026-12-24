@@ -925,6 +925,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * which would otherwise unroll them into up to 10 copies of each FP64 op. */
    NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
 
+   /* Preserve the source evaluation order of gl_Position before
+    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp():
+    * use-count-gated reassociations would otherwise evaluate the same
+    * position expression differently between a depth/G-buffer VS and a
+    * forward VS that also exports intermediates as varyings.  Must run
+    * after agx_nir_opt_matrix_chain(), which requires fast-math flags. */
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_chip_agx3_path(pre_chip))
+      NIR_PASS(_, nir, agx_nir_preserve_position_order);
+
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
@@ -19140,7 +19150,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          NIR_PASS(_, nir, agx_nir_specialize_sample_count, native_samples);
 
       /* Borealis offers programmable locations only for multisampling. */
-      if (agx_chip_g17_m5(dev->dev.chip) && native_samples == 1)
+      if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
       if (!shader->info.fs.m5_inline_sample_shading)
@@ -20968,6 +20978,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, dev->dev.chip);
    if (lr_samples)
       NIR_PASS(_, nir, agx_nir_specialize_sample_count, lr_samples);
+
+   if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
+      NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
