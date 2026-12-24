@@ -13464,7 +13464,7 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
  * texture reads may miss (agx_chip_raw_metadata_writes_stale()): they decode
  * the cleared pixels with the metadata of what the image held before. A clear
  * that a render makes has no such problem. */
-static bool
+bool
 hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
                                      const struct hk_image *image,
                                      VkImageAspectFlags aspects, uint32_t level)
@@ -14170,14 +14170,68 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    return true;
 }
 
+/* The last deferred clear is one that no fill can stand in for: record its
+ * render now, where the application cleared the image, and keep it like the
+ * render of a clear-only pass. A pass that takes the clear drops it. */
+static void
+hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
+                                struct hk_image *image,
+                                VkImageAspectFlags aspects,
+                                const VkClearValue *value,
+                                const VkImageSubresourceRange *range)
+{
+   const uint32_t seq = cmd->sync.next_seq;
+
+   /* The render only writes this image: neither the other deferred clears nor
+    * a depth store that is still pending have to be settled for it. */
+   const struct hk_pending_z_store pending_z = cmd->state.pending_z_store;
+   assert(!cmd->state.deferred_clear_flushing);
+   cmd->state.deferred_clear_flushing = true;
+
+   uint64_t lo, hi;
+   hk_image_va_range(image, &lo, &hi);
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
+                                hk_image_att_bloom_cmd(cmd, &image->vk));
+   hk_clear_image_with_render(cmd, image, value, range);
+   hk_sync_xfer_end(cmd);
+
+   cmd->state.deferred_clear_flushing = false;
+   cmd->state.pending_z_store = pending_z;
+
+   struct hk_cs *cs = cmd->sync.last_any[HK_SYNC_VDM];
+   if (vk_command_buffer_has_error(&cmd->vk) || !cs || cs->sync.seq <= seq)
+      cs = NULL;
+
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->image != image || e->aspects != aspects ||
+          e->base_mip_level != range->baseMipLevel ||
+          e->base_array_layer != range->baseArrayLayer)
+         continue;
+
+      e->vdm_cs = cs;
+      if (!cs) {
+         memmove(e, e + 1,
+                 (--cmd->state.deferred_clear_count - i) * sizeof(*e));
+      }
+      return;
+   }
+   UNREACHABLE("the clear was just deferred");
+}
+
 bool
 hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                VkImageAspectFlags aspects, const VkClearValue *value,
                uint32_t range_count, const VkImageSubresourceRange *ranges)
 {
-   return hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED,
-                                  value, range_count, ranges, false, false,
-                                  NULL, NULL);
+   if (!hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED, value,
+                                range_count, ranges, false, false, NULL, NULL))
+      return false;
+
+   if (hk_image_clear_leaves_stale_metadata(hk_cmd_buffer_device(cmd), image,
+                                            aspects, ranges[0].baseMipLevel))
+      hk_deferred_clear_record_render(cmd, image, aspects, value, &ranges[0]);
+   return true;
 }
 
 static bool
@@ -14585,6 +14639,8 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
                hk_format_to_pipe_format(e->image->vk.format)),
             e->aspects, e->image->planes[0].layout.compressed, e->from_gfx);
       }
+      assert(!hk_image_clear_leaves_stale_metadata(dev, e->image, e->aspects,
+                                                   e->base_mip_level));
       const VkImageSubresourceRange range = {
          .aspectMask = e->aspects,
          .baseMipLevel = e->base_mip_level,
@@ -14775,7 +14831,9 @@ hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-      if (!e->vdm_cs || e->non_att_visible ||
+      /* Only clears of render passes add up over the passes after them. One
+       * that vkCmdClear*Image() made is for the pass that comes next. */
+      if (!e->vdm_cs || !e->from_gfx || e->non_att_visible ||
           hk_deferred_clear_overlaps_rendering(e, info))
          flush[i] = true;
    }
