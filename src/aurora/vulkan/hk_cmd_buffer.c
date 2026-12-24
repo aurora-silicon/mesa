@@ -7559,32 +7559,95 @@ hk_g17p_ioto_cache_mru_valid(
                AGX3_INLINE_IMM_MAX_PUSH_DWORDS));
 }
 
+/* Digests of the inputs of a published program, to skip history entries that
+ * cannot match. Equal digests do not prove a match. */
+static inline uint32_t
+hk_g17p_ioto_digest_add(uint32_t digest, uint64_t value)
+{
+   const uint64_t mixed = (digest ^ value) * UINT64_C(0x9e3779b97f4a7c15);
+   return (uint32_t)(mixed >> 32);
+}
+
+static inline uint32_t
+hk_g17p_ioto_loader_digest(const struct hk_g17p_gfx_loader *l,
+                           const struct agx3_ioto_uniform_range *ranges,
+                           size_t range_count)
+{
+   uint32_t digest = hk_g17p_ioto_digest_add(0, (uintptr_t)l);
+   for (size_t i = 0; i < range_count; ++i)
+      digest = hk_g17p_ioto_digest_add(digest, ranges[i].address);
+   return digest;
+}
+
+static inline uint32_t
+hk_g17p_ioto_inline_push_digest(const struct hk_g17p_inline_push_loader *il,
+                                const uint32_t *values,
+                                const uint32_t draw_params[2])
+{
+   uint32_t digest = hk_g17p_ioto_digest_add(0, (uintptr_t)il);
+   for (unsigned i = 0; i < il->push_count; ++i)
+      digest = hk_g17p_ioto_digest_add(digest, values[i]);
+   if (il->has_draw_params) {
+      digest = hk_g17p_ioto_digest_add(
+         digest, ((uint64_t)draw_params[1] << 32) | draw_params[0]);
+   }
+   return digest;
+}
+
+/* Store the valid MRU entry in slot, over what was there. */
+static inline void
+hk_g17p_ioto_cache_store_mru(struct hk_g17p_graphics_ioto_cache_entry *cached,
+                             unsigned slot)
+{
+   hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[slot]);
+   cached->history_digest[slot] =
+      cached->loader
+         ? hk_g17p_ioto_loader_digest(cached->loader, cached->loader_ranges,
+                                      cached->loader->range_count)
+         : hk_g17p_ioto_inline_push_digest(cached->inline_push_loader,
+                                           cached->inline_push_values,
+                                           cached->inline_draw_params);
+}
+
 static inline void
 hk_g17p_ioto_cache_demote_mru(struct hk_g17p_graphics_ioto_cache_entry *cached)
 {
    if (!hk_g17p_ioto_cache_mru_valid(cached))
       return;
+   if (!cached->history_count) {
+      for (unsigned i = 0; i < HK_G17P_IOTO_HISTORY_SLOTS; ++i)
+         cached->history_order[i] = (uint8_t)i;
+   }
+   /* Take a free slot, else that of the least recently used entry. */
    const unsigned keep =
       MIN2((unsigned)cached->history_count, HK_G17P_IOTO_HISTORY_SLOTS - 1u);
+   const uint8_t slot = cached->history_order[keep];
    for (unsigned i = keep; i > 0; --i)
-      cached->history[i] = cached->history[i - 1];
-   hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+      cached->history_order[i] = cached->history_order[i - 1];
+   cached->history_order[0] = slot;
+   hk_g17p_ioto_cache_store_mru(cached, slot);
    cached->history_count = (uint8_t)(keep + 1u);
 }
 
+/* Make the entry at position pos of history_order[] the MRU one. */
 static inline void
 hk_g17p_ioto_cache_promote_history(
-   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned hit_idx)
+   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned pos)
 {
-   struct hk_g17p_ioto_history_entry hit = cached->history[hit_idx];
+   const uint8_t slot = cached->history_order[pos];
+   const struct hk_g17p_ioto_history_entry hit = cached->history[slot];
    if (hk_g17p_ioto_cache_mru_valid(cached)) {
-      for (unsigned i = hit_idx; i > 0; --i)
-         cached->history[i] = cached->history[i - 1];
-      hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+      /* The two entries swap places. */
+      for (unsigned i = pos; i > 0; --i)
+         cached->history_order[i] = cached->history_order[i - 1];
+      cached->history_order[0] = slot;
+      hk_g17p_ioto_cache_store_mru(cached, slot);
    } else {
-      for (unsigned i = hit_idx; i + 1u < cached->history_count; ++i)
-         cached->history[i] = cached->history[i + 1];
+      /* The slot becomes the first free one. */
+      for (unsigned i = pos; i + 1u < cached->history_count; ++i)
+         cached->history_order[i] = cached->history_order[i + 1];
       cached->history_count--;
+      cached->history_order[cached->history_count] = slot;
    }
    hk_g17p_ioto_cache_restore_mru(cached, &hit);
 }
@@ -7608,8 +7671,14 @@ hk_g17p_ioto_cache_hit_gfx_history(
    const struct agx3_ioto_uniform_range *ranges, size_t range_count)
 {
    const unsigned count = cached->history_count;
+   if (!count)
+      return 0;
+   const uint32_t digest = hk_g17p_ioto_loader_digest(l, ranges, range_count);
    for (unsigned h = 0; h < count; ++h) {
-      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      const unsigned slot = cached->history_order[h];
+      if (likely(cached->history_digest[slot] != digest))
+         continue;
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[slot];
       if (e->loader == l && e->loader_linked == linked && e->loader_program &&
           e->range_count == range_count &&
           hk_g17p_gfx_loader_addrs_equal(e->loader_ranges, ranges,
@@ -7643,8 +7712,14 @@ hk_g17p_inline_push_loader_publish(
          cached->inline_draw_params[1] == draw_params[1])))
       return cached->loader_program;
 
+   const uint32_t digest =
+      cached->history_count
+         ? hk_g17p_ioto_inline_push_digest(il, values, draw_params) : 0;
    for (unsigned h = 0; h < cached->history_count; ++h) {
-      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      const unsigned slot = cached->history_order[h];
+      if (likely(cached->history_digest[slot] != digest))
+         continue;
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[slot];
       if (e->inline_push_loader == il && e->loader_linked == linked &&
           e->loader_program && e->push_count == il->push_count &&
           e->has_draw_params == il->has_draw_params &&

@@ -1819,6 +1819,15 @@ struct hk_g17p_graphics_ioto_cache_entry {
    uint8_t inline_push_count;
    bool inline_has_draw_params;
    uint8_t history_count;
+
+   /* If history_count is not 0, history_order[] has all slots of history[]:
+    * first those in use, from the most to the least recently used one, then
+    * the free ones. history_digest[] is by slot, and hashes what the program
+    * in it was published from. Most draws have a new root and match no slot,
+    * and the digests tell that without a read of the large entries. */
+   uint8_t history_order[HK_G17P_IOTO_HISTORY_SLOTS];
+   uint32_t history_digest[HK_G17P_IOTO_HISTORY_SLOTS];
+
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
