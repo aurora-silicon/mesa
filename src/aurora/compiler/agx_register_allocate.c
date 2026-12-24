@@ -5469,10 +5469,14 @@ static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
 
 /* Minimum register file size (in 16-bit halves) that can satisfy every
  * preloaded/exported operand, wide vector alignment, and spill-swap reserve
- * while respecting at least `floor_regs`. */
+ * while respecting at least `floor_regs`. When `conservative_tex_floor` is
+ * false (used for the AGX3B software atomic64 cap), rely on
+ * agx_spill_min_registers() for exact per-instruction image/texture operand
+ * widths instead of bumping every IMAGE_WRITE past the 24-half Dynamic
+ * Caching safety ceiling. */
 static unsigned
 agx_min_spill_budget(const agx_context *ctx, unsigned floor_regs,
-                     unsigned max_possible_regs)
+                     unsigned max_possible_regs, bool conservative_tex_floor)
 {
    unsigned d = MAX2(floor_regs, agx_spill_min_registers(ctx));
    unsigned max_ncomps = 8;
@@ -5484,10 +5488,10 @@ agx_min_spill_budget(const agx_context *ctx, unsigned floor_regs,
       } else if (I->op == AGX_OPCODE_EXPORT) {
          unsigned size = agx_size_align_16(I->src[0].size);
          d = MAX2(d, I->imm + size);
-      } else if (I->op == AGX_OPCODE_IMAGE_WRITE) {
+      } else if (conservative_tex_floor && I->op == AGX_OPCODE_IMAGE_WRITE) {
          /* vec4 source + vec4 coordinates + bindless handle + reserved */
          d = MAX2(d, 26);
-      } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+      } else if (conservative_tex_floor && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
                  (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                   I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)) {
          /* as above but with big gradient */
@@ -5689,7 +5693,8 @@ agx_ra(agx_context *ctx)
        * regs and for every instruction's own late-kill sources, destinations,
        * and spill-swap reserve.
        */
-      max_possible_regs = agx_min_spill_budget(ctx, 24u, max_possible_regs);
+      max_possible_regs =
+         agx_min_spill_budget(ctx, 24u, max_possible_regs, true);
    } else if (ctx->key->is_helper) {
       /* The helper program is unspillable and has a limited register file */
       max_possible_regs = 32;
@@ -5703,7 +5708,8 @@ agx_ra(agx_context *ctx)
        * older wavefronts spin forever (aurora-silicon/mesa#3185, #3812).
        * Cap software-spinlock atomic64 shaders to 24 half-GPRs (12 32-bit
        * GPRs) so Dynamic Caching never enters drain deadlock. */
-      max_possible_regs = agx_min_spill_budget(ctx, 24u, max_possible_regs);
+      max_possible_regs =
+         agx_min_spill_budget(ctx, 24u, max_possible_regs, false);
       sw_atomic64_cap = true;
    }
 
