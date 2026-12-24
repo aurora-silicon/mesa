@@ -3537,6 +3537,16 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_pass_merge_unaccessed = executable(
+    'hk-vulkan-pass-merge-unaccessed',
+    files('tests/hk_vulkan_pass_merge_unaccessed.c'),
+    hk_vulkan_pass_merge_barrier_layout_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_gpl_dup_zs_input_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],

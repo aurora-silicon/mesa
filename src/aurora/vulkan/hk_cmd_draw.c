@@ -7537,6 +7537,9 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
 
    m->valid = false;
 
+   struct hk_pass_merge_accessed accessed;
+   info = hk_pass_merge_accessed_info(info, &accessed);
+
    /* Nothing was recorded or ordered since the instance ended: its stream is
     * still the latest, untouched, no stream was created, the open compute
     * stream (if any) did not grow, and no dependency, timestamp or pass

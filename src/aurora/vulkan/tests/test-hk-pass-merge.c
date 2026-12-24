@@ -1074,6 +1074,96 @@ main(void)
       CHECK(!lp);
    }
 
+   /* Attachments that an instance leaves alone are unbound for a continuation:
+    * NONE/NONE, no resolve, and nothing chained that asks for work. */
+   {
+      const VkImageView view = (VkImageView)(uintptr_t)0x300;
+      const VkRenderingAttachmentInfo none = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_NONE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      VkRenderingAttachmentInfo load = none;
+      load.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+      CHECK(hk_pass_merge_att_unaccessed(&none));
+      CHECK(!hk_pass_merge_att_unaccessed(NULL));
+
+      VkRenderingAttachmentInfo a = none;
+      a.imageView = VK_NULL_HANDLE;
+      CHECK(!hk_pass_merge_att_unaccessed(&a));
+
+      const VkAttachmentLoadOp loads[] = {
+         VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
+         VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+      for (unsigned i = 0; i < sizeof(loads) / sizeof(loads[0]); ++i) {
+         a = none;
+         a.loadOp = loads[i];
+         CHECK(!hk_pass_merge_att_unaccessed(&a));
+      }
+      const VkAttachmentStoreOp stores[] = {VK_ATTACHMENT_STORE_OP_STORE,
+                                            VK_ATTACHMENT_STORE_OP_DONT_CARE};
+      for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]); ++i) {
+         a = none;
+         a.storeOp = stores[i];
+         CHECK(!hk_pass_merge_att_unaccessed(&a));
+      }
+      a = none;
+      a.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(!hk_pass_merge_att_unaccessed(&a));
+
+      VkAttachmentFeedbackLoopInfoEXT loop = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_TRUE,
+      };
+      a = none;
+      a.pNext = &loop;
+      CHECK(!hk_pass_merge_att_unaccessed(&a));
+      loop.feedbackLoopEnable = VK_FALSE;
+      CHECK(hk_pass_merge_att_unaccessed(&a));
+
+      /* Nothing to unbind: the info itself comes back. */
+      struct hk_pass_merge_accessed out;
+      VkRenderingAttachmentInfo color[3] = {load, load, load};
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+         .layerCount = 1,
+         .colorAttachmentCount = 3,
+         .pColorAttachments = color,
+         .pDepthAttachment = &load,
+         .pStencilAttachment = NULL,
+      };
+      CHECK(hk_pass_merge_accessed_info(&info, &out) == &info);
+
+      /* Only the slots left alone are unbound, in place. */
+      color[1] = none;
+      const VkRenderingInfo *got = hk_pass_merge_accessed_info(&info, &out);
+      CHECK(got == &out.info && got->pColorAttachments == out.color);
+      CHECK(got->colorAttachmentCount == 3 && got->flags == info.flags);
+      CHECK(got->pColorAttachments[0].imageView == view);
+      CHECK(got->pColorAttachments[1].imageView == VK_NULL_HANDLE);
+      CHECK(got->pColorAttachments[2].imageView == view);
+      CHECK(got->pDepthAttachment == &load && !got->pStencilAttachment);
+      CHECK(color[1].imageView == view);
+
+      /* Depth and stencil are separate slots. */
+      color[1] = load;
+      info.pStencilAttachment = &none;
+      got = hk_pass_merge_accessed_info(&info, &out);
+      CHECK(got == &out.info && got->pColorAttachments == color);
+      CHECK(got->pDepthAttachment == &load && !got->pStencilAttachment);
+      info.pDepthAttachment = &none;
+      info.pStencilAttachment = &load;
+      got = hk_pass_merge_accessed_info(&info, &out);
+      CHECK(!got->pDepthAttachment && got->pStencilAttachment == &load);
+
+      info.colorAttachmentCount = HK_PASS_MERGE_MAX_COLOR + 1;
+      CHECK(hk_pass_merge_accessed_info(&info, &out) == &info);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

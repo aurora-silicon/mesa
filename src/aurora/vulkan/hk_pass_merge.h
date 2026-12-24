@@ -788,6 +788,66 @@ hk_pass_merge_att_pnext_is_noop(const void *pNext)
    return true;
 }
 
+/* Whether a render pass instance leaves an attachment alone. LOAD_OP_NONE makes
+ * what its draws see in the attachment undefined, and STORE_OP_NONE makes what
+ * they write to it undefined after the instance. Keeping what is in memory and
+ * dropping every write is therefore always a valid result, which is what an
+ * unbound slot (VK_NULL_HANDLE) does.
+ *
+ * A resolve reads the attachment, and a chained structure (a feedback loop, an
+ * initial layout transition) can ask for work that an unbound slot loses. */
+static inline bool
+hk_pass_merge_att_unaccessed(const VkRenderingAttachmentInfo *att)
+{
+   return att && att->imageView != VK_NULL_HANDLE &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          hk_pass_merge_att_pnext_is_noop(att->pNext);
+}
+
+struct hk_pass_merge_accessed {
+   VkRenderingInfo info;
+   VkRenderingAttachmentInfo color[HK_PASS_MERGE_MAX_COLOR];
+};
+
+/* The rendering info with the attachments that the instance leaves alone
+ * unbound: `info` itself if there are none, or a copy in `out`. An application
+ * can leave a render target bound for draws that don't write it. DXVK gives
+ * such a target these load and store operations on tilers. */
+static inline const VkRenderingInfo *
+hk_pass_merge_accessed_info(const VkRenderingInfo *info,
+                            struct hk_pass_merge_accessed *out)
+{
+   if (info->colorAttachmentCount > HK_PASS_MERGE_MAX_COLOR)
+      return info;
+
+   uint32_t color = 0;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      if (hk_pass_merge_att_unaccessed(&info->pColorAttachments[i]))
+         color |= 1u << i;
+   }
+   const bool depth = hk_pass_merge_att_unaccessed(info->pDepthAttachment);
+   const bool stencil = hk_pass_merge_att_unaccessed(info->pStencilAttachment);
+   if (!color && !depth && !stencil)
+      return info;
+
+   out->info = *info;
+   if (color) {
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         out->color[i] = info->pColorAttachments[i];
+         if (color & (1u << i))
+            out->color[i].imageView = VK_NULL_HANDLE;
+      }
+      out->info.pColorAttachments = out->color;
+   }
+   if (depth)
+      out->info.pDepthAttachment = NULL;
+   if (stencil)
+      out->info.pStencilAttachment = NULL;
+   return &out->info;
+}
+
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
  * `next` to bind any non-empty subset of `prev`'s tile-resident attachments
  * on chips where hk_pass_merge_subset_supported() holds. Returns NULL if
