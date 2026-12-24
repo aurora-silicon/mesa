@@ -13419,13 +13419,13 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
-   const bool allow_defer =
+   const bool allow_cs_defer =
       !agx_is_indirect(grid) && (barrier & AGX_BARRIER_OVERLAP) &&
       !(barrier & AGX_BARRIER_ALL) &&
       !(barrier & (AGX_PREGFX | AGX_POSTGFX)) &&
       cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER);
    const bool pure_global_store =
-      allow_defer && cmd->state.xfer_global_store_recording;
+      allow_cs_defer && cmd->state.xfer_global_store_recording;
    if (cs == cmd->current_cs.cs && !pure_global_store) {
       if (cs->pending_ssbo_image_flush)
          cmd->state.cs.cdm_barrier_pending = true;
@@ -13433,13 +13433,13 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cmd->state.cs.cdm_barrier_war_only = false;
    }
    const uint8_t cur_overlap_class = hk_cmd_pre_gfx_overlap_class(cmd);
-   const bool allow_defer =
+   const bool allow_pre_gfx_defer =
       (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL) &&
       cs == cmd->current_cs.pre_gfx &&
       cur_overlap_class != HK_PRE_GFX_OVERLAP_NONE &&
       !HK_PERF(dev, FULLCDMBARRIER) && !cmd->in_meta &&
       agx_chip_is_agx2(dev->dev.chip);
-   if (allow_defer && cs->cdm_flush_pending) {
+   if (allow_pre_gfx_defer && cs->cdm_flush_pending) {
       const bool cross_class =
          (cs->pending_dgc_prep_flush && !cmd->state.dgc_prep_recording) ||
          ((cs->pending_indirect_vdm_flush || cs->pending_robust_index_flush) &&
@@ -13453,8 +13453,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    }
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
-                               prog->b.workgroup, allow_defer);
-   if (allow_defer && cs->cdm_flush_pending) {
+                               prog->b.workgroup,
+                               allow_cs_defer || allow_pre_gfx_defer);
+   if (allow_pre_gfx_defer && cs->cdm_flush_pending) {
       cs->pending_pre_gfx_overlap_class = cur_overlap_class;
    }
    if (cs == cmd->current_cs.cs && !pure_global_store &&
