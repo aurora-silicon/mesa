@@ -186,6 +186,12 @@ cs_instrs(struct hk_api_shader *shader)
    return hk_only_variant(shader)->b.info.stats.instrs;
 }
 
+static unsigned
+shader_total_instrs(const struct hk_shader *shader)
+{
+   return shader->b.info.stats.instrs + shader->b.info.stats.preamble_inst;
+}
+
 static uint64_t
 decode_agx3_cdm_program_va(const uint8_t *record)
 {
@@ -1969,10 +1975,19 @@ test_deferred_rgba4_alt_elision(enum agx_chip chip)
    count_fs_nir_border_ops(fs_e, alt_mask, &txl, &alt_iand);
    CHECK(txl == 1 && alt_iand == 0);
 
-   CHECK(fs_twin_b->variants[0].b.info.stats.instrs >
-         fs_twin_c->variants[0].b.info.stats.instrs);
-   CHECK(fs_twin_d->variants[0].b.info.stats.instrs >
-         fs_twin_c->variants[0].b.info.stats.instrs);
+   /* On Gen10, deferred RGBA4 alt-sampler selection is a uniform select
+    * feeding the original sample, so the constant program (preamble) hoists it
+    * out of main. On Gen9, it adds a conditional texture sample in main. */
+   CHECK(shader_total_instrs(&fs_twin_b->variants[0]) >
+         shader_total_instrs(&fs_twin_c->variants[0]));
+   CHECK(shader_total_instrs(&fs_twin_d->variants[0]) >
+         shader_total_instrs(&fs_twin_c->variants[0]));
+   if (!gen10) {
+      CHECK(fs_twin_b->variants[0].b.info.stats.instrs >
+            fs_twin_c->variants[0].b.info.stats.instrs);
+      CHECK(fs_twin_d->variants[0].b.info.stats.instrs >
+            fs_twin_c->variants[0].b.info.stats.instrs);
+   }
 
    /* Same compiled-size proof for compute border twins. */
    struct hk_api_shader *cs_b =
@@ -1994,8 +2009,14 @@ test_deferred_rgba4_alt_elision(enum agx_chip chip)
    struct hk_api_shader *cs_twin_c = hk_border_twin(&f->dev, cs_c);
    struct hk_api_shader *cs_twin_d = hk_border_twin(&f->dev, cs_d);
    CHECK(cs_twin_b && cs_twin_c && cs_twin_d);
-   CHECK(cs_instrs(cs_twin_b) > cs_instrs(cs_twin_c));
-   CHECK(cs_instrs(cs_twin_d) > cs_instrs(cs_twin_c));
+   CHECK(shader_total_instrs(hk_only_variant(cs_twin_b)) >
+         shader_total_instrs(hk_only_variant(cs_twin_c)));
+   CHECK(shader_total_instrs(hk_only_variant(cs_twin_d)) >
+         shader_total_instrs(hk_only_variant(cs_twin_c)));
+   if (!gen10) {
+      CHECK(cs_instrs(cs_twin_b) > cs_instrs(cs_twin_c));
+      CHECK(cs_instrs(cs_twin_d) > cs_instrs(cs_twin_c));
+   }
 
    hk_api_shader_destroy(&f->dev.vk, &fs_a->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_b->vk, &f->dev.vk.alloc);

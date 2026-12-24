@@ -135,6 +135,14 @@
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
 
+static inline bool
+hk_assume_border_emulation(const struct hk_physical_device *pdev)
+{
+   const struct hk_instance *instance =
+      pdev ? (const struct hk_instance *)pdev->vk.instance : NULL;
+   return instance && instance->drirc.performance.assume_border_emulation;
+}
+
 struct hk_fs_key {
    bool zs_self_dep;
 
@@ -15100,8 +15108,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     */
    const bool defer_border_merge =
       lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
-      !hk_physical_device_instance(hk_device_physical(dev))
-          ->drirc.performance.assume_border_emulation;
+      !hk_assume_border_emulation(hk_device_physical(dev));
    if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
       bool tail_merged = false;
@@ -24982,8 +24989,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          const bool keep_border =
             twin_of
                ? twin_keep_border
-               : hk_physical_device_instance(pdev)
-                    ->drirc.performance.assume_border_emulation;
+               : hk_assume_border_emulation(pdev);
          if (keep_border) {
             border_emulating = true;
          } else {
@@ -31388,8 +31394,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    uint32_t promote_min_lod_mask = min_lod_emulated_mask;
    if (emu_mode != HK_DESER_EMU_EXACT) {
       const bool assume_border =
-         hk_physical_device_instance(hk_device_physical(dev))
-            ->drirc.performance.assume_border_emulation;
+         hk_assume_border_emulation(hk_device_physical(dev));
       const bool border_emu =
          assume_border ||
          p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
@@ -32155,9 +32160,7 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       container_of(dev->vk.physical, struct hk_physical_device, vk);
-   const bool assume_border =
-      hk_physical_device_instance((struct hk_physical_device *)pdev)
-         ->drirc.performance.assume_border_emulation;
+   const bool assume_border = hk_assume_border_emulation(pdev);
    const bool border_emu =
       assume_border || p_atomic_read(&pdev->border_emulation) != 0;
    if ((obj->border_emulating && !border_emu) ||
