@@ -1069,9 +1069,11 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_ssbo_image_flush = false;
          cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
          cs->pending_indirect_arg_flush = false;
+         cs->pending_memory_read_flush = false;
          if (memory_scope)
             cs->pending_indirect_geom_flush = false;
          cs->has_unflushed_xfer_write = false;
+         cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
@@ -1120,9 +1122,11 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_ssbo_image_flush = false;
          cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
          cs->pending_indirect_arg_flush = false;
+         cs->pending_memory_read_flush = false;
          if (memory_scope)
             cs->pending_indirect_geom_flush = false;
          cs->has_unflushed_xfer_write = false;
+         cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
@@ -1154,9 +1158,11 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->pending_ssbo_image_flush = false;
       cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       cs->pending_indirect_arg_flush = false;
+      cs->pending_memory_read_flush = false;
       if (memory_scope)
          cs->pending_indirect_geom_flush = false;
       cs->has_unflushed_xfer_write = false;
+      cs->has_unflushed_tiled_upload = false;
       cs->has_unflushed_xfer_image_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
@@ -1333,10 +1339,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
-   const bool indirect_geom_flush = cs->pending_indirect_geom_flush;
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->pending_indirect_arg_flush ||
-      indirect_geom_flush ||
+      cs->pending_memory_read_flush ||
       cs->has_unflushed_xfer_write || cs->pending_xfer_visibility_flush ||
       cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
       cs->pending_dgc_prep_flush || cs->pending_att_flush;
@@ -1345,8 +1350,10 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_ssbo_image_flush = false;
    cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
    cs->pending_indirect_arg_flush = false;
+   cs->pending_memory_read_flush = false;
    cs->pending_indirect_geom_flush = false;
    cs->has_unflushed_xfer_write = false;
+   cs->has_unflushed_tiled_upload = false;
    cs->has_unflushed_xfer_image_write = false;
    cs->pending_xfer_visibility_flush = false;
    const bool robust_flush_pending = cs->pending_robust_index_flush;
@@ -1403,7 +1410,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool flush_mem_scope =
-      alias_scope || indirect_geom_flush ||
+      alias_scope ||
       ((indirect_vdm_flush_pending || dgc_prep_flush_pending) &&
        hk_cdm_visible_completion(dev));
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush ||
@@ -1482,7 +1489,8 @@ hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           !cmd->current_cs.post_gfx && !cmd->state.as_build_recording &&
           !cs->as_build && !cs->unflushed_cut && !cs->imm_writes.size &&
           !cs->pending_indirect.size && !cs->pending_ssbo_image_flush &&
-          !cs->pending_indirect_arg_flush && !cs->pending_indirect_geom_flush &&
+          !cs->pending_indirect_arg_flush && !cs->pending_memory_read_flush &&
+          !cs->pending_indirect_geom_flush &&
           !cs->has_unflushed_xfer_write &&
           !cs->pending_xfer_visibility_flush &&
           !cs->pending_robust_index_flush && !cs->pending_indirect_vdm_flush &&
@@ -2748,6 +2756,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       else
          cs->weak_barrier_end = NULL;
    }
+   cs->has_indirect_groups = true;
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
    /* hk_agx3_prepare_cdm_launch() set these when it queued the launch, but a
@@ -3032,8 +3041,13 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* hk_fs2cs_order_in_stream() takes the flag from a pass it let through. */
    hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
+   const bool flush_memory_read =
+      cs->pending_memory_read_flush && !cmd->in_meta &&
+      (cmd->state.cs.descriptors.buffer_active != 0 ||
+       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0);
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
+      !flush_memory_read &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta &&
       !needs_flush && !writes_images &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -3049,7 +3063,7 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        pure_ssbo_xfer_can_skip);
    const bool flush_xfer =
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
-   if (flush_xfer ||
+   if (flush_xfer || flush_memory_read ||
        (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
                         cs->pending_ssbo_image_flush))) {
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
@@ -3061,6 +3075,7 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_ssbo_image_flush = false;
       cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       cs->pending_indirect_arg_flush = false;
+      cs->pending_memory_read_flush = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
       cs->pending_xfer_chain = false;
@@ -3150,8 +3165,8 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
    const bool needs_wide =
       force_if_cmds || cs->pending_indirect_geom_flush ||
       cs->pending_ssbo_image_flush || cs->pending_indirect_arg_flush ||
-      cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
-      cs->unflushed_avail || cs->unflushed_cut;
+      cs->pending_memory_read_flush || cs->pending_xfer_visibility_flush ||
+      cs->pending_att_flush || cs->unflushed_avail || cs->unflushed_cut;
    if (!needs_wide)
       return;
 
@@ -3255,6 +3270,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (native_groups) {
          const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
          if (!hk_agx3_g17p_native_indirect_groups_compute_launch_append(
@@ -3263,6 +3279,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size, 0,
                                                  &program, &sink)) {
          return;
@@ -3533,8 +3550,10 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->pending_ssbo_image_flush = false;
       cs->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       cs->pending_indirect_arg_flush = false;
+      cs->pending_memory_read_flush = false;
       cs->pending_indirect_geom_flush = false;
       cs->has_unflushed_xfer_write = false;
+      cs->has_unflushed_tiled_upload = false;
       cs->has_unflushed_xfer_image_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
@@ -5662,6 +5681,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size,
                                                  sparse_map_addr, &program,
                                                  &sink)) {
@@ -5917,6 +5937,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+   if (inline_indirect_groups)
+      cs->has_indirect_groups = true;
    if (barrier_flags == 0x5) {
       hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
    } else {
@@ -10745,6 +10767,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->app_dispatch_end != cs->current ||
                 cs->weak_barrier_end != cs->current ||
                 cs->g18_dispatch_sealed || cs->pending_xfer_visibility_flush ||
+                (cs->pending_memory_read_flush && desc->buffer_active != 0) ||
                 cs->pending_att_flush ||
                 cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||
