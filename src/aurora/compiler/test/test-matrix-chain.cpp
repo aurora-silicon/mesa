@@ -811,3 +811,23 @@ TEST_F(MatrixChain, IgnoresProductOutsideOfLoop)
       },
       MESA_SHADER_COMPUTE);
 }
+
+/* A small position must not depend on the other outputs of the shader. */
+TEST_F(MatrixChain, SmallPositionIgnoresOtherOutputs)
+{
+   std::vector<std::vector<float>> positions;
+   for (bool color : {false, true}) {
+      begin();
+      vec v = position(2);
+      vec p = mul(uniform_matrix(UBO_U, 2, 2), mul(uniform_matrix(UBO_U2, 2, 2), v));
+      store(p, 0);
+      if (color)
+         store(mul(uniform_matrix(UBO_CAMERA), position()), 8);
+      run();
+      std::vector<float> out = evaluate(noise);
+      out.resize(2);
+      positions.push_back(out);
+      TearDown();
+   }
+   EXPECT_EQ(memcmp(positions[0].data(), positions[1].data(), 8), 0);
+}

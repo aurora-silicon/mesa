@@ -1253,7 +1253,7 @@ opt_impl(nir_function_impl *impl)
       }
    }
 
-   if (products < 12)
+   if (products == 0)
       return nir_no_progress(impl);
 
    nir_index_ssa_defs(impl);
