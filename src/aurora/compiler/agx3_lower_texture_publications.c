@@ -1234,14 +1234,18 @@ ssa_preserves_publications(const agx_instr *I)
 
 /* The level operand a scalar publication can keep: an implicit level, or an
  * immediate bias or level, in a fragment shader; an immediate level 0 in a
- * compute shader. lod_mode shares a union with imm, and src[1] is the level
- * operand only of a sample, so call this only for a TEXTURE_SAMPLE with its
- * six sources. */
+ * compute shader; a level word in both. lod_mode shares a union with imm, and
+ * src[1] is the level operand only of a sample, so call this only for a
+ * TEXTURE_SAMPLE with its six sources. */
 static bool
 scalar_publication_lod_ok(const agx_instr *I, bool compute)
 {
    assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           I->nr_srcs == (I->agx3_split_coords ? 8 : 6));
+   /* The word replaces the layer's, whatever wrote it. */
+   if (agx3b_has_level_word(I))
+      return !I->shadow;
+
    if (compute)
       return I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
@@ -1355,6 +1359,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       uint32_t value;
       unsigned cost;
       bool zero_layer_array;
+      bool level_word; /* in reference */
    };
    bool progress = false;
    agx_foreach_block(ctx, block) {
@@ -1365,6 +1370,9 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
          bool eligible = scalar_texture_publication_candidate(I, m5, compute);
          const bool zero_layer_array =
             eligible && !m5 && I->dim == AGX_DIM_2D_ARRAY;
+         const bool level_word = eligible && !m5 && agx3b_has_level_word(I);
+         /* The sampler also reads the word at bank + 6. */
+         const bool whole_bank = zero_layer_array || level_word;
          agx_index raw_x = agx_null(), raw_y = agx_null(), raw_z = agx_null();
          if (eligible) {
             if (zero_layer_array && I->agx3_split_coords) {
@@ -1400,6 +1408,9 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                   agx3b_scalar_publication_source(raw_y, immutable_uniforms) &&
                   (!I->shadow ||
                    agx3b_scalar_publication_source(I->src[5],
+                                                   immutable_uniforms)) &&
+                  (!level_word ||
+                   agx3b_scalar_publication_source(I->src[1],
                                                    immutable_uniforms)));
          if (eligible) {
             agx_index x = m5 ? raw_x
@@ -1410,12 +1421,15 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                                   raw_y, defs, immutable_uniforms);
             agx_index reference =
                m5 ? raw_z
-                  : I->shadow ? agx3b_resolve_scalar_pub_source(
-                                   I->src[5], defs, immutable_uniforms)
-                              : agx_null();
+                  : I->shadow || level_word
+                       ? agx3b_resolve_scalar_pub_source(
+                            I->src[level_word ? 1 : 5], defs,
+                            immutable_uniforms)
+                       : agx_null();
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
                if (available[j].zero_layer_array == zero_layer_array &&
+                   available[j].level_word == level_word &&
                    same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
                    publication_covers(available[j].reference, reference)) {
@@ -1432,7 +1446,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                available[count - 1] = hit;
             } else {
                const unsigned cost =
-                  zero_layer_array ? 8 : ((m5 || I->shadow) ? 8 : 4);
+                  whole_bank ? 8 : ((m5 || I->shadow) ? 8 : 4);
                while (reserved + cost > AGX3_STAGING_HALFS) {
                   reserved -= available[0].cost;
                   memmove(available, available + 1, --count * sizeof(*available));
@@ -1443,16 +1457,17 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                 * them where they live. */
                agx_instr *pub = agx_publish_texture_scalar_agx3(
                   &b, x, y, reference, ++next);
-               if (zero_layer_array)
+               if (whole_bank)
                   pub->dim = AGX_DIM_2D_ARRAY;
+               pub->memory_is_packed = level_word;
                value = next;
                available[count++] = (struct scalar_publication){
-                  x, y, reference, value, cost, zero_layer_array,
+                  x, y, reference, value, cost, zero_layer_array, level_word,
                };
                reserved += cost;
             }
             const unsigned res_channels =
-               zero_layer_array ? 4 : ((m5 || I->shadow) ? 3 : 2);
+               whole_bank ? 4 : ((m5 || I->shadow) ? 3 : 2);
             if (I->agx3_split_coords) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
                agx_instr *sample = agx_alloc_instr(&b, I->op, 1, 6);
@@ -1465,6 +1480,8 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                sample->src[0].type = AGX_INDEX_RESOURCE;
                if (sample->shadow)
                   sample->src[5] = agx_null();
+               if (level_word)
+                  sample->src[1] = agx_null();
                agx_builder_insert(&b.cursor, sample);
                agx_remove_instruction(I);
                cur = sample;
@@ -1473,6 +1490,8 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                I->src[0].type = AGX_INDEX_RESOURCE;
                if (I->shadow)
                   I->src[5] = agx_null();
+               if (level_word)
+                  I->src[1] = agx_null();
             }
             progress = true;
          }
@@ -1745,7 +1764,10 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
           publication->agx3_tex_coords_staged ||
           publication->nr_srcs != 3)
          continue;
-      const unsigned ncomps = agx_is_null(publication->src[2]) ? 2 : 3;
+      /* A level word is no float result a producer could stage. */
+      const bool xy_only = agx_is_null(publication->src[2]) ||
+                           agx3b_has_level_word(publication);
+      const unsigned ncomps = xy_only ? 2 : 3;
       agx_instr *producer[3] = {NULL, NULL, NULL};
       unsigned eligible_mask = 0;
       for (unsigned c = 0; c < ncomps; ++c) {
@@ -1835,7 +1857,8 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
 
       const bool all_fused = eligible_mask == BITFIELD_MASK(ncomps);
-      const bool can_hoist = all_fused && ncomps == 2 && !crosses_staging;
+      const bool can_hoist = all_fused && ncomps == 2 && !crosses_staging &&
+                             publication->src[2].type != AGX_INDEX_NORMAL;
       struct list_head *publication_prev = publication->link.prev;
       struct list_head *publication_next = publication->link.next;
       struct list_head *hoist_anchor =

@@ -686,6 +686,19 @@ agx_is_zero_layer_array_publication(const agx_instr *I)
           I->dim == AGX_DIM_2D_ARRAY;
 }
 
+/* Whether an AGX3B 2D sample, plain or of layer 0, takes its level or bias
+ * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
+ * publication's third source is that word. The publication has the shape of a
+ * 2D array's in both cases. */
+static inline bool
+agx3b_has_level_word(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          I->memory_is_packed;
+}
+
 static inline uint32_t
 agx_publication_resource(const agx_instr *I)
 {
