@@ -1227,6 +1227,62 @@ test_fs_root_slice_eligibility(void)
    printf("PASS test_fs_root_slice_eligibility\n");
 }
 
+/* A template made after the vertex shader moved to another loader fits that
+ * one: push constants are patched in instead of uploading the root. */
+static void
+test_vs_template_after_loader_change(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   bind_initial_and_arm(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   const struct hk_g17p_gfx_loader *const armed = gfx->g17p_ioto[0].loader;
+   CHECK(fast->valid && fast->vs_template_pending && armed);
+
+   /* A descriptor rebind that also loads draw parameters. */
+   const VkDescriptorSet set1_b = hk_descriptor_set_to_handle(f.set1_b);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &set1_b,
+                            0, NULL);
+   fast->uses_base_param = true;
+   gfx->g17p_draw_params_host_valid = true;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 5, 2));
+   fast->uses_base_param = false;
+   CHECK(gfx->g17p_ioto[0].loader && gfx->g17p_ioto[0].loader != armed);
+   CHECK(!hk_root_dirty(desc) && fast->vs_template_pending);
+
+   /* Without room for the push constants the draw is declined, for the slow
+    * path to make some. */
+   const uint32_t values[5] = {2, 3, 4, 5, 6};
+   push_dwords(&f, 0, 5, values);
+   const uint64_t root = gfx->root;
+   const uint64_t root_uploads = cmd->state.upload_stats.root_uploads;
+   const uint64_t vs_program = gfx->g17p_ioto[0].loader_program;
+   const uint32_t main_offset = cmd->uploader.main.offset;
+   uint8_t *const before = f.cs.current;
+   cmd->uploader.main.offset = cmd->uploader.main.capacity;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->vs_template_pending && fast->push_bypass_ready);
+   CHECK(f.cs.current == before && gfx->root == root);
+   CHECK(gfx->g17p_ioto[0].loader_program == vs_program);
+
+   cmd->uploader.main.offset = main_offset;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == AGX_VDM_STATE_UPDATE_LENGTH + 28);
+   CHECK(gfx->g17p_ioto[0].loader_program != vs_program);
+   CHECK(!memcmp(loaded(&f, 0, 40), values, sizeof(values)));
+   CHECK(gfx->root == root);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads);
+
+   fixture_fini(&f);
+   printf("PASS test_vs_template_after_loader_change\n");
+}
+
 static void
 test_declines_and_guardrails(void)
 {
@@ -1286,6 +1342,13 @@ test_declines_and_guardrails(void)
    /* Re-arm cleanly. */
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* New push constants make the vertex template, from a loader without draw
+    * parameters. */
+   push_dwords(&f, 0, 5, (const uint32_t[]){9, 8, 7, 6, 5});
+   CHECK(fast->vs_template_pending);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->vs_template_pending && fast->push_bypass_ready);
 
    /* Even if already armed, a host-evaluated FS declines fast direct-draw
     * replay cleanly. */
@@ -1348,8 +1411,8 @@ test_declines_and_guardrails(void)
    f.cs.end = saved_end;
 
    /* The vertex launch recorded with draw parameters has another loader than
-    * the armed template, so the bypass cannot take push constants: a
-    * descriptor rebind does, and does not need room in uploader.main. */
+    * the template, so the bypass cannot take push constants: a descriptor
+    * rebind does, and does not need room in uploader.main. */
    CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    const uint32_t pc[5] = {1, 2, 3, 4, 5};
    hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
@@ -2360,6 +2423,7 @@ main(void)
    test_preamble_vs_descbuf_and_full_obj_rebind();
    for (unsigned i = 0; i < 4; ++i)
       test_vs_template_made_by_first_patch(i & 1, i & 2);
+   test_vs_template_after_loader_change();
    test_fs_root_slice(false);
    test_fs_root_slice(true);
    test_fs_root_slice_eligibility();
