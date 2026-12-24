@@ -28214,13 +28214,13 @@ hk_resolve_emulation_twin_ex(struct hk_device *dev, struct hk_api_shader *obj,
       }
    }
 
-   if (cur && cur->minmax_source && (force_full || need_minmax)) {
+   if (cur && cur->minmax_source && need_minmax) {
       cur = hk_minmax_twin(dev, cur);
       if (!cur)
          return NULL;
    }
 
-   if (cur && cur->border_source && (force_full || need_border)) {
+   if (cur && cur->border_source && need_border) {
       cur = hk_border_twin(dev, cur);
       if (!cur)
          return NULL;
