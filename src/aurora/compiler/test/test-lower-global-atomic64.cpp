@@ -833,7 +833,7 @@ TEST(GlobalAtomic64, Agx3bSwAtomic64CapsRegisters)
       nir_def *vals[16];
       for (unsigned i = 0; i < 16; ++i)
          vals[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 0x1000 + i * 4),
-                                   .align_mul = 4, .access = ACCESS_COHERENT);
+                                   .access = ACCESS_COHERENT, .align_mul = 4);
 
       nir_def *ret64 = nir_global_atomic(&b, 64, base, nir_imm_int64(&b, 1),
                                          .atomic_op = nir_atomic_op_iadd);
