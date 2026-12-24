@@ -2336,8 +2336,11 @@ check_coalesce_empty_clear_vdms(VkCommandPool pool)
    }
 
    /* D. Barrier preservation: prior draw B -> barrier -> 3x compressed empty
-    * clears -> GFX-to-TRANSFER barrier (flushes & coalesces clears into C) ->
-    * FillBuffer F. Verify B -> C and C -> F dependencies stay intact. */
+    * clears -> flushing GFX-to-TRANSFER|HOST barrier (coalesces clears into C)
+    * -> FillBuffer F. Verify B -> C and C -> F dependencies stay intact.
+    * Include HOST_READ so hk_deferred_clear_barrier_flushes() commits the
+    * deferred clears at the barrier instead of holding them across the
+    * VA-disjoint FillBuffer for lazy render-pass absorption. */
    {
       VkCommandBuffer cb = begin_command_buffer(pool);
       VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
@@ -2368,8 +2371,10 @@ check_coalesce_empty_clear_vdms(VkCommandPool pool)
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
          .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
          .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask =
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask =
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT,
       };
       PROC(CmdPipelineBarrier2)(cb,
                                 &(VkDependencyInfo){
