@@ -15067,6 +15067,93 @@ hk_g17p_mono_log(struct hk_device *dev, const struct hk_shader *shader,
                   ekey->link.write_s, ekey->nr_samples);
 }
 
+/* Compute the expected API-shader layout for an M5 mandatory inline
+ * sample-shading program. Its inlined eMRT epilog may read the spilled-RT
+ * descriptor heap, dynamic blend constants, and spilled attachment images
+ * (setting uses_txf and sampler_state_count >= 1) even when the API main
+ * shader did not. */
+static struct agx_shader_part
+hk_m5_inline_expected_part(const struct hk_shader *shader,
+                           const struct agx_fs_epilog_key *ekey,
+                           const struct agx_shader_part *part)
+{
+   struct agx_shader_part expected = shader->b;
+   if (ekey->native_spills) {
+      expected.info.push_count =
+         MAX2(expected.info.push_count, ekey->emrt_heap_base + 4);
+      if (part->info.uses_txf) {
+         expected.info.uses_txf = true;
+         expected.info.sampler_state_count =
+            MAX2(expected.info.sampler_state_count, 1);
+      }
+   }
+   if (ekey->blend_constant_base) {
+      expected.info.push_count =
+         MAX2(expected.info.push_count, ekey->blend_constant_base + 8);
+   }
+   return expected;
+}
+
+static bool
+hk_m5_inline_needs_own_layout(const struct hk_shader *shader,
+                              const struct agx_fs_epilog_key *ekey,
+                              const struct agx_shader_part *part)
+{
+   struct agx_shader_part expected =
+      hk_m5_inline_expected_part(shader, ekey, part);
+   return hk_g17p_mono_layout_mismatch(&expected, part, false) != NULL;
+}
+
+static bool
+hk_m5_inline_range_overlaps(unsigned a_start, unsigned a_size,
+                            unsigned b_start, unsigned b_size)
+{
+   return a_size && b_size && a_start < b_start + b_size &&
+          b_start < a_start + a_size;
+}
+
+static bool
+hk_m5_inline_part_overlaps_range(const struct agx_shader_part *part,
+                                 unsigned start, unsigned size)
+{
+   if (hk_m5_inline_range_overlaps(part->info.rodata.base_uniform,
+                                   part->info.rodata.size_16, start, size))
+      return true;
+   for (unsigned i = 0; i < part->info.agx3_uniform_dma_count; ++i) {
+      if (hk_m5_inline_range_overlaps(part->info.agx3_uniform_dma[i].dest,
+                                      part->info.agx3_uniform_dma[i].halfs,
+                                      start, size))
+         return true;
+   }
+   if (part->info.has_preamble &&
+       hk_m5_inline_range_overlaps(part->info.agx3_preamble_out_start_half,
+                                   part->info.agx3_preamble_out_size_halfs,
+                                   start, size))
+      return true;
+   return false;
+}
+
+static const char *
+hk_m5_inline_part_refusal(const struct hk_shader *shader,
+                          const struct agx_fs_epilog_key *ekey,
+                          const struct agx_shader_part *part)
+{
+   if (ekey->native_spills &&
+       hk_m5_inline_part_overlaps_range(part, ekey->emrt_heap_base, 4))
+      return "emrt heap overlaps uniform range";
+   if (ekey->blend_constant_base &&
+       hk_m5_inline_part_overlaps_range(part, ekey->blend_constant_base, 8))
+      return "blend constants overlap uniform range";
+   struct agx_shader_part expected =
+      hk_m5_inline_expected_part(shader, ekey, part);
+   const char *why = hk_g17p_mono_layout_mismatch(&expected, part, false);
+   if (!why)
+      return NULL;
+   if (part->info.has_preamble && !hk_g17p_native_cprog_qualified(&part->info))
+      return "constant program outside the native protocol";
+   return hk_g17p_mono_layout_mismatch(&expected, part, true);
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
@@ -15142,16 +15229,12 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             HK_MONO_FAIL("refused before");
          }
          if (part) {
-            struct agx_shader_part expected = shader->b;
-            if (inline_samples && ekey->native_spills)
-               expected.info.push_count = MAX2(expected.info.push_count,
-                                               ekey->emrt_heap_base + 4);
             const char *cached_why =
                uniform_blend
                   ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
                : inline_samples
-                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  ? hk_m5_inline_part_refusal(shader, ekey, part)
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part,
                                               &check);
             if (cached_why) {
@@ -15324,12 +15407,20 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                 op != nir_intrinsic_load_local_pixel_agx &&
                 op != nir_intrinsic_store_local_pixel_agx)
                HK_MONO_REFUSE("uniform blend epilog has an external input or effect");
+            if (inline_samples && op == nir_intrinsic_load_preamble) {
+               const unsigned base =
+                  nir_intrinsic_base(nir_instr_as_intrinsic(instr));
+               const unsigned blend_base =
+                  ekey->blend_constant_base ? ekey->blend_constant_base
+                                            : AGX_ABI_FUNI_BLEND_R;
+               if ((ekey->native_spills && base == ekey->emrt_heap_base) ||
+                   (base >= blend_base && base <= blend_base + 6 &&
+                    (base - blend_base) % 2 == 0))
+                  continue;
+            }
             if (inline_samples && ekey->native_spills &&
                 (op == nir_intrinsic_bindless_image_agx ||
-                 op == nir_intrinsic_bindless_image_store ||
-                 (op == nir_intrinsic_load_preamble &&
-                  nir_intrinsic_base(nir_instr_as_intrinsic(instr)) ==
-                     ekey->emrt_heap_base)))
+                 op == nir_intrinsic_bindless_image_store))
                continue;
             if (op == nir_intrinsic_load_preamble ||
                 op == nir_intrinsic_load_blend_const_color_rgba ||
@@ -15447,8 +15538,15 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
    key.fs.generated_blend = !shader->b.info.reads_tib;
-   if (inline_samples)
+   if (inline_samples) {
       key.fs.inside_sample_loop = false;
+      if (ekey->native_spills)
+         key.reserved_preamble =
+            MAX2(key.reserved_preamble, ekey->emrt_heap_base + 4);
+      if (ekey->blend_constant_base)
+         key.reserved_preamble =
+            MAX2(key.reserved_preamble, ekey->blend_constant_base + 8);
+   }
    key.no_stop = false;
    key.secondary = false;
    if (uniform_blend) {
@@ -15489,10 +15587,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * exports require a native graphics preamble
     * (agx_dev_native_graphics_preamble()), so an inline-samples program is
     * compiled once. */
-   struct agx_shader_part expected = shader->b;
-   if (inline_samples && ekey->native_spills)
-      expected.info.push_count = MAX2(expected.info.push_count,
-                                      ekey->emrt_heap_base + 4);
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -15520,7 +15614,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
-            : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+            : inline_samples
+               ? hk_m5_inline_part_refusal(shader, ekey, part)
                              : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
                                                          part, &check);
       if (!why || !without)
@@ -16037,7 +16132,10 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
     * describing that layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
-      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+      !m5_blend &&
+      (agx2 || hk_g17p_mono_own_layout(shader, mono) ||
+       (shader->info.fs.m5_inline_sample_shading &&
+        hk_m5_inline_needs_own_layout(shader, &key->epilog, mono)));
    struct hk_shader *layout =
       own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
    struct hk_linked_shader *mono_linked = NULL;
@@ -20448,7 +20546,10 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
           ALIGN_POT(base, 4) > 512 - 12)
          return false;
       key->emrt_heap_base = ALIGN_POT(base, 4);
-      key->blend_constant_base = key->emrt_heap_base + 4;
+      key->blend_constant_base =
+         (fs->info.fs.m5_inline_sample_shading && !uses_blend_constant)
+            ? 0
+            : key->emrt_heap_base + 4;
       /* The M5 image-write encoder accepts the low 256 uniform halves. The
        * resource heaps occupy 0..7 and the root starts at 12; the mandatory
        * inline program can use the reserved 8..11 gap for its spill heap. */
@@ -20461,7 +20562,8 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
 
    if (agx_chip_agx3_path(dev->dev.chip) && uses_blend_constant &&
        (fs->info.agx3_combined_sampler_valid ||
-        fs->info.agx3_indexed_sampler_valid))
+        fs->info.agx3_indexed_sampler_valid ||
+        fs->info.fs.m5_inline_sample_shading))
       return hk_g17p_relocated_blend_constant_base(fs,
                                                    &key->blend_constant_base);
    return true;

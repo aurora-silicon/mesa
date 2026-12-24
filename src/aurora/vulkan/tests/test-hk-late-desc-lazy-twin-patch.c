@@ -2744,6 +2744,10 @@ enum epilog_uniforms {
     * shaded samples of six targets. It takes halves 8..11, which every fragment
     * shader leaves free. */
    EPILOG_INLINE_SPILL_TABLE,
+   /* Same mandatory inline sample-shaded spilled program, with RGB-only
+    * CONSTANT_COLOR blending so both the spill table (8..11) and relocated
+    * blend constants must be uploaded disjoint from rodata/DMA. */
+   EPILOG_INLINE_SPILL_BLEND_CONSTANTS,
 };
 
 /* The program must load `address`, which only its epilog reads, into uniforms
@@ -2754,7 +2758,8 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
                       uint64_t address, unsigned size_halfs)
 {
    const struct agx_shader_info *info = &fs->b.info;
-   const bool in_gap = fs->info.fs.m5_inline_sample_shading;
+   const bool in_gap =
+      fs->info.fs.m5_inline_sample_shading && !strcmp(name, "spill table");
    const struct agx3_ioto_uniform_range *r = find_range(loads, address);
    CHECK(r && r->size_halfs == size_halfs);
    /* What the main shader reads is not recorded on M5 and later, so there the
@@ -2785,7 +2790,9 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
 static void
 test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 {
-   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE;
+   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE ||
+                               mode == EPILOG_INLINE_SPILL_BLEND_CONSTANTS;
+   const bool inline_blend_const = mode == EPILOG_INLINE_SPILL_BLEND_CONSTANTS;
    const bool spills = mode != EPILOG_BLEND_CONSTANTS;
    const unsigned rt_count = inline_samples ? 6 : spills ? 8 : 1;
    /* M5 and later spill eight such targets only if they are multisampled. */
@@ -2839,20 +2846,20 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    for (unsigned i = 0; i < rt_count; ++i) {
       gfx->render.color_att[i].iview = rt;
       gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      const bool use_blend_const = !inline_samples || inline_blend_const;
       dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
-         /* An inline epilog has no blend constants. */
-         .blend_enable = !inline_samples,
-         .src_color_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
-         .src_alpha_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .blend_enable = use_blend_const,
+         .src_color_blend_factor = use_blend_const
+                                      ? VK_BLEND_FACTOR_CONSTANT_COLOR
+                                      : VK_BLEND_FACTOR_ONE,
+         .src_alpha_blend_factor = !inline_samples
+                                      ? VK_BLEND_FACTOR_CONSTANT_ALPHA
+                                      : VK_BLEND_FACTOR_ONE,
          .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
          .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
          .color_blend_op = VK_BLEND_OP_ADD,
          .alpha_blend_op = VK_BLEND_OP_ADD,
-         .write_mask = 0xf,
+         .write_mask = inline_blend_const ? 0x7 : 0xf,
       };
    }
 
@@ -2921,7 +2928,7 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
       check_epilog_uniforms(chip, fs, &recorded, "spill table", table, 4);
       check_epilog_uniforms(chip, twin, &captured[1], "spill table", table, 4);
    }
-   if (!inline_samples) {
+   if (!inline_samples || inline_blend_const) {
       check_epilog_uniforms(chip, fs, &recorded, "blend constants", blend, 8);
       check_epilog_uniforms(chip, twin, &captured[1], "blend constants", blend,
                             8);
@@ -6027,6 +6034,10 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17G,
+                                  EPILOG_INLINE_SPILL_BLEND_CONSTANTS);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S,
+                                  EPILOG_INLINE_SPILL_BLEND_CONSTANTS);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);

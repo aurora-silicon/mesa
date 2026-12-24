@@ -3819,6 +3819,62 @@ check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
    if (!expect_inline)
       CHECK(fs->b.info.binary_size > 0);
 
+   if (expect_inline) {
+      /* Spilled additive blend: inlined eMRT epilog reads spilled attachments
+       * via bindless_image_agx (setting uses_txf and sampler_state_count=1). */
+      for (unsigned rt = 0; rt < rt_count; ++rt)
+         dyn.cb.attachments[rt] = (struct vk_color_blend_attachment_state){
+            .blend_enable = true,
+            .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+            .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+            .color_blend_op = VK_BLEND_OP_ADD,
+            .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+            .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+            .alpha_blend_op = VK_BLEND_OP_ADD,
+            .write_mask = 0xf,
+         };
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, false));
+      CHECK(key.epilog.native_spills);
+      CHECK(key.epilog.blend_constant_base == 0);
+      struct hk_linked_shader *blend_linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(blend_linked && blend_linked->b.bo != NULL);
+      CHECK(blend_linked->b.uses_txf);
+
+      /* Spilled RGB-only CONSTANT_COLOR blend: relocated blend constants must
+       * be admitted and remain disjoint from any promoted rodata or DMA. */
+      for (unsigned rt = 0; rt < rt_count; ++rt)
+         dyn.cb.attachments[rt] = (struct vk_color_blend_attachment_state){
+            .blend_enable = true,
+            .src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+            .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+            .color_blend_op = VK_BLEND_OP_ADD,
+            .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+            .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+            .alpha_blend_op = VK_BLEND_OP_ADD,
+            .write_mask = 0x7,
+         };
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, false));
+      CHECK(key.epilog.native_spills);
+      CHECK(key.epilog.blend_constant_base != 0);
+      struct hk_linked_shader *const_linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(const_linked && const_linked->b.bo != NULL);
+      CHECK(const_linked->b.uses_txf);
+      CHECK(const_linked->g17p_blend_constant_base ==
+            key.epilog.blend_constant_base);
+
+      /* Spilled opaque draw with partial RGB write mask (0x7): reads spilled
+       * targets to preserve the masked-off alpha channel. */
+      for (unsigned rt = 0; rt < rt_count; ++rt)
+         dyn.cb.attachments[rt] = (struct vk_color_blend_attachment_state){
+            .write_mask = 0x7,
+         };
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, false));
+      CHECK(key.epilog.native_spills);
+      struct hk_linked_shader *mask_linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(mask_linked && mask_linked->b.bo != NULL);
+      CHECK(mask_linked->b.uses_txf);
+   }
+
    hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    while (bo_count)
