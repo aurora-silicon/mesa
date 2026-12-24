@@ -18382,7 +18382,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
                nir_xfb_info *xfb_info, unsigned set_count,
                uint8_t static_set_mask, bool keep_mono, bool fast_compile,
-               bool allow_internal_scratch)
+               bool allow_internal_scratch, unsigned max_gprs)
 {
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const bool reads_images = hk_shader_reads_images(nir);
@@ -19262,6 +19262,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .optional_spills =
          !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
          hk_compute_launch_takes_scratch(&dev->dev),
+      .max_gprs = max_gprs,
       .clamp_unorm16_unit_z_sqrt =
          ((const struct hk_instance *)dev->vk.physical->instance)
             ->drirc.misc.clamp_unorm16_unit_z_sqrt &&
@@ -19801,7 +19802,7 @@ hk_compile_first_fan_variant(struct hk_device *dev,
       hk_compile_nir_impl(dev, pAllocator, nir, shader_flags, rs, &fan_key,
                           features, variant, MESA_SHADER_FRAGMENT, hw, NULL,
                           set_count, static_set_mask, true, fast_compile,
-                          false);
+                          false, 0);
    if (result == VK_SUCCESS && !hk_first_fan_variant_matches(main, variant))
       result = vk_errorf(dev, VK_ERROR_UNKNOWN,
                          "first-provoking-fan fragment form differs from "
@@ -19852,7 +19853,7 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
-                                        true, fast_compile, false);
+                                        true, fast_compile, false, 0);
    if (fan_nir && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
       result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
@@ -19881,7 +19882,7 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
       hk_compile_nir_impl(dev, pAllocator, alternate, shader_flags, rs,
                           &static_key, features, variant, sw_stage, hw,
                           xfb_info, set_count, static_set_mask, false, false,
-                          false);
+                          false, 0);
    /* Draws bind the main's first-provoking-fan form ahead of this one
     * (hk_bound_fs()), so its folded select needs no form of its own. */
    variant->info.fs.needs_first_fan_variant = false;
@@ -32793,7 +32794,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
 static bool
 hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs,
-                  unsigned set_count, uint32_t features, cache_key out)
+                  unsigned set_count, uint32_t features, unsigned max_gprs,
+                  cache_key out)
 {
 #ifdef ENABLE_SHADER_CACHE
    /* A disabled cache can still have a handle for external callbacks. */
@@ -32822,6 +32824,7 @@ hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
       hk_compute_launch_takes_scratch(&dev->dev),
       device.chip, device.encoding, device.soft_fault,
       device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
+      max_gprs,
    };
    static const char tag[] = "hk fs2cs v2";
    struct mesa_blake3 ctx;
@@ -32904,7 +32907,7 @@ hk_fs2cs_disk_store(struct hk_device *dev, const struct hk_shader *cs,
 
 struct hk_shader *
 hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
-                        unsigned set_count)
+                        unsigned set_count, unsigned max_gprs)
 {
    struct hk_shader *cs = calloc(1, sizeof(*cs));
    if (!cs) {
@@ -32927,7 +32930,8 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
 
    cache_key key;
    const bool cacheable =
-      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, features, key);
+      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, features,
+                        max_gprs, key);
    const bool hit = cacheable && hk_fs2cs_disk_load(dev, cs, set_count, key);
    if (unlikely(hk_fs2cs_stats_enabled()))
       fprintf(stderr, "[HK_FS2CS] disk=%s\n",
@@ -32946,7 +32950,8 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
    VkResult result = hk_compile_nir_impl(dev, NULL, cs_nir, 0, &default_rs,
                                          NULL, features, cs,
                                          MESA_SHADER_COMPUTE, true, NULL,
-                                         set_count, 0, true, false, true);
+                                         set_count, 0, true, false, true,
+                                         max_gprs);
    if (result != VK_SUCCESS || !cs->only_linked || !cs->only_linked->b.bo) {
       hk_shader_destroy(dev, cs, true);
       free(cs);

@@ -1725,6 +1725,117 @@ TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)
    EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, false), 0u);
 }
 
+/* A budget may only drop to a step that the kernel fits. Two register counts of
+ * the same occupancy step are not the same thing: 144 halves do not fit 136,
+ * and 124 do not fit 120. */
+TEST(M5ComputeRegisterRetry, BudgetFollowsRegistersNotThreads)
+{
+   agx_shader_info info = {};
+   EXPECT_FALSE(agx_rt_fits_budget(&info, 104));
+
+   info.nr_gprs = 144;
+   for (unsigned budget : {136u, 128u, 112u, 104u})
+      EXPECT_FALSE(agx_rt_fits_budget(&info, budget)) << budget;
+   EXPECT_TRUE(agx_rt_fits_budget(&info, 144));
+   EXPECT_TRUE(agx_rt_fits_budget(&info, 160));
+
+   info.nr_gprs = 124;
+   EXPECT_EQ(agx_occupancy_for_register_count(124).max_threads,
+             agx_occupancy_for_register_count(120).max_threads);
+   EXPECT_FALSE(agx_rt_fits_budget(&info, 120));
+   EXPECT_TRUE(agx_rt_fits_budget(&info, 128));
+}
+
+/* Within AGX3B_PAID_LIFT_MIN an AGX3B program does not spill or load more to
+ * use fewer registers, and adds instructions only in proportion to what it
+ * saves. */
+TEST(M5ComputeRegisterRetry, Agx3bBuysNoRegistersBelowTheBudget)
+{
+   agx_shader_info cur = {};
+   cur.nr_gprs = 128;
+   cur.device_loads = 60;
+   cur.shared_loads = 4;
+   cur.stats.native = 600;
+   cur.stats.texture_operations = 2;
+   cur.stats.spills = 6;
+   cur.stats.fills = 6;
+   cur.stats.scratch = 24;
+
+   agx_shader_info free_lift = cur;
+   free_lift.nr_gprs = 52;
+
+   std::vector<agx_shader_info> paid(6, free_lift);
+   paid[0].stats.spills++;
+   paid[1].stats.fills++;
+   paid[2].device_loads++;
+   paid[3].shared_loads++;
+   paid[4].stats.native += 600 * (128 - 52) / 2048 + 1;
+   paid[5].stats.scratch += 4;
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      ASSERT_EQ(key.dev.encoding, AGX_ISA_ENCODING_AGX3B);
+
+      /* M4 runs the smaller of two equal programs faster: keep taking it. */
+      EXPECT_FALSE(agx_trial_buys_registers(&key, &cur, &free_lift));
+
+      /* 6 of 450 instructions for 76 halves are a good trade, for 8 are not. */
+      agx_shader_info small = cur, big = cur;
+      big.stats.native = 450;
+      small.stats.native = 456;
+      small.nr_gprs = 52;
+      EXPECT_FALSE(agx_trial_buys_registers(&key, &big, &small));
+      small.nr_gprs = 120;
+      EXPECT_TRUE(agx_trial_buys_registers(&key, &big, &small));
+
+      for (unsigned i = 0; i < paid.size(); ++i) {
+         EXPECT_TRUE(agx_trial_buys_registers(&key, &cur, &paid[i])) << i;
+
+         /* Not a register reduction */
+         agx_shader_info same = paid[i];
+         same.nr_gprs = cur.nr_gprs;
+         EXPECT_FALSE(agx_trial_buys_registers(&key, &cur, &same)) << i;
+
+         /* Above the limit a higher occupancy step may still cost something. */
+         agx_shader_info wide = cur;
+         wide.nr_gprs = AGX3B_PAID_LIFT_MIN + 8;
+         EXPECT_FALSE(agx_trial_buys_registers(&key, &wide, &paid[i])) << i;
+      }
+
+      /* Losing spills is worth a few instructions, as before. */
+      agx_shader_info unspilled = free_lift;
+      unspilled.stats.spills = unspilled.stats.fills = 0;
+      unspilled.stats.scratch = 0;
+      unspilled.stats.native += 8;
+      EXPECT_FALSE(agx_trial_buys_registers(&key, &cur, &unspilled));
+
+      /* A driver that cannot use more than 104 halves needs the lift at any
+       * price that the retry accepts, but not once the program fits. */
+      key.max_gprs = 104;
+      agx_shader_info fits = cur;
+      fits.nr_gprs = 104;
+      for (unsigned i = 0; i < paid.size(); ++i) {
+         EXPECT_FALSE(agx_trial_buys_registers(&key, &cur, &paid[i])) << i;
+         EXPECT_TRUE(agx_trial_buys_registers(&key, &fits, &paid[i])) << i;
+      }
+
+      /* A limit above AGX3B_PAID_LIFT_MIN changes nothing. */
+      key.max_gprs = AGX3B_PAID_LIFT_MIN + 16;
+      for (unsigned i = 0; i < paid.size(); ++i)
+         EXPECT_TRUE(agx_trial_buys_registers(&key, &cur, &paid[i])) << i;
+   }
+
+   /* The other encodings keep their trade-offs. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      ASSERT_NE(key.dev.encoding, AGX_ISA_ENCODING_AGX3B);
+      for (unsigned i = 0; i < paid.size(); ++i)
+         EXPECT_FALSE(agx_trial_buys_registers(&key, &cur, &paid[i])) << i;
+   }
+}
+
 TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
 {
    agx_shader_info info = {};
@@ -2259,6 +2370,79 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
       ralloc_free(b.shader);
    }
 
+   glsl_type_singleton_decref();
+}
+
+/* A ray query kernel that loads and scales nr values before the query and uses
+ * them after it. It fits 104 halves if the loads move below the query. Loading
+ * some of the values again gets there too, and so do spills, but on AGX3B
+ * neither is worth it below AGX3B_PAID_LIFT_MIN halves. */
+TEST(M5ComputeRegisterRetry, Agx3bTakesOnlyFreeRegistersBelowTheBudget)
+{
+   glsl_type_singleton_init_or_ref();
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      for (unsigned nr : {52u, 56u, 60u, 64u}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_values_across_query");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *id =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *base = nir_iadd_imm(
+            &b, nir_u2u64(&b, nir_imul_imm(&b, id, 4 * nr)), 0x200000000ull);
+         std::vector<nir_def *> values;
+         for (unsigned i = 0; i < nr; ++i) {
+            nir_def *load =
+               nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                               .access = (enum gl_access_qualifier)(
+                                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                               .align_mul = 4);
+            values.push_back(
+               nir_iadd(&b, nir_imul_imm(&b, load, 2 * i + 3), id));
+         }
+
+         nir_variable *step_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "step");
+         nir_store_var(&b, step_var, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *step = nir_load_var(&b, step_var);
+            nir_break_if(&b, nir_uge_imm(&b, step, 4));
+            nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                       nir_load_preamble(&b, 1, 64, .base = 12),
+                                       nir_iadd(&b, id, step),
+                                       nir_imm_int(&b, 0), .base = 123);
+            nir_store_var(&b, step_var, nir_iadd_imm(&b, step, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+
+         nir_def *hash = nir_load_var(&b, step_var);
+         for (nir_def *value : values)
+            hash = nir_imul_imm(&b, nir_ixor(&b, hash, value), 16777619);
+         nir_store_global(&b, hash, nir_iadd_imm(&b, base, 1 << 20),
+                          .write_mask = 1, .align_mul = 4);
+         agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.has_scratch = true;
+         key.max_scratch_B = 4096;
+         key.no_preamble = true;
+
+         struct agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_TRUE(part.info.uses_ray_traversal);
+         EXPECT_LE(part.info.nr_gprs, 104u) << chip << " " << nr;
+         EXPECT_EQ(part.info.device_loads, nr / 4) << chip << " " << nr;
+         EXPECT_EQ(part.info.stats.spills + part.info.stats.fills, 0u)
+            << chip << " " << nr;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
    glsl_type_singleton_decref();
 }
 

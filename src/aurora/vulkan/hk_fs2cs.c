@@ -234,7 +234,11 @@ hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
       nir_shader *cs_nir =
          hk_nir_build_fs2cs(vs_nir, fs_nir, key, vbo_rs, &uses_txd);
       if (cs_nir) {
-         compiled = hk_fs2cs_compile_shader(dev, cs_nir, key->pbe_set + 1);
+         /* hk_fs2cs_block_store_cs_ok() */
+         compiled = hk_fs2cs_compile_shader(
+            dev, cs_nir, key->pbe_set + 1,
+            key->block_fmt != HK_FS2CS_BLOCK_NONE
+               ? HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS : 0);
       }
    }
    ralloc_free(vs_nir);

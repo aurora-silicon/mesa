@@ -451,8 +451,11 @@ struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,
                                           const struct hk_fs2cs_key *key,
                                           bool *uses_txd_out);
 
-/* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. */
+/* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. A shader
+ * with more than max_gprs half registers is of no use (0: any number is fine).
+ */
 struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,
                                           nir_shader *cs_nir,
-                                          unsigned set_count);
+                                          unsigned set_count,
+                                          unsigned max_gprs);
 void hk_fs2cs_destroy_shader(struct hk_device *dev, struct hk_shader *cs);

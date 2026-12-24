@@ -663,6 +663,12 @@ struct agx_shader_key {
     */
    bool optional_spills;
 
+   /* Half registers that the program may use for the driver to have a use for
+    * it, or 0 if any number will do. Retries then pay for fewer registers until
+    * it fits. This is no guarantee: the driver has to check the result.
+    */
+   uint16_t max_gprs;
+
    /* Whether we're compiling the helper program used for scratch allocation.
     * This has special register allocation requirements.
     */

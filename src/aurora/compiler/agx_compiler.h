@@ -100,6 +100,10 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_trial_buys_registers(const struct agx_shader_key *key,
+                              const struct agx_shader_info *cur,
+                              const struct agx_shader_info *trial);
+bool agx_rt_fits_budget(const struct agx_shader_info *info, unsigned budget);
 unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
 bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
 bool agx_rt_straight_spill_needed_for_budget(
@@ -123,6 +127,18 @@ bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
  * halves, +37.5% resident waves) to hide BVH traversal latency.
  */
 #define AGX_AGX3B_RT_REGISTER_BUDGET 144u
+
+/* An AGX3B program of at most this many halves does not spill or load more to
+ * use fewer registers (agx_trial_buys_registers()). Above it, a retry may still
+ * pay for a higher occupancy step.
+ */
+#define AGX3B_PAID_LIFT_MIN AGX_AGX3B_RT_REGISTER_BUDGET
+
+/* What a register is worth to such a program, in instructions: this many halves
+ * are worth as many as the whole program has, so one is worth 0.05 % of it. Ray
+ * query kernels on G16G lost 0.08 to 0.15 % of their time per extra half.
+ */
+#define AGX3B_HALVES_PER_PROGRAM 2048u
 
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)

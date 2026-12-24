@@ -1664,18 +1664,18 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
    EXPECT_LE(buf_info.nr_gprs, 112u);
 }
 
-TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
+/* A fragment shader that keeps nr_live loads across a loop, for a driver that
+ * can use at most max_gprs half registers (0: any number) */
+static agx_shader_info
+compile_agx3b_live_fragment(unsigned nr_live, unsigned max_gprs = 0)
 {
-   /* A non-spilling fragment shader on AGX3B that lands within 16 halves of
-    * the next occupancy tier retries under remat_cap to reach that tier with
-    * zero scratch. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_fs_tier_lift");
    nir_def *base_addr = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
 
    std::vector<nir_def *> live;
-   for (unsigned i = 0; i < 38; ++i) {
+   for (unsigned i = 0; i < nr_live; ++i) {
       nir_def *ld = nir_load_global(
          &b, 1, 32, nir_iadd_imm(&b, base_addr, 64 * i));
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
@@ -1734,18 +1734,35 @@ TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
    key.dev.chip = AGX_CHIP_G17P;
    key.no_preamble = true;
+   key.max_gprs = max_gprs;
    key.reserved_preamble = 16;
    key.fs.nr_samples = 1;
    BITSET_SET(key.g17p_tile_partitions, 0);
 
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
    EXPECT_EQ(part.info.stats.spills, 0u);
    EXPECT_EQ(part.info.stats.fills, 0u);
    EXPECT_EQ(part.info.scratch_size, 0u);
-   EXPECT_LE(part.info.nr_gprs, 104u);
    free(part.binary);
    ralloc_free(b.shader);
+   return part.info;
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
+{
+   /* A non-spilling fragment shader on AGX3B that lands within 16 halves of
+    * the next occupancy tier retries under remat_cap to reach that tier with
+    * zero scratch. */
+   EXPECT_LE(compile_agx3b_live_fragment(58).nr_gprs, 144u);
+
+   /* Within AGX3B_PAID_LIFT_MIN it does not take 8 more instructions, 5 % of
+    * the shader, to go from 112 halves to 104. */
+   EXPECT_EQ(compile_agx3b_live_fragment(38).nr_gprs, 112u);
+
+   /* It does if the driver has no use for 112 halves, as for the compute
+    * shader of a full-screen pass that stores compressed blocks. */
+   EXPECT_LE(compile_agx3b_live_fragment(38, 104).nr_gprs, 104u);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
