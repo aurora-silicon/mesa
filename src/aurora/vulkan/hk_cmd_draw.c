@@ -20599,20 +20599,26 @@ hk_g17p_read_only_early_reject_in(const struct hk_device *dev,
     * test nor the skipped fragment has a side effect. The all-live prolog
     * also must not inherit an API-mask or cull-distance kill.
     *
-    * Do not move the test into the prolog for unblended PUNCH_THROUGH draws:
-    * an all-live testing MOVMSK commits punch-through HSR visibility before
-    * the main shader discards, dropping prior tile color on discarded samples,
-    * while forcing TRANSLUCENT_PUNCH_THROUGH would give up HSR (and hardware
-    * early-Z already rejects depth-occluded PUNCH_THROUGH fragments). Only run
-    * the early-reject prolog when the draw already reads the tilebuffer and
-    * uses TRANSLUCENT_PUNCH_THROUGH. */
+    * An all-live testing MOVMSK commits punch-through HSR visibility before
+    * the main shader discards, dropping prior tile color on discarded samples.
+    * agx_nir_fs_prolog() therefore links such a draw as
+    * TRANSLUCENT_PUNCH_THROUGH, which gives up HSR. Accept that only if the
+    * draw reads the tilebuffer and has no HSR anyway, or if its stencil test
+    * may reject: hardware early-Z rejects depth-occluded PUNCH_THROUGH
+    * fragments, but stencil-rejected ones would run the whole shader.
+    *
+    * A testing prolog also rules out the variant that reads input attachments
+    * from the tilebuffer, which can split the render pass. The stencil test
+    * alone is no reason to give that up. */
    return hk_g17p_fs_may_read_only_early_reject(dev, fs) &&
           samples == 1 &&
           hk_g17p_ds_allows_read_only_early_reject(&dyn->ds,
                                                    in->depth_attachment,
                                                    in->stencil_attachment) &&
           !in->occlusion && !in->statistics && !prolog_discards &&
-          hk_g17p_draw_reads_tib_for_early_reject(fs, in);
+          ((!fs->local_read_nir &&
+            hk_stencil_test_may_reject(&dyn->ds, in->stencil_attachment)) ||
+           hk_g17p_draw_reads_tib_for_early_reject(fs, in));
 }
 
 /* Count fragment-shader invocations only when an application fragment shader

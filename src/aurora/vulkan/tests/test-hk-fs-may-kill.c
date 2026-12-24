@@ -3241,16 +3241,44 @@ check_agx2_early_reject(enum agx_chip chip)
       CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
       dyn.cb.logic_op_enable = false;
 
-      /* Stencil-only read-only reject follows the same TIB-read rule. */
+      /* A stencil test that may reject runs in the prolog with or without
+       * blending: nothing else stops a stencil-hidden cutout early. */
       dyn.ds.depth.test_enable = false;
       dyn.ds.stencil.test_enable = true;
       dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
       dyn.ds.stencil.back.op.compare = VK_COMPARE_OP_EQUAL;
       in.depth_attachment = false;
       in.stencil_attachment = true;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = true;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = false;
+
+      /* A shader that can read input attachments from the tilebuffer keeps
+       * that variant. Blending takes the prolog test as before. */
+      main->local_read_nir = (void *)0x1;
       CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
       dyn.cb.attachments[0].blend_enable = true;
       CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = false;
+      main->local_read_nir = NULL;
+
+      /* The same next to a read-only depth test. */
+      dyn.ds.depth.test_enable = true;
+      in.depth_attachment = true;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+
+      /* An always-passing stencil test rejects nothing: the unblended cutout
+       * stays PUNCH_THROUGH and keeps HSR. */
+      dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+      dyn.ds.stencil.back.op.compare = VK_COMPARE_OP_ALWAYS;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+
+      /* A stencil write rules the prolog test out, as before. */
+      dyn.ds.stencil.front.write_mask = 0xff;
+      dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
 
       /* Read-only early-reject prolog itself marks uses_fbfetch_output so the
        * linker keeps TRANSLUCENT_PUNCH_THROUGH and blocks HSR promotion. */
