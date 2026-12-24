@@ -97,15 +97,17 @@ main(void)
       pipe_resource_reference(&res, NULL);
    }
 
-   /* R11G11B10_FLOAT and 2x/4x MSAA colour stay plain on G18G. */
+   /* R11G11B10_FLOAT compresses on G18G since #4199 (packed-float EOT). */
    struct pipe_resource r11_t = {
       .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R11G11B10_FLOAT,
       .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
    };
    struct pipe_resource *r11 = screen->resource_create(screen, &r11_t);
-   CHECK(r11 && !is_compressed(r11));
+   CHECK(r11 && is_compressed(r11));
    pipe_resource_reference(&r11, NULL);
+
+   /* 2x/4x MSAA colour stay plain on G18G. */
 
    static const unsigned msaa[] = {2, 4};
    for (unsigned i = 0; i < ARRAY_SIZE(msaa); ++i) {
