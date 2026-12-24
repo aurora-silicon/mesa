@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
+#include <random>
 #include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
@@ -29,6 +31,7 @@ class MatrixChain : public ::testing::Test {
  protected:
    nir_builder b;
    nir_def *instance = nullptr;
+   nir_variable *gl_position = nullptr;
 
    void begin(mesa_shader_stage stage = MESA_SHADER_VERTEX)
    {
@@ -36,6 +39,12 @@ class MatrixChain : public ::testing::Test {
       instance = stage == MESA_SHADER_VERTEX
                     ? nir_load_instance_id(&b)
                     : nir_load_local_invocation_index(&b);
+      gl_position = nullptr;
+      if (stage == MESA_SHADER_VERTEX) {
+         gl_position = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+         gl_position->data.location = VARYING_SLOT_POS;
+      }
    }
 
    void TearDown() override
@@ -164,10 +173,15 @@ class MatrixChain : public ::testing::Test {
       return out;
    }
 
+   /* The first four outputs of a vertex shader are its position */
    void store(const vec &v, unsigned base = 0)
    {
-      for (unsigned i = 0; i < v.size(); ++i)
-         nir_store_uvs_agx(&b, v[i], nir_imm_intN_t(&b, base + i, 16));
+      for (unsigned i = 0; i < v.size(); ++i) {
+         if (gl_position && base + i < 4)
+            nir_store_array_var_imm(&b, gl_position, base + i, v[i], 0x1);
+         else
+            nir_store_uvs_agx(&b, v[i], nir_imm_intN_t(&b, base + i, 16));
+      }
    }
 
    bool run()
@@ -274,11 +288,19 @@ class MatrixChain : public ::testing::Test {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_store_uvs_agx)
-               continue;
 
-            nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, 0);
-            unsigned i = nir_src_as_uint(intr->src[1]);
+            nir_scalar s;
+            unsigned i;
+            if (intr->intrinsic == nir_intrinsic_store_uvs_agx) {
+               s = nir_scalar_resolved(intr->src[0].ssa, 0);
+               i = nir_src_as_uint(intr->src[1]);
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               s = nir_scalar_resolved(intr->src[1].ssa, 0);
+               i = nir_src_as_uint(nir_src_as_deref(intr->src[0])->arr.index);
+            } else {
+               continue;
+            }
+
             if (out.size() <= i)
                out.resize(i + 1, NAN);
             EXPECT_TRUE(nir_scalar_is_const(s));
@@ -321,6 +343,191 @@ class MatrixChain : public ::testing::Test {
       begin(stage);
       build();
       EXPECT_FALSE(run());
+   }
+
+   /* Equal expressions get equal numbers, in all shaders of a test */
+   std::map<std::vector<uint64_t>, uint64_t> expressions;
+   typedef std::map<std::pair<nir_def *, unsigned>, uint64_t> numbers;
+
+   uint64_t number(const std::vector<uint64_t> &expression)
+   {
+      return expressions.emplace(expression, expressions.size()).first->second;
+   }
+
+   /* Conditions a block depends on, with the exits of the loops around it */
+   void number_control(nir_block *block, numbers &known,
+                       std::vector<uint64_t> &e)
+   {
+      for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+         if (n->type == nir_cf_node_if) {
+            e.push_back(number(
+               nir_get_scalar(nir_cf_node_as_if(n)->condition.ssa, 0), known));
+         } else if (n->type == nir_cf_node_loop) {
+            nir_foreach_block_in_cf_node(jump, n) {
+               nir_cf_node *parent = jump->cf_node.parent;
+               if (nir_block_ends_in_jump(jump) &&
+                   parent->type == nir_cf_node_if) {
+                  nir_def *exit = nir_cf_node_as_if(parent)->condition.ssa;
+                  e.push_back(number(nir_get_scalar(exit, 0), known));
+               }
+            }
+         }
+      }
+   }
+
+   uint64_t number(nir_scalar s, numbers &known)
+   {
+      s = nir_scalar_chase_movs(s);
+      if (nir_scalar_is_const(s))
+         return number({0, nir_scalar_as_uint(s)});
+
+      auto key = std::make_pair(s.def, s.comp);
+      auto it = known.find(key);
+      if (it != known.end())
+         return it->second;
+
+      /* Phis of a loop lead back to themselves */
+      known[key] = number({1, known.size()});
+
+      nir_instr *instr = nir_def_instr(s.def);
+      std::vector<uint64_t> e = {2, (uint64_t)instr->type};
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         const nir_op_info *info = &nir_op_infos[alu->op];
+         e.push_back(alu->op);
+         e.push_back(alu->fp_math_ctrl);
+         if (info->output_size)
+            e.push_back(s.comp);
+         for (unsigned i = 0; i < info->num_inputs; ++i) {
+            for (unsigned c = 0; c < MAX2(info->input_sizes[i], 1); ++c) {
+               unsigned channel = info->input_sizes[i] ? c : s.comp;
+               e.push_back(number(nir_get_scalar(alu->src[i].src.ssa,
+                                                 alu->src[i].swizzle[channel]),
+                                  known));
+            }
+         }
+      } else if (instr->type == nir_instr_type_phi) {
+         nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+            e.push_back(number(nir_get_scalar(src->src.ssa, s.comp), known));
+            number_control(src->pred, known, e);
+         }
+      } else {
+         EXPECT_EQ(instr->type, nir_instr_type_intrinsic);
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+         e.push_back(intr->intrinsic);
+         e.push_back(s.comp);
+         for (unsigned i = 0; i < info->num_indices; ++i)
+            e.push_back((uint32_t)intr->const_index[i]);
+         for (unsigned i = 0; i < info->num_srcs; ++i) {
+            for (unsigned c = 0; c < intr->src[i].ssa->num_components; ++c)
+               e.push_back(number(nir_get_scalar(intr->src[i].ssa, c), known));
+         }
+      }
+
+      return known[key] = number(e);
+   }
+
+   /* All the math behind gl_Position, down to the order of the operands */
+   std::vector<uint64_t> position_math()
+   {
+      std::vector<uint64_t> math;
+      numbers known;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_deref ||
+                nir_intrinsic_get_var(intr, 0) != gl_position)
+               continue;
+
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
+               math.push_back(deref->deref_type == nir_deref_type_array
+                                 ? nir_src_as_uint(deref->arr.index)
+                                 : c);
+               math.push_back(
+                  number(nir_get_scalar(intr->src[1].ssa, c), known));
+            }
+            number_control(block, known, math);
+         }
+      }
+      return math;
+   }
+
+   /* What the driver does: once ahead of nir_propagate_invariant(), and again
+    * when variables are gone */
+   void run_twice()
+   {
+      run();
+      if (nir_lower_vars_to_ssa(b.shader))
+         run();
+   }
+
+   /* A shader has the same position with and without other outputs. Returns if
+    * the pass changed it. */
+   bool expect_same_position(std::function<void(bool others)> build)
+   {
+      std::vector<uint64_t> before, math[2];
+      for (bool others : {false, true}) {
+         begin();
+         build(others);
+         if (!others) {
+            nir_shader *orig = b.shader;
+            b.shader = nir_shader_clone(NULL, orig);
+            nir_lower_vars_to_ssa(b.shader);
+            nir_variable *var = gl_position;
+            gl_position = nir_find_variable_with_location(
+               b.shader, nir_var_shader_out, VARYING_SLOT_POS);
+            before = position_math();
+            ralloc_free(b.shader);
+            b.shader = orig;
+            gl_position = var;
+         }
+         run_twice();
+         math[others] = position_math();
+         TearDown();
+      }
+
+      EXPECT_FALSE(math[0].empty());
+      EXPECT_EQ(math[0], math[1]);
+      return math[0] != before;
+   }
+
+   /* The product with a projection that has two elements in every row. No inner
+    * sum of (U * M) * v has more than one row. */
+   mat sparse_product(unsigned base, const mat &m)
+   {
+      mat u = uniform_matrix(base, 2, 2), t(m.size());
+      for (unsigned c = 0; c < m.size(); ++c) {
+         for (unsigned r = 0; r < 2; ++r) {
+            nir_def *x = nir_fmul(&b, u[0][r], m[c][r]);
+            t[c].push_back(nir_ffma_weak(&b, u[1][r], m[c][r + 2], x));
+         }
+      }
+      return t;
+   }
+
+   /* M * v + M2 * v2, as one matrix with eight columns */
+   void add_second_matrix(mat &m, vec &v)
+   {
+      nir_def *in = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 4);
+      for (const vec &column : instance_matrix(SSBO_BONES + 128, m[0].size()))
+         m.push_back(column);
+      for (unsigned c = 0; c < 4; ++c)
+         v.push_back(nir_channel(&b, in, c));
+   }
+
+   /* More terms than the pass looks at */
+   void add_long_tail(vec &p)
+   {
+      for (unsigned r = 0; r < p.size(); ++r) {
+         for (unsigned i = 0; i < 10; ++i) {
+            p[r] = nir_ffma(&b, per_instance(SSBO_BONES + i * 4 + r),
+                            per_instance(SSBO_BONES + 64 + i), p[r]);
+         }
+      }
    }
 };
 
@@ -830,4 +1037,457 @@ TEST_F(MatrixChain, SmallPositionIgnoresOtherOutputs)
       TearDown();
    }
    EXPECT_EQ(memcmp(positions[0].data(), positions[1].data(), 8), 0);
+}
+
+/* Motion vectors: the position of the last frame shares the inner sums. Rows of
+ * position have nobody else to share them with, and must not count these. With
+ * two matrices in a row, that is all that keeps it from being rewritten. */
+TEST_F(MatrixChain, PositionIgnoresRowsOfOtherOutputs)
+{
+   for (bool blend : {false, true}) {
+      EXPECT_FALSE(expect_same_position([&](bool others) {
+         mat m = instance_matrix();
+         vec v = position();
+         if (blend)
+            add_second_matrix(m, v);
+         store(mul_scalar(sparse_product(UBO_U, m), v), 0);
+         if (others)
+            store(mul_scalar(sparse_product(UBO_U2, m), v), 8);
+      }));
+   }
+}
+
+/* The other way around, one more row gets the sums of position for free */
+TEST_F(MatrixChain, OtherOutputsUseSumsOfPosition)
+{
+   begin();
+   mat m = instance_matrix();
+   add_camera(m);
+   vec v = position();
+   store(mul_scalar(mul_scalar(uniform_matrix(UBO_U), m), v), 0);
+   store(mul_scalar(mul_scalar(uniform_matrix(UBO_U2, 1), m), v), 8);
+   EXPECT_TRUE(run());
+   EXPECT_EQ(varying_ops(), 3u + 16 + 16 + 4);
+}
+
+/* Two rows share their sums, but adding an offset to every matrix element makes
+ * that a loss. Other outputs must not make up for it. */
+TEST_F(MatrixChain, PositionIgnoresSavingsOfOtherOutputs)
+{
+   EXPECT_FALSE(expect_same_position([&](bool others) {
+      mat m = instance_matrix(SSBO_M, 2, 2);
+      vec v = position(2);
+      mat t = mul_scalar(uniform_matrix(UBO_U, 2, 2), m);
+      for (unsigned c = 0; c < 2; ++c) {
+         for (unsigned r = 0; r < 2; ++r) {
+            t[c][r] =
+               nir_fadd(&b, t[c][r], per_instance(SSBO_BONES + c * 4 + r));
+         }
+      }
+      store(mul_scalar(t, v), 0);
+      if (others)
+         store(mul_scalar(mul_scalar(uniform_matrix(UBO_U2, 4, 2), m), v), 8);
+   }));
+}
+
+/* Position continues a sum that is an output as well. It is too long to be
+ * rewritten itself, so rewriting the other output has to leave it alone. */
+TEST_F(MatrixChain, PositionIgnoresOutputsOfPartialSums)
+{
+   EXPECT_FALSE(expect_same_position([&](bool others) {
+      mat u = uniform_matrix(UBO_U), m = instance_matrix();
+      add_camera(m);
+      vec p = mul_scalar(mul_scalar(u, m), position());
+      if (others)
+         store(p, 8);
+      add_long_tail(p);
+      store(p, 0);
+   }));
+}
+
+/* The same with vectors, where the other output only has one component. The
+ * copy that puts the vector back together must not turn the rest into rows. */
+TEST_F(MatrixChain, PositionIgnoresRewrittenComponents)
+{
+   EXPECT_FALSE(expect_same_position([&](bool others) {
+      mat u = uniform_matrix(UBO_U), m = instance_matrix();
+      add_camera(m);
+      nir_def *sum = nir_scalar_resolved(mul(mul(u, m), position())[0], 0).def;
+      ASSERT_EQ(sum->num_components, 4u);
+      if (others)
+         store({nir_channel(&b, sum, 3)}, 8);
+
+      vec p;
+      for (unsigned r = 0; r < 3; ++r)
+         p.push_back(nir_channel(&b, sum, r));
+      add_long_tail(p);
+      store(p, 0);
+   }));
+}
+
+/* Rows of position are far apart if a shader does something else in between */
+TEST_F(MatrixChain, PositionIgnoresBranchesOfOtherOutputs)
+{
+   EXPECT_TRUE(expect_same_position([&](bool others) {
+      mat u = uniform_matrix(UBO_U), m = instance_matrix();
+      add_camera(m);
+      mat t = mul_scalar(u, m);
+      vec v = position();
+      for (unsigned r = 0; r < 4; ++r) {
+         vec p;
+         mat row(4);
+         for (unsigned c = 0; c < 4; ++c)
+            row[c] = {t[c][r]};
+         store(mul_scalar(row, v), r);
+         if (others) {
+            nir_push_if(&b, nir_flt_imm(&b, uniform(UBO_U2 + r), 0.0f));
+            store({v[r]}, 8 + r);
+            nir_pop_if(&b, NULL);
+         }
+      }
+   }));
+}
+
+/* A vector with something else in it, which is not written to position */
+TEST_F(MatrixChain, PositionIgnoresMaskedComponents)
+{
+   EXPECT_FALSE(expect_same_position([&](bool others) {
+      mat m = instance_matrix();
+      vec v = position();
+      add_second_matrix(m, v);
+      vec p = mul_scalar(sparse_product(UBO_U, m), v), q = p;
+      if (others) {
+         q = mul_scalar(sparse_product(UBO_U2, m), v);
+         store(q, 8);
+      }
+      nir_store_var(&b, gl_position, collect({p[0], p[1], q[0], q[1]}), 0x3);
+   }));
+}
+
+/* One register for position and something else. After nir_lower_vars_to_ssa(),
+ * both go through the same phi. */
+TEST_F(MatrixChain, PositionIgnoresOtherComponents)
+{
+   expect_same_position([&](bool others) {
+      nir_variable *reg =
+         nir_local_variable_create(b.impl, glsl_vec4_type(), "reg");
+      mat m = instance_matrix();
+      vec v = position();
+      vec zero(4, nir_imm_float(&b, 0.0f));
+      nir_store_var(&b, reg, collect(zero), 0xf);
+
+      nir_push_if(&b, nir_flt_imm(&b, uniform(UBO_CAMERA), 0.0f));
+      {
+         vec p = mul_scalar(sparse_product(UBO_U, m), v);
+         p.resize(4, zero[0]);
+         if (others) {
+            vec q = mul_scalar(sparse_product(UBO_U2, m), v);
+            p[2] = q[0];
+            p[3] = q[1];
+         }
+         nir_store_var(&b, reg, collect(p), 0xf);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *x = nir_load_var(&b, reg);
+      store({nir_channel(&b, x, 0), nir_channel(&b, x, 1)}, 0);
+      if (others)
+         store({nir_channel(&b, x, 2), nir_channel(&b, x, 3)}, 8);
+   });
+}
+
+/* Both outputs go through the same variable, one after the other */
+TEST_F(MatrixChain, PositionIgnoresReusedVariables)
+{
+   expect_same_position([&](bool others) {
+      nir_variable *temp =
+         nir_local_variable_create(b.impl, glsl_vec2_type(), "temp");
+      mat m = instance_matrix();
+      vec v = position();
+      auto copy = [&](unsigned base, unsigned output) {
+         vec p = mul_scalar(sparse_product(base, m), v);
+         nir_store_var(&b, temp, collect(p), 0x3);
+         nir_def *x = nir_load_var(&b, temp);
+         store({nir_channel(&b, x, 0), nir_channel(&b, x, 1)}, output);
+      };
+      copy(UBO_U, 0);
+      if (others)
+         copy(UBO_U2, 8);
+   });
+}
+
+/* The number of iterations is part of position as well */
+TEST_F(MatrixChain, PositionIgnoresOtherOutputsInLoops)
+{
+   expect_same_position([&](bool others) {
+      nir_variable *sum =
+         nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+      mat m = instance_matrix();
+      vec v = position();
+      nir_store_var(&b, sum, nir_imm_float(&b, 0.0f), 0x1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         vec limit = mul_scalar(sparse_product(UBO_U, m), v);
+         if (others)
+            store(mul_scalar(sparse_product(UBO_U2, m), v), 8);
+         nir_def *x = nir_load_var(&b, sum);
+         nir_break_if(&b, nir_flt(&b, limit[0], x));
+         nir_break_if(&b, nir_flt(&b, limit[1], x));
+         nir_store_var(&b, sum, nir_fadd_imm(&b, x, 1.0f), 0x1);
+      }
+      nir_pop_loop(&b, loop);
+      store({nir_load_var(&b, sum)}, 0);
+   });
+}
+
+/* Variables only delay the rewrite until they are gone */
+TEST_F(MatrixChain, PositionInVariable)
+{
+   begin();
+   mat u = uniform_matrix(UBO_U), m = instance_matrix();
+   add_camera(m);
+   nir_variable *temp =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "temp");
+   nir_store_var(&b, temp, collect(mul(mul(u, m), position())), 0xf);
+   nir_def *x = nir_load_var(&b, temp);
+   for (unsigned c = 0; c < 4; ++c)
+      store({nir_channel(&b, x, c)}, c);
+
+   EXPECT_FALSE(run());
+   EXPECT_TRUE(nir_lower_vars_to_ssa(b.shader));
+   EXPECT_TRUE(run());
+   EXPECT_EQ(varying_ops(), 3u + 16 + 16);
+}
+
+/* The product is not needed for the output without jitter either: 16 for the
+ * inner sums, 4 for each row of the output, and 5 for each of the 2 that
+ * position adds something to */
+TEST_F(MatrixChain, JitteredPosition)
+{
+   auto build = [&](bool others) {
+      mat u = uniform_matrix(UBO_U), m = instance_matrix();
+      add_camera(m);
+      vec p = mul_scalar(mul_scalar(u, m), position());
+      if (others)
+         store(p, 8);
+      for (unsigned r = 0; r < 2; ++r)
+         p[r] = nir_ffma(&b, uniform(UBO_U2 + r), p[3], p[r]);
+      store(p, 0);
+   };
+
+   EXPECT_TRUE(expect_same_position(build));
+
+   begin();
+   build(true);
+   EXPECT_TRUE(run());
+   while (nir_opt_copy_prop(b.shader) || nir_opt_cse(b.shader))
+      ;
+   EXPECT_LE(varying_ops(), 3u + 16 + 4 * 4 + 2 * 5);
+}
+
+/* Only position gets to be reordered and invariant at the same time */
+TEST_F(MatrixChain, KeepsOtherInvariantOutputs)
+{
+   for (bool invariant : {false, true}) {
+      begin();
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = VARYING_SLOT_VAR0;
+      out->data.invariant = invariant;
+      mat u = uniform_matrix(UBO_U), m = instance_matrix();
+      add_camera(m);
+      nir_store_var(&b, out, collect(mul(mul(u, m), position())), 0xf);
+      EXPECT_EQ(run(), !invariant);
+      TearDown();
+   }
+}
+
+/* Positions of all shapes, next to outputs that use any part of them */
+TEST_F(MatrixChain, RandomOutputsLeavePositionAlone)
+{
+   const unsigned seeds = 2000;
+   unsigned changed = 0;
+
+   for (unsigned seed = 0; seed < seeds; ++seed) {
+      SCOPED_TRACE(testing::Message() << "seed " << seed);
+
+      changed += expect_same_position([&](bool others) {
+         /* Position does not get to see the numbers of the others */
+         std::mt19937 rng(seed), other_rng(seed + 0x10000);
+         auto pick = [&](unsigned n) { return (unsigned)(rng() % n); };
+         auto other = [&](unsigned n) { return (unsigned)(other_rng() % n); };
+
+         const unsigned rows = 2 + pick(3), columns = 2 + pick(3);
+         const unsigned form = pick(3), storage = pick(4);
+         const bool sparse = rows == 2 && pick(2);
+         const unsigned inner = sparse ? 4 : MAX2(rows, columns);
+
+         /* What the others can use: any scalar made so far */
+         vec pool;
+         unsigned slot = 8;
+         mat m;
+         vec v;
+
+         auto transform = [&](const mat &by, const vec &x) {
+            return form == 0   ? mul(by, x)
+                   : form == 1 ? mul_scalar(by, x)
+                               : mul_dot(by, x);
+         };
+         auto product = [&](unsigned base) {
+            if (sparse)
+               return sparse_product(base, m);
+            mat t, u = uniform_matrix(base, rows, inner);
+            for (const vec &column : m)
+               t.push_back(transform(u, column));
+            return t;
+         };
+         auto any = [&] { return pool[other(pool.size())]; };
+
+         auto interrupt = [&] {
+            if (!others || pool.empty() || other(3) == 0)
+               return;
+
+            const bool branch = other(4) == 0;
+            if (branch)
+               nir_push_if(&b, nir_flt_imm(&b, uniform(UBO_CAMERA + 8), 0.0f));
+
+            switch (other(9)) {
+            case 0: /* Any part of position */
+            case 1:
+               store({any()}, slot);
+               break;
+            case 2: /* Any part of position, continued in another way */
+               store({nir_fadd(&b, any(), uniform(UBO_CAMERA + 9))}, slot);
+               break;
+            case 3:
+               store({nir_ffma(&b, any(), any(), any())}, slot);
+               break;
+            case 4: /* The same through another projection */
+               if (!v.empty())
+                  store(transform(product(UBO_U2), v), slot);
+               break;
+            case 5: /* A row of the same projection */
+               if (!v.empty())
+                  store({transform(product(UBO_U), v)[other(rows)]}, slot);
+               break;
+            case 6: /* The vector after one matrix */
+               if (!v.empty())
+                  store(transform(m, v), slot);
+               break;
+            case 7: { /* Exact math */
+               unsigned saved = b.fp_math_ctrl;
+               b.fp_math_ctrl = nir_fp_exact;
+               store({nir_fadd(&b, any(), any())}, slot);
+               b.fp_math_ctrl = saved;
+               break;
+            }
+            default: /* Unrelated */
+               store(
+                  mul(mul(uniform_matrix(UBO_U2), instance_matrix(SSBO_BONES)),
+                      position()),
+                  slot);
+               break;
+            }
+            slot += 4;
+            if (branch)
+               nir_pop_if(&b, NULL);
+         };
+         auto add = [&](const vec &x) {
+            pool.insert(pool.end(), x.begin(), x.end());
+            interrupt();
+         };
+
+         m = instance_matrix(SSBO_M, inner, columns);
+         if (columns == 4 && inner == 4 && pick(2))
+            add_camera(m);
+         for (const vec &column : m)
+            pool.insert(pool.end(), column.begin(), column.end());
+         vec in = position(columns);
+         if (pick(4) == 0)
+            in = transform(uniform_matrix(UBO_U2 + 16, columns, columns), in);
+         v = in;
+         if (columns == 4 && inner == 4 && pick(4) == 0)
+            add_second_matrix(m, v);
+         add(v);
+
+         mat t = product(UBO_U);
+         const bool offset = pick(3) == 0;
+         for (unsigned c = 0; c < m.size(); ++c) {
+            for (unsigned r = 0; r < rows && offset; ++r) {
+               t[c][r] =
+                  nir_fadd(&b, t[c][r], per_instance(SSBO_BONES + c * 4 + r));
+            }
+            add(t[c]);
+         }
+
+         /* Vectors give all rows at once, scalars can be anywhere */
+         vec p;
+         if (form == 0) {
+            p = transform(t, v);
+            add(p);
+         } else {
+            for (unsigned r = 0; r < rows; ++r) {
+               mat row(m.size());
+               for (unsigned c = 0; c < m.size(); ++c)
+                  row[c] = {t[c][r]};
+               p.push_back((form == 2 && m.size() > 4 ? mul_scalar(row, v)
+                                                      : transform(row, v))[0]);
+               add({p[r]});
+            }
+         }
+
+         const unsigned tail = pick(4);
+         if (tail == 1) {
+            add_long_tail(p);
+         } else if (tail == 2) {
+            for (nir_def *&x : p)
+               x = nir_ffma(&b, uniform(UBO_U2 + 40), p[rows - 1], x);
+         }
+         add(p);
+
+         if (storage == 0) {
+            store(p, 0);
+            interrupt();
+            return;
+         }
+
+         /* A register with room for something else */
+         nir_variable *reg =
+            nir_local_variable_create(b.impl, glsl_vec4_type(), "reg");
+         vec x = p;
+         while (x.size() < 4)
+            x.push_back(others && other(2) ? any() : nir_imm_float(&b, 0.0f));
+         if (storage == 2) {
+            nir_store_var(&b, reg, collect(vec(4, uniform(UBO_CAMERA + 10))),
+                          0xf);
+            nir_push_if(&b, nir_flt_imm(&b, uniform(UBO_CAMERA + 11), 0.0f));
+         }
+         nir_store_var(&b, reg, collect(x), 0xf);
+         if (storage == 2)
+            nir_pop_if(&b, NULL);
+
+         nir_def *y = nir_load_var(&b, reg);
+         for (unsigned c = 0; c < 4; ++c) {
+            if (c < rows)
+               store({nir_channel(&b, y, c)}, c);
+            else if (others)
+               store({nir_channel(&b, y, c)}, 80 + c);
+         }
+
+         /* The register again, for others only */
+         if (others && storage == 3) {
+            nir_store_var(&b, reg, collect(vec{any(), any(), any(), any()}),
+                          0xf);
+            store({nir_channel(&b, nir_load_var(&b, reg), 1)}, 90);
+         }
+      });
+
+      if (HasFailure())
+         break;
+   }
+
+   /* Some have to be left alone, and others not */
+   EXPECT_GT(changed, seeds / 4);
+   EXPECT_LT(changed, seeds * 3 / 4);
 }

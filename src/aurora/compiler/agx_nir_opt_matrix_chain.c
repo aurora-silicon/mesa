@@ -4,6 +4,7 @@
  */
 
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
 #include "nir.h"
@@ -45,10 +46,21 @@
  * coordinates, and its sum is never split.
  *
  * Invariance. Position must come out the same in every shader that computes it
- * the same way. In stages with a position, what a row turns into depends on the
- * expression of that row and the rows next to it only, never on SSA indices or
- * on other users of the product, and the terms keep their evaluation order. The
- * pass has to run before nir_propagate_invariant() and
+ * the same way. A single row does not tell whether it is worth it: with a
+ * uniform vector u, a row of T * (V * u) looks like one of (U * M) * v, but no
+ * other row shares its inner sums. So the rows next to it have a say. For a
+ * scalar that position is computed from, only such rows and such uses count,
+ * because they are in every shader with the same position. Whatever a shader
+ * does for its other outputs never matters, nor do SSA indices or where the
+ * blocks of other outputs split the code, and the terms keep their evaluation
+ * order. Rows of other outputs may look at the ones of position, not the other
+ * way around.
+ *
+ * Variables hide which scalars those are, so rows that reach position through
+ * one wait for nir_lower_vars_to_ssa(). Other outputs marked invariant keep
+ * their math, except for what they have in common with position.
+ *
+ * The pass has to run before nir_propagate_invariant() and
  * agx_nir_preserve_position_order() mark these instructions, and before linking
  * can remove anything. It never touches NoContraction arithmetic, which is
  * already exact by then.
@@ -64,6 +76,9 @@
 #define MAX_OUTER   12
 #define MAX_INNER   8
 #define MAX_FACTORS 8
+
+/* Multiply-adds a group of rows has to save */
+#define MIN_SAVED 4
 
 /* a * b, or just a if b.def is NULL */
 struct mc_term {
@@ -83,11 +98,14 @@ struct mc_sum {
 struct mc_inner {
    unsigned count;
    struct mc_term terms[MAX_OUTER];
-   nir_block *block;
+
+   /* First node of the control flow list that computes this sum */
+   nir_cf_node *list;
    bool uniform;
 
-   /* Number of rows using this sum, and the last one counted */
-   unsigned rows;
+   /* Number of rows using this sum, how many of them are rows of position, and
+    * the last one counted */
+   unsigned rows, position_rows;
    uint32_t last_row;
 
    /* Next inner sum with the same hash, or -1 */
@@ -99,6 +117,9 @@ struct mc_inner {
 struct mc_match {
    nir_scalar root;
    uint32_t row;
+
+   /* Position is computed from this row */
+   bool position;
 
    unsigned nr_factors;
    nir_scalar factors[MAX_FACTORS];
@@ -126,6 +147,18 @@ enum {
    MC_OUTER = BITFIELD_BIT(2),
 };
 
+/* What a scalar is used for */
+enum mc_use {
+   /* Position is computed from it, without any variable in between */
+   MC_POSITION,
+
+   /* Position may be computed from it, through a variable that can hold other
+    * values too, or another invariant output is */
+   MC_KEEP,
+
+   MC_NUM_USES,
+};
+
 struct mc_ctx {
    nir_function_impl *impl;
 
@@ -133,6 +166,13 @@ struct mc_ctx {
    bool position;
 
    uint8_t *flags;
+
+   /* Components with each use, by SSA index. NULL without a position. */
+   nir_component_mask_t *uses[MC_NUM_USES];
+
+   /* Variables read to compute position or another invariant output */
+   struct set *kept_vars;
+
    struct util_dynarray matches;
    struct util_dynarray inners;
    struct hash_table_u64 *inner_ht;
@@ -437,12 +477,6 @@ gather_flags(struct mc_ctx *ctx)
    }
 }
 
-static bool
-has_flag(const struct mc_ctx *ctx, nir_scalar s, uint8_t flag)
-{
-   return !s.def ? flag == MC_UNIFORM : ctx->flags[s.def->index] & flag;
-}
-
 static nir_loop *
 innermost_loop(nir_block *block)
 {
@@ -452,6 +486,198 @@ innermost_loop(nir_block *block)
    }
 
    return NULL;
+}
+
+/* Channels of a source that some components of the result are computed from */
+static nir_component_mask_t
+alu_src_channels(const nir_alu_instr *alu, unsigned src,
+                 nir_component_mask_t comps)
+{
+   const uint8_t *swizzle = alu->src[src].swizzle;
+   const unsigned size = nir_op_infos[alu->op].input_sizes[src];
+   nir_component_mask_t channels = 0;
+
+   if (nir_op_is_vec(alu->op))
+      return comps & BITFIELD_BIT(src) ? BITFIELD_BIT(swizzle[0]) : 0;
+
+   for (unsigned c = 0; c < (size ? size : alu->def.num_components); ++c) {
+      if (size ? comps != 0 : comps & BITFIELD_BIT(c))
+         channels |= BITFIELD_BIT(swizzle[c]);
+   }
+
+   return channels;
+}
+
+/* Components of the result with a use. For instructions without a result, it
+ * tells whether they store a value with that use. */
+static nir_component_mask_t
+instr_uses(const struct mc_ctx *ctx, nir_instr *instr, enum mc_use use)
+{
+   nir_def *def = nir_instr_def(instr);
+   if (def)
+      return ctx->uses[use][def->index];
+   if (instr->type != nir_instr_type_intrinsic)
+      return 0;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_copy_deref)
+      return 0;
+
+   /* Without a variable, this is memory that others can write as well. What
+    * position reads from there is an input. */
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var)
+      return 0;
+
+   bool used;
+   if (use == MC_POSITION) {
+      used = var->data.mode == nir_var_shader_out &&
+             var->data.location == VARYING_SLOT_POS;
+   } else {
+      used = var->data.invariant || _mesa_set_search(ctx->kept_vars, var);
+   }
+
+   return used ? (nir_component_mask_t)~0 : 0;
+}
+
+struct mc_trace {
+   struct mc_ctx *ctx;
+   enum mc_use use;
+   bool progress;
+};
+
+static void
+trace_def(struct mc_trace *trace, nir_def *def, nir_component_mask_t comps)
+{
+   nir_component_mask_t *uses = &trace->ctx->uses[trace->use][def->index];
+   trace->progress |= (comps & ~*uses) != 0;
+   *uses |= comps;
+}
+
+static bool
+trace_src(nir_src *src, void *data)
+{
+   trace_def(data, src->ssa, nir_component_mask(src->ssa->num_components));
+   return true;
+}
+
+/* Conditions between a node and one of its parents, or all if that is NULL */
+static void
+trace_conditions(struct mc_trace *trace, nir_cf_node *node,
+                 const nir_cf_node *parent)
+{
+   for (nir_cf_node *n = node->parent; n != parent; n = n->parent) {
+      if (n->type == nir_cf_node_if)
+         trace_def(trace, nir_cf_node_as_if(n)->condition.ssa, 1);
+   }
+}
+
+/* Everything that decides whether, and how often, a block runs */
+static void
+trace_control(struct mc_trace *trace, nir_block *block)
+{
+   trace_conditions(trace, &block->cf_node, NULL);
+
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type != nir_cf_node_loop)
+         continue;
+
+      nir_foreach_block_in_cf_node(jump, n) {
+         if (nir_block_ends_in_jump(jump) &&
+             innermost_loop(jump) == nir_cf_node_as_loop(n))
+            trace_conditions(trace, &jump->cf_node, n);
+      }
+   }
+}
+
+static void
+trace_instr(struct mc_trace *trace, nir_instr *instr,
+            nir_component_mask_t comps)
+{
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         trace_def(trace, alu->src[i].src.ssa, alu_src_channels(alu, i, comps));
+      return;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         trace_def(trace, src->src.ssa, comps);
+         trace_control(trace, src->pred);
+      }
+      return;
+   }
+
+   nir_intrinsic_instr *intr = instr->type == nir_instr_type_intrinsic
+                                  ? nir_instr_as_intrinsic(instr)
+                                  : NULL;
+   if (intr && intr->intrinsic == nir_intrinsic_store_deref) {
+      trace_src(&intr->src[0], trace);
+      trace_def(trace, intr->src[1].ssa, nir_intrinsic_write_mask(intr));
+      return;
+   }
+
+   nir_foreach_src(instr, trace_src, trace);
+   if (!intr)
+      return;
+
+   nir_variable *var = NULL;
+   if (intr->intrinsic == nir_intrinsic_load_deref)
+      var = nir_intrinsic_get_var(intr, 0);
+   else if (intr->intrinsic == nir_intrinsic_copy_deref)
+      var = nir_intrinsic_get_var(intr, 1);
+
+   if (var && !_mesa_set_search(trace->ctx->kept_vars, var)) {
+      _mesa_set_add(trace->ctx->kept_vars, var);
+      trace->progress = true;
+   }
+}
+
+/* Find out what position is computed from. Going backwards finds all of it at
+ * once, except for what comes around in a loop. */
+static void
+gather_uses(struct mc_ctx *ctx)
+{
+   struct mc_trace trace = {.ctx = ctx};
+
+   do {
+      trace.progress = false;
+
+      nir_foreach_block_reverse(block, ctx->impl) {
+         bool used[MC_NUM_USES] = {false};
+
+         nir_foreach_instr_reverse(instr, block) {
+            for (trace.use = 0; trace.use < MC_NUM_USES; ++trace.use) {
+               nir_component_mask_t comps = instr_uses(ctx, instr, trace.use);
+               if (!comps)
+                  continue;
+
+               trace_instr(&trace, instr, comps);
+               used[trace.use] = true;
+            }
+         }
+
+         for (trace.use = 0; trace.use < MC_NUM_USES; ++trace.use) {
+            if (used[trace.use])
+               trace_control(&trace, block);
+         }
+      }
+   } while (trace.progress);
+}
+
+static bool
+has_use(const struct mc_ctx *ctx, nir_scalar s, enum mc_use use)
+{
+   return ctx->uses[use] &&
+          (ctx->uses[use][s.def->index] & BITFIELD_BIT(s.comp));
+}
+
+static bool
+has_flag(const struct mc_ctx *ctx, nir_scalar s, uint8_t flag)
+{
+   return !s.def ? flag == MC_UNIFORM : ctx->flags[s.def->index] & flag;
 }
 
 static bool
@@ -644,11 +870,22 @@ composes_uniforms(const struct mc_ctx *ctx, const struct mc_row *row,
    return true;
 }
 
-static int32_t
-get_inner(struct mc_ctx *ctx, const struct mc_sum *sum, nir_block *block,
-          uint32_t row)
+/* Blocks of a control flow list run together, and each dominates the ones after
+ * it. So they can share sums, however often others split the list. */
+static nir_cf_node *
+first_in_list(nir_cf_node *node)
 {
-   uint64_t hash = block->index;
+   for (nir_cf_node *prev; (prev = nir_cf_node_prev(node));)
+      node = prev;
+
+   return node;
+}
+
+static int32_t
+get_inner(struct mc_ctx *ctx, const struct mc_sum *sum, nir_cf_node *list,
+          uint32_t row, bool position)
+{
+   uint64_t hash = (uintptr_t)list;
    bool uniform = ctx->position;
    for (unsigned i = 0; i < sum->count; ++i) {
       hash = (hash ^ scalar_key(sum->terms[i].a)) * 0x9e3779b97f4a7c15ull;
@@ -665,7 +902,7 @@ get_inner(struct mc_ctx *ctx, const struct mc_sum *sum, nir_block *block,
    for (int32_t i = (int32_t)head - 1; i >= 0;) {
       struct mc_inner *it =
          util_dynarray_element(&ctx->inners, struct mc_inner, i);
-      bool same = it->count == sum->count && it->block == block;
+      bool same = it->count == sum->count && it->list == list;
       for (unsigned t = 0; t < sum->count && same; ++t) {
          same = scalar_same(it->terms[t].a, sum->terms[t].a) &&
                 scalar_same(it->terms[t].b, sum->terms[t].b);
@@ -675,6 +912,7 @@ get_inner(struct mc_ctx *ctx, const struct mc_sum *sum, nir_block *block,
          if (it->last_row != row) {
             it->last_row = row;
             it->rows++;
+            it->position_rows += position;
          }
          return i;
       }
@@ -684,9 +922,10 @@ get_inner(struct mc_ctx *ctx, const struct mc_sum *sum, nir_block *block,
 
    struct mc_inner inner = {
       .count = sum->count,
-      .block = block,
+      .list = list,
       .uniform = uniform,
       .rows = 1,
+      .position_rows = position,
       .last_row = row,
       .next = (int32_t)head - 1,
    };
@@ -706,6 +945,7 @@ match_factors(struct mc_ctx *ctx, const struct mc_row *row, uint32_t row_index,
    struct mc_match m = {
       .root = row->root,
       .row = row_index,
+      .position = has_use(ctx, row->root, MC_POSITION),
       .nr_factors = count,
       .ops_before = sum_ops(&row->outer),
    };
@@ -813,11 +1053,12 @@ match_factors(struct mc_ctx *ctx, const struct mc_row *row, uint32_t row_index,
       }
    }
 
-   nir_block *block = nir_def_instr(row->root.def)->block;
+   nir_cf_node *list =
+      first_in_list(&nir_def_instr(row->root.def)->block->cf_node);
    for (unsigned f = 0; f < count; ++f) {
       m.factors[f] = factors[f];
       m.inner[f] = inner[f].count
-                      ? get_inner(ctx, &inner[f], block, row_index)
+                      ? get_inner(ctx, &inner[f], list, row_index, m.position)
                       : -1;
    }
 
@@ -894,19 +1135,54 @@ match_row(struct mc_ctx *ctx, nir_scalar root, uint32_t row_index)
    }
 }
 
-/* A partial sum is part of the row it ends up in, not a row of its own */
+/* A partial sum is part of the row it ends up in, not a row of its own. If
+ * position is computed from it, only position gets to tell: rewriting it for
+ * another output would change position too. The next step can still do that
+ * once position has been rewritten and does not use the sum anymore. */
 static bool
-is_row(nir_alu_instr *alu)
+is_row(const struct mc_ctx *ctx, nir_scalar s)
 {
-   nir_foreach_use_including_if(use, &alu->def) {
+   const bool position = has_use(ctx, s, MC_POSITION);
+
+   nir_foreach_use_including_if(use, s.def) {
       if (nir_src_is_if(use))
          return true;
 
       nir_instr *instr = nir_src_use_instr(use);
-      if (instr->type != nir_instr_type_alu)
-         return true;
+      nir_component_mask_t comps = position
+                                      ? instr_uses(ctx, instr, MC_POSITION)
+                                      : (nir_component_mask_t)~0;
 
+      if (instr->type != nir_instr_type_alu) {
+         if (instr->type == nir_instr_type_phi)
+            comps &= BITFIELD_BIT(s.comp);
+         if (comps)
+            return true;
+         continue;
+      }
+
+      /* The components of the result that are computed from s */
       nir_alu_instr *user = nir_instr_as_alu(instr);
+      const unsigned src = container_of(use, nir_alu_src, src) - user->src;
+      for (unsigned c = 0; c < user->def.num_components; ++c) {
+         if (!(alu_src_channels(user, src, BITFIELD_BIT(c)) &
+               BITFIELD_BIT(s.comp)))
+            comps &= ~BITFIELD_BIT(c);
+      }
+      comps &= nir_component_mask(user->def.num_components);
+      if (!comps)
+         continue;
+
+      /* sum_collect() does not see copies. Rewriting a part of a vector leaves
+       * some behind, which must not make a difference. */
+      if (nir_op_is_vec_or_mov(user->op)) {
+         u_foreach_bit(c, comps) {
+            if (is_row(ctx, nir_get_scalar(&user->def, c)))
+               return true;
+         }
+         continue;
+      }
+
       bool addend = user->op == nir_op_fadd ||
                     ((user->op == nir_op_ffma || user->op == nir_op_ffma_weak) &&
                      use == &user->src[2].src);
@@ -936,7 +1212,8 @@ match_score(struct mc_ctx *ctx, const struct mc_match *m)
       const struct mc_inner *inner = match_inner(ctx, m, f);
       if (!inner)
          continue;
-      if (inner->rows < 2 && !inner->uniform)
+      if (!inner->uniform &&
+          (m->position ? inner->position_rows : inner->rows) < 2)
          return -1;
 
       /* U * (M * v) has the same shape as (U * M) * v, with the vector as the
@@ -1114,12 +1391,14 @@ rewrite_matches(struct mc_ctx *ctx)
    unsigned inners = util_dynarray_num_elements(&ctx->inners, struct mc_inner);
    unsigned *parent = malloc(nr * sizeof(*parent));
    int *saved = calloc(nr, sizeof(*saved));
-   int32_t *owner = malloc(inners * sizeof(*owner));
+   /* First row with an inner sum: of other outputs, and of position */
+   int32_t (*owner)[2] = malloc(inners * sizeof(*owner));
    struct hash_table_u64 *removed = _mesa_hash_table_u64_create(NULL);
    if (!parent || !saved || !owner)
       goto out;
 
-   /* Rows of a product share their inner sums. Decide for all at once. */
+   /* Rows of a product share their inner sums. Decide for all at once, but
+    * keep the rows of position to themselves. */
    memset(owner, -1, inners * sizeof(*owner));
    for (unsigned i = 0; i < nr; ++i) {
       mark_outer(ctx, matches[i].root, MAX_OUTER);
@@ -1128,10 +1407,12 @@ rewrite_matches(struct mc_ctx *ctx)
          int32_t x = matches[i].inner[f];
          if (x < 0)
             continue;
-         if (owner[x] < 0)
-            owner[x] = i;
+
+         int32_t *first = &owner[x][matches[i].position];
+         if (*first < 0)
+            *first = i;
          else
-            parent[find_root(parent, i)] = find_root(parent, owner[x]);
+            parent[find_root(parent, i)] = find_root(parent, *first);
       }
 
       /* An element is only gone once all rows using it are rewritten. Position
@@ -1149,8 +1430,13 @@ rewrite_matches(struct mc_ctx *ctx)
       }
    }
 
-   for (unsigned i = 0; i < nr; ++i) {
+   /* Position decides first. The others get the sums that it computes for free */
+   for (unsigned n = 0; n < 2 * nr; ++n) {
+      const unsigned i = n % nr;
       const struct mc_match *m = &matches[i];
+      if (m->position != (n < nr))
+         continue;
+
       int *save = &saved[find_root(parent, i)];
       unsigned factors = 0;
 
@@ -1160,7 +1446,11 @@ rewrite_matches(struct mc_ctx *ctx)
             continue;
 
          factors++;
-         if (owner[x] == (int32_t)i)
+         if (owner[x][m->position] != (int32_t)i)
+            continue;
+
+         const int32_t position = m->position ? -1 : owner[x][true];
+         if (position < 0 || saved[find_root(parent, position)] < MIN_SAVED)
             *save -= inner_ops(match_inner(ctx, m, f));
       }
 
@@ -1196,7 +1486,7 @@ rewrite_matches(struct mc_ctx *ctx)
       b.fp_math_ctrl = nir_fp_fast_math;
 
       for (; i < nr && matches[i].root.def == old; ++i) {
-         if (saved[find_root(parent, i)] < 4)
+         if (saved[find_root(parent, i)] < MIN_SAVED)
             continue;
 
          nir_def *def = emit_match(ctx, &b, &matches[i]);
@@ -1232,32 +1522,29 @@ out:
    return progress;
 }
 
+/* Only sums can be rows. Skipping shaders with few products as well would let
+ * other outputs decide about position. */
 static bool
-opt_impl(nir_function_impl *impl)
+has_free_sum(nir_function_impl *impl)
 {
-   /* The smallest product worth it is 2x2x2 by 2 */
-   unsigned products = 0;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_alu)
-            continue;
-
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->def.bit_size != 32 || alu->fp_math_ctrl != nir_fp_fast_math)
-            continue;
-         if (alu->op == nir_op_fmul || is_sum_op(alu->op)) {
-            products += nir_op_infos[alu->op].output_size
-                           ? nir_op_infos[alu->op].input_sizes[0]
-                           : alu->def.num_components;
-         }
+         nir_def *def = nir_instr_def(instr);
+         if (def && is_free_sum(nir_get_scalar(def, 0)))
+            return true;
       }
    }
 
-   if (products == 0)
+   return false;
+}
+
+static bool
+opt_impl(nir_function_impl *impl)
+{
+   if (!has_free_sum(impl))
       return nir_no_progress(impl);
 
    nir_index_ssa_defs(impl);
-   nir_metadata_require(impl, nir_metadata_block_index);
 
    const mesa_shader_stage stage = impl->function->shader->info.stage;
    struct mc_ctx ctx = {
@@ -1267,12 +1554,21 @@ opt_impl(nir_function_impl *impl)
       .matches = UTIL_DYNARRAY_INIT,
       .inners = UTIL_DYNARRAY_INIT,
    };
-   if (!ctx.flags)
-      return nir_no_progress(impl);
+   for (unsigned u = 0; u < MC_NUM_USES && ctx.position; ++u)
+      ctx.uses[u] = calloc(impl->ssa_alloc, sizeof(*ctx.uses[u]));
+
+   bool progress = false;
+   if (!ctx.flags || (ctx.position && (!ctx.uses[0] || !ctx.uses[1])))
+      goto out;
 
    ctx.inner_ht = _mesa_hash_table_u64_create(NULL);
    ctx.remap = _mesa_hash_table_u64_create(NULL);
    gather_flags(&ctx);
+
+   if (ctx.position) {
+      ctx.kept_vars = _mesa_pointer_set_create(NULL);
+      gather_uses(&ctx);
+   }
 
    uint32_t row = 1;
    nir_foreach_block(block, impl) {
@@ -1283,20 +1579,31 @@ opt_impl(nir_function_impl *impl)
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          if (!is_sum_op(alu->op) || alu->def.bit_size != 32 ||
              alu->fp_math_ctrl != nir_fp_fast_math ||
-             !(ctx.flags[alu->def.index] & MC_VARYING) || !is_row(alu))
+             !(ctx.flags[alu->def.index] & MC_VARYING))
             continue;
 
-         for (unsigned c = 0; c < alu->def.num_components; ++c)
-            match_row(&ctx, nir_get_scalar(&alu->def, c), row++);
+         for (unsigned c = 0; c < alu->def.num_components; ++c) {
+            nir_scalar s = nir_get_scalar(&alu->def, c);
+            if (has_use(&ctx, s, MC_KEEP) && !has_use(&ctx, s, MC_POSITION))
+               continue;
+
+            if (is_row(&ctx, s))
+               match_row(&ctx, s, row++);
+         }
       }
    }
 
-   bool progress = rewrite_matches(&ctx);
+   progress = rewrite_matches(&ctx);
 
+   _mesa_set_destroy(ctx.kept_vars, NULL);
    _mesa_hash_table_u64_destroy(ctx.remap);
    _mesa_hash_table_u64_destroy(ctx.inner_ht);
    util_dynarray_fini(&ctx.inners);
    util_dynarray_fini(&ctx.matches);
+
+out:
+   for (unsigned u = 0; u < MC_NUM_USES; ++u)
+      free(ctx.uses[u]);
    free(ctx.flags);
 
    return nir_progress(progress, impl, nir_metadata_control_flow);
