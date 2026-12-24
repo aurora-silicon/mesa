@@ -1385,6 +1385,12 @@ struct hk_render_registers {
    uint8_t color_compressed_mask;
 };
 
+enum PACKED hk_layout_support {
+   HK_LAYOUT_UNKNOWN = 0,
+   HK_LAYOUT_SUPPORTED,
+   HK_LAYOUT_UNSUPPORTED,
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1411,6 +1417,12 @@ struct hk_rendering_state {
     * The layout is immutable after BeginRendering except for the one
     * attachmentless late-sample transition, which refreshes this value. */
    bool g17p_rt0_layout_supported;
+
+   /* Whether M5 can draw to these colour attachments, once a draw has asked
+    * (hk_m5_draw_mrt_layout_supported()). Whoever changes the attachments or
+    * the tilebuffer layout of a pass that has draws sets this back to
+    * HK_LAYOUT_UNKNOWN. */
+   enum hk_layout_support m5_mrt_layout;
 
    uint32_t color_att_count;
    /* Active attachment subset for the current API render pass instance.

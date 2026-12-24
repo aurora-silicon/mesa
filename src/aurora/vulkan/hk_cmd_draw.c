@@ -2704,6 +2704,19 @@ hk_m5_mrt_layout_supported(const struct hk_rendering_state *render)
    return true;
 }
 
+/* hk_m5_mrt_layout_supported() for the draws of the current pass, which all
+ * have the same layout. */
+static inline bool
+hk_m5_draw_mrt_layout_supported(struct hk_rendering_state *render)
+{
+   if (unlikely(render->m5_mrt_layout == HK_LAYOUT_UNKNOWN)) {
+      render->m5_mrt_layout = hk_m5_mrt_layout_supported(render)
+                                 ? HK_LAYOUT_SUPPORTED
+                                 : HK_LAYOUT_UNSUPPORTED;
+   }
+   return render->m5_mrt_layout == HK_LAYOUT_SUPPORTED;
+}
+
 /* A tile shader is device-owned. Cache only its immutable launch bytes;
  * every pass still allocates and publishes its own program and descriptors.
  * Preserve the normal load schedule and fall back for non-fitting addresses. */
@@ -7267,6 +7280,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    }
    render->flags = info->flags;
    render->resumed_in_cb = false;
+   /* The colour attachments and their resolves can change below. */
+   render->m5_mrt_layout = HK_LAYOUT_UNKNOWN;
    render->active_color_mask = subset.active_color_mask;
    render->deferred_color_mask = deferred_color_mask;
    render->active_depth = subset.active_depth;
@@ -19899,7 +19914,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
           (gfx->object_type != AGX_OBJECT_TYPE_TRIANGLE &&
            gfx->object_type != AGX_OBJECT_TYPE_LINE &&
            gfx->object_type != AGX_OBJECT_TYPE_POINT_SPRITE_UV01) ||
-          (render->color_att_count > 1 && !hk_m5_mrt_layout_supported(render)) ||
+          (render->color_att_count > 1 &&
+           !hk_m5_draw_mrt_layout_supported(&gfx->render)) ||
           !depth_format || !stencil_format ||
           (!discard && render->tilebuffer.nr_samples != 1 &&
            !((render->tilebuffer.nr_samples == 2 ||
