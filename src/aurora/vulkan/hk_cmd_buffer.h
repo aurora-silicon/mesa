@@ -6082,6 +6082,13 @@ struct hk_cmd_buffer {
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
     * patched before submission if border/minLod emulation activates later. */
    struct util_dynarray lazy_twin_sites;
+   /* A reference on each struct hk_lazy_twin_ref the sites use, until the
+    * sites are dropped. The sites have none of their own: all threads that
+    * record with a shader would write to its counter in each draw. The last
+    * ones added are in lazy_twin_held[], by a hash of the pointer. One that
+    * was replaced there is added again when it is next used. */
+   struct util_dynarray lazy_twin_refs;
+   struct hk_lazy_twin_ref *lazy_twin_held[32];
    struct util_dynarray lazy_twin_bos;
    struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;

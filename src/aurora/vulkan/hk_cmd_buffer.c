@@ -880,6 +880,25 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       site->needs_minmax = false;
 }
 
+/* Keep ref alive until hk_cmd_buffer_reset_lazy_twin_sites(). */
+static bool
+hk_cmd_buffer_hold_lazy_twin_ref(struct hk_cmd_buffer *cmd,
+                                 struct hk_lazy_twin_ref *ref)
+{
+   static_assert(ARRAY_SIZE(cmd->lazy_twin_held) == 32, "5-bit index");
+   const unsigned index =
+      ((uint64_t)(uintptr_t)ref * UINT64_C(0x9e3779b97f4a7c15)) >> 59;
+   if (likely(cmd->lazy_twin_held[index] == ref))
+      return true;
+   struct hk_lazy_twin_ref **held =
+      util_dynarray_grow(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, 1);
+   if (!held)
+      return false;
+   *held = hk_lazy_twin_ref_ref(ref);
+   cmd->lazy_twin_held[index] = ref;
+   return true;
+}
+
 uint32_t
 hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                  const struct hk_lazy_twin_site *site)
@@ -888,25 +907,26 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
        !site->lod_bias_trigger_mask && !site->long_texel_trigger_mask &&
        !site->min_lod_unemulated_mask)
       return 0;
+   bool held;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
       if (!site->fs2cs.vs_ref || !site->fs2cs.fs_ref)
          return 0;
-   } else if (!site->ref) {
-      return 0;
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->fs2cs.vs_ref) &&
+             hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->fs2cs.fs_ref);
+   } else {
+      if (!site->ref)
+         return 0;
+      held = hk_cmd_buffer_hold_lazy_twin_ref(cmd, site->ref);
    }
    struct hk_lazy_twin_site *dst =
-      util_dynarray_grow(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, 1);
+      held ? util_dynarray_grow(&cmd->lazy_twin_sites,
+                                struct hk_lazy_twin_site, 1)
+           : NULL;
    if (!dst) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return 0;
    }
    *dst = *site;
-   if (dst->kind == HK_LAZY_TWIN_SITE_FS2CS) {
-      hk_lazy_twin_ref_ref(dst->fs2cs.vs_ref);
-      hk_lazy_twin_ref_ref(dst->fs2cs.fs_ref);
-   } else {
-      hk_lazy_twin_ref_ref(dst->ref);
-   }
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -933,15 +953,13 @@ void
 hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
-      if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
-         hk_lazy_twin_ref_unref(site->fs2cs.vs_ref);
-         hk_lazy_twin_ref_unref(site->fs2cs.fs_ref);
-      } else {
-         hk_lazy_twin_ref_unref(site->ref);
-      }
-   }
    util_dynarray_clear(&cmd->lazy_twin_sites);
+   if (cmd->lazy_twin_refs.size) {
+      util_dynarray_foreach(&cmd->lazy_twin_refs, struct hk_lazy_twin_ref *, ref)
+         hk_lazy_twin_ref_unref(*ref);
+      util_dynarray_clear(&cmd->lazy_twin_refs);
+      memset(cmd->lazy_twin_held, 0, sizeof(cmd->lazy_twin_held));
+   }
    util_dynarray_clear(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
@@ -1550,6 +1568,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
+   util_dynarray_fini(&cmd->lazy_twin_refs);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&cmd->large_bos);
@@ -1607,6 +1626,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
+   cmd->lazy_twin_refs = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_minmax_uab_sets = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
