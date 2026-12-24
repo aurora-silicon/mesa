@@ -2108,6 +2108,8 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;
+   /* The fragment program is only right for draws of one instance. */
+   bool single_instance;
    bool dynbuf_bypass_ready;
    bool vb_has_base_source;
    bool vb_has_clamp_source;
@@ -2340,6 +2342,10 @@ struct hk_graphics_state {
     * shaders are flushed, from the topology that later sets provoking. */
    bool first_fan;
 
+   /* hk_draw() is recording a direct draw of one instance. Every other way to
+    * record a draw leaves this false. */
+   bool single_instance;
+
    struct {
       enum agx_visibility_mode mode;
 
@@ -2553,6 +2559,8 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
+      uint64_t zero_flat;
    } fast_link_fs;
 
    /* Saved VkRenderingInfo for a pass-merge continuation with speculative
@@ -3224,6 +3232,13 @@ struct hk_cs {
     * on this stream. Keeps earlier retired or other-stream transfers from
     * poisoning subsequent pure-SSBO compute barriers. */
    bool has_unflushed_xfer_write;
+   /* AGX3 CDM: set alongside has_unflushed_xfer_write when a tiled image
+    * upload (hk_tiled_upload_pending_flush(), hk_g17p_tiled_upload(), or
+    * hk_dispatch_raw_image_copy() with dest_tiled) wrote tiled image memory
+    * via global stores without setting cdm_stream_has_images. Prevents
+    * catch-all non-transfer MEMORY_READ barriers from deferring the strong
+    * visibility flush for those image uploads. Cleared on any strong flush. */
+   bool has_unflushed_tiled_upload;
 
    /* Per-stream flag set alongside has_unflushed_xfer_write whenever a
     * transfer write in this CDM stream may target an image (or sparse /
@@ -3319,6 +3334,14 @@ struct hk_cs {
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
     * explicit INDIRECT_COMMAND_READ_BIT). Cleared on any strong CDM flush. */
    bool pending_indirect_arg_flush;
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush or
+    * pending_xfer_visibility_flush when a deferred barrier carried
+    * VK_ACCESS_2_MEMORY_READ_BIT in a compute-capable destination scope.
+    * Materializes a strong visibility flush before any non-meta compute or
+    * ray-tracing dispatch with a bound descriptor buffer (buffer_active != 0)
+    * or shader binding table (trace_rays_addr != 0), or at stream close.
+    * Cleared on any strong CDM flush. */
+   bool pending_memory_read_flush;
    /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
     * indirect command reads (hk_dependency_covers_indirect_read()) ran while
     * prior stream writes were not yet behind a wide-visibility flush
@@ -4831,10 +4854,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4866,10 +4891,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -6058,7 +6085,8 @@ struct hk_cmd_buffer {
           * so a disjoint following render pass must flush it first. */
          bool non_att_visible;
          /* Finalized clear-only VDM stream kept alive when an empty clear
-          * pass is deferred on native AGX3 / M5. Dropped if every cleared
+          * pass, or on M5 vkCmdClear*Image() of a compressed image, is
+          * deferred on native AGX3 / M5. Dropped if every cleared
           * attachment it owns is absorbed or superseded; left in
           * control_streams when a later render pass flushes it, so the clear
           * stays on VDM without a VDM->CDM->VDM crossing; dropped for a
