@@ -1818,6 +1818,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_sizes,
+        'embedded',
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
