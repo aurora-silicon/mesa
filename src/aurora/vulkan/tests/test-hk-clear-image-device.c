@@ -260,18 +260,16 @@ pass(VkCommandBuffer cb, const struct target *t)
    PROC(CmdEndRendering)(cb);
 }
 
-/* Whether a level of the image has compression metadata for the aspect. */
+/* Whether a level of the image has compression metadata. The stencil of a
+ * two-plane image can have its own, and one render clears both. */
 static bool
-compressed(const struct hk_image *image, VkImageAspectFlags aspects,
-           unsigned level)
+compressed(const struct hk_image *image, unsigned level)
 {
-   /* No chip here compresses the stencil plane of a two-plane image. */
-   if (image->plane_count > 1) {
-      CHECK(
-         !ail_is_level_logically_compressed(&image->planes[1].layout, level));
-      CHECK(aspects == ZS);
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      if (ail_is_level_logically_compressed(&image->planes[p].layout, level))
+         return true;
    }
-   return ail_is_level_logically_compressed(&image->planes[0].layout, level);
+   return false;
 }
 
 static void
@@ -298,7 +296,7 @@ check(VkCommandPool pool, const struct test *t, enum next next)
    bool dispatches = false;
    for (unsigned l = range.baseMipLevel;
         l < (t->one ? t->level + 1 : MAX2(t->levels, 1)); ++l) {
-      if (needs_render && compressed(image, target.aspects, l))
+      if (needs_render && compressed(image, l))
          renders += t->one ? 1 : MAX2(t->layers, 1) * MAX2(t->depth, 1);
       else
          dispatches = true;
@@ -359,7 +357,10 @@ check(VkCommandPool pool, const struct test *t, enum next next)
               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-              VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+              VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
       pass(cb, next == SAME_IMAGE ? &target : &other);
       taken = waits && next == SAME_IMAGE;
       renders = (taken ? 0 : renders) + 1;

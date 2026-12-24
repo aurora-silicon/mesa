@@ -14183,8 +14183,10 @@ hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
    const uint32_t seq = cmd->sync.next_seq;
 
    /* The render only writes this image: neither the other deferred clears nor
-    * a depth store that is still pending have to be settled for it. */
+    * a depth store that is still pending have to be settled for it, and what
+    * layout transitions discarded of other images stays discarded. */
    const struct hk_pending_z_store pending_z = cmd->state.pending_z_store;
+   const uint32_t undef_count = cmd->undef_contents.count;
    assert(!cmd->state.deferred_clear_flushing);
    cmd->state.deferred_clear_flushing = true;
 
@@ -14197,6 +14199,7 @@ hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
 
    cmd->state.deferred_clear_flushing = false;
    cmd->state.pending_z_store = pending_z;
+   cmd->undef_contents.count = undef_count;
 
    struct hk_cs *cs = cmd->sync.last_any[HK_SYNC_VDM];
    if (vk_command_buffer_has_error(&cmd->vk) || !cs || cs->sync.seq <= seq)
