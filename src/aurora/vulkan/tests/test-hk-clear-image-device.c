@@ -28,6 +28,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 
 static const char *context = "setup";
@@ -50,8 +51,8 @@ static VkDevice device;
 static PFN_vkGetDeviceProcAddr gdpa;
 #define PROC(name) ((PFN_vk##name)gdpa(device, "vk" #name))
 
-/* The driver's own compute programs that were launched */
-static unsigned programs[16], program_count;
+/* How often each of the driver's own compute programs was launched */
+static unsigned launches_of[LIBAGX_NUM_PROGRAMS];
 
 void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier,
@@ -67,18 +68,9 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
-   CHECK(program_count < ARRAY_SIZE(programs));
-   programs[program_count++] = idx;
+   CHECK(idx < ARRAY_SIZE(launches_of));
+   launches_of[idx]++;
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
-}
-
-static unsigned
-launches_of(unsigned program)
-{
-   unsigned n = 0;
-   for (unsigned i = 0; i < program_count; ++i)
-      n += programs[i] == program;
-   return n;
 }
 
 #define SIZE  256
@@ -467,7 +459,7 @@ check_copy(VkCommandPool pool, bool from_image, bool whole)
    };
    CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
 
-   program_count = 0;
+   memset(launches_of, 0, sizeof(launches_of));
    const VkImageSubresourceLayers layers = {COLOR, 0, 0, 1};
    const VkExtent3D extent = {whole ? SIZE : SIZE / 2, SIZE, 1};
    if (from_image) {
@@ -491,11 +483,11 @@ check_copy(VkCommandPool pool, bool from_image, bool whole)
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
    CHECK(!vk_command_buffer_has_error(&hk_cmd_buffer_from_handle(cb)->vk));
 
-   const unsigned plain = launches_of(LIBAGX_RESET_COMPRESSION_METADATA(0)) +
-                          launches_of(LIBAGX_RESET_COMPRESSION_METADATA(1));
+   const unsigned plain = launches_of[LIBAGX_RESET_COMPRESSION_METADATA(0)] +
+                          launches_of[LIBAGX_RESET_COMPRESSION_METADATA(1)];
    const unsigned sampled =
-      launches_of(LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0));
-   const unsigned decompress = launches_of(LIBAGX_AGX3_DECOMPRESS(0, 0));
+      launches_of[LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0)];
+   const unsigned decompress = launches_of[LIBAGX_AGX3_DECOMPRESS(0, 0)];
    bool ok = sampled == (stale && whole) && !(stale && plain);
    if (stale || (compr && agx_chip_agx3_path(chip) && !from_image))
       ok &= decompress == !whole && plain + sampled == whole;
