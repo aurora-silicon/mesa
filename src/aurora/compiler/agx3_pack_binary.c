@@ -11102,7 +11102,9 @@ struct agx3_g17p_mrt_protocol {
    bool multisample;
    bool multisample_combined;
    /* Monolithic fragment with on-chip tile loads (local_read / subpassLoad)
-    * across arbitrary control flow and/or read-only partitions. */
+    * across arbitrary control flow and/or read-only partitions, or an M5
+    * multisampled one that no ordered form covers
+    * (agx3_m5_held_colour_protocol). */
    bool local_read_combined;
    /* Single-sample local_read with all loads before CF/stores in block 0 and
     * all stores in the exit block after CF: release load-only pairs before
@@ -12497,6 +12499,164 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    }
    p.native_mixed = g18_native_mixed;
    p.valid = stopped && stores_started;
+   return p;
+}
+
+/* Whether the colour waits in the IR, which name class pair 0 for any target,
+ * miss a partition that the program accesses. They do not if it stays in one
+ * partition of that pair, as an unrolled sample loop of target 0 does. */
+static bool
+agx3_waits_miss_a_partition(agx_context *ctx)
+{
+   unsigned pair;
+   return !agx3_g17p_lone_colour_pair(ctx, &pair) || pair != 0;
+}
+
+/* Whether every pixel runs the block exactly once. Blocks are numbered in
+ * layout order, so that holds if no edge passes over the block, forwards or
+ * backwards. */
+static bool
+agx3_block_runs_once(agx_context *ctx, const agx_block *block)
+{
+   agx_foreach_block(ctx, from) {
+      agx_foreach_successor(from, to) {
+         if (from->index < block->index ? to->index > block->index
+                                        : to->index <= block->index)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* M5: a complete multisampled program with several colour stores, in a shape
+ * that no other protocol orders, such as
+ *
+ * - a background that leaves the first target alone,
+ * - an inlined epilog behind the control flow of its fragment shader, or
+ * - samples with depth writes or image accesses between their stores.
+ *
+ * The waits in the IR would leave partitions 1 and 2 unordered between
+ * overlapping fragments. So take the classes of every partition that the
+ * program accesses, both halves of each, before its first access, and hold them
+ * to its end, as a local read does (agx3_g17p_local_read_protocol). The order
+ * of its accesses is then free.
+ *
+ * This is for whole programs only. A main part does not end the pixel, so it
+ * cannot give the classes back, and epilogs are built in an ordered shape. The
+ * packer refuses either without one. */
+static struct agx3_g17p_mrt_protocol
+agx3_m5_held_colour_protocol(agx_context *ctx)
+{
+   struct agx3_g17p_mrt_protocol p = {0};
+
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d || ctx->stage != MESA_SHADER_FRAGMENT ||
+       ctx->is_preamble || ctx->key->fs.nr_samples <= 1 ||
+       ctx->key->secondary || ctx->key->no_stop ||
+       ctx->key->fs.ignore_tib_dependencies ||
+       !agx3_waits_miss_a_partition(ctx) ||
+       agx3_g17p_sample_store_protocol(ctx, true))
+      return p;
+
+   /* The classes are taken at the first access if every pixel gets there, and
+    * otherwise ahead of the first control flow. */
+   agx_foreach_block(ctx, block) {
+      bool accesses = false;
+      agx_foreach_instr_in_block(block, I)
+         accesses |= I->op == AGX_OPCODE_LD_TILE || I->op == AGX_OPCODE_ST_TILE;
+      if (accesses) {
+         p.entry_at_block0_cf = !agx3_block_runs_once(ctx, block);
+         break;
+      }
+   }
+
+   const BITSET_WORD *partitions = ctx->key->g17p_tile_partitions;
+   const bool keyed = !__bitset_is_empty(
+      partitions, BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE));
+   const agx_block *exit_block = list_last_entry(&ctx->blocks, agx_block, link);
+   bool early = false, stopped = false;
+   unsigned zs_writes = 0;
+
+   agx_foreach_block(ctx, block) {
+      if ((agx_num_successors(block) == 0) != (block == exit_block))
+         return agx3_g17p_mrt_refused();
+
+      agx_foreach_instr_in_block(block, I) {
+         if (stopped)
+            return agx3_g17p_mrt_refused();
+
+         if (I->op == AGX_OPCODE_STOP) {
+            stopped = true;
+            continue;
+         }
+
+         /* Waiting for class 1, of depth and coverage, behind the colour
+          * classes can hang the pixel pipeline (agx_nir_hoist_g17p_zs_writes),
+          * so do not move the colour wait ahead of one. Several depth writes
+          * share the wait of the first; a covered-sample loop has its own. */
+         early |= p.entry_at_block0_cf && agx3_is_cf_op(I);
+         if (early &&
+             ((I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 1)) ||
+              (I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 && (I->imm & 3) == 2) ||
+              (I->op == AGX_OPCODE_ZS_EMIT_AGX3 && !(I->zs & 4) &&
+               zs_writes == 0)))
+            return agx3_g17p_mrt_refused();
+         zs_writes += I->op == AGX_OPCODE_ZS_EMIT_AGX3;
+
+         const bool load = I->op == AGX_OPCODE_LD_TILE;
+         if (!load && I->op != AGX_OPCODE_ST_TILE)
+            continue;
+
+         struct agx3_tile_sample sample;
+         const int width = agx3_tile_format_width(I->format);
+         if (I->explicit_coords || I->sample_groups || width < 0 ||
+             I->nr_srcs != (load ? 2 : 3) ||
+             !agx3_tile_sample_operand(I->src[load ? 0 : 1], &sample) ||
+             !sample.reg)
+            return agx3_g17p_mrt_refused();
+
+         p.has_loads |= load;
+         if (!keyed) {
+            p.classes |=
+               BITFIELD_BIT(agx3_g17p_mrt_class_pair(I->colour_target));
+            continue;
+         }
+
+         /* An access touches the partition that its first byte is in, and those
+          * that start behind that byte and before its end. */
+         const unsigned end =
+            I->pixel_offset + (util_last_bit(I->mask) << width);
+         if (end > AGX_G17P_MAX_BYTES_PER_SAMPLE)
+            return agx3_g17p_mrt_refused();
+         unsigned start, ordinal = 0;
+         uint8_t pairs = 0;
+         BITSET_FOREACH_SET(start, partitions, end) {
+            if (start <= I->pixel_offset)
+               pairs = 0;
+            pairs |= BITFIELD_BIT(agx3_g17p_mrt_class_pair(ordinal));
+            ordinal++;
+         }
+         if (!pairs)
+            return agx3_g17p_mrt_refused();
+         p.classes |= pairs;
+      }
+   }
+   if (!stopped)
+      return agx3_g17p_mrt_refused();
+
+   u_foreach_bit(pair, p.classes) {
+      uint32_t read_class, write_class, combined_class;
+      if (!agx3_pixel_colour_partition_classes(pair, &read_class, &write_class,
+                                               &combined_class))
+         return agx3_g17p_mrt_refused();
+      p.combined_classes |= combined_class;
+   }
+
+   p.multisample = true;
+   p.multisample_combined = true;
+   p.local_read_combined = true;
+   p.release_at_stop = true;
+   p.valid = true;
    return p;
 }
 
@@ -15641,6 +15801,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
     * Multi-RT shaders instead select read/write classes by sorted tile
     * partition and release each partition in descending order. */
    struct agx3_g17p_mrt_protocol g17p_mrt = agx3_g17p_mrt_protocol(ctx);
+   if (!g17p_mrt.valid && tile_stores_left > 1) {
+      const struct agx3_g17p_mrt_protocol held =
+         agx3_m5_held_colour_protocol(ctx);
+      if (held.valid || held.refused_line)
+         g17p_mrt = held;
+   }
    /* A fragment shader interlock orders its critical section on class pair 0,
     * whatever the section accesses: the spilled render targets of an epilog
     * (agx_nir_lower_tilebuffer.c), which are images, or an application's own
@@ -15687,9 +15853,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
    /* Multiple colour stores need an attachment-specific pixel transaction.
     * Emitting individual tile operations without a proven partition graph
-    * produces a syntactically valid shader that writes only partition zero. */
+    * produces a syntactically valid shader that writes only partition zero.
+    *
+    * On M5 the samples of target 0 need no form of their own, as the ordinary
+    * waits name its classes. */
    if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
-        (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->fs.nr_samples <= 1)) &&
+        (enc == AGX_ISA_ENCODING_AGX3C &&
+         (ctx->key->fs.nr_samples <= 1 || agx3_waits_miss_a_partition(ctx)))) &&
        ctx->stage == MESA_SHADER_FRAGMENT &&
        tile_stores_left > 1 && !g17p_mrt.valid && !g17p_multi_background &&
        !g17p_msaa_background_stores && !g17p_sample_colour_stores &&
@@ -19634,7 +19804,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * multisample eMRT epilog that does not store every partition
                 * -- still fails closed. */
                if (ctx->key->g17p_emrt && !g17p_mrt_acquired &&
-                   g17p_mrt.multisample) {
+                   g17p_mrt.multisample && !g17p_mrt.local_read_combined) {
                   uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
                   if (!g17p_mrt.multisample_combined ||
                       !agx3_pixel_wait(enc, g17p_mrt.combined_classes, 0,

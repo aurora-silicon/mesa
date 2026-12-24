@@ -14,6 +14,7 @@ extern "C" {
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include <string>
 
 static std::vector<uint8_t>
 compile_mrt(bool secondary, unsigned targets, bool *ok, bool no_stop = false)
@@ -229,6 +230,313 @@ TEST(Background, M5MultisampleTileTransaction)
       EXPECT_NE(signal, end);
       EXPECT_LT(wait, signal);
       free(part.binary);
+   }
+}
+
+/* A multisampled M5 program that stores the same colour to every sample of up
+ * to three RGBA8 targets, one sample after the other. */
+struct m5_colours {
+   unsigned samples;
+   /* Targets stored, and those of them blended */
+   unsigned stored = 0x7, blended = 0;
+   bool secondary = false, no_stop = false;
+   /* Backgrounds name their targets and not the tile partitions. */
+   bool background = false;
+   /* Depth of each sample, before its colours or behind all of them */
+   bool depth_between = false, depth_behind = false;
+   /* A loop ahead of the stores, or a branch around them */
+   bool loop = false, branch = false;
+   /* Other targets are in memory. */
+   bool emrt = false;
+};
+
+static bool
+compile_m5_colours(const m5_colours &p, agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 multisampled colours");
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   key.secondary = p.secondary;
+   key.no_stop = p.no_stop;
+   key.g17p_emrt = p.emrt;
+   key.fs.background = p.background;
+   key.fs.nr_samples = p.samples;
+   for (unsigned rt = 0; rt < 3 && !p.background; ++rt)
+      BITSET_SET(key.g17p_tile_partitions, 4 * rt);
+
+   nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+   nir_def *colour =
+      nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
+   nir_def *depth =
+      nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
+   nir_def *count = nir_load_preamble(&b, 1, 32, .base = 14);
+
+   if (p.loop) {
+      nir_variable *sum =
+         nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
+      nir_variable *i =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, sum, colour, 0xf);
+      nir_store_var(&b, i, nir_imm_int(&b, 0), 0x1);
+      nir_push_loop(&b);
+      {
+         nir_def *at = nir_load_var(&b, i);
+         nir_push_if(&b, nir_uge(&b, at, count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_def *scaled = nir_fmul_imm(&b, nir_load_var(&b, sum), 0.9f);
+         nir_store_var(&b, sum, nir_fadd(&b, scaled, colour), 0xf);
+         nir_store_var(&b, i, nir_iadd_imm(&b, at, 1), 0x1);
+      }
+      nir_pop_loop(&b, NULL);
+      colour = nir_load_var(&b, sum);
+   }
+
+   if (p.branch)
+      nir_push_if(&b, nir_ine_imm(&b, count, 0));
+   for (unsigned s = 0; s < p.samples; ++s) {
+      if (p.depth_between)
+         nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16), depth,
+                          nir_undef(&b, 1, 16), .base = 1);
+      nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+      for (unsigned rt = 0; rt < 3; ++rt) {
+         if (!(p.stored & BITFIELD_BIT(rt)))
+            continue;
+         nir_def *value = colour;
+         if (p.blended & BITFIELD_BIT(rt))
+            value = nir_fadd(&b, value,
+                             nir_load_local_pixel_agx(
+                                &b, 4, 32, sample, .base = int(4 * rt),
+                                .format = PIPE_FORMAT_R8_UNORM, .target = rt));
+         nir_store_local_pixel_agx(&b, value, sample, nir_undef(&b, 2, 16),
+                                   .base = int(4 * rt), .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R8_UNORM,
+                                   .target = rt);
+      }
+   }
+   if (p.branch)
+      nir_pop_if(&b, NULL);
+   for (unsigned s = 0; s < p.samples && p.depth_behind; ++s)
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16), depth,
+                       nir_undef(&b, 1, 16), .base = 1);
+
+   b.shader->info.outputs_written = uint64_t(p.stored) << FRAG_RESULT_DATA0;
+   b.shader->info.outputs_read = uint64_t(p.blended) << FRAG_RESULT_DATA0;
+   b.shader->info.fs.uses_fbfetch_output = p.blended != 0;
+   agx_preprocess_nir(b.shader);
+   const bool ok = agx_compile_shader_nir(b.shader, &key, part);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Follow the pixel classes through an M5 program: the first tile access without
+ * the class of its partition, or an end that does not give the classes back.
+ * "ops" lists the waits and releases with their classes, and the loads and
+ * stores with their tile offsets. */
+static std::string
+m5_order_fault(const agx_shader_part &part, std::string &ops)
+{
+   static const struct {
+      const char *name;
+      enum agx3_mnemonic mnemonic;
+   } kinds[] = {
+      {"pixwait", AGX3_MN_pixwait},
+      {"pixrel", AGX3_MN_pixrel},
+      {"lldcol", AGX3_MN_lldcol},
+      {"lstcol", AGX3_MN_lstcol},
+   };
+   const uint8_t *code = (uint8_t *)part.binary + part.info.main_offset;
+   unsigned held = 0;
+   bool closed = false;
+   std::string fault;
+
+   for (unsigned off = 0; off < part.info.main_size;) {
+      const char *name = nullptr;
+      const unsigned left = part.info.main_size - off;
+      const int len = agx3c_instr_length(code + off, left, &name);
+      if (len <= 0)
+         return "unknown instruction";
+
+      for (unsigned kind = 0; name && kind < ARRAY_SIZE(kinds); ++kind) {
+         if (strncmp(name, kinds[kind].name, 6))
+            continue;
+         uint64_t fields[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code + off, len, kinds[kind].mnemonic,
+                         fields) < 0)
+            return "undecoded " + std::string(kinds[kind].name);
+
+         const bool access = kind >= 2;
+         const unsigned value = fields[access ? 57 : 14];
+         const std::string op = "WRLS"[kind] + std::to_string(value);
+         ops += op + " ";
+         if (closed && fault.empty())
+            fault = op + " behind the final release";
+         if (kind == 0) {
+            held |= value;
+         } else if (kind == 1) {
+            held &= ~value;
+            closed = value & 512;
+         } else {
+            const unsigned half = (kind == 2 ? 8 : 4) << (2 * (value / 4));
+            if (!(held & half) && fault.empty())
+               fault = op + " without its pixel class";
+         }
+      }
+      off += len;
+   }
+   if (fault.empty() && !closed)
+      fault = "no final release";
+   return fault;
+}
+
+static void
+expect_m5_order(const m5_colours &p)
+{
+   agx_shader_part part = {};
+   ASSERT_TRUE(compile_m5_colours(p, &part)) << agx3_last_pack_refusal();
+   std::string ops;
+   const std::string fault = m5_order_fault(part, ops);
+   EXPECT_EQ(fault, "") << ops;
+   EXPECT_TRUE(part.info.agx3_colour_link.entry_emitted);
+   /* Without a protocol, a program that stays in target 0 reports no class. */
+   if (p.stored != 0x1)
+      EXPECT_EQ(part.info.agx3_colour_link.colour_classes, p.stored);
+   free(part.binary);
+}
+
+static void
+expect_m5_refusal(const m5_colours &p)
+{
+   agx_shader_part part = {};
+   EXPECT_FALSE(compile_m5_colours(p, &part));
+   EXPECT_NE(strstr(agx3_last_pack_refusal(), "MRT protocol declined"), nullptr)
+      << agx3_last_pack_refusal();
+   free(part.binary);
+}
+
+/* The pixel waits in the IR name the classes of target 0 only. A part of a
+ * multisampled program that stores other targets, in a shape that no protocol
+ * orders, must not compile: overlapping fragments would race on them. */
+TEST(M5MultisampleOrder, RefusesUnorderedParts)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      for (unsigned stored : {0x3u, 0x6u, 0x7u}) {
+         SCOPED_TRACE(stored);
+         m5_colours epilog = {samples, stored};
+         epilog.secondary = true;
+         epilog.depth_between = true;
+         expect_m5_refusal(epilog);
+      }
+   }
+   for (unsigned samples : {2u, 4u, 8u}) {
+      SCOPED_TRACE(samples);
+      m5_colours main = {samples};
+      main.no_stop = true;
+      expect_m5_refusal(main);
+   }
+}
+
+/* The samples of target 0 are stored several times, but in one partition. */
+TEST(M5MultisampleOrder, KeepsOnePartition)
+{
+   for (unsigned samples : {2u, 4u}) {
+      for (bool secondary : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << samples << " samples, secondary "
+                                          << secondary);
+         m5_colours p = {samples, 0x1};
+         p.secondary = secondary;
+         p.depth_between = true;
+         expect_m5_order(p);
+      }
+   }
+}
+
+/* Epilogs and straight-line whole programs have the MRT protocol, also if they
+ * leave targets alone or blend. */
+TEST(M5MultisampleOrder, OrderedForms)
+{
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned stored : {0x3u, 0x5u, 0x6u, 0x7u}) {
+         for (bool secondary : {false, true}) {
+            for (unsigned blended : {0u, stored}) {
+               SCOPED_TRACE(::testing::Message()
+                            << samples << " samples, stored " << stored
+                            << " blended " << blended << " secondary "
+                            << secondary);
+               m5_colours p = {samples, stored, blended};
+               p.secondary = secondary;
+               expect_m5_order(p);
+            }
+         }
+      }
+   }
+}
+
+/* A background that keeps the contents of the first target stores the others
+ * only. */
+TEST(M5MultisampleOrder, Backgrounds)
+{
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned stored : {0x3u, 0x6u, 0x7u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << samples << " samples, stored " << stored);
+         m5_colours p = {samples, stored};
+         p.background = true;
+         expect_m5_order(p);
+      }
+   }
+}
+
+/* Whole programs with depth between the samples or with control flow hold the
+ * classes of all their targets from the first access to the end. */
+TEST(M5MultisampleOrder, WholeProgramsHoldEveryClass)
+{
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned stored : {0x2u, 0x3u, 0x5u, 0x6u, 0x7u}) {
+         for (unsigned blended : {0u, stored}) {
+            SCOPED_TRACE(::testing::Message()
+                         << samples << " samples, stored " << stored
+                         << " blended " << blended);
+            m5_colours p = {samples, stored, blended};
+            if (samples < 8) {
+               SCOPED_TRACE("depth between");
+               m5_colours depth = p;
+               depth.depth_between = true;
+               expect_m5_order(depth);
+            }
+            for (bool emrt : {false, true}) {
+               SCOPED_TRACE(emrt ? "loop, targets in memory" : "loop");
+               m5_colours loop = p;
+               loop.loop = true;
+               loop.emrt = emrt;
+               expect_m5_order(loop);
+            }
+            {
+               SCOPED_TRACE("branch");
+               m5_colours branch = p;
+               branch.branch = true;
+               expect_m5_order(branch);
+            }
+         }
+      }
+   }
+}
+
+/* Stores in a branch take their classes ahead of it. Depth behind the branch
+ * would then wait behind the colours, which can hang. */
+TEST(M5MultisampleOrder, RefusesDepthBehindBranch)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      m5_colours p = {samples};
+      p.branch = true;
+      p.depth_behind = true;
+      expect_m5_refusal(p);
    }
 }
 
