@@ -2400,6 +2400,7 @@ struct hk_graphics_state {
       enum pipe_format format;
       unsigned interchange_align;
       uint8_t interchange_shift;
+      uint8_t elsize_B;
    } vb_format_memo[AGX_MAX_VBUFS];
 
    /* The last VertexProgramVariant state update this command buffer encoded,

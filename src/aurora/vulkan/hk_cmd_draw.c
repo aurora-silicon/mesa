@@ -22215,9 +22215,10 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
                agx_vbo_internal_format(memo->format));
             assert(util_is_power_of_two_nonzero(memo->interchange_align));
             memo->interchange_shift = util_logbase2(memo->interchange_align);
+            memo->elsize_B = util_format_get_blocksize(memo->format);
          }
-         clamp = agx_calculate_vbo_clamp(
-            vb.addr, memo->format, vb.range,
+         clamp = agx_calculate_vbo_clamp_for_size(
+            vb.addr, memo->elsize_B, vb.range,
             dyn->vi_binding_strides[attr.binding], attr.offset, &base);
          stride =
             dyn->vi_binding_strides[attr.binding] >> memo->interchange_shift;
