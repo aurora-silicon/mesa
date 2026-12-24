@@ -599,6 +599,7 @@ agx_create_rs_state(struct pipe_context *ctx,
 
    so->polygon_mode = agx_translate_polygon_mode(cso->fill_front);
    so->line_width = agx_pack_line_width(cso->line_width);
+   so->corner_size = agx_pack_line_width(MAX2(cso->point_size, 1.0f));
    so->depth_bias = util_get_offset(cso, cso->fill_front);
 
    return so;
@@ -6663,6 +6664,30 @@ rast_prim(enum mesa_prim mode, unsigned fill_mode)
    }
 
    return mode;
+}
+
+/* Whether the draw takes a line width: lines do, and triangles of which only the
+ * edges or the corners are drawn (glPolygonMode). */
+static bool
+agx_has_line_width(const struct agx_batch *batch)
+{
+   return batch->reduced_prim == MESA_PRIM_LINES ||
+          (batch->reduced_prim == MESA_PRIM_TRIANGLES &&
+           batch->ctx->rast->polygon_mode != AGX_POLYGON_MODE_FILL);
+}
+
+/* The corners of triangles are as big as the line width in the draw's state. The
+ * point size of the vertices doesn't count. An M3 Pro has shown this. The other
+ * chips have the same field, so they get the size there as well.
+ */
+static unsigned
+agx_line_width(const struct agx_batch *batch)
+{
+   const struct agx_rasterizer *rast = batch->ctx->rast;
+   return batch->reduced_prim == MESA_PRIM_TRIANGLES &&
+                rast->polygon_mode == AGX_POLYGON_MODE_POINT
+             ? rast->corner_size
+             : rast->line_width;
 }
 
 static bool
@@ -13653,13 +13678,6 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
        * packed imageblock. Store those bytes without a second conversion. */
       unsigned pbe_index = 0;
       uint64_t arguments[1 + PIPE_MAX_COLOR_BUFS] = {pbe.gpu};
-      /* Native1130 (run 1139): a mixed-format end of tile stores a packed
-       * R11G11B10F word with IMGWBLK f29 = 3, the class of tiles held in the
-       * attachment's own encoding (RGBA8 Unorm, RGB10A2 Unorm), so its PBE
-       * names the attachment format, as RGB10A2's does. Other G18 layouts keep
-       * the raw-word R32_UINT PBE that pairs with their W32 store. */
-      const bool native_mixed =
-         agx_chip_is_agx3d(dev->chip) && agx_g18g_native_mixed_mask(&key->tib);
       u_foreach_bit(rt, target_mask) {
          struct pipe_image_view view = image_view_for_surface(
             resolve_store ? &resolve_surf : &batch->key.cbufs[rt]);
@@ -13672,7 +13690,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
          if (raw_f16 != PIPE_FORMAT_NONE) {
             view.format = raw_f16;
          } else {
-            view.format = agx_chip_is_agx3d(dev->chip) && !native_mixed &&
+            view.format = !agx_rg11b10_tile_is_packed_float(dev->chip) &&
                                 view.format == PIPE_FORMAT_R11G11B10_FLOAT
                              ? PIPE_FORMAT_R32_UINT
                              : util_format_linear(view.format);
@@ -16159,9 +16177,6 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                       batch->tilebuffer_layout.nr_samples != 2 &&
                       batch->tilebuffer_layout.nr_samples != 4,
                    "multisampled");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
@@ -16377,7 +16392,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
-      .line_width = batch->reduced_prim == MESA_PRIM_LINES ? rast->line_width : 0,
+      .polygon_mode = rast->polygon_mode,
+      .line_width = agx_has_line_width(batch) ? agx_line_width(batch) : 0,
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
@@ -16567,7 +16583,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
       };
    }
 
-   state->line_width = rast->line_width;
+   state->line_width = agx_line_width(batch);
    state->polygon_mode = rast->polygon_mode;
    state->bresenham_lines = agx_multisample_off(batch);
    state->cull_mode = rast->base.cull_face;
@@ -17414,9 +17430,6 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    /* Grounded on G18G only: the VDM variant and the cull-2 word below. */
    M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
-   M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
-                      rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
-                   "polygon fill mode");
    M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
@@ -17595,9 +17608,10 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
-      .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
-                          batch->reduced_prim == MESA_PRIM_LINES,
-      .line_width = rast->line_width,
+      .polygon_mode = rast->polygon_mode,
+      .line_width_valid =
+         agx_chip_is_agx3d(dev->chip) && agx_has_line_width(batch),
+      .line_width = agx_line_width(batch),
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
                         ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
@@ -17938,8 +17952,10 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    bool object_type_dirty =
       IS_DIRTY(PRIM) || (is_points && IS_DIRTY(SPRITE_COORD_MODE));
 
+   /* The size of corners isn't the width of lines. */
    bool fragment_face_dirty =
-      IS_DIRTY(ZS) || IS_DIRTY(STENCIL_REF) || IS_DIRTY(RS);
+      IS_DIRTY(ZS) || IS_DIRTY(STENCIL_REF) || IS_DIRTY(RS) ||
+      (IS_DIRTY(PRIM) && rast->polygon_mode == AGX_POLYGON_MODE_POINT);
 
    enum agx_object_type object_type = is_points  ? agx_point_object_type(rast)
                                       : is_lines ? AGX_OBJECT_TYPE_LINE
@@ -18012,7 +18028,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    if (dirty.fragment_front_face) {
       agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
          cfg.stencil_reference = ctx->stencil_ref.ref_value[0];
-         cfg.line_width = rast->line_width;
+         cfg.line_width = agx_line_width(batch);
          cfg.polygon_mode = rast->polygon_mode;
       }
    }
@@ -18029,7 +18045,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push_merged(&ppp, FRAGMENT_FACE, cfg, ctx->zs->depth) {
          bool twosided = ctx->zs->base.stencil[1].enabled;
          cfg.stencil_reference = ctx->stencil_ref.ref_value[twosided ? 1 : 0];
-         cfg.line_width = rast->line_width;
+         cfg.line_width = agx_line_width(batch);
          cfg.polygon_mode = rast->polygon_mode;
       }
    }
