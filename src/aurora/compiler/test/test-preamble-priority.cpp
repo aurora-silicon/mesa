@@ -1181,6 +1181,8 @@ TEST_F(PreamblePriority, MergeSameCondIfsSubvectorCSEAndDedupStores)
 /* On AGX3C, fragment preambles expand past 480 halves up to
  * AGX3B_FRAGMENT_PREAMBLE_LIMIT (500) while reserving the trailing 12 halves
  * below 512 and preserving explicit caller caps (such as 480-half rollback). */
+}
+
 TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
 {
    {
