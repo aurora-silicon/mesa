@@ -37,7 +37,7 @@ class ShadowFilterFusion : public testing::Test {
          MESA_SHADER_COMPUTE, &agx_nir_options, "shadow-filter");
       nir_def *in[8];
       for (unsigned i = 0; i < nr_inputs; ++i)
-         in[i] = nir_load_preamble(&b, 1, 32, .base = i * 2);
+         in[i] = nir_load_preamble(&b, 1, 32, .base = static_cast<int>(i * 2));
       b.fp_math_ctrl = fp_math_ctrl;
       nir_def *res = body(&b, in);
       b.fp_math_ctrl = nir_fp_fast_math;
