@@ -367,7 +367,7 @@ test_trace_rays_indirect_setup_barriers(enum agx_chip chip)
    assert(!vk_command_buffer_has_error(&cmd->vk));
    assert(f.cs.current == start + setup_words + indirect_words);
    assert(start[setup_words - 1] == (single_die ? weak : strong_memory));
-   assert(f.cs.current[-1] == weak);
+   assert(((const uint32_t *)f.cs.current)[-1] == weak);
    assert(f.cs.anatomy_m5_strong_tails == (single_die ? 0u : 1u));
    assert(!cmd->state.cs.cdm_stream_has_images);
 
