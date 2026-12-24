@@ -314,6 +314,10 @@ struct hk_root_descriptor_table {
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
+         /* The table of discard rectangles (hk_flush_discard_rects()) while
+          * there are any. Fragment-root caching observes it. */
+         uint64_t discard_rects;
+
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
       } draw;
@@ -2096,6 +2100,11 @@ struct hk_graphics_state {
     * vouch for a root whose attrib VAs predate the latest vertex binding. */
    uint64_t root_vertex_buffer_generation;
 
+   /* The last uploaded table of discard rectangles and its address, or zero
+    * if there was none. */
+   uint16_t discard_rects[MESA_VK_MAX_DISCARD_RECTANGLES][4];
+   uint64_t discard_rects_addr;
+
    uint64_t root;
    /* CPU copy and published byte size of the root uploaded at root
     * (hk_cmd_buffer_upload_root()). */
@@ -2996,6 +3005,7 @@ struct hk_cover_draw {
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
+   bool depth;
    struct hk_bg_eot bg;
 };
 
@@ -5733,6 +5743,18 @@ struct hk_cmd_buffer {
        * observe this recording before its submission completes. */
       bool uses_events;
 
+      /* A dependency made writes available to the host, and an event is set
+       * behind it: the host may read them as soon as it sees the event
+       * (hk_event_write()). */
+      bool host_dep, host_event;
+
+      /* Set by vkEndCommandBuffer: a compute command does not end with the
+       * flush that hk_cdm_publish_flush() records, so the CPU may see what it
+       * wrote only once the kernel has retired it. The number of the first
+       * such stream (hk_sync_stream::seq). */
+      bool unpublished_cdm;
+      uint32_t unpublished_cdm_seq;
+
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
@@ -8373,6 +8395,14 @@ hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
    hk_cmd_buffer_dirty_all(cmd);
 }
 
+/* The rectangles that the discard rectangle test compares with, 0 without the
+ * test. */
+static inline unsigned
+hk_discard_rect_count(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->dr.enable ? dyn->dr.rectangle_count : 0;
+}
+
 static inline struct hk_api_shader *
 hk_bound_fs_obj(const struct hk_graphics_state *gfx)
 {
@@ -8413,6 +8443,24 @@ hk_shader_root_size(const struct hk_shader *s)
 {
    const uint32_t full = sizeof(struct hk_root_descriptor_table);
    return s->root_descriptor_size ? MIN2(s->root_descriptor_size, full) : full;
+}
+
+/* Write the root fields that are the same for every launch on the device. */
+static inline void
+hk_root_set_device_constants(struct hk_root_descriptor_table *root,
+                             const struct hk_device *dev)
+{
+   root->printf_buffer_address = dev->dev.printf_buffer_address;
+   root->sampler_heap_address =
+      dev->samplers.table.bo && dev->samplers.table.bo->va
+         ? dev->samplers.table.bo->va->addr
+         : 0;
+   root->physical_sparse_map =
+      dev->physical_sparse_map ? dev->physical_sparse_map->va->addr : 0;
+   root->physical_sparse_base = dev->dev.main_heap_base;
+   root->physical_sparse_size = dev->dev.main_heap_size;
+   root->shared_atomic64_locks =
+      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
 }
 
 static inline size_t

@@ -687,6 +687,9 @@ hk_lazy_twin_patch_build_root(
    const uint32_t copy_size =
       MIN2(site->root_size, (uint32_t)sizeof(copy));
    memcpy(&copy, site->root_cpu, copy_size);
+   /* The recorded root can end before these, and the twin can read them: the
+    * min/max emulation loads the sampler state from the sampler heap. */
+   hk_root_set_device_constants(&copy, alloc->dev);
 
    uint64_t const_va = 0;
    if (twin_s->data_size) {
@@ -3090,6 +3093,17 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    hk_flush_render_stores(cmd, dst_kinds);
 }
 
+/* Note a compute stream that does not publish its writes to the CPU by its end
+ * (hk_event_set_is_final()). */
+static void
+hk_cmd_note_unpublished_cdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   if (!cmd->state.unpublished_cdm ||
+       cs->sync.seq < cmd->state.unpublished_cdm_seq)
+      cmd->state.unpublished_cdm_seq = cs->sync.seq;
+   cmd->state.unpublished_cdm = true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -3177,8 +3191,13 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
-          * streams end with their own records. */
-         if (dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip) &&
+          * streams end with their own records.
+          *
+          * On any AGX3 chip the streams end that way if an event tells the
+          * host to read what they wrote. The flush in front of the event
+          * covers only the command it is in (hk_event_write()). */
+         if (((dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip)) ||
+              cmd->state.host_event) &&
              hk_cdm_visibility_flush_needed(dev, cs, true)) {
             if (cs->current != cs->weak_barrier_end &&
                 cs->current != cs->strong_flush_end)
@@ -3208,7 +3227,12 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;
          }
+         if (hk_cdm_visibility_flush_needed(dev, cs, true))
+            hk_cmd_note_unpublished_cdm(cmd, cs);
          cs->current = hk_cmd_buffer_emit_cdm_terminate(cmd, cs->current);
+      } else if (cs->type == HK_CS_CDM && !cs->memory_flush_end) {
+         /* The last launch of a sealed stream decided its flush. */
+         hk_cmd_note_unpublished_cdm(cmd, cs);
       }
    }
 
@@ -4151,6 +4175,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       return;
 
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
+
+   /* For an event behind this one (hk_event_write()). */
+   if (!cmd->state.host_dep)
+      cmd->state.host_dep = hk_sync_host_flush_kinds(pDependencyInfo) != 0;
 
    cmd->suspended_pass.valid = false;
 
@@ -14351,34 +14379,39 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                        ? cmd->state.pending_z_store.image
                                        : NULL;
    if (z_image) {
-      for (unsigned p = 0; p < z_image->plane_count; ++p) {
-         const uint64_t base = z_image->planes[p].addr;
-         const uint64_t end = base + z_image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
-            cmd->state.pending_z_store.cs = NULL;
-            break;
+      if (hk_image_va_unknown_or_external(z_image) ||
+          (size && (!addr || addr + size < addr))) {
+         cmd->state.pending_z_store.cs = NULL;
+      } else if (size) {
+         for (unsigned p = 0; p < z_image->plane_count; ++p) {
+            const uint64_t base = z_image->planes[p].addr;
+            const uint64_t end = base + z_image->planes[p].layout.size_B;
+            if (addr < end && base < addr + size) {
+               cmd->state.pending_z_store.cs = NULL;
+               break;
+            }
          }
       }
    }
 
    if (!cmd->state.deferred_clear_count) {
-      if (cmd->state.pending_z_store.cs)
-         cmd->state.deferred_clear_hold = true;
+      cmd->state.deferred_clear_hold = cmd->state.pending_z_store.cs != NULL;
       return;
    }
 
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_image *image = cmd->state.deferred_clear[i].image;
-      if ((image->vk.create_flags &
-           (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
-          hk_image_va_unknown_or_external(image)) {
+      if (((image->vk.create_flags &
+            (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
+           hk_image_va_unknown_or_external(image)) ||
+          (size && (!addr || addr + size < addr))) {
          hk_flush_deferred_clears(cmd);
          return;
       }
       for (unsigned p = 0; p < image->plane_count; ++p) {
          const uint64_t base = image->planes[p].addr;
          const uint64_t end = base + image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
+         if (!base || (size && addr < end && base < addr + size)) {
             hk_flush_deferred_clears(cmd);
             return;
          }
