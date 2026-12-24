@@ -5037,10 +5037,57 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
    full_bad.nr_gprs = 106;
    EXPECT_FALSE(agx_m5_dense_sample_sched_better(&full_base, &full_bad));
 
-   /* Equal overlap + greater issue-to-use distance is accepted. */
+   /* Equal overlap + greater issue-to-use distance is accepted only with zero
+    * extra post-RA instructions or staging copies. */
    cand = base;
    cand.nonloop_sample_issue_dist = 220;
    EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &cand));
+   {
+      auto bad = cand; bad.stats.native = base.stats.native + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.instrs = base.stats.instrs + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.staging_copies = base.stats.staging_copies + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+
+   /* Same occupancy tier: post-RA instruction and staging-copy growth must stay
+    * bounded both proportionally to overlap gain and within ~1.5% relative cap. */
+   {
+      auto small_ovl = base;
+      small_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 4;
+      small_ovl.stats.native = base.stats.native + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &small_ovl));
+      small_ovl.stats.native = base.stats.native + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &small_ovl));
+   }
+   {
+      auto large_ovl = base;
+      large_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 30;
+      large_ovl.stats.instrs = base.stats.instrs + 8;
+      large_ovl.stats.native = base.stats.native + 8;
+      large_ovl.stats.staging_copies = base.stats.staging_copies + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &large_ovl));
+
+      auto bloat_native = large_ovl;
+      bloat_native.stats.native = base.stats.native + 16;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bloat_native));
+
+      auto bloat_staging = large_ovl;
+      bloat_staging.stats.staging_copies = base.stats.staging_copies + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bloat_staging));
+   }
+   {
+      /* Strict occupancy tier lift still accepts up to 1/32 native slack. */
+      auto lift = base;
+      lift.nr_gprs = 104;
+      lift.stats.native = base.stats.native + 16;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &lift));
+   }
 
    /* Fewer wait carriers with preserved overlap/distance is accepted, but
     * shortened issue-to-use distance rejects it. */
@@ -5088,6 +5135,314 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
    {
       auto bad = cand; bad.nonloop_mem_overlaps = base.nonloop_mem_overlaps - 1;
       EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+}
+
+/* Dense multi-sample block with a live-in-killing prologue: forward RA-demand
+ * tracking must account for live-in registers and drain the prologue before
+ * hoisting samples so the full sample wave batches inside dense_cap on both
+ * AGX3C and AGX3B. */
+TEST(M5DenseSampleSchedule, LiveInPrologueDrainsBeforeBatching)
+{
+   for (enum agx_isa_encoding enc : {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3B}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = enc;
+      s.key.dev.chip =
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G15S : AGX_CHIP_G17S;
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode =
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = 100;
+
+      agx_block *entry = s.body;
+      agx_block *body = agx_test_block(b->shader);
+      agx_block_add_successor(entry, body);
+
+      /* Entry block produces 16 live-in 32-bit values (32 halves) plus coords. */
+      b->cursor = agx_after_block(entry);
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index live_ins[16];
+      for (unsigned i = 0; i < 16; ++i)
+         live_ins[i] = agx_fadd(b, base_x, agx_immediate_f((float)(i + 1)));
+
+      /* Body prologue collapses all 16 live-ins down to one accumulator before
+       * 8 independent 4-channel texture loads (64 halves if all live at once,
+       * which would exceed cap=100 unless live-ins drain first). */
+      b->cursor = agx_after_block(body);
+      agx_index acc = live_ins[0];
+      for (unsigned i = 1; i < 16; ++i)
+         acc = agx_fadd(b, acc, live_ins[i]);
+
+      agx_instr *last_prologue = agx_last_instr(body);
+      ASSERT_NE(last_prologue, nullptr);
+
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                             false, false);
+
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c3 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 4, tex);
+         sp->dest[0] = c0;
+         sp->dest[1] = c1;
+         sp->dest[2] = c2;
+         sp->dest[3] = c3;
+         acc = agx_fadd(b, acc,
+                        agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3)));
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "dense sample live-in prologue drain");
+
+      /* The prologue reduction must complete before the first texture load. */
+      unsigned pos = 0, prologue_pos = UINT32_MAX, first_tex_pos = UINT32_MAX;
+      agx_foreach_instr_in_block(body, I) {
+         if (I == last_prologue)
+            prologue_pos = pos;
+         if (I->op == AGX_OPCODE_TEXTURE_LOAD && first_tex_pos == UINT32_MAX)
+            first_tex_pos = pos;
+         pos++;
+      }
+      EXPECT_LT(prologue_pos, first_tex_pos);
+
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_GE(ov.nonloop_overlaps, 20u);
+      EXPECT_TRUE(body->no_hoist_loads);
+      ralloc_free(s.mem);
+   }
+}
+
+/* When a block's peak RA demand already exceeds m5_dense_sample_cap, dense
+ * sample scheduling must still batch sub-peak sample waves with zero peak
+ * growth, while leaving no_hoist_loads unset so above-cap blocks remain
+ * eligible for remat-capped load hoisting. */
+TEST(M5DenseSampleSchedule, SubPeakBatchingWithinTightDenseCap)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+   s.key.has_scratch = true;
+   s.key.optional_spills = true;
+   agx_builder *b = s.b;
+   b->shader->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+   b->shader->m5_dense_sample_cap = 40;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   /* Early peak of 24 live 32-bit values (48 halves > dense_cap=40) that
+    * collapses to one scalar accumulator before the sample wave. */
+   agx_index early[24];
+   for (unsigned i = 0; i < 24; ++i)
+      early[i] = agx_fadd(b, base_x, agx_immediate_f((float)(i + 1)));
+   agx_index acc = early[0];
+   for (unsigned i = 1; i < 24; ++i)
+      acc = agx_fadd(b, acc, early[i]);
+
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = cx;
+      col->src[1] = base_y;
+
+      agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                          agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, tex);
+      sp->dest[0] = c0;
+      sp->dest[1] = c1;
+      sp->dest[2] = c2;
+      sp->dest[3] = c3;
+      acc = agx_fadd(b, acc, agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3)));
+   }
+   agx_unit_test(b, acc);
+
+   const unsigned peak_before = block_peak_halves(b->shader, s.body);
+   ASSERT_GT(peak_before, 40u);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "dense sample sub-peak batching");
+
+   const unsigned peak_after = block_peak_halves(b->shader, s.body);
+   EXPECT_LE(peak_after, peak_before);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_GT(ov.nonloop_overlaps, 0u);
+   EXPECT_FALSE(s.body->no_hoist_loads);
+   ralloc_free(s.mem);
+}
+
+/* Already-maximally-overlapped blocks must not be reordered purely for
+ * issue-to-use distance, which stretches live ranges and inflates post-RA
+ * copies without adding concurrent samples. */
+TEST(M5DenseSampleSchedule, SkipsAlreadyOverlappedDistOnlyBlock)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+   s.key.has_scratch = true;
+   s.key.optional_spills = true;
+   agx_builder *b = s.b;
+   b->shader->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+   b->shader->occupancy_remat_cap = 16;
+   b->shader->m5_dense_sample_cap = 124;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   agx_index tex[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = cx;
+      col->src[1] = base_y;
+
+      tex[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, tex[i], coords, agx_immediate(0), agx_immediate(0),
+                          agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, tex[i]);
+      sp->dest[0] = c0;
+      sp->dest[1] = c1;
+      sp->dest[2] = c2;
+      sp->dest[3] = c3;
+      acc = agx_fadd(b, acc, agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3)));
+   }
+
+   /* Independent tail ALU that could only increase issue distance, not overlap. */
+   agx_index tail = base_x;
+   for (unsigned i = 0; i < 4; ++i)
+      tail = agx_fadd(b, tail, agx_immediate_f((float)(i + 1)));
+   acc = agx_fadd(b, acc, tail);
+   agx_unit_test(b, acc);
+
+   std::vector<agx_instr *> before_order;
+   agx_foreach_instr_in_block(s.body, I)
+      before_order.push_back(I);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "dense sample skip dist-only");
+
+   std::vector<agx_instr *> after_order;
+   agx_foreach_instr_in_block(s.body, I)
+      after_order.push_back(I);
+
+   EXPECT_EQ(after_order, before_order);
+   EXPECT_FALSE(s.body->no_hoist_loads);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_EQ(ov.nonloop_overlaps, 6u);
+   ralloc_free(s.mem);
+}
+
+/* Under m5_dense_sample_cap, an explicit m5_hoist_ra_cap must be strictly
+ * enforced without inflating to an above-cap block's original peak demand,
+ * while an unset m5_hoist_ra_cap (remat-capped fallback) keeps original
+ * orig_demand hoisting headroom. */
+TEST(M5DenseSampleSchedule, HoistLoadsRespectsDenseRaCapStrictly)
+{
+   for (bool explicit_hoist_cap : {true, false}) {
+      SCOPED_TRACE(explicit_hoist_cap);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      agx_builder *b = s.b;
+      b->shader->m5_dense_sample_cap = 32;
+      b->shader->m5_hoist_window = AGX_HOIST_WINDOW;
+      if (explicit_hoist_cap) {
+         b->shader->m5_hoist_ra_cap = 32;
+      } else {
+         b->shader->m5_hoist_ra_cap = 0;
+         b->shader->occupancy_remat_cap = 32;
+      }
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      /* Keep 20 live 32-bit values (40 halves > dense_cap=32) alive across two
+       * serialized texture loads so original peak demand exceeds dense_cap. */
+      agx_index hold[20];
+      for (unsigned i = 0; i < 20; ++i)
+         hold[i] = agx_fadd(b, base_x, agx_immediate_f((float)(i + 1)));
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c3 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 4, tex);
+         sp->dest[0] = c0;
+         sp->dest[1] = c1;
+         sp->dest[2] = c2;
+         sp->dest[3] = c3;
+         acc = agx_fadd(b, acc, agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3)));
+      }
+      for (unsigned i = 0; i < 20; ++i)
+         acc = agx_fadd(b, acc, hold[i]);
+      agx_unit_test(b, acc);
+
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "hoist loads strict dense cap");
+
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      if (explicit_hoist_cap)
+         EXPECT_EQ(ov.nonloop_overlaps, 0u);
+      else
+         EXPECT_GT(ov.nonloop_overlaps, 0u);
+      ralloc_free(s.mem);
    }
 }
 

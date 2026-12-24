@@ -30631,24 +30631,42 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
        cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps)
       return false;
 
-   /* Bound static instruction, native, and staging-copy growth. */
-   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
-   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
-   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
+   /* Keep baseline on ties: require measurable overlap/distance improvement or
+    * fewer wait carriers (or a strict occupancy lift with non-regressed overlap). */
+   const unsigned ovl_gain =
+      cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps;
+   const unsigned carrier_drop = base->stats.carriers - cand->stats.carriers;
+   const bool better_overlap =
+      ovl_gain > 0 ||
+      cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist;
+   const bool fewer_carriers = carrier_drop > 0;
+   const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
+   if (!better_overlap && !fewer_carriers && !better_threads)
+      return false;
+
+   /* Bound static post-RA instruction, native, and staging-copy growth.
+    * At the same occupancy tier, only accept instruction/copy growth that is
+    * strictly bounded both in relative terms and proportionally to the gained
+    * sample overlap or eliminated wait carriers; distance-only reorders must
+    * not inflate instruction or copy counts at all. */
+   unsigned air_slack, native_slack, staging_slack;
+   if (better_threads) {
+      air_slack = MAX2(8u, base->stats.instrs / 32u);
+      native_slack = MAX2(8u, base->stats.native / 32u);
+      staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
+   } else {
+      const unsigned gain_budget = ovl_gain / 2u + 2u * carrier_drop;
+      air_slack = MIN2(gain_budget, base->stats.instrs / 64u);
+      native_slack = MIN2(gain_budget, base->stats.native / 64u);
+      staging_slack = MIN2(gain_budget / 2u + carrier_drop,
+                           MAX2(1u, base->stats.staging_copies / 16u));
+   }
    if (cand->stats.instrs > base->stats.instrs + air_slack ||
        cand->stats.native > base->stats.native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
       return false;
 
-   /* Keep baseline on ties: require measurable overlap/distance improvement or
-    * fewer wait carriers (or a strict occupancy lift with non-regressed overlap). */
-   const bool better_overlap =
-      cand->nonloop_sample_overlaps > base->nonloop_sample_overlaps ||
-      (cand->nonloop_sample_overlaps == base->nonloop_sample_overlaps &&
-       cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist);
-   const bool fewer_carriers = cand->stats.carriers < base->stats.carriers;
-   const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
-   return better_overlap || fewer_carriers || better_threads;
+   return true;
 }
 
 /* Splitting image writes only removes copies, so accept nothing in return for
@@ -33067,17 +33085,34 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const unsigned max_dense_regs =
          agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
       const unsigned tier_limit = MIN2(cur_occ.max_registers, max_dense_regs);
-      if (tier_limit > 4u) {
-         const unsigned dense_cap = tier_limit - 4u;
+      static const unsigned dense_margins[] = {4u, 12u, 24u};
+      const unsigned orig_hoist_window = hoist_window;
+      const unsigned orig_hoist_ra_cap = selected_hoist_ra_cap;
+      const unsigned nr_dense_trials = orig_hoist_window == 0 ? 2u : 1u;
+      bool dense_fit[2] = {false, false};
+      for (unsigned mi = 0; mi < ARRAY_SIZE(dense_margins); ++mi) {
+         if (tier_limit <= dense_margins[mi] + 16u)
+            break;
+         const unsigned dense_cap = tier_limit - dense_margins[mi];
+         const unsigned trial0_hcap =
+            mi == 0
+               ? orig_hoist_ra_cap
+               : (orig_hoist_window
+                     ? (orig_hoist_ra_cap ? MIN2(orig_hoist_ra_cap, dense_cap)
+                                          : dense_cap)
+                     : orig_hoist_ra_cap);
          const struct {
             unsigned hw;
             unsigned hcap;
          } dense_trials[] = {
-            {hoist_window, selected_hoist_ra_cap},
+            {orig_hoist_window, trial0_hcap},
             {AGX_HOIST_WINDOW, dense_cap},
          };
-         const unsigned nr_dense_trials = hoist_window == 0 ? 2u : 1u;
+         bool all_fit = true;
+         bool dense_improved = false;
          for (unsigned di = 0; di < nr_dense_trials; ++di) {
+            if (dense_fit[di])
+               continue;
             struct util_dynarray trial = {0};
             char refusal[AGX_REFUSAL_SIZE];
             bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
@@ -33095,8 +33130,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                &shifted, selected_remat_cap, selected_split_remat,
                selected_sched_mode, dense_trials[di].hw, dense_trials[di].hcap,
                0, 0, dense_cap, NULL, NULL, &snap, &dense_gate);
-            if (ok && info.nr_gprs <= tier_limit &&
-                agx_m5_dense_sample_sched_better(out, &info)) {
+            const bool trial_fit =
+               ok && info.nr_gprs > 0 && info.nr_gprs <= tier_limit &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0;
+            if (trial_fit)
+               dense_fit[di] = true;
+            else
+               all_fit = false;
+            if (trial_fit && agx_m5_dense_sample_sched_better(out, &info)) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -33107,10 +33149,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                hoist_window = dense_trials[di].hw;
                selected_hoist_ra_cap = dense_trials[di].hcap;
                selected_dense_cap = dense_cap;
+               dense_improved = true;
             } else {
                agx_drop_trial(&trial, refusal);
+               if (di == 0 && !trial_fit && dense_gate.rejected &&
+                   orig_hoist_window == 0)
+                  break;
             }
          }
+         if (all_fit || dense_improved)
+            break;
       }
    }
 
