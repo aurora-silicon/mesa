@@ -10,6 +10,7 @@ hk_bvh_includes = files(
   'agx3c_retained.h',
   'hk_build_interface.h',
   '../hk_bvh.h',
+  '../../libagx/agx3_as_margin.h',
   '../../libagx/agx3c_as_metadata.h',
 )
 

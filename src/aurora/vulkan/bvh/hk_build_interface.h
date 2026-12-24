@@ -441,6 +441,9 @@ struct hk_m5_refit_batch_args {
 struct hk_m5_leaf_task {
    VOID_REF jobs;
    REF(uint32_t) status;
+   /* HK_M5_LEAF_FLAG_*, on top of those of the batch. */
+   uint32_t flags;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
@@ -744,6 +747,8 @@ struct hk_agx3_leaf_args {
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
  * (count mode) rather than M5's 0x81 (indexed lane mode). */
 #define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
+/* The jobs are those of a structure of instances (agx3_as_margin.h). */
+#define HK_M5_LEAF_FLAG_TOP_LEVEL (1u << 1)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u

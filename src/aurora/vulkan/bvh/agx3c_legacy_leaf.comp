@@ -26,6 +26,7 @@
 
 #include "hk_build_interface.h"
 #include "agx3c_legacy_scale.h"
+#include "../../libagx/agx3_as_margin.h"
 #include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
@@ -366,7 +367,7 @@ main()
    args.status = task.status;
    args.counts = 0ul;
    args.leaf_bound = 0u;
-   args.flags = batch.flags;
+   args.flags = batch.flags | task.flags;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -395,6 +396,7 @@ main()
    bool leaf = live && kind == HK_AGX3_NODE_LEAF;
    bool instances = live && kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = live && kind == HK_AGX3_NODE_AABBS;
+   const bool top_level = (args.flags & HK_M5_LEAF_FLAG_TOP_LEVEL) != 0u;
    /* This lane's child: its bounds, vertices and words. Lanes past the last
     * child keep empty bounds, which the reductions ignore. */
    bool mine = live && lane < count;
@@ -433,6 +435,8 @@ main()
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
+         if (top_level)
+            agx3_as_widen_box(my_lo, my_hi);
          if (aabbs) {
             REF(vk_ir_aabb_node) box = REF(vk_ir_aabb_node)(src);
             /* The native record keeps the geometry id in the low 30 bits and
@@ -562,9 +566,13 @@ main()
       (args.flags & HK_M5_LEAF_FLAG_G18_AABB) != 0u ? 0x80u : 0x81u;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
-      if (ok)
+      if (ok) {
+         vec3 child_lo = my_lo, child_hi = my_hi;
+         if (top_level)
+            agx3_as_widen_child(base, exponent, child_lo, child_hi);
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
-                             aabb_kind, base, exponent, my_lo, my_hi, ok);
+                             aabb_kind, base, exponent, child_lo, child_hi, ok);
+      }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
    }
