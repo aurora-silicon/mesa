@@ -4847,9 +4847,12 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * it to dropping a store or rebuilding a partial-render program. */
    HK_COVER_REJECT_IF(candidate && elide, "store_elision");
    if (!elide && !covered) {
-      HK_COVER_REJECT_IF(cs->m5_continued_pass, "continued");
-      HK_COVER_REJECT_IF(incomplete_render_area, "render_area");
-      HK_COVER_REJECT("no_load");
+      if (!cs->cover_draw.depth) {
+         HK_COVER_REJECT_IF(cs->m5_continued_pass, "continued");
+         HK_COVER_REJECT_IF(incomplete_render_area, "render_area");
+         HK_COVER_REJECT("no_load");
+      }
+      return;
    }
 
    const VkRenderingInfo info = {
@@ -4960,9 +4963,13 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
    const struct hk_shader *fs = hk_bound_fs(cmd);
-   HK_COVER_REJECT_IF(!vs || !fs, "shader");
-   HK_COVER_REJECT_IF(fs->info.fs.may_kill, "discard");
-   HK_COVER_REJECT_IF(fs->b.info.reads_tib, "tile_read");
+   HK_COVER_REJECT_IF(!vs, "shader");
+   if (fs) {
+      HK_COVER_REJECT_IF(fs->info.fs.may_kill, "discard");
+      HK_COVER_REJECT_IF(fs->b.info.reads_tib, "tile_read");
+   } else if (render->active_color_mask) {
+      HK_COVER_REJECT("shader");
+   }
 
    const uint8_t cover_mask = vs->info.vs.covers_clip_mask;
    const bool buffered = vs->info.vs.position.components != 0;
@@ -5061,55 +5068,62 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    uint8_t covered = 0;
-   for (uint32_t i = 0; i < render->color_att_count; ++i) {
-      const struct hk_attachment *att = &render->color_att[i];
-      /* A disabled colour write keeps the attachment (preserve_rt in the
-       * epilog), so it is not covered even when its write mask is full. */
-      if (!att->iview)
-         continue;
-      if (!(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)) ||
-          !(dyn->cb.color_write_enables & BITFIELD_BIT(i)) ||
-          dyn->cb.attachments[i].blend_enable) {
-         if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
-            cs->anatomy_cover_miss =
-               !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i))
-                  ? "draw_state(output)"
-                  : !(dyn->cb.color_write_enables & BITFIELD_BIT(i))
-                       ? "draw_state(write_enable)" : "draw_state(blend)";
-         continue;
+   if (fs) {
+      for (uint32_t i = 0; i < render->color_att_count; ++i) {
+         const struct hk_attachment *att = &render->color_att[i];
+         /* A disabled colour write keeps the attachment (preserve_rt in the
+          * epilog), so it is not covered even when its write mask is full. */
+         if (!att->iview)
+            continue;
+         if (!(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)) ||
+             !(dyn->cb.color_write_enables & BITFIELD_BIT(i)) ||
+             dyn->cb.attachments[i].blend_enable) {
+            if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+               cs->anatomy_cover_miss =
+                  !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i))
+                     ? "draw_state(output)"
+                     : !(dyn->cb.color_write_enables & BITFIELD_BIT(i))
+                          ? "draw_state(write_enable)" : "draw_state(blend)";
+            continue;
+         }
+         const unsigned channels = util_format_get_nr_components(
+            vk_format_to_pipe_format(att->iview->vk.format));
+         if ((dyn->cb.attachments[i].write_mask & BITFIELD_MASK(channels)) ==
+             BITFIELD_MASK(channels))
+            covered |= BITFIELD_BIT(i);
+         else if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+            cs->anatomy_cover_miss = "draw_state(write_mask)";
       }
-      const unsigned channels = util_format_get_nr_components(
-         vk_format_to_pipe_format(att->iview->vk.format));
-      if ((dyn->cb.attachments[i].write_mask & BITFIELD_MASK(channels)) ==
-          BITFIELD_MASK(channels))
-         covered |= BITFIELD_BIT(i);
-      else if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
-         cs->anatomy_cover_miss = "draw_state(write_mask)";
    }
-   if (!covered && unlikely(dev->cover_notes) && !cs->anatomy_cover_miss)
-      cs->anatomy_cover_miss = "draw_state(no_color_output)";
+   const bool depth_covered =
+      render->cr.whole_attachments &&
+      !(render->flags & VK_RENDERING_RESUMING_BIT) &&
+      hk_render_has_active_depth(render) && !render->depth_att.flags &&
+      render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+      render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
+      dyn->ds.depth.test_enable &&
+      dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
+      dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds);
+   if (!covered && !depth_covered && unlikely(dev->cover_notes) &&
+       !cs->anatomy_cover_miss)
+      cs->anatomy_cover_miss = fs ? "draw_state(no_color_output)"
+                                  : "draw_state(shader)";
    if (buffered) {
-      if (covered) {
+      if (covered || depth_covered) {
          const char *miss = hk_cover_record(cmd, &cs->cover_draw,
                                             &vs->info.vs.position, draw,
                                             shape, required);
-         if (!miss)
+         if (!miss) {
             cs->cover_draw.mask = covered;
-         else if (unlikely(dev->cover_notes))
+            cs->cover_draw.depth = depth_covered;
+         } else if (unlikely(dev->cover_notes)) {
             cs->anatomy_cover_miss = miss;
+         }
       }
       return;
    }
    render->color_covered = covered;
-   if (render->cr.whole_attachments &&
-       !(render->flags & VK_RENDERING_RESUMING_BIT) &&
-       hk_render_has_active_depth(render) && !render->depth_att.flags &&
-       render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
-       render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
-       dyn->ds.depth.test_enable &&
-       dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
-       dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds))
-      render->depth_covered = true;
+   render->depth_covered = depth_covered;
 }
 
 /* A pass can span multiple physical streams. Use the stream's own command
@@ -10419,6 +10433,27 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
             cs->render_pack_zls_elided_load |= VK_IMAGE_ASPECT_DEPTH_BIT;
          }
       }
+   }
+   struct hk_cs *first_cs = NULL;
+   if (cs && cs == render->zls_first_cs) {
+      first_cs = cs;
+   } else if (render->zls_first_cs) {
+      list_for_each_entry_rev(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it == render->zls_first_cs) {
+            first_cs = it;
+            break;
+         }
+      }
+   }
+   if (first_cs && first_cs->cover_draw.depth) {
+      bool keep_cover_depth = false;
+      if (render->zls_precise && !suspending_pass && cs == first_cs &&
+          !cs->m5_continued_pass && !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
+         keep_cover_depth = zc.z_load;
+      }
+      if (!keep_cover_depth)
+         first_cs->cover_draw.depth = false;
    }
 
    hk_g17p_finish_color(cmd, cs);

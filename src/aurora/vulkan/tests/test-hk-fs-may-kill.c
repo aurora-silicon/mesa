@@ -977,11 +977,95 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
    CHECK(pass.cr.eot.main.usc == UINT64_C(0x100003000));
    agx_unpack(NULL, &pass.cr.zls_control, ZLS_CONTROL, zls);
    CHECK(zls.z_load && zls.z_store && zls.z_format == AGX_ZLS_FORMAT_32F);
+   CHECK(!pass.cover_draw.depth);
+
+   /* With whole attachments and depth write enabled, a buffered cover draw
+    * records depth coverage alongside color coverage (and keeps the recorded
+    * z_load intact until submit-time evaluation). */
+   render->active_depth = true;
+   render->cr.whole_attachments = true;
+   dyn->ds.depth.write_enable = true;
+   struct hk_cs both = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+   render->zls_first_cs = &both;
+   both.cr.zls_control = pass.cr.zls_control;
+   both.cr.bg.main.usc = pass.cr.bg.main.usc;
+   hk_g17p_note_stream_draw(cmd, &both, strip);
+   CHECK(!render->depth_covered);
+   CHECK(both.cover_draw.mask == 1 && both.cover_draw.depth);
+   hk_g17p_finish_color(cmd, &both);
+   CHECK(both.cover_draw.bg.usc && both.cover_draw.depth);
+   CHECK(hk_cover_cs_pending(&both));
+   CHECK(hk_cover_cs_applies(&both, true, &miss));
+   CHECK(!hk_cover_cs_applies(&both, false, &miss));
+   both.m5_continued_pass = true;
+   CHECK(!hk_cover_cs_applies(&both, true, &miss));
+   both.m5_continued_pass = false;
+   agx_unpack(NULL, &both.cr.zls_control, ZLS_CONTROL, both_zls);
+   CHECK(both_zls.z_load && both_zls.z_store);
+
+   /* Depth-only buffered cover draw (no color outputs, with or without FS):
+    * records cover_draw.depth even though cover_draw.mask == 0 and leaves
+    * depth intact through hk_g17p_finish_color(). */
+   render->color_att_count = 0;
+   render->active_color_mask = 0;
+   render->color_written = 0;
+   struct hk_api_shader *saved_fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   for (unsigned no_fs = 0; no_fs < 2; ++no_fs) {
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = no_fs ? NULL : saved_fs;
+      struct hk_cs zonly = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &zonly;
+      zonly.cr.zls_control = pass.cr.zls_control;
+      dev->cover_notes = true;
+      hk_g17p_note_stream_draw(cmd, &zonly, strip);
+      hk_g17p_finish_color(cmd, &zonly);
+      dev->cover_notes = false;
+      CHECK(!zonly.cover_draw.mask && !zonly.cover_draw.bg.usc);
+      CHECK(zonly.cover_draw.depth && !zonly.anatomy_cover_miss);
+      CHECK(hk_cover_cs_pending(&zonly));
+      CHECK(hk_cover_cs_applies(&zonly, true, &miss));
+      CHECK(!hk_cover_cs_applies(&zonly, false, &miss));
+      zonly.cover_draw.required = HK_VS_COVER_WINDING_CCW;
+      CHECK(!hk_cover_cs_applies(&zonly, true, &miss) &&
+            !strcmp(miss, "winding"));
+      zonly.cover_draw.required = 0;
+      CHECK(hk_cover_background(&zonly, true, &miss) == &zonly.cr.bg.main);
+   }
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = saved_fs;
+
+   /* Negative depth-cover cases must never set cover_draw.depth. */
+   for (unsigned neg = 0; neg < 6; ++neg) {
+      struct hk_rendering_state prev = *render;
+      struct vk_dynamic_graphics_state prev_dyn = *dyn;
+      if (neg == 0)
+         dyn->ds.depth.write_enable = false;
+      else if (neg == 1)
+         dyn->ds.depth.test_enable = false;
+      else if (neg == 2)
+         dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+      else if (neg == 3) {
+         dyn->ds.depth.bounds_test.enable = true;
+         dyn->ds.depth.bounds_test.min = 0.25f;
+         dyn->ds.depth.bounds_test.max = 1.0f;
+      } else if (neg == 4)
+         render->cr.whole_attachments = false;
+      else
+         render->depth_att.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      struct hk_cs neg_cs = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &neg_cs;
+      hk_g17p_note_stream_draw(cmd, &neg_cs, strip);
+      CHECK(!neg_cs.cover_draw.depth);
+      *render = prev;
+      *dyn = prev_dyn;
+   }
+
+   render->color_att_count = 1;
+   render->active_color_mask = 1;
    struct hk_cs reject = {.type = HK_CS_VDM};
    render->zls_first_cs = &reject;
    dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
    hk_g17p_note_stream_draw(cmd, &reject, strip);
-   CHECK(!reject.cover_draw.mask);
+   CHECK(!reject.cover_draw.mask && !reject.cover_draw.depth);
    *render = saved;
    *dyn = saved_dyn;
 }
