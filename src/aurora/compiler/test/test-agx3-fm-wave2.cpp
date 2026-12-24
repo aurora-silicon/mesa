@@ -4,6 +4,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <utility>
 #include <vector>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
@@ -2170,6 +2172,155 @@ TEST(FmWave2UniformDmaAlloc, LargePreambleOverflowAndMultiSpanReuse)
       free(vpart.binary);
       ralloc_free(vb.shader);
    }
+}
+
+/* A vertex program declares, and pays for, every uniform half the launch copies
+ * for it. Data between two reads is only copied when no span is left to skip
+ * it, and every read keeps its bytes. */
+TEST(FmWave2UniformDmaGaps, VertexProgramSkipsUnreadData)
+{
+   struct layout {
+      unsigned spans, push_count;
+      std::vector<std::pair<unsigned, unsigned>> copies; /* bytes, halves */
+   };
+   auto compile = [](unsigned reads, unsigned stride_B) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "agx3-udma-gaps");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_u2f32(&b, nir_load_vertex_id(&b));
+      nir_def *acc = x;
+      for (unsigned i = 0; i < reads; ++i) {
+         nir_def *v = nir_load_global_constant(
+            &b, 1, 32, nir_iadd_imm(&b, root, 256 + i * stride_B),
+            .align_mul = 4);
+         acc = nir_ffma(&b, acc, x, v);
+      }
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, acc, nir_imm_intN_t(&b, c, 16));
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.reserved_preamble = 4;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+
+      struct agx_shader_part part = {};
+      layout l = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      l.spans = part.info.agx3_uniform_dma_count;
+      l.push_count = part.info.push_count;
+      unsigned end = 4;
+      for (unsigned i = 0; i < l.spans; ++i) {
+         const struct agx3_uniform_dma_span *s = &part.info.agx3_uniform_dma[i];
+         EXPECT_EQ(s->source, AGX3_UNIFORM_DMA_POINTER);
+         EXPECT_EQ(s->dest % 4, 0u);
+         EXPECT_GE(s->dest, end);
+         end = s->dest + s->halfs;
+         l.copies.push_back({s->offset_B, s->halfs});
+      }
+      std::sort(l.copies.begin(), l.copies.end());
+      free(part.binary);
+      ralloc_free(b.shader);
+      return l;
+   };
+
+   /* Too far apart to share a window: a four-half group each. */
+   layout far = compile(2, 200);
+   ASSERT_EQ(far.spans, 2u);
+   EXPECT_EQ(far.copies[0], std::make_pair(256u, 2u));
+   EXPECT_EQ(far.copies[1], std::make_pair(456u, 2u));
+   EXPECT_EQ(far.push_count, 12u);
+
+   /* Near enough to share one, which is then split. */
+   layout near = compile(2, 24);
+   ASSERT_EQ(near.spans, 2u);
+   EXPECT_EQ(near.copies[0], std::make_pair(256u, 2u));
+   EXPECT_EQ(near.copies[1], std::make_pair(280u, 2u));
+   EXPECT_EQ(near.push_count, 12u);
+
+   /* More stretches than spans: every read is still copied. */
+   layout many = compile(9, 24);
+   EXPECT_EQ(many.spans, (unsigned)AGX3_UNIFORM_DMA_MAX_SPANS);
+   for (unsigned i = 0; i < 9; ++i) {
+      const unsigned at = 256 + i * 24;
+      bool copied = false;
+      for (const auto &c : many.copies)
+         copied |= at >= c.first && at + 4 <= c.first + 2 * c.second;
+      EXPECT_TRUE(copied) << "read " << i;
+   }
+}
+
+/* Without a constant program, agx_nir_opt_ubo_granule_zero_page() runs before
+ * the launch copies are chosen, so a uniform buffer read arrives behind one
+ * check of its 64-byte block instead of its own end. It must still be copied. */
+TEST(FmWave2UniformDmaGaps, BlockCheckedUniformBufferRead)
+{
+   auto compile = [](unsigned offset_B, unsigned checked_B, bool block_flag) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "agx3-udma-block-check");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 64),
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .align_mul = 16);
+      nir_def *base = nir_bcsel(
+         &b, nir_ult(&b, nir_imm_int(&b, checked_B), nir_channel(&b, desc, 2)),
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1)),
+         nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+      unsigned access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                        ACCESS_CAN_SPECULATE;
+      if (block_flag)
+         access |= ACCESS_UBO_GRANULE_64_AGX;
+      nir_def *v = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, base, offset_B),
+         .access = (gl_access_qualifier)access, .align_mul = 16);
+
+      nir_def *x = nir_u2f32(&b, nir_load_vertex_id(&b));
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, nir_fmul(&b, x, nir_channel(&b, v, c)),
+                           nir_imm_intN_t(&b, c, 16));
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.reserved_preamble = 4;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_buffers_B = 64;
+      key.g17p_dma_buffer_count = 4;
+
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      bool copied = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i) {
+         const struct agx3_uniform_dma_span *s = &part.info.agx3_uniform_dma[i];
+         copied |= s->source == AGX3_UNIFORM_DMA_BUFFER &&
+                   s->descriptor_B == 64 && s->offset_B == offset_B &&
+                   s->halfs == 8;
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+      return copied;
+   };
+
+   EXPECT_TRUE(compile(80, 64, true));
+   EXPECT_TRUE(compile(112, 64, true));
+   /* Another block's check, or a buffer padded to less than 64 bytes. */
+   EXPECT_FALSE(compile(144, 64, true));
+   EXPECT_FALSE(compile(80, 64, false));
 }
 
 /* Coarse UBO bounds optimization with > 16 distinct exported SSA values must

@@ -26105,7 +26105,8 @@ has_unlowered_printf_address(const nir_shader *nir)
  *    and descriptors still in use.
  *
  * Each source gets the window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering
- * most of its loads; up to AGX3_UNIFORM_DMA_MAX_SPANS windows are placed in the
+ * most of its loads (for a vertex program weighed against the uniforms it
+ * declares, agx3_uniform_dma_load_worth()); up to AGX3_UNIFORM_DMA_MAX_SPANS windows are placed in the
  * uniforms left after every reserved one and every constant-program result,
  * and each covered load becomes a uniform read. With a constant program, this
  * runs once it is formed: it then computes on the copies, and keeps the loads
@@ -26270,6 +26271,12 @@ agx3_uniform_dma_is_usub_sat_size(nir_scalar s,
  *     ult(load_offset_B, size)
  *     ine(size, 0)                                   (when load_offset_B == 0)
  *     uge(size, load_offset_B + 1)
+ *   the 64-byte form (from agx_nir_opt_ubo_granule_zero_page()), for a uniform
+ *   buffer read inside one 64-byte block (granule_64):
+ *     ult(load_offset_B & ~63, size)
+ * That pass runs first when no constant program is formed, so every vector read
+ * of a uniform buffer gets here in the last form. What it reads between the
+ * size and the end of the block may be either the buffer or zero.
  * The driver's AGX3_UNIFORM_DMA_BUFFER span copies dwords below the buffer's
  * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching both forms up
  * to the 4-byte robust buffer access size alignment. */
@@ -26277,7 +26284,7 @@ static bool
 agx3_uniform_dma_is_bounded_check(nir_scalar valid,
                                   const nir_intrinsic_instr *desc,
                                   unsigned size_comp, uint64_t load_offset_B,
-                                  unsigned load_size_B,
+                                  unsigned load_size_B, bool granule_64,
                                   nir_instr **usub_out)
 {
    if (load_size_B < 4 || (load_offset_B & 3) || (load_size_B & 3) ||
@@ -26303,6 +26310,10 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
                                             load_size_B - 1, usub_out))
          return true;
       if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B) &&
+          agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))
+         return true;
+      if (granule_64 && lhs == (load_offset_B & ~UINT64_C(63)) &&
+          load_offset_B + load_size_B <= lhs + 64 &&
           agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))
          return true;
    } else if (op == nir_op_ine && load_offset_B == 0) {
@@ -26464,8 +26475,11 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
          return false;
 
       nir_instr *usub = NULL;
+      const bool granule_64 =
+         nir_intrinsic_access(c->load) & ACCESS_UBO_GRANULE_64_AGX;
       if (!agx3_uniform_dma_is_bounded_check(lo_cond, desc, comp + 2,
-                                             load_offset_B, load_size_B, &usub))
+                                             load_offset_B, load_size_B,
+                                             granule_64, &usub))
          return false;
 
       bounded_instrs[bounded_count++] = &pack->instr;
@@ -26568,11 +26582,36 @@ struct agx3_uniform_dma_window {
    uint32_t start, end;
 };
 
-/* The window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering the most of the
- * sorted candidates [first, end) of one source not yet taken. */
+/* How many uniform halves copying one more load is worth.
+ *
+ * A vertex program pays for every uniform half it declares in each vertex
+ * batch (see agx3_vertex_preamble_only_forwards()), and a window also declares
+ * whatever lies between the loads it covers. Let it reach across such data
+ * only as far as another load is worth it: the loads left out get a window of
+ * their own, and the uniforms the gap would have taken hold more of them.
+ *
+ * Other stages take the window with the most loads, whatever it declares. */
+static unsigned
+agx3_uniform_dma_load_worth(const nir_shader *nir)
+{
+   return nir->info.stage == MESA_SHADER_VERTEX
+             ? 32
+             : AGX3_UNIFORM_DMA_MAX_HALFS + 1;
+}
+
+static int
+agx3_uniform_dma_score(const struct agx3_uniform_dma_window *w,
+                       unsigned load_worth)
+{
+   return (int)(w->count * load_worth) - (int)((w->end - w->start) / 2);
+}
+
+/* The best window of at most AGX3_UNIFORM_DMA_MAX_HALFS over the sorted
+ * candidates [first, end) of one source not yet taken. */
 static struct agx3_uniform_dma_window
 agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
-                             const bool *taken, unsigned first, unsigned end)
+                             const bool *taken, unsigned first, unsigned end,
+                             unsigned load_worth)
 {
    struct agx3_uniform_dma_window best = {0};
    for (unsigned i = first; i < end; ++i) {
@@ -26594,10 +26633,10 @@ agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
          w.end = new_end;
          w.last = j;
          w.count++;
+         if (!best.count || agx3_uniform_dma_score(&w, load_worth) >
+                               agx3_uniform_dma_score(&best, load_worth))
+            best = w;
       }
-      if (w.count > best.count ||
-          (w.count == best.count && w.end - w.start < best.end - best.start))
-         best = w;
    }
    return best;
 }
@@ -27141,9 +27180,10 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       freed[i] = l.exports[i].copy && !pending[i];
    }
    struct hash_table *copied_ht = NULL;
+   const unsigned load_worth = agx3_uniform_dma_load_worth(nir);
 
    while (info->agx3_uniform_dma_count < AGX3_UNIFORM_DMA_MAX_SPANS) {
-      /* Windows of the sources, most loads first. The driver keys a
+      /* Windows of the sources, best first. The driver keys a
        * published launch on at most one descriptor set pointer value. */
       struct agx3_uniform_dma_window windows[ARRAY_SIZE(groups)];
       unsigned window_count = 0;
@@ -27154,7 +27194,7 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
              head->pointer != *set_pointer)
             continue;
          struct agx3_uniform_dma_window w = agx3_uniform_dma_best_window(
-            c, taken, groups[g].first, groups[g].end);
+            c, taken, groups[g].first, groups[g].end, load_worth);
          if (w.count)
             windows[window_count++] = w;
       }
@@ -27164,7 +27204,8 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       while (pick < 0 && window_count) {
          unsigned best = 0;
          for (unsigned i = 1; i < window_count; ++i) {
-            if (windows[i].count > windows[best].count)
+            if (agx3_uniform_dma_score(&windows[i], load_worth) >
+                agx3_uniform_dma_score(&windows[best], load_worth))
                best = i;
          }
          const struct agx3_uniform_dma_window *w = &windows[best];
@@ -27741,6 +27782,175 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
       info->agx3_uniform_dma[i].dest += start - AGX3_UNIFORM_DMA_VIRTUAL;
    info->push_count = start + vdest - AGX3_UNIFORM_DMA_VIRTUAL;
    assert(info->push_count <= AGX_NUM_UNIFORMS);
+   return true;
+}
+
+/* The uniform halves an instruction reads, if any. A bindless handle reads the
+ * 64-bit heap base at its desc_set (agx_translate_bindless_handle()). */
+static bool
+agx3_uniform_dma_read(const nir_intrinsic_instr *intr, unsigned *base,
+                      unsigned *halfs)
+{
+   if (intr->intrinsic == nir_intrinsic_load_preamble &&
+       nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+      *base = nir_intrinsic_base(intr);
+      *halfs = MAX2(intr->def.bit_size, 16) / 16 * intr->def.num_components;
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+       intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+      *base = nir_intrinsic_desc_set(intr);
+      *halfs = 4;
+      return true;
+   }
+   return false;
+}
+
+/* Smallest unread stretch worth a span of its own, in uniform halves. */
+#define AGX3_UNIFORM_DMA_MIN_GAP 8u
+
+/* Stop declaring copied data a vertex program does not read.
+ *
+ * A window copies what lies between its loads, and later passes drop some of
+ * its reads: a descriptor's once every load through it is copied, a value's
+ * once its uses fold away. Each declared half costs in every vertex batch, so
+ * cut the ends no read needs, spend the spans left over on the widest unread
+ * stretches, and move the copies together.
+ *
+ * Every read keeps its position modulo four halves, so one that could be a
+ * 64-bit address in place still can. */
+static bool
+agx3_nir_trim_uniform_dma(nir_shader *nir, struct agx_shader_info *info)
+{
+   const unsigned count = info->agx3_uniform_dma_count;
+   if (nir->info.stage != MESA_SHADER_VERTEX || !count)
+      return false;
+
+   const unsigned start = info->agx3_uniform_dma[0].dest;
+   const struct agx3_uniform_dma_span *last = &info->agx3_uniform_dma[count - 1];
+   const unsigned end = last->dest + ALIGN_POT(last->halfs, 4);
+   if (info->push_count != end)
+      return false;
+
+   /* The span each half is copied by, plus one. */
+   uint8_t owner[AGX_NUM_UNIFORMS] = {0};
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx3_uniform_dma_span *s = &info->agx3_uniform_dma[i];
+      assert(s->dest % 4 == 0 && s->dest + s->halfs <= AGX_NUM_UNIFORMS);
+      memset(owner + s->dest, i + 1, s->halfs);
+   }
+
+   bool read[AGX_NUM_UNIFORMS] = {false};
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            unsigned base, halfs;
+            if (!agx3_uniform_dma_read(intr, &base, &halfs) ||
+                base + halfs <= start)
+               continue;
+            if (base < start || base + halfs > end || !owner[base] ||
+                owner[base] != owner[base + halfs - 1])
+               return false;
+            memset(read + base, true, halfs);
+         }
+      }
+   }
+
+   /* The pieces to copy, first one per span: the four-half groups from its
+    * first read to its last. */
+   struct {
+      uint8_t span;
+      uint16_t start, end;
+   } piece[AGX3_UNIFORM_DMA_MAX_SPANS];
+   unsigned pieces = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx3_uniform_dma_span *s = &info->agx3_uniform_dma[i];
+      unsigned lo = s->dest, hi = s->dest + s->halfs;
+      while (lo < hi && !read[lo])
+         ++lo;
+      while (hi > lo && !read[hi - 1])
+         --hi;
+      if (lo == hi)
+         continue;
+      piece[pieces].span = i;
+      piece[pieces].start = lo & ~3u;
+      piece[pieces++].end = ALIGN_POT(hi, 2);
+   }
+
+   while (pieces < ARRAY_SIZE(piece)) {
+      unsigned at = 0, gap_start = 0, gap_end = 0;
+      for (unsigned p = 0; p < pieces; ++p) {
+         for (unsigned h = piece[p].start; h < piece[p].end;) {
+            if (read[h]) {
+               ++h;
+               continue;
+            }
+            unsigned e = h;
+            while (e < piece[p].end && !read[e])
+               ++e;
+            const unsigned lo = ALIGN_POT(h, 2), hi = e & ~3u;
+            if (h > piece[p].start && e < piece[p].end && hi > lo &&
+                hi - lo > gap_end - gap_start) {
+               at = p;
+               gap_start = lo;
+               gap_end = hi;
+            }
+            h = e;
+         }
+      }
+      if (gap_end - gap_start < AGX3_UNIFORM_DMA_MIN_GAP)
+         break;
+      memmove(&piece[at + 1], &piece[at], (pieces - at) * sizeof(piece[0]));
+      ++pieces;
+      piece[at].end = gap_start;
+      piece[at + 1].start = gap_end;
+   }
+
+   /* Place the pieces, noting where each copied half moves. */
+   struct agx3_uniform_dma_span spans[AGX3_UNIFORM_DMA_MAX_SPANS];
+   uint16_t moved[AGX_NUM_UNIFORMS];
+   unsigned dest = start;
+   for (unsigned p = 0; p < pieces; ++p) {
+      const struct agx3_uniform_dma_span *s =
+         &info->agx3_uniform_dma[piece[p].span];
+      spans[p] = *s;
+      spans[p].dest = dest;
+      spans[p].halfs = piece[p].end - piece[p].start;
+      spans[p].offset_B = s->offset_B + 2 * (piece[p].start - s->dest);
+      for (unsigned h = piece[p].start; h < piece[p].end; ++h)
+         moved[h] = dest++;
+      dest = ALIGN_POT(dest, 4);
+   }
+   assert(dest <= end);
+   if (dest == end)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            unsigned base, halfs;
+            if (!agx3_uniform_dma_read(intr, &base, &halfs) || base < start)
+               continue;
+            if (intr->intrinsic == nir_intrinsic_load_preamble)
+               nir_intrinsic_set_base(intr, moved[base]);
+            else
+               nir_intrinsic_set_desc_set(intr, moved[base]);
+         }
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   memcpy(info->agx3_uniform_dma, spans, pieces * sizeof(spans[0]));
+   memset(&info->agx3_uniform_dma[pieces], 0,
+          (AGX3_UNIFORM_DMA_MAX_SPANS - pieces) * sizeof(spans[0]));
+   info->agx3_uniform_dma_count = pieces;
+   info->push_count = dest;
    return true;
 }
 
@@ -33782,6 +33992,10 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
+
+   /* Every pass that could drop a read of the launch's copies has run. */
+   if (is_agx3 && key->g17p_uniform_dma)
+      NIR_PASS(_, nir, agx3_nir_trim_uniform_dma, info);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);
