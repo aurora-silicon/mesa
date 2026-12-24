@@ -72,6 +72,31 @@ TEST(ShaderProfile, BoundedVertexStride)
    }
 }
 
+TEST(ShaderProfile, G18GFoldsBoundedVertexStrides)
+{
+   G18GProgram p(MESA_SHADER_VERTEX);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index base = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index partial = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_index offset = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_iadd_to(b, partial, agx_zero(), x, 1);
+   agx_iadd_to(b, offset, agx_zero(), partial, 4)->bounded_stride = true;
+   agx_index value = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_instr *load = agx_device_load_to(b, value, base, agx_abs(offset),
+                                        AGX_FORMAT_I32, 1, 0, false);
+   load->memory_index_is_bytes = true;
+   load->memory_byte_offset = 16;
+   agx_export(b, value, 8);
+   agx_stop(b);
+
+   EXPECT_EQ(agx3_fold_scheduled_addresses(p.ctx), 1u);
+   EXPECT_EQ(load->src[1].value, partial.value);
+   EXPECT_EQ(unsigned(load->shift), 2u);
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
+}
+
 TEST(ShaderProfile, MaterialReadSpacing)
 {
    for (unsigned mode = 0; mode < 6; ++mode) {
@@ -1138,6 +1163,30 @@ TEST(ShaderProfile, MaterialScalePreservesTheLowWord)
       EXPECT_FALSE(agx3_fold_material_scale(b->shader));
       ralloc_free(mem);
    }
+}
+
+TEST(ShaderProfile, G18GFoldsMaterialScales)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT, opaque_module);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index partial = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_index scaled = agx_temp(p.ctx, AGX_SIZE_32);
+   agx_iadd_to(b, partial, agx_zero(), x, 3);
+   agx_iadd_to(b, scaled, agx_zero(), partial, 4);
+   agx_export(b, scaled, 0);
+   agx_stop(b);
+
+   agx3_fold_scheduled_addresses(p.ctx);
+   unsigned adds = 0, products = 0;
+   agx_foreach_instr_global(p.ctx, I) {
+      adds += I->op == AGX_OPCODE_IADD;
+      products += I->op == AGX_OPCODE_IMAD;
+   }
+   EXPECT_EQ(adds, 0u);
+   EXPECT_EQ(products, 1u);
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
 }
 
 TEST(ShaderProfile, VertexSampleHidesWaitWithoutCrossingPhysicalHazards)

@@ -2070,10 +2070,10 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
    glsl_type_singleton_decref();
 }
 
-/* Non-dense (loose) sampled AGX3C compute shaders with optional_spills retry
+/* Non-dense (loose) sampled compute shaders with optional_spills retry
  * occupancy rematerialization at the next tier without pressure-first
- * scheduling, while optional_spills=false, G18G (emit_agx3d), and pure
- * non-texture compute shaders stay untouched. */
+ * scheduling on M5 and G18G, while optional_spills=false and pure non-texture
+ * compute shaders stay untouched. */
 TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
 {
    glsl_type_singleton_init_or_ref();
@@ -2217,20 +2217,32 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
    ASSERT_NO_FATAL_FAILURE(compile(false, false, false, &notex_base));
    ASSERT_NO_FATAL_FAILURE(compile(false, true, false, &notex_opt));
 
-   EXPECT_FALSE(base.info.sampled_cap_dense);
-   EXPECT_FALSE(loose.info.sampled_cap_dense);
-   EXPECT_EQ(loose.info.scratch_size, 0u);
-   EXPECT_EQ(loose.info.stats.spills, 0u);
-   EXPECT_EQ(loose.info.stats.fills, 0u);
-   EXPECT_LE(loose.info.stats.texture_operations,
-             base.info.stats.texture_operations);
-   EXPECT_LE(loose.info.device_loads, base.info.device_loads);
-   EXPECT_LE(loose.info.stats.carriers, base.info.stats.carriers);
-   EXPECT_LE(loose.info.stats.cf_drains, base.info.stats.cf_drains);
-   EXPECT_GT(agx_occupancy_for_register_count(loose.info.nr_gprs).max_threads,
-             agx_occupancy_for_register_count(base.info.nr_gprs).max_threads);
-   /* G18G and pure non-texture AGX3C compute must remain untouched. */
-   EXPECT_EQ(g18g_opt.info.nr_gprs, g18g_base.info.nr_gprs);
+   const struct {
+      const char *name;
+      const agx_shader_info &base, &loose;
+      /* A lift may cost waits: agx3b_occupancy_lift_carrier_slack(). */
+      unsigned extra_waits;
+   } cases[] = {
+      {"M5", base.info, loose.info, 0},
+      {"G18G", g18g_base.info, g18g_opt.info, 2},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      EXPECT_FALSE(c.base.sampled_cap_dense);
+      EXPECT_FALSE(c.loose.sampled_cap_dense);
+      EXPECT_EQ(c.loose.scratch_size, 0u);
+      EXPECT_EQ(c.loose.stats.spills, 0u);
+      EXPECT_EQ(c.loose.stats.fills, 0u);
+      EXPECT_LE(c.loose.stats.texture_operations,
+                c.base.stats.texture_operations);
+      EXPECT_LE(c.loose.device_loads, c.base.device_loads);
+      EXPECT_LE(c.loose.stats.carriers,
+                c.base.stats.carriers + c.extra_waits);
+      EXPECT_LE(c.loose.stats.cf_drains, c.base.stats.cf_drains);
+      EXPECT_GT(agx_occupancy_for_register_count(c.loose.nr_gprs).max_threads,
+                agx_occupancy_for_register_count(c.base.nr_gprs).max_threads);
+   }
+   /* Pure non-texture AGX3C compute must remain untouched. */
    EXPECT_EQ(notex_opt.info.nr_gprs, notex_base.info.nr_gprs);
 
    free(base.binary);

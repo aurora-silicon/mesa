@@ -11328,11 +11328,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * source-B shift and 5..8 with two such adds (shifting by k-4, then 4),
        * using SLL only from 9 (captured shift corpus sll_1..8, and the native
        * throughput shader's x << 5). The adds take the zero immediate in
-       * slot A. G18G keeps the shift instruction: its iadd encoder has no
-       * shifted-source form.
+       * slot A. Native G18G code has the same adds and pairs of adds.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          !agx_is_g18g(&b->shader->key->dev) &&
           sz == 32 && nir_src_is_const(instr->src[1].src)) {
          const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 31;
          if (shift >= 1 && shift <= 4)
@@ -19955,8 +19953,7 @@ agx3_fold_scheduled_addresses(agx_context *ctx)
 
    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
        (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !agx_is_g18g(&key->dev)) {
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
       strides = agx3_fold_bounded_stride(ctx);
       if (strides)
          agx_validate(ctx, "bounded vertex strides");
@@ -19967,7 +19964,6 @@ agx3_fold_scheduled_addresses(agx_context *ctx)
 
    if (agx3_spaces_reads(ctx) && ctx->stage == MESA_SHADER_FRAGMENT &&
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !agx_is_g18g(&key->dev) &&
        agx_shader_profile(ctx->nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
@@ -23092,6 +23088,10 @@ agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
    nir_begin_invocation_interlock(&b);
 }
 
+static bool agx_vs_index_events(struct agx_vs_schedule *s,
+                                const struct util_dynarray *binary,
+                                unsigned offset);
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -23130,7 +23130,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const bool vs_split = nir->info.stage == MESA_SHADER_VERTEX &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       compute_split_remat && occupancy_remat_cap;
    const bool can_use_snap =
       snap && !impl->function->is_preamble && !key->is_helper &&
@@ -24147,7 +24147,7 @@ after_schedule:
       if (attempt && ctx->stage == MESA_SHADER_VERTEX && !ctx->any_cf &&
           impl->function->is_entrypoint && !ctx->has_preamble &&
           !key->is_helper && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !key->dev.emit_agx3d && m5_hoist_window && ctx->m5_hoist_max_dist &&
+          m5_hoist_window && ctx->m5_hoist_max_dist &&
           !ctx->scratch_size_B &&
           (occupancy_remat_cap || ctx->max_reg + 1 > agx_round_registers(1)))
          ctx->vs_schedule = &vs;
@@ -24167,6 +24167,11 @@ after_schedule:
          ralloc_free(ctx);
          return false;
       }
+
+      /* The events point into the agx3c code, which is about to go. */
+      if (ctx->key->dev.emit_agx3d && vs.count &&
+          !agx_vs_index_events(&vs, binary, offset))
+         vs.count = 0;
 
       /* G18G: the G17G code just packed, re-encoded as agx3d. */
       const char *why;
@@ -29810,6 +29815,9 @@ static bool
 agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
                     unsigned offset)
 {
+   if (s->indexed)
+      return true;
+
    const uint8_t *code = (const uint8_t *)binary->data + offset;
    const unsigned size = binary->size - offset;
    unsigned pc = 0, pos = 0;
@@ -29825,6 +29833,7 @@ agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binar
          return false;
       s->events[i].pos = pos;
    }
+   s->indexed = true;
    return true;
 }
 
@@ -30672,7 +30681,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if ((!volume && (!m5_main || !winner.vs.count)) || !target ||
+            if ((!volume && !winner.vs.count) || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -31251,14 +31260,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
        * halves of the next occupancy tier also try remat_cap, accepted only
        * when higher occupancy is reached with zero scratch and zero extra
-       * device/shared memory loads. On AGX3C (non-G18G), spill-free sampled
-       * compute shaders with optional_spills (both dense and non-dense, as
-       * well as dense shaders whose step-0 retry cleared sampled_cap_dense)
-       * use the 24-half step window with no new pressure-first trial, gated on
-       * strict non-regression of loads, texture ops, pure-load stream overlaps,
-       * and scoreboard waits; G18G stays excluded pending hardware measurement.
-       * Ray traversal and texture-sampling compute shaders on AGX3B keep the
-       * 24-half step window. */
+       * device/shared memory loads. On AGX3C, spill-free sampled compute
+       * shaders with optional_spills (both dense and non-dense, as well as
+       * dense shaders whose step-0 retry cleared sampled_cap_dense) use the
+       * 24-half step window with no new pressure-first trial, gated on strict
+       * non-regression of loads, texture ops, pure-load stream overlaps, and
+       * scoreboard waits. Ray traversal and texture-sampling compute shaders
+       * on AGX3B keep the 24-half step window. */
       const bool agx3_ssbo_remat =
          m5_compute && agx3_main && !out->uses_ray_traversal &&
          out->stats.texture_operations == 0 && !spilling &&
@@ -31267,7 +31275,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
       const bool m5_loose_tex_remat =
-         m5_compute && !agx3b_main && !g18g_main && key->optional_spills &&
+         m5_compute && !agx3b_main && key->optional_spills &&
          !out->uses_ray_traversal && !out->sampled_cap_dense && !spilling &&
          !agx_effective_scratch_B(out) && out->stats.texture_operations > 0;
       unsigned remat_cap = 0;

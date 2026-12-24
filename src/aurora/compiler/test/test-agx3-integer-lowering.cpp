@@ -4,12 +4,10 @@
 #include <utility>
 #include "agx3_compose/agx3_decode.h"
 #include "util/bitset.h"
-extern "C" {
-#include "aurora/isa/disasm.h"
-}
 #include "agx3_uniform_integer_instr.h"
 #include "agx_builder.h"
 #include "agx_test.h"
+#include "agx_test_g18g.h"
 
 TEST(AGX3UniformInteger, LoweringRetainsNativeOperands)
 {
@@ -474,4 +472,31 @@ TEST(AGX3IntegerLowering, Agx3bLowersIabsToCompareSelect)
       ralloc_free(b.shader);
    }
    glsl_type_singleton_decref();
+}
+
+TEST(AGX3UniformInteger, G18GConstantLeftShifts)
+{
+   for (unsigned shift = 1; shift <= 9; ++shift) {
+      SCOPED_TRACE(shift);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shift");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, ptr);
+      nir_store_global(&b, nir_ishl_imm(&b, x, shift), ptr);
+
+      G18GBinary bin(b.shader);
+      ASSERT_TRUE(bin.ok);
+      std::vector<uint64_t> adds;
+      for (const auto &f : bin.find(AGX3_MN_iadd32)) {
+         if (f[55])
+            adds.push_back(f[55]);
+      }
+      std::vector<uint64_t> expected;
+      if (shift <= 4)
+         expected = {shift};
+      else if (shift <= 8)
+         expected = {shift - 4, 4};
+      EXPECT_EQ(adds, expected);
+      EXPECT_EQ(bin.find(AGX3_MN_sll).size(), shift > 8 ? 1u : 0u);
+   }
 }

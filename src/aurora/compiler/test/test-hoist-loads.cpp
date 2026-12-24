@@ -1380,15 +1380,16 @@ TEST_F(HoistLoads, Agx3VertexTrialReusesKilledSplitOnly)
    key.is_helper = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    key.is_helper = false;
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 
-   /* AGX3B queues the same vertex split trial, so it needs the same credit. */
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
-   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
-   EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   /* AGX3B and G18G queue the same vertex split trial, so they need the same
+    * credit. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+      EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   }
    ctx->compute_split_remat = false;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 }

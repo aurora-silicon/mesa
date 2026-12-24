@@ -785,6 +785,9 @@ struct agx_vs_event {
 struct agx_vs_schedule {
    struct agx_vs_event *events;
    unsigned count;
+
+   /* Positions count instructions rather than bytes of AGX3C code. */
+   bool indexed;
 };
 
 bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
@@ -1836,7 +1839,7 @@ agx_trial_coalesces_killed_split(const agx_context *ctx)
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
+            !ctx->key->is_helper) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding);
 }
