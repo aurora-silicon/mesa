@@ -1099,41 +1099,24 @@ hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
                                    src, dst);
 }
 
-/* A host access, or MEMORY_READ or MEMORY_WRITE with the host stage in the
- * destination scope: those stand for every read or write valid in the scope,
- * the host's too. ALL_COMMANDS does not include the host stage. A host write
- * needs the earlier device writes written back first as much as a host read
- * does: a line written back after it would overwrite it. */
-static bool
-barrier_has_host_access(VkPipelineStageFlags2 dst_stages,
-                        VkAccessFlags2 dst_access)
-{
-   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))
-      return true;
-
-   return (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) &&
-          (dst_access &
-           (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
-}
-
 bool
 hk_sync_dependency_has_host_access(const VkDependencyInfo *info)
 {
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          return true;
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          return true;
    }
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          return true;
    }
 
@@ -1234,21 +1217,49 @@ hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
    }
 }
 
-/* Whether a barrier continues the chain to compute work that may read memory
+/* Whether the second scope of a barrier has compute work that may read memory
  * other than through shader loads: a descriptor buffer, or anything
- * (MEMORY_READ). An earlier barrier of the chain made the writes available, so
- * this one need not name them or the stages that wrote them. */
+ * (MEMORY_READ). */
+static bool
+barrier_has_cdm_fetch(VkPipelineStageFlags2 dst_stages,
+                      VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 fetch_access =
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
+   return (dst_access & fetch_access) &&
+          (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE);
+}
+
+/* Image barriers do not count: they make only the image visible. */
+bool
+hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (barrier_has_cdm_fetch(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (barrier_has_cdm_fetch(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a barrier continues the chain to such work. An earlier barrier of
+ * the chain made the writes available, so this one need not name them or the
+ * stages that wrote them. */
 static bool
 barrier_chains_cdm_fetch(enum hk_sync_gfx_stage chain,
                          VkPipelineStageFlags2 src_stages,
                          VkPipelineStageFlags2 dst_stages,
                          VkAccessFlags2 dst_access)
 {
-   const VkAccessFlags2 fetch_access =
-      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
-   return (dst_access & fetch_access) &&
-          (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
+   return barrier_has_cdm_fetch(dst_stages, dst_access) &&
           barrier_continues_gfx_chain(chain, src_stages);
 }
 
@@ -1293,19 +1304,19 @@ hk_sync_host_flush_kinds(const VkDependencyInfo *info)
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          kinds |= hk_sync_kinds_src(b->srcStageMask);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          kinds |= hk_sync_kinds_src(b->srcStageMask);
    }
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+      if (hk_sync_barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
          kinds |= hk_sync_kinds_src(b->srcStageMask);
    }
 
@@ -6340,6 +6351,14 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    replace_pointer(&st->brl_transition_last[sq], cs, prev);
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
    replace_pointer(&st->pass_vdm, cs, NULL);
+   replace_pointer(&st->in_pass_marker_cs, cs, NULL);
+   replace_pointer(&st->pass_heap_last[sq], cs, prev);
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      replace_pointer(&st->last_heap_slot[hs][sq], cs, prev);
+   if (st->as_build_end_cs == cs) {
+      st->as_build_end_cs = NULL;
+      st->as_build_end_cmds = 0;
+   }
    replace_pointer(&st->att_barrier_vdm, cs, prev);
    replace_pointer(&st->barrier_skip[sq], cs, prev);
    replace_pointer(&st->att_transition_vdm, cs, prev);
