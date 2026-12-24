@@ -132,9 +132,10 @@ struct flush {
 };
 
 /* The submission as queue_submit_recordings() resolves it, and the flush it
- * appends when any of its command buffers deferred one. */
+ * appends when any of its command buffers deferred one or it signals. */
 static struct flush
-submit(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n, bool chain)
+submit_ex(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n,
+          unsigned user_signals, bool chain)
 {
    struct flush f = {0};
    const uint64_t base[HK_SYNC_NUM_SQ] = {q->sync.submitted[0],
@@ -145,6 +146,11 @@ submit(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n, bool chain)
       list_for_each_entry(struct hk_cs, cs, &cmds[i]->control_streams, node)
          count[hk_sync_sq(cs)]++;
    }
+   f.kinds = hk_submit_host_flush_kinds(
+      f.kinds, user_signals, count,
+      n ? hk_cdm_host_flush_needed(
+             (const struct hk_device *)cmds[0]->vk.base.device)
+        : false);
    f.ok = hk_sync_resolve_submit(q, cmds, n, false, chain, 0, NULL);
    f.barrier[0] = f.barrier[1] = NONE;
    if (f.ok && f.kinds)
@@ -152,6 +158,12 @@ submit(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n, bool chain)
                                        f.barrier, f.prior);
    f.cdm_after = q->sync.submitted[HK_SYNC_CDM];
    return f;
+}
+
+static struct flush
+submit(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n, bool chain)
+{
+   return submit_ex(q, cmds, n, 0, chain);
 }
 
 #define ALL_CMDS  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
@@ -705,6 +717,64 @@ test_long_submission(void)
         f.cdm_after == n + 1);
 }
 
+/* A submission that signals user semaphores publishes its writes to
+ * whatever waits on them, so it ends with the memory-scoped flush although
+ * no dependency asked for one; a submission without work still sends no
+ * command, and a submission that signals only its frame fence keeps its
+ * earlier behavior because the fence orders host-side waits alone. */
+static void
+test_signal_flush(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *c = new_cmd();
+   add(c, false);
+   open_compute(c);
+   struct hk_cmd_buffer *cmds[] = {c};
+
+   const struct flush quiet = submit(q, cmds, 1, false);
+   T("without a signal: no flush", quiet.ok && quiet.kinds == 0 &&
+                                     quiet.cdm_after == 1);
+
+   set_chip(c, AGX_CHIP_G17P);
+   const struct flush f = submit_ex(q, cmds, 1, 1, false);
+   T("signaled submission ends with the flush",
+     f.ok && f.kinds == HK_SYNC_ALL);
+   T("flush follows the submission's render and copy",
+     f.barrier[HK_SYNC_VDM] == 1 && f.barrier[HK_SYNC_CDM] == 1);
+   T("flush takes one compute ordinal", f.cdm_after == 3);
+
+   /* Where the standalone flush stream is ungrounded or hangs the compute
+    * pipe, a signaled submission keeps its earlier behavior. */
+   set_chip(c, AGX_CHIP_G16G);
+   const struct flush no_flush = submit_ex(q, cmds, 1, 1, false);
+   T("signaled submission without a flush-capable device: no flush",
+     no_flush.ok && no_flush.kinds == 0 && no_flush.cdm_after == 4);
+   set_chip(c, AGX_CHIP_G13G);
+   const struct flush agx2 = submit_ex(q, cmds, 1, 1, false);
+   T("signaled submission on AGX2: no flush",
+     agx2.ok && agx2.kinds == 0 && agx2.cdm_after == 5);
+   set_chip(c, AGX_CHIP_G17P);
+
+   /* The frame fence rides signals[] alongside user semaphores, but it only
+    * orders host-side waits: a submission whose signals are just the fence
+    * (the ordinary fenced frame shape) must not pay the appended flush.
+    * The driver sees signal_count - has_fence_signal == 0 there, so the
+    * helper is driven with user_signals == 0 for the fence-only case. */
+   const struct flush fence_only = submit_ex(q, cmds, 1, 0, false);
+   T("fence-only submit (no user semaphore): no flush",
+     fence_only.ok && fence_only.kinds == 0 && fence_only.cdm_after == 6);
+
+   q = new_queue(true);
+   c = new_cmd();
+   const VkMemoryBarrier2 b = mem(CS, S_W, CS, S_R);
+   const VkDependencyInfo d = dep(&b, 1);
+   pipeline_barrier(c, &d);
+   cmds[0] = c;
+   const struct flush empty = submit_ex(q, cmds, 1, 1, false);
+   T("signaled submission without work: no flush",
+     empty.ok && empty.kinds == 0 && empty.cdm_after == 0);
+}
+
 /* Prefix arithmetic on its own. */
 static void
 test_prefix(void)
@@ -914,6 +984,7 @@ main(void)
    test_memory_write_earlier_submission();
    test_chain_through_read_only_source();
    test_long_submission();
+   test_signal_flush();
    test_prefix();
    test_flush_stream_storage();
    test_flush_lists();

@@ -6975,6 +6975,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       [HK_SYNC_VDM] = recorded_sq_count[HK_SYNC_VDM],
       [HK_SYNC_CDM] = recorded_sq_count[HK_SYNC_CDM],
    };
+   /* signal_count merges the frame fence with user semaphores; the fence
+    * only orders host-side waits, so exclude it or every ordinary fenced
+    * submit would pay the appended flush. */
+   const uint32_t user_signal_count =
+      submit->signal_count - (submit->has_fence_signal ? 1 : 0);
+   host_flush_kinds = hk_submit_host_flush_kinds(
+      host_flush_kinds, user_signal_count, sq_count,
+      hk_cdm_host_flush_needed(dev));
    const bool host_flush = host_flush_kinds != 0;
    unsigned stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
 

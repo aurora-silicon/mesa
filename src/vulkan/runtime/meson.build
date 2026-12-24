@@ -453,6 +453,18 @@ if with_tests
     suite : ['vulkan'],
     timeout : 10,
   )
+  test(
+    'vk_queue_merge_fence_signal',
+    executable(
+      'vk_queue_merge_fence_signal_test',
+      'tests/vk_queue_merge_fence_signal_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 10,
+  )
   vk_queue_wrap_args = ['-Wl,--wrap=thrd_create,--wrap=cnd_signal,--wrap=cnd_wait,--wrap=mtx_lock']
   # LTO resolves the shim's thread calls before the linker applies --wrap,
   # so the wrapped cases only work in a build without LTO.

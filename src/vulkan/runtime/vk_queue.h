@@ -385,6 +385,10 @@ struct vk_queue_submit {
    /* Set once the signals of a submission that never reached the driver were
     * signalled on the CPU (lost queue); see vk_queue_submit_signal_dropped. */
    bool _signals_dropped;
+   /* The frame fence rides signals[] like a semaphore signal, but it only
+    * orders host-side waits; drivers that react to user-semaphore signals
+    * should exclude it via signal_count - has_fence_signal. */
+   bool has_fence_signal;
    struct vk_sync *_idle_sync;
    struct vk_sync **_wait_temps;
    struct vk_sync_timeline_point **_wait_points;
