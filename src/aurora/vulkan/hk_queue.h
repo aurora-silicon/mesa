@@ -232,6 +232,11 @@ struct hk_queue {
        * semaphore wait that became a prior floor (hk_gpu_waits.h). */
       uint64_t wait_floor_render_point;
 
+      /* Latest timeline point of a submission with a compute command that does
+       * not publish its writes to the CPU by its end
+       * (hk_cmd_buffer::state.unpublished_cdm). */
+      uint64_t unpublished_cdm_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its
@@ -346,6 +351,11 @@ struct hk_queue {
    /* Scratch for submit-time bare CDM timestamp carrier coalescing/absorption. */
    struct util_dynarray absorb_mask;
    struct util_dynarray absorb_ts;
+   /* Scratch for submit-time producer-EOT dual-store copy fusion. */
+   struct util_dynarray fused_vdm_mask;
+   struct util_dynarray fused_prod_mask;
+   struct util_dynarray fused_skip_mask;
+   struct util_dynarray fused_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it

@@ -134,6 +134,25 @@ hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
 }
 
 
+/* Preprocessing of generated commands does nothing here. Their tokens are read
+ * when the commands execute, like other indirect arguments. So for a barrier
+ * the preprocess stage and its read access are DRAW_INDIRECT and
+ * INDIRECT_COMMAND_READ. vkd3d-proton names both in every transition to or from
+ * indirect arguments as soon as the extension is there.
+ *
+ * A scope that may stand for preprocess writes (COMMAND_PREPROCESS_WRITE,
+ * MEMORY_WRITE) stays as it is. */
+bool hk_dependency_reads_preprocess(const VkDependencyInfo *dep);
+
+/* The same dependency without the scopes that
+ * hk_dependency_reads_preprocess() looks for. The arrays have room for the
+ * barriers of in, and *out points to them. */
+void hk_dependency_lower_preprocess(const VkDependencyInfo *in,
+                                    VkDependencyInfo *out,
+                                    VkMemoryBarrier2 *memory,
+                                    VkBufferMemoryBarrier2 *buffers,
+                                    VkImageMemoryBarrier2 *images);
+
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no
  * non-compute stages, no non-storage accesses, no unknown pNext extensions).
@@ -182,6 +201,14 @@ bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
  * global-store transfers while deferring the strong cache flush until a
  * non-global-store consumer or stream close. */
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
+
+/* Whether a dependency orders only transfers among themselves: every stage it
+ * names is a transfer stage, and it transfers no ownership. Queued transfers
+ * may stay open across one that is recorded in place: that orders the work
+ * before the queue, and a transfer that depends on a queued one touches the
+ * same bytes, which starts a new batch. An image barrier must not need work
+ * for its transition; the caller checks what depends on the image. */
+bool hk_dependency_is_xfer_only(const VkDependencyInfo *dep);
 
 /* What a command buffer knows of the stores its renders' shaders made since
  * the last flush that reached them (hk_cmd_buffer::state.render_stores). */

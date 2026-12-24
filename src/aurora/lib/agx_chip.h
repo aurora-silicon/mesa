@@ -175,9 +175,9 @@ enum agx_chip_record {
    AGX_RECORD_PPP_VIEWPORT = 1 << 21,
    AGX_RECORD_PPP_W_CLAMP_CULL2 = 1 << 22,
    AGX_RECORD_VDM_STREAM_LINK_AGX2 = 1 << 23,
-   /* The CDM ordering record (flags 0) with memory scope, 0x6000017c, which
-    * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
-    * device. Hardware results on G17D. */
+   /* The CDM ordering record (flags 0) with bit-4 memory scope, 0x60000170,
+    * which agx_cdm_ordering_memory_scope() gives every M5 launch on a
+    * multi-die device. Hardware results on G17D. */
    AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
    /* The strong CDM flush (flags 5) as a record of its own, not only as the
     * tail of a launch (hk_cdm_flush_recorded()). */
@@ -2212,10 +2212,12 @@ agx_chip_pbe_queued_buffer_copy(enum agx_chip chip)
    return agx_chip_is_admitted(chip);
 }
 
-/* Consecutive indirect compute dispatches within one native AGX3 CDM stream
- * batch their 1-thread grid helpers before emitting a single barrier/flush and
- * the mode-2 indirect launches (hk_flush_pending_indirect()). HAL300/M5 uses
- * hardware direct-indirect records directly without grid helpers. */
+/* Consecutive Mode-2 indirect compute dispatches within one native AGX3 CDM
+ * stream batch in cs->pending_indirect before emitting a single barrier/flush
+ * and the compact Mode-2 launches (hk_flush_pending_indirect()). HAL200 and
+ * TI-spill G15 emit non-sparse INDIRECT_GLOBAL inline via Mode-1 GROUPS_MODE
+ * without grid helpers (agx_dev_native_indirect_groups()), while HAL300/M5
+ * uses native indirect records directly without batching. */
 static inline bool
 agx_chip_cdm_batched_indirect(enum agx_chip chip)
 {
@@ -2236,10 +2238,11 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 
 /* Single-die AGX3B / AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C) keep
  * standalone COMPUTE -> DRAW_INDIRECT barriers weak under 0x60000160 CDM
- * ordering when no VA alias is live: M5 consumes indirect arguments coherently
- * in CDM, while AGX3B INDIRECT_GLOBAL grid helpers read indirect arguments via
- * normal compute global loads (G15 still flushes for direct CDM geometry fetch
- * via agx_chip_indirect_geometry_flush()). Dual-die G17D and G18G (without
+ * ordering when no VA alias is live: HAL200 (G16G/G17P) and M5 consume Mode-1
+ * indirect group counts coherently in CDM under 0x60000160, legacy G15 grid
+ * helpers read indirect arguments via normal compute global loads, and G15
+ * direct CDM geometry/group-count fetch flushes via
+ * agx_chip_indirect_geometry_flush(). Dual-die G17D and G18G (without
  * agx_chip_cdm_pure_ssbo_weak()) keep immediate strong flushes. */
 static inline bool
 agx_chip_cdm_indirect_arg_weak(enum agx_chip chip)

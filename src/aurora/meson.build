@@ -88,8 +88,10 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # An event a render precedes is set for the host once its data is in memory.
-  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel']
+  # An event is set for the host once the data of the renders and the compute
+  # commands ahead of it is in memory.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel', 'g17d',
+                  'g18g']
     test(
       'hk-' + chip + '-event-final',
       prog_python,
@@ -97,7 +99,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_event_final_device_test,
       ],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach
@@ -154,6 +160,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_tiled_batch_drain_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Uploads to different images share a launch across the layout transitions
+  # that streaming records between them, on the chips that queue uploads.
+  foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-streaming-upload',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_streaming_upload_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -382,24 +403,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Records the passes of the program that checks on a Mac what survives if the
-  # hardware splits a pass. The shim's G18G takes no submissions.
+  # hardware or the driver splits a pass. The shim's G18G takes no submissions.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
-    test(
-      'hk-' + chip + '-hardware-split',
-      prog_python,
-      args : [
-        files('../gallium/drivers/aurora/tests/run-shim.py'),
-        libasahi_noop_drm_shim, hk_vulkan_hardware_split, '--shim',
-      ],
-      env : [
-        'ASAHI_SHIM_CHIP=' + chip,
-        'MESA_SHADER_CACHE_DISABLE=true',
-        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-      ],
-      depends : [_dev_icd, libvulkan_aurora],
-      suite : ['asahi'],
-      timeout : 120,
-    )
+    foreach split, split_args : {'hardware-split' : [],
+                                 'driver-split' : ['--driver-split']}
+      test(
+        'hk-' + chip + '-' + split,
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim, hk_vulkan_hardware_split, '--shim',
+          split_args,
+        ],
+        env : [
+          'ASAHI_SHIM_CHIP=' + chip,
+          'MESA_SHADER_CACHE_DISABLE=true',
+          'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+        ],
+        depends : [_dev_icd, libvulkan_aurora],
+        suite : ['asahi'],
+        timeout : 120,
+      )
+    endforeach
   endforeach
 
   # What a render pass clears but doesn't store survives a split of the pass.
@@ -597,6 +622,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Generated commands record the draws and dispatches they stand for, with the
+  # state their tokens set.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-generated-commands',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_generated_commands_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 
