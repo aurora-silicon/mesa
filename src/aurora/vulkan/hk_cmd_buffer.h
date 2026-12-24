@@ -1993,7 +1993,15 @@ struct hk_agx3_direct_draw_fast {
    bool is_native_agx3;
    bool is_agx3d;
    bool desc_rebind_ready;
+   /* The vertex program template and everything that
+    * hk_agx3_push_bypass_ioto_prepare() writes are still to be made, by the
+    * first draw that patches the template. */
+   bool vs_template_pending;
+   /* The template no longer has the addresses of the running program. */
    bool vs_template_stale;
+   /* The shaders and the uploaded root let a draw patch the vertex program
+    * instead of uploading the root. */
+   bool root_bypass_ok;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
