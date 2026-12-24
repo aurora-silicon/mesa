@@ -3149,6 +3149,14 @@ struct hk_cs {
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
    bool unflushed_cut;
+   /* AGX3 CDM: such a dependency may have made writes of this stream
+    * available with neither a flush nor a pending flag: an event, or one of
+    * the driver's own. Unlike unflushed_cut, a pipeline barrier that keeps the
+    * ordering record does not set it, since it flushed, left a pending flag or
+    * had no writes to make available. A dependency that only reads may extend
+    * the scope of what this stands for, so it flushes then
+    * (hk_dependency_reads_only()). Cleared on any strong flush. */
+   bool unflushed_avail;
    /* AGX3 CDM: set alongside pending_ssbo_image_flush when a deferred
     * pure_ssbo_weak barrier covers indirect argument reads (DRAW_INDIRECT /
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
@@ -4631,6 +4639,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -4661,6 +4670,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    }
 
    /* What b's passes read is not merged. */
