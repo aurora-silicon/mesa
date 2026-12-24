@@ -4449,13 +4449,15 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
    if (!dev || !dev->pctx)
       return FALSE;
    aurora_lock(dev);
-   /* D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS (0x1): skip flush when idle. */
+   /* D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS (0x1): skip Gallium flush when idle,
+    * still draining any buffered Wave-C deferred D3DKMT commands. Return TRUE
+    * to indicate success (PFND3D11_1DDI_FLUSH returns FALSE only on failure). */
    if ((FlushFlags & 0x1u) && !dev->has_unflushed_work &&
        !aurora_has_shared_pending_clears_locked(dev) &&
        dev->pending_event_head == NULL) {
       agx_context_flush_deferred(dev->pctx);
       aurora_unlock(dev);
-      return FALSE;
+      return TRUE;
    }
    aurora_flush_locked(dev, NULL);
    aurora_unlock(dev);

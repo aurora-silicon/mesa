@@ -653,16 +653,19 @@ aurora_AcquireResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
    if (!dev || !dev->pctx)
       return;
    aurora_lock(dev);
-   /* Flush only already-submitted Wave C deferred D3DKMT commands so prior
-    * flushed batches stay strictly ordered ahead of hSync on render_hctx,
-    * WITHOUT flushing the current unsubmitted Gallium render pass. DWM calls
-    * AcquireResource once per composited surface mid-frame; flushing Gallium
-    * here would split one fullscreen backbuffer render pass into N separate
-    * store+reload passes per frame. Because all producers flush before
-    * ReleaseResource/Signal, placing the wait ahead of the current unsubmitted
-    * batch cannot deadlock and strictly orders all subsequent (and batched)
-    * reads after hSync completes. */
-   agx_context_flush_deferred(dev->pctx);
+   /* DWM is a pure consumer mid-frame across N composited surfaces: keep its
+    * Wave-5 single-pass optimization by flushing only already-submitted Wave-C
+    * deferred D3DKMT commands so we do not split one fullscreen backbuffer
+    * render pass into N store+reload passes. Every other process (notably
+    * Chromium/Edge GPU processes where ANGLE and dcomp.dll share one D3D11
+    * device as both producer and compositor) can draw to surface A and then
+    * AcquireResource(B) before ReleaseResource(A); flush active Gallium work
+    * first so WAIT(B) can never be placed ahead of A's unsubmitted batch and
+    * deadlock render_hctx in VidSch WAIT state. */
+   if (dev->is_dwm)
+      agx_context_flush_deferred(dev->pctx);
+   else
+      aurora_flush_locked(dev, NULL);
    HANDLE render_hctx = aurora_device_render_hctx(dev);
    HRESULT hr = E_FAIL;
    if (hSync && render_hctx &&
@@ -1176,6 +1179,12 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    }
    dev->sample_mask = 0xffffffffu;
    dev->pipe_prim = MESA_PRIM_TRIANGLES;
+   {
+      WCHAR img[MAX_PATH];
+      DWORD len = GetModuleFileNameW(NULL, img, ARRAY_SIZE(img));
+      dev->is_dwm = (len > 0 && len < ARRAY_SIZE(img) &&
+                     wstr_basename_ieq(img, len, "dwm.exe"));
+   }
 
    /* Find the Apple AGX WDDM adapter LUID via D3DKMT. */
    struct agx_kmt_luid luids[4];

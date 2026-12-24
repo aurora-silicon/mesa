@@ -1273,6 +1273,7 @@ aurora_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
                    pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
                   uint32_t cnt = pUAVInitialCounts[i];
                   pipe_buffer_write(dev->pctx, u->counter_res, 0, sizeof(cnt), &cnt);
+                  dev->has_unflushed_work = true;
                }
             }
          }
@@ -1313,6 +1314,7 @@ aurora_CsSetUAVs(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
              pUAVInitialCounts[i] != (UINT)-1 && dev->pctx) {
             uint32_t cnt = pUAVInitialCounts[i];
             pipe_buffer_write(dev->pctx, u->counter_res, 0, sizeof(cnt), &cnt);
+            dev->has_unflushed_work = true;
          }
       }
    }

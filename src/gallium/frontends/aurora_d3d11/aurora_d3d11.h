@@ -634,6 +634,7 @@ struct aurora_device {
    struct aurora_query *pending_event_tail;
    struct pipe_fence_handle *last_flush_fence;
    bool has_unflushed_work;
+   bool is_dwm;
    UINT64 last_qpc_timestamp;
    bool predication_active;
 

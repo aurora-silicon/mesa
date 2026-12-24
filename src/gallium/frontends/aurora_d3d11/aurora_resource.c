@@ -1563,6 +1563,7 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          agx_context_sync_resource(dev->pctx, r->blt_resolve_prsrc);
       if (r->yuv_uv_prsrc)
          agx_context_sync_resource(dev->pctx, r->yuv_uv_prsrc);
+      agx_context_flush_deferred(dev->pctx);
    }
 
    /* Drop Gallium pipe_resource FIRST (unmaps GPU VA + evicts residency),
@@ -1573,17 +1574,33 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
    pipe_resource_reference(&r->prsrc, NULL);
    aurora_unlock(dev);
 
-   if (r->owns_km_resource && dev->kt_callbacks.pfnDeallocateCb) {
-      D3DDDICB_DEALLOCATE dealloc;
-      memset(&dealloc, 0, sizeof(dealloc));
-      if (r->hRTResource.handle) {
-         dealloc.hResource = r->hRTResource.handle;
-      } else if (r->hKMAllocation != 0u) {
-         dealloc.NumAllocations = 1u;
-         dealloc.HandleList = &r->hKMAllocation;
-      }
-      if (dealloc.hResource || dealloc.NumAllocations) {
-         HRESULT dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+   if (r->owns_km_resource &&
+       (dev->kt_callbacks.pfnDeallocate2Cb || dev->kt_callbacks.pfnDeallocateCb)) {
+      HANDLE hRes = r->hRTResource.handle;
+      D3DKMT_HANDLE hAlloc = r->hKMAllocation;
+      if (hRes || hAlloc != 0u) {
+         HRESULT dhr = S_OK;
+         if (dev->kt_callbacks.pfnDeallocate2Cb) {
+            D3DDDICB_DEALLOCATE2 dealloc2;
+            memset(&dealloc2, 0, sizeof(dealloc2));
+            if (hRes) {
+               dealloc2.hResource = hRes;
+            } else {
+               dealloc2.NumAllocations = 1u;
+               dealloc2.HandleList = &hAlloc;
+            }
+            dhr = dev->kt_callbacks.pfnDeallocate2Cb(dev->hRTDevice.handle, &dealloc2);
+         } else {
+            D3DDDICB_DEALLOCATE dealloc;
+            memset(&dealloc, 0, sizeof(dealloc));
+            if (hRes) {
+               dealloc.hResource = hRes;
+            } else {
+               dealloc.NumAllocations = 1u;
+               dealloc.HandleList = &hAlloc;
+            }
+            dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+         }
          if (FAILED(dhr)) {
             aurora_log_err("DestroyResource: DeallocateCb FAILED hr=0x%08lx hRT=%p alloc=%u",
                            (unsigned long)dhr, r->hRTResource.handle,
