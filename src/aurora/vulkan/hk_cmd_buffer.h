@@ -3684,6 +3684,15 @@ struct hk_cs {
    uint32_t anatomy_strong_tails;
    uint32_t anatomy_bar_in;
 
+   /* Frame anatomy profiler only: what came of these barriers. Those that kept
+    * the ordering record because their first scope only reads
+    * (hk_dependency_reads_only()), and those that flushed: while memory may
+    * have a second address, else behind image writes, else for the rest. */
+   uint32_t anatomy_bar_reads_only;
+   uint32_t anatomy_bar_flush_alias;
+   uint32_t anatomy_bar_flush_images;
+   uint32_t anatomy_bar_flush_other;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4877,6 +4886,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->anatomy_strong_tails += b->anatomy_strong_tails;
    a->anatomy_bar_in += b->anatomy_bar_in;
+   a->anatomy_bar_reads_only += b->anatomy_bar_reads_only;
+   a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
+   a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
+   a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
    a->anatomy_api_barriers += b->anatomy_api_barriers;
    a->anatomy_api_mem += b->anatomy_api_mem;
    a->anatomy_api_buf += b->anatomy_api_buf;

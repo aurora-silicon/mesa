@@ -4484,6 +4484,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * aliasing, so they need neither memory scope now nor a later alias
        * patch site. */
       keeps_record = true;
+      if (unlikely(dev->frame_anatomy) && reads_only)
+         cs->anatomy_bar_reads_only++;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (pure_ssbo_weak && !no_cache_flush &&
@@ -4619,6 +4621,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         if (unlikely(dev->frame_anatomy)) {
+            if (alias_scope)
+               cs->anatomy_bar_flush_alias++;
+            else if (cmd->state.cs.cdm_stream_has_images)
+               cs->anatomy_bar_flush_images++;
+            else
+               cs->anatomy_bar_flush_other++;
+         }
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, alias_scope);
       } else if (cs->current == cs->strong_flush_end &&
