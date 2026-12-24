@@ -1898,6 +1898,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->ppp_record_cache[i].valid = 0;
       cmd->used_ppp_record_cache = false;
    }
+   if (cmd->used_varying_table_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->varying_table_cache); ++i)
+         cmd->varying_table_cache[i].length = 0;
+      cmd->used_varying_table_cache = false;
+   }
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
    hk_render_pack_reset(&cmd->render_pack);

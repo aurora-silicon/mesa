@@ -22564,6 +22564,48 @@ hk_link_fs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    return true;
 }
 
+/* Link the outputs of the vertex shader to the inputs of the fragment shader.
+ * The address of the table is part of the PPP state. One table for all shader
+ * pairs that agree on it lets that state stay as it is when they alternate. */
+static ATTRIBUTE_NOINLINE bool
+hk_link_varyings(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs,
+                 struct hk_linked_shader *linked_fs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const unsigned bindings = linked_fs->b.cf.nr_bindings;
+
+   if (!bindings) {
+      /* No linker call to reset the previous fragment shader's request. */
+      gfx->generate_primitive_id = false;
+      gfx->varyings = 0;
+      return true;
+   }
+
+   uint32_t table[(AGX_CF_BINDING_HEADER_LENGTH +
+                   AGX_MAX_CF_BINDINGS * AGX_CF_BINDING_LENGTH) /
+                  sizeof(uint32_t)];
+   const uint32_t size_B =
+      AGX_CF_BINDING_HEADER_LENGTH + bindings * AGX_CF_BINDING_LENGTH;
+   assert(size_B <= sizeof(table));
+
+   agx_link_varyings_vs_fs(table, &gfx->linked_varyings,
+                           hw_vs->info.uvs.user_size, &linked_fs->b.cf,
+                           gfx->provoking, 0, &gfx->generate_primitive_id);
+
+   if (agx_chip_uses_shade_model_5(dev->dev.chip))
+      agx_cf_bindings_select_perspective(table, &linked_fs->b.cf);
+
+   const bool native_vit = agx_chip_agx3_path(dev->dev.chip);
+   const uint64_t addr =
+      hk_cmd_upload_varying_table(cmd, table, size_B, native_vit ? 64 : 16);
+   if (!addr)
+      return false;
+
+   gfx->varyings = native_vit ? addr : agx_usc_addr(&dev->dev, addr);
+   return true;
+}
+
 static __attribute__((noinline)) void
 hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             uint32_t draw_id, struct agx_draw draw,
@@ -22950,30 +22992,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (!prepared_varyings &&
        ((gfx->dirty & HK_DIRTY_PROVOKING) || vgt_dirty || linked_fs_dirty)) {
-      unsigned bindings = linked_fs->b.cf.nr_bindings;
-      if (bindings) {
-         size_t linkage_size =
-            AGX_CF_BINDING_HEADER_LENGTH + (bindings * AGX_CF_BINDING_LENGTH);
-
-         const bool native_vit = agx_chip_agx3_path(dev->dev.chip);
-         struct agx_ptr t =
-            hk_pool_usc_alloc(cmd, linkage_size, native_vit ? 64 : 16);
-         if (!t.cpu)
-            return;
-
-         agx_link_varyings_vs_fs(
-            t.cpu, &gfx->linked_varyings, hw_vs->info.uvs.user_size,
-            &linked_fs->b.cf, gfx->provoking, 0, &gfx->generate_primitive_id);
-
-         if (agx_chip_uses_shade_model_5(dev->dev.chip))
-            agx_cf_bindings_select_perspective(t.cpu, &linked_fs->b.cf);
-
-         gfx->varyings = native_vit ? t.gpu : agx_usc_addr(&dev->dev, t.gpu);
-      } else {
-         /* No linker call to reset the previous fragment shader's request. */
-         gfx->generate_primitive_id = false;
-         gfx->varyings = 0;
-      }
+      if (!hk_link_varyings(cmd, hw_vs, linked_fs))
+         return;
 
       gfx->dirty |= HK_DIRTY_VARYINGS;
    }
