@@ -100,6 +100,8 @@ void agx_nir_link_unread_distances(struct nir_shader *s,
 void agx_nir_link_distances(struct nir_shader *producer,
                             const struct nir_shader *fs);
 
+#define AGX_MAX_INTERPOLATED_WORDS 124u
+
 unsigned agx_nir_user_words(struct nir_shader *s);
 
 /* Supply the API's default Layer for drivers transporting it as a varying. */
@@ -156,6 +158,16 @@ void agx_uvs_relocation_map(const struct agx_unlinked_uvs_layout *layout,
                             uint8_t map[256]);
 
 struct agx_varyings_fs;
+
+/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
+ * the texture coordinates that it replaces in point sprites. */
+static inline bool
+agx_slot_is_point_coord(gl_varying_slot slot, uint8_t sprite_coord_enable)
+{
+   return slot == VARYING_SLOT_PNTC ||
+          (slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7 &&
+           (sprite_coord_enable & BITFIELD_BIT(slot - VARYING_SLOT_TEX0)));
+}
 
 void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              unsigned nr_user_indices,

@@ -146,9 +146,45 @@ if with_tests
     )
     # Hardware test, run by hand: needs the GPU.
     executable(
+      'aurora-gl-multisample-primitives',
+      files('tests/aurora_gl_multisample_primitives.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_m],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
+      'aurora-gl-polygon-mode',
+      files('tests/aurora_gl_polygon_mode.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
       'aurora-gl-viewport-edge',
       files('tests/aurora_gl_viewport_edge.c'),
       include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_aurora_gles, dep_m],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
+      'aurora-gl-multisample-off',
+      files('tests/aurora_gl_multisample_off.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
+      'aurora-gl-viewport-range',
+      files('tests/aurora_gl_viewport_range.c'),
+      include_directories : [inc_include, inc_src],
       dependencies : [dep_aurora_egl, dep_aurora_gles, dep_m],
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
@@ -179,6 +215,7 @@ if with_tests and with_tools.contains('drm-shim')
     prog_python,
     args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g17g_raster_state_test],
     env : ['ASAHI_SHIM_CHIP=g18g', 'ASAHI_GL_NOOP_SHIM=1',
+           'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
            'MESA_SHADER_CACHE_DISABLE=true'],
     suite : ['asahi'],
   )
@@ -489,6 +526,39 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_m5_statistics_test = executable(
+    'asahi-m5-statistics',
+    files('tests/test-agx-m5-statistics.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # The draw module has two ways to run the stages: with LLVM and without.
+  foreach llvm : ['true', 'false']
+    test(
+      'asahi-g17s-kernel-m5-statistics' + (llvm == 'true' ? '' : '-no-llvm'),
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_statistics_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true', 'DRAW_USE_LLVM=' + llvm],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   asahi_m5_compute_scratch_test = executable(
     'asahi-m5-compute-scratch',
     files('tests/test-agx-m5-compute-scratch.c'),
@@ -550,6 +620,79 @@ if with_tests and with_tools.contains('drm-shim')
       env : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
              'MESA_SHADER_CACHE_DISABLE=true'] +
             (msaa_zls == 'off' ? ['ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+  test(
+    'asahi-g18g-depth-compression',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'), libasahi_noop_drm_shim,
+      asahi_m5_compression_test,
+    ],
+    env : ['ASAHI_SHIM_CHIP=g18g', 'ASAHI_GL_NOOP_SHIM=1',
+           'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+           'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
+
+  asahi_g18g_color_compression_test = executable(
+    'asahi-g18g-color-compression',
+    files('tests/test-agx-g18g-color-compression.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  test(
+    'asahi-g18g-color-compression',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'), libasahi_noop_drm_shim,
+      asahi_g18g_color_compression_test,
+    ],
+    env : ['ASAHI_SHIM_CHIP=g18g', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+           'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
+
+  asahi_m5_primitive_budget_test = executable(
+    'asahi-m5-primitive-budget',
+    files('tests/test-agx-m5-primitive-budget.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # M5 tessellates in the draw module if that has LLVM, otherwise on the GPU.
+  foreach llvm : ['true', 'false']
+    test(
+      'asahi-g17s-kernel-m5-primitive-budget' + (llvm == 'true' ? '' : '-no-llvm'),
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_primitive_budget_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true', 'DRAW_USE_LLVM=' + llvm],
       suite : ['asahi'],
     )
   endforeach
@@ -633,6 +776,20 @@ if with_tests and with_tools.contains('drm-shim')
       )
     endforeach
   endforeach
+
+  # The "query" mode runs this one on the older chips
+  test(
+    'asahi-g17s-gallium-query-paused-fs-invocations',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      asahi_vs_query_test,
+      'query-paused-fs-invocations',
+    ],
+    env : ['ASAHI_SHIM_CHIP=g17s'],
+    suite : ['asahi'],
+  )
 
   asahi_g17p_blit_test = executable(
     'asahi-g17p-blit',
@@ -1131,6 +1288,69 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # Triangles of which only the edges or the corners are drawn.
+  asahi_polygon_mode_test = executable(
+    'asahi-polygon-mode',
+    files('tests/test-agx-polygon-mode.c'),
+    link_args : ['-Wl,--wrap=agx_hal200_draw_state_pack_bind_group',
+                 '-Wl,--wrap=agx_ppp_hal300_graphics_core_pack'],
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-polygon-mode',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_polygon_mode_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A clear keeps all its parts if one of them submits the batch.
+  asahi_clear_submit_test = executable(
+    'asahi-clear-submit',
+    files('tests/test-agx-clear-submit.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s',
+                  'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-clear-submit',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_clear_submit_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_multidraw_ioto_test = executable(
     'asahi-multidraw-ioto',
     files('tests/test-agx-multidraw-ioto.c'),
@@ -1191,6 +1411,42 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # Draws in viewports that the hardware cannot take.
+  asahi_viewport_range_test = executable(
+    'asahi-viewport-range',
+    files('tests/test-agx-viewport-range.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  # M5 tessellates in the draw module if that has LLVM, otherwise on the GPU.
+  foreach config : [
+    ['g13g', []], ['g14g', []], ['g15s', []], ['g16g', []], ['g17p', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1']], ['g17s-kernel', []],
+    ['g17s-kernel', ['DRAW_USE_LLVM=false']],
+  ]
+    test(
+      'asahi-' + config[0] +
+        (config[1].contains('DRAW_USE_LLVM=false') ? '-gpu' : '') +
+        '-viewport-range',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_viewport_range_test],
+      env : ['ASAHI_SHIM_CHIP=' + config[0], 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] + config[1],
+      timeout : 120,
+      suite : ['asahi'],
+    )
+  endforeach
+
   # What a pass clears survives if the hardware splits the pass.
   asahi_split_clear_test = executable(
     'asahi-split-clear',
@@ -1221,6 +1477,37 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_multisample_off_test = executable(
+    'asahi-multisample-off',
+    files('tests/test-agx-multisample-off.c'),
+    link_args : ['-Wl,--wrap=agx_hal200_draw_state_pack_bind_group',
+                 '-Wl,--wrap=agx_ppp_hal300_graphics_core_pack'],
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'asahi-' + chip + '-multisample-off',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_multisample_off_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_repeat_draw_test = executable(
     'asahi-repeat-draw',
     files('tests/test-agx-repeat-draw.c'),
@@ -1243,6 +1530,34 @@ if with_tests and with_tools.contains('drm-shim')
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_repeat_draw_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_msaa_primitives_test = executable(
+    'asahi-msaa-primitives',
+    files('tests/test-agx-msaa-primitives.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-msaa-primitives',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_msaa_primitives_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
     )
   endforeach
@@ -1433,6 +1748,36 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_point_coord_test = executable(
+    'asahi-point-coord',
+    files('tests/test-agx-point-coord.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g17p', 'g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-point-coord',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_point_coord_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_g17g_unused_varyings_test = executable(
     'asahi-g17g-unused-varyings',
     files('tests/test-agx-g17g-unused-varyings.c'),
@@ -1488,6 +1833,37 @@ if with_tests and with_tools.contains('drm-shim')
       args : [
         files('tests/run-shim.py'), libasahi_noop_drm_shim,
         asahi_hal300_depth_mode_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_hal300_point_origin_test = executable(
+    'asahi-hal300-point-origin',
+    files('tests/test-agx-hal300-point-origin.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-hal300-point-origin',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_hal300_point_origin_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
              'MESA_SHADER_CACHE_DISABLE=true'],

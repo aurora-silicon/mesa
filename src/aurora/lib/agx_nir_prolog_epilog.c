@@ -133,9 +133,9 @@ clamp_d3d_float_rt_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const unsigned bs = val->bit_size;
    if (is_f16) {
       /* Finite fp16 values are already within [-65504, 65504]. Narrow fp32
-       * via f2f16_rtz: 1-instruction hardware RTZ on AGX3B/AGX3C (replacing
+       * via f2f16_rtz: 1-instruction hardware RTZ on AGX3B/AGX3C/G18G (replacing
        * the RTNE narrowing in agx_emit_local_store_pixel), lowered to exact
-       * software step-back RTZ on AGX2/G18G by agx_nir_lower_f2f16_rtz(). */
+       * software step-back RTZ on AGX2 by agx_nir_lower_f2f16_rtz(). */
       if (bs != 32)
          return false;
 
@@ -1444,6 +1444,13 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                nir_u2u16(&mask_b, nir_inot(&mask_b, intr->src[0].ssa));
             write_samples = write_samples
                ? nir_iand(&mask_b, write_samples, covered) : covered;
+            if (key->defer_api_sample_mask) {
+               /* Keep the constant API sample mask at the outermost iand so
+                * per-sample unrolling folds (write_samples & (1 << s)) to 0
+                * for excluded samples and drops their tile stores (#4018). */
+               write_samples = nir_iand_imm(&mask_b, write_samples,
+                                            key->api_sample_mask);
+            }
             nir_instr_remove(instr);
          }
       }

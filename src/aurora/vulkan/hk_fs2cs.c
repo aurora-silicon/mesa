@@ -112,8 +112,11 @@ hk_fs2cs_stats_enabled(void)
 static inline void
 fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 {
-   if (unlikely(hk_fs2cs_stats_enabled()))
+   if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.refusals[r]);
+      /* A program with refusals only has to show them too, before it ends. */
+      fs2cs_maybe_periodic_dump(dev);
+   }
 }
 
 struct hk_fs2cs_entry {
@@ -482,7 +485,10 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
        (hk_api_shader_needs_lod_bias_twin_relaxed(pdev, vs_api) ||
         hk_api_shader_needs_lod_bias_twin_relaxed(pdev, fs_api))) ||
       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
+       (hk_physical_device_long_texel_mask_relaxed(pdev) &
+        gfx->long_texel_trigger_mask) &&
+       (hk_api_shader_needs_long_texel_twin_relaxed(pdev, vs_api) ||
+        hk_api_shader_needs_long_texel_twin_relaxed(pdev, fs_api))) ||
       vs_need_minmax || fs_need_minmax ||
       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->border_emulation));
@@ -679,6 +685,9 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    if (cmd->state.fs2cs.pending)
       return false;
 
+   const bool prev_refused_standalone = cmd->state.fs2cs.prev_refused_standalone;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+
    /* Only primary, non-meta, first physical stream with zero prior draws. */
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    if (!cmd->sync.in_pass || cmd->in_meta ||
@@ -697,6 +706,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
        gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
+       gfx->prims_generated_query[0] != 0 ||
        cmd->state.conditional.active ||
        cmd->sync.in_pass_marker_cs ||
        cmd->sync.pending_start_ts.handle ||
@@ -916,7 +926,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
+   const bool coalescing =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) || prev_refused_standalone;
+   const uint64_t pixels = (uint64_t)disp_w * (uint64_t)disp_h;
+   if (pixels > hk_fs2cs_max_pixels_for_stream(dev->dev.chip, coalescing)) {
+      cmd->state.fs2cs.prev_refused_standalone =
+         agx_chip_is_agx3d(dev->dev.chip) && !coalescing &&
+         pixels <= HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED;
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1868,6 +1884,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
             ? fs_api->lod_bias_trigger_mask
             : 0;
+      const uint8_t vs_long_texel =
+         (vs_api->late_desc_lazy_twin && vs_api->long_texel_source)
+            ? vs_api->long_texel_trigger_mask
+            : 0;
+      const uint8_t fs_long_texel =
+         (fs_api->late_desc_lazy_twin && fs_api->long_texel_source)
+            ? fs_api->long_texel_trigger_mask
+            : 0;
       struct hk_lazy_twin_site site = {
          .kind = HK_LAZY_TWIN_SITE_FS2CS,
          .cs = target_cs,
@@ -1879,9 +1903,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
          .lod_bias_trigger_mask = vs_lod_bias | fs_lod_bias,
-         .needs_long_texel =
-            (vs_api->late_desc_lazy_twin && vs_api->long_texel_source != NULL) ||
-            (fs_api->late_desc_lazy_twin && fs_api->long_texel_source != NULL),
+         .long_texel_trigger_mask = vs_long_texel | fs_long_texel,
          .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
          .root_gpu = root_alloc.gpu,
          .root_cpu = root_alloc.cpu,
@@ -1894,6 +1916,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
             .vs_lod_bias_trigger_mask = vs_lod_bias,
             .fs_lod_bias_trigger_mask = fs_lod_bias,
+            .vs_long_texel_trigger_mask = vs_long_texel,
+            .fs_long_texel_trigger_mask = fs_long_texel,
          },
       };
       const uint16_t fs2cs_minmax_mask =

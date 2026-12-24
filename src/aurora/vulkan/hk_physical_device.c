@@ -839,8 +839,13 @@ hk_get_device_features(
       /* Pixel ordering covers only the samples a fragment covers, so two
        * pixel-rate fragments splitting one MSAA pixel overlap
        * (fragment_shader_interlock.basic.*.pixel_*.4xaa.no_sample_shading).
+       * At one sample per pixel both interlocks are the same. vkd3d-proton
+       * needs both for rasterizer ordered views, and with them for feature
+       * level 12_1, so it is told of both.
        */
-      .fragmentShaderPixelInterlock = false,
+      .fragmentShaderPixelInterlock =
+         supported_extensions->EXT_fragment_shader_interlock &&
+         instance->drirc.misc.pixel_interlock_by_sample,
       .fragmentShaderShadingRateInterlock = false,
 
       /* VK_EXT_custom_border_color */
@@ -1792,8 +1797,8 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_EXT_descriptor_buffer. A descriptor-buffer set is the same memory
        * a descriptor pool hands out, so every size is the binding stride of
-       * that type, and set offsets keep the 64-byte inline-uniform and
-       * 32-byte storage PBE record alignment pool sets have. Push descriptors
+       * that type, and set offsets keep every record as aligned as pool sets
+       * do (hk_descriptor_buffer_offset_alignment()). Push descriptors
        * keep their own command-buffer storage and do not require a bound push
        * descriptor buffer. Embedded samplers and samplers share the device
        * sampler heap.
@@ -1801,7 +1806,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .combinedImageSamplerDescriptorSingleArray = true,
       .bufferlessPushDescriptors = true,
       .allowSamplerImageViewPostSubmitCreation = false,
-      .descriptorBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
+      .descriptorBufferOffsetAlignment =
+         hk_descriptor_buffer_offset_alignment(dev),
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
@@ -2244,7 +2250,8 @@ static const char hk_border_hint[] = "border";
 static const char hk_min_lod_hint[] = "min_lod";
 static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
-static const char hk_long_texel_hint[] = "long_texel";
+/* Was "long_texel", whose bit 0 stood for a long view of any type. */
+static const char hk_long_texel_hint[] = "long_texel_types";
 
 void
 hk_border_emulation_recall(struct hk_physical_device *pdev)
@@ -2308,14 +2315,18 @@ hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 void
 hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
 {
-   if (hk_hint_recall(pdev, hk_long_texel_hint, 1))
-      p_atomic_set(&pdev->long_texel_buffer, 1);
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_long_texel_hint, HK_LONG_TEXEL_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->long_texel_buffer, mask, __ATOMIC_RELEASE);
 }
 
 void
 hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 {
-   hk_hint_remember(pdev, hk_long_texel_hint, 1);
+   hk_hint_remember(pdev, hk_long_texel_hint,
+                    p_atomic_read(&pdev->long_texel_buffer) &
+                       HK_LONG_TEXEL_MASK);
 }
 
 static void

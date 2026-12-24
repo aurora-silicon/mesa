@@ -2563,6 +2563,22 @@ hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
    cmd->sync.epoch++;
 }
 
+/* A draw reads an image that earlier renders may have had as an attachment, and
+ * that isn't an attachment of this one: take the wait that was deferred to
+ * renders whose attachments overlap. */
+void
+hk_sync_note_input_only_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs->sync.att_barrier_fallback)
+      return;
+   /* The read goes through the texture cache, as in hk_sync_frag_images(). */
+   hk_sync_restore_usc_inval(cmd, cs);
+   att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
+   cs->sync.att_barrier_fallback = NULL;
+   usc_inval_update_coverage(cs);
+   cmd->sync.epoch++;
+}
+
 void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2624,8 +2640,10 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
    cmd->sync.epoch++;
-   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
+   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut == cmd->current_cs.cs) {
       cmd->current_cs.cs->unflushed_cut = true;
+      cmd->current_cs.cs->unflushed_avail = true;
+   }
 
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */
@@ -3805,6 +3823,31 @@ find_last_non_exact_gfx_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cut,
    return must_vdm;
 }
 
+/* A barrier for attachment accesses or fragment image reads only can leave the
+ * wait for the renders up to vdm_cut to later renders that use the same images.
+ * The latest of them that every later render has to wait for all the same: one
+ * that an earlier barrier names, or one whose accesses aren't all known. All of
+ * them if the command buffer uses events. */
+static struct hk_cs *
+last_undeferrable_vdm(
+   struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cut,
+   const struct hk_sync_dep req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ])
+{
+   if (!vdm_cut || cmd->state.uses_events)
+      return vdm_cut;
+
+   struct hk_cs *must_vdm = NULL;
+   u_foreach_bit(k, full_kinds(HK_SYNC_GFX))
+      must_vdm = hk_sync_later(must_vdm, req_snap[k][HK_SYNC_VDM].cut);
+
+   struct hk_cs *ne = cmd->sync.last_non_exact_gfx_vdm;
+   if (!ne)
+      return must_vdm;
+   if (ne->sync.seq <= vdm_cut->sync.seq)
+      return hk_sync_later(must_vdm, ne);
+   return find_last_non_exact_gfx_vdm(cmd, vdm_cut, must_vdm);
+}
+
 /* Raise the chain classes of a dependency. What a later dependency takes over
  * from them may order any access, so they get the whole first scope, also
  * where image barriers make graphics work wait for less. Call this before that
@@ -3990,21 +4033,7 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
          left_out[sq] = hk_sync_later(left_out[sq], skip[sq]);
 
       struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
-      struct hk_cs *must_vdm = NULL;
-      u_foreach_bit(k, full_kinds(HK_SYNC_GFX))
-         must_vdm = hk_sync_later(must_vdm, req_snap[k][HK_SYNC_VDM].cut);
-      if (vdm_cut && !cmd->state.uses_events) {
-         struct hk_cs *ne = cmd->sync.last_non_exact_gfx_vdm;
-         if (!ne) {
-            /* No non-exact graphics VDM stream exists in this command buffer. */
-         } else if (ne->sync.seq <= vdm_cut->sync.seq) {
-            must_vdm = hk_sync_later(must_vdm, ne);
-         } else {
-            must_vdm = find_last_non_exact_gfx_vdm(cmd, vdm_cut, must_vdm);
-         }
-      } else {
-         must_vdm = vdm_cut;
-      }
+      struct hk_cs *must_vdm = last_undeferrable_vdm(cmd, vdm_cut, req_snap);
 
       if (vdm_cut && (!must_vdm || vdm_cut->sync.seq > must_vdm->sync.seq)) {
          cmd->sync.att_barrier_vdm =
@@ -4031,21 +4060,7 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
          left_out[sq] = hk_sync_later(left_out[sq], skip[sq]);
 
       struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
-      struct hk_cs *must_vdm = NULL;
-      u_foreach_bit(k, full_kinds(HK_SYNC_GFX))
-         must_vdm = hk_sync_later(must_vdm, req_snap[k][HK_SYNC_VDM].cut);
-      if (vdm_cut && !cmd->state.uses_events) {
-         struct hk_cs *ne = cmd->sync.last_non_exact_gfx_vdm;
-         if (!ne) {
-            /* No non-exact graphics VDM stream exists in this command buffer. */
-         } else if (ne->sync.seq <= vdm_cut->sync.seq) {
-            must_vdm = hk_sync_later(must_vdm, ne);
-         } else {
-            must_vdm = find_last_non_exact_gfx_vdm(cmd, vdm_cut, must_vdm);
-         }
-      } else {
-         must_vdm = vdm_cut;
-      }
+      struct hk_cs *must_vdm = last_undeferrable_vdm(cmd, vdm_cut, req_snap);
 
       uint16_t deferred_dst =
          HK_SYNC_GFX_FRAG | (frag_img_has_vtx ? HK_SYNC_GFX_IMG : 0);
@@ -4738,6 +4753,38 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
 }
 
 void
+hk_sync_pre_gfx_unbarriered_write(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *pre_gfx)
+{
+   if (!pre_gfx)
+      return;
+   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.indirect_vdm_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_img_sync = false;
+
+   /* If an open general compute stream precedes pre_gfx, close it before
+    * taking a dependency on it so later compute work opens a new stream
+    * instead of extending one that pre_gfx waits on. */
+   if (cmd->current_cs.cs && hk_sync_before(cmd->current_cs.cs, pre_gfx))
+      hk_cmd_buffer_end_compute(cmd);
+
+   const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = {
+         .cut = latest_before(cmd, HK_SYNC_VDM, pre_gfx),
+         .prior = hk_sync_first_scope(HK_SYNC_ALL),
+         .rpack_vdm_img_bloom = UINT64_MAX,
+      },
+      [HK_SYNC_CDM] = {
+         .cut = latest_before(cmd, HK_SYNC_CDM, pre_gfx),
+         .prior = hk_sync_first_scope(HK_SYNC_ALL),
+      },
+   };
+   hk_sync_stream_wait(pre_gfx, dep);
+   hk_sync_after_stream(cmd, pre_gfx, HK_SYNC_ALL);
+}
+
+void
 hk_sync_pre_gfx_overwrites_programs(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *pre_gfx)
 {
@@ -4822,6 +4869,7 @@ hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct hk_sync_dep dep = {.cut = cs};
 
    cs->unflushed_cut = true;
+   cs->unflushed_avail = true;
    u_foreach_bit(d, hk_sync_second_scope(dst_kinds))
       dep_max(&cmd->sync.req[d][sq], &dep);
    if (sq == HK_SYNC_CDM && (dst_kinds & HK_SYNC_GFX_IMG))

@@ -390,6 +390,15 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
               ++offset)
             ;
 
+         /* The rasterizer makes the point coordinate, and it always starts at
+          * X: a binding cannot select Y alone. gl_TexCoord becomes the point
+          * coordinate when sprite coordinates are enabled, which is only known
+          * when linking.
+          */
+         if (i == VARYING_SLOT_PNTC ||
+             (i >= VARYING_SLOT_TEX0 && i <= VARYING_SLOT_TEX7))
+            offset = 0;
+
          /* Find the end offset. TODO: Do we ever need to split into two
           * bindings to handle e.g. x_zw read masks?
           */
@@ -4043,7 +4052,9 @@ agx_g18_all_sample_targets(nir_src target, unsigned samples)
 
 /* Native1121 psdiscard updates one sample per loop iteration. Admit the
  * unrolled equivalent only: a top-level update whose 16-bit TARGET is masked
- * to exactly one of the framebuffer's samples and whose LIVE is dynamic. */
+ * to exactly one of the framebuffer's samples and whose LIVE is either
+ * dynamic or 0xff (nothing left to kill after an earlier discard or on an
+ * undiscarded sample). */
 static bool
 agx_g18_single_sample_target(nir_intrinsic_instr *instr, unsigned samples)
 {
@@ -4051,7 +4062,9 @@ agx_g18_single_sample_target(nir_intrinsic_instr *instr, unsigned samples)
        instr->src[0].ssa->num_components != 1 ||
        instr->src[0].ssa->bit_size != 16 ||
        instr->src[1].ssa->num_components != 1 ||
-       instr->src[1].ssa->bit_size != 16 || nir_src_is_const(instr->src[1]))
+       instr->src[1].ssa->bit_size != 16 ||
+       (nir_src_is_const(instr->src[1]) &&
+        (nir_src_as_uint(instr->src[1]) & 0xffu) != 0xffu))
       return false;
 
    nir_alu_instr *mask = nir_src_as_alu(instr->src[0]);
@@ -4492,16 +4505,20 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             agx_wait_pixel_mask(b, 0x1);
          b->shader->out->g18_sample_mask_forms |= AGX_G18_SAMPLE_MASK_SAMPLE;
          agx_index target = agx_src_index(&instr->src[0]);
-         agx_index live = agx_src_index(&instr->src[1]);
-         agx_index killed =
-            agx_and(b, target, agx_xor(b, live, agx_immediate(0xff)));
-         agx_sample_mask_agx3(
-            b, agx_immediate(1),
-            agx_g18_sample_mask_word(b, killed, agx_immediate(0), true), 0);
+         agx_index target_live = target;
+         if (!nir_src_is_const(instr->src[1])) {
+            agx_index live = agx_src_index(&instr->src[1]);
+            agx_index killed =
+               agx_and(b, target, agx_xor(b, live, agx_immediate(0xff)));
+            agx_sample_mask_agx3(
+               b, agx_immediate(1),
+               agx_g18_sample_mask_word(b, killed, agx_immediate(0), true), 0);
+            target_live = agx_and(b, target, live);
+         }
          agx_index coverage = agx_temp(b->shader, AGX_SIZE_16);
          agx_get_sr_coverage_to(b, coverage, AGX_SR_INPUT_SAMPLE_MASK);
          agx_index tested = agx_and(b, coverage, agx_immediate(0xff));
-         tested = agx_and(b, tested, agx_and(b, target, live));
+         tested = agx_and(b, tested, target_live);
          agx_index api = agx_and(b, coverage, agx_mov_imm(b, 16, 0xff00));
          agx_index low = agx_iadd(b, tested, api, 0);
          agx_index high =
@@ -12253,13 +12270,12 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       lod = agx_immediate(0);
    }
 
-   /* Reused G17G parameters are packed once in the normal register file.
+   /* Reused G17G/G18G parameters are packed once in the normal register file.
     * CSE shares identical pure producers and liveness preserves the word
     * until its last publication. Single-use half-floats retain the direct
     * staging path. */
    const bool packed_lod =
       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&b->shader->key->dev) &&
       reused_lod && lod.type != AGX_INDEX_IMMEDIATE &&
       lod.size == AGX_SIZE_16 &&
       instr->op != nir_texop_txf && instr->op != nir_texop_txf_ms &&
@@ -15689,10 +15705,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * large shaders then need more of them. */
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       NIR_PASS(late_progress, nir, agx_nir_cleanup_pack);
-   /* AGX3B and AGX3C other than G18G narrow f32 to f16 toward zero in one
+   /* AGX3B, AGX3C and G18G (AGX3D) narrow f32 to f16 toward zero in one
     * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
     * back from the round-to-nearest-even result. */
-   if (!agx3b && !(m5 && !g18_scans))
+   if (!agx3b && !m5)
       NIR_PASS(late_progress, nir, agx_nir_lower_f2f16_rtz);
    /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
     * signed halves on AGX3B after lower_algebraic_late so imul(ext, 1<<k)
@@ -16862,12 +16878,20 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * the stages where the packer admits those (SR 34/36). Skipping it keeps
     * atomics correct, at one atomic per lane instead of one per subgroup.
     */
+   /* AGX3B/AGX3C hardware atomic_fadd flushes fp32 denormals to zero, while
+    * G18G (AGX3D) preserves them (measured on G18G B1 hardware) and rounds to
+    * nearest-even on all generations. Keep native atomic_fadd (which also
+    * enables nir_opt_uniform_atomics subgroup reduction) whenever hardware
+    * denorm and rounding behaviour match the shader's float-controls mode. */
    const unsigned fmode = nir->info.float_controls_execution_mode;
-   const bool native_fadd = (byte_indices || (m5 && !g18_scans)) &&
-                            !nir_is_denorm_preserve(fmode, 32) &&
-                            !nir_is_rounding_mode_rtz(fmode, 32);
+   const bool hw_ftz_fp32 = !(m5 && g18_scans);
+   const bool native_fadd =
+      (byte_indices || m5) &&
+      !(hw_ftz_fp32 ? nir_is_denorm_preserve(fmode, 32)
+                    : nir_is_denorm_flush_to_zero(fmode, 32)) &&
+      !nir_is_rounding_mode_rtz(fmode, 32);
    NIR_PASS(addr_progress, nir, agx_nir_lower_atomics_ex, native_fadd,
-            !(m5 && g18_scans));
+            hw_ftz_fp32);
 
    if (uniform_atomics) {
       bool uatom = false;
@@ -17554,7 +17578,7 @@ pre_preamble:
     * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
     * outputs when DenormFlushToZero(16) is also active). */
    if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
-      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz_ex, agx3b || (m5 && !g18_scans));
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz_ex, agx3b || m5);
 
    /* AGX fp16 hardware preserves denormals on every generation, so shaders
     * requesting DenormFlushToZero(16) flush fp16 operands and results in
@@ -20467,7 +20491,9 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    const bool broadcast = partitions >= 2 && stores == partitions && !loads &&
                           common_coverage && list_length(&ctx->blocks) == 1;
    if (!partitions || partitions > AGX_MAX_RTS ||
-       (!broadcast && stores != partitions * ctx->key->fs.nr_samples))
+       (!broadcast &&
+        (stores % partitions != 0 || stores < partitions ||
+         stores > partitions * ctx->key->fs.nr_samples)))
       AGX3_ORDER_REFUSE();
    if (broadcast) {
       unsigned depth_state = 0;
@@ -25654,7 +25680,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                                       16))
          NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
-      /* On the AGX3B and AGX3C paths (agx_chip_agx3bc_path()), defer
+      /* On the AGX3 paths (agx_chip_agx3_path()), defer
        * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O
        * lowering, pipeline output no_signed_zero marking, and inter-stage
        * varying linking) so shaders whose outputs cannot distinguish -0 from +0
@@ -25855,7 +25881,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_agx3bc_path(chip),
+      agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -25865,7 +25891,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_agx3bc_path(chip),
+      agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -25881,7 +25907,7 @@ agx_preprocess_nir_g18g(nir_shader *nir)
 {
    /* Select G18 trig without inheriting G17P subgroup/shared-memory rules. */
    agx_preprocess_nir_internal(
-      nir, false, false, true, false, false,
+      nir, false, false, true, false, true,
       agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, false, false);
 }
 
@@ -25892,7 +25918,7 @@ agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir)
     * compute-kernel matchers see raw idiv/udiv/irem/imod/umod before
     * hk_lower_nir() runs agx_preprocess_nir_post_lower(). */
    agx_preprocess_nir_internal(
-      nir, false, false, true, false, false,
+      nir, false, false, true, false, true,
       agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, true, false);
 }
 
@@ -25903,7 +25929,7 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool g18g = !g17p && agx_chip_is_agx3d(chip);
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select = agx_chip_agx3bc_path(chip);
+   const bool signed_zero_select = agx_chip_agx3_path(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -28285,6 +28311,10 @@ struct agx_split_sample_tests {
  * M5 keeps a whole-pixel update as one unconditional testing MOVMSK, as
  * native G17G does (agx_nir_lower_sample_mask_m5). An update naming only some
  * samples (one per sample in a sample-rate epilog) is still split.
+ *
+ * M6 selects between the testing and the killing word of a single update. The
+ * marks of agx_nir_mark_g18_sample_mask_tests() ask for that, so leave marked
+ * updates whole: there is no encoding for the unmarked testing arm.
  */
 static bool
 agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
@@ -28292,7 +28322,9 @@ agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
 {
    const struct agx_split_sample_tests *split = data;
    if (intr->intrinsic != nir_intrinsic_sample_mask_agx ||
-       nir_src_is_const(intr->src[1]))
+       nir_src_is_const(intr->src[1]) ||
+       (nir_intrinsic_flags(intr) & (AGX_SAMPLE_MASK_FULL_OR_KILL |
+                                     AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL)))
       return false;
 
    unsigned all = BITFIELD_MASK(split->samples);
@@ -34736,7 +34768,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_agx3bc_path(chip), true, false,
+      agx_chip_agx3_path(chip), true, false,
       false, false);
 }
 
@@ -34745,7 +34777,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_agx3bc_path(chip), true, false,
+      agx_chip_agx3_path(chip), true, false,
       true, false);
 }
 

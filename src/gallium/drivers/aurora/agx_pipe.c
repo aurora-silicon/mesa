@@ -40,6 +40,7 @@
 #include "util/timespec.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
+#include "util/libsync.h"
 #include "util/u_drm.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_helpers.h"
@@ -727,6 +728,40 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
           !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL));
 }
 
+/* Minimum texel area for compressing upload-only private Gen9 colour textures,
+ * matching Borealis's HK_G17P_MIP_PBE_MIN_TEXELS (1<<17) on dual-submission
+ * chips and HK_CLASSIC_MIP_PBE_MIN_TEXELS (1<<20) on classic-submission chips.
+ * Small upload-only textures (glyph caches, icon atlases) and DYNAMIC/STREAM
+ * upload textures fall back to a linear staging BO plus full 3D VDM+ISP+PBE
+ * render pass on every texture_subdata() when compressed instead of direct CPU
+ * twiddling (~40x slower on M4 Max for a 130x130 R8 glyph cache). Render
+ * targets and large static textures (>= cutoff) stay compressed.
+ */
+#define AGX_G17P_UPLOAD_COMPRESS_MIN_TEXELS    (1u << 17)
+#define AGX_CLASSIC_UPLOAD_COMPRESS_MIN_TEXELS (1u << 20)
+
+static uint64_t
+agx_g17p_upload_compress_min_texels(const struct agx_device *dev)
+{
+   return agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC
+             ? AGX_CLASSIC_UPLOAD_COMPRESS_MIN_TEXELS
+             : AGX_G17P_UPLOAD_COMPRESS_MIN_TEXELS;
+}
+
+static bool
+agx_g17p_upload_compression_worthwhile(const struct agx_device *dev,
+                                       const struct pipe_resource *templ)
+{
+   if (templ->usage == PIPE_USAGE_DYNAMIC || templ->usage == PIPE_USAGE_STREAM)
+      return false;
+
+   if (templ->bind & PIPE_BIND_RENDER_TARGET)
+      return true;
+
+   return (uint64_t)templ->width0 * templ->height0 >=
+          agx_g17p_upload_compress_min_texels(dev);
+}
+
 /* Chips with Gen9 descriptors (G15, G16G, G17P) compress private colour images
  * of the hardware-verified compressed PBE and texture shapes:
  *   - 1x single-layer 2D (single-level or mipmapped, up to 16 levels):
@@ -743,8 +778,8 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
  * rather than samples to leave tiny sub-16px 2x/4x targets uncompressed.
  */
 static bool
-agx_g17p_private_compression_allowed(const struct agx_device *dev,
-                                     const struct pipe_resource *templ)
+agx_g17p_private_compression_shape_allowed(const struct agx_device *dev,
+                                           const struct pipe_resource *templ)
 {
    if (!agx_chip_gen9_color_compression(dev->chip) ||
        templ->width0 < 16 || templ->height0 < 16 ||
@@ -810,6 +845,14 @@ agx_g17p_shared_compression_allowed(const struct agx_device *dev,
                             PIPE_BIND_SHARED | PIPE_BIND_SCANOUT));
 }
 
+static bool
+agx_g17p_private_compression_allowed(const struct agx_device *dev,
+                                     const struct pipe_resource *templ)
+{
+   return agx_g17p_upload_compression_worthwhile(dev, templ) &&
+          agx_g17p_private_compression_shape_allowed(dev, templ);
+}
+
 /* The colour formats the Gen10 compressed 2x/4x multisample PBE encodes
  * (agx_pbe_agx3_2d_multisample_pack(), matching hk_m5_msaa_color_compression_format()):
  * 4-byte (R32 UINT/FLOAT, RG16 FLOAT, RGB10A2 UNORM, RGBA8/BGRA8 UNORM/SNORM/sRGB)
@@ -866,9 +909,15 @@ static bool
 agx_gen10_private_compression_allowed(const struct agx_device *dev,
                                       const struct pipe_resource *templ)
 {
-   if (!agx_chip_g17_m5(dev->chip) ||
+   if (!agx_chip_hal300_path(dev->chip) ||
        templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
+      return false;
+
+   /* G18G stores R11G11B10_FLOAT through an R32_UINT EOT PBE, matching
+    * Borealis (agx_rg11b10_tile_is_packed_float()), so keep it uncompressed. */
+   if (templ->format == PIPE_FORMAT_R11G11B10_FLOAT &&
+       !agx_rg11b10_tile_is_packed_float(dev->chip))
       return false;
 
    const bool color_le8b = agx_g17p_compression_color_format(templ->format);
@@ -895,7 +944,9 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
          return (color_le8b || color_16b) && templ->last_level < 16;
       }
 
-      return templ->last_level == 0 &&
+      /* G18G multisample rendering/blits keep MSAA storage uncompressed
+       * (agx_g18_msaa4_storage()). */
+      return !agx_chip_is_agx3d(dev->chip) && templ->last_level == 0 &&
              (templ->nr_samples == 2 || templ->nr_samples == 4) &&
              agx_gen10_msaa_compression_color_format(templ->format);
    }
@@ -921,7 +972,8 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
    return false;
 }
 
-/* Gen10 (AGX3C) private depth and stencil compression (AGX3D stays plain):
+/* Gen10 (HAL300: M5 / AGX3C and M6 / AGX3D) private depth and stencil
+ * compression:
  *   - 1x single-level 2D, 2D arrays, cubemaps, and cube arrays: Z32_FLOAT,
  *     Z16_UNORM, and S8_UINT (including both separated planes of Z32F_S8 and
  *     Z24S8);
@@ -936,16 +988,25 @@ static bool
 agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
                                             const struct pipe_resource *templ)
 {
-   if (!agx_chip_g17_m5(dev->chip) || templ->depth0 != 1 ||
+   if (!agx_chip_hal300_path(dev->chip) || templ->depth0 != 1 ||
        templ->last_level != 0 || templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL)))
       return false;
+
+   const bool agx3d = agx_chip_is_agx3d(dev->chip);
 
    if (templ->nr_samples <= 1) {
       const bool format_ok = templ->format == PIPE_FORMAT_Z32_FLOAT ||
                              templ->format == PIPE_FORMAT_Z16_UNORM ||
                              templ->format == PIPE_FORMAT_S8_UINT;
       if (!format_ok)
+         return false;
+
+      /* On G18G, agx_g18_layered_d16_native() admits layered D16 renders only
+       * when the depth layout is uncompressed, so keep multi-layer Z16_UNORM
+       * plain. */
+      if (agx3d && templ->format == PIPE_FORMAT_Z16_UNORM &&
+          templ->array_size > 1)
          return false;
 
       if (templ->target == PIPE_TEXTURE_2D)
@@ -959,7 +1020,9 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
       return false;
    }
 
-   if (templ->target != PIPE_TEXTURE_2D || templ->array_size > 1 ||
+   /* Keep multisample depth/stencil plain on G18G until G18G multisample
+    * compressed blit sources are supported. */
+   if (agx3d || templ->target != PIPE_TEXTURE_2D || templ->array_size > 1 ||
        (templ->nr_samples != 2 && templ->nr_samples != 4) ||
        !(dev->params.features & DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION))
       return false;
@@ -1179,6 +1242,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       return NULL;
 
    nresource->desc_generation = 1;
+   nresource->create_context_seq =
+      p_atomic_read(&agx_screen(screen)->context_seq);
 
    nresource->base.b = *templ;
    nresource->base.b.screen = screen;
@@ -1195,6 +1260,15 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       free(nresource);
       return NULL;
    }
+
+   if (!modifiers && nresource->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED &&
+       !(dev->debug & AGX_DBG_NOCOMPRESS) &&
+       !agx_g17p_upload_compression_worthwhile(dev, templ) &&
+       agx_g17p_private_compression_shape_allowed(dev, templ) &&
+       ail_can_compress(templ->format, templ->width0, templ->height0,
+                        MAX2(templ->nr_samples, 1)) &&
+       templ->format != PIPE_FORMAT_R9G9B9E5_FLOAT)
+      nresource->upload_uncompressed = true;
 
    /* If there's only 1 layer and there's no compression, there's no harm in
     * inferring the shader image flag. Do so to avoid reallocation in case the
@@ -1872,6 +1946,108 @@ agx_alloc_transfer(struct agx_context *ctx, unsigned usage)
    return slab_zalloc(&ctx->transfer_pool);
 }
 
+/* st/mesa sets PIPE_BIND_RENDER_TARGET on every renderable GL texture
+ * (including R8/RGBA8 glyph caches), so small upload-heavy GL textures start
+ * compressed on Gen9. Once a small single-context private Gen9 2D colour
+ * texture that has never been bound as a framebuffer attachment sees a
+ * sustained run of repeat CPU writes to already-valid levels, decompress it
+ * once permanently to uncompressed GPU_TILED so subsequent uploads take direct
+ * CPU twiddling instead of a staging BO + render pass.
+ *
+ * A transition costs a GPU copy, submit, and CPU wait (~0.3 ms on M4, break-
+ * even ~15-35 staged uploads), so require 24 repeat writes before switching
+ * (leaving 2-4 strip static texture loads compressed). Cap the level-0
+ * uncompressed footprint at 256 KiB so glyph/icon atlases (e.g. 130x130 R8,
+ * 512x512 R8, 256x256 RGBA8) qualify while larger textures (e.g. 512x256
+ * RGBA8, 512x512 RGBA8, 1000x1000 RGBA8/RGBA16F) retain compression and avoid
+ * large CPU shadow copies.
+ */
+#define AGX_G17P_SMALL_UPLOAD_DECOMPRESS_THRESHOLD 24u
+#define AGX_G17P_SMALL_UPLOAD_DECOMPRESS_MAX_BYTES (256u * 1024u)
+
+static bool
+agx_has_pending_server_wait(struct agx_context *ctx)
+{
+   if (ctx->in_sync_fd < 0)
+      return false;
+
+   if (!sync_wait(ctx->in_sync_fd, 0)) {
+      close(ctx->in_sync_fd);
+      ctx->in_sync_fd = -1;
+      return false;
+   }
+
+   return true;
+}
+
+static bool
+agx_upload_needs_server_wait_staging(struct agx_context *ctx,
+                                     const struct agx_resource *rsrc)
+{
+   if (!rsrc->upload_uncompressed)
+      return false;
+
+   /* If this context is the sole context on the screen and no other context
+    * has existed since this private resource was created, no foreign context
+    * can be sampling it, so a pending acquire fence on this context does not
+    * need to force a staging blit. */
+   struct pipe_screen *pscreen = ctx->base.screen;
+   if (!agx_resource_is_shared(rsrc) &&
+       p_atomic_read(&pscreen->num_contexts) == 1 &&
+       p_atomic_read(&agx_screen(pscreen)->context_seq) ==
+          rsrc->create_context_seq)
+      return false;
+
+   return agx_has_pending_server_wait(ctx);
+}
+
+static void
+agx_maybe_decompress_small_upload(struct agx_context *ctx,
+                                  struct agx_resource *rsrc, unsigned level,
+                                  unsigned usage)
+{
+   struct pipe_screen *pscreen = ctx->base.screen;
+   const struct agx_device *dev = agx_device(pscreen);
+   const struct pipe_resource *prsrc = &rsrc->base.b;
+
+   if ((usage & PIPE_MAP_UNSYNCHRONIZED) ||
+       !agx_chip_gen9_color_compression(dev->chip) ||
+       prsrc->target != PIPE_TEXTURE_2D || prsrc->nr_samples > 1 ||
+       util_format_is_depth_or_stencil(prsrc->format) ||
+       !ail_is_level_logically_compressed(&rsrc->layout, level) ||
+       rsrc->rendered_to || agx_resource_is_shared(rsrc))
+      return;
+
+   const uint64_t level0_bytes =
+      (uint64_t)prsrc->width0 * prsrc->height0 *
+      util_format_get_blocksize(prsrc->format);
+   if (level0_bytes > AGX_G17P_SMALL_UPLOAD_DECOMPRESS_MAX_BYTES)
+      return;
+
+   /* Only swap rsrc->bo when this context is the sole context on the screen
+    * and no other context has been created or destroyed since this resource
+    * was allocated. Otherwise another context could hold an unsubmitted upload
+    * in its per-context writer table or bind/sample the resource concurrently.
+    */
+   if (p_atomic_read(&pscreen->num_contexts) != 1 ||
+       p_atomic_read(&agx_screen(pscreen)->context_seq) !=
+          rsrc->create_context_seq)
+      return;
+
+   if (!agx_resource_valid(rsrc, level))
+      return;
+
+   if (rsrc->subdata_uploads < UINT8_MAX)
+      rsrc->subdata_uploads++;
+
+   if (rsrc->subdata_uploads >= AGX_G17P_SMALL_UPLOAD_DECOMPRESS_THRESHOLD &&
+       !agx_has_pending_server_wait(ctx)) {
+      agx_decompress(ctx, rsrc, "Small upload texture");
+      if (!ail_is_level_logically_compressed(&rsrc->layout, level))
+         rsrc->upload_uncompressed = true;
+   }
+}
+
 static void *
 agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
                  unsigned level,
@@ -1931,11 +2107,26 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    if (level >= rsrc->layout.levels)
       return NULL;
 
+   if (!off_driver_thread && !ctx->in_texture_subdata &&
+       (usage & PIPE_MAP_WRITE))
+      agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+
    /* For compression, we use a staging blit as we do not implement AGX
     * compression in software. In some cases, we could use this path for
     * twiddled too, but we don't have a use case for that yet.
     */
    bool staging_blit = ail_is_level_logically_compressed(&rsrc->layout, level);
+   /* A texture left uncompressed by the small/dynamic upload gate would have
+    * used a GPU staging blit on the compressed path. While another context may
+    * have accessed it and this context has an unsignalled server wait
+    * (glWaitSync), keep using the staging blit so the GPU write waits on the
+    * fence without overwriting texels a foreign context is still sampling.
+    */
+   if (!staging_blit && !off_driver_thread && (usage & PIPE_MAP_WRITE) &&
+       !(usage & PIPE_MAP_UNSYNCHRONIZED) && resource->target != PIPE_BUFFER &&
+       !util_format_is_depth_or_stencil(resource->format) &&
+       agx_upload_needs_server_wait_staging(ctx, rsrc))
+      staging_blit = true;
 
    if (rsrc->interchange.enabled) {
       if (usage & PIPE_MAP_WRITE)
@@ -2112,20 +2303,31 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
                     unsigned level, unsigned usage, const struct pipe_box *box,
                     const void *data, unsigned stride, uintptr_t layer_stride)
 {
+   struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
+
+   if (prsrc->target != PIPE_BUFFER && level < rsrc->layout.levels)
+      agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+
+   const bool server_wait_staging =
+      !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+      agx_upload_needs_server_wait_staging(ctx, rsrc);
 
    if (prsrc->target == PIPE_BUFFER || level >= rsrc->layout.levels ||
        prsrc->nr_samples > 1 ||
-       util_format_is_depth_or_stencil(prsrc->format) ||
+       util_format_is_depth_or_stencil(prsrc->format) || server_wait_staging ||
        !ail_is_level_twiddled_uncompressed(&rsrc->layout, level)) {
+      const bool prev = ctx->in_texture_subdata;
+      ctx->in_texture_subdata = true;
       u_default_texture_subdata(pctx, prsrc, level, usage, box, data, stride,
                                 layer_stride);
+      ctx->in_texture_subdata = prev;
       return;
    }
 
    usage |= PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
-   agx_finish_late_resolve(agx_context(pctx));
-   agx_prepare_for_map(agx_context(pctx), rsrc, level, usage, box, false);
+   agx_finish_late_resolve(ctx);
+   agx_prepare_for_map(ctx, rsrc, level, usage, box, false);
 
    for (unsigned z = 0; z < box->depth; ++z) {
       uint8_t *map = agx_map_texture_cpu(rsrc, level, box->z + z);
@@ -2232,13 +2434,16 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
 
    agx_finish_late_resolve(ctx);
 
+   /* Look before getting the batch: waiting for the query can submit it. */
+   if (unlikely(!agx_render_condition_check(ctx)))
+      return;
+
    /* G17G clears a layer at a time, as it draws (agx_g17g_bind_layer). */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        !ctx->g17g_layer_split &&
        util_framebuffer_get_num_layers(&ctx->framebuffer) > 1) {
-      if (agx_render_condition_check(ctx))
-         agx_g17g_layered_clear(ctx, buffers, color_clear_mask,
-                                stencil_clear_mask, color, depth, stencil);
+      agx_g17g_layered_clear(ctx, buffers, color_clear_mask, stencil_clear_mask,
+                             color, depth, stencil);
       return;
    }
 
@@ -2247,17 +2452,13 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
     * background program clears every attachment in the one render. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->framebuffer.nr_cbufs > 1 && !agx_g17g_mrt_resident(ctx)) {
-      if (agx_render_condition_check(ctx))
-         agx_g17g_split_mrt_clear(ctx, buffers, color_clear_mask,
-                                  stencil_clear_mask, color, depth, stencil);
+      agx_g17g_split_mrt_clear(ctx, buffers, color_clear_mask,
+                               stencil_clear_mask, color, depth, stencil);
       return;
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
    if (unlikely(!batch))
-      return;
-
-   if (unlikely(!agx_render_condition_check(ctx)))
       return;
 
    unsigned fastclear = buffers & ~(batch->draw | batch->load);
@@ -2321,7 +2522,32 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    if (fastclear & PIPE_CLEAR_STENCIL)
       batch->clear_stencil = stencil;
 
-   /* Slow clears draw a fullscreen rectangle */
+   if (fastclear) {
+      if (ctx->time_elapsed)
+         agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
+
+      agx_batch_record_barriers(batch);
+      if (batch->elided_load_mask) {
+         /* A clear in the same batch can enable PROCESS_EMPTY_TILES; restore
+          * any sub-rect elided colour reload before updating batch->clear so
+          * tiles outside elided_tile_box still reload prior contents. */
+         batch->load |= batch->elided_load_mask;
+         batch->elided_load_mask = 0;
+      }
+      batch->clear |= fastclear;
+      batch->resolve |= fastclear;
+   }
+
+   if (!ctx->blitter->running) {
+      for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
+         if ((buffers & (PIPE_CLEAR_COLOR0 << rt)) &&
+             batch->key.cbufs[rt].texture)
+            agx_resource(batch->key.cbufs[rt].texture)->rendered_to = true;
+      }
+   }
+
+   /* Slow clears draw a fullscreen rectangle. The draw can submit the batch, so
+    * the fast clears have to be complete, and batch can't be used after it. */
    if (slowclear) {
       agx_blitter_save(ctx, ctx->blitter, ASAHI_CLEAR);
       util_blitter_clear(
@@ -2330,24 +2556,6 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          depth, stencil,
          util_framebuffer_get_num_samples(&ctx->framebuffer) > 1);
    }
-
-   if (fastclear) {
-      agx_batch_init_state(batch);
-      if (ctx->time_elapsed)
-         agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
-   }
-
-   agx_batch_record_barriers(batch);
-   if (fastclear && batch->elided_load_mask) {
-      /* A clear in the same batch can enable PROCESS_EMPTY_TILES; restore any
-       * sub-rect elided colour reload before updating batch->clear so tiles
-       * outside elided_tile_box still reload prior contents. */
-      batch->load |= batch->elided_load_mask;
-      batch->elided_load_mask = 0;
-   }
-   batch->clear |= fastclear;
-   batch->resolve |= buffers;
-   assert((batch->draw & slowclear) == slowclear);
 }
 
 /* False without memory for the new layout: rsrc keeps its old one, the same
@@ -3483,6 +3691,7 @@ agx_destroy_context(struct pipe_context *pctx)
 
    agx_finish_late_resolve(ctx);
 
+   p_atomic_inc(&screen->context_seq);
    p_atomic_dec(&pctx->screen->num_contexts);
 
    /* Batch state needs to be freed on completion, and we don't want to yank
@@ -3941,6 +4150,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_fs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
 
+   p_atomic_inc(&agx_screen(screen)->context_seq);
    p_atomic_inc(&screen->num_contexts);
    ctx->last_screen_desc_gen =
       p_atomic_read(&agx_screen(screen)->desc_generation);

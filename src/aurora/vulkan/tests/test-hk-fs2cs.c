@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "aurora/compiler/agx3_ioto_uniform_program.h"
 #include "aurora/compiler/agx_compile.h"
@@ -3952,7 +3954,6 @@ check_agx3b_block_store_rmw_draw_shape(void)
    };
    const enum agx_chip hal300_cap_chips[] = {
       AGX_CHIP_G17G,
-      AGX_CHIP_G18G,
    };
    imgs[0]->planes[0].layout.compressed = false;
    iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -3994,6 +3995,104 @@ check_agx3b_block_store_rmw_draw_shape(void)
       }
    }
 
+   /* M6 (G18G / AGX3D) uses a tighter standalone cap (32k px) and a larger
+    * coalesced cap (256k px) once a compute stream is open or a preceding
+    * standalone pass fell in the coalesced window. */
+   dev->dev.chip = AGX_CHIP_G18G;
+   cmd->current_cs.cs = NULL;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+   const struct {
+      uint32_t w, h;
+      bool expect;
+      bool expect_prev_refused;
+   } g18_standalone_cases[] = {
+      {128, 256, true, false},  /* 32768 == standalone cap */
+      {192, 192, false, true},  /* 36864 > standalone, <= coalesced */
+      {512, 512, false, true},  /* 262144 == coalesced */
+      {512, 513, false, false}, /* 262656 > coalesced */
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(g18_standalone_cases); ++k) {
+      imgs[0]->vk.extent =
+         (VkExtent3D){g18_standalone_cases[k].w, g18_standalone_cases[k].h, 1};
+      render->area =
+         (VkRect2D){{0, 0},
+                    {g18_standalone_cases[k].w, g18_standalone_cases[k].h}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f,
+                                          0.0f,
+                                          (float)g18_standalone_cases[k].w,
+                                          (float)g18_standalone_cases[k].h,
+                                          0.0f,
+                                          1.0f};
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.prev_refused_standalone = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+            g18_standalone_cases[k].expect);
+      CHECK(cmd->state.fs2cs.pending == g18_standalone_cases[k].expect);
+      CHECK(cmd->state.fs2cs.prev_refused_standalone ==
+            g18_standalone_cases[k].expect_prev_refused);
+   }
+
+   /* Second consecutive distinct-target pass in the coalesced window opens a
+    * compute stream, while a merged same-target pass (m5_continued_pass) clears
+    * the one-pass hint so a later standalone pass stays on the render path. */
+   imgs[0]->vk.extent = (VkExtent3D){256, 256, 1};
+   render->area = (VkRect2D){{0, 0}, {256, 256}};
+   dyn->vp.scissors[0] = render->area;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+   cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.prev_refused_standalone);
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+
+   cmd->state.fs2cs.pending = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.prev_refused_standalone);
+   vdm_cs->m5_continued_pass = true;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+   vdm_cs->m5_continued_pass = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+
+   /* With an open coalesceable compute stream, G18G admits up to 262144 px and
+    * refuses 262656 px. */
+   struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
+   open_cs->type = HK_CS_CDM;
+   open_cs->sync.kind = HK_SYNC_GFX;
+   cmd->current_cs.cs = open_cs;
+   const struct {
+      uint32_t w, h;
+      bool expect;
+   } g18_coalesced_cases[] = {
+      {512, 512, true},  /* 262144 == coalesced cap */
+      {512, 513, false}, /* 262656 > coalesced cap */
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(g18_coalesced_cases); ++k) {
+      imgs[0]->vk.extent =
+         (VkExtent3D){g18_coalesced_cases[k].w, g18_coalesced_cases[k].h, 1};
+      render->area =
+         (VkRect2D){{0, 0},
+                    {g18_coalesced_cases[k].w, g18_coalesced_cases[k].h}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f,
+                                          0.0f,
+                                          (float)g18_coalesced_cases[k].w,
+                                          (float)g18_coalesced_cases[k].h,
+                                          0.0f,
+                                          1.0f};
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.prev_refused_standalone = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+            g18_coalesced_cases[k].expect);
+      CHECK(cmd->state.fs2cs.pending == g18_coalesced_cases[k].expect);
+      CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+   }
+   cmd->current_cs.cs = NULL;
+   free(open_cs);
+
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);
       free(imgs[i]);
@@ -4008,9 +4107,51 @@ check_agx3b_block_store_rmw_draw_shape(void)
    ralloc_free(vb.shader);
 }
 
+/* A program whose draws are all refused writes its statistics while it runs, as
+ * one with hits does. */
+static void
+check_stats_of_refusals(const char *path)
+{
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(pdev && dev && cmd);
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   CHECK(hk_fs2cs_stats_enabled());
+   CHECK(truncate(path, 0) == 0);
+
+   /* No render pass is open. */
+   for (unsigned i = 0; i < 16384; ++i)
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(dev->fs2cs.stats.hits == 0);
+
+   char line[512] = "";
+   FILE *file = fopen(path, "r");
+   CHECK(file);
+   CHECK(fgets(line, sizeof(line), file));
+   CHECK(strstr(line, "[HK_FS2CS periodic] hits=0 "));
+   CHECK(strstr(line, " not_first_draw="));
+   CHECK(!fgets(line, sizeof(line), file));
+   fclose(file);
+
+   free(cmd);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
+   /* The driver reads these once. */
+   char stats_path[] = "/tmp/hk-fs2cs-stats-XXXXXX";
+   const int stats_fd = mkstemp(stats_path);
+   CHECK(stats_fd >= 0);
+   close(stats_fd);
+   setenv("HK_FS2CS_STATS", "true", 1);
+   setenv("HK_FS2CS_STATS_FILE", stats_path, 1);
+
    glsl_type_singleton_init_or_ref();
 
    check_vs_eligibility();
@@ -4043,7 +4184,9 @@ main(void)
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
+   check_stats_of_refusals(stats_path);
 
+   unlink(stats_path);
    glsl_type_singleton_decref();
    return 0;
 }

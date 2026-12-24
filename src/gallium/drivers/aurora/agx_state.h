@@ -146,6 +146,10 @@ struct PACKED agx_draw_uniforms {
    /* Address of polygon stipple mask if used */
    uint64_t polygon_stipple;
 
+   /* Address of a struct agx_viewport_remap for each viewport if the hardware
+    * cannot take one of them, else 0 (agx_remaps_viewport()) */
+   uint64_t viewport_remap;
+
    /* Blend constant if any */
    float blend_constant[4];
 
@@ -433,6 +437,8 @@ struct agx_uncompiled_shader {
       bool writes_clip_distance;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
+      /* agx_nir_notices_samples */
+      bool notices_samples;
 
       /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
        * inputless vertex shaders:
@@ -516,6 +522,7 @@ struct agx_uncompiled_shader {
    uint32_t xfb_strides[4];
    bool has_xfb_info;
    bool is_xfb_passthrough;
+   bool is_passthrough_gs;
 
    /* G17G: this vertex shader for the draw module, which captures transform
     * feedback on the CPU (agx_xfb_cpu.c). */
@@ -1023,6 +1030,9 @@ struct asahi_vs_shader_key {
    /* Evaluation shader only: export the index of the patch, as the fragment
     * shader reads gl_PrimitiveID. */
    bool write_patch_id;
+   /* Do the part of the viewport transform that the hardware cannot do
+    * (agx_nir_lower_viewport_remap()). */
+   bool viewport_remap;
 
    /* G17G has no UVS store with a register index, so its vertex shaders
     * take the UVS layout linked against the bound fragment shader's
@@ -1057,7 +1067,10 @@ struct asahi_fs_shader_key {
     * inline_uniforms is set.
     */
    uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
-   uint8_t nr_samples;
+   uint8_t nr_samples : 7;
+   /* The target has several samples, but the draw is not multisampled, and the
+    * shader would notice (agx_nir_lower_multisample_off). */
+   bool multisample_off : 1;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
@@ -1089,8 +1102,10 @@ struct asahi_gs_shader_key {
     * and is not affected. */
    uint64_t rast_varyings;
    uint64_t trim_rast_varyings;
+   /* As asahi_vs_shader_key::viewport_remap, for the copy program. */
+   uint64_t viewport_remap;
 };
-static_assert(sizeof(struct asahi_gs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_gs_shader_key) == 48, "no holes");
 
 union asahi_shader_key {
    struct asahi_vs_shader_key vs;
@@ -1407,6 +1422,8 @@ struct agx_context {
    struct pipe_viewport_state viewport[AGX_MAX_VIEWPORTS];
    /* Whether any viewport has an edge between two pixels */
    bool viewport_fractional;
+   /* Viewports that the hardware cannot take (agx_viewport_transform()) */
+   uint16_t viewport_misfit;
    struct pipe_scissor_state scissor[AGX_MAX_VIEWPORTS];
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;
@@ -1422,6 +1439,7 @@ struct agx_context {
 
    uint32_t poly_stipple[32];
 
+   /* The render condition, until a look at it says to render */
    struct pipe_query *cond_query;
    bool cond_cond;
    enum pipe_render_cond_flag cond_mode;
@@ -1440,6 +1458,7 @@ struct agx_context {
    bool is_noop;
 
    bool in_tess;
+   bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one render cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
@@ -1691,6 +1710,8 @@ struct agx_rasterizer {
    struct pipe_rasterizer_state base;
    uint8_t cull[AGX_CULL_LENGTH];
    uint8_t line_width;
+   /* The point size in the format of line_width */
+   uint8_t corner_size;
    uint8_t polygon_mode;
    bool depth_bias;
 };
@@ -1793,6 +1814,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic counter bumped whenever any context is created or destroyed on
+    * this screen, paired with agx_resource::create_context_seq to prove no
+    * second context could have touched or bound a resource. */
+   uint64_t context_seq;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1883,6 +1908,26 @@ struct agx_resource {
     * whenever a compressed write targets this resource in the same batch.
     */
    uint64_t last_shared_decompress_seq;
+
+   /* Behavior tracking for small private Gen9 compressed textures: st/mesa
+    * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
+    * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
+    * as a render target, the screen context_seq at creation, and repeat CPU
+    * subdata uploads. After a sustained run of repeat uploads to a small
+    * single-context never-rendered-to private texture, agx_decompress()
+    * converts it once to uncompressed GPU_TILED (never re-compressed).
+    */
+   uint64_t create_context_seq;
+   uint8_t subdata_uploads;
+   bool rendered_to;
+   /* True if this private Gen9 texture was kept uncompressed at creation or
+    * converted from compression at runtime by the small/dynamic upload gate.
+    * While another context may have seen the resource and this context has an
+    * unsignalled server wait (glWaitSync), synchronized CPU uploads route
+    * through a GPU staging blit so GPU ordering against foreign readers is
+    * preserved without stalling the CPU.
+    */
+   bool upload_uncompressed;
 
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo

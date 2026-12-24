@@ -15,6 +15,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_address.c',
   'agx_nir_lower_denorm_preserve.c',
   'agx_nir_lower_fma_rte.c',
+  'agx_nir_contract_invariant.c',
   'agx_nir_lower_bitfield_u2f.c',
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
@@ -83,6 +84,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',
+  'agx_nir_lower_viewport_remap.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
   'agx_nir_lower_agx3d_ftz.c',
@@ -772,6 +774,19 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'agx3_matrix_core',
+    executable(
+      'agx3_matrix_core_test',
+      files('test/test-agx3-matrix-core.cpp'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'agx3_wide_imad',
@@ -967,6 +982,7 @@ if with_tests
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
          'test/test-flrp-contract.cpp',
+         'test/test-contract-invariant.cpp',
          'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
          'test/test-matrix-chain.cpp',
@@ -1046,6 +1062,7 @@ if with_tests
          'test/test-agx3-uniform-alu.cpp',
          'test/test-position-order.cpp',
          'test/test-clip-m1-1.cpp',
+         'test/test-viewport-remap.cpp',
          'test/test-mixed-uniform-alu.cpp',
          'test/test-agx3-integer-fusion.cpp',
          'test/test-agx3-integer-lowering.cpp',

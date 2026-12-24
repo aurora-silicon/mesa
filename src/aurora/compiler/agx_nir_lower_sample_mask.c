@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "nir.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
@@ -281,6 +282,14 @@ agx_nir_lower_sample_mask_m5(nir_shader *shader)
  * no tests. Keep TARGET/LIVE and control flow unchanged: branching around a
  * coverage operation could skip the pixel transaction entry on one path.
  * Do not apply this to an arbitrary partial-target testing update.
+ *
+ * If the last discard is in a branch, it has already killed what it kills, and
+ * this follows the branch (run_tests_after_last_discard):
+ *
+ *   sample_mask(testing, 0xff)
+ *
+ * That is the same update with nothing left to kill. Without testing, its
+ * TARGET is empty, so it does nothing.
  */
 static bool
 mark_g18_sample_mask_tests(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
@@ -312,6 +321,17 @@ mark_g18_sample_mask_tests(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
          return false;
       target = rest;
       subset = true;
+   }
+   if (nir_scalar_is_const(live) &&
+       nir_scalar_as_uint(live) == ALL_SAMPLES) {
+      nir_intrinsic_instr *testing = nir_def_as_intrinsic_or_null(target.def);
+      if (testing && testing->intrinsic ==
+                        nir_intrinsic_load_shader_part_tests_zs_agx) {
+         nir_intrinsic_set_flags(intr, subset
+                                          ? AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL
+                                          : AGX_SAMPLE_MASK_FULL_OR_KILL);
+         return true;
+      }
    }
    if (!nir_scalar_is_alu(target) || nir_scalar_alu_op(target) != nir_op_ior ||
        !nir_scalar_is_alu(live) || nir_scalar_alu_op(live) != nir_op_ixor)
@@ -412,24 +432,8 @@ derivative_instr(const nir_instr *instr)
 static bool
 lane_state_instr(const nir_instr *instr)
 {
-   if (instr->type != nir_instr_type_intrinsic || derivative_instr(instr))
-      return false;
-
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
-      return true;
-
-   switch (intr->intrinsic) {
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-      return true;
-   default:
-      return false;
-   }
+   return instr->type == nir_instr_type_intrinsic && !derivative_instr(instr) &&
+          agx_nir_reads_active_lanes(nir_instr_as_intrinsic(instr));
 }
 
 static bool

@@ -16852,6 +16852,53 @@ TEST_F(AGX3PackBinary, NarrowFaddTowardZeroSetsField15)
             EXPECT_EQ(f[0][field], f[1][field]) << field;
       }
    }
+
+   /* G18G (AGX3D) transcodes the 12-byte AGX3C narrowing f32add to 12-byte
+    * AGX3D form 3 preserving field 15 = rtz and all other fields. */
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   for (bool saturate : {false, true}) {
+      uint64_t f[2][AGX3_MAX_FIELDS] = {};
+      for (bool rtz : {false, true}) {
+         SCOPED_TRACE("G18G");
+         SCOPED_TRACE(saturate);
+         SCOPED_TRACE(rtz);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_index source = agx_register(2, AGX_SIZE_32);
+         source.kill = source.discard = true;
+         agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16),
+                                    source, agx_negzero());
+         I->saturate = saturate;
+         I->round_toward_zero = rtz;
+         agx_stop(b);
+         auto packed = pack(b);
+         ASSERT_FALSE(packed.empty());
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         memcpy(util_dynarray_grow_bytes(&bin, 1, packed.size()),
+                packed.data(), packed.size());
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off)) << why;
+         const auto *code = static_cast<const uint8_t *>(bin.data);
+         const signed len = agx3d_instr_length(code, bin.size, nullptr);
+         if (rtz) {
+            EXPECT_EQ(len, 12);
+         }
+         ASSERT_GT(len, 0);
+         ASSERT_GE(agx3_decode(&agx3d_table, code, len,
+                               AGX3_MN_f32add, f[rtz]),
+                   0);
+         util_dynarray_fini(&bin);
+         EXPECT_EQ(f[rtz][15], rtz);
+         EXPECT_EQ(f[rtz][2], 1u);
+         EXPECT_EQ(f[rtz][18], 2u);
+         EXPECT_EQ(f[rtz][14], saturate);
+      }
+      for (unsigned field : {2, 9, 10, 11, 14, 18, 25, 26, 27, 29, 30, 31,
+                             34, 42, 43, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+                             59})
+         EXPECT_EQ(f[0][field], f[1][field]) << field;
+   }
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
 }
 
 /* A toward-zero narrowing that cannot take the field-15 form refuses: every
@@ -16871,12 +16918,13 @@ TEST_F(AGX3PackBinary, NarrowFaddTowardZeroRefusesNearestEvenForms)
       pack(b, false);
    }
 
-   /* G18G transcodes AGX3C, and its rounding field is unmeasured. */
+   /* G18G also refuses -x narrowing toward zero (no field 15 on imm-sub). */
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       agx_index source = agx_register(2, AGX_SIZE_32);
       source.kill = source.discard = true;
+      source.neg = true;
       agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), source,
                                  agx_negzero());
       I->round_toward_zero = true;
@@ -18460,9 +18508,9 @@ TEST_F(AGX3PackBinary, IndexedShadowLevelZeroKeepsNativeHandles)
           * dimension already owns -- the cube beside its face, the noncube
           * array beside its layer -- so both are native. An immediate
           * nonzero level would have to share SMP's immediate slot with that
-          * same operand; the noncube array keeps it in a register instead
-          * (agx_optimizer_inline_imm), the cube has no such form. */
-         const bool native = level == 0 || level == 2 || !cube;
+          * same operand, so both keep it in a register instead
+          * (agx_optimizer_inline_imm, #3926). */
+         const bool native = true;
          EXPECT_EQ(agx_nir_lower_g17p_indexed_samplers(b.shader, true), native);
          if (native) {
             const int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
@@ -18523,10 +18571,10 @@ TEST_F(AGX3PackBinary, IndexedShadowGradientAndRegisterBiasKeepNativeHandles)
                           .align_mul = 4);
          /* A per-lane bias is published beside the layer or CEM's face, so
           * both dimensions take it; a constant one would have to share SMP's
-          * immediate slot with that same operand, so the noncube array keeps
-          * it in a register and the cube refuses it. The gradient composes
-          * with the packed layer, and the cube has no gradient form at all. */
-         const bool native = grad ? !cube : kind == 0 || !cube;
+          * immediate slot with that same operand, so both keep it in a
+          * register (#3926). The gradient composes with the packed layer, and
+          * the cube has no gradient form at all. */
+         const bool native = grad ? !cube : true;
          EXPECT_EQ(agx_nir_lower_g17p_indexed_samplers(b.shader, true), native);
          ralloc_free(b.shader);
       }
@@ -27457,6 +27505,103 @@ TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
    EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
                          want_bytes + want_len),
              code.end());
+}
+
+/* A fragment texture sample inside a loop executes across multiple iterations
+ * and must not terminate helper lanes (f156=0), even when it is the last
+ * static sample in the shader. Outside a loop the lone implicit sample still
+ * terminates helper lanes (f156=1). */
+TEST_F(AGX3PackBinary, FragmentSampleInLoopKeepsQuadOpen)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (enum agx_chip chip : chips) {
+      for (bool in_loop : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " in_loop=" << in_loop);
+         const enum agx_isa_encoding enc =
+            chip == AGX_CHIP_G17P ? AGX_ISA_ENCODING_AGX3B
+                                  : AGX_ISA_ENCODING_AGX3C;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_device_key_set_target(&key.dev, chip);
+         key.fs.ignore_tib_dependencies = true;
+         key.no_stop = true;
+
+         agx_block *entry = agx_start_block(b->shader);
+         agx_block *body = in_loop ? agx_test_block(b->shader) : entry;
+         agx_block *exit = in_loop ? agx_test_block(b->shader) : entry;
+
+         if (in_loop) {
+            b->shader->any_cf = true;
+            body->loop_header = true;
+            agx_block_add_successor(entry, body);
+            agx_block_add_successor(body, body);
+            agx_block_add_successor(body, exit);
+
+            b->cursor = agx_after_block(entry);
+            agx_begin_cf(b);
+            agx_if_fcmp(b, agx_immediate_f(0.0f), agx_immediate_f(0.0f), 1,
+                        AGX_FCOND_EQ, false, NULL);
+         }
+
+         b->cursor = agx_after_block(body);
+         agx_index dst = agx_register(16, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coord = agx_register(8, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         coord.discard = !in_loop;
+         agx_instr *I = agx_texture_sample_to(
+            b, dst, coord, agx_immediate(0), agx_zero(), agx_immediate(0),
+            agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15,
+            false, false, false, AGX_GATHER_NONE, false);
+         I->mask = 15;
+
+         if (in_loop) {
+            agx_break_if_icmp(b, agx_register(4, AGX_SIZE_32),
+                              agx_immediate(0), 1, false, AGX_ICOND_UEQ, exit);
+            agx_jmp_exec_any(b, body);
+            agx_pop_exec(b, 1);
+            b->cursor = agx_after_block(exit);
+         }
+         agx_stop(b);
+
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (key.dev.emit_agx3d) {
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+               << (why ? why : "?");
+         }
+
+         const agx3_table *tbl =
+            chip == AGX_CHIP_G17P ? &agx3b_table
+            : chip == AGX_CHIP_G18G ? &agx3d_table
+                                    : &agx3c_table;
+         const auto *code = static_cast<const uint8_t *>(bin.data);
+         unsigned smps = 0;
+         for (size_t off = 0; off < bin.size;) {
+            const char *disp = NULL;
+            const signed len =
+               chip == AGX_CHIP_G17P
+                  ? agx3b_instr_length(code + off, bin.size - off, &disp)
+               : chip == AGX_CHIP_G18G
+                  ? agx3d_instr_length(code + off, bin.size - off, &disp)
+                  : agx3c_instr_length(code + off, bin.size - off, &disp);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            if (agx3_decode(tbl, code + off, (unsigned)len, AGX3_MN_smp, f) >=
+                0) {
+               EXPECT_EQ(f[156], in_loop ? 0u : 1u);
+               smps++;
+            }
+            off += (unsigned)len;
+         }
+         EXPECT_EQ(smps, 1u);
+         util_dynarray_fini(&bin);
+      }
+   }
 }
 
 /* On G18G compute/fragment shaders with both texture reads and image writes,
