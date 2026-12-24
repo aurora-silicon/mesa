@@ -31708,6 +31708,15 @@ agx_info_gprs(const struct agx_shader_info *info)
    return info->nr_gprs ? info->nr_gprs : info->stats.gprs;
 }
 
+/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
+ * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
+ * shaders with returned atomics remain eligible for occupancy retries. */
+static unsigned
+agx_effective_scratch_B(const struct agx_shader_info *info)
+{
+   return MAX2(info->stats.scratch, info->scratch_size);
+}
+
 bool
 agx_m5_compute_retry_needed(bool rt, unsigned tier,
                             const struct agx_shader_info *current)
@@ -31853,6 +31862,60 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
               AGX_M5_RT_640_INNER_LOOP_SPILL_OPS ||
            trial->innermost_loop_ra_spill_ops <=
               current->innermost_loop_ra_spill_ops);
+}
+
+/* Whether `trial` has fewer registers than `cur`, but costs more than they are
+ * worth to a program that already fits AGX3B_PAID_LIFT_MIN.
+ *
+ * Such a program still runs faster with fewer registers: on G16G, ray query
+ * kernels with no spills and nearly the same instructions were 7 to 13 % slower
+ * at 128 to 144 halves than at 52 to 56. So keep taking the lower steps of the
+ * occupancy table, but not for more spills or loads, and for no more extra
+ * instructions than AGX3B_HALVES_PER_PROGRAM allows.
+ *
+ * A trial that spills less than `cur` does not buy registers, whatever else it
+ * adds. The caller weighs that. Neither does any trial while `cur` is above
+ * agx_shader_key::max_gprs: the driver cannot use `cur` at all. */
+bool
+agx_trial_buys_registers(const struct agx_shader_key *key,
+                         const struct agx_shader_info *cur,
+                         const struct agx_shader_info *trial)
+{
+   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+      return false;
+
+   const unsigned paid_min = key->max_gprs
+                                ? MIN2(AGX3B_PAID_LIFT_MIN, key->max_gprs)
+                                : AGX3B_PAID_LIFT_MIN;
+   const unsigned cur_gprs = agx_info_gprs(cur);
+   if (cur_gprs > paid_min || agx_info_gprs(trial) >= cur_gprs)
+      return false;
+
+   const unsigned cur_spills = agx_spill_ops(&cur->stats);
+   const unsigned trial_spills = agx_spill_ops(&trial->stats);
+   if (trial_spills != cur_spills)
+      return trial_spills > cur_spills;
+
+   const unsigned native_slack = cur->stats.native *
+                                 (cur_gprs - agx_info_gprs(trial)) /
+                                 AGX3B_HALVES_PER_PROGRAM;
+
+   return agx_effective_scratch_B(trial) > agx_effective_scratch_B(cur) ||
+          trial->device_loads > cur->device_loads ||
+          trial->shared_loads > cur->shared_loads ||
+          trial->stats.texture_operations > cur->stats.texture_operations ||
+          trial->stats.native > cur->stats.native + native_slack;
+}
+
+/* Whether a compiled RT kernel already fits a register budget, so that the
+ * budget can drop to it without compiling again. Compare the registers, not the
+ * threads they allow: a budget below what the kernel uses makes every later
+ * trial spill, and all of them are then rejected. */
+bool
+agx_rt_fits_budget(const struct agx_shader_info *info, unsigned budget)
+{
+   const unsigned gprs = agx_info_gprs(info);
+   return gprs && gprs <= budget;
 }
 
 /* The budget to try after `budget`, which the kernel kept or not, or 0 when the
@@ -32508,15 +32571,6 @@ agx_compile_function_with_rt_budget_retries(
    if (selected_budget_out)
       *selected_budget_out = selected_budget;
    return compiled;
-}
-
-/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
- * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
- * shaders with returned atomics remain eligible for occupancy retries. */
-static unsigned
-agx_effective_scratch_B(const struct agx_shader_info *info)
-{
-   return MAX2(info->stats.scratch, info->scratch_size);
 }
 
 bool
@@ -34903,8 +34957,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       bool kept = true;
       for (unsigned step = agx_m5_rt_next_step_up_budget(selected_budget, true);
            step != 0; step = agx_m5_rt_next_step_up_budget(step, kept)) {
-         if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
-             agx_occupancy_for_register_count(step).max_threads) {
+         if (agx_rt_fits_budget(out, step)) {
             if (kept)
                selected_budget = step;
             continue;
@@ -34923,7 +34976,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             AGX_SAMPLED_CAP_DENSE, step, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
             0, 0, 0, 0, &trial_hoist_dist, NULL, &snap, NULL);
-         kept = ok && agx_m5_rt_step_up_worthwhile(out, &info);
+         kept = ok && agx_m5_rt_step_up_worthwhile(out, &info) &&
+                !agx_trial_buys_registers(key, out, &info);
          if (kept) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -35091,7 +35145,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains;
             }
          }
-         if (take_trial) {
+         if (take_trial && !agx_trial_buys_registers(key, out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -35191,7 +35245,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                info.stats.staging_copies <=
                   out->stats.staging_copies + staging_slack;
          }
-         if (take_trial) {
+         if (take_trial && !agx_trial_buys_registers(key, out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -35383,6 +35437,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                agx_trial_carriers(&info) <= agx_trial_carriers(out);
          }
       }
+      if (take_unhoist && compiled)
+         take_unhoist = !agx_trial_buys_registers(key, out, &info);
       if (take_unhoist) {
          util_dynarray_fini(binary);
          *binary = trial;
@@ -36335,7 +36391,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             }
          }
 
-         if (take) {
+         if (take && !agx_trial_buys_registers(key, out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -36473,12 +36529,12 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          const unsigned tier = post_nir_rt_steps[si];
          if (tier >= selected_budget)
             continue;
-         const unsigned cur_thr =
-            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
-         if (cur_thr >= agx_occupancy_for_register_count(tier).max_threads) {
+         if (agx_rt_fits_budget(out, tier)) {
             selected_budget = tier;
             continue;
          }
+         const unsigned cur_thr =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          const unsigned cur_sp = agx_spill_ops(&out->stats);
          const unsigned cur_scr = agx_effective_scratch_B(out);
          const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
@@ -36530,7 +36586,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                    : (agx_m5_rt_fixed_frame_remat_fits(out, &info, tier) &&
                       info.stats.texture_operations <=
                          out->stats.texture_operations));
-            if (better) {
+            if (better && !agx_trial_buys_registers(key, out, &info)) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -37005,7 +37061,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
              agx3b_texture_cliff_retry_better(out, &info)) &&
             agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
             agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
-            remat_better;
+            remat_better && !agx_trial_buys_registers(key, out, &info);
 
          if (has_pending_split_pair) {
             if (accepted &&
@@ -37198,7 +37254,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             selected_budget, opt_select_shifted_half, &shifted, trial_remat_cap,
             false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
             NULL, &snap, &gate);
-         if (ok && agx_fs_occ_trial_better(out, &info, m5_main || g18g_main)) {
+         if (ok && agx_fs_occ_trial_better(out, &info, m5_main || g18g_main) &&
+             !agx_trial_buys_registers(key, out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -37332,7 +37389,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
                      agx_pre_dead_copy_native(&info) <= base_native + native_slack;
                   take = tier_or_spill_win && no_new_spills && no_extra_waits &&
-                         no_extra_loads && streams_ok && size_ok;
+                         no_extra_loads && streams_ok && size_ok &&
+                         !agx_trial_buys_registers(key, out, &info);
                }
 
                if (take) {
@@ -38252,7 +38310,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             AGX_SAMPLED_CAP_OFF, selected_budget, opt_select_shifted_half,
             &shifted, target, true, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
             &max_dist, NULL, &snap, &gate);
-         if (ok && agx_ray_trial_better(out, &info)) {
+         if (ok && agx_ray_trial_better(out, &info) &&
+             !agx_trial_buys_registers(key, out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;

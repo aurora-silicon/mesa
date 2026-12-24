@@ -900,13 +900,17 @@ struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,
                                           bool *uses_txd_out);
 
 /* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader, plus
- * pre-fusion warm disk-cache load/store helpers for hk_fs2cs_get_or_compile(). */
+ * pre-fusion warm disk-cache load/store helpers for hk_fs2cs_get_or_compile().
+ * A shader with more than max_gprs half registers is of no use (0: any number
+ * is fine). */
 struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,
                                           nir_shader *cs_nir,
-                                          unsigned set_count);
+                                          unsigned set_count,
+                                          unsigned max_gprs);
 struct hk_shader *hk_fs2cs_compile_shader_direct(struct hk_device *dev,
                                                  nir_shader *cs_nir,
-                                                 unsigned set_count);
+                                                 unsigned set_count,
+                                                 unsigned max_gprs);
 struct hk_shader *hk_fs2cs_prefusion_disk_load(struct hk_device *dev,
                                                const struct hk_shader *vs,
                                                const struct hk_shader *fs,
