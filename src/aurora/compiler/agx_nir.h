@@ -254,6 +254,7 @@ bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
+bool agx_nir_opt_abs_minmax_compare(struct nir_shader *s);
 bool agx_nir_lower_fdiv(struct nir_shader *s);
 bool agx_nir_lower_fdiv_late(struct nir_shader *s);
 bool agx_nir_lower_log(struct nir_shader *s);

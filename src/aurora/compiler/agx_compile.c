@@ -33777,6 +33777,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
    bool fmulz_abs_min_progress = false;
    NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_fmulz_abs_min);
+   NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_abs_minmax_compare);
    if (fmulz_abs_min_progress)
       NIR_PASS(_, nir, nir_opt_dce);
 
