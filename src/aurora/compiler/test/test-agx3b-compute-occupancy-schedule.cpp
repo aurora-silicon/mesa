@@ -2680,6 +2680,7 @@ TEST_F(Agx3bComputeOccupancySchedule, MultiStepOccupancyAndCarrierSlackGate)
    base.stats.native = 256;
    base.stats.cf_drains = 1;
    cand.stats.cf_drains = 1;
+   cand.stats.native = 30001;
 
    /* Minimum floor of 2 carriers on small clean lifts. */
    EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
@@ -2742,6 +2743,139 @@ TEST_F(Agx3bComputeOccupancySchedule, MultiStepOccupancyAndCarrierSlackGate)
    EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
                                                 576, 704),
              0u);
+}
+
+/* A lift that adds nothing but waits outside loops may add twice as many. */
+TEST_F(Agx3bComputeOccupancySchedule, FreeOccupancyLiftPaysForStraightLineWaits)
+{
+   auto slack = [](const agx_shader_info &base, const agx_shader_info &cand) {
+      return agx3b_occupancy_lift_carrier_slack(true, 104, false, &base, &cand,
+                                                896, 1024);
+   };
+
+   struct agx_shader_info base = {};
+   base.stats.instrs = 1300;
+   base.stats.native = 1400;
+   base.stats.texture_operations = 14;
+   base.device_loads = 79;
+   base.shared_loads = 20;
+   base.has_sample_overlaps = true;
+   base.nonloop_sample_overlaps = 4;
+   base.loop_sample_overlaps = 4;
+   base.stats.carriers = 12;
+   base.loop_carriers = 10;
+
+   /* How many waits there are in total is for the caller to compare. */
+   struct agx_shader_info cand = base;
+   cand.stats.carriers = 15;
+   EXPECT_EQ(slack(base, cand), 5u);
+
+   cand.stats.instrs--;
+   cand.stats.native--;
+   cand.stats.texture_operations--;
+   cand.device_loads--;
+   cand.shared_loads--;
+   cand.nonloop_sample_overlaps++;
+   cand.loop_sample_overlaps++;
+   cand.loop_carriers--;
+   EXPECT_EQ(slack(base, cand), 5u);
+
+   /* Anything that gets worse leaves the usual slack. */
+   const struct {
+      const char *name;
+      void (*worsen)(struct agx_shader_info *);
+   } costs[] = {
+      {"wait in a loop", [](agx_shader_info *i) { i->loop_carriers++; }},
+      {"AIR instruction", [](agx_shader_info *i) { i->stats.instrs++; }},
+      {"native instruction", [](agx_shader_info *i) { i->stats.native++; }},
+      {"texture operation",
+       [](agx_shader_info *i) { i->stats.texture_operations++; }},
+      {"device load", [](agx_shader_info *i) { i->device_loads++; }},
+      {"shared load", [](agx_shader_info *i) { i->shared_loads++; }},
+      {"sample overlap",
+       [](agx_shader_info *i) { i->nonloop_sample_overlaps--; }},
+      {"sample overlap in a loop",
+       [](agx_shader_info *i) { i->loop_sample_overlaps--; }},
+      {"sample overlap unknown",
+       [](agx_shader_info *i) { i->has_sample_overlaps = false; }},
+   };
+   for (const auto &cost : costs) {
+      SCOPED_TRACE(cost.name);
+      cand = base;
+      cost.worsen(&cand);
+      EXPECT_EQ(slack(base, cand), 2u);
+   }
+
+   /* The floor and the cap are the usual ones. */
+   base.stats.native = 256;
+   cand = base;
+   EXPECT_EQ(slack(base, cand), 2u);
+   base.stats.native = 30000;
+   cand = base;
+   EXPECT_EQ(slack(base, cand), 32u);
+}
+
+/* A loop that loads the address of its next load needs an instruction just to
+ * wait. A count that stays 0 would make every wait look like one outside loops.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, CountsWaitsInLoops)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(testing::Message() << "chip " << chip);
+      nir_builder b_ = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_waits");
+      nir_builder *b = &b_;
+      b->shader->info.workgroup_size[0] = 32;
+      b->shader->info.workgroup_size[1] = 1;
+      b->shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = agx_test_load_preamble(b, 1, 64, 0);
+      nir_def *count = agx_test_load_preamble(b, 1, 32, 4);
+      nir_def *tid = nir_channel(b, nir_load_local_invocation_id(b), 0);
+      auto address = [&](nir_def *index) {
+         return nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, index, 4)));
+      };
+
+      nir_variable *node =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "node");
+      nir_variable *iter =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_store_var(b, node, tid, 1);
+      nir_store_var(b, iter, nir_imm_int(b, 0), 1);
+
+      nir_push_loop(b);
+      {
+         nir_def *i = nir_load_var(b, iter);
+         nir_push_if(b, nir_uge(b, i, count));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+
+         nir_def *next =
+            nir_load_global(b, 1, 32, address(nir_load_var(b, node)));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(next), 4, 0);
+         nir_store_var(b, node, next, 1);
+         nir_store_var(b, iter, nir_iadd_imm(b, i, 1), 1);
+      }
+      nir_pop_loop(b, NULL);
+
+      nir_intrinsic_instr *store =
+         nir_store_global(b, nir_load_var(b, node), address(tid));
+      nir_intrinsic_set_align(store, 4, 0);
+      agx_preprocess_nir(b->shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b->shader, &key, &part));
+      EXPECT_GT(part.info.loop_carriers, 0u);
+      EXPECT_LE(part.info.loop_carriers, part.info.stats.carriers);
+      free(part.binary);
+      ralloc_free(b->shader);
+   }
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, Agx2SpillingBlockRetriesLoadReordering)

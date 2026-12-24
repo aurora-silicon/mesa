@@ -12997,6 +12997,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       stats->cf_drains = agx3_native_stats.cf_drains;
       stats->loop_cf_drains = agx3_native_stats.loop_cf_drains;
       stats->staging_copies = agx3_native_stats.staging_copies;
+      ctx->out->loop_carriers = MIN2(ctx->agx3_loop_carriers, UINT16_MAX);
    }
 }
 
@@ -23557,6 +23558,7 @@ after_schedule:
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
       out->nonloop_sample_issue_dist = ov.nonloop_issue_dist;
       out->loop_sample_overlaps = ov.loop_overlaps;
+      out->has_sample_overlaps = true;
       out->nonloop_mem_overlaps = ov.nonloop_mem_overlaps;
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
@@ -23569,6 +23571,7 @@ after_schedule:
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
       out->nonloop_sample_issue_dist = ov.nonloop_issue_dist;
       out->loop_sample_overlaps = ov.loop_overlaps;
+      out->has_sample_overlaps = true;
       out->nonloop_mem_overlaps = ov.nonloop_mem_overlaps;
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
@@ -29263,6 +29266,25 @@ agx_occupancy_lift_max_steps(bool agx3b_main)
    return agx3b_main ? 6u : 2u;
 }
 
+/*
+ * Whether waits outside loops are all that a trial adds: nothing else runs more
+ * often, and the samples still overlap. That is only known if it was measured.
+ */
+static bool
+agx_adds_only_straight_line_waits(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand)
+{
+   return cand->loop_carriers <= base->loop_carriers &&
+          cand->stats.instrs <= base->stats.instrs &&
+          cand->stats.native <= base->stats.native &&
+          cand->stats.texture_operations <= base->stats.texture_operations &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->has_sample_overlaps && base->has_sample_overlaps &&
+          cand->nonloop_sample_overlaps >= base->nonloop_sample_overlaps &&
+          cand->loop_sample_overlaps >= base->loop_sample_overlaps;
+}
+
 unsigned
 agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                    bool base_spilling,
@@ -29277,7 +29299,13 @@ agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
        cand->stats.cf_drains > base->stats.cf_drains)
       return 0u;
 
-   return MAX2(2u, MIN2(32u, base->stats.native / 512u));
+   /* A thread reaches a wait outside loops only once, so a lift that costs
+    * nothing else may add twice as many.
+    */
+   const unsigned native_per_wait =
+      agx_adds_only_straight_line_waits(base, cand) ? 256u : 512u;
+
+   return MAX2(2u, MIN2(32u, base->stats.native / native_per_wait));
 }
 
 /*
@@ -31424,7 +31452,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           * consumers closer to their loads. Allow up to one carrier per 512
           * native instructions (at least 2, at most 32) as long as nothing
           * spills, no control-flow drain is added and memory loads stay
-          * within budget. */
+          * within budget. One per 256 is fine if the lift adds nothing but
+          * waits outside loops. */
          const bool allow_occ_carrier_slack = agx3_main;
          const unsigned agx3b_occ_carrier_slack =
             ok ? agx3b_occupancy_lift_carrier_slack(
