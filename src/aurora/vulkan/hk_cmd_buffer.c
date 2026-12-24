@@ -4069,7 +4069,10 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
         cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
         (cs && !cs->has_unflushed_xfer_write) ||
         (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
-         !hk_dependency_is_coherent_xfer_barrier(dep))))
+         !hk_dependency_is_coherent_xfer_barrier_ex(
+            dep, !(cs && (cs->sync.kind & HK_SYNC_GFX))
+                    ? HK_COHERENT_XFER_ALLOW_ATT_WRITE
+                    : 0))))
       return false;
 
    /* brl_discard_init_prepare() can turn a buffer or memory barrier
@@ -4577,6 +4580,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
+      (!init && !fs2cs_stream ? HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES : 0) |
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
           : 0);
@@ -4773,9 +4777,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
               !(pDependencyInfo->imageMemoryBarrierCount == 0 &&
+                !fs2cs_stream &&
                 !cmd->state.cs.cdm_stream_has_images &&
                 agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
-                hk_dependency_is_coherent_xfer_barrier(pDependencyInfo)) &&
+                hk_dependency_is_coherent_xfer_barrier_ex(
+                   pDependencyInfo,
+                   HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                      HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC)) &&
               hk_dependency_is_deferrable_xfer_visibility(pDependencyInfo)) {
       /* Defer a TRANSFER_WRITE -> non-TRANSFER visibility barrier across
        * subsequent independent CopyBufferToImage uploads in the same CDM
@@ -4809,7 +4817,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
-              hk_dependency_is_coherent_xfer_barrier(pDependencyInfo)) {
+              hk_dependency_is_coherent_xfer_barrier_ex(
+                 pDependencyInfo,
+                 !alias_scope ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                                 HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC)
+                              : 0)) {
       /* All prior writes in this CDM stream are coherent global-store
        * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
        * 0x60000160 ordering barrier in place (disallowing overlap) so later
@@ -13407,10 +13419,18 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
-   if (cs == cmd->current_cs.cs) {
+   const bool allow_defer =
+      !agx_is_indirect(grid) && (barrier & AGX_BARRIER_OVERLAP) &&
+      !(barrier & AGX_BARRIER_ALL) &&
+      !(barrier & (AGX_PREGFX | AGX_POSTGFX)) &&
+      cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER);
+   const bool pure_global_store =
+      allow_defer && cmd->state.xfer_global_store_recording;
+   if (cs == cmd->current_cs.cs && !pure_global_store) {
+      if (cs->pending_ssbo_image_flush)
+         cmd->state.cs.cdm_barrier_pending = true;
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
-      cmd->state.cs.cdm_stream_has_images = true;
    }
    const uint8_t cur_overlap_class = hk_cmd_pre_gfx_overlap_class(cmd);
    const bool allow_defer =
@@ -13437,6 +13457,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (allow_defer && cs->cdm_flush_pending) {
       cs->pending_pre_gfx_overlap_class = cur_overlap_class;
    }
+   if (cs == cmd->current_cs.cs && !pure_global_store &&
+       cs->current != cs->strong_flush_end)
+      cmd->state.cs.cdm_stream_has_images = true;
 }
 
 uint64_t

@@ -1481,6 +1481,8 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const struct hk_sync_xfer_dst *dst = &st->xfer_dst;
    assert(cs->type == HK_CS_CDM);
    cs->has_unflushed_xfer_write = true;
+   if (!dst->img_bloom_known || dst->img_bloom != 0)
+      cs->has_unflushed_xfer_image_write = true;
    cs->sync.xfer_img_bloom |= dst->img_bloom_known ? dst->img_bloom : UINT64_MAX;
 
    if (dst->valid && !dst->device_address) {
@@ -3345,25 +3347,30 @@ memory_barrier_may_sync_vtx_images(const VkMemoryBarrier2 *b)
 }
 
 static bool
-barrier_is_color_att_only(const VkMemoryBarrier2 *b)
+barrier_is_att_only(const VkMemoryBarrier2 *b)
 {
    if (!b->srcStageMask || !b->dstStageMask)
       return false;
-   if ((b->srcStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) ||
-       (b->dstStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT))
+   const VkPipelineStageFlags2 att_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   if ((b->srcStageMask & ~att_stages) || (b->dstStageMask & ~att_stages))
       return false;
    const VkAccessFlags2 att_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    if ((b->srcAccessMask & ~att_access) || (b->dstAccessMask & ~att_access))
       return false;
    return true;
 }
 
 /* Whether a dependency consists of global memory barriers whose scopes hold
- * color attachment output and its accesses alone. */
+ * color and/or depth/stencil attachment stages and their accesses alone. */
 bool
-hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info)
+hk_sync_dependency_is_att_only(const VkDependencyInfo *info)
 {
    if (!info || info->pNext || !info->memoryBarrierCount ||
        !info->pMemoryBarriers || info->bufferMemoryBarrierCount ||
@@ -3372,7 +3379,7 @@ hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info)
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       if (info->pMemoryBarriers[i].pNext ||
-          !barrier_is_color_att_only(&info->pMemoryBarriers[i]))
+          !barrier_is_att_only(&info->pMemoryBarriers[i]))
          return false;
    }
    return true;
@@ -3606,7 +3613,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       collect_barrier_chain(b->srcStageMask, b->dstStageMask, src_for_dst);
       if (!s || !d)
          continue;
-      if (color_att_only_mem_out && barrier_is_color_att_only(b)) {
+      if (color_att_only_mem_out && barrier_is_att_only(b)) {
          *color_att_only_mem_out = true;
          att_only_bloom_ok = false;
          continue;
@@ -4821,6 +4828,11 @@ static void
 sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
                  bool *flag, uint32_t *epoch)
 {
+   /* Deferred attachment and attachment->image-read barriers only target
+    * HK_SYNC_GFX_FRAG / HK_SYNC_GFX_IMG; vertex buffer, UBO, and SSBO gates
+    * only consult their own req[] classes (matching hk_sync_fold_att_barrier()). */
+   assert(!(mask & (HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)));
+
    /* Requirements only grow when the epoch advances. */
    if (*flag && *epoch == cmd->sync.epoch)
       return;
@@ -4830,11 +4842,6 @@ sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, mask, dep);
-   struct hk_cs *def_cut =
-      (mask & HK_SYNC_GFX_FRAG) ? cmd->sync.att_barrier_vdm
-                                : cmd->sync.frag_img_barrier_vtx_max_vdm;
-   if (def_cut)
-      dep[HK_SYNC_VDM].cut = hk_sync_later(dep[HK_SYNC_VDM].cut, def_cut);
    clamp_dep_before(cmd, cs, dep, true);
    if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
        dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior)
