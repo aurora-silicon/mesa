@@ -33759,6 +33759,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   if (post_has_loops) {
+      bool merged_exits = false;
+      NIR_PASS(merged_exits, nir, agx_nir_opt_merge_loop_exits);
+      if (merged_exits) {
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         post_opt_progress = true;
+      }
+   }
+
    bool canonical_minmax_progress = false;
    NIR_PASS(canonical_minmax_progress, nir, agx_nir_opt_canonical_minmax);
    if (canonical_minmax_progress)
