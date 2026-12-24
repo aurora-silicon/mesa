@@ -142,14 +142,14 @@ protected:
 
    nir_def *input(unsigned i)
    {
-      return nir_load_preamble(&b, 1, 32, .base = 2 * i);
+      return nir_load_preamble(&b, 1, 32, .base = int(2 * i));
    }
 
    void output(unsigned i, nir_def *value)
    {
       if (value->bit_size == 1)
          value = nir_b2i32(&b, value);
-      nir_store_preamble(&b, value, .base = 100 + 2 * i);
+      nir_store_preamble(&b, value, .base = int(100 + 2 * i));
    }
 
    nir_phi_instr *phi(unsigned bit_size)
