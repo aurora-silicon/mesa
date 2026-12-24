@@ -4921,8 +4921,8 @@ struct hk_uploader {
    /* Current backing BO is mapped CPU write-back (AGX_BO_WRITEBACK). */
    bool cpu_cached;
 
-   /* Contiguous writes deferred their per-upload cache cleans to
-    * vkEndCommandBuffer() (root uploader). */
+   /* A finished stream chunk was cleaned while recording and still needs the
+    * fence at vkEndCommandBuffer() (stream uploader). */
    bool needs_clean;
 };
 
