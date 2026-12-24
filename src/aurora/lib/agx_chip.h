@@ -1195,8 +1195,10 @@ agx_chip_agx3bc_path(enum agx_chip chip)
  * that rewrites its pixels and metadata through their addresses leaves later
  * texture reads decoding the new pixels with the old metadata, although the
  * memory is right. No compute barrier and no kick boundary empties that copy;
- * writes that go through a render target keep it up to date. The rest of the
- * HAL300 path is treated the same without a measurement of its own.
+ * writes that go through a render target keep it up to date, and a compute
+ * shader that samples a tile before it writes the metadata of that tile leaves
+ * no old copy of it. The rest of the HAL300 path is treated the same without a
+ * measurement of its own.
  */
 static inline bool
 agx_chip_raw_metadata_writes_stale(enum agx_chip chip)

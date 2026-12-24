@@ -8887,7 +8887,9 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
  *    compression metadata to uncompressed on full-level overwrites (or
  *    decompress in place via libagx_agx3_decompress on partial rectangles,
  *    skipping tiles that are already uncompressed) and then store raw 32-bit
- *    words directly into the GPU-tiled body.
+ *    words directly into the GPU-tiled body. On M5 both sample a tile before
+ *    they write its metadata: fragment shaders could go on using the old one
+ *    otherwise (agx_chip_raw_metadata_writes_stale()).
  *  - Reads from compressed B10G11R11 (CopyImageToBuffer, CopyImage) stay
  *    strictly read-only: each thread inspects the source 16x16 tile's 64-bit
  *    metadata word and loads raw 32-bit words from the packed body for

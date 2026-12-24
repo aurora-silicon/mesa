@@ -1574,7 +1574,7 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, '-Wl,--wrap=hk_dispatch_precomp'])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_marker_batch_device_test = executable('hk_marker_batch_device_test',
     [files('tests/test-hk-marker-batch-device.c'), libagx[1],

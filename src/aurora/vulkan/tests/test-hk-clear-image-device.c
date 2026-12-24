@@ -14,10 +14,14 @@
  * A clear of a whole image also waits for the next pass, which can take it as
  * its load operation. That must leave neither a render nor a dispatch behind,
  * and what follows a clear that no pass took has to wait for its render.
+ *
+ * Copies into a compressed B10G11R11 image write its metadata from dispatches
+ * on every AGX3 chip. On M5 and M6 those have to sample each tile first.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "libagx_shaders.h"
 #include "vk_format.h"
 
 #undef NDEBUG
@@ -45,6 +49,37 @@ static struct hk_device *dev;
 static VkDevice device;
 static PFN_vkGetDeviceProcAddr gdpa;
 #define PROC(name) ((PFN_vk##name)gdpa(device, "vk" #name))
+
+/* The driver's own compute programs that were launched */
+static unsigned programs[16], program_count;
+
+void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   CHECK(program_count < ARRAY_SIZE(programs));
+   programs[program_count++] = idx;
+   __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
+}
+
+static unsigned
+launches_of(unsigned program)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < program_count; ++i)
+      n += programs[i] == program;
+   return n;
+}
 
 #define SIZE  256
 #define COLOR VK_IMAGE_ASPECT_COLOR_BIT
@@ -171,7 +206,8 @@ create_buffer(void)
    const VkBufferCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = SIZE * SIZE * 8,
-      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .usage =
+         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
    };
    CHECK(PROC(CreateBuffer)(device, &info, NULL, &buffer) == VK_SUCCESS);
    VkMemoryRequirements req;
@@ -405,6 +441,76 @@ check(VkCommandPool pool, const struct test *t, enum next next)
    destroy_target(&other);
 }
 
+/* A copy into a compressed packed float image: of all of it, which only resets
+ * the metadata, or of a part, which decompresses the image. */
+static void
+check_copy(VkCommandPool pool, bool from_image, bool whole)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const bool stale =
+      chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S || chip == AGX_CHIP_G18G;
+   const struct test t = {.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+   struct target src = create_target(&t), dst = create_target(&t);
+   const bool compr = compressed(hk_image_from_handle(dst.image), 0);
+   CHECK(compr || !stale);
+
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb;
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+
+   program_count = 0;
+   const VkImageSubresourceLayers layers = {COLOR, 0, 0, 1};
+   const VkExtent3D extent = {whole ? SIZE : SIZE / 2, SIZE, 1};
+   if (from_image) {
+      const VkImageCopy region = {
+         .srcSubresource = layers,
+         .dstSubresource = layers,
+         .extent = extent,
+      };
+      PROC(CmdCopyImage)(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                         &region);
+   } else {
+      const VkBufferImageCopy region = {
+         .imageSubresource = layers,
+         .imageExtent = extent,
+      };
+      PROC(CmdCopyBufferToImage)(cb, buffer, dst.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                 &region);
+   }
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   CHECK(!vk_command_buffer_has_error(&hk_cmd_buffer_from_handle(cb)->vk));
+
+   const unsigned plain = launches_of(LIBAGX_RESET_COMPRESSION_METADATA(0)) +
+                          launches_of(LIBAGX_RESET_COMPRESSION_METADATA(1));
+   const unsigned sampled =
+      launches_of(LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0));
+   const unsigned decompress = launches_of(LIBAGX_AGX3_DECOMPRESS(0, 0));
+   bool ok = sampled == (stale && whole) && !(stale && plain);
+   if (stale || (compr && agx_chip_agx3_path(chip) && !from_image))
+      ok &= decompress == !whole && plain + sampled == whole;
+   printf("%s packed float color, %s copied from %s: %u plain resets, %u that "
+          "sample, %u decompressions%s\n",
+          agx_chip_name(chip), whole ? "all" : "half",
+          from_image ? "image" : "buffer", plain, sampled, decompress,
+          ok ? "" : "   WRONG");
+   failures += !ok;
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   destroy_target(&src);
+   destroy_target(&dst);
+}
+
 int
 main(void)
 {
@@ -467,6 +573,10 @@ main(void)
       check(pool, &tests[i], SAME_IMAGE);
       check(pool, &tests[i], COPY);
    }
+
+   context = "copy";
+   for (unsigned i = 0; i < 4; ++i)
+      check_copy(pool, i & 1, i & 2);
 
    context = "teardown";
    PROC(DestroyBuffer)(device, buffer, NULL);
