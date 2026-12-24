@@ -1829,6 +1829,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Records the program that checks on a Mac that shaders read and write through
+  # vkd3d-proton's interleaved heap. The shim's G18G takes no submissions.
+  foreach chip : ['g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-descriptor-interleave',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, aurora_descriptor_interleave, '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   foreach chip : ['g17p', 'g17s']
     # Texel and storage buffer descriptors from vkGetDescriptorEXT: their
     # software metadata.
