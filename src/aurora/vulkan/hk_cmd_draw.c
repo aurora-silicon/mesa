@@ -9264,7 +9264,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             i < render->color_att_count ? &render->color_att[i]
             : i == render->color_att_count ? &render->depth_att
                                            : &render->stencil_att;
-         const struct hk_image_view *views[] = {att->iview, att->resolve_iview};
+         /* Only a colour resolve is part of the tile's stores. Depth and
+          * stencil resolve after the pass and only in the render area, so how
+          * large their resolve target is doesn't matter to the tile. */
+         const struct hk_image_view *views[] = {
+            att->iview, i < render->color_att_count ? att->resolve_iview : NULL};
          for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
             if (!views[v])
                continue;
