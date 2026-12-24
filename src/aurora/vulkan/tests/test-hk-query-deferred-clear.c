@@ -4468,6 +4468,40 @@ test_defer_clear_subresource(void)
    assert(taken->pStencilAttachment->clearValue.depthStencil.stencil == 0x7c);
    assert(cmd.state.deferred_clear_count == 0);
 
+   /* A combined DEPTH|STENCIL clear after separate DEPTH and STENCIL clears
+    * must drop both prior entries instead of leaving the stale stencil entry
+    * behind it. */
+   const VkImageSubresourceRange ds_range = {
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue ds_val2 = {.depthStencil = {.depth = 0.75f, .stencil = 0x3a}};
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_DEPTH_BIT, &d_val, 1,
+                         &d_range));
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_STENCIL_BIT, &s_val, 1,
+                         &s_range));
+   assert(cmd.state.deferred_clear_count == 2);
+   assert(hk_defer_clear(&cmd, &ds_img,
+                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                         &ds_val2, 1, &ds_range));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].aspects ==
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+   assert(cmd.state.deferred_clear[0].value.depthStencil.depth == 0.75f);
+   assert(cmd.state.deferred_clear[0].value.depthStencil.stencil == 0x3a);
+
+   taken =
+      hk_take_deferred_clears(&cmd, &ds_rp, &copy, copy_col, &copy_z, &copy_s);
+   assert(taken == &copy);
+   assert(taken->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pDepthAttachment->clearValue.depthStencil.depth == 0.75f);
+   assert(taken->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pStencilAttachment->clearValue.depthStencil.stencil == 0x3a);
+   assert(cmd.state.deferred_clear_count == 0);
+
    /* 2. Single-mip clear of a mipmapped render target absorbs only on its mip. */
    struct hk_image mip_img = make_clear_test_image(
       &mem, 0x20000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
