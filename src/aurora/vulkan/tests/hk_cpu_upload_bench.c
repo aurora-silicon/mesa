@@ -2397,6 +2397,7 @@ cached_root_snapshot_elision_correctness(struct fixture *f)
          hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       CHECK(r1 != 0);
       CHECK(desc->uploaded_root_cpu_cached);
+      CHECK(!desc->uploaded_root_shadow_valid);
       CHECK(cmd->state.gfx.root_cpu_cached);
       CHECK(cmd->state.gfx.root_fragment_snapshot_cpu == NULL);
 
@@ -2442,8 +2443,9 @@ cached_root_snapshot_elision_correctness(struct fixture *f)
       CHECK(r2 == r1);
    }
 
-   /* Uncached (WC) roots must never reuse via memcmp readback and must retain
-    * the CPU shadow snapshot on HAL200/M5. */
+   /* Uncached (WC) roots reuse via the L1-cached uploaded_root_shadow without
+    * reading back WC memory, re-upload on root mutation or invalid shadow, and
+    * retain the CPU shadow snapshot on HAL200/M5. */
    reset(f);
    f->dev.dev.chip = AGX_CHIP_G16G;
    f->dev.dev.debug = 0;
@@ -2454,11 +2456,42 @@ cached_root_snapshot_elision_correctness(struct fixture *f)
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    CHECK(wc1 != 0);
    CHECK(!desc->uploaded_root_cpu_cached);
+   CHECK(desc->uploaded_root_shadow_valid);
    CHECK(!cmd->state.gfx.root_cpu_cached);
    CHECK(cmd->state.gfx.root_fragment_snapshot_cpu == cmd->state.gfx.root_cpu);
+
+   /* Corrupting the WC mapping must not defeat reuse, proving comparison uses
+    * the L1-cached shadow rather than reading back WC memory. */
+   struct hk_root_descriptor_table *wc_uploaded = desc->uploaded_root.cpu;
+   CHECK(wc_uploaded != NULL);
+   wc_uploaded->sets[0] ^= 0xff;
    const uint64_t wc2 =
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   CHECK(wc2 != 0 && wc2 != wc1);
+   wc_uploaded->sets[0] ^= 0xff;
+   CHECK(wc2 == wc1);
+   CHECK(!desc->uploaded_root_cpu_cached);
+   CHECK(desc->uploaded_root_shadow_valid);
+   CHECK(!cmd->state.gfx.root_cpu_cached);
+   CHECK(cmd->state.gfx.root_fragment_snapshot_cpu == cmd->state.gfx.root_cpu);
+
+   /* Mutating the root invalidates shadow match and uploads a fresh WC root. */
+   desc->root.sets[0] ^= 0x40;
+   const uint64_t wc3 =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(wc3 != 0 && wc3 != wc1);
+   CHECK(!desc->uploaded_root_cpu_cached);
+   CHECK(desc->uploaded_root_shadow_valid);
+   CHECK(!cmd->state.gfx.root_cpu_cached);
+   CHECK(cmd->state.gfx.root_fragment_snapshot_cpu == cmd->state.gfx.root_cpu);
+
+   /* Without a valid shadow, WC roots must not fall back to WC readback. */
+   desc->uploaded_root_shadow_valid = false;
+   const uint64_t wc4 =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(wc4 != 0 && wc4 != wc3);
+   CHECK(!desc->uploaded_root_cpu_cached);
+   CHECK(desc->uploaded_root_shadow_valid);
+   CHECK(!cmd->state.gfx.root_cpu_cached);
    CHECK(cmd->state.gfx.root_fragment_snapshot_cpu == cmd->state.gfx.root_cpu);
 
    f->dev.dev.chip = saved_chip;
