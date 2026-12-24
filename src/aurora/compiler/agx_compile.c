@@ -16879,12 +16879,20 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * the stages where the packer admits those (SR 34/36). Skipping it keeps
     * atomics correct, at one atomic per lane instead of one per subgroup.
     */
+   /* AGX3B/AGX3C hardware atomic_fadd flushes fp32 denormals to zero, while
+    * G18G (AGX3D) preserves them (measured on G18G B1 hardware) and rounds to
+    * nearest-even on all generations. Keep native atomic_fadd (which also
+    * enables nir_opt_uniform_atomics subgroup reduction) whenever hardware
+    * denorm and rounding behaviour match the shader's float-controls mode. */
    const unsigned fmode = nir->info.float_controls_execution_mode;
-   const bool native_fadd = (byte_indices || (m5 && !g18_scans)) &&
-                            !nir_is_denorm_preserve(fmode, 32) &&
-                            !nir_is_rounding_mode_rtz(fmode, 32);
+   const bool hw_ftz_fp32 = !(m5 && g18_scans);
+   const bool native_fadd =
+      (byte_indices || m5) &&
+      !(hw_ftz_fp32 ? nir_is_denorm_preserve(fmode, 32)
+                    : nir_is_denorm_flush_to_zero(fmode, 32)) &&
+      !nir_is_rounding_mode_rtz(fmode, 32);
    NIR_PASS(addr_progress, nir, agx_nir_lower_atomics_ex, native_fadd,
-            !(m5 && g18_scans));
+            hw_ftz_fp32);
 
    if (uniform_atomics) {
       bool uatom = false;
@@ -25671,7 +25679,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                                       16))
          NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
-      /* On the AGX3B and AGX3C paths (agx_chip_agx3bc_path()), defer
+      /* On the AGX3 paths (agx_chip_agx3_path()), defer
        * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O
        * lowering, pipeline output no_signed_zero marking, and inter-stage
        * varying linking) so shaders whose outputs cannot distinguish -0 from +0
@@ -25872,7 +25880,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_agx3bc_path(chip),
+      agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -25882,7 +25890,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_agx3bc_path(chip),
+      agx_chip_agx3_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -25898,7 +25906,7 @@ agx_preprocess_nir_g18g(nir_shader *nir)
 {
    /* Select G18 trig without inheriting G17P subgroup/shared-memory rules. */
    agx_preprocess_nir_internal(
-      nir, false, false, true, false, false,
+      nir, false, false, true, false, true,
       agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, false, false);
 }
 
@@ -25909,7 +25917,7 @@ agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir)
     * compute-kernel matchers see raw idiv/udiv/irem/imod/umod before
     * hk_lower_nir() runs agx_preprocess_nir_post_lower(). */
    agx_preprocess_nir_internal(
-      nir, false, false, true, false, false,
+      nir, false, false, true, false, true,
       agx_chip_agx3_shader_quad_control(AGX_CHIP_G18G), false, true, false);
 }
 
@@ -25920,7 +25928,7 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool g18g = !g17p && agx_chip_is_agx3d(chip);
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select = agx_chip_agx3bc_path(chip);
+   const bool signed_zero_select = agx_chip_agx3_path(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -34759,7 +34767,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_agx3bc_path(chip), true, false,
+      agx_chip_agx3_path(chip), true, false,
       false, false);
 }
 
@@ -34768,7 +34776,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_agx3bc_path(chip), true, false,
+      agx_chip_agx3_path(chip), true, false,
       true, false);
 }
 
