@@ -4282,7 +4282,9 @@ test_empty_pass_unstored_clear_elision(void)
             },
          };
          fill_count = fast_clear_count = 0;
+         cmd.sync.in_pass = true;
          assert(hk_optimize_empty_vdm(&cmd));
+         cmd.sync.in_pass = false;
          cmd.current_cs.gfx = NULL;
          assert(fill_count + fast_clear_count == 0);
          assert(cmd.state.deferred_clear_count == 0);
@@ -4322,7 +4324,9 @@ test_empty_pass_unstored_clear_elision(void)
          },
       };
       fill_count = fast_clear_count = 0;
+      cmd.sync.in_pass = true;
       assert(!hk_optimize_empty_vdm(&cmd));
+      cmd.sync.in_pass = false;
       cmd.current_cs.gfx = NULL;
       assert(fill_count + fast_clear_count == 0);
       assert(cmd.state.deferred_clear_count == 1);
@@ -4364,7 +4368,9 @@ test_empty_pass_unstored_clear_elision(void)
          },
       };
       fill_count = fast_clear_count = 0;
+      cmd.sync.in_pass = true;
       assert(hk_optimize_empty_vdm(&cmd));
+      cmd.sync.in_pass = false;
       cmd.current_cs.gfx = NULL;
       assert(fill_count == 1);
       assert(cmd.state.deferred_clear_count == 0);
@@ -4707,7 +4713,9 @@ test_msaa_deferred_clear_and_resolve_absorption(void)
       },
    };
    fill_count = fast_clear_count = 0;
+   cmd.sync.in_pass = true;
    assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
    cmd.current_cs.gfx = NULL;
    assert(fill_count + fast_clear_count == 0);
    assert(cmd.state.deferred_clear_count == 1);
@@ -4750,7 +4758,9 @@ test_msaa_deferred_clear_and_resolve_absorption(void)
    ms_clear->tib.nr_samples = 4;
    cmd.current_cs.gfx = ms_clear;
    cmd.sync.pass_vdm = ms_clear;
+   cmd.sync.in_pass = true;
    assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
    cmd.current_cs.gfx = NULL;
    assert(cmd.state.deferred_clear_count == 1);
 
@@ -4774,7 +4784,9 @@ test_msaa_deferred_clear_and_resolve_absorption(void)
    ms_clear->tib.nr_samples = 4;
    cmd.current_cs.gfx = ms_clear;
    cmd.sync.pass_vdm = ms_clear;
+   cmd.sync.in_pass = true;
    assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
    cmd.current_cs.gfx = NULL;
 
    ms_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -4851,7 +4863,9 @@ test_msaa_deferred_clear_and_resolve_absorption(void)
          .clear_colour = {fui(0.5f), 0, 0, 0},
       },
    };
+   cmd.sync.in_pass = true;
    assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
    cmd.current_cs.gfx = NULL;
    assert(cmd.state.deferred_clear_count == 1);
    assert(cmd.state.deferred_clear[0].vdm_cs == ms_z_clear);
@@ -4907,7 +4921,9 @@ test_msaa_deferred_clear_and_resolve_absorption(void)
    cmd.sync.pass_vdm = ms_clear;
    cmd.state.gfx.render.g17p_direct_color_resolve = true;
    cmd.state.gfx.render.color_att[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+   cmd.sync.in_pass = true;
    assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
    cmd.current_cs.gfx = NULL;
    assert(cmd.state.deferred_clear_count == 0);
 
