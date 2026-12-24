@@ -594,6 +594,77 @@ build_ray_query_vs(void)
    return b.shader;
 }
 
+/* Four varyings: the fragment shader needs the last, and one of the others,
+ * which two words of a uniform buffer choose. */
+static nir_shader *
+build_exclusive_varyings_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "exclusive varyings vs");
+   b.shader->info.internal = false;
+
+   nir_variable *attr = nir_variable_create(b.shader, nir_var_shader_in,
+                                            glsl_vec4_type(), "attr0");
+   attr->data.location = VERT_ATTRIB_GENERIC0;
+   nir_def *v = nir_load_var(&b, attr);
+
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_float_type(), "distance");
+      out->data.location = VARYING_SLOT_VAR0 + i;
+      nir_store_var(&b, out, nir_fsqrt(&b, nir_channel(&b, v, i)), 0x1);
+   }
+   emit_pos_out(&b, v);
+   return b.shader;
+}
+
+static nir_shader *
+build_exclusive_varyings_fs(bool exclusive)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "exclusive varyings fs");
+   b.shader->info.internal = false;
+
+   nir_def *in[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_float_type(), "distance");
+      var->data.location = VARYING_SLOT_VAR0 + i;
+      var->data.interpolation = INTERP_MODE_SMOOTH;
+      in[i] = nir_load_var(&b, var);
+   }
+
+   const nir_address_format fmt =
+      hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
+   const unsigned comps = nir_address_format_num_components(fmt);
+   const unsigned bits = nir_address_format_bit_size(fmt);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, comps, bits, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *mode = nir_load_deref(
+      &b,
+      nir_build_deref_cast(&b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16));
+
+   nir_def *value =
+      nir_bcsel(&b, nir_fge_imm(&b, nir_channel(&b, mode, 0), 1.0), in[0],
+                nir_bcsel(&b, nir_fge_imm(&b, nir_channel(&b, mode, 1), 1.0),
+                          in[1], in[2]));
+   if (!exclusive)
+      value =
+         nir_fmul(&b, value, nir_fmul(&b, in[0], nir_fadd(&b, in[1], in[2])));
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   /* Not a sum, which the linker would move to the vertex shader. */
+   nir_store_var(&b, out, nir_replicate(&b, nir_fmul(&b, value, in[3]), 4),
+                 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 static nir_shader *
 build_simple_fs(void)
 {
@@ -835,6 +906,35 @@ check_chip(enum agx_chip chip)
       CHECK(!hk_only_variant(pipe_fs)->info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &pipe_vs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &pipe_fs->vk, &f.dev->vk.alloc);
+
+      /* 2b. Linked to a fragment shader that needs one of three varyings, the
+       *     vertex shader reads the uniform buffer in its place to write only
+       *     that one. It says so, also after a round trip. */
+      for (unsigned exclusive = 0; exclusive < 2; ++exclusive) {
+         infos[0].nir = build_exclusive_varyings_vs();
+         infos[1].nir = build_exclusive_varyings_fs(exclusive);
+         for (unsigned i = 0; i < 2; ++i)
+            hk_device_shader_ops.preprocess_nir(&f.pdev->vk, infos[i].nir,
+                                                &vk_robustness_disabled);
+         res = hk_device_shader_ops.compile(&f.dev->vk, 2, infos, NULL,
+                                            &f.dev->vk.enabled_features,
+                                            &f.dev->vk.alloc, vk_shaders);
+         CHECK(res == VK_SUCCESS && vk_shaders[0] && vk_shaders[1]);
+         pipe_vs = container_of(vk_shaders[0], struct hk_api_shader, vk);
+         pipe_fs = container_of(vk_shaders[1], struct hk_api_shader, vk);
+
+         const struct hk_shader *hw = &pipe_vs->variants[HK_VS_VARIANT_HW];
+         CHECK(hw->info.reads_fs_buffers == exclusive);
+         CHECK(!hk_only_variant(pipe_fs)->info.reads_fs_buffers);
+         CHECK(hw->info.uvs.user_size == (exclusive ? 2 : 4));
+
+         copy = round_trip(&f, pipe_vs);
+         CHECK(copy->variants[HK_VS_VARIANT_HW].info.reads_fs_buffers ==
+               exclusive);
+         hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &pipe_vs->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &pipe_fs->vk, &f.dev->vk.alloc);
+      }
       free(ubo_layout);
    }
 

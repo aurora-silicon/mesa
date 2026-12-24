@@ -4941,7 +4941,7 @@ test_all_graphics_chains(void)
             const uint64_t vertex = hk_drm_render_prefix(
                0, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
             const bool frag_barriers = hk_drm_stage_overlap_fragment_barriers(
-               true, false, 1, r->ta_split, r->barrier[HK_SYNC_VDM],
+               true, false, false, 1, r->ta_split, r->barrier[HK_SYNC_VDM],
                r->prior[HK_SYNC_VDM], r->barrier_ta[HK_SYNC_VDM],
                r->prior_ta[HK_SYNC_VDM]);
             const bool staged_ta = hk_drm_g17p_stage_render_prefix(
@@ -12312,6 +12312,53 @@ test_ta_gfx_mem_gate(void)
         r_ubo->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
         !r_ubo->sync.resolved.ta_split);
 
+      /* UNIFORM_READ barrier for the fragment stage alone: a VS that reads its
+       * own UBO does NOT stall TA. A VS that reads a buffer in place of the
+       * fragment shader DOES, on every chip, also if the barrier is in an
+       * earlier command buffer, and also if it runs as a kernel in front of an
+       * emulated geometry stage. */
+      VkMemoryBarrier2 mb_fs_ubo = mb_ubo;
+      mb_fs_ubo.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkDependencyInfo dep_fs_ubo = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_fs_ubo,
+      };
+      struct hk_api_shader *vs_fs_ubo = test_api_shader(MESA_SHADER_VERTEX);
+      vs_fs_ubo->variants[HK_VS_VARIANT_HW].info =
+         vs_ubo->variants[HK_VS_VARIANT_HW].info;
+      vs_fs_ubo->variants[HK_VS_VARIANT_HW].info.reads_fs_buffers = true;
+
+      struct hk_api_shader *gs_pass = test_api_shader(MESA_SHADER_GEOMETRY);
+
+      const enum agx_chip fs_ubo_chips[] = {AGX_CHIP_G14G, AGX_CHIP_G17P};
+      for (unsigned i = 0; i < 16; ++i) {
+         const enum agx_chip chip = fs_ubo_chips[i & 1];
+         const bool for_fs = i & 2, two = i & 4;
+         struct hk_cmd_buffer *first = timestamp_cmd(chip, true);
+         struct hk_cs *c = add(first, true);
+         struct hk_cmd_buffer *cmd = two ? timestamp_cmd(chip, true) : first;
+         hk_sync_pipeline_barrier_info(first, &dep_fs_ubo,
+                                       hk_sync_image_class(first));
+         struct hk_cs *r = add(cmd, false);
+         cmd->state.gfx.shaders[MESA_SHADER_VERTEX] =
+            for_fs ? vs_fs_ubo : vs_ubo;
+         cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] = i & 8 ? gs_pass : NULL;
+         hk_note_pre_raster_images_ex(cmd, r, false);
+
+         struct hk_cmd_buffer *cmds[] = {first, cmd};
+         struct hk_queue *q = new_queue(true);
+         T("draw after fragment-only UNIFORM_READ barrier resolves",
+           hk_sync_resolve_submit(q, cmds, two ? 2 : 1, false, false, 0, NULL));
+         T("fragment half waits for fragment-only UNIFORM_READ barrier",
+           (two || r->sync.dep[HK_SYNC_CDM].cut == c) &&
+              r->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+         T(for_fs ? "VS that reads for the FS stalls TA on its barrier"
+                  : "VS does NOT stall TA on a fragment-only barrier",
+           r->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+              (for_fs ? 1 : DRM_ASAHI_BARRIER_NONE));
+      }
+
       /* Combined DX12 GENERIC_READ barrier: procedural fullscreen VS stays TA-split. */
       const VkMemoryBarrier2 mb_generic = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -17254,18 +17301,23 @@ main(void)
        * (e.g. COLOR_ATTACHMENT_OUTPUT swapchain acquire) may still overlap. */
       T("agx2 stage_overlap allows overlap without vertex wait",
         hk_drm_stage_overlap_fragment_barriers(
-           true, false, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
+           true, false, false, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
            DRM_ASAHI_BARRIER_NONE, 0));
       T("agx2 stage_overlap blocks first render on vertex-reaching wait",
         !hk_drm_stage_overlap_fragment_barriers(
-           true, true, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
+           true, true, false, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
            DRM_ASAHI_BARRIER_NONE, 0));
       T("agx2 stage_overlap blocks split first render on vertex-reaching wait",
         !hk_drm_stage_overlap_fragment_barriers(
-           true, true, 0, true, 0, 0, DRM_ASAHI_BARRIER_NONE, 0));
+           true, true, false, 0, true, 0, 0, DRM_ASAHI_BARRIER_NONE, 0));
       T("agx2 stage_overlap allows second render after first waited",
         hk_drm_stage_overlap_fragment_barriers(
-           true, true, 1, true, 1, 0, DRM_ASAHI_BARRIER_NONE, 0));
+           true, true, false, 1, true, 1, 0, DRM_ASAHI_BARRIER_NONE, 0));
+      T("agx2 stage_overlap blocks any render whose vertex half waits along",
+        !hk_drm_stage_overlap_fragment_barriers(
+           true, false, true, 0, true, 0, 0, DRM_ASAHI_BARRIER_NONE, 0) &&
+           !hk_drm_stage_overlap_fragment_barriers(
+              true, false, true, 1, true, 1, 0, DRM_ASAHI_BARRIER_NONE, 0));
       T("agx2 stage_overlap vertex wait stage classification",
         (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) &
          (HK_SYNC_GFX | HK_SYNC_XFER)) != 0 &&

@@ -10182,13 +10182,22 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * An image or buffer barrier's memory dependency covers only its resource,
  * but its execution dependency covers all work in its stages, so pre-raster
  * work that writes external memory (stores, atomics, transform feedback) is
- * ordered after all earlier graphics barriers (hk_sync_vertex_exec). */
+ * ordered after all earlier graphics barriers (hk_sync_vertex_exec). So is a
+ * vertex shader that reads buffers in place of the fragment shader. */
 static inline void
 hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              bool indexed)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+
+   /* On every chip, a barrier for the fragment stage alone does not hold back
+    * the vertex half. In front of an emulated geometry stage the vertex shader
+    * runs as a kernel and is not hw_vs, but it always has this variant, too. */
+   const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+   if (vs && vs->variants[HK_VS_VARIANT_HW].info.reads_fs_buffers)
+      hk_sync_vertex_exec(cmd, cs);
+
    const bool non_vs_pre_raster =
       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
       gfx->shaders[MESA_SHADER_TESS_EVAL] ||

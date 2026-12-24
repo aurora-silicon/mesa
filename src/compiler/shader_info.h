@@ -432,6 +432,12 @@ typedef struct shader_info {
 
          /** Is an edge flag input needed? */
          bool needs_edge_flag:1;
+
+         /* Asahi: the shader reads buffers that the application may have
+          * synchronized for the fragment shader only, because the linker moved
+          * a read of the fragment shader here.
+          */
+         bool reads_fs_buffers:1;
       } vs;
 
       struct {

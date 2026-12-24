@@ -128,6 +128,8 @@ hk_files = files(
   'hk_ray_tracing_pipeline.c',
   'hk_ray_tracing_pipeline.h',
   'hk_nir_ray_tracing.h',
+  'hk_nir_share_varyings.c',
+  'hk_nir_share_varyings.h',
   'hk_nir_widen_16bit_varyings.c',
   'hk_nir_widen_16bit_varyings.h',
   'hk_nir_lower_softfloat64.c',
@@ -417,6 +419,11 @@ if with_tests
 
   test('hk_root_size', executable('hk_root_size_test',
     files('tests/test-hk-root-size.c', 'hk_nir_root_size.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_share_varyings', executable('hk_share_varyings_test',
+    files('tests/test-hk-share-varyings.c', 'hk_nir_share_varyings.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 

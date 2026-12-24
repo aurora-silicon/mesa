@@ -8022,11 +8022,15 @@ check_ts_aliases:
    }
 
    bool wait_blocks_vtx = own_wait >= 0 || heap_slots_wait;
+   bool wait_blocks_fs = false;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
       const bool stages_block_vtx =
          !wait_stages ||
          (hk_sync_kinds_dst(wait_stages) & (HK_SYNC_GFX | HK_SYNC_XFER)) != 0;
+      const bool stages_block_fs =
+         !stages_block_vtx &&
+         (wait_stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 
       /* The kernel rejects the submission if we try to wait on the same
        * timeline semaphore at multiple points: only the largest value of
@@ -8051,6 +8055,8 @@ check_ts_aliases:
          if (skip) {
             if (stages_block_vtx && !gpu_waits)
                wait_blocks_vtx = true;
+            if (stages_block_fs && !gpu_waits)
+               wait_blocks_fs = true;
             continue;
          }
       }
@@ -8065,6 +8071,8 @@ check_ts_aliases:
 
       if (stages_block_vtx)
          wait_blocks_vtx = true;
+      if (stages_block_fs)
+         wait_blocks_fs = true;
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
@@ -8999,9 +9007,12 @@ check_ts_aliases:
              * kernel may order only the fragment half after the render
              * prefix. Keep the render barrier on the vertex half for the
              * submission's first render whenever an uncompleted input wait
-             * reaches vertex or transfer stages. */
+             * reaches vertex or transfer stages, and on that of a render
+             * whose vertex shader reads for the fragment shader if one
+             * reaches the fragment shader. */
             if (hk_drm_stage_overlap_fragment_barriers(
-                   queue->sync.stage_overlap, wait_blocks_vtx, nr_vdm,
+                   queue->sync.stage_overlap, wait_blocks_vtx,
+                   wait_blocks_fs && cs->sync.vtx_exec, nr_vdm,
                    sync->ta_split, sync->barrier[HK_SYNC_VDM],
                    sync->prior[HK_SYNC_VDM], sync->barrier_ta[HK_SYNC_VDM],
                    sync->prior_ta[HK_SYNC_VDM]))

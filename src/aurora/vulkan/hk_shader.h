@@ -347,6 +347,13 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_ubo;
 
+   /* A hardware vertex shader that reads buffers in place of the fragment
+    * shader it is linked to (hk_nir_share_exclusive_varyings()). The
+    * application may have ordered them before the fragment stage only, so the
+    * vertex half of a render waits like the fragment half
+    * (hk_sync_vertex_exec()). */
+   bool reads_fs_buffers;
+
    /* The shader samples, loads, stores or queries texel contents of an image
     * (any non-buffer texture instruction or image access, bindless included).
     * On G17P a render whose pre-rasterization shaders read no image does not

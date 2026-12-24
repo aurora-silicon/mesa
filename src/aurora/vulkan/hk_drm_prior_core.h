@@ -333,15 +333,21 @@ hk_drm_sibling_prefix(uint64_t prior[2], const uint16_t barrier[2],
  * render barrier: when any kept input wait can reach vertex or transfer
  * stages, the submission's first render (vdm_before == 0) must keep its
  * render barrier on the vertex half so it waits for the preceding
- * submission's fragment work. */
+ * submission's fragment work.
+ * If the wait only reaches the fragment shader, that is true of each render
+ * whose vertex half waits for what its fragment half waits for
+ * (wait_blocks_exec, see hk_sync_vertex_exec()). Earlier renders of the
+ * submission do not wait for it. */
 static inline bool
 hk_drm_stage_overlap_fragment_barriers(bool stage_overlap, bool wait_blocks_vtx,
+                                       bool wait_blocks_exec,
                                        uint32_t vdm_before, bool ta_split,
                                        uint16_t vdm_barrier, uint64_t vdm_prior,
                                        uint16_t ta_vdm_barrier,
                                        uint64_t ta_vdm_prior)
 {
-   if (!stage_overlap || (wait_blocks_vtx && vdm_before == 0))
+   if (!stage_overlap || (wait_blocks_vtx && vdm_before == 0) ||
+       wait_blocks_exec)
       return false;
    return ta_split
              ? ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE && ta_vdm_prior == 0

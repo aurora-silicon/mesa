@@ -47,6 +47,7 @@
 #include "hk_nir_widen_16bit_varyings.h"
 #include "hk_nir_lower_softfloat64.h"
 #include "hk_nir_lower_robust_image.h"
+#include "hk_nir_share_varyings.h"
 #include "hk_nir_shared_zero_init.h"
 #include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_nir_lower_sampler_minmax.h"
@@ -19836,6 +19837,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.writes_external_memory = writes_external_memory;
    shader->info.reads_external_memory = true;
    shader->info.reads_ubo = true;
+   shader->info.reads_fs_buffers =
+      nir->info.stage == MESA_SHADER_VERTEX && nir->info.vs.reads_fs_buffers;
    shader->info.reads_images = reads_images;
    shader->info.reads_texel_buffers = reads_texel_buffers;
    shader->info.writes_images = writes_images;
@@ -29754,6 +29757,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
                             UINT32_MAX, nir_opts, NULL, NULL);
       nir_shader *last = active_shaders[active_count - 1];
+
+      /* What is left are the varyings that some draw needs. If no draw needs
+       * them all, share them and link again to close the gaps. A second
+       * fragment shader (fs_for_sw) only exists after a mesh shader. */
+      if (active_count > 1 &&
+          hk_nir_share_exclusive_varyings(active_shaders[active_count - 2],
+                                          last, agx_has_soft_fault(&dev->dev)))
+         nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
+                               UINT32_MAX, nir_opts, NULL, NULL);
+
       if (last->info.stage == MESA_SHADER_FRAGMENT) {
          NIR_PASS(_, last, agx_nir_separate_cull_distances);
          if (active_count > 1)
