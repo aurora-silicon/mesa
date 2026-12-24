@@ -5753,6 +5753,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
           (size_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size))
       goto out;
 
+   /* Complete pending residency/VA paging before claiming output syncobj
+    * epochs or advancing ctx->fence_next, so a residency failure cannot
+    * strand ctx->fence_next ahead of any queued SignalSynchronizationObject. */
+   if (d3dkmt_sync_residency_for_submit(ws, ctx->hContext) != 0)
+      goto out;
+
    /* Resolve every syncobj handle before the first D3DKMT call. */
    uint32_t n_wait = 0;
    uint32_t n_sig = 0;
@@ -5835,12 +5841,11 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                                    map + sizeof(dma), submit->cmdbuf_size,
                                    0, 0, true, NULL, NULL);
       if (agx_bo_sync_for_device(staging, staging_offset + sizeof(dma),
-                                 submit->cmdbuf_size))
+                                 submit->cmdbuf_size)) {
+         agx_d3dkmt_mark_device_lost(ws, ctx);
          goto out;
+      }
    }
-
-   if (d3dkmt_sync_residency_for_submit(ws, ctx->hContext) != 0)
-      goto out;
 
    if (n_wait > 0) {
       struct agx_kmt_waitsyncfromgpu wait = {
