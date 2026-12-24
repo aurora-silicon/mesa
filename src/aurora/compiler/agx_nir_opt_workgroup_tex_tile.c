@@ -160,14 +160,15 @@ scalar_is_wg_uniform(nir_def *def, unsigned comp, struct wg_ctx *ctx)
       case nir_intrinsic_load_subgroup_size:
       case nir_intrinsic_load_num_subgroups:
       case nir_intrinsic_load_preamble:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 0);
+         ok = true;
+         break;
+
       case nir_intrinsic_load_vbo_base_agx:
       case nir_intrinsic_load_push_constant:
       case nir_intrinsic_load_uniform:
       case nir_intrinsic_bindless_image_agx:
       case nir_intrinsic_load_texture_handle_agx:
-         ok = true;
-         break;
-
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_ubo:
       case nir_intrinsic_load_global_constant:
@@ -1311,15 +1312,23 @@ instr_is_pure_hoistable(nir_instr *instr)
       case nir_intrinsic_load_subgroup_size:
       case nir_intrinsic_load_num_subgroups:
       case nir_intrinsic_load_preamble:
-      case nir_intrinsic_load_vbo_base_agx:
-      case nir_intrinsic_load_push_constant:
-      case nir_intrinsic_load_uniform:
       case nir_intrinsic_load_global_invocation_id:
       case nir_intrinsic_load_local_invocation_id:
       case nir_intrinsic_load_local_invocation_index:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 0);
+         return true;
+
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_uniform:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 1);
+         return nir_src_is_const(intr->src[0]) ||
+                (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) != 0;
+
       case nir_intrinsic_bindless_image_agx:
       case nir_intrinsic_load_texture_handle_agx:
-         return true;
+      case nir_intrinsic_load_vbo_base_agx:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 1);
+         return nir_src_is_const(intr->src[0]);
 
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_ubo:
@@ -1887,6 +1896,9 @@ emit_static_batch(struct tile_state *st, nir_block *consumer_block,
    /* Hoist any uniform origin / clamp / descriptor defs from consumer_block to
     * `fill_cursor` so they strictly dominate the cooperative fill. */
    const bool hoisting_out_of_if = (guard_cond != NULL);
+   assert(hoisting_out_of_if ||
+          (fill_cursor.option == nir_cursor_before_instr &&
+           fill_cursor.instr->block == consumer_block));
    unsigned after_idx = 0;
    if (!hoisting_out_of_if && fill_cursor.option == nir_cursor_before_instr)
       after_idx = fill_cursor.instr->index;
@@ -2467,8 +2479,10 @@ process_txf_list(struct tile_state *st, struct wg_ctx *wg_ctx,
       }
 
       /* For top-level segments, emit the fill right before the earliest tap in
-       * the batch so all uniform origin terms dominate it. */
+       * the batch (never nir_before_block, which could precede an in-block
+       * store/fence/barrier) so all uniform origin terms dominate it. */
       nir_cursor cur = fill_cursor;
+      nir_block *batch_block = consumer_block;
       if (!guard_cond) {
          nir_tex_instr *earliest = batch[0]->taps[0].info.tex;
          for (unsigned bi = 0; bi < batch_cnt; bi++) {
@@ -2482,9 +2496,10 @@ process_txf_list(struct tile_state *st, struct wg_ctx *wg_ctx,
             }
          }
          cur = nir_before_instr(&earliest->instr);
+         batch_block = earliest->instr.block;
       }
 
-      if (emit_static_batch(st, consumer_block, cur, guard_cond, guard_uniform,
+      if (emit_static_batch(st, batch_block, cur, guard_cond, guard_uniform,
                             batch, batch_cnt, total_bytes, n_defs)) {
          buckets[k].consumed = true;
          for (unsigned bi = 1; bi < batch_cnt; bi++) {
@@ -2505,7 +2520,9 @@ process_txf_list(struct tile_state *st, struct wg_ctx *wg_ctx,
       for (unsigned k = 0; k < num_buckets; k++) {
          if (buckets[k].consumed || buckets[k].count < MIN_DYNAMIC_TAPS)
             continue;
-         if (try_dynamic_group(st, consumer_block, fill_cursor, guard_cond,
+         nir_block *dyn_block =
+            guard_cond ? consumer_block : buckets[k].taps[0].tex->instr.block;
+         if (try_dynamic_group(st, dyn_block, fill_cursor, guard_cond,
                                guard_uniform, buckets[k].taps, buckets[k].count,
                                n_defs)) {
             any_progress = true;
@@ -2583,6 +2600,14 @@ shader_has_candidate_2d_txf(nir_function_impl *impl)
    return false;
 }
 
+static nir_cursor
+top_txfs_fill_cursor(const struct util_dynarray *top_txfs)
+{
+   const struct txf_info *first =
+      util_dynarray_element(top_txfs, struct txf_info, 0);
+   return nir_before_instr(&first->tex->instr);
+}
+
 static bool
 run_one_pass(struct tile_state *st, nir_function_impl *impl)
 {
@@ -2635,7 +2660,7 @@ run_one_pass(struct tile_state *st, nir_function_impl *impl)
                if (cnt >= MIN_STATIC_TAPS) {
                   pass_progress = process_txf_list(
                      st, &wg_ctx, top_first_block,
-                     nir_before_block(top_first_block), NULL, true,
+                     top_txfs_fill_cursor(&top_txfs), NULL, true,
                      (struct txf_info *)top_txfs.data, cnt, n_defs);
                   if (pass_progress)
                      break;
@@ -2697,7 +2722,7 @@ run_one_pass(struct tile_state *st, nir_function_impl *impl)
             if (top_cnt >= MIN_STATIC_TAPS) {
                pass_progress = process_txf_list(
                   st, &wg_ctx, top_first_block,
-                  nir_before_block(top_first_block), NULL, true,
+                  top_txfs_fill_cursor(&top_txfs), NULL, true,
                   (struct txf_info *)top_txfs.data, top_cnt, n_defs);
             }
             util_dynarray_clear(&top_txfs);
@@ -2718,7 +2743,7 @@ run_one_pass(struct tile_state *st, nir_function_impl *impl)
             if (top_cnt >= MIN_STATIC_TAPS) {
                pass_progress = process_txf_list(
                   st, &wg_ctx, top_first_block,
-                  nir_before_block(top_first_block), NULL, true,
+                  top_txfs_fill_cursor(&top_txfs), NULL, true,
                   (struct txf_info *)top_txfs.data, top_cnt, n_defs);
             }
             util_dynarray_clear(&top_txfs);
@@ -2735,7 +2760,7 @@ run_one_pass(struct tile_state *st, nir_function_impl *impl)
             util_dynarray_num_elements(&top_txfs, struct txf_info);
          if (top_cnt >= MIN_STATIC_TAPS) {
             pass_progress = process_txf_list(
-               st, &wg_ctx, top_first_block, nir_before_block(top_first_block),
+               st, &wg_ctx, top_first_block, top_txfs_fill_cursor(&top_txfs),
                NULL, true, (struct txf_info *)top_txfs.data, top_cnt, n_defs);
          }
          util_dynarray_clear(&top_txfs);
@@ -2750,7 +2775,7 @@ run_one_pass(struct tile_state *st, nir_function_impl *impl)
          util_dynarray_num_elements(&top_txfs, struct txf_info);
       if (top_cnt >= MIN_STATIC_TAPS && top_first_block) {
          pass_progress = process_txf_list(
-            st, &wg_ctx, top_first_block, nir_before_block(top_first_block),
+            st, &wg_ctx, top_first_block, top_txfs_fill_cursor(&top_txfs),
             NULL, true, (struct txf_info *)top_txfs.data, top_cnt, n_defs);
       }
    }
