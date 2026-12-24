@@ -122,18 +122,6 @@ struct hk_physical_device {
    bool scaled_sampling;
    bool scaled_storage;
 
-   /* Bitmask classifying samplers that require software custom-border
-    * emulation inside a descriptor set, layout, or descriptor buffer:
-    * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,
-    *   unfolded custom border, scaled int border, or combined RGBA4 view +
-    *   deferred FLOAT_OPAQUE_BLACK).
-    * - HK_BORDER_SAMPLER_DEFERRED_RGBA4: standalone deferred FLOAT_OPAQUE_BLACK
-    *   sampler (or descriptor-buffer layout with one); requires emulation only
-    *   when has_rgba4_image is also nonzero. */
-#define HK_BORDER_SAMPLER_CUSTOM         (1u << 0)
-#define HK_BORDER_SAMPLER_DEFERRED_RGBA4 (1u << 1)
-#define HK_BORDER_SAMPLER_ALL            (HK_BORDER_SAMPLER_CUSTOM | HK_BORDER_SAMPLER_DEFERRED_RGBA4)
-
    /* Set once a device of this GPU creates a sampler whose border colour
     * shaders must emulate (hk_CreateSampler), or an RGBA4 image view pairs
     * with a deferred FLOAT_OPAQUE_BLACK sampler. Acts as a fast-path guard:
