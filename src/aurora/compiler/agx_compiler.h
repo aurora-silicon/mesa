@@ -931,6 +931,10 @@ typedef struct {
     * targeted occupancy tier because the block has texture reads and no buffer
     * loads. */
    bool skipped_texture_cliff;
+
+   /* Allocate values that merge with a default from an else arm to registers
+    * that are free at the if, so that the default can move there. */
+   bool prefer_else_defaults;
    enum agx_m5_sample_sched_mode {
       AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
@@ -1861,6 +1865,8 @@ bool agx_fs_occ_trial_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand,
                              bool require_no_extra_loads);
 unsigned agx_occupancy_lift_max_steps(bool agx3b_main);
+bool agx_else_defaults_better(const struct agx_shader_info *base,
+                              const struct agx_shader_info *cand);
 unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                             bool base_spilling,
                                             const struct agx_shader_info *base,
@@ -1923,7 +1929,11 @@ unsigned agx3_tile_store_bank(agx_context *ctx);
 
 void agx_lower_64bit_postra(agx_context *ctx);
 bool agx_lower_agx3_widening_int(agx_context *ctx);
+void agx_postra_liveness(agx_context *ctx);
+agx_instr *agx_else_default_if(agx_block *arm);
+bool agx_opt_hoist_else_copies(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
+bool agx_is_empty_else(agx_block *blk);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_compute_register_cache(agx_context *ctx);

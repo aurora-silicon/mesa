@@ -143,6 +143,10 @@ struct ra_ctx {
    BITSET_WORD *early_scalar_export;
    struct phi_web_node *phi_web;
 
+   /* For the root of a phi web with a copy in an otherwise empty else arm, the
+    * block of the if. NULL if there is no such web. */
+   agx_block *const *else_default_head;
+
    /* Optional loop-header phi target for back-edge sources and RMW chains. */
    agx_instr *const *rmw_phi;
 
@@ -2802,6 +2806,49 @@ pick_split_phi_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    return nr > 0;
 }
 
+/*
+ * agx_opt_hoist_else_copies() can move the copy of an else arm in front of the
+ * if when nothing else is in its register there. The copy goes where the then
+ * side puts the value it merges with, so prefer a register that is free at the
+ * if, without reaching for the next occupancy step.
+ */
+static bool
+pick_else_default(struct ra_ctx *rctx, agx_instr *I, unsigned d, unsigned web,
+                  unsigned count, unsigned align, unsigned *out)
+{
+   const enum ra_class cls = ra_class_for_index(I->dest[d]);
+   agx_block *head =
+      rctx->else_default_head ? rctx->else_default_head[web] : NULL;
+
+   if (!head || cls != RA_GPR || !head->reg_to_ssa_out[RA_GPR])
+      return false;
+
+   const unsigned minimum = dest_minimum(rctx, I, d);
+   const unsigned limit = dest_limit(rctx, I, d);
+   unsigned first;
+   if (!find_regs_simple(rctx, cls, count, align, minimum, limit, &first))
+      return false;
+
+   BITSET_DECLARE(used, AGX_NUM_MODELED_REGS);
+   memcpy(used, rctx->used_regs[cls], sizeof(used));
+
+   for (unsigned i = 0; i < head->nr_live_out_regs; ++i) {
+      const struct agx_live_out_reg *live = &head->live_out_regs[i];
+      if (live->cls == RA_GPR)
+         BITSET_SET_COUNT(used, live->reg, rctx->ncomps[live->ssa]);
+   }
+
+   const agx_instr *branch = agx_last_instr(head);
+   agx_foreach_reg_src(branch, s) {
+      BITSET_SET_COUNT(used, branch->src[s].value,
+                       agx_index_size_16(branch->src[s]));
+   }
+
+   const unsigned top = MAX2(*rctx->count[cls], first + count);
+   return agx_ra_find_regs_simple(used, count, align, minimum,
+                                  MIN2(limit, agx_round_registers(top)), out);
+}
+
 static unsigned
 pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 {
@@ -2973,6 +3020,10 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
    unsigned split_reg;
    if (pick_split_phi_affinity(rctx, I, d, count, align, &split_reg))
       return split_reg;
+
+   unsigned default_reg;
+   if (pick_else_default(rctx, I, d, phi_idx, count, align, &default_reg))
+      return default_reg;
 
    unsigned collect_reg;
    if (pick_collect_affinity(rctx, I, d, count, align, &collect_reg))
@@ -5353,6 +5404,7 @@ agx_ra(agx_context *ctx)
    const size_t ra_slab_bytes =
       ALIGN_POT((size_t)alloc * sizeof(struct phi_web_node), 8) +
       ALIGN_POT((size_t)alloc * sizeof(agx_instr *), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(agx_block *), 8) +
       ALIGN_POT((size_t)alloc * sizeof(enum ra_class), 8) +
       ALIGN_POT((size_t)alloc * sizeof(enum agx_size), 8) +
       ALIGN_POT((size_t)alloc * sizeof(unsigned), 8) +
@@ -5376,6 +5428,7 @@ agx_ra(agx_context *ctx)
    })
    struct phi_web_node *phi_web = RA_SLAB_TAKE(struct phi_web_node, alloc);
    agx_instr **src_to_collect_phi = RA_SLAB_TAKE(agx_instr *, alloc);
+   agx_block **else_default_head = RA_SLAB_TAKE(agx_block *, alloc);
    enum ra_class *classes = RA_SLAB_TAKE(enum ra_class, alloc);
    enum agx_size *sizes = RA_SLAB_TAKE(enum agx_size, alloc);
    unsigned *split_source = RA_SLAB_TAKE(unsigned, alloc);
@@ -5444,6 +5497,26 @@ agx_ra(agx_context *ctx)
       }
       if (phi_edge_owner != stack_phi_edge_owner)
          free(phi_edge_owner);
+   }
+
+   bool any_else_default = false;
+   agx_foreach_block(ctx, block) {
+      if (!ctx->prefer_else_defaults || !agx_else_default_if(block) ||
+          !agx_is_empty_else(block))
+         continue;
+
+      agx_block *join = block->successors[0];
+      const unsigned edge = agx_predecessor_index(join, block);
+
+      agx_foreach_phi_in_block(join, phi) {
+         if (phi->src[edge].type != AGX_INDEX_IMMEDIATE &&
+             phi->src[edge].type != AGX_INDEX_UNIFORM)
+            continue;
+
+         else_default_head[phi_web_find(phi_web, phi->dest[0].value)] =
+            *util_dynarray_element(&block->predecessors, agx_block *, 0);
+         any_else_default = true;
+      }
    }
 
    /* Record single-use read-modify-write ALU accumulator chains inside loops
@@ -6272,6 +6345,7 @@ agx_ra(agx_context *ctx)
          .src_to_collect_phi = src_to_collect_phi,
          .early_scalar_export = early_scalar_export,
          .phi_web = phi_web,
+         .else_default_head = any_else_default ? else_default_head : NULL,
          .rmw_phi = rmw_phi,
          .loop_phi_targets = has_enclosing_phis ? enclosing_phi_targets : NULL,
          .loop_header_phi_out =

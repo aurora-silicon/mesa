@@ -22550,6 +22550,10 @@ struct agx_pre_ilp_snapshot {
 
 struct agx_pack_gate {
    bool ray_trial;
+
+   /* Sets agx_context::prefer_else_defaults. */
+   bool prefer_else_defaults;
+
    unsigned cur_gprs;
    unsigned cur_threads;
    unsigned cur_spills;
@@ -23705,6 +23709,8 @@ after_schedule:
        agx_shader_profile(nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
+   ctx->prefer_else_defaults = pack_gate && pack_gate->prefer_else_defaults;
+
    /* Record provenance before RA can create stack instructions. */
    const bool imports_only_before_ra = agx3_cprog_spill_provenance(ctx);
    agx_ra(ctx);
@@ -23978,6 +23984,12 @@ after_schedule:
         ctx->stage == MESA_SHADER_TESS_EVAL) &&
        !impl->function->is_preamble && !ctx->key->secondary)
       agx_set_st_vary_final(ctx);
+
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT))) {
+      const bool copies_left = agx_opt_hoist_else_copies(ctx);
+      if (!impl->function->is_preamble)
+         out->else_copies_left = copies_left;
+   }
 
    /* AGX3 has no scoreboard `wait`; dependency fences ride on the terminal
     * `end`, and every real kernel ends with mask 0. Wait insertion is
@@ -29266,6 +29278,27 @@ agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
           trial->nonloop_mem_overlaps >= current->nonloop_mem_overlaps;
 }
 
+/* The else default preference only changes registers, so require it to save
+ * instructions at no other cost. */
+bool
+agx_else_defaults_better(const struct agx_shader_info *base,
+                         const struct agx_shader_info *cand)
+{
+   return cand->nr_gprs &&
+          agx_occupancy_for_register_count(cand->nr_gprs).max_threads >=
+             agx_occupancy_for_register_count(base->nr_gprs).max_threads &&
+          cand->stats.instrs < base->stats.instrs &&
+          cand->stats.native <= base->stats.native &&
+          agx_spill_ops(&cand->stats) <= agx_spill_ops(&base->stats) &&
+          agx_effective_scratch_B(cand) <= agx_effective_scratch_B(base) &&
+          cand->stats.carriers <= base->stats.carriers &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads;
+}
+
 unsigned
 agx_occupancy_lift_max_steps(bool agx3b_main)
 {
@@ -32167,6 +32200,55 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                *did_select_shifted_half = shifted;
             break;
          }
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      }
+   }
+
+   /* An else that only writes defaults goes away if its registers are free at
+    * the if. Allocate the selected program again with a preference for such
+    * registers. Unlike the trials above, this never trades one cost for
+    * another. */
+   if (out->else_copies_left && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      struct util_dynarray trial = {0};
+      bool ok = true;
+      if (prefix) {
+         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+         ok = data != NULL;
+         if (ok)
+            memcpy(data, binary->data, prefix);
+      }
+      char refusal[AGX_REFUSAL_SIZE];
+      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      struct agx_pack_gate gate = {
+         .prefer_else_defaults = true,
+         .max_gprs = agx_round_registers(out->nr_gprs),
+         .require_no_more_spills = true,
+         .cur_spills = out->stats.spills,
+         .cur_fills = out->stats.fills,
+         .cur_scratch = agx_effective_scratch_B(out),
+      };
+      ok = ok && agx_compile_function_nir_ex(
+         nir, impl, &trial_key, &trial, &info, &offset, 0,
+         selected_sampled_cap, selected_budget, opt_select_shifted_half,
+         &shifted, selected_remat_cap, selected_split_remat,
+         selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0, 0,
+         NULL, NULL, &snap, &gate);
+      if (ok && agx_else_defaults_better(out, &info)) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+      } else {
          util_dynarray_fini(&trial);
          char *buf = agx_refusal_buffer(false);
          if (buf)

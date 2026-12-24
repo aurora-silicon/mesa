@@ -682,8 +682,8 @@ postra_block_gen_kill(agx_block *block, BITSET_WORD *gen, BITSET_WORD *kill)
  * list to compute live_in from live_out for each block on the work list,
  * adding the predecessors of the block to the work list if we made progress.
  */
-static void
-postra_liveness(agx_context *ctx)
+void
+agx_postra_liveness(agx_context *ctx)
 {
    if (ctx->num_blocks == 1) {
       agx_block *blk = agx_start_block(ctx);
@@ -1458,7 +1458,7 @@ agx3b_try_fold(agx_context *ctx, const struct shift_fold_candidate *cand,
    }
 
    agx_undo_shift_fold(&edit);
-   postra_liveness(ctx);
+   agx_postra_liveness(ctx);
    return false;
 }
 
@@ -1485,7 +1485,7 @@ agx_opt_select_shifted_half(agx_context *ctx)
    if (!any)
       return false;
 
-   postra_liveness(ctx);
+   agx_postra_liveness(ctx);
    const bool agx3b =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
 
@@ -1567,7 +1567,7 @@ agx_opt_select_shifted_half(agx_context *ctx)
    for (unsigned i = n_edits; i > 0; --i)
       agx_undo_shift_fold(&edit_arr[i - 1]);
    util_dynarray_fini(&edits);
-   postra_liveness(ctx);
+   agx_postra_liveness(ctx);
 
    unsigned trials = 0;
    bool any_folded = false;
@@ -1644,7 +1644,7 @@ agx_compute_register_cache(agx_context *ctx)
    const bool keep_scratch = have_phys && ctx->any_quad_divergent_shuffle;
 
    /* Analyze the shader globally */
-   postra_liveness(ctx);
+   agx_postra_liveness(ctx);
 
    agx_foreach_block(ctx, block) {
       /* Blocks outside divergent control flow keep logical liveness. */

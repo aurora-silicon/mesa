@@ -72,8 +72,8 @@ state_for_instr(const agx_instr *I)
    }
 }
 
-static bool
-match_block(agx_block *blk)
+bool
+agx_is_empty_else(agx_block *blk)
 {
    enum block_state state = STATE_ELSE;
 
@@ -94,7 +94,7 @@ agx_opt_empty_else(agx_context *ctx)
       return;
 
    agx_foreach_block(ctx, blk) {
-      if (match_block(blk)) {
+      if (agx_is_empty_else(blk)) {
          agx_instr *else_instr = agx_first_instr(blk);
          assert(state_for_instr(else_instr) == STATE_ELSE && "block matched");
 
