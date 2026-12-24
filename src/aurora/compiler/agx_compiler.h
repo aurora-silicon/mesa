@@ -79,6 +79,7 @@ extern "C" {
  * in which a loop can be most of the work, may add none.
  */
 #define AGX_M5_RT_STRAIGHT_SPILL_BUDGET    128u
+#define AGX_M5_RT_STRAIGHT_SPILL_BUDGETS   {128u, 136u, 144u, 160u}
 #define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
 #define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
 #define AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT 4096u
@@ -101,6 +102,11 @@ bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
 unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
 bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
+bool agx_rt_straight_spill_needed_for_budget(
+   const struct agx_shader_info *current, unsigned budget);
+bool agx_rt_straight_spill_worthwhile_for_budget(
+   const struct agx_shader_info *current, const struct agx_shader_info *trial,
+   unsigned budget);
 bool agx_rt_straight_spill_needed(const struct agx_shader_info *current);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                       const struct agx_shader_info *trial);
@@ -680,10 +686,22 @@ agx_is_texture_publication(const agx_instr *I)
 }
 
 static inline bool
-agx_is_zero_layer_array_publication(const agx_instr *I)
+agx_is_array_publication(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
           I->dim == AGX_DIM_2D_ARRAY;
+}
+
+static inline bool
+agx_is_zero_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 3;
+}
+
+static inline bool
+agx_is_reg_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
 static inline uint32_t
@@ -1775,6 +1793,8 @@ bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
                                        bool skipped_texture_cliff);
 bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3b_compute_occ_preserves_sample_overlap(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
