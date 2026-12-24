@@ -88,6 +88,46 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Traces with several ray generation groups. drm/asahi reads the compute
+  # streams of M4 at submit and refuses a Stream Link with return, so there the
+  # launches are in the stream; the A18 Pro stream may call the chosen one.
+  foreach chip : [
+    ['g16g', 'inline', ['ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+                        'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1']],
+    ['g17p', 'calls', []],
+  ]
+    test(
+      'hk-' + chip[0] + '-rt-multi-raygen',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_rt_multi_raygen_device_test, chip[1],
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip[0],
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + chip[2],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # The flush before a query's availability and an event, which the host polls
+  # while the submission runs, has memory scope where the chip has it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-query-publish',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_query_publish_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
   # is refused. All tested chips carry the trimmed root prefix.

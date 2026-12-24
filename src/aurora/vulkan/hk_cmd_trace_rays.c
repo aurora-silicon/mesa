@@ -191,9 +191,10 @@ hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
 }
 
 static inline bool
-hk_trace_rays_single_kick_supported(enum agx_chip chip)
+hk_trace_rays_single_kick_supported(const struct agx_device *dev)
 {
-   if (!agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK))
+   const enum agx_chip chip = dev->chip;
+   if (!agx_dev_cdm_returning_link(dev))
       return false;
    if (agx_chip_g17_m5(chip))
       return true;
@@ -202,7 +203,9 @@ hk_trace_rays_single_kick_supported(enum agx_chip chip)
 }
 
 /*
- * Single-kick form of the per-raygen selection, used on M5 and HAL200/G16G.
+ * Single-kick form of the per-raygen selection, used on M5 and HAL200/G16G,
+ * where the kernel runs a returning Stream Link (agx_dev_cdm_returning_link():
+ * on G16G only drm/aurora does).
  * It is shaped like Metal's indirect command buffers: the host encodes each
  * kernel's direct launch as a template, one select invocation writes the chosen
  * launch into a slot, and the control stream reaches the slot through a
@@ -332,9 +335,10 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
  * `record_dims_addr` is where they must be copied to, or zero when the record
  * already contains them.
  *
- * On M5 and HAL200/G16G this is done in a single kick
- * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
- * chips and for a pipeline whose kernels could not be templated.
+ * Where hk_trace_rays_single_kick_supported() allows it, this is done in a
+ * single kick (hk_trace_rays_single_kick()); the indirect dispatches remain for
+ * the other devices, among them G16G on drm/asahi, and for a pipeline whose
+ * kernels could not be templated.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
@@ -354,8 +358,7 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!handles_addr)
       return;
 
-   if (hk_trace_rays_single_kick_supported(
-          hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (hk_trace_rays_single_kick_supported(&hk_cmd_buffer_device(cmd)->dev) &&
        hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
                                  dims_addr, handles_addr))
       return;

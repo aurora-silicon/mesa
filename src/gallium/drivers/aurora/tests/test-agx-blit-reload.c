@@ -25,8 +25,12 @@
    } while (0)
 
 static pipe_draw_func draw;
-static enum { NORMAL, STENCIL_LOAD, PRIOR_DRAW, PRIOR_CLEAR } setup;
+static enum { NORMAL, STENCIL_LOAD, PRIOR_DRAW, PRIOR_CLEAR, ZS_SELF_BLIT } setup;
 static unsigned draw_count;
+static struct agx_batch *last_draw_batch;
+static unsigned last_draw_clear;
+static unsigned last_draw_load;
+static unsigned last_draw_count_in_batch;
 
 static void
 observe_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
@@ -43,8 +47,17 @@ observe_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    struct agx_batch *batch = agx_context(pipe)->batch;
    CHECK(batch && !batch->native_rejected && !batch->draws_refused);
-   if (batch->key.zsbuf.texture)
-      CHECK(batch->load == PIPE_CLEAR_DEPTH);
+   last_draw_batch = batch;
+   last_draw_clear = batch->clear;
+   last_draw_load = batch->load;
+   last_draw_count_in_batch = batch->draws;
+   if (batch->key.zsbuf.texture) {
+      if (setup == ZS_SELF_BLIT)
+         CHECK(batch->load == PIPE_CLEAR_DEPTH ||
+               batch->load == PIPE_CLEAR_DEPTHSTENCIL);
+      else
+         CHECK(batch->load == PIPE_CLEAR_DEPTH);
+   }
 
    /* Depth-only Z24S8 normally doesn't access the separate S8 plane at all.
     * Also exercise the case where a stencil load is already requested.
@@ -207,6 +220,158 @@ check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
    pipe_resource_reference(&dst, NULL);
 }
 
+static void
+check_self_blit(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_screen *screen = pipe->screen;
+   const struct pipe_resource color_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_R8G8B8X8_UNORM,
+      .last_level = 0,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   const struct pipe_resource depth_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .last_level = 0,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL,
+   };
+
+   struct pipe_resource *src = screen->resource_create(screen, &color_templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &color_templ);
+   CHECK(src && dst);
+   agx_resource_set_valid(agx_resource(src), 0);
+   agx_resource_set_valid(agx_resource(dst), 0);
+
+   struct pipe_framebuffer_state fb = {
+      .width = 128,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {
+         .texture = dst,
+         .format = dst->format,
+         .level = 0,
+         .first_layer = 0,
+         .last_layer = 0,
+      },
+   };
+   const union pipe_color_union clear_color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+   const struct pipe_blit_info left_half = {
+      .src = {.resource = src,
+              .format = src->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = dst,
+              .format = dst->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_RGB,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   const struct pipe_blit_info right_half = {
+      .src = {.resource = src,
+              .format = src->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = dst,
+              .format = dst->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_RGB,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   /* A self-blit (src == dst) must flush the prior writer so the
+    * sampler sees the cleared pixels, and flush its own batch immediately after
+    * so a later draw or disjoint blit cannot join the same render pass and
+    * overwrite source tiles before the destination tiles sample them.
+    */
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
+   struct agx_batch *b0 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b0 && agx_batch_is_active(b0) && b0->clear == PIPE_CLEAR_COLOR0);
+
+   struct pipe_blit_info self_blit = right_half;
+   self_blit.src.resource = dst;
+   self_blit.src.box = left_half.src.box;
+   last_draw_batch = NULL;
+   pipe->blit(pipe, &self_blit);
+   CHECK(last_draw_batch && last_draw_clear == 0 &&
+         last_draw_load == PIPE_CLEAR_COLOR0 && last_draw_count_in_batch == 1);
+   struct agx_batch *b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(!b1 || !agx_batch_is_active(b1));
+
+   /* A following disjoint blit overwriting the self-blit source must start a
+    * fresh render pass instead of joining the self-blit batch.
+    */
+   pipe->blit(pipe, &left_half);
+   struct agx_batch *b2 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b2 && agx_batch_is_active(b2));
+   CHECK(b2->clear == 0 && b2->load == PIPE_CLEAR_COLOR0 && b2->draws == 1);
+   pipe->flush(pipe, NULL, 0);
+
+   /* Same boundary before a subsequent clear/draw targeting dst. */
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->blit(pipe, &self_blit);
+   b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(!b1 || !agx_batch_is_active(b1));
+
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
+   b2 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b2 && agx_batch_is_active(b2) && b2->clear == PIPE_CLEAR_COLOR0 &&
+         b2->draws == 0);
+   pipe->flush(pipe, NULL, 0);
+
+   /* Combined depth+stencil self-blit closes both depth and separate stencil
+    * writers immediately.
+    */
+   struct pipe_resource ds_templ = depth_templ;
+   ds_templ.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   struct pipe_resource *ds = screen->resource_create(screen, &ds_templ);
+   CHECK(ds && agx_resource(ds)->separate_stencil);
+   agx_resource_set_valid(agx_resource(ds), 0);
+   agx_resource_set_valid(agx_resource(ds)->separate_stencil, 0);
+   struct pipe_blit_info ds_self = {
+      .src = {.resource = ds,
+              .format = ds->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = ds,
+              .format = ds->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_ZS,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   setup = ZS_SELF_BLIT;
+   pipe->blit(pipe, &ds_self);
+   setup = NORMAL;
+   struct agx_batch *dw = agx_writer_get(ctx, agx_resource(ds)->bo->handle);
+   struct agx_batch *sw =
+      agx_writer_get(ctx, agx_resource(ds)->separate_stencil->bo->handle);
+   CHECK(!dw || !agx_batch_is_active(dw));
+   CHECK(!sw || !agx_batch_is_active(sw));
+   pipe_resource_reference(&ds, NULL);
+
+   struct pipe_framebuffer_state empty_fb = {0};
+   pipe->set_framebuffer_state(pipe, &empty_fb);
+   pipe_resource_reference(&src, NULL);
+   pipe_resource_reference(&dst, NULL);
+}
+
 int
 main(void)
 {
@@ -232,6 +397,7 @@ main(void)
    check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 0, 1, 4);
    check_format(pipe, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 1, 1);
    check_format(pipe, PIPE_FORMAT_R8G8B8X8_UNORM, 0, 1, 1);
+   check_self_blit(pipe);
 
    pipe->draw_vbo = draw;
    pipe->destroy(pipe);

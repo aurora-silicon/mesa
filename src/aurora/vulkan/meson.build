@@ -1163,6 +1163,21 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections])
+  hk_query_publish_device_test = executable('hk_query_publish_device_test',
+    files('tests/test-hk-query-publish-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr',
+      '-Wl,--wrap=hk_pool_upload'])
+  hk_rt_multi_raygen_device_test = executable(
+    'hk_rt_multi_raygen_device_test',
+    files('tests/test-hk-rt-multi-raygen-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, '-Wl,-u,hk_CmdTraceRaysIndirectKHR'])
 
   test(
     'hk_agx3c_ray_query',
