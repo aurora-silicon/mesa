@@ -1884,9 +1884,12 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
       enum agx_isa_encoding enc;
       bool write_uniform;
       bool expect_sink;
+      bool g18g = false;
    };
    const Case cases[] = {
       {AGX_ISA_ENCODING_AGX3C, false, true},
+      {AGX_ISA_ENCODING_AGX3C, false, true, true},
+      {AGX_ISA_ENCODING_AGX3C, true, false, true},
       {AGX_ISA_ENCODING_AGX3B, false, true},
       {AGX_ISA_ENCODING_AGX2, false, false},
       {AGX_ISA_ENCODING_AGX3C, true, false},
@@ -1898,6 +1901,8 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
       l.key.dev.encoding = tc.enc;
       if (tc.enc == AGX_ISA_ENCODING_AGX3C)
          l.key.dev.chip = AGX_CHIP_G17C;
+      if (tc.g18g)
+         agx_device_key_set_target(&l.key.dev, AGX_CHIP_G18G);
 
       b->cursor = agx_after_block(l.entry);
       /* Hold >= 64 live-in halves across the loop body. */

@@ -1062,7 +1062,8 @@ TEST_F(RandomPrograms, UniformMode)
  */
 TEST_F(Fp32Pipe, GraphicsKernel)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C}) {
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
+                              AGX_CHIP_G18G}) {
       for (bool graphics_kernel : {false, true}) {
          SCOPED_TRACE(chip);
          SCOPED_TRACE(graphics_kernel);
@@ -1081,6 +1082,8 @@ TEST_F(Fp32Pipe, GraphicsKernel)
                           address, .align_mul = 16);
          if (chip == AGX_CHIP_G17C)
             agx_preprocess_nir_m5_defer_idiv_chip(c.shader, chip);
+         else if (chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g_defer_idiv(c.shader);
          else
             agx_preprocess_nir_native_defer_idiv(c.shader, chip);
 

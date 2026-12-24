@@ -2090,10 +2090,21 @@ agx3_tex_coord_discard(const agx_instr *I, unsigned c, unsigned count)
    return true;
 }
 
+/* A cube sample with its own CEM scratch (agx3_reserve_cube_scratch)
+ * uses it in place of the shared scratch above the allocation. */
+static bool
+agx3_cube_own_scratch(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
+          !I->agx3_cube_scalar_coords && I->nr_srcs == 7 &&
+          I->src[6].type == AGX_INDEX_REGISTER;
+}
+
 static unsigned
 agx3_fetch_nr_srcs(const agx_instr *I)
 {
-   return I->agx3_split_coords ? 8 : 6;
+   return I->agx3_split_coords ? 8 : agx3_cube_own_scratch(I) ? 7 : 6;
 }
 
 /* Consecutive raw 2D reads can consume the same immutable coordinate pair.
@@ -3756,17 +3767,6 @@ agx3_is_staged_3d_bias_min(const agx_instr *I)
           !I->offset_xyz;
 }
 
-/* A cube sample with its own CEM scratch (agx3_reserve_cube_scratch)
- * uses it in place of the shared scratch above the allocation. */
-static bool
-agx3_cube_own_scratch(const agx_instr *I)
-{
-   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-          (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
-          !I->agx3_cube_scalar_coords && I->nr_srcs == 7 &&
-          I->src[6].type == AGX_INDEX_REGISTER;
-}
-
 static const uint16_t *
 agx3_cube_scratch(const agx_instr *I, const uint16_t shared[3],
                   uint16_t own[3])
@@ -3878,7 +3878,8 @@ agx3_g17g_cube_gather(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
-          I->gather != AGX_GATHER_NONE && I->nr_srcs == 6 &&
+          I->gather != AGX_GATHER_NONE &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -4181,7 +4182,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       I->src[4].type == AGX_INDEX_IMMEDIATE;
    const bool gpu1_cube = (gpu1_gather && cube) || (enc == AGX_ISA_ENCODING_AGX3C &&
       cube && shadow && !three_d && !gather && !query_lod && !min_lod &&
-      I->nr_srcs == 6 &&
+      I->nr_srcs == source_count &&
       I->src[3].type == AGX_INDEX_IMMEDIATE &&
       I->src[4].type == AGX_INDEX_IMMEDIATE);
    const bool gpu1_array_register_lod =
@@ -4437,7 +4438,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       if (coord_first < 2 || (coord_first < 16 && coord_last > 14))
          return agx3_tex_decline(I, __LINE__);
    } else if (cube &&
-              (cem_scratch == NULL || cem_scratch[0] == 0 ||
+              (cem_scratch == NULL ||
+               (cem_scratch[0] == 0 && !agx3_cube_own_scratch(I)) ||
                (cem_scratch[0] & 1) || cem_scratch[2] > 190)) {
       return agx3_tex_decline(I, __LINE__);
    }
@@ -5063,21 +5065,27 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                          bool own_staging_slot, bool reuse_xy, bool reuse_grad,
                          bool keep_xy)
 {
+   uint16_t own_cem_scratch[3];
+   cem_scratch = agx3_cube_scratch(I, cem_scratch, own_cem_scratch);
+
    /* G18G (agx3d) keeps j873's G17G-family sampler, whose forms its agx3d
     * re-encode is grounded on. */
-   if (enc == AGX_ISA_ENCODING_AGX3C && g18g)
+   if (enc == AGX_ISA_ENCODING_AGX3C && g18g) {
+      /* The layer word of a cube array takes the place of the first axis,
+       * which is dead once both CEM finalizers have run. */
+      if (agx3_cube_own_scratch(I))
+         array_scratch = cem_scratch[1];
       return agx3_emit_texture_sample_g17g(emission, enc, I, slot, wait_mask, final,
           sample_group_nonterminal, sample_group_end, pixel_entry,
           pixel_entry_offset, native_coord_slot, cem_scratch, vertex_stage, compute_stage, array_scratch,
           g17g_lod_relay, g18g, heap_uniform_base, NULL);
+   }
 
    const bool published = agx_texture_resource(I) != 0;
    const bool scalar_cube = I->agx3_cube_scalar_coords;
    const bool split = I->agx3_split_coords;
    const unsigned source_count = scalar_cube || split ? 8
                                  : agx3_cube_own_scratch(I) ? 7 : 6;
-   uint16_t own_cem_scratch[3];
-   cem_scratch = agx3_cube_scratch(I, cem_scratch, own_cem_scratch);
    const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
    const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
    const bool gradient_min = I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
@@ -15697,6 +15705,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              scan_I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
              scan_I->dim == AGX_DIM_CUBE_ARRAY &&
+             !agx3_cube_own_scratch(scan_I) &&
              (scan_I->shadow || agx3_g17g_cube_gather(scan_I) ||
               agx3_g18g_indirect_gather(scan_I) ||
               agx3_g18g_binding_sample(scan_I)))

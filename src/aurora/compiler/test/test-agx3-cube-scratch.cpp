@@ -1,12 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_builder.h"
-#include "agx_test.h"
 #include "agx_test_check.h"
-extern "C" {
-#include "agx3_transcode.h"
-#include "util/u_dynarray.h"
-}
+#include "agx_test_g18g.h"
 
 /* A cube sample gets its own CEM scratch: an undefined four-word vector it
  * reads, defined right before it, so RA places the scratch rather than the
@@ -455,6 +451,65 @@ TEST(Agx3CubeScratch, Agx3cOwnCubeScratchAvoidsGlobalReserveAndPacksHighPressure
       << "AGX3C own cube scratch pack failed: " << agx3_last_pack_refusal();
    util_dynarray_fini(&bin);
    ralloc_free(mem);
+}
+
+/* G18G samples of cubes and cube arrays compute the face in their own
+ * registers. Only a cube array with a register level keeps the shared ones. */
+TEST(Agx3CubeScratch, G18GOwnCubeScratch)
+{
+   enum Kind { Implicit, Level, RegisterLevel, Handle, Shadow, Gather, Kinds };
+   for (unsigned kind = Implicit; kind < Kinds; ++kind) {
+      for (bool array : {false, true}) {
+         SCOPED_TRACE(kind);
+         SCOPED_TRACE(array);
+         G18GProgram p(MESA_SHADER_FRAGMENT);
+         agx_builder *b = p.b;
+         agx_index coords = agx_vec_temp(p.ctx, AGX_SIZE_32, 3 + array);
+         agx_index words[4], live[8];
+         for (unsigned i = 0; i < ARRAY_SIZE(words); ++i)
+            words[i] = agx_mov_imm(b, 32, 0x3f800000 + i);
+         for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+            live[i] = agx_mov_imm(b, 32, 0x40000000 + i);
+         agx_instr *collect = agx_collect_to(b, coords, 3 + array);
+         agx_foreach_src(collect, c)
+            collect->src[c] = words[c];
+
+         const bool explicit_level = kind == Level || kind == RegisterLevel ||
+                                     kind == Handle;
+         agx_index level = kind == RegisterLevel ? agx_mov_imm(b, 16, 0x3c00)
+                                                 : agx_zero();
+         agx_index texel = agx_vec_temp(p.ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(
+            b, texel, coords, level, agx_zero(),
+            kind == Handle ? agx_uniform(0, AGX_SIZE_64) : agx_immediate(1),
+            kind == Handle ? agx_uniform(4, AGX_SIZE_64) : agx_immediate(2),
+            kind == Shadow ? words[3] : agx_null(),
+            array ? AGX_DIM_CUBE_ARRAY : AGX_DIM_CUBE,
+            explicit_level ? AGX_LOD_MODE_LOD_MIN : AGX_LOD_MODE_AUTO_LOD,
+            kind == Shadow ? 1 : 15, false, kind == Shadow, false,
+            kind == Gather ? AGX_GATHER_G : AGX_GATHER_NONE, false);
+         agx_instr *split = agx_split(b, 4, texel);
+         for (unsigned c = 0; c < 4; ++c)
+            split->dest[c] = agx_temp(p.ctx, AGX_SIZE_32);
+         agx_index sum = split->dest[0];
+         for (agx_index x : live)
+            sum = agx_fadd(b, sum, x);
+         agx_export(b, sum, 0);
+         agx_stop(b);
+
+         ASSERT_TRUE(agx3_reserve_cube_scratch(p.ctx));
+         ASSERT_NO_FATAL_FAILURE(p.allocate());
+         EXPECT_EQ(p.ctx->agx3_cem_low_scratch,
+                   array && kind == RegisterLevel);
+         agx_foreach_instr_global(p.ctx, I) {
+            if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+               continue;
+            ASSERT_EQ(I->nr_srcs, 7u);
+            EXPECT_LE(I->src[6].value + 8u, 128u);
+         }
+         p.encode();
+      }
+   }
 }
 
 TEST(Agx3CubeScratch, Agx3cCubeArrayRegisterLodKeepsSharedScratch)

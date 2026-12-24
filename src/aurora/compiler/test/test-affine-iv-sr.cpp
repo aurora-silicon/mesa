@@ -6,6 +6,7 @@
 #include <math.h>
 #include <gtest/gtest.h>
 #include "compiler/nir/nir_builder.h"
+#include "agx_test_g18g.h"
 extern "C" {
 #include "agx_compile.h"
 #include "agx_compiler.h"
@@ -1590,4 +1591,55 @@ TEST(AffineIvSr, DerivedIvRespectsCustomRegisterBudget)
       nir_validate_shader(b.shader, "derived iv budget");
       ralloc_free(b.shader);
    }
+}
+
+/* Four taps of a ray march: every coordinate is linear in the loop counter,
+ * so the loop can count in coordinates instead. */
+TEST(AffineIvSr, G18GReducesLinearLoopCoordinates)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "loop coordinates");
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *x0 = nir_u2f32(&b, nir_channel(&b, id, 0));
+   nir_def *dx = nir_u2f32(&b, nir_channel(&b, id, 1));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *bias = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   nir_block *before = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_phi_instr_add_src(phi, before, x0);
+   nir_def *x = &phi->def, *u[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *tap = i ? nir_ffma(&b, dx, nir_imm_float(&b, i), x) : x;
+      u[i] = nir_ffma(&b, tap, nir_imm_float(&b, 2.0f), bias);
+   }
+   nir_store_global(&b, nir_vec(&b, u, 4), ptr, .align_mul = 16);
+   nir_def *next = nir_ffma(&b, dx, nir_imm_float(&b, 4.0f), x);
+   nir_def *offset = nir_fabs(&b, nir_fadd_imm(&b, next, -0.5f));
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *inside = nir_flt_imm(&b, offset, 0.5f);
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_break_if(&b, nir_inot(&b, inside));
+   nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+   nir_instr_insert(nir_before_block(header), &phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_shader *optimized = NULL;
+   G18GBinary bin(b.shader, &optimized);
+   ASSERT_TRUE(bin.ok);
+   unsigned scales = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(optimized)) {
+      if (block->cf_node.parent->type != nir_cf_node_loop)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu)
+            scales += nir_instr_as_alu(instr)->op == nir_op_ffma;
+      }
+   }
+   /* Two taps and the step; the four scales have left the loop. */
+   EXPECT_LE(scales, 3u);
+   ralloc_free(optimized);
 }

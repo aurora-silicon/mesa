@@ -22,14 +22,47 @@
  * - AGX3C M5 (G17S/G17G, !emit_agx3d): supports AGX3_TEX_W16 on samples and
  *   immediate-descriptor fetches; agx3_tex_encode_fetch() refuses W16 on
  *   non-immediate AGX3C fetches, so those stay 32-bit.
- * - G18G (emit_agx3d) and AGX2 are excluded by the caller.
+ * - G18G (emit_agx3d): supports AGX3_TEX_W16 on colour samples of 2D textures
+ *   and arrays with immediate descriptors. Everything else is only known with
+ *   32-bit results and stays that way.
+ * - AGX2 is excluded by the caller.
  */
 
+/* Whether both descriptors are immediate operands of the instruction */
 static bool
-tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
+has_immediate_descriptors(const nir_tex_instr *tex)
+{
+   if (tex->texture_index > 15)
+      return false;
+   if (nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0)
+      return false;
+   if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0 ||
+          (tex->backend_flags & AGX_TEXTURE_FLAG_TABLE_INDEX);
+}
+
+static bool
+g18g_sample_supports_w16(const nir_tex_instr *tex)
+{
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_shadow &&
+          tex->sampler_index <= 15 &&
+          nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) < 0 &&
+          nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
+          has_immediate_descriptors(tex);
+}
+
+static bool
+tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5, bool g18g)
 {
    if (tex->is_sparse)
       return false;
+
+   if (g18g) {
+      return (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+              tex->op == nir_texop_txd || tex->op == nir_texop_txl) &&
+             g18g_sample_supports_w16(tex);
+   }
 
    switch (tex->op) {
    case nir_texop_tex:
@@ -49,16 +82,7 @@ tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
       /* AGX3C (M5) agx3_tex_encode_fetch() only admits AGX3_TEX_W16 with
        * immediate descriptor operands (texture_index <= 15, no dynamic
        * texture offset/handle, no sampler handle). */
-      if (tex->texture_index > 15)
-         return false;
-      if (nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0)
-         return false;
-      if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
-         return false;
-      if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 &&
-          !(tex->backend_flags & AGX_TEXTURE_FLAG_TABLE_INDEX))
-         return false;
-      return true;
+      return has_immediate_descriptors(tex);
 
    default:
       return false;
@@ -66,12 +90,12 @@ tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
 }
 
 static bool
-try_narrow_tex_16bit(nir_tex_instr *tex, bool agx3b, bool m5)
+try_narrow_tex_16bit(nir_tex_instr *tex, bool agx3b, bool m5, bool g18g)
 {
    if (tex->dest_type != nir_type_float32 || tex->def.bit_size != 32)
       return false;
 
-   if (!tex_op_supports_w16(tex, agx3b, m5))
+   if (!tex_op_supports_w16(tex, agx3b, m5, g18g))
       return false;
 
    if (list_is_empty(&tex->def.uses))
@@ -108,9 +132,9 @@ try_narrow_tex_16bit(nir_tex_instr *tex, bool agx3b, bool m5)
 }
 
 bool
-agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
+agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5, bool g18g)
 {
-   if (!agx3b && !m5)
+   if (!agx3b && !m5 && !g18g)
       return false;
 
    /* Leave shaders with explicit FP16 float-control rounding or denorm
@@ -136,7 +160,7 @@ agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
             if (instr->type != nir_instr_type_tex)
                continue;
             impl_progress |=
-               try_narrow_tex_16bit(nir_instr_as_tex(instr), agx3b, m5);
+               try_narrow_tex_16bit(nir_instr_as_tex(instr), agx3b, m5, g18g);
          }
       }
 

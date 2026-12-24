@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_g18g.h"
 #include "aurora/lib/agx_abi.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
@@ -2379,3 +2380,32 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
 }
 
 } // namespace
+
+/* Both arms of the branch end in the same operations, too many to run both. */
+TEST(TailMergeIf, G18GMergesEqualBranchEnds)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "tail merge");
+   b.shader->info.internal = false;
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *x = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+   nir_def *y = nir_u2f32(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0));
+
+   nir_def *arm[2];
+   nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   for (unsigned i = 0; i < 2; ++i) {
+      if (i)
+         nir_push_else(&b, NULL);
+      nir_def *v = i ? nir_fadd_imm(&b, x, 3.0f) : nir_fmul(&b, x, y);
+      for (unsigned step = 0; step < 80; ++step)
+         v = nir_ffma(&b, v, y, x);
+      arm[i] = v;
+   }
+   nir_pop_if(&b, NULL);
+   nir_store_global(&b, nir_if_phi(&b, arm[0], arm[1]), ptr);
+
+   G18GBinary bin(b.shader);
+   ASSERT_TRUE(bin.ok);
+   EXPECT_LE(bin.find(AGX3_MN_f32fma).size(), 84u);
+}

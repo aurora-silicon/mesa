@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include "agx_builder.h"
 #include "agx_test.h"
+#include "agx_test_g18g.h"
 extern "C" {
 #include "agx_compile.h"
 #include "agx_nir.h"
@@ -11,6 +12,26 @@ extern "C" {
 }
 
 namespace {
+
+/* One recognised module of each kind that the read spacing looks for. */
+const uint8_t opaque_module[32] = {
+   0x49, 0x12, 0x42, 0xde, 0x76, 0x01, 0xd4, 0xb2,
+   0x3a, 0xab, 0xec, 0x0e, 0xd0, 0xb4, 0xb1, 0x4a,
+   0x79, 0x9d, 0xc4, 0xd6, 0xf7, 0x7c, 0xf9, 0x14,
+   0x20, 0xe3, 0x63, 0xa5, 0xc2, 0x81, 0x66, 0x18,
+};
+const uint8_t light_module[32] = {
+   0x0b, 0xa5, 0xc0, 0x44, 0xd6, 0xc8, 0x77, 0xf0,
+   0xdf, 0xc2, 0x5c, 0x4c, 0x32, 0x8c, 0x80, 0xc6,
+   0x35, 0x93, 0xb2, 0x85, 0xc7, 0xdc, 0x80, 0x61,
+   0x88, 0x30, 0xed, 0x97, 0xf8, 0xde, 0xa8, 0x8a,
+};
+const uint8_t skin_module[32] = {
+   0x74, 0x31, 0x58, 0x1b, 0x17, 0x9c, 0xec, 0x61,
+   0x23, 0x0c, 0x56, 0x54, 0x3f, 0x9f, 0x93, 0x55,
+   0xbd, 0x58, 0x9e, 0xe3, 0xea, 0x89, 0x84, 0xfd,
+   0x10, 0xb5, 0xa8, 0x8e, 0xc5, 0x65, 0x55, 0x57,
+};
 
 TEST(ShaderProfile, BoundedVertexStride)
 {
@@ -85,6 +106,38 @@ TEST(ShaderProfile, MaterialReadSpacing)
       }
       EXPECT_EQ(before, 1u + count - (move ? MIN2(count, limit) : 0u));
       ralloc_free(mem);
+   }
+}
+
+TEST(ShaderProfile, G18GSpacesMaterialReads)
+{
+   for (bool light : {false, true}) {
+      SCOPED_TRACE(light);
+      G18GProgram p(light ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT,
+                    light ? light_module : opaque_module);
+      agx_builder *b = p.b;
+      agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index index = agx_iadd(b, x, agx_immediate(9), 0);
+      agx_index sum = x;
+      for (unsigned i = 0; i < 12; ++i)
+         sum = agx_iadd(b, sum, agx_immediate(i + 1), 0);
+      agx_instr *load = agx_device_load_to(
+         b, agx_temp(p.ctx, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64), index,
+         AGX_FORMAT_I32, 1, 2, false);
+      agx_export(b, agx_iadd(b, sum, load->dest[0], 0), 8);
+      agx_stop(b);
+
+      agx3_space_reads_before_ra(p.ctx);
+      unsigned before = 0;
+      agx_foreach_instr_global(p.ctx, I) {
+         if (I == load)
+            break;
+         before += I->op == AGX_OPCODE_IADD;
+      }
+      EXPECT_EQ(before, 13u - (light ? 6u : 9u));
+
+      ASSERT_NO_FATAL_FAILURE(p.allocate());
+      p.encode();
    }
 }
 
@@ -264,6 +317,16 @@ TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
    ((uint8_t *)nir->info.source_blake3)[31] ^= 1;
    EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_DEFAULT);
    ralloc_free(nir);
+}
+
+TEST(ShaderProfile, ReadSpacingModules)
+{
+   G18GProgram opaque(MESA_SHADER_FRAGMENT, opaque_module);
+   EXPECT_EQ(agx_shader_profile(opaque.ctx->nir)->remat, AGX_REMAT_OPAQUE);
+   G18GProgram light(MESA_SHADER_COMPUTE, light_module);
+   EXPECT_EQ(agx_shader_profile(light.ctx->nir)->kind, AGX_PROFILE_LIGHT);
+   G18GProgram skin(MESA_SHADER_VERTEX, skin_module);
+   EXPECT_TRUE(agx_shader_profile(skin.ctx->nir)->skin_shadow);
 }
 
 TEST(ShaderProfile, TransparentFillPreservesQuadDependencies)
@@ -787,6 +850,48 @@ TEST(ShaderProfile, AllocatedMaterialLoadUsesPhysicalRegisterHoles)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesAllocatedReads)
+{
+   const struct {
+      mesa_shader_stage stage;
+      const uint8_t *module;
+      unsigned limit;
+   } cases[] = {
+      {MESA_SHADER_FRAGMENT, opaque_module, 6},
+      {MESA_SHADER_VERTEX, skin_module, 6},
+      {MESA_SHADER_COMPUTE, light_module, 3},
+      {MESA_SHADER_FRAGMENT, NULL, 0},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(::testing::Message() << c.stage << "/" << c.limit);
+      G18GProgram p(c.stage, c.module);
+      agx_builder *b = p.b;
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_fadd_to(b, agx_register(28, AGX_SIZE_32),
+                     agx_register(24, AGX_SIZE_32),
+                     agx_register(32, AGX_SIZE_32));
+      }
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_instr *load = agx_device_load_to(
+         b, dest, agx_uniform(4, AGX_SIZE_64), agx_register(8, AGX_SIZE_32),
+         AGX_FORMAT_I32, 15, 2, false);
+      agx_fadd_to(b, agx_register(28, AGX_SIZE_32),
+                  agx_register(22, AGX_SIZE_32), agx_register(28, AGX_SIZE_32));
+      agx_stop(b);
+
+      agx3_space_reads_after_ra(p.ctx);
+      unsigned before = 0;
+      agx_foreach_instr_global(p.ctx, I) {
+         if (I == load)
+            break;
+         before += I->op == AGX_OPCODE_FADD;
+      }
+      EXPECT_EQ(before, 8 - c.limit);
+      p.encode();
+   }
+}
+
 TEST(ShaderProfile, SampledOffsetsRespectBothAllocatedAdds)
 {
    for (unsigned mode = 0; mode <= 12; ++mode) {
@@ -824,6 +929,32 @@ TEST(ShaderProfile, SampledOffsetsRespectBothAllocatedAdds)
    }
 }
 
+TEST(ShaderProfile, G18GSpacesSampleOffsets)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT);
+   agx_builder *b = p.b;
+   auto reg = [](unsigned n, unsigned channels = 1) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = channels - 1;
+      return r;
+   };
+   agx_instr *sample = agx_texture_sample_to(
+      b, reg(8, 2), reg(4, 2), agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 3, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_instr *x = agx_fadd_to(b, reg(12), reg(16), reg(10));
+   agx_instr *y = agx_fadd_to(b, reg(14), reg(8), reg(18));
+   agx_instr *independent = agx_fadd_to(b, reg(22), reg(24), reg(26));
+   agx_fadd_to(b, reg(28), reg(14), reg(12));
+   agx_stop(b);
+
+   agx3_space_reads_after_ra(p.ctx);
+   EXPECT_EQ(agx_next_op(sample), independent);
+   EXPECT_EQ(agx_next_op(independent), x);
+   EXPECT_EQ(agx_next_op(x), y);
+   p.encode();
+}
+
 TEST(ShaderProfile, MaterialIndexMustBeIndependent)
 {
    enum Case { Pair, FromSplit, FromSelect, Coherent, OtherBase, Store, Staged };
@@ -859,6 +990,44 @@ TEST(ShaderProfile, MaterialIndexMustBeIndependent)
       EXPECT_FALSE(agx3_pair_material_indices(b->shader));
       ralloc_free(mem);
    }
+}
+
+TEST(ShaderProfile, G18GPairsMaterialIndices)
+{
+   G18GProgram p(MESA_SHADER_FRAGMENT, opaque_module);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   auto read = [&](agx_index index) {
+      return agx_device_load_to(b, agx_vec_temp(p.ctx, AGX_SIZE_32, 2),
+                                agx_uniform(4, AGX_SIZE_64), index,
+                                AGX_FORMAT_I32, 3, 0, false);
+   };
+   auto lanes = [&](agx_instr *load) {
+      agx_instr *split = agx_split(b, 2, load->dest[0]);
+      split->dest[0] = agx_temp(p.ctx, AGX_SIZE_32);
+      split->dest[1] = agx_temp(p.ctx, AGX_SIZE_32);
+      return split;
+   };
+
+   agx_instr *first = read(x);
+   agx_instr *a = lanes(first);
+   agx_index pick = agx_icmpsel(b, x, agx_zero(), a->dest[0], a->dest[1],
+                                AGX_ICOND_UEQ);
+   agx_index index = agx_iadd(b, x, agx_immediate(4), 0);
+   agx_instr *second = read(index);
+   agx_instr *c = lanes(second);
+   agx_index sum = agx_iadd(b, pick, c->dest[0], 0);
+   agx_export(b, agx_iadd(b, sum, c->dest[1], 0), 8);
+   agx_stop(b);
+
+   agx3_space_reads_before_ra(p.ctx);
+   agx_instr *add = agx_next_op(first);
+   ASSERT_EQ(add->op, AGX_OPCODE_IADD);
+   EXPECT_TRUE(agx_is_equiv(add->dest[0], index));
+   EXPECT_EQ(agx_next_op(add), second);
+
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
 }
 
 TEST(ShaderProfile, IndependentFilterTapsLeadWithFirstConsumer)
@@ -910,6 +1079,59 @@ TEST(ShaderProfile, IndependentFilterTapsLeadWithFirstConsumer)
       EXPECT_EQ(k, 5u);
       ralloc_free(mem);
    }
+}
+
+TEST(ShaderProfile, G18GFilterTapsLeadWithFirstConsumer)
+{
+   G18GProgram p(MESA_SHADER_COMPUTE);
+   agx_builder *b = p.b;
+   agx_index x = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   agx_index layer = agx_preload(b, agx_register(12, AGX_SIZE_32));
+   agx_index texel[5];
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_index offset = agx_fadd(b, x, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+      agx_index u = agx_fmul(b, offset, x);
+      agx_index coords = agx_vec_temp(p.ctx, AGX_SIZE_32, 3);
+      agx_instr *collect = agx_collect_to(b, coords, 3);
+      collect->src[0] = u;
+      collect->src[1] = y;
+      collect->src[2] = layer;
+      texel[i] = agx_vec_temp(p.ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, texel[i], coords, agx_zero(), agx_zero(),
+                            agx_immediate(i), agx_zero(), agx_null(),
+                            AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN, 15, false,
+                            false, false, AGX_GATHER_NONE, false);
+   }
+   agx_index sum = agx_null();
+   for (int i = 4; i >= 0; --i) {
+      agx_instr *split = agx_split(b, 4, texel[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         split->dest[c] = agx_temp(p.ctx, AGX_SIZE_32);
+   }
+   agx_foreach_instr_global_safe(p.ctx, I) {
+      if (I->op == AGX_OPCODE_SPLIT)
+         sum = agx_is_null(sum) ? I->dest[0] : agx_fadd(b, sum, I->dest[0]);
+   }
+   agx_export(b, sum, 8);
+   agx_stop(b);
+
+   /* As in the compiler, the coordinates of an array sample are split. */
+   ASSERT_TRUE(agx3_split_texture_coordinates(p.ctx));
+   agx_dce(p.ctx, true);
+   agx3_fold_scheduled_addresses(p.ctx);
+   unsigned k = 0;
+   agx_foreach_instr_global(p.ctx, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         ASSERT_LT(k, 5u);
+         EXPECT_EQ(I->dest[0].value, texel[4 - k].value);
+         ++k;
+      }
+   }
+   EXPECT_EQ(k, 5u);
+
+   ASSERT_NO_FATAL_FAILURE(p.allocate());
+   p.encode();
 }
 
 TEST(ShaderProfile, MaterialScalePreservesTheLowWord)
@@ -1025,6 +1247,34 @@ TEST(ShaderProfile, VertexClampAndScaleKeepAllDependencies)
       }
       ralloc_free(mem);
    }
+}
+
+TEST(ShaderProfile, G18GSpacesVertexSample)
+{
+   G18GProgram p(MESA_SHADER_VERTEX);
+   agx_builder *b = p.b;
+   auto reg = [](unsigned n, unsigned channels = 1) {
+      agx_index r = agx_register(n, AGX_SIZE_32);
+      r.channels_m1 = channels - 1;
+      return r;
+   };
+   agx_instr *mul = agx_fmul_to(b, reg(16), reg(12), reg(14));
+   agx_instr *sample = agx_texture_sample_to(
+      b, reg(8), reg(4, 2), agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 1, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_instr *clamp = agx_fadd_to(b, reg(8), reg(8), agx_negzero());
+   clamp->saturate = true;
+   agx_instr *load = agx_device_load_to(
+      b, reg(24), agx_uniform(4, AGX_SIZE_64), reg(22), AGX_FORMAT_I32, 1, 2,
+      false);
+   agx_stop(b);
+
+   agx3_space_reads_after_ra(p.ctx);
+   EXPECT_EQ(agx_next_op(sample), mul);
+   EXPECT_EQ(agx_next_op(mul), load);
+   EXPECT_EQ(agx_next_op(load), clamp);
+   p.encode();
 }
 
 TEST(ShaderProfile, FragmentFetchGroupUsesOnlyIndependentReadSlots)

@@ -3276,7 +3276,7 @@ dag_collect_slice(unsigned v, unsigned orig_alloc, unsigned loop_header,
 /*
  * Sink pure thread-constant coordinate / index DAGs (rooted in GET_SR,
  * MOV_IMM, and read-only uniforms) that are live across a high-pressure
- * M5 compute loop, unused inside the loop body, and only consumed in
+ * AGX3 compute loop, unused inside the loop body, and only consumed in
  * post-loop blocks dominated by a single post-loop exit/merge block.
  */
 static bool
@@ -3288,8 +3288,7 @@ agx_opt_sink_loop_dead_dags(agx_context *ctx, agx_block **blocks,
    if (ctx->is_preamble || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
        (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       ctx->key->dev.emit_agx3d || !nr_loops ||
-       uniforms_written || !ctx->alloc)
+       !nr_loops || uniforms_written || !ctx->alloc)
       return false;
 
    const unsigned orig_alloc = ctx->alloc;

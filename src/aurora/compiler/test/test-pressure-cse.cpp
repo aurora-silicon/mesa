@@ -2,6 +2,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_g18g.h"
 
 static unsigned
 count_uniform_copies(agx_context *ctx, unsigned uniform)
@@ -1311,15 +1312,13 @@ TEST(PressureSchedule, ProjectiveExportTie)
 {
    for (unsigned mode = 0; mode < 3; ++mode) {
       SCOPED_TRACE(mode);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      struct agx_shader_key key = {};
-      key.dev.encoding =
-         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
-      key.dev.emit_agx3d = mode == 2;
-      const bool compact = !key.dev.emit_agx3d;
-      b->shader->key = &key;
-      b->shader->stage = MESA_SHADER_FRAGMENT;
+      G18GProgram program(MESA_SHADER_FRAGMENT);
+      if (mode < 2) {
+         program.key.dev = {};
+         program.key.dev.encoding =
+            mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      }
+      agx_builder *b = program.b;
 
       /* All 24 outputs die in the fixed suffix. Both orders have the same
        * peak, but the pressure order brings each product to its consumer.
@@ -1349,8 +1348,7 @@ TEST(PressureSchedule, ProjectiveExportTie)
          }
       }
       EXPECT_EQ(exports, 24u);
-      EXPECT_EQ(first, compact ? 1u : 24u);
-      ralloc_free(mem);
+      EXPECT_EQ(first, 1u);
    }
 }
 
@@ -1358,15 +1356,13 @@ TEST(PressureSchedule, CompactExportTie)
 {
    for (unsigned mode = 0; mode < 3; ++mode) {
       SCOPED_TRACE(mode);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      struct agx_shader_key key = {};
-      key.dev.encoding =
-         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
-      key.dev.emit_agx3d = mode == 2;
-      const bool compact = !key.dev.emit_agx3d;
-      b->shader->key = &key;
-      b->shader->stage = MESA_SHADER_FRAGMENT;
+      G18GProgram program(MESA_SHADER_FRAGMENT);
+      if (mode < 2) {
+         program.key.dev = {};
+         program.key.dev.encoding =
+            mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      }
+      agx_builder *b = program.b;
 
       /* All 12 outputs die in the fixed suffix. Both orders have the same
        * peak, but the pressure order brings each product to its consumer.
@@ -1396,8 +1392,7 @@ TEST(PressureSchedule, CompactExportTie)
          }
       }
       EXPECT_EQ(exports, 12u);
-      EXPECT_EQ(first, compact ? 1u : 12u);
-      ralloc_free(mem);
+      EXPECT_EQ(first, 1u);
    }
 }
 

@@ -590,13 +590,64 @@ TEST(Agx3Tex16BitReturns, NegativeMixedConsumersIntSparseAndQueryStayW32)
    }
 }
 
+/* G18G samples of 2D textures through immediate descriptors return 16 bits for
+ * every level of detail and mask. */
+TEST(Agx3Tex16BitReturns, PositiveG18GSamples)
+{
+   for (unsigned mask : {0xfu, 0x7u, 0x3u, 0x1u, 0xau}) {
+      SCOPED_TRACE(mask);
+      nir_shader *s = make_compute_tex_shader(
+         "g18g_txl", nir_texop_txl, nir_type_float32, mask, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false);
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G18G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 1u);
+      EXPECT_EQ(stats.smp_w32, 0u);
+      EXPECT_EQ(stats.narrow_f2f16, 0u);
+      ralloc_free(s);
+   }
+
+   for (nir_texop op : {nir_texop_tex, nir_texop_txb, nir_texop_txl}) {
+      for (bool dynamic : {false, true}) {
+         if (op == nir_texop_tex && dynamic)
+            continue;
+         SCOPED_TRACE((int)op);
+         SCOPED_TRACE(dynamic);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_frag");
+         b.shader->info.io_lowered = true;
+         nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *xy = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+         nir_def *level =
+            op == nir_texop_tex ? NULL
+            : dynamic ? nir_f2f16(&b, nir_channel(&b, xy, 0))
+                      : nir_imm_float16(&b, 0.5f);
+         /* Two samples share a level from a register as one packed word. */
+         const unsigned samples = dynamic ? 2 : 1;
+         for (unsigned i = 0; i < samples; ++i) {
+            nir_tex_instr *tex = build_tex_2d(&b, op, nir_type_float32, xy,
+                                              level, NULL, NULL, 3 + i, 2);
+            nir_store_global(&b, nir_f2f16(&b, &tex->def),
+                             nir_iadd_imm(&b, ptr, 8 * i));
+         }
+
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(
+            compile_and_decode(b.shader, AGX_CHIP_G18G, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, samples);
+         EXPECT_EQ(stats.smp_w32, 0u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /*
  * Negative architecture controls:
  * - M5 (G17S/G17G) non-immediate txf (texture_index > 15 or handle) must stay
  *   W32 and pack cleanly (agx3_tex_encode_fetch rejects W16 on AGX3C indexed
  *   fetches).
- * - G18G (AGX3D, emit_agx3d=true) must stay W32 and pack cleanly across txl,
- *   txf, and tg4.
+ * - G18G (AGX3D, emit_agx3d=true) fetches, gathers and samples through a
+ *   handle must stay W32 and pack cleanly.
  * - AGX2 (G14G) is excluded and compiles cleanly without narrowing.
  */
 TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
@@ -618,12 +669,12 @@ TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
       }
    }
 
-   /* G18G (emit_agx3d=true) must stay W32 and never refuse packing. */
+   /* These G18G (emit_agx3d=true) forms are only known with W32 results. */
    for (nir_texop op : {nir_texop_txl, nir_texop_txf, nir_texop_tg4}) {
       SCOPED_TRACE(std::string("g18g/op=") + std::to_string((int)op));
       nir_shader *s = make_compute_tex_shader(
-         "g18g_tex", op, nir_type_float32, 0xf, false, 0, nir_op_f2f16,
-         nir_fp_fast_math, 0, false);
+         "g18g_tex", op, nir_type_float32, 0xf, op == nir_texop_txl, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false);
 
       decoded_tex_stats stats = {};
       ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G18G, NULL, &stats));

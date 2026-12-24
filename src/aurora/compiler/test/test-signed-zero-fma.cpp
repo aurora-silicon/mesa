@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
-#include "agx_test.h"
+#include "agx_test_g18g.h"
 #include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -464,6 +464,47 @@ TEST(SignedZeroFMA, G18GKeepsItsHalfWidening)
          EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_16) << f;
       }
       ralloc_free(mem);
+   }
+}
+
+/* A half value that several FFMAs read stays in its half register beside
+ * immediates and uniforms too, and every such form has an agx3d encoding once
+ * the uniform is copied. FFMAs with a half result take modified halves. */
+TEST(SignedZeroFMA, G18GSharesHalfOperands)
+{
+   enum Shape { Registers, Addend, Factor, Uniform, Modified, Shapes };
+   for (unsigned dest_size : {32u, 16u}) {
+      for (unsigned shape = Registers; shape < Shapes; ++shape) {
+         SCOPED_TRACE(dest_size);
+         SCOPED_TRACE(shape);
+         G18GProgram p(MESA_SHADER_COMPUTE);
+         agx_builder *b = p.b;
+         const enum agx_size size = dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+         agx_index h = agx_preload(b, agx_register(4, AGX_SIZE_16));
+         agx_index x = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index y = agx_preload(b, agx_register(8, AGX_SIZE_32));
+         agx_index factor = shape == Factor    ? agx_immediate_f(0.5f)
+                            : shape == Uniform ? agx_uniform(8, AGX_SIZE_32)
+                                               : x;
+         agx_index addend = shape == Addend ? agx_immediate_f(0.5f) : y;
+         agx_index half = shape == Modified ? agx_neg(h) : h;
+         agx_instr *F[2];
+         for (unsigned f = 0; f < 2; ++f) {
+            F[f] = agx_ffma_to(b, agx_temp(p.ctx, size), half, factor, addend);
+         }
+         for (unsigned f = 0; f < 2; ++f)
+            agx_export(b, F[f]->dest[0], 10 + 2 * f);
+         agx_stop(b);
+
+         agx_lower_agx3_fma_sources(p.ctx);
+         for (agx_instr *I : F) {
+            EXPECT_EQ(I->src[0].size, shape == Modified && dest_size == 32
+                                         ? AGX_SIZE_32 : AGX_SIZE_16);
+         }
+         agx_lower_uniform_sources(p.ctx);
+         ASSERT_NO_FATAL_FAILURE(p.allocate());
+         p.encode();
+      }
    }
 }
 
