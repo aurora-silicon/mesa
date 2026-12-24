@@ -121,6 +121,17 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
+enum hk_vs_cover_z_mask {
+   /* All vertices of the covering primitive share an exact constant NDC z
+    * (pos.z / pos.w) when firstVertex == 0 and firstInstance == 0. */
+   HK_VS_COVER_Z_CONST_BIT = BITFIELD_BIT(0),
+   /* The constant NDC z is algebraically independent of firstVertex /
+    * firstInstance / both simultaneously. */
+   HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT = BITFIELD_BIT(1),
+   HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT = BITFIELD_BIT(2),
+   HK_VS_COVER_Z_INDEP_BOTH_BIT = BITFIELD_BIT(3),
+};
+
 /* Register 0..3 is the vertex attribute. Constants and unique UBO words
  * follow, then one register per instruction in topological order. Keep
  * enough leaves for two complete transforms and their literal operands. */
@@ -185,11 +196,17 @@ struct hk_vs_cover_info {
    struct hk_vs_position_note note;
    uint8_t mask;    /* enum hk_vs_cover_mask */
    uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
+   uint8_t z_mask;  /* enum hk_vs_cover_z_mask */
+   float const_z;
 };
 
 struct hk_vs_position hk_vs_match_position(nir_shader *s);
 struct hk_vs_position hk_vs_match_position_ex(nir_shader *s,
                                               struct hk_vs_position_note *note);
+bool hk_vs_buffer_coverage_rect(const float pos[6][4],
+                                enum hk_vs_cover_shape shape,
+                                const float clip_rect[4],
+                                enum hk_vs_cover_winding *winding);
 bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                            enum hk_vs_cover_winding *winding);
 
@@ -220,6 +237,8 @@ struct hk_shader_info {
           * per-shape clip-space winding (struct hk_vs_cover_info). */
          uint8_t covers_clip_mask;
          uint8_t covers_clip_winding;
+         uint8_t covers_clip_z_mask;
+         float covers_clip_z;
          struct hk_vs_position position;
          struct hk_vs_position_note note;
       } vs;

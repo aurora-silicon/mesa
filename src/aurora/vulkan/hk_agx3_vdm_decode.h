@@ -88,9 +88,11 @@ extern "C" {
  * sampler array indexing.
  * 91 / 77 / 71 add reads_global_memory.
  * 92 / 78 / 72 add writes_texel_buffers.
- * 93 / 79 / 73 store M5 lazy store-window candidate/emulated masks and source. */
-#define HK_AGX3_SHADER_BINARY_VERSION 93u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 79u
+ * 93 / 79 / 73 store M5 lazy store-window candidate/emulated masks and source.
+ * 94 / 80 / 74 add vs.covers_clip_z_mask and vs.covers_clip_z for constant-Z
+ * depth-clear coverage analysis. */
+#define HK_AGX3_SHADER_BINARY_VERSION 94u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 80u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -103,9 +105,9 @@ extern "C" {
  * output of a software vertex stage, fs.input_attachment_mask, the source
  * of the viewport twin, fs.copy_1to1 (including array indices and
  * push-constant sampler array indexing), fs.flat_inputs, single_instance_zero,
- * per-shader border_set_mask, reads_global_memory, writes_texel_buffers, and
- * M5 lazy store-window masks/source. */
-#define HK_AGX2_SHADER_BINARY_VERSION 73u
+ * per-shader border_set_mask, reads_global_memory, writes_texel_buffers,
+ * M5 lazy store-window masks/source, and vs.covers_clip_z_{mask,}. */
+#define HK_AGX2_SHADER_BINARY_VERSION 74u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

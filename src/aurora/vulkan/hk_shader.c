@@ -18677,24 +18677,25 @@ hk_clip_winding_from_area(double area)
 }
 
 static bool
-hk_tri_covers_clip_square(const float *x, const float *y, unsigned i0,
-                          unsigned i1, unsigned i2,
-                          enum hk_vs_cover_winding *winding_out)
+hk_tri_covers_clip_rect(const float *x, const float *y, unsigned i0,
+                        unsigned i1, unsigned i2, const float rect[4],
+                        enum hk_vs_cover_winding *winding_out)
 {
    const unsigned idx[3] = {i0, i1, i2};
    const double area = hk_clip_cross(x[i0], y[i0], x[i1], y[i1], x[i2], y[i2]);
    if (area == 0.0f || !isfinite(area))
       return false;
 
-   /* Every corner of [-1, 1]^2 on the same side of each edge as the
-    * opposite vertex (or on the edge). */
+   /* Every corner of [rect[0], rect[2]] x [rect[1], rect[3]] on the same side
+    * of each edge as the opposite vertex (or on the edge). */
    for (unsigned e = 0; e < 3; ++e) {
       const unsigned a = idx[e], b2 = idx[(e + 1) % 3], o = idx[(e + 2) % 3];
       const double side = hk_clip_cross(x[a], y[a], x[b2], y[b2], x[o], y[o]);
       if (side == 0.0f)
          return false;
       for (unsigned c = 0; c < 4; ++c) {
-         const float cx = (c & 1) ? 1.0f : -1.0f, cy = (c & 2) ? 1.0f : -1.0f;
+         const float cx = (c & 1) ? rect[2] : rect[0];
+         const float cy = (c & 2) ? rect[3] : rect[1];
          const double d = hk_clip_cross(x[a], y[a], x[b2], y[b2], cx, cy);
          if (d * side < 0.0f)
             return false;
@@ -18702,6 +18703,15 @@ hk_tri_covers_clip_square(const float *x, const float *y, unsigned i0,
    }
    *winding_out = hk_clip_winding_from_area(area);
    return true;
+}
+
+static bool
+hk_tri_covers_clip_square(const float *x, const float *y, unsigned i0,
+                          unsigned i1, unsigned i2,
+                          enum hk_vs_cover_winding *winding_out)
+{
+   static const float square[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+   return hk_tri_covers_clip_rect(x, y, i0, i1, i2, square, winding_out);
 }
 
 static inline bool
@@ -18713,18 +18723,18 @@ hk_same_clip_xyw(const float a[4], const float b[4])
           memcmp(&a[3], &b[3], sizeof(float)) == 0;
 }
 
-/* Whether two triangles (a0,a1,a2) and (b0,b1,b2) cover [-1, 1]^2: either one
+/* Whether two triangles (a0,a1,a2) and (b0,b1,b2) cover `rect`: either one
  * triangle covers it alone, or the two share an exact diagonal edge and form a
- * strictly convex quadrilateral containing all four corners of [-1, 1]^2. */
+ * strictly convex quadrilateral containing all four corners of `rect`. */
 static bool
-hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y,
-                           unsigned a0, unsigned a1, unsigned a2, unsigned b0,
-                           unsigned b1, unsigned b2,
-                           enum hk_vs_cover_winding *winding_out)
+hk_quad_covers_clip_rect(const float pos[6][4], const float *x, const float *y,
+                         unsigned a0, unsigned a1, unsigned a2, unsigned b0,
+                         unsigned b1, unsigned b2, const float rect[4],
+                         enum hk_vs_cover_winding *winding_out)
 {
-   if (hk_tri_covers_clip_square(x, y, a0, a1, a2, winding_out))
+   if (hk_tri_covers_clip_rect(x, y, a0, a1, a2, rect, winding_out))
       return true;
-   if (hk_tri_covers_clip_square(x, y, b0, b1, b2, winding_out))
+   if (hk_tri_covers_clip_rect(x, y, b0, b1, b2, rect, winding_out))
       return true;
 
    const double area_a = hk_clip_cross(x[a0], y[a0], x[a1], y[a1], x[a2], y[a2]);
@@ -18767,8 +18777,8 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
                break;
             }
             for (unsigned c = 0; c < 4; ++c) {
-               const float cx = (c & 1) ? 1.0f : -1.0f;
-               const float cy = (c & 2) ? 1.0f : -1.0f;
+               const float cx = (c & 1) ? rect[2] : rect[0];
+               const float cy = (c & 2) ? rect[3] : rect[1];
                const double d = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], cx, cy);
                if (d * s2 < 0.0f) {
                   ok = false;
@@ -18788,13 +18798,35 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
    return false;
 }
 
-/* Keep each cross product exact in double. A small dyadic grid admits
- * ordinary fullscreen coordinates without relying on a coverage epsilon.
- * Multiply back in double to prove both perspective divisions exact. */
-bool
-hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
-                      enum hk_vs_cover_winding *winding)
+static bool
+hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y,
+                           unsigned a0, unsigned a1, unsigned a2, unsigned b0,
+                           unsigned b1, unsigned b2,
+                           enum hk_vs_cover_winding *winding_out)
 {
+   static const float square[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+   return hk_quad_covers_clip_rect(pos, x, y, a0, a1, a2, b0, b1, b2, square,
+                                   winding_out);
+}
+
+/* Keep each cross product exact in double. A small dyadic grid admits
+ * ordinary fullscreen and sub-rect coordinates without relying on a coverage
+ * epsilon. Multiply back in double to prove both perspective divisions exact. */
+bool
+hk_vs_buffer_coverage_rect(const float pos[6][4], enum hk_vs_cover_shape shape,
+                           const float clip_rect[4],
+                           enum hk_vs_cover_winding *winding)
+{
+   if (!clip_rect)
+      return false;
+   for (unsigned k = 0; k < 4; ++k) {
+      if (!isfinite(clip_rect[k]) || fabsf(clip_rect[k]) > 1.0f ||
+          truncf(clip_rect[k] * 65536) != clip_rect[k] * 65536)
+         return false;
+   }
+   if (!(clip_rect[0] < clip_rect[2] && clip_rect[1] < clip_rect[3]))
+      return false;
+
    const unsigned count = shape == HK_VS_COVER_TRI3 ? 3 :
                           shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4;
    float x[6], y[6];
@@ -18813,22 +18845,33 @@ hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
    }
    switch (shape) {
    case HK_VS_COVER_TRI3:
-      return hk_tri_covers_clip_square(x, y, 0, 1, 2, winding);
+      return hk_tri_covers_clip_rect(x, y, 0, 1, 2, clip_rect, winding);
    case HK_VS_COVER_QUAD4_STRIP:
-      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 2, 1, 3, winding);
+      return hk_quad_covers_clip_rect(pos, x, y, 0, 1, 2, 2, 1, 3, clip_rect,
+                                      winding);
    case HK_VS_COVER_QUAD4_FAN:
-      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 0, 2, 3, winding);
+      return hk_quad_covers_clip_rect(pos, x, y, 0, 1, 2, 0, 2, 3, clip_rect,
+                                      winding);
    case HK_VS_COVER_QUAD6_LIST:
-      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 3, 4, 5, winding);
+      return hk_quad_covers_clip_rect(pos, x, y, 0, 1, 2, 3, 4, 5, clip_rect,
+                                      winding);
    default:
       return false;
    }
 }
 
+bool
+hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
+                      enum hk_vs_cover_winding *winding)
+{
+   static const float square[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+   return hk_vs_buffer_coverage_rect(pos, shape, square, winding);
+}
+
 static bool
 hk_vs_eval_positions(const nir_shader *vs, unsigned count,
                      bool subst_first_vertex, bool subst_first_instance,
-                     bool allow_neg_z, float x[6], float y[6])
+                     bool allow_neg_z, float x[6], float y[6], float z[6])
 {
    for (unsigned k = 0; k < count; ++k) {
       float pos[4];
@@ -18839,7 +18882,18 @@ hk_vs_eval_positions(const nir_shader *vs, unsigned count,
          return false;
       x[k] = pos[0] / pos[3];
       y[k] = pos[1] / pos[3];
-      if (!isfinite(x[k]) || !isfinite(y[k]))
+      z[k] = pos[2] / pos[3];
+      if (!isfinite(x[k]) || !isfinite(y[k]) || !isfinite(z[k]))
+         return false;
+   }
+   return true;
+}
+
+static bool
+hk_vs_z_matches(const float *tz, unsigned count, float z0)
+{
+   for (unsigned k = 0; k < count; ++k) {
+      if (tz[k] != z0)
          return false;
    }
    return true;
@@ -18850,9 +18904,10 @@ hk_vs_eval_positions(const nir_shader *vs, unsigned count,
  * viewer and inside the depth range [-w, w] (gating [-w, 0) on negativeOneToOne
  * or disabled depth clipping): fullscreen triangles and quads used by
  * post-processing passes. Also records per-shape clip-space winding for
- * cull_mode checks and algebraic independence from firstVertex / firstInstance.
- * Clip, cull, layer, or viewport outputs could cut or redirect the primitive,
- * so a shader writing them never qualifies. */
+ * cull_mode checks, constant NDC z for depth-clear lowering, and algebraic
+ * independence from firstVertex / firstInstance. Clip, cull, layer, or
+ * viewport outputs could cut or redirect the primitive, so a shader writing
+ * them never qualifies. */
 static struct hk_vs_cover_info
 hk_vs_analyze_coverage(const nir_shader *vs, bool notes)
 {
@@ -18870,8 +18925,9 @@ hk_vs_analyze_coverage(const nir_shader *vs, bool notes)
    }
 
    float pos[6][4];
-   float x[6], y[6];
+   float x[6], y[6], z[6];
    bool neg_z[6] = {false};
+   bool z_exact[6] = {false};
    unsigned valid = 0;
    for (unsigned k = 0; k < 6; ++k) {
       if (!hk_vs_constant_position(vs, k, true, true, pos[k],
@@ -18882,8 +18938,11 @@ hk_vs_analyze_coverage(const nir_shader *vs, bool notes)
       neg_z[k] = pos[k][2] < 0.0f;
       x[k] = pos[k][0] / pos[k][3];
       y[k] = pos[k][1] / pos[k][3];
+      z[k] = pos[k][2] / pos[k][3];
       if (!isfinite(x[k]) || !isfinite(y[k]))
          break;
+      z_exact[k] = isfinite(z[k]) &&
+                   (double)z[k] * pos[k][3] == (double)pos[k][2];
       valid = k + 1;
       if (valid == 3) {
          enum hk_vs_cover_winding w = HK_VS_COVER_WINDING_MIXED;
@@ -18922,27 +18981,64 @@ hk_vs_analyze_coverage(const nir_shader *vs, bool notes)
          : 3;
 
    bool any_neg_z = false;
-   for (unsigned k = 0; k < check_verts; ++k)
+   bool const_z = true;
+   for (unsigned k = 0; k < check_verts; ++k) {
       any_neg_z |= neg_z[k];
+      if (!z_exact[k] || z[k] != z[0])
+         const_z = false;
+   }
    if (any_neg_z)
       out.mask |= HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT;
+   if (const_z) {
+      out.z_mask = HK_VS_COVER_Z_CONST_BIT;
+      out.const_z = z[0] == 0.0f ? 0.0f : z[0];
+   }
 
-   float tx[6], ty[6];
-   if (hk_vs_eval_positions(vs, check_verts, false, false, any_neg_z, tx, ty) &&
+   float tx[6], ty[6], tz[6];
+   bool checked_fv = false, checked_fi = false;
+   if (hk_vs_eval_positions(vs, check_verts, false, false, any_neg_z,
+                            tx, ty, tz) &&
        memcmp(tx, x, check_verts * sizeof(float)) == 0 &&
        memcmp(ty, y, check_verts * sizeof(float)) == 0) {
       out.mask |= HK_VS_COVER_INDEP_FIRST_VERTEX_BIT |
                   HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT |
                   HK_VS_COVER_INDEP_BOTH_BIT;
+      if (const_z && hk_vs_z_matches(tz, check_verts, z[0])) {
+         out.z_mask |= HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT |
+                       HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT |
+                       HK_VS_COVER_Z_INDEP_BOTH_BIT;
+      }
    } else {
-      if (hk_vs_eval_positions(vs, check_verts, false, true, any_neg_z, tx, ty) &&
+      checked_fv = true;
+      if (hk_vs_eval_positions(vs, check_verts, false, true, any_neg_z,
+                               tx, ty, tz) &&
           memcmp(tx, x, check_verts * sizeof(float)) == 0 &&
-          memcmp(ty, y, check_verts * sizeof(float)) == 0)
+          memcmp(ty, y, check_verts * sizeof(float)) == 0) {
          out.mask |= HK_VS_COVER_INDEP_FIRST_VERTEX_BIT;
-      if (hk_vs_eval_positions(vs, check_verts, true, false, any_neg_z, tx, ty) &&
+         if (const_z && hk_vs_z_matches(tz, check_verts, z[0]))
+            out.z_mask |= HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT;
+      }
+      checked_fi = true;
+      if (hk_vs_eval_positions(vs, check_verts, true, false, any_neg_z,
+                               tx, ty, tz) &&
           memcmp(tx, x, check_verts * sizeof(float)) == 0 &&
-          memcmp(ty, y, check_verts * sizeof(float)) == 0)
+          memcmp(ty, y, check_verts * sizeof(float)) == 0) {
          out.mask |= HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT;
+         if (const_z && hk_vs_z_matches(tz, check_verts, z[0]))
+            out.z_mask |= HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT;
+      }
+   }
+   if (const_z && !(out.z_mask & HK_VS_COVER_Z_INDEP_BOTH_BIT)) {
+      if (!checked_fv &&
+          hk_vs_eval_positions(vs, check_verts, false, true, any_neg_z,
+                               tx, ty, tz) &&
+          hk_vs_z_matches(tz, check_verts, z[0]))
+         out.z_mask |= HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT;
+      if (!checked_fi &&
+          hk_vs_eval_positions(vs, check_verts, true, false, any_neg_z,
+                               tx, ty, tz) &&
+          hk_vs_z_matches(tz, check_verts, z[0]))
+         out.z_mask |= HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT;
    }
    return out;
 }
@@ -29208,6 +29304,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             (vs_cover.mask & HK_VS_COVER_SHAPES_MASK) != 0;
          shader->info.vs.covers_clip_mask = vs_cover.mask;
          shader->info.vs.covers_clip_winding = vs_cover.winding;
+         shader->info.vs.covers_clip_z_mask = vs_cover.z_mask;
+         shader->info.vs.covers_clip_z = vs_cover.const_z;
          shader->info.vs.position = vs_cover.position;
          shader->info.vs.note = vs_cover.note;
          struct hk_vs_position *pos = &shader->info.vs.position;

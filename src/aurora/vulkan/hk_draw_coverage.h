@@ -1170,7 +1170,11 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
    }
 
    enum hk_vs_cover_winding winding;
-   if (!hk_vs_buffer_coverage(pos, d->shape, &winding)) {
+   const bool covered =
+      d->has_clip_rect
+         ? hk_vs_buffer_coverage_rect(pos, d->shape, d->clip_rect, &winding)
+         : hk_vs_buffer_coverage(pos, d->shape, &winding);
+   if (!covered) {
       if (order.detail) {
          float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX;
          for (unsigned i = 0; i < d->count; ++i) {

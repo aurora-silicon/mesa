@@ -630,17 +630,19 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
                   uint meta_layer_stride_tl, uint body_layer_stride_uint4,
                   uint meta_tile_h_log2, uint blocksize_B_log2__5,
                   uint samples_log2__3, uint a,
-                  uint b, uint c, uint d, uint solid_mode)
+                  uint b, uint c, uint d, uint solid_mode,
+                  uint tile_x_off, uint tile_y_off)
 {
    uint samples = 1 << samples_log2__3;
    uint blocksize_B = 1 << blocksize_B_log2__5;
+   uint3 tile_id = cl_global_id + (uint3)(tile_x_off, tile_y_off, 0);
 
    /* Set the tile to be solid */
-   meta[index_metadata(cl_global_id, width_tl, height_tl, meta_layer_stride_tl)] =
+   meta[index_metadata(tile_id, width_tl, height_tl, meta_layer_stride_tl)] =
       solid_mode;
 
-   ushort2 coord_el = (ushort2)(cl_global_id.x << 4,
-                                cl_global_id.y << meta_tile_h_log2);
+   ushort2 coord_el = (ushort2)(tile_id.x << 4,
+                                tile_id.y << meta_tile_h_log2);
 
    /* Calculate the offset of the tile in the body buffer */
    ushort2 dim_sa = (ushort2)(width_tl << 4, height_tl << meta_tile_h_log2);
@@ -659,7 +661,7 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
     */
    blocksize_B *= samples;
    uint64_t body_offs = ((uint64_t)twiddled * blocksize_B) / sizeof(uint4);
-   body_offs += (uint64_t)cl_global_id.z * body_layer_stride_uint4;
+   body_offs += (uint64_t)tile_id.z * body_layer_stride_uint4;
 
    /* Write 8 copies of the clear colour. We vectorize with 128-bit writes,
     * unless 8 copies would be less than 128-bit which only occurs for 8-bit
