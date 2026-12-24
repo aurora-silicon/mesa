@@ -414,14 +414,6 @@ fs2cs_topology_and_count_ok(VkPrimitiveTopology topo, uint32_t count,
    }
 }
 
-static inline bool
-fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
-{
-   return api && api->late_desc_lazy_twin &&
-          (api->border_source || api->minmax_source || api->min_lod_source ||
-           api->lod_bias_source || api->long_texel_source);
-}
-
 unsigned
 hk_fs2cs_pbe_set(const struct hk_shader *vs, const struct hk_shader *fs)
 {
@@ -525,10 +517,9 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
     * are admitted and recorded as HK_LAZY_TWIN_SITE_FS2CS sites in
     * hk_fs2cs_execute_pending() so submit-time patching upgrades the fused
     * CDM dispatch if emulation activates after vkEndCommandBuffer(). */
-   if (unlikely((fs2cs_shader_has_late_lazy_source(vs_api) &&
-                 !vs_api->lazy_twin_ref) ||
-                (fs2cs_shader_has_late_lazy_source(fs_api) &&
-                 !fs_api->lazy_twin_ref)))
+   if (unlikely(
+          (hk_api_shader_is_late_lazy(vs_api) && !vs_api->lazy_twin_ref) ||
+          (hk_api_shader_is_late_lazy(fs_api) && !fs_api->lazy_twin_ref)))
       return false;
 
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
@@ -1696,8 +1687,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
     * source, snapshot the full root table so submit-time patching can rebuild
     * constants and uniform DMA ranges for the promoted twin. */
    const bool needs_lazy_site =
-      fs2cs_shader_has_late_lazy_source(vs_api) ||
-      fs2cs_shader_has_late_lazy_source(fs_api);
+      hk_api_shader_is_late_lazy(vs_api) || hk_api_shader_is_late_lazy(fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
       if (agx2 || agx_chip_is_agx3d(dev->dev.chip)) {
@@ -1858,43 +1848,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    if (unlikely(needs_lazy_site && dispatch_record)) {
-      const uint32_t vs_min_lod =
-         (vs_api->late_desc_lazy_twin && vs_api->min_lod_source)
-            ? (vs_api->min_lod_candidate_mask & ~vs_api->min_lod_emulated_mask)
-            : 0;
-      const uint32_t fs_min_lod =
-         (fs_api->late_desc_lazy_twin && fs_api->min_lod_source)
-            ? (fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask)
-            : 0;
-      const uint8_t vs_lod_bias =
-         (vs_api->late_desc_lazy_twin && vs_api->lod_bias_source)
-            ? vs_api->lod_bias_trigger_mask
-            : 0;
-      const uint8_t fs_lod_bias =
-         (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
-            ? fs_api->lod_bias_trigger_mask
-            : 0;
-      const uint8_t vs_long_texel =
-         (vs_api->late_desc_lazy_twin && vs_api->long_texel_source)
-            ? vs_api->long_texel_trigger_mask
-            : 0;
-      const uint8_t fs_long_texel =
-         (fs_api->late_desc_lazy_twin && fs_api->long_texel_source)
-            ? fs_api->long_texel_trigger_mask
-            : 0;
+      const struct hk_lazy_twin_needs vs_needs =
+         hk_api_shader_lazy_twin_needs(vs_api);
+      const struct hk_lazy_twin_needs fs_needs =
+         hk_api_shader_lazy_twin_needs(fs_api);
+      const struct hk_lazy_twin_needs needs = {
+         .border = vs_needs.border || fs_needs.border,
+         .lod_bias_trigger_mask =
+            vs_needs.lod_bias_trigger_mask | fs_needs.lod_bias_trigger_mask,
+         .long_texel_trigger_mask =
+            vs_needs.long_texel_trigger_mask | fs_needs.long_texel_trigger_mask,
+         .min_lod_unemulated_mask =
+            vs_needs.min_lod_unemulated_mask | fs_needs.min_lod_unemulated_mask,
+         .minmax_set_mask = vs_needs.minmax_set_mask | fs_needs.minmax_set_mask,
+      };
       struct hk_lazy_twin_site site = {
          .kind = HK_LAZY_TWIN_SITE_FS2CS,
          .cs = target_cs,
          .record = dispatch_record,
-         .needs_border =
-            (vs_api->late_desc_lazy_twin && vs_api->border_source != NULL) ||
-            (fs_api->late_desc_lazy_twin && fs_api->border_source != NULL),
-         .needs_minmax =
-            (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
-            (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
-         .lod_bias_trigger_mask = vs_lod_bias | fs_lod_bias,
-         .long_texel_trigger_mask = vs_long_texel | fs_long_texel,
-         .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
          .root_gpu = root_alloc.gpu,
          .root_cpu = root_alloc.cpu,
          .root_size = (uint32_t)root_size,
@@ -1904,21 +1875,13 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             .key = key,
             .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
             .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
-            .vs_lod_bias_trigger_mask = vs_lod_bias,
-            .fs_lod_bias_trigger_mask = fs_lod_bias,
-            .vs_long_texel_trigger_mask = vs_long_texel,
-            .fs_long_texel_trigger_mask = fs_long_texel,
+            .vs_lod_bias_trigger_mask = vs_needs.lod_bias_trigger_mask,
+            .fs_lod_bias_trigger_mask = fs_needs.lod_bias_trigger_mask,
+            .vs_long_texel_trigger_mask = vs_needs.long_texel_trigger_mask,
+            .fs_long_texel_trigger_mask = fs_needs.long_texel_trigger_mask,
          },
       };
-      const uint16_t fs2cs_minmax_mask =
-         (vs_api->late_desc_lazy_twin && vs_api->minmax_source
-             ? vs_api->minmax_set_mask
-             : 0) |
-         (fs_api->late_desc_lazy_twin && fs_api->minmax_source
-             ? fs_api->minmax_set_mask
-             : 0);
-      hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
-                                        fs2cs_minmax_mask);
+      hk_cmd_lazy_twin_site_init_needs(cmd, &site, &gfx->descriptors, &needs);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
    }
 

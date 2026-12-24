@@ -836,21 +836,26 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
 }
 
 void
-hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
-                                  struct hk_lazy_twin_site *site,
-                                  const struct hk_descriptor_state *desc,
-                                  uint16_t minmax_set_mask)
+hk_cmd_lazy_twin_site_init_needs(struct hk_cmd_buffer *cmd,
+                                 struct hk_lazy_twin_site *site,
+                                 const struct hk_descriptor_state *desc,
+                                 const struct hk_lazy_twin_needs *needs)
 {
+   const uint16_t minmax_set_mask = needs->minmax_set_mask;
+
+   site->needs_border = needs->border;
+   site->needs_minmax = false;
+   site->lod_bias_trigger_mask = needs->lod_bias_trigger_mask;
+   site->long_texel_trigger_mask = needs->long_texel_trigger_mask;
+   site->min_lod_unemulated_mask = needs->min_lod_unemulated_mask;
    site->minmax_scoped = true;
    site->minmax_desc_buf = false;
    site->patched_minmax = false;
    site->minmax_uab_count = 0;
    site->minmax_uab_first = 0;
 
-   if (!site->needs_minmax || !minmax_set_mask) {
-      site->needs_minmax = false;
+   if (!minmax_set_mask)
       return;
-   }
 
    const uint16_t non_embedded_buf =
       ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask) &
@@ -879,8 +884,19 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       site->minmax_uab_count = count;
    }
 
-   if (!site->minmax_desc_buf && !site->minmax_uab_count)
-      site->needs_minmax = false;
+   site->needs_minmax = site->minmax_desc_buf || site->minmax_uab_count;
+}
+
+void
+hk_cmd_lazy_twin_site_init_shader(struct hk_cmd_buffer *cmd,
+                                  struct hk_lazy_twin_site *site,
+                                  const struct hk_descriptor_state *desc,
+                                  const struct hk_api_shader *api)
+{
+   const struct hk_lazy_twin_needs needs = hk_api_shader_lazy_twin_needs(api);
+
+   site->ref = api->lazy_twin_ref;
+   hk_cmd_lazy_twin_site_init_needs(cmd, site, desc, &needs);
 }
 
 /* Keep ref alive until hk_cmd_buffer_reset_lazy_twin_sites(). */
@@ -11139,14 +11155,21 @@ static bool
 hk_gfx_fs_late_lazy(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const struct hk_api_shader *api = hk_bound_fs_obj(gfx);
-   return !cmd->in_meta && api && api->late_desc_lazy_twin &&
-          (api->border_source ||
-           (api->minmax_source &&
-            hk_descriptor_state_may_need_late_minmax(&gfx->descriptors,
-                                                     api->minmax_set_mask)) ||
-           api->min_lod_source || api->lod_bias_source ||
-           api->long_texel_source);
+   return !cmd->in_meta && hk_descriptor_state_is_late_lazy(
+                              &gfx->descriptors, hk_bound_fs_obj(gfx));
+}
+
+/* The same for the bound vertex shader, where it is the hardware vertex
+ * program (hk_cmd_note_vs_lazy_twin_site()). */
+static bool
+hk_gfx_vs_late_lazy(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   return !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+          !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+          !gfx->shaders[MESA_SHADER_MESH] &&
+          hk_descriptor_state_is_late_lazy(&gfx->descriptors,
+                                           gfx->shaders[MESA_SHADER_VERTEX]);
 }
 
 bool
@@ -11194,22 +11217,11 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
          fs_launch->root_dirty_deps == 0xff
             ? hk_root_dirty(desc)
             : (non_general_dirty & fs_launch->root_dirty_deps) != 0;
-      const struct hk_api_shader *vs_api =
-         !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-         !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH]
-            ? gfx->shaders[MESA_SHADER_VERTEX]
-            : NULL;
-      const bool vs_late_lazy =
-         vs_api && vs_api->late_desc_lazy_twin &&
-         (vs_api->border_source ||
-          (vs_api->minmax_source &&
-           hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
-          vs_api->min_lod_source || vs_api->lod_bias_source ||
-          vs_api->long_texel_source);
-      const bool fs_late_lazy = hk_gfx_fs_late_lazy(cmd);
+      const bool late_lazy =
+         hk_gfx_vs_late_lazy(cmd) || hk_gfx_fs_late_lazy(cmd);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
                          vs_needs_root || fs_needs_root ||
-                         ((vs_late_lazy || fs_late_lazy) && hk_root_dirty(desc));
+                         (late_lazy && hk_root_dirty(desc));
       const uint16_t dirty_sets = desc->fast_sets_dirty | desc->uab_sets_mask;
       const bool dynbuf_may_change =
          (eff_dirty & HK_ROOT_DIRTY_DYNBUF) != 0 || sets_only_other ||
@@ -11401,17 +11413,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
    const uint8_t dirty_mask = desc->root_change.dirty_mask;
-   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
-   const bool vs_late_lazy =
-      !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-      !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH] &&
-      vs_api && vs_api->late_desc_lazy_twin &&
-      (vs_api->border_source ||
-       (vs_api->minmax_source &&
-        hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
-       vs_api->min_lod_source || vs_api->lod_bias_source ||
-       vs_api->long_texel_source);
-   if (vs_late_lazy &&
+   if (hk_gfx_vs_late_lazy(cmd) &&
        (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
                        HK_ROOT_DIRTY_VB_CLAMP)))
       return 0;

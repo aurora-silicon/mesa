@@ -994,6 +994,20 @@ hk_descriptor_state_may_need_late_minmax(const struct hk_descriptor_state *desc,
    return (late_sets & minmax_set_mask) != 0;
 }
 
+/* hk_api_shader_is_late_lazy() with `desc` bound: a min/max sampler can only
+ * turn up after recording in a set that may be written that late. */
+static inline bool
+hk_descriptor_state_is_late_lazy(const struct hk_descriptor_state *desc,
+                                 const struct hk_api_shader *api)
+{
+   return api && api->late_desc_lazy_twin &&
+          (api->border_source ||
+           (api->minmax_source && hk_descriptor_state_may_need_late_minmax(
+                                     desc, api->minmax_set_mask)) ||
+           api->min_lod_source || api->lod_bias_source ||
+           api->long_texel_source);
+}
+
 /* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
  * table materialization (agx3_g18_tables). Supports ordinary bound sets
  * (excluding update-after-bind) and inline push descriptor sets; refuses
@@ -2753,6 +2767,15 @@ hk_gfx_invalidate_fs_root(struct hk_graphics_state *gfx)
    gfx->fs_root_cpu_cached = false;
 }
 
+/* The workgroup size that the application dispatched, and how the launched one
+ * came from it. All zero outside dispatch_grid_shader_impl(). */
+struct hk_dispatched_local {
+   uint16_t size[3];
+   bool coalesced;
+   bool split;
+   bool in_threads;
+};
+
 struct hk_compute_state {
    struct hk_descriptor_state descriptors;
    struct hk_api_shader *shader;
@@ -2779,12 +2802,8 @@ struct hk_compute_state {
     * ray-traversal dispatch must materialize the deferred visibility flush for
     * the hardware ray-tracing unit. */
    bool cdm_stream_has_as_build;
-   /* Unsplit workgroup size and reshaping flags for the active dispatch in
-    * dispatch_grid_shader_impl(), consumed by lazy-twin site recording. */
-   uint16_t lazy_unsplit_local[3];
-   bool lazy_coalesced_local;
-   bool lazy_split_local;
-   bool lazy_in_threads;
+   /* Of the active dispatch, consumed by lazy-twin site recording. */
+   struct hk_dispatched_local lazy_local;
 };
 
 /*
@@ -6609,10 +6628,46 @@ uint64_t hk_lazy_twin_patch_build_root(
    const struct hk_shader *twin_s, mesa_shader_stage stage,
    const struct hk_root_descriptor_table **root_cpu_out);
 
-void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
+/* What a patch site has to watch for a late lazy-twin shader. */
+struct hk_lazy_twin_needs {
+   bool border;
+   uint8_t lod_bias_trigger_mask;
+   uint8_t long_texel_trigger_mask;
+   uint32_t min_lod_unemulated_mask;
+   uint16_t minmax_set_mask;
+};
+
+/* All zero for a shader that no lazy twin can replace late. */
+static inline struct hk_lazy_twin_needs
+hk_api_shader_lazy_twin_needs(const struct hk_api_shader *api)
+{
+   if (!hk_api_shader_is_late_lazy(api))
+      return (struct hk_lazy_twin_needs){0};
+
+   return (struct hk_lazy_twin_needs){
+      .border = api->border_source != NULL,
+      .lod_bias_trigger_mask =
+         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
+      .long_texel_trigger_mask =
+         api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .minmax_set_mask = api->minmax_source ? api->minmax_set_mask : 0,
+   };
+}
+
+/* Fill in what `site` has to watch, with `desc` bound. */
+void hk_cmd_lazy_twin_site_init_needs(struct hk_cmd_buffer *cmd,
+                                      struct hk_lazy_twin_site *site,
+                                      const struct hk_descriptor_state *desc,
+                                      const struct hk_lazy_twin_needs *needs);
+/* The same and the shader to replace, for a site of one shader. */
+void hk_cmd_lazy_twin_site_init_shader(struct hk_cmd_buffer *cmd,
                                        struct hk_lazy_twin_site *site,
                                        const struct hk_descriptor_state *desc,
-                                       uint16_t minmax_set_mask);
+                                       const struct hk_api_shader *api);
 /* Add a patch site if a lazy twin may still replace its shader. Returns one
  * more than the site's index in cmd->lazy_twin_sites, or 0 if none was added. */
 uint32_t hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,

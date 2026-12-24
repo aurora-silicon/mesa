@@ -27880,9 +27880,7 @@ hk_sparse_bda_twin(struct hk_device *dev, struct hk_api_shader *obj)
 struct hk_api_shader *
 hk_fbl_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
-   if (obj->late_desc_lazy_twin &&
-       (obj->border_source || obj->minmax_source || obj->min_lod_source ||
-        obj->lod_bias_source || obj->long_texel_source)) {
+   if (hk_api_shader_is_late_lazy(obj)) {
       struct hk_api_shader *full = hk_resolve_emulation_twin(dev, obj, true);
       if (!full)
          return NULL;
@@ -27928,9 +27926,7 @@ VkResult
 hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
                 const struct hk_shader *mesh, struct hk_api_shader **out)
 {
-   if (obj->late_desc_lazy_twin &&
-       (obj->border_source || obj->minmax_source || obj->min_lod_source ||
-        obj->lod_bias_source || obj->long_texel_source)) {
+   if (hk_api_shader_is_late_lazy(obj)) {
       struct hk_api_shader *full = hk_resolve_emulation_twin(dev, obj, true);
       if (!full) {
          *out = NULL;
@@ -31696,9 +31692,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       }
    }
 
-   if (obj->late_desc_lazy_twin &&
-       (obj->border_source || obj->minmax_source || obj->min_lod_source ||
-        obj->lod_bias_source || obj->long_texel_source)) {
+   if (hk_api_shader_is_late_lazy(obj)) {
       obj->lazy_twin_ref = hk_lazy_twin_ref_create(obj);
       if (!obj->lazy_twin_ref) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
