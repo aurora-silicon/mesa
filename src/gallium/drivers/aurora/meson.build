@@ -578,6 +578,20 @@ if with_tests and with_tools.contains('drm-shim')
     build_by_default : false,
   )
 
+  foreach chip : ['g17s', 'g17s-kernel']
+    test(
+      'asahi-' + chip + '-buffer-fallback',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_vs_query_test, 'buffer-fallback',
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g13g', 'g15c', 'g15s', 'g17p', 't6041']
     foreach mode : ['vs', 'query']
       test(

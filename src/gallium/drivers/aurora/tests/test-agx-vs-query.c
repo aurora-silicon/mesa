@@ -2108,6 +2108,45 @@ check_query_timestamp_after_flush(struct pipe_context *pctx)
    return true;
 }
 
+/* This shim checks M5 commands but does not execute the clear or query
+ * kernel. Seed a completed query directly, as in check_queries(). */
+static bool
+check_buffer_fallback(struct pipe_context *pctx)
+{
+   uint32_t data[16];
+   memset(data, 0xff, sizeof(data));
+   struct pipe_resource *buffer = pipe_buffer_create_with_data(
+      pctx, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT, sizeof(data), data);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(buffer && pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   struct agx_query *query = (void *)pq;
+   CHECK(query->bo);
+   *(uint64_t *)query->ptr.cpu = 777;
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U64, 0, buffer, 8);
+   pctx->destroy_query(pctx, pq);
+
+   uint64_t copied = UINT64_MAX;
+   pipe_buffer_read(pctx, buffer, 8, sizeof(copied), &copied);
+
+   /* Exercise both the 16-byte and the 4-byte fill kernels. */
+   const uint32_t clear[] = {0x01020304, 0x05060708};
+   pctx->clear_buffer(pctx, buffer, 0, sizeof(data), &clear[0], 4);
+   pctx->clear_buffer(pctx, buffer, 4, 8, &clear[1], 4);
+   pipe_buffer_read(pctx, buffer, 0, sizeof(data), data);
+   pipe_resource_reference(&buffer, NULL);
+
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
+      wrong += data[i] != clear[i == 1 || i == 2];
+   if (wrong)
+      fprintf(stderr, "%u incorrect words after buffer clears\n", wrong);
+   CHECK(copied == 777);
+   CHECK(wrong == 0);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2132,6 +2171,8 @@ main(int argc, char **argv)
    if (argc == 2) {
       if (strcmp(argv[1], "vs") == 0) {
          ok = check_vs(pctx);
+      } else if (strcmp(argv[1], "buffer-fallback") == 0) {
+         ok = check_buffer_fallback(pctx);
       } else if (strcmp(argv[1], "query") == 0) {
          ok = check_queries(pctx) && check_query_qbo_clamp(pctx) &&
               check_query_oob_index(pctx) && check_query_oob_buffer(pctx) &&
