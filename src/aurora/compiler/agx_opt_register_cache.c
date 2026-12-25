@@ -695,6 +695,130 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
          }
       }
    }
+
+   if (!track_tps || ctx->scratch_size_B <= ctx->spill_base_B)
+      return;
+
+   /* Global unread-slot TPS store elimination: after local STACK_LOAD
+    * forwarding above, a static scalar STACK_STORE into an allocator spill
+    * slot whose written TPS half-slots are never read by any surviving
+    * STACK_LOAD anywhere in the shader is dead. Fail closed on any dynamic or
+    * non-scalar STACK_LOAD or stack-frame adjustment instruction. */
+   uint32_t max_read_half = 0;
+   bool has_spill_store = false;
+   bool has_non_static_store = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_STACK_ADJUST || I->op == AGX_OPCODE_STACK_MAP ||
+          I->op == AGX_OPCODE_STACK_UNMAP)
+         return;
+      if (I->op == AGX_OPCODE_STACK_LOAD) {
+         bool is_store = false;
+         uint32_t tps_half = 0;
+         unsigned count = 0;
+         if (!agx_is_static_scalar_stack_op(I, &is_store, &tps_half, &count) ||
+             is_store || tps_half + count > 8192u)
+            return;
+         max_read_half = MAX2(max_read_half, tps_half + count);
+      } else if (I->op == AGX_OPCODE_STACK_STORE) {
+         bool is_store = false;
+         uint32_t tps_half = 0;
+         unsigned count = 0;
+         if (agx_is_static_scalar_stack_op(I, &is_store, &tps_half, &count) &&
+             is_store) {
+            if (tps_half * 2u >= ctx->spill_base_B)
+               has_spill_store = true;
+         } else {
+            has_non_static_store = true;
+         }
+      }
+   }
+
+   if (!has_spill_store)
+      return;
+
+   BITSET_WORD *tps_read =
+      max_read_half ? BITSET_CALLOC(max_read_half) : NULL;
+   if (max_read_half && !tps_read)
+      return;
+
+   if (tps_read) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD)
+            continue;
+         bool is_store = false;
+         uint32_t tps_half = 0;
+         unsigned count = 0;
+         if (!agx_is_static_scalar_stack_op(I, &is_store, &tps_half, &count) ||
+             is_store)
+            continue;
+         for (unsigned c = 0; c < count; ++c)
+            BITSET_SET(tps_read, tps_half + c);
+      }
+   }
+
+   bool removed_store = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_STACK_STORE)
+         continue;
+      bool is_store = false;
+      uint32_t tps_half = 0;
+      unsigned count = 0;
+      if (!agx_is_static_scalar_stack_op(I, &is_store, &tps_half, &count) ||
+          !is_store || tps_half * 2u < ctx->spill_base_B)
+         continue;
+
+      bool any_read = false;
+      if (tps_read) {
+         for (unsigned c = 0; c < count; ++c) {
+            if (tps_half + c < max_read_half &&
+                BITSET_TEST(tps_read, tps_half + c)) {
+               any_read = true;
+               break;
+            }
+         }
+      }
+      if (!any_read) {
+         agx_remove_instruction(I);
+         removed_store = true;
+      }
+   }
+
+   free(tps_read);
+
+   /* Shrink the static TPS scratch frame when eliminating unread tail spill
+    * stores reduces the highest surviving TPS byte offset. */
+   if (removed_store && !has_non_static_store &&
+       ctx->scratch_size_B > ctx->spill_base_B) {
+      uint32_t max_used_B = ctx->spill_base_B;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD && I->op != AGX_OPCODE_STACK_STORE)
+            continue;
+         bool is_store = false;
+         uint32_t tps_half = 0;
+         unsigned count = 0;
+         if (!agx_is_static_scalar_stack_op(I, &is_store, &tps_half, &count))
+            continue;
+         (void)is_store;
+         max_used_B = MAX2(max_used_B, (tps_half + count) * 2u);
+      }
+
+      const uint32_t old_aligned_B = align(ctx->scratch_size_B, 4u);
+      const uint32_t frame_align = is_g18g ? 16u : 4u;
+      const uint32_t new_B = max_used_B ? align(max_used_B, frame_align) : 0u;
+      if (new_B < ctx->scratch_size_B) {
+         ctx->scratch_size_B = new_B;
+         if (ctx->out && !ctx->is_preamble) {
+            ctx->out->scratch_size = new_B;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                ctx->out->agx3_spectpr_scratch_size == old_aligned_B + 16u &&
+                ctx->agx3_atomic_return_tps_half == old_aligned_B / 2u) {
+               const uint32_t new_aligned_B = align(new_B, 4u);
+               ctx->agx3_atomic_return_tps_half = new_aligned_B / 2u;
+               ctx->out->agx3_spectpr_scratch_size = new_aligned_B + 16u;
+            }
+         }
+      }
+   }
 }
 
 /* agx_opt_break_if moves a conditional break into the block after its if,
