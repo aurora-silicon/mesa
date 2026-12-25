@@ -590,11 +590,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &arr, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      const bool expect_arr =
-         expect_r11_mip_array ||
-         (!nocompress &&
-          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &arr));
-      assert(layout->compressed == expect_arr);
+      assert(layout->compressed == expect_r11_mip_array);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -741,11 +737,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      const bool expect_cube =
-         expect_r11_mip_array ||
-         (!nocompress &&
-          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube));
-      assert(layout->compressed == expect_cube);
+      assert(layout->compressed == expect_r11_mip_array);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -811,12 +803,8 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       };
       VkImage image = VK_NULL_HANDLE;
       assert(hk_CreateImage(device, &mut, NULL, &image) == VK_SUCCESS);
-      const bool expect_mut =
-         expect_r11_mip_array ||
-         (!nocompress &&
-          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &mut));
       assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-             expect_mut);
+             expect_r11_mip_array);
       hk_DestroyImage(device, image, NULL);
 
       fmt_list.viewFormatCount = ARRAY_SIZE(r11_and_r32u);
@@ -1375,10 +1363,7 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      const bool expect_r11 =
-         expect_m5 ||
-         hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube);
-      assert(layout->compressed == expect_r11);
+      assert(layout->compressed == expect_m5);
       if (expect_m5) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);
