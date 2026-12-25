@@ -1326,7 +1326,7 @@ test_block_clamps_negatives(unsigned mode)
    if (mode == 4)
       sum = nir_reduce(&b, sum, .reduction_op = nir_op_fadd);
    if (mode == 5)
-      sum = nir_fddx(&b, sum);
+      sum = nir_ddx(&b, sum);
    if (mode == 1) {
       nir_store_var(&b, esc, sum, 1);
       nir_pop_if(&b, NULL);

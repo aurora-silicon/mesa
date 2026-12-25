@@ -2482,21 +2482,12 @@ blk_tail_instr_forbidden(nir_instr *instr)
    case nir_instr_type_deref:
       return true;
    case nir_instr_type_intrinsic:
+      /* Covers barriers, subgroup/quad ops, explicit ddx/ddy intrinsics
+       * (flagged NIR_INTRINSIC_QUADGROUP), demote/terminate, and AGX
+       * wave/workgroup ops. */
       return agx_nir_lane_dependent(nir_instr_as_intrinsic(instr));
    case nir_instr_type_tex:
       return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
-   case nir_instr_type_alu:
-      switch (nir_instr_as_alu(instr)->op) {
-      case nir_op_fddx:
-      case nir_op_fddy:
-      case nir_op_fddx_fine:
-      case nir_op_fddy_fine:
-      case nir_op_fddx_coarse:
-      case nir_op_fddy_coarse:
-         return true;
-      default:
-         return false;
-      }
    default:
       return false;
    }
