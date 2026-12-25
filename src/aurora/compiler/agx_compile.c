@@ -33133,8 +33133,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
-      try_unhoisted && can_retry &&
-      (agx3b_main || g18g_main || (m5_main && m5_fragment)) &&
+      try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
