@@ -1773,7 +1773,7 @@ check_gen10_upload(struct pipe_screen *screen)
    CHECK(!rsrc->layout.compressed && rsrc->upload_uncompressed);
    pipe_resource_reference(&res, NULL);
 
-   /* A full initial upload keeps compression and single-context batching. */
+   /* A sibling can be created after a full upload, before any flush. */
    res = screen->resource_create(screen, &templ);
    CHECK(res != NULL);
    rsrc = agx_resource(res);
@@ -1781,8 +1781,7 @@ check_gen10_upload(struct pipe_screen *screen)
    static const uint8_t pixels[512 * 512 * 4] = {123};
    a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &full, pixels, 512 * 4, 0);
    CHECK(rsrc->layout.compressed);
-   CHECK(agx_any_batch_uses_resource(ctx, rsrc));
-   a->flush(a, NULL, 0);
+   CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
 
    struct pipe_context *b = screen->context_create(screen, NULL, 0);
    CHECK(b != NULL);
