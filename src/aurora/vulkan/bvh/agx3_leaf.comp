@@ -88,18 +88,18 @@ layout(push_constant) uniform CONSTS
 };
 #endif
 
-bool
-fit_qtb(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
+/* Fit one axis of a QTB block: packs (upper 16 bits of base | exponent),
+ * or returns 0xffu when the bounds cannot be encoded (valid QTB exponents
+ * are in [1, 247]). */
+uint
+fit_qtb_axis(float lo, float hi)
 {
-   for (uint a = 0; a < 3; ++a) {
-      base[a] = origin_down(lo[a]);
-      precise float extent = hi[a] - base[a];
-      if (!finite(base[a]) || !finite(extent))
-         return false;
-      uint e = (floatBitsToUint(extent) >> 23) & 255u;
-      exponent[a] = HK_AGX3_M5_QTB_EXPONENT(e);
-   }
-   return true;
+   float base = origin_down(lo);
+   precise float extent = hi - base;
+   if (!finite(base) || !finite(extent))
+      return 0xffu;
+   uint e = (floatBitsToUint(extent) >> 23) & 255u;
+   return (floatBitsToUint(base) & 0xffff0000u) | HK_AGX3_M5_QTB_EXPONENT(e);
 }
 
 /* A triangle record holds four vertices and two primitive words. The
@@ -603,30 +603,47 @@ main()
    vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
    vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
    vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
-   uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
+   uint group_lane = gl_SubgroupInvocationID & ~7u;
+   uint type0 = subgroupShuffle(my_type, group_lane);
 
    /* Fit the QTB header into 3 packed uint32s so block_lo/block_hi (6 floats)
     * die before root_word(), and publish refit parent bounds right after
-    * fit_root() so node_lo/node_hi (6 floats) also die before root_word()
-    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure). */
+    * fit_root_axis() so node_lo/node_hi (6 floats) also die before root_word()
+    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure). Each QTB quad
+    * distributes its three axes across lanes 0..2, and each 8-lane node
+    * distributes its three root axes across lanes 0..2. */
    uvec3 qtb_hdr = uvec3(0u);
+#if !defined(HK_AGX3_LEAF_ONLY) || HK_AGX3_LEAF_ONLY == HK_AGX3_NODE_LEAF
+   uint quad_lane = gl_SubgroupInvocationID & ~3u;
+   uint qtb_lane = HK_AGX3_M5_QTB_LANE(lane);
+   uint qtb_axis = 0xffu;
+   if (live && loaded_bad == 0u && leaf && (lane & ~3u) < count && qtb_lane < 3u)
+      qtb_axis = fit_qtb_axis(block_lo[qtb_lane], block_hi[qtb_lane]);
+   uvec3 qtb_fit = uvec3(subgroupShuffle(qtb_axis, quad_lane),
+                         subgroupShuffle(qtb_axis, quad_lane + 1u),
+                         subgroupShuffle(qtb_axis, quad_lane + 2u));
    if (live && loaded_bad == 0u && leaf && lane < count) {
-      vec3 qbase;
-      uvec3 qexp;
-      if (fit_qtb(block_lo, block_hi, qbase, qexp)) {
-         qtb_hdr = uvec3(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
-                         (floatBitsToUint(qbase.y) >> 16) |
-                            (floatBitsToUint(qbase.z) & 0xffff0000u),
+      uvec3 qexp = qtb_fit & 0xffu;
+      if (all(notEqual(qexp, uvec3(0xffu)))) {
+         qtb_hdr = uvec3(6u | (qexp.z << 8) | (qtb_fit.x & 0xffff0000u),
+                         (qtb_fit.y >> 16) | (qtb_fit.z & 0xffff0000u),
                          qexp.x | (qexp.y << 8));
       } else {
          my_bad |= HK_AGX3_LEAF_RANGE;
       }
    }
-   vec3 base;
-   uvec3 exponent;
+#endif
+   uint root_axis = 255u;
+   if (live && loaded_bad == 0u && lane < 3u)
+      root_axis = fit_root_axis(node_lo[lane], node_hi[lane]);
+   uvec3 root_fit = uvec3(subgroupShuffle(root_axis, group_lane),
+                          subgroupShuffle(root_axis, group_lane + 1u),
+                          subgroupShuffle(root_axis, group_lane + 2u));
    uint64_t my_root = 0ul;
    if (live && loaded_bad == 0u) {
-      bool ok = fit_root(node_lo, node_hi, base, exponent);
+      uvec3 exponent = root_fit & 0xffu;
+      bool ok = all(notEqual(exponent, uvec3(255u)));
+      vec3 base = uintBitsToFloat(root_fit & 0xffff0000u);
 #ifdef HK_AGX3_REFIT
       if (lane == 0 && ok)
          store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);

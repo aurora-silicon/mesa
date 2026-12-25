@@ -888,6 +888,11 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *s10_lane = nir_iand_imm(&b, tid, 31u);
    nir_def *s10_hdr = rt_s10_hdr_addr(&b, s10_warp, s10_lane);
 
+   /* Read the instance pointer first so it overlaps the leaf address and
+    * header SCS reads, letting the instance flags global load issue with the
+    * leaf loads below instead of one SCS round later. */
+   nir_def *s6 = rt_load_s6(&b, tid, rt);
+
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
@@ -920,42 +925,44 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
-      nir_def *d[12];
-      for (unsigned q = 0; q < 3; ++q) {
-         nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
-                                      .align_mul = 16, .access = ro_access);
-         for (unsigned c = 0; c < 4; ++c)
-            d[4 * q + c] = nir_channel(&b, v, c);
-      }
-      nir_def *lo = nir_vec3(&b, d[1], d[2], d[3]);
-      nir_def *hi = nir_vec3(&b, d[4], d[5], d[6]);
-      nir_def *geom_word = d[7];
+      /* Issue the 36 live bytes of the 48-byte AABB record up front (without
+       * ACCESS_CAN_REORDER so AIR does not sink them past opacity/box branches)
+       * alongside the branchless instance flags load, then overlap the s3 ray
+       * read and reciprocal with their latency. */
+      nir_def *v0 = nir_load_global(&b, 4, 32, leaf_va, .align_mul = 16,
+                                    .access = ACCESS_NON_WRITEABLE);
+      nir_def *v1 = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16),
+                                    .align_mul = 16,
+                                    .access = ACCESS_NON_WRITEABLE);
+      nir_def *prim_word =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, leaf_va, 32),
+                         .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
+      nir_def *lo = nir_vec3(&b, nir_channel(&b, v0, 1), nir_channel(&b, v0, 2),
+                             nir_channel(&b, v0, 3));
+      nir_def *hi = nir_vec3(&b, nir_channel(&b, v1, 0), nir_channel(&b, v1, 1),
+                             nir_channel(&b, v1, 2));
+      nir_def *geom_word = nir_channel(&b, v1, 3);
 
-      nir_def *inst_w = rt_select_inst_ptr(&b, rt_load_s6(&b, tid, rt),
-                                           old_status, rt, NULL);
+      nir_def *inst_w = rt_select_inst_ptr(&b, s6, old_status, rt, NULL);
       nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
       nir_def *has_inst = nir_ine_imm(&b, inst_va, 0);
-      nir_def *zero_iflags = nir_imm_int(&b, 0);
-      nir_def *iflags = zero_iflags;
-      nir_push_if(&b, has_inst);
-      {
-         iflags = nir_load_global(&b, 1, 32,
-                                  nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
-                                  .align_mul = 4, .access = ro_access);
-      }
-      nir_pop_if(&b, NULL);
-      iflags = nir_if_phi(&b, iflags, zero_iflags);
+      nir_def *iflags_addr = nir_bcsel(
+         &b, has_inst, nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
+         nir_iadd_imm(&b, leaf_va, 8));
+      nir_def *raw_iflags = nir_load_global(&b, 1, 32, iflags_addr,
+                                            .align_mul = 4, .access = ro_access);
 
+      nir_def *org, *dir;
+      rt_load_ray(&b, tid, has_inst, rt, &org, &dir);
+      nir_def *inv = nir_frcp(&b, dir);
+
+      nir_def *iflags = nir_bcsel(&b, has_inst, raw_iflags, nir_imm_int(&b, 0));
       nir_def *opaque =
          rt_effective_opaque(&b, ray_flags, iflags,
                              nir_iand_imm(&b, geom_word, M5_AABB_OPAQUE));
 
       nir_push_if(&b, nir_inot(&b, rt_opacity_culled(&b, ray_flags, opaque)));
       {
-         nir_def *org, *dir;
-         rt_load_ray(&b, tid, has_inst, rt, &org, &dir);
-
-         nir_def *inv = nir_frcp(&b, dir);
          nir_def *t0 = nir_fmul(&b, nir_fsub(&b, lo, org), inv);
          nir_def *t1 = nir_fmul(&b, nir_fsub(&b, hi, org), inv);
          nir_def *tn3 = nir_fmin(&b, t0, t1);
@@ -985,7 +992,7 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
             {
                nir_def *c_at =
                   rt_s10_cand_addr(&b, s10_warp, s10_lane, old_cnt);
-               nir_def *prim = nir_iand_imm(&b, d[8], M5_PRIM_INDEX_MASK);
+               nir_def *prim = nir_iand_imm(&b, prim_word, M5_PRIM_INDEX_MASK);
                nir_def *geom = nir_iand_imm(&b, geom_word, M5_AABB_GEOMETRY_MASK);
                nir_def *cf = nir_bcsel(
                   &b, opaque,

@@ -388,12 +388,16 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_instance_sbt_index:
       return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
    case nir_ray_query_value_intersection_object_ray_direction: {
+      if (!committed)
+         return rq_load_var(b, index, vars->trav.direction);
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       nir_def *wto_matrix[3];
       hk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
       return hk_mul_vec3_mat(b, rq_load_var(b, index, vars->direction), wto_matrix, false);
    }
    case nir_ray_query_value_intersection_object_ray_origin: {
+      if (!committed)
+         return rq_load_var(b, index, vars->trav.origin);
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       nir_def *wto_matrix[3];
       hk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
@@ -510,10 +514,29 @@ handle_candidate_triangle(nir_builder *b, struct hk_triangle_intersection *inter
 static nir_def *
 lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
+   /* A candidate intersection is only valid while proceed() returns true.
+    * For scalar ray queries, undefine candidate-only fields unconditionally on
+    * entry so enclosing while (rayQueryProceedEXT(...)) loops do not carry dead
+    * candidate payload across back-edges. Keep candidate.instance_addr and
+    * candidate.sbt_offset_and_flags intact because traversal stores live BLAS
+    * instance state in them across proceed() calls. */
+   if (vars->candidate.t->array_length == 1) {
+      nir_def *undef1 = nir_undef(b, 1, 1);
+      nir_def *undef32 = nir_undef(b, 1, 32);
+      nir_def *undef64 = nir_undef(b, 1, 64);
+      nir_def *undef_vec2 = nir_undef(b, 2, 32);
+      rq_store_var(b, index, vars->candidate.primitive_addr, undef64, 0x1);
+      rq_store_var(b, index, vars->candidate.primitive_id, undef32, 0x1);
+      rq_store_var(b, index, vars->candidate.geometry_id_and_flags, undef32, 0x1);
+      rq_store_var(b, index, vars->candidate.intersection_type, undef32, 0x1);
+      rq_store_var(b, index, vars->candidate.opaque, undef1, 0x1);
+      rq_store_var(b, index, vars->candidate.frontface, undef1, 0x1);
+      rq_store_var(b, index, vars->candidate.barycentrics, undef_vec2, 0x3);
+      rq_store_var(b, index, vars->candidate.t, undef32, 0x1);
+   }
+
    nir_variable *inv_dir =
       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
-   nir_store_var(b, inv_dir,
-                 hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
 
    struct hk_ray_traversal_vars trav_vars = {
       .tmax = rq_deref_var(b, index, vars->closest.t),
@@ -549,6 +572,8 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 
    nir_push_if(b, rq_load_var(b, index, vars->incomplete));
    {
+      nir_store_var(b, inv_dir,
+                    hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
       nir_def *incomplete = hk_build_ray_traversal(b, &args);
       rq_store_var(b, index, vars->incomplete,
                    nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);

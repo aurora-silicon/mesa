@@ -532,15 +532,22 @@ inner(uint id)
          my_hi = DEREF(INDEX(vk_aabb, args.bounds, job.first + lane)).max;
       }
    }
+   uint group_lane = gl_SubgroupInvocationID & ~7u;
    vec3 qlo = subgroupClusteredMin(my_lo, 4u);
    vec3 qhi = subgroupClusteredMax(my_hi, 4u);
    vec3 lo = min(qlo, subgroupShuffleXor(qlo, 4u));
    vec3 hi = max(qhi, subgroupShuffleXor(qhi, 4u));
-   vec3 base;
-   uvec3 exponent;
+   uint root_axis = 255u;
+   if (live && count >= 1u && count <= 8u && lane < 3u)
+      root_axis = fit_root_axis(lo[lane], hi[lane]);
+   uvec3 root_fit = uvec3(subgroupShuffle(root_axis, group_lane),
+                          subgroupShuffle(root_axis, group_lane + 1u),
+                          subgroupShuffle(root_axis, group_lane + 2u));
+   uvec3 exponent = root_fit & 0xffu;
+   vec3 base = uintBitsToFloat(root_fit & 0xffff0000u);
    /* The reductions skip the NaN bounds of a child that failed. */
    bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
-             fit_root(lo, hi, base, exponent);
+             all(notEqual(exponent, uvec3(255u)));
    uint64_t word = 0ul;
    if (ok)
       word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot, args.slot_bias,
@@ -1030,15 +1037,22 @@ main()
                   my_hi = DEREF(INDEX(vk_aabb, bounds, job.first + lane)).max;
                }
             }
+            uint group_lane = gl_SubgroupInvocationID & ~7u;
             vec3 qlo = subgroupClusteredMin(my_lo, 4u);
             vec3 qhi = subgroupClusteredMax(my_hi, 4u);
             vec3 lo = min(qlo, subgroupShuffleXor(qlo, 4u));
             vec3 hi = max(qhi, subgroupShuffleXor(qhi, 4u));
-            vec3 base;
-            uvec3 exponent;
+            uint root_axis = 255u;
+            if (live && count >= 1u && count <= 8u && lane < 3u)
+               root_axis = fit_root_axis(lo[lane], hi[lane]);
+            uvec3 root_fit = uvec3(subgroupShuffle(root_axis, group_lane),
+                                   subgroupShuffle(root_axis, group_lane + 1u),
+                                   subgroupShuffle(root_axis, group_lane + 2u));
+            uvec3 exponent = root_fit & 0xffu;
+            vec3 base = uintBitsToFloat(root_fit & 0xffff0000u);
             /* The reductions skip the NaN bounds of a child that failed. */
             bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
-                      fit_root(lo, hi, base, exponent);
+                      all(notEqual(exponent, uvec3(255u)));
             /* Write parent bounds now so lo/hi die before root_word(); overwritten
              * with HK_AGX3_FAILED_BOUNDS below if any child fails. */
             if (lane == 0u && ok)

@@ -25,7 +25,7 @@ RO_TYPE(hk_agx3_retained_job, 4);
 bool
 finite(float x)
 {
-   return !isnan(x) && !isinf(x);
+   return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
 }
 float
 origin_down(float x)
@@ -75,35 +75,47 @@ inv_step(uint exponent)
    return exponent == 254u ? s * 0.5 : s;
 }
 
+/* Fit one axis of a root node: packs (upper 16 bits of base | exponent),
+ * or returns 255u when the bounds cannot be encoded. */
+uint
+fit_root_axis(float lo, float hi)
+{
+   float base = origin_down(lo);
+   precise float extent = hi - base;
+   if (!finite(base) || !finite(extent) || lo > hi)
+      return 255u;
+   precise float unit = extent * (1.0 / 127.0);
+   uint bits = floatBitsToUint(unit);
+   uint e = (bits >> 23) & 255u;
+   if (e != 0u && (bits & 0x7fffffu) != 0u)
+      ++e;
+   e = max(e, 1u);
+   /* step(e) is an exact power of two, so 127.0 * step(e) is exact in f32
+    * (or +inf for e >= 249, where any finite extent satisfies <= 127 * step(e)).
+    * unit = extent * (1.0 / 127.0) is within 1 ULP of extent/127, so at
+    * most one step bump is needed for extent and at most one more when
+    * base + 127 * step(e) rounds below hi. */
+   if (e < 255u && extent > 127.0 * step(e))
+      ++e;
+   if (e < 255u) {
+      precise float hi_bound = base + 127.0 * step(e);
+      if (hi_bound < hi)
+         ++e;
+   }
+   if (e == 255u)
+      return 255u;
+   return (floatBitsToUint(base) & 0xffff0000u) | e;
+}
+
 bool
 fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
 {
-   for (uint a = 0; a < 3; ++a) {
-      base[a] = origin_down(lo[a]);
-      precise float extent = hi[a] - base[a];
-      if (!finite(base[a]) || !finite(extent) || lo[a] > hi[a])
+   for (uint a = 0u; a < 3u; ++a) {
+      uint packed = fit_root_axis(lo[a], hi[a]);
+      if ((packed & 0xffu) == 255u)
          return false;
-      precise float unit = extent * (1.0 / 127.0);
-      uint bits = floatBitsToUint(unit);
-      uint e = (bits >> 23) & 255u;
-      if (e != 0 && (bits & 0x7fffffu) != 0)
-         ++e;
-      e = max(e, 1u);
-      /* step(e) is an exact power of two, so 127.0 * step(e) is exact in f32
-       * (or +inf for e >= 249, where any finite extent satisfies <= 127 * step(e)).
-       * unit = extent * (1.0 / 127.0) is within 1 ULP of extent/127, so at
-       * most one step bump is needed for extent and at most one more when
-       * base + 127 * step(e) rounds below hi. */
-      if (e < 255u && extent > 127.0 * step(e))
-         ++e;
-      if (e < 255u) {
-         precise float hi_bound = base[a] + 127.0 * step(e);
-         if (hi_bound < hi[a])
-            ++e;
-      }
-      if (e == 255u)
-         return false;
-      exponent[a] = e;
+      base[a] = uintBitsToFloat(packed & 0xffff0000u);
+      exponent[a] = packed & 0xffu;
    }
    return true;
 }

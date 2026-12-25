@@ -426,7 +426,8 @@ def_uses_scs_load(nir_def *def, const nir_block *block, const nir_def *needle)
  * therefore the first of the four SCS reads in the entry block (the scheduler
  * keeps them in order), and no global load waits for a later SCS read. */
 static bool
-check_tri_loads_issue_together(nir_shader *nir)
+check_callback_loads_issue_together(nir_shader *nir, unsigned expected_loads,
+                                    unsigned expected_words)
 {
    nir_block *start = nir_start_block(nir_shader_get_entrypoint(nir));
    nir_def *first_scs = NULL;
@@ -443,7 +444,7 @@ check_tri_loads_issue_together(nir_shader *nir)
    }
    CHECK(scs_loads == 4);
 
-   unsigned loads = 0, from_first = 0;
+   unsigned loads = 0, words = 0, from_first = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -452,13 +453,15 @@ check_tri_loads_issue_together(nir_shader *nir)
          if (intr->intrinsic != nir_intrinsic_load_global)
             continue;
          ++loads;
+         words += intr->def.num_components;
          CHECK(block != start);
          CHECK(!def_uses_scs_load(intr->src[0].ssa, block, NULL));
          from_first += def_uses_scs_load(intr->src[0].ssa, start, first_scs);
       }
    }
-   /* Four leaf quarters and the instance flags; only the flags need s6. */
-   CHECK(loads == 5);
+   /* Leaf loads plus the instance flags; only the flags need s6. */
+   CHECK(loads == expected_loads);
+   CHECK(words == expected_words);
    CHECK(from_first == 1);
    return true;
 }
@@ -471,7 +474,9 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
    if (!strncmp(name, "tri", 3))
-      CHECK(check_tri_loads_issue_together(nir));
+      CHECK(check_callback_loads_issue_together(nir, 5, 17));
+   else if (!strncmp(name, "aabb", 4))
+      CHECK(check_callback_loads_issue_together(nir, 4, 10));
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
@@ -515,7 +520,7 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
           chip == AGX_CHIP_G17C ? "g17c" : "g17s",
           part.info.main_size, part.info.nr_gprs, threads,
           part.info.scratch_size, part.info.ra_spill_ops, program.length);
-   if (!strcmp(name, "tri")) {
+   if (!strcmp(name, "tri") || !strcmp(name, "aabb")) {
       CHECK(part.info.nr_gprs <= 104);
       CHECK(threads == 1024);
       CHECK(part.info.scratch_size == 0);
@@ -2732,6 +2737,153 @@ check_g18g_gfx_short_stack(void)
    CHECK(out.info.scratch_size == 0);
    free(out.binary);
    ralloc_free(b.shader);
+   return true;
+}
+
+/* Verify SW traversal uses the cached 4-select watertight shear basis (zero
+ * imod instructions, zero 64-bit constant shifts in node decoding) and that
+ * phi-merged ray flags propagate SkipAABBs + no-nonopaque through HW lowering. */
+static bool
+check_sw_traversal_and_phi_flags(const struct hk_m5_rt_hw_config *hw)
+{
+   /* Part 1: SW traversal hot-loop structure on non-short-stack compute. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_sw_shear");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x100000000ull), .align_mul = 8);
+      nir_def *dir = nir_load_global(
+         &b, 3, 32, nir_imm_int64(&b, 0x180000000ull), .align_mul = 4);
+      nir_def *q = new_query(&b, "q");
+      nir_rq_initialize(&b, q, as, nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                        nir_imm_float(&b, 0.0f), dir,
+                        nir_imm_float(&b, 100.0f));
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+         nir_rq_confirm_intersection(&b, q);
+      }
+      nir_pop_loop(&b, loop);
+      store_committed_t(&b, q, 0);
+
+      CHECK(hk_nir_lower_m5_ray_queries(b.shader, NULL));
+      nir_validate_shader(b.shader, "sw shear lowered");
+
+      unsigned imods = 0, ushr64_const = 0, scalar_frcps = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_imod)
+               ++imods;
+            if (alu->op == nir_op_ushr && alu->def.bit_size == 64 &&
+                nir_src_is_const(alu->src[1].src))
+               ++ushr64_const;
+            if (alu->op == nir_op_frcp && alu->def.num_components == 1)
+               ++scalar_frcps;
+         }
+      }
+      CHECK(imods == 0);
+      CHECK(ushr64_const == 0);
+      CHECK(scalar_frcps > 0 && scalar_frcps <= 4);
+
+      b.shader->info.ray_queries = 0;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+         .reserved_preamble = 40,
+         .agx3_native_cprog = true,
+         .has_scratch = true,
+         .max_scratch_B = 1u << 16,
+      };
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: phi-merged ray flags with and without SkipAABBs on both arms. */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool both_skip_aabbs = pass == 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         both_skip_aabbs ? "m5_rq_phi_skip_aabb" : "m5_rq_phi_need_aabb");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x100000000ull), .align_mul = 8);
+      nir_def *dir = nir_load_global(
+         &b, 3, 32, nir_imm_int64(&b, 0x180000000ull), .align_mul = 4);
+      nir_def *sel = nir_load_global(
+         &b, 1, 32, nir_imm_int64(&b, 0x180000010ull), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, sel, 0));
+      nir_def *f_then = nir_imm_int(
+         &b, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+      nir_push_else(&b, NULL);
+      nir_def *f_else = nir_imm_int(
+         &b, SpvRayFlagsCullNoOpaqueKHRMask |
+                (both_skip_aabbs ? SpvRayFlagsSkipAABBsKHRMask : 0u));
+      nir_pop_if(&b, NULL);
+      nir_def *flags = nir_if_phi(&b, f_then, f_else);
+
+      nir_def *q = new_query(&b, "q");
+      nir_rq_initialize(&b, q, as, flags, nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                        nir_imm_float(&b, 0.0f), dir,
+                        nir_imm_float(&b, 100.0f));
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+         nir_rq_confirm_intersection(&b, q);
+      }
+      nir_pop_loop(&b, loop);
+      store_committed_t(&b, q, 0);
+
+      CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_dead_cf);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "phi flags lowered");
+
+      bool saw_skip_tri_ior = false;
+      bool saw_cand_slot_add = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ior) {
+               for (unsigned i = 0; i < 2; ++i) {
+                  if (nir_src_num_components(alu->src[i].src) == 1 &&
+                      nir_src_bit_size(alu->src[i].src) == 32 &&
+                      nir_src_is_const(alu->src[i].src) &&
+                      nir_src_as_uint(alu->src[i].src) ==
+                         SpvRayFlagsSkipTrianglesKHRMask)
+                     saw_skip_tri_ior = true;
+               }
+            }
+            if (alu->op == nir_op_iadd) {
+               for (unsigned i = 0; i < 2; ++i) {
+                  if (nir_src_num_components(alu->src[i].src) == 1 &&
+                      nir_src_bit_size(alu->src[i].src) == 32 &&
+                      nir_src_is_const(alu->src[i].src) &&
+                      nir_src_as_uint(alu->src[i].src) == HK_M5_RT_S10_CANDS_B)
+                     saw_cand_slot_add = true;
+               }
+            }
+         }
+      }
+      CHECK(saw_skip_tri_ior == !both_skip_aabbs);
+      CHECK(saw_cand_slot_add == !both_skip_aabbs);
+      ralloc_free(b.shader);
+   }
    return true;
 }
 
@@ -6158,6 +6310,7 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
+             check_sw_traversal_and_phi_flags(&hw) &&
              check_hw_single_proceed_array(&hw, false) &&
              check_hw_single_proceed_array(&hw, true) &&
              check_hw_per_query_overlap(&hw) &&
