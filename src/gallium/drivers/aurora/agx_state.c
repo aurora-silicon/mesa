@@ -12341,6 +12341,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
             .program_va = program.gpu,
             .shader_va = shader_va,
             .launch_sources = launch_sources,
+            .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
          };
          if (!agx3_g17g_compute_program_generate(dev->chip, &g17g_desc,
                                                  &g17g_program) ||
@@ -13420,6 +13421,7 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
    struct agx3_g17p_native_compute_program_desc bind_desc = {
       .program_va = program.gpu,
       .shader_va = shader_va,
+      .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
    };
    struct agx3_g17p_graphics_program generated;
    struct agx3_compute_program launch;
