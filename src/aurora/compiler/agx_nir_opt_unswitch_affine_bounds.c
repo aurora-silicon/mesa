@@ -2413,6 +2413,8 @@ static bool
 can_hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit,
                       unsigned depth)
 {
+   if (inst == limit)
+      return false;
    if (inst->block != block)
       return true;
    if (blk_instr_is_before(block, inst, limit))
@@ -2471,6 +2473,35 @@ hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit)
    nir_instr_insert(nir_before_instr(limit), inst);
 }
 
+static bool
+blk_tail_instr_forbidden(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_jump:
+   case nir_instr_type_call:
+   case nir_instr_type_deref:
+      return true;
+   case nir_instr_type_intrinsic:
+      return agx_nir_lane_dependent(nir_instr_as_intrinsic(instr));
+   case nir_instr_type_tex:
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+   case nir_instr_type_alu:
+      switch (nir_instr_as_alu(instr)->op) {
+      case nir_op_fddx:
+      case nir_op_fddy:
+      case nir_op_fddx_fine:
+      case nir_op_fddy_fine:
+      case nir_op_fddx_coarse:
+      case nir_op_fddy_coarse:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
 static void
 collect_cf_tail_blocks(nir_cf_node *node, struct set *blk_set,
                        struct set *if_set, unsigned *instr_cnt,
@@ -2481,11 +2512,7 @@ collect_cf_tail_blocks(nir_cf_node *node, struct set *blk_set,
       _mesa_set_add(blk_set, b);
       nir_foreach_instr(instr, b) {
          (*instr_cnt)++;
-         if (instr->type == nir_instr_type_jump ||
-             instr->type == nir_instr_type_call)
-            *has_forbidden = true;
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
+         if (blk_tail_instr_forbidden(instr))
             *has_forbidden = true;
       }
    } else if (node->type == nir_cf_node_if) {
@@ -2516,11 +2543,7 @@ tail_has_no_live_outs(nir_block *block, nir_instr *split_at)
       if (!after)
          continue;
       instr_cnt++;
-      if (instr->type == nir_instr_type_jump ||
-          instr->type == nir_instr_type_call)
-         has_forbidden = true;
-      if (instr->type == nir_instr_type_intrinsic &&
-          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
+      if (blk_tail_instr_forbidden(instr))
          has_forbidden = true;
    }
    for (struct exec_node *n = block->cf_node.node.next;
