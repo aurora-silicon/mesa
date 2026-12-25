@@ -16,8 +16,8 @@ struct hk_known_sampler_bias {
    float bias;
    /* The bias is strictly hk_d3d_nearest_mip's +1/64 over an API bias of 0,
     * and the sampler's filtering state makes +1/64 a no-op at explicit level
-    * 0 (nearest mip, equal mag/min filter, isotropic, non-comparison,
-    * normalized coordinates, weighted-average reduction, non-YCbCr). */
+    * 0 (nearest mip, equal mag/min filter, isotropic, normalized coordinates,
+    * non-YCbCr). */
    bool nearest_mip_adjustment_only;
 };
 
@@ -27,6 +27,12 @@ struct hk_sampler_bias_lookup {
    bool (*known)(const nir_tex_instr *tex, const void *state,
                  struct hk_known_sampler_bias *out);
    const void *state;
+   /* When true, only fold samplers resolved by `known` (immutable samplers)
+    * and leave dynamic samplers unlowered for lazy post-desc promotion. */
+   bool immutable_only;
+   /* For hk_nir_fold_known_lod_bias(): the sample instruction encodes a
+    * constant level or bias (AGX3B). */
+   bool immediate_level;
 };
 
 static inline bool
@@ -67,6 +73,8 @@ hk_lower_g17p_sampler_bias(nir_builder *b, nir_tex_instr *tex, void *data)
       const bool noop = known.nearest_mip_adjustment_only &&
                         hk_tex_level_is_zero(tex);
       bias = nir_imm_float(b, noop ? 0.0f : known.bias);
+   } else if (lookup && lookup->immutable_only) {
+      return false;
    } else {
       bias = nir_build_texture_query(b, tex, nir_texop_lod_bias, 1,
                                      nir_type_float32, false, false);

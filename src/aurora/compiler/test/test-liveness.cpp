@@ -11,7 +11,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 
-/* Large CFGs (blocks x SSA words past the dense slab cap) take the per-value
+/* Large CFGs (blocks x SSA words past the dense slab cap) take the word-wise
  * path of agx_compute_liveness(). Check it against a plain round-robin solve
  * of the same equations on a random CFG with loops and phis: live_in,
  * live_out and every source's kill flag. Then move the extra uses and solve
@@ -78,8 +78,9 @@ TEST(Liveness, LargeCfgMatchesReference)
             agx_foreach_ssa_dest(I, d)
                live[I->dest[d].value] = false;
             agx_foreach_ssa_src(I, s) {
-               if (mark)
+               if (mark) {
                   EXPECT_EQ(I->src[s].kill, !live[I->src[s].value]);
+               }
                live[I->src[s].value] = true;
             }
          }
@@ -140,6 +141,114 @@ TEST(Liveness, LargeCfgMatchesReference)
    agx_compute_liveness(ctx);
    check();
 
+   ralloc_free(mem);
+}
+
+/* Keep a loop's phi, back-edge operand and invariant in the same word.
+ * Removing the exit use should drop only the invariant from the cycle,
+ * including when the previous sparse nodes are reused. */
+TEST(Liveness, LargeCfgLoopWordMasks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   agx_index init = agx_mov_imm(b, 32, 1);
+   agx_index invariant = agx_mov_imm(b, 32, 2);
+   agx_index carried = agx_temp(ctx, AGX_SIZE_32);
+   agx_index next = agx_temp(ctx, AGX_SIZE_32);
+   b->cursor = agx_after_block(loop);
+   agx_instr *phi = agx_phi_to(b, carried, 2);
+   phi->src[0] = init;
+   phi->src[1] = next;
+   agx_instr *add = agx_iadd_to(b, next, carried, carried, 0);
+   b->cursor = agx_after_block(exit);
+   agx_instr *use = agx_unit_test(b, invariant);
+
+   /* Pad with an empty tail and unused values to cross the dense slab cap. */
+   agx_block *tail = exit;
+   while (ctx->num_blocks < 1024) {
+      agx_block *block = agx_test_block(ctx);
+      agx_block_add_successor(tail, block);
+      tail = block;
+   }
+   while (ctx->alloc < 32769)
+      agx_temp(ctx, AGX_SIZE_32);
+   ASSERT_GT((uint64_t)ctx->num_blocks * BITSET_WORDS(ctx->alloc), 1048576u);
+
+   for (bool needed : {true, false}) {
+      if (!needed)
+         agx_remove_instruction(use);
+      agx_compute_liveness(ctx);
+      EXPECT_TRUE(u_sparse_bitset_test(&entry->live_out, init.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&entry->live_out, carried.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&loop->live_in, carried.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&loop->live_in, next.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&loop->live_out, carried.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&loop->live_out, next.value));
+      EXPECT_EQ(u_sparse_bitset_test(&loop->live_in, invariant.value), needed);
+      EXPECT_EQ(u_sparse_bitset_test(&loop->live_out, invariant.value), needed);
+      EXPECT_FALSE(phi->src[0].kill);
+      EXPECT_FALSE(phi->src[1].kill);
+      EXPECT_TRUE(add->src[0].kill);
+      EXPECT_FALSE(add->src[1].kill);
+   }
+   ralloc_free(mem);
+}
+
+/* Grow, shrink, move and empty the sparse node ranges between solves.
+ * A new prefix can temporarily sort after the old unused suffix. Check
+ * both in-order iteration and key lookup after every transition. */
+TEST(Liveness, LargeCfgRewriteSparseNodes)
+{
+   void *mem = ralloc_context(NULL);
+   auto *b = agx_test_builder(mem);
+   auto *ctx = b->shader;
+   auto *entry = agx_start_block(ctx);
+   auto *middle = agx_test_block(ctx);
+   auto *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, middle);
+   agx_block_add_successor(middle, exit);
+   std::vector<agx_index> vals;
+   for (unsigned i = 0; i < 64; ++i) {
+      while (ctx->alloc < 1024 * i)
+         agx_temp(ctx, AGX_SIZE_32);
+      vals.push_back(agx_mov_imm(b, 32, i));
+   }
+
+   while (ctx->num_blocks < 544)
+      agx_test_block(ctx);
+   ASSERT_GT((uint64_t)ctx->num_blocks * BITSET_WORDS(ctx->alloc), 1048576u);
+
+   for (unsigned n : {64u, 5u, 1u, 17u, 0u, 3u, 64u}) {
+      b->cursor = agx_after_block(exit);
+      std::vector<agx_instr *> uses;
+      for (unsigned i = 64 - n; i < 64; ++i)
+         uses.push_back(agx_unit_test(b, vals[i]));
+      agx_compute_liveness(ctx);
+
+      for (auto *set : {&entry->live_out, &middle->live_in, &middle->live_out,
+                        &exit->live_in}) {
+         unsigned index = 64 - n;
+         U_SPARSE_BITSET_FOREACH_SET(set, v) {
+            ASSERT_LT(index, 64u);
+            EXPECT_EQ(v, vals[index++].value);
+            EXPECT_TRUE(u_sparse_bitset_test(set, v));
+         }
+         EXPECT_EQ(index, 64u);
+      }
+
+      for (auto *use : uses) {
+         EXPECT_TRUE(use->src[0].kill);
+         agx_remove_instruction(use);
+      }
+   }
    ralloc_free(mem);
 }
 
@@ -225,5 +334,126 @@ TEST(Liveness, DenseTlsSlabAndNodePoolOverflow)
    ASSERT_EQ(got_out.size(), 1u);
    EXPECT_EQ(got_in[0], kept.value);
    EXPECT_EQ(got_out[0], kept.value);
+   ralloc_free(mem);
+}
+
+/* Repeated dense solves move the same live set between sparse chunks,
+ * including a partial last chunk, then shrink it to the empty set.
+ */
+TEST(Liveness, DenseLiveSetChangesChunks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index values[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
+      while (ctx->alloc < i * U_SPARSE_BITSET_BITS_PER_NODE)
+         agx_temp(ctx, AGX_SIZE_32);
+      values[i] = agx_mov_imm(b, 32, i);
+   }
+
+   b->cursor = agx_after_block(exit);
+   agx_instr *first = agx_unit_test(b, values[0]);
+   agx_instr *second = agx_unit_test(b, values[2]);
+   auto check = [&](std::vector<unsigned> expected) {
+      agx_compute_liveness(ctx);
+      for (auto *set : {&entry->live_out, &exit->live_in}) {
+         std::vector<unsigned> got;
+         U_SPARSE_BITSET_FOREACH_SET(set, v)
+            got.push_back(v);
+         EXPECT_EQ(got, expected);
+      }
+   };
+
+   check({values[0].value, values[2].value});
+   first->src[0] = values[1];
+   second->src[0] = values[3];
+   check({values[1].value, values[3].value});
+   first->src[0] = values[3];
+   check({values[3].value});
+   EXPECT_FALSE(first->src[0].kill);
+   EXPECT_TRUE(second->src[0].kill);
+   first->src[0] = second->src[0] = agx_immediate(0);
+   check({});
+   first->src[0] = values[0];
+   second->src[0] = values[3];
+   check({values[0].value, values[3].value});
+   ralloc_free(mem);
+}
+
+TEST(Liveness, OversizedSlabDoesNotGrowTlsCap)
+{
+   /* Build a multi-block shader whose dense liveness slab exceeds the 256 KiB
+    * per-thread TLS cap (64 blocks x 16384 SSAs -> words64=256, total64=16384,
+    * slab_words64=65792 -> 514 KiB) while still staying under the dense fast
+    * path threshold (64 * 512 = 32768 <= 1048576). Verify exact liveness and
+    * that the retained TLS slab stays bounded at <= 256 KiB. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   const unsigned nblocks = 64;
+   agx_block *blocks[64];
+   blocks[0] = agx_start_block(b->shader);
+   for (unsigned i = 1; i < nblocks; ++i) {
+      blocks[i] = agx_test_block(b->shader);
+      agx_block_add_successor(blocks[i - 1], blocks[i]);
+   }
+
+   b->cursor = agx_after_block(blocks[0]);
+   agx_index live_a = agx_mov_imm(b, 32, 0x1111);
+   for (unsigned k = 0; k < 8000; ++k)
+      agx_temp(b->shader, AGX_SIZE_32);
+   agx_index live_b = agx_mov_imm(b, 32, 0x2222);
+   for (unsigned k = 0; k < 8384; ++k)
+      agx_temp(b->shader, AGX_SIZE_32);
+
+   b->cursor = agx_after_block(blocks[nblocks - 1]);
+   agx_unit_test(b, live_a);
+   agx_unit_test(b, live_b);
+
+   const size_t words64 = DIV_ROUND_UP(b->shader->alloc, 64u);
+   const size_t slab_bytes = (4u * nblocks * words64 + words64) * sizeof(uint64_t);
+   ASSERT_GT(slab_bytes, 256u * 1024u);
+   ASSERT_LE((uint64_t)b->shader->num_blocks * BITSET_WORDS(b->shader->alloc), 1048576u);
+
+   agx_compute_liveness(b->shader);
+
+   EXPECT_LE(agx_liveness_tls_slab_bytes(), 256u * 1024u);
+
+   for (unsigned i = 1; i < nblocks - 1; ++i) {
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_in, live_a.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_in, live_b.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_out, live_a.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_out, live_b.value));
+   }
+
+   /* Follow-up medium shader must still allocate/reuse the bounded TLS slab
+    * cleanly and compute exact liveness. */
+   void *mem2 = ralloc_context(NULL);
+   agx_builder *b2 = agx_test_builder(mem2);
+   agx_block *m0 = agx_start_block(b2->shader);
+   agx_block *m1 = agx_test_block(b2->shader);
+   agx_block *m2 = agx_test_block(b2->shader);
+   agx_block_add_successor(m0, m1);
+   agx_block_add_successor(m1, m2);
+
+   b2->cursor = agx_after_block(m0);
+   agx_index kept = agx_mov_imm(b2, 32, 0x4242);
+   for (unsigned k = 0; k < 20000; ++k)
+      agx_temp(b2->shader, AGX_SIZE_32);
+   b2->cursor = agx_after_block(m2);
+   agx_unit_test(b2, kept);
+
+   agx_compute_liveness(b2->shader);
+
+   EXPECT_GT(agx_liveness_tls_slab_bytes(), 0u);
+   EXPECT_LE(agx_liveness_tls_slab_bytes(), 256u * 1024u);
+   EXPECT_TRUE(u_sparse_bitset_test(&m1->live_in, kept.value));
+   EXPECT_TRUE(u_sparse_bitset_test(&m1->live_out, kept.value));
+   ralloc_free(mem2);
    ralloc_free(mem);
 }

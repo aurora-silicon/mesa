@@ -1117,7 +1117,23 @@ test_gradient_and_register_bias(void)
                                 &length));
    CHECK(length == 14 &&
          hex_eq(bytes, length, "05800ca090002000010000000100"));
+   /* GLSL's shadow2D() returns a vec4. AGX3B takes every result mask for it,
+    * and the mask field is all that changes. */
+   uint8_t scalar_bytes[AGX3_TEX_MAX_LENGTH];
+   memcpy(scalar_bytes, bytes, sizeof(scalar_bytes));
+   struct agx3_tex_sample_desc vector_shadow = shadow;
+   for (unsigned mask = 2; mask <= 15; ++mask) {
+      vector_shadow.mask = mask;
+      CHECK(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &vector_shadow,
+                                   bytes, &length));
+      CHECK(length == 14 && memcmp(bytes, scalar_bytes, length) != 0);
+   }
    struct agx3_tex_sample_desc bad_shadow = shadow;
+   bad_shadow.mask = 0;
+   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &bad_shadow, bytes,
+                                 &length));
+   bad_shadow = shadow;
+   bad_shadow.gather = AGX3_TEX_GATHER_R;
    bad_shadow.mask = 3;
    CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &bad_shadow, bytes,
                                  &length));
@@ -1339,15 +1355,22 @@ test_copy_witnesses(void)
                              &length));
    CHECK(hex_eq(bytes, length, "1b5b2f00420000080000"));
 
-   /* COPY's source field is exactly seven bits. Exercise every legal aligned
-    * value, then prove that bit 7 refuses instead of aliasing half 128 to 0. */
-   for (unsigned src = 0; src < 128; src += 2)
+   /* AGX3B COPY encodes an eight-bit f16 source covering the full 256-half
+    * register file in the compact 4-byte ep0 form. Exercise every legal
+    * aligned value and round-trip through the table decoder, then prove half
+    * 256 refuses closed. AGX3C's unsplit helper keeps its seven-bit source. */
+   for (unsigned src = 0; src < 256; src += 2) {
+      uint64_t fields[AGX3_MAX_FIELDS];
       CHECK(agx3_tex_stage_copy(AGX_ISA_ENCODING_AGX3B, 0, src, 1, 0,
                                 bytes, &length));
+      CHECK(length == 4);
+      CHECK(agx3_decode(&agx3b_table, bytes, length, AGX3_MN_copy, fields) >= 0);
+      CHECK(fields[16] == src);
+   }
 
    memset(bytes, 0xa5, sizeof(bytes));
    length = 0xff;
-   CHECK(!agx3_tex_stage_copy(AGX_ISA_ENCODING_AGX3B, 0, 128, 1, 0,
+   CHECK(!agx3_tex_stage_copy(AGX_ISA_ENCODING_AGX3B, 0, 256, 1, 0,
                               bytes, &length));
    CHECK(length == 0);
    for (unsigned i = 0; i < sizeof(bytes); ++i)
@@ -2555,7 +2578,15 @@ test_cube_coordinate_stage(void)
                                   true, true, bytes, &len));
    CHECK(!agx3_tex_stage_cube_array_lod(AGX_ISA_ENCODING_AGX3B, 2, 3, 1, 1,
                                         0, false, true, bytes, &len));
-   CHECK(!agx3_tex_stage_cube_array_lod(AGX_ISA_ENCODING_AGX3B, 2, 128, 0,
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_stage_cube_array_lod(AGX_ISA_ENCODING_AGX3B, 2, 128, 0,
+                                          1, 0, false, true, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[30] == 128);
+   }
+   CHECK(!agx3_tex_stage_cube_array_lod(AGX_ISA_ENCODING_AGX3B, 2, 192, 0,
                                         1, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_cube_z(AGX_ISA_ENCODING_AGX3B, 3, 1, 0,
                                 false, true, bytes, &len));
@@ -2602,15 +2633,31 @@ test_cube_coordinate_stage(void)
                                 bytes, &len));
    CHECK(agx3_tex_cube_cem_finalize(AGX_ISA_ENCODING_AGX3C, 1, true, bytes,
                                     &len));
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_stage_cube_array_layer(
+         AGX_ISA_ENCODING_AGX3B, 2, 128, 1, 0, false, true, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128);
+   }
    CHECK(!agx3_tex_stage_cube_array_layer(
-      AGX_ISA_ENCODING_AGX3B, 2, 128, 1, 0, false, true, bytes, &len));
+      AGX_ISA_ENCODING_AGX3B, 2, 192, 1, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_cube_array_layer(
       AGX_ISA_ENCODING_AGX3B, 3, 6, 1, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_cube_array_layer(
       AGX_ISA_ENCODING_AGX3B, 2, 6, 1, 0, true, true, bytes, &len));
    CHECK(!agx3_tex_cube_cem_calc(AGX_ISA_ENCODING_AGX3B, 4, 6, 20, 0,
                                  true, bytes, &len));
-   CHECK(!agx3_tex_cube_cem_calc(AGX_ISA_ENCODING_AGX3B, 128, 6, 20, 0,
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_cube_cem_calc(AGX_ISA_ENCODING_AGX3B, 128, 150, 190, 0,
+                                   false, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_cem_calc,
+                        fields) >= 0);
+      CHECK(fields[16] == 128 && fields[33] == 150 && fields[50] == 190);
+   }
+   CHECK(!agx3_tex_cube_cem_calc(AGX_ISA_ENCODING_AGX3B, 192, 6, 20, 0,
                                  false, bytes, &len));
    CHECK(!agx3_tex_cube_cem_calc(AGX_ISA_ENCODING_AGX3C, 128, 6, 20, 0,
                                  false, bytes, &len));
@@ -2704,8 +2751,23 @@ test_multisample_fetch(void)
    CHECK(agx3_tex_stage_ms_array_sample(AGX_ISA_ENCODING_AGX3B, 0, 2,
                                        false, true, bytes, &len));
    CHECK(hex_eq(bytes, len, "1705540400000010d0c20a00"));
-   CHECK(!agx3_tex_pack_ms_array_layer(AGX_ISA_ENCODING_AGX3B, 128, 2,
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_pack_ms_array_layer(AGX_ISA_ENCODING_AGX3B, 128, 2,
+                                         false, true, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128);
+      CHECK(agx3_tex_stage_ms_array_sample(AGX_ISA_ENCODING_AGX3B, 128, 2,
+                                           false, true, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128);
+   }
+   CHECK(!agx3_tex_pack_ms_array_layer(AGX_ISA_ENCODING_AGX3B, 192, 2,
                                       false, true, bytes, &len));
+   CHECK(!agx3_tex_stage_ms_array_sample(AGX_ISA_ENCODING_AGX3B, 192, 2,
+                                        false, true, bytes, &len));
    CHECK(!agx3_tex_stage_ms_array_sample(AGX_ISA_ENCODING_AGX3B, 0, 3,
                                         false, true, bytes, &len));
    d.staged_sample = false;
@@ -3262,15 +3324,17 @@ test_shadow_lod_witnesses(void)
    CHECK(length == 14 && hex_eq(bytes, length, "05800ca490002102018800001200"));
 
    /* A comparison gather must carry the four-texel mask, and every other
-    * comparison exactly one component. */
+    * comparison on AGX3C exactly one component. */
    d = base;
    d.dest = 0;
    d.mask = 1;
    d.gather = AGX3_TEX_GATHER_R;
    CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
    d = base;
+   d.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+   CHECK(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
    d.mask = 15;
-   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
+   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
 
    /* Native compute sample_compare(level(0)) retains the packed layer or
     * CEM face and changes f139 to 2. Other explicit levels remain closed.
@@ -3437,6 +3501,27 @@ test_image_write_state0_witnesses(void)
    d.normalized = true;
    CHECK(!agx3_tex_encode_image_write_rgba8_2d(
       AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
+
+   /* AGX3B imgwci register PBE index (f92) reaches halves 0..190. */
+   struct agx3_image_write_desc reg_d = {
+      .image_kind = AGX3_TEX_OPERAND_REGISTER,
+      .image_value = 128,
+      .result_slot = 1,
+      .dim = AGX3_IMAGE_WRITE_2D,
+   };
+   for (unsigned idx = 128; idx <= 190; idx += 62) {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      reg_d.image_value = idx;
+      CHECK(agx3_tex_encode_image_write_2d(
+         AGX_ISA_ENCODING_AGX3B, &reg_d, 0, 1, bytes, &length));
+      CHECK(length == 16);
+      CHECK(agx3_decode(&agx3b_table, bytes, length, AGX3_MN_imgwci,
+                        fields) >= 0);
+      CHECK(fields[92] == idx);
+   }
+   reg_d.image_value = 192;
+   CHECK(!agx3_tex_encode_image_write_2d(
+      AGX_ISA_ENCODING_AGX3B, &reg_d, 0, 1, bytes, &length));
    return 0;
 }
 
@@ -3696,7 +3781,15 @@ test_indexed_offset_witnesses(void)
     * slot is still out of its range. */
    CHECK(!agx3_tex_stage_array_lod(AGX_ISA_ENCODING_AGX3C, 12, 13, 9, 0,
                                     false, true, false, true, bytes, &length));
-   CHECK(!agx3_tex_stage_array_lod(AGX_ISA_ENCODING_AGX3B, 128, 13, 6, 0,
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_stage_array_lod(AGX_ISA_ENCODING_AGX3B, 128, 140, 6, 0,
+                                     false, true, false, true, bytes, &length));
+      CHECK(agx3_decode(&agx3b_table, bytes, length, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128 && fields[30] == 140);
+   }
+   CHECK(!agx3_tex_stage_array_lod(AGX_ISA_ENCODING_AGX3B, 192, 13, 6, 0,
                                     false, true, false, true, bytes, &length));
    CHECK(!agx3_tex_stage_array_lod(AGX_ISA_ENCODING_AGX3B, 12, 256, 6, 0,
                                     false, true, false, true, bytes, &length));
@@ -3811,7 +3904,15 @@ test_minimum_lod_witnesses(void)
    CHECK(hex_eq(bytes, len, "1705540600000800f0c02100"));
    CHECK(agx3_tex_stage_bias_min(enc, 10, 8, 1, 0, false, true, bytes, &len));
    CHECK(hex_eq(bytes, len, "1705540600102800f0c02100"));
-   CHECK(!agx3_tex_stage_bias_min(enc, 0, 128, 1, 0, false, true, bytes, &len));
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_stage_bias_min(enc, 130, 128, 1, 0, false, true, bytes,
+                                    &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128 && fields[30] == 130);
+   }
+   CHECK(!agx3_tex_stage_bias_min(enc, 0, 192, 1, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_bias_min(enc, 256, 0, 1, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_bias_min(enc, 0, 1, 0, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_stage_bias_min(enc, 0, 1, 1, 64, false, true, bytes, &len));
@@ -3835,7 +3936,14 @@ test_minimum_lod_witnesses(void)
    CHECK(hex_eq(bytes, len, "1705540002000000d0886000"));
    CHECK(agx3_tex_pack_minimum(enc, 2, 2, false, true, bytes, &len));
    CHECK(hex_eq(bytes, len, "1705540202040000d0886000"));
-   CHECK(!agx3_tex_pack_minimum(enc, 128, 0, false, true, bytes, &len));
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_pack_minimum(enc, 128, 0, false, true, bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128);
+   }
+   CHECK(!agx3_tex_pack_minimum(enc, 192, 0, false, true, bytes, &len));
    CHECK(!agx3_tex_pack_minimum(enc, 0, 1, false, true, bytes, &len));
    CHECK(!agx3_tex_pack_minimum(enc, 0, 192, false, true, bytes, &len));
    CHECK(!agx3_tex_pack_minimum(enc, 0, 0, true, true, bytes, &len));
@@ -4085,7 +4193,15 @@ test_runtime_gather_witnesses(void)
    CHECK(agx3_tex_stage_gather_offset(enc, 16, true, 8, 6, false, true,
                                       bytes, &len));
    CHECK(hex_eq(bytes, len, "1705540600204440f0e60300"));
-   CHECK(!agx3_tex_stage_gather_offset(enc, 128, false, 0, 1, false, false,
+   {
+      uint64_t fields[AGX3_MAX_FIELDS];
+      CHECK(agx3_tex_stage_gather_offset(enc, 128, false, 0, 1, false, false,
+                                         bytes, &len));
+      CHECK(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_pack_smpir,
+                        fields) >= 0);
+      CHECK(fields[16] == 128 && fields[30] == 129);
+   }
+   CHECK(!agx3_tex_stage_gather_offset(enc, 192, false, 0, 1, false, false,
                                        bytes, &len));
    CHECK(!agx3_tex_stage_gather_offset(enc, 1, false, 0, 1, false, false,
                                        bytes, &len));
@@ -4679,8 +4795,9 @@ test_sparse_residency(void)
    bad.mask = 3;
    CHECK(!agx3_tex_encode_sample(enc, &bad, bytes, &length));
 
-   /* Sparse multisample fetches compose on AGX3B (f120 + f142 in ep4) for
-    * both 2D-MS and 2D-MS-array staged forms, and stay fail-closed on AGX3C. */
+   /* Sparse multisample fetches compose on AGX3B (f120 + f142 in ep4) and M5
+    * AGX3C (22-byte ep3 with f142) for both 2D-MS and 2D-MS-array staged
+    * forms; G18G stays fail-closed. */
    const struct agx3_tex_fetch_desc ms_cases[] = {
       {
          .dest = 10, .coord = 0, .width = AGX3_TEX_W32, .mask = 15,
@@ -4710,7 +4827,15 @@ test_sparse_residency(void)
       CHECK(memcmp(dense_bytes, sparse_bytes, 20) == 0);
 
       ms_sparse.sampler_value = 0;
-      CHECK(!agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &ms_sparse,
+      sparse_len = 0;
+      CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &ms_sparse,
+                                  sparse_bytes, &sparse_len));
+      CHECK(sparse_len == 22);
+
+      struct agx3_tex_fetch_desc g18_sparse = ms_sparse;
+      g18_sparse.coord = 4;
+      g18_sparse.g18g_ms = true;
+      CHECK(!agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &g18_sparse,
                                    sparse_bytes, &sparse_len));
    }
 

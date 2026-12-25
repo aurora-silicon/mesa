@@ -20,6 +20,7 @@
 #include "clc/asahi_clc.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/bitscan.h"
+#include "util/cache_ops.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/timespec.h"
@@ -134,7 +135,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"resource",  AGX_DBG_RESOURCE, "Log resource operations"},
    {"batch",     AGX_DBG_BATCH,    "Log batches"},
    {"nowc",      AGX_DBG_NOWC,     "Disable write-combining"},
-   {"synctvb",   AGX_DBG_SYNCTVB,  "Synchronous TVB growth"},
    {"smalltile", AGX_DBG_SMALLTILE,"Force 16x16 tiles"},
    {"feedback",  AGX_DBG_FEEDBACK, "Debug feedback loops"},
    {"nomsaa",    AGX_DBG_NOMSAA,   "Force disable MSAA"},
@@ -172,16 +172,12 @@ agx_bo_collect_unbind_ops(struct agx_device *dev, const struct agx_bo *bo,
          };
       }
 
-      if (bo->ro_shadow_bound || bo->va->ro_guard_bound) {
-         const uint64_t ro_range =
-            bo->va->ro_guard_bound ? bo->va->size_B : bo->size;
-         if (ro_range > 0) {
-            ops[count++] = (struct drm_asahi_gem_bind_op){
-               .flags = DRM_ASAHI_BIND_UNBIND,
-               .range = ro_range,
-               .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
-            };
-         }
+      if (bo->va->ro_guard_bound) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = bo->va->size_B,
+            .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
+         };
       }
    }
 
@@ -317,8 +313,8 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     *
     * Under drm/aurora (dev->aurora_v2), GEM_CLOSE intentionally retains the BO
     * reference in the GPU VM mapping tree until an explicit VM_BIND(UNMAP) or
-    * VM_DESTROY. Unbind main VA (plus any zero guard), optional RO shadow
-    * (plus any RO zero guard), and optional compact G17P VDM alias in one
+    * VM_DESTROY. Unbind main VA (plus any zero guard), the read-only range if
+    * its zero guard is bound, and optional compact G17P VDM alias in one
     * VM_BIND batch before closing the handle. Quarantine any VA/alias whose
     * unbind fails so a still-mapped range is never recycled.
     */
@@ -500,6 +496,17 @@ bool
 agx_compute_ray_query(const struct agx_device *dev)
 {
    return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
+}
+
+/* Whether HAL400 (G18) compute commands may carry Gen2 ray-query SCS storage
+ * alongside G18_COMPUTE_RESOURCES. Kernels before the HAL400 compute ray-query
+ * support advertise COMPUTE_RAY_QUERY and G18_COMPUTE_RESOURCES but refuse the
+ * combined packet with EINVAL; require the dedicated capability bit so G18
+ * keeps falling back to software traversal on older kernels. */
+bool
+agx_g18_compute_ray_query(const struct agx_device *dev)
+{
+   return agx_aurora_v2_g18_compute_ray_query(dev);
 }
 
 static int
@@ -771,7 +778,7 @@ agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
 int
 agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
                        struct agx_va *va, uint64_t addr, size_t size_B,
-                       uint64_t offset_B, uint32_t flags, bool is_ro)
+                       uint64_t offset_B, uint32_t flags)
 {
    if (!agx_va_needs_zero_guard(dev, va) ||
        va->size_B - dev->guard_size != size_B)
@@ -808,12 +815,8 @@ agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
    };
 
    int ret = dev->ops.bo_bind(dev, ops, ARRAY_SIZE(ops));
-   if (!ret) {
-      if (is_ro)
-         va->ro_guard_bound = true;
-      else
-         va->guard_bound = true;
-   }
+   if (!ret)
+      va->guard_bound = true;
    return ret;
 }
 
@@ -1002,20 +1005,23 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
+      errno = ENOSPC;
       return NULL;
    }
+   bo->align = agx_bo_va_align(size, align, bo->va);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY)) {
       bind |= DRM_ASAHI_BIND_WRITE;
    }
+   bind |= agx_aurora_bind_cache_flags(dev, bo);
 
    ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
-                                bind, false);
+                                bind);
    if (ret) {
       int32_t vm_error = 0;
 
@@ -1127,19 +1133,20 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
       agxdecode_track_alloc(dev->agxdecode, bo);
 
-   bo->va = agx_va_alloc(dev, size, bo->align, 0, 0);
+   bo->va = agx_va_alloc(dev, size, align, 0, 0);
    if (!bo->va) {
       agx_bo_free(dev, bo);
       errno = ENOMEM;
       return NULL;
    }
+   bo->align = agx_bo_va_align(size, align, bo->va);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY))
       bind |= DRM_ASAHI_BIND_WRITE;
 
-   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0, bind,
-                              false)) {
+   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                              bind)) {
       int err = errno;
       agx_bo_free(dev, bo);
       errno = err;
@@ -1257,7 +1264,7 @@ agx_bo_import(struct agx_device *dev, int fd)
          goto error;
 
       p_atomic_set(&bo->refcnt, 1);
-      bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
+      bo->va = agx_va_alloc(dev, bo->size, AIL_PAGESIZE, 0, 0);
 
       if (!bo->va) {
          fprintf(
@@ -1266,6 +1273,7 @@ agx_bo_import(struct agx_device *dev, int fd)
             (long long)bo->size);
          goto error;
       }
+      bo->align = agx_bo_va_align(bo->size, AIL_PAGESIZE, bo->va);
 
       if (dev->is_virtio) {
          bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, bo->handle);
@@ -1275,8 +1283,7 @@ agx_bo_import(struct agx_device *dev, int fd)
       }
 
       ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
-                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                                   false);
+                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
       if (ret) {
          fprintf(stderr, "import failed: Could not bind BO at 0x%llx\n",
                  (long long)bo->va->addr);
@@ -1622,6 +1629,13 @@ agx_compute_ray_query(const struct agx_device *dev)
    (void)dev;
    return true;
 }
+
+bool
+agx_g18_compute_ray_query(const struct agx_device *dev)
+{
+   (void)dev;
+   return false;
+}
 #endif /* HAVE_LIBDRM */
 
 /* The RLIMIT_MEMLOCK soft limit in bytes, UINT64_MAX if unlimited, 0 if it
@@ -1713,6 +1727,41 @@ agx_create_fixed_bo(struct agx_device *dev, size_t size,
    }
 
    return bo;
+}
+
+/* Whether drm/asahi takes DRM_ASAHI_BIND_CACHED in this VM. There is no feature
+ * bit for it: a kernel refuses the flag with EOPNOTSUPP on a GPU where it
+ * cannot take such a mapping down, and with EINVAL if it does not know it. So
+ * map the zero page with it, which is only ever read, and unmap it again. */
+bool
+agx_drm_probe_cached_binds(struct agx_device *dev)
+{
+#ifdef HAVE_LIBDRM
+   struct agx_va *va = agx_va_alloc(dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   if (!va)
+      return false;
+
+   struct drm_asahi_gem_bind_op op = {
+      .flags = DRM_ASAHI_BIND_READ | AGX_BIND_CACHED,
+      .handle = dev->zero_bo->uapi_handle,
+      .range = AIL_PAGESIZE,
+      .addr = va->addr,
+   };
+   struct drm_asahi_vm_bind bind = {
+      .num_binds = 1,
+      .vm_id = dev->vm_id,
+      .userptr = (uintptr_t)&op,
+      .stride = sizeof(op),
+   };
+
+   /* Not through bo_bind, which reports a refusal as an error. */
+   const bool taken = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &bind) == 0;
+   agx_va_free(dev, va, taken);
+   return taken;
+#else
+   (void)dev;
+   return false;
+#endif
 }
 
 /* The caller retains its fd/platform handle when open fails. Track only
@@ -1862,6 +1911,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    memset(&dev->params, 0, sizeof(dev->params));
+   dev->ordered_partial_renders_compute = false;
    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
    if (params_size <= 0) {
       fprintf(stderr, "Failed to query AGX device parameters: %m\n");
@@ -2220,6 +2270,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    simple_mtx_init(&dev->bo_map_lock, mtx_plain);
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
 
+   uint64_t total_ram_B = 0;
+   if (os_get_total_physical_memory(&total_ram_B))
+      dev->total_ram_B = total_ram_B;
+
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    list_inithead(&dev->bo_cache.lru);
    initialized |= AGX_INIT_BO_MAP;
@@ -2244,12 +2298,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
       goto fail;
    }
 
-   /* Every vkAllocateMemory() binds a read-only shadow of the allocation at
-    * +sparse_ro_offset, unconditionally, "in case this is used for a sparse
-    * resident buffer" (hk_device_memory.c).  So the ALIAS window
-    * [user_start + user_size, user_start + 2 * user_size) is live for every
-    * app allocation, not just sparse ones, and the kernel rejects a bind that
-    * leaves the user range or touches the kernel range (file.rs gem_bind:
+   /* Sparse and capture/replay resources bind a read-only alias at
+    * +sparse_ro_offset, in the ALIAS window [user_start + user_size,
+    * user_start + 2 * user_size).  The kernel rejects a bind that leaves the
+    * user range or touches the kernel range (file.rs gem_bind:
     * "not contained in user range" / "intrudes in kernel range", both EINVAL).
     *
     * agx_va_split_user_window() only sizes the window against its own start;
@@ -2259,8 +2311,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * the USC window to 2^40 and the split yields a 1TiB user heap at
     * 0x20000000000 whose alias reaches 0x40000000000 -- past the top of the
     * user range and straight through the kernel's 32GiB reservation -- and
-    * the FIRST app allocation fails with VK_ERROR_UNKNOWN before anything is
-    * ever submitted.
+    * the first such bind fails before anything is ever submitted.
     *
     * Halve until the alias fits.  This is a no-op for the default layout
     * (0x2000000000 + 2 * 0x1000000000 = 0x4000000000, far below a kernel
@@ -2407,23 +2458,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->libagx_programs = libagx_g13x;
       else
          dev->libagx_programs = libagx_g13g;
-   } else if (dev->chip == AGX_CHIP_G17P) {
-      dev->libagx_programs = libagx_g17p;
    } else if (agx_chip_is_agx3d(dev->chip)) {
       /* Compiled as G17G and re-encoded as agx3d (asahi_clc), launched
        * through the M5 compute profile (agx_launch_precomp). */
       dev->libagx_programs = libagx_g18g;
-   } else if (dev->chip == AGX_CHIP_G15G) {
-      /* Its own build: G15G needs the scheduling stalls G15S does not. */
-      dev->libagx_programs = libagx_g15g;
-   } else if (dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C) {
-      /* G15C executes the same AGX3B encoding as G15S with no extra
-       * scheduling rules, so it runs the G15S build of the programs. */
-      dev->libagx_programs = libagx_g15s;
-   } else if (dev->chip == AGX_CHIP_G16G) {
-      dev->libagx_programs = libagx_g16g;
    } else if (agx_chip_g17_m5(dev->chip)) {
       dev->libagx_programs = libagx_g17g;
+   } else if (agx_chip_native_g15(dev->chip)) {
+      /* Scheduling-stalls parts need the stalled build; the rest share the
+       * unstalled G15 AGX3B build. */
+      dev->libagx_programs = agx_chip_needs_scheduling_stalls(dev->chip)
+                                ? libagx_g15g
+                                : libagx_g15s;
+   } else if (agx_chip_native_hal200(dev->chip)) {
+      dev->libagx_programs =
+         agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL
+            ? libagx_g17p
+            : libagx_g16g;
    } else {
       dev->libagx_programs = NULL;
    }
@@ -2447,6 +2498,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
       dev->zero_bo = bo;
    }
+
+#ifdef HAVE_LIBDRM
+   if (dev->ops.bo_alloc == agx_bo_alloc)
+      dev->asahi_cached_binds = agx_drm_probe_cached_binds(dev);
+#endif
 
    {
 #ifdef _WIN32
@@ -2541,6 +2597,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * reference this context. Mutable PPP payloads use retained uploads. */
       if (!agx_g17p_bind0_initialize(context_map, AGX_G17P_RENDER_CONTEXT_SIZE))
          goto fail;
+      if (util_has_cache_ops())
+         util_flush_inval_range(context_map, AGX_G17P_RENDER_CONTEXT_SIZE);
       agx_bo_assert_range(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
 #ifdef _WIN32
       agx_bo_sync_for_device(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
@@ -2691,6 +2749,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
                                   dev->params.num_cores_per_cluster,
                                   dev->params.num_clusters_total);
       }
+      if (util_has_cache_ops())
+         util_flush_inval_range(map, usc_base_size);
       agx_bo_assert_range(usc_base, 0, usc_init_size);
 #ifdef _WIN32
       agx_bo_sync_for_device(usc_base, 0, usc_init_size);

@@ -2505,6 +2505,22 @@ nir_intrinsic_is_ray_query(nir_intrinsic_op intrinsic)
    }
 }
 
+static inline bool
+nir_intrinsic_is_load_barycentric(nir_intrinsic_op intrinsic)
+{
+   switch (intrinsic) {
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_model:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /** Texture instruction source type */
 typedef enum nir_tex_src_type {
    /** Texture coordinate
@@ -4196,6 +4212,9 @@ typedef struct nir_function_impl {
    nir_metadata valid_metadata;
    nir_variable_mode loop_analysis_indirect_mask;
    bool loop_analysis_force_unroll_sampler_indirect;
+
+   /** True if the blocks own live sets, even if they are no longer valid */
+   bool live_defs_allocated;
 } nir_function_impl;
 
 #define nir_foreach_function_temp_variable(var, impl) \
@@ -4402,6 +4421,9 @@ typedef struct nir_function {
     * NIR will preserve this value but does not interpret it in any way.
     */
    uint32_t driver_attributes;
+
+   /* Pointee byte stride for cooperative matrix tensor DecodeFunc parameter 0. */
+   uint32_t cmat_decode_stride;
 
    bool is_entrypoint;
    /* called by a cmat call */
@@ -6750,6 +6772,13 @@ typedef struct nir_lower_tex_options {
     */
    bool keep_sampler_lod_bias_for_shadow;
 
+   /**
+    * nir_tex_instr::backend_flags of samples whose operands already hold their
+    * sampler's bias. lower_sampler_lod_bias leaves samples with any of them
+    * alone.
+    */
+   uint32_t sampler_lod_bias_applied_flags;
+
    /* Turns nir_op_tex and other ops with an implicit derivative, in stages
     * without implicit derivatives (like the vertex shader) to have an explicit
     * LOD with a value of 0.
@@ -7103,6 +7132,7 @@ bool nir_normalize_cubemap_coords(nir_shader *shader);
 bool nir_shader_supports_implicit_lod(nir_shader *shader);
 
 void nir_live_defs_impl(nir_function_impl *impl);
+void nir_free_live_defs_impl(nir_function_impl *impl);
 
 struct u_sparse_bitset *nir_get_live_defs(nir_cursor cursor, void *mem_ctx);
 
@@ -7142,6 +7172,8 @@ bool nir_lower_ssa_defs_to_regs_block(nir_block *block);
 
 bool nir_rematerialize_deref_in_use_blocks(nir_deref_instr *instr);
 bool nir_rematerialize_derefs_in_use_blocks_impl(nir_function_impl *impl);
+bool nir_rematerialize_barycentric_in_use_blocks(nir_intrinsic_instr *instr);
+bool nir_rematerialize_barycentrics_in_use_blocks_impl(nir_function_impl *impl);
 
 bool nir_lower_samplers(nir_shader *shader);
 bool nir_lower_cl_images(nir_shader *shader, bool lower_image_derefs, bool lower_sampler_derefs);
@@ -7281,6 +7313,7 @@ MESA_DEFINE_CPP_ENUM_BITFIELD_OPERATORS(nir_opt_if_options)
 bool nir_opt_if(nir_shader *shader, nir_opt_if_options options);
 bool nir_opt_if_empty_then(nir_shader *shader);
 bool nir_opt_if_merge(nir_shader *shader);
+bool nir_opt_if_evaluate_condition(nir_shader *shader);
 
 bool nir_opt_intrinsics(nir_shader *shader);
 
@@ -7435,6 +7468,8 @@ bool nir_opt_remove_phis(nir_shader *shader);
 bool nir_remove_single_src_phis_block(nir_block *block);
 
 bool nir_opt_phi_precision(nir_shader *shader);
+
+bool nir_opt_select_to_phi(nir_shader *shader);
 
 bool nir_opt_phi_to_bool(nir_shader *shader);
 
@@ -7618,6 +7653,13 @@ typedef struct nir_opt_preamble_options {
     * survive CSE, and would otherwise each consume preamble storage.
     */
    bool share_equal_values;
+
+   /* Store only the components of a vector that the main shader still reads,
+    * and use the room for more candidates. This applies to general storage of
+    * 32-bit and wider vectors, whose def_size must be proportional to their
+    * number of components.
+    */
+   bool trim_unused_components;
 
    const void *cb_data;
 } nir_opt_preamble_options;

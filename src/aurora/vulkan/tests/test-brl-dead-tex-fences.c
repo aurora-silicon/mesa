@@ -93,13 +93,17 @@ test_dead_tail_fences(void)
    ralloc_free(b.shader);
 
    /* Pure trailing mem-to-tex after global atomic with no later image/tex op
-    * is dropped. */
+    * is dropped, even when a descriptor load (load_from_texture_handle_agx)
+    * follows it. */
    b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
                                       "dead-tail-mem");
    emit_tex_read(&b);
    nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x4000), nir_imm_int(&b, 1),
                      .atomic_op = nir_atomic_op_iadd);
    nir_fence_mem_to_tex_agx(&b);
+   nir_def *desc = nir_load_from_texture_handle_agx(&b, nir_imm_int(&b, 0));
+   nir_store_global(&b, desc, nir_imm_int64(&b, 0x9000), .align_mul = 8,
+                    .write_mask = 0x1);
    CHECK(run_pass(b.shader));
    nir_validate_shader(b.shader, "after dead-tail-mem");
    CHECK(count_fences(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 0);
@@ -331,9 +335,9 @@ test_tail_fences_follow_stream_flush(void)
       {AGX_CHIP_G14X, 2, false},
       {AGX_CHIP_G14X, 4, false},
       {AGX_CHIP_G14X, 8, false},
-      /* No flush is recorded. */
-      {AGX_CHIP_G18G, 1, false},
-      {AGX_CHIP_G18G, 2, false},
+      /* Standalone strong CDM flush verified on G18G. */
+      {AGX_CHIP_G18G, 1, true},
+      {AGX_CHIP_G18G, 2, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {

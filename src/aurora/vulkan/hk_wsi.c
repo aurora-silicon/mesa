@@ -17,6 +17,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_semaphore.h"
 #else
+#include <sys/types.h>
 #include <xf86drm.h>
 #endif
 
@@ -36,6 +37,19 @@ hk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  */
 #ifndef _WIN32
 static bool
+hk_wsi_can_present_on_drm_device(const struct hk_physical_device *pdev,
+                                 drmDevicePtr device)
+{
+   if (pdev->dev.is_virtio) {
+      return false;
+   }
+
+   /* Allow on-device presentation for all non-virtio devices with bus type
+    * PLATFORM */
+   return device->bustype == DRM_BUS_PLATFORM;
+}
+
+static bool
 hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
 {
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
@@ -48,9 +62,27 @@ hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
       return false;
    }
 
-   /* Allow on-device presentation for all non-virtio devices with bus type
-    * PLATFORM */
-   bool match = device->bustype == DRM_BUS_PLATFORM;
+   bool match = hk_wsi_can_present_on_drm_device(pdev, device);
+
+   drmFreeDevice(&device);
+
+   return match;
+}
+
+static bool
+hk_wsi_can_present_on_device_id(VkPhysicalDevice physicalDevice, uint64_t dev)
+{
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
+   if (pdev->dev.is_virtio) {
+      return false;
+   }
+
+   drmDevicePtr device;
+   if (drmGetDeviceFromDevId((dev_t)dev, 0, &device) != 0) {
+      return false;
+   }
+
+   bool match = hk_wsi_can_present_on_drm_device(pdev, device);
 
    drmFreeDevice(&device);
 
@@ -78,9 +110,7 @@ hk_wsi_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
       if (hk_get_cgroup_memory_available("/proc/self/cgroup",
                                          "/proc/self/mountinfo", &available) &&
           info->allocationSize > available - available / 16) {
-         simple_mtx_lock(&dev->dev.bo_map_lock);
          agx_bo_cache_evict_all(&dev->dev);
-         simple_mtx_unlock(&dev->dev.bo_map_lock);
          if (hk_get_cgroup_memory_available("/proc/self/cgroup",
                                             "/proc/self/mountinfo", &available) &&
              info->allocationSize > available - available / 16)
@@ -185,6 +215,7 @@ hk_init_wsi(struct hk_physical_device *pdev)
 #else
    pdev->wsi_device.supports_modifiers = true;
    pdev->wsi_device.can_present_on_device = hk_wsi_can_present_on_device;
+   pdev->wsi_device.can_present_on_device_id = hk_wsi_can_present_on_device_id;
 #endif
 
    pdev->vk.wsi_device = &pdev->wsi_device;

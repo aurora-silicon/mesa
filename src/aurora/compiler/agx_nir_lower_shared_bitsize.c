@@ -69,29 +69,116 @@ agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices)
  * the optimizer, where `ushr(ishl(a, 2), 2)` is instead rewritten into a mixed
  * width `iand` that the AGX3 encoder has no form for.
  */
+static bool
+can_divide_exact(nir_scalar s, unsigned shift, unsigned depth)
+{
+   const uint64_t mask = (UINT64_C(1) << shift) - 1;
+
+   if (nir_scalar_is_const(s))
+      return (nir_scalar_as_uint(s) & mask) == 0;
+
+   /* Term-wise division mod 2^B preserves the low 16-bit element index across
+    * modular carries and borrows only when B - shift >= 16 (so a wrap at 2^B
+    * divides to bit B - shift >= 16 and is discarded by u2u16). Narrower
+    * inputs such as 16-bit byte arithmetic can wrap at 2^16 (e.g.
+    * `iadd(ishl(idx, 2), -4)`), shifting the borrow into bit 16 - shift. */
+   if (s.def->bit_size < 16 + shift)
+      return false;
+
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
+
+   case nir_op_ishl: {
+      const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(amount))
+         return false;
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
+      return k >= shift;
+   }
+
+   case nir_op_amul:
+   case nir_op_imul:
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(factor) &&
+             (nir_scalar_as_uint(factor) & mask) == 0)
+            return true;
+      }
+      return false;
+
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx: {
+      const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(amount))
+         return false;
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
+      if (k < shift)
+         return false;
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(factor) &&
+             (nir_scalar_as_uint(factor) & mask) == 0)
+            return true;
+      }
+      return false;
+   }
+
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior:
+   case nir_op_ixor:
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 0), shift,
+                              depth - 1) &&
+             can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+
+   case nir_op_iand: {
+      const nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      const nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1))
+         return ((nir_scalar_as_uint(s0) & nir_scalar_as_uint(s1)) & mask) == 0;
+      if (nir_scalar_is_const(s1))
+         return can_divide_exact(s0, shift, depth - 1);
+      if (nir_scalar_is_const(s0))
+         return can_divide_exact(s1, shift, depth - 1);
+      return can_divide_exact(s0, shift, depth - 1) &&
+             can_divide_exact(s1, shift, depth - 1);
+   }
+
+   case nir_op_bcsel:
+      return can_divide_exact(nir_scalar_chase_alu_src(s, 1), shift,
+                              depth - 1) &&
+             can_divide_exact(nir_scalar_chase_alu_src(s, 2), shift, depth - 1);
+
+   default:
+      return false;
+   }
+}
+
 static nir_def *
-divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
+divide_exact_emit(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
 {
    const uint64_t mask = (UINT64_C(1) << shift) - 1;
 
    if (nir_scalar_is_const(s)) {
-      const uint64_t c = nir_scalar_as_uint(s);
-      if (c & mask)
-         return NULL;
+      const uint64_t c = nir_scalar_as_uint(s) & BITFIELD64_MASK(s.def->bit_size);
+      assert((c & mask) == 0);
       return nir_imm_intN_t(b, c >> shift, s.def->bit_size);
    }
 
-   if (depth == 0 || !nir_scalar_is_alu(s))
-      return NULL;
+   assert(depth > 0 && nir_scalar_is_alu(s));
 
    switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift,
+                               depth - 1);
+
    case nir_op_ishl: {
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
-      if (!nir_scalar_is_const(amount))
-         return NULL;
-      const uint64_t k = nir_scalar_as_uint(amount);
-      if (k < shift)
-         return NULL;
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       const nir_scalar value = nir_scalar_chase_alu_src(s, 0);
       nir_def *kept = nir_channel(b, value.def, value.comp);
       return k == shift ? kept : nir_ishl_imm(b, kept, k - shift);
@@ -103,14 +190,15 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
          const nir_scalar factor = nir_scalar_chase_alu_src(s, i);
          if (!nir_scalar_is_const(factor))
             continue;
-         const uint64_t f = nir_scalar_as_uint(factor);
+         const uint64_t f =
+            nir_scalar_as_uint(factor) & BITFIELD64_MASK(s.def->bit_size);
          if (f & mask)
-            return NULL;
+            continue;
          const nir_scalar value = nir_scalar_chase_alu_src(s, 1 - i);
          return nir_imul_imm(b, nir_channel(b, value.def, value.comp),
                              f >> shift);
       }
-      return NULL;
+      UNREACHABLE("can_divide_exact verified imul");
    }
 
    case nir_op_imadshl_agx:
@@ -119,11 +207,7 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
        * shifts at least as far, the product when either factor is a constant
        * multiple of the divisor (or zero). */
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
-      if (!nir_scalar_is_const(amount))
-         return NULL;
-      const uint64_t k = nir_scalar_as_uint(amount);
-      if (k < shift)
-         return NULL;
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       nir_scalar factor[2] = {nir_scalar_chase_alu_src(s, 0),
                               nir_scalar_chase_alu_src(s, 1)};
       nir_def *f[2] = {nir_channel(b, factor[0].def, factor[0].comp),
@@ -132,17 +216,17 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
       for (unsigned i = 0; i < 2 && !divided; ++i) {
          if (!nir_scalar_is_const(factor[i]))
             continue;
-         const uint64_t c = nir_scalar_as_uint(factor[i]);
+         const uint64_t c =
+            nir_scalar_as_uint(factor[i]) & BITFIELD64_MASK(s.def->bit_size);
          if (c & mask)
             continue;
          f[i] = nir_imm_intN_t(b, c >> shift, s.def->bit_size);
          divided = true;
       }
-      if (!divided)
-         return NULL;
+      assert(divided);
       const nir_scalar value = nir_scalar_chase_alu_src(s, 2);
       nir_def *v = nir_channel(b, value.def, value.comp);
-      nir_def *k_s = nir_imm_int(b, k - shift);
+      nir_def *k_s = nir_imm_intN_t(b, k - shift, s.def->bit_size);
       return nir_scalar_alu_op(s) == nir_op_imadshl_agx
                 ? nir_imadshl_agx(b, f[0], f[1], v, k_s)
                 : nir_imsubshl_agx(b, f[0], f[1], v, k_s);
@@ -150,17 +234,79 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
 
    case nir_op_iadd: {
       nir_def *x =
-         divide_exact(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
-      if (!x)
-         return NULL;
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
       nir_def *y =
-         divide_exact(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
-      return y ? nir_iadd(b, x, y) : NULL;
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      return nir_iadd(b, x, y);
+   }
+
+   case nir_op_isub: {
+      nir_def *x =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
+      nir_def *y =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      return nir_isub(b, x, y);
+   }
+
+   case nir_op_ior: {
+      nir_def *x =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
+      nir_def *y =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      return nir_ior(b, x, y);
+   }
+
+   case nir_op_ixor: {
+      nir_def *x =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 0), shift, depth - 1);
+      nir_def *y =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      return nir_ixor(b, x, y);
+   }
+
+   case nir_op_iand: {
+      const nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      const nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      const uint64_t bm = BITFIELD64_MASK(s.def->bit_size);
+      if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1)) {
+         uint64_t c = (nir_scalar_as_uint(s0) & nir_scalar_as_uint(s1)) & bm;
+         return nir_imm_intN_t(b, c >> shift, s.def->bit_size);
+      }
+      if (nir_scalar_is_const(s1)) {
+         nir_def *x = divide_exact_emit(b, s0, shift, depth - 1);
+         uint64_t c = nir_scalar_as_uint(s1) & bm;
+         return nir_iand(b, x, nir_imm_intN_t(b, c >> shift, s.def->bit_size));
+      }
+      if (nir_scalar_is_const(s0)) {
+         nir_def *y = divide_exact_emit(b, s1, shift, depth - 1);
+         uint64_t c = nir_scalar_as_uint(s0) & bm;
+         return nir_iand(b, nir_imm_intN_t(b, c >> shift, s.def->bit_size), y);
+      }
+      nir_def *x = divide_exact_emit(b, s0, shift, depth - 1);
+      nir_def *y = divide_exact_emit(b, s1, shift, depth - 1);
+      return nir_iand(b, x, y);
+   }
+
+   case nir_op_bcsel: {
+      nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
+      nir_def *x =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 1), shift, depth - 1);
+      nir_def *y =
+         divide_exact_emit(b, nir_scalar_chase_alu_src(s, 2), shift, depth - 1);
+      return nir_bcsel(b, cond, x, y);
    }
 
    default:
-      return NULL;
+      UNREACHABLE("can_divide_exact verified op");
    }
+}
+
+static nir_def *
+divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
+{
+   if (!can_divide_exact(s, shift, depth))
+      return NULL;
+   return divide_exact_emit(b, s, shift, depth);
 }
 
 /*
@@ -399,7 +545,7 @@ gather_affine_sum(nir_scalar s, uint32_t mult, unsigned depth,
  * (src0 * src1) + (src2 << src3), bounded termwise across bitwise/shift/add
  * ops that may wrap imadshl_agx after AGX algebraic lowering. */
 static uint64_t
-term_upper_bound(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
+term_upper_bound(nir_shader *shader, struct hash_table **ranges, nir_scalar s,
                  unsigned depth)
 {
    if (depth && nir_scalar_is_alu(s)) {
@@ -481,7 +627,9 @@ term_upper_bound(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
          break;
       }
    }
-   return nir_unsigned_upper_bound(shader, ranges, s);
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   return nir_unsigned_upper_bound(shader, *ranges, s);
 }
 
 static int
@@ -510,7 +658,8 @@ compare_scaled_terms(const void *a, const void *b)
  * such as (row + C) + col can then share the same narrowed register base.
  * Moving C across u2u16 is valid only if the original sum cannot wrap. */
 static bool
-fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *ranges)
+fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                          struct hash_table **ranges)
 {
    if ((intr->intrinsic != nir_intrinsic_load_shared &&
         intr->intrinsic != nir_intrinsic_store_shared) ||
@@ -595,11 +744,29 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *ranges)
 bool
 agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-   bool progress = nir_shader_intrinsics_pass(shader, fold_g13x_shared_offset,
-                                              nir_metadata_control_flow, ranges);
-   _mesa_hash_table_destroy(ranges, NULL);
-   return progress;
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ranges = NULL;
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            progress |= fold_g13x_shared_offset(
+               &b, nir_instr_as_intrinsic(instr), &ranges);
+         }
+      }
+
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   return any;
 }
 
 struct elem_candidate {
@@ -751,7 +918,7 @@ expr_matches_canonical(nir_scalar sum, const struct scaled_term *terms,
 }
 
 static bool
-analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
+analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
                        nir_block *block, unsigned segment,
                        nir_intrinsic_instr *intr,
                        struct elem_candidate *out)
@@ -861,7 +1028,8 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
  * the narrowed element index must be proven not to wrap: moving an add across
  * either wrap would change the accessed address. */
 static bool
-fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                         struct hash_table **ranges)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
@@ -903,7 +1071,9 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          continue;
       nir_scalar variable = nir_scalar_chase_alu_src(s, 1 - c);
       const uint32_t limit = ((UINT32_C(1) << (16 + shift)) - 1) - add;
-      if (nir_unsigned_upper_bound(b->shader, data, variable) > limit)
+      if (!*ranges)
+         *ranges = _mesa_pointer_hash_table_create(NULL);
+      if (nir_unsigned_upper_bound(b->shader, *ranges, variable) > limit)
          continue;
 
       b->cursor = nir_before_instr(u2u16_instr);
@@ -921,7 +1091,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * elements = e_hi + e_lo into a shared chunk base (V + e_hi) plus immediate
  * byte offset (e_lo << shift) so up to 256 / elem_size taps share one add. */
 static bool
-fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
+fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 {
    struct util_dynarray cands;
    util_dynarray_init(&cands, NULL);
@@ -1243,20 +1413,38 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
    }
 
    util_dynarray_fini(&cands);
-   return nir_progress(progress, impl, nir_metadata_control_flow);
+   return progress;
 }
 
 bool
 agx_nir_opt_shared_byte_offsets(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-   bool progress = false;
-   nir_foreach_function_impl(impl, shader)
-      progress |= fold_elem_offsets_impl(impl, ranges);
-   progress |= nir_shader_intrinsics_pass(shader, fold_shifted_byte_offset,
-                                          nir_metadata_control_flow, ranges);
-   _mesa_hash_table_destroy(ranges, NULL);
-   return progress;
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ranges = NULL;
+      bool p1 = fold_elem_offsets_impl(impl, &ranges);
+      if (p1 && ranges)
+         _mesa_hash_table_clear(ranges, NULL);
+
+      nir_builder b = nir_builder_create(impl);
+      bool p2 = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            p2 |= fold_shifted_byte_offset(&b, nir_instr_as_intrinsic(instr),
+                                           &ranges);
+         }
+      }
+
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+
+      any |= nir_progress(p1 || p2, impl, nir_metadata_control_flow);
+   }
+
+   return any;
 }
 
 static uint32_t known_zero_bits_u32(nir_scalar s, unsigned depth);
@@ -1283,12 +1471,45 @@ known_zero_bits_u32(nir_scalar s, unsigned depth)
       return 0;
 
    switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1);
    case nir_op_iand:
       return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) |
              known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
    case nir_op_ior:
+   case nir_op_ixor:
       return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) &
              known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
+   case nir_op_bcsel:
+      return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1) &
+             known_zero_bits_u32(nir_scalar_chase_alu_src(s, 2), depth - 1);
+   case nir_op_iadd: {
+      uint32_t kz0 =
+         known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t kz1 =
+         known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if ((~kz0 & ~kz1) == 0)
+         return kz0 & kz1;
+      uint32_t tz0 = ~kz0 ? (uint32_t)__builtin_ctz(~kz0) : 32u;
+      uint32_t tz1 = ~kz1 ? (uint32_t)__builtin_ctz(~kz1) : 32u;
+      uint32_t tz = MIN2(tz0, tz1);
+      uint32_t low_kz = tz >= 32u ? ~0u : (tz ? ((1u << tz) - 1u) : 0);
+      uint64_t max_sum = (uint64_t)(~kz0) + (uint64_t)(~kz1);
+      uint32_t high_kz = 0;
+      if (max_sum <= UINT32_MAX) {
+         unsigned top = util_last_bit((uint32_t)max_sum);
+         high_kz = top == 0 ? ~0u : (top < 32u ? ~((1u << top) - 1u) : 0);
+      }
+      return low_kz | high_kz;
+   }
+   case nir_op_isub: {
+      uint32_t tz0 =
+         trailing_zeros_u32(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t tz1 =
+         trailing_zeros_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      uint32_t tz = MIN2(tz0, tz1);
+      return tz >= 32u ? ~0u : (tz ? ((1u << tz) - 1u) : 0);
+   }
    case nir_op_ishl: {
       nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
       if (!nir_scalar_is_const(sh))
@@ -1828,7 +2049,9 @@ parse_bit_slice_shifted(nir_scalar s, unsigned dst_off)
       if (k == 0 || k >= 32)
          return out;
       nir_scalar base = nir_scalar_chase_alu_src(s, 0);
+      unsigned src_off = k;
       unsigned w = 32 - k;
+      unsigned slice_dst_off = dst_off;
       if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iand) {
          nir_scalar a0 = nir_scalar_chase_alu_src(base, 0);
          nir_scalar a1 = nir_scalar_chase_alu_src(base, 1);
@@ -1844,25 +2067,31 @@ parse_bit_slice_shifted(nir_scalar s, unsigned dst_off)
             ok = true;
          }
          if (ok) {
-            uint64_t shifted = nir_scalar_as_uint(cm) >> k;
-            if (shifted > 0 && shifted < UINT32_MAX &&
-                util_is_power_of_two_nonzero(shifted + 1)) {
-               unsigned nw = ffsll((long long)(shifted + 1)) - 1;
-               if (nw > 0 && k + nw <= 32) {
-                  base = x;
-                  w = nw;
+            uint32_t shifted = (uint32_t)nir_scalar_as_uint(cm) >> k;
+            if (shifted > 0) {
+               unsigned tz = (unsigned)__builtin_ctz(shifted);
+               uint32_t low = shifted >> tz;
+               if (util_is_power_of_two_nonzero((uint64_t)low + 1)) {
+                  unsigned nw =
+                     (unsigned)(ffsll((long long)((uint64_t)low + 1)) - 1);
+                  if (nw > 0 && k + tz + nw <= 32 && dst_off + tz + nw <= 32) {
+                     base = x;
+                     src_off = k + tz;
+                     w = nw;
+                     slice_dst_off = dst_off + tz;
+                  }
                }
             }
          }
       }
-      if (dst_off + w > 32)
+      if (slice_dst_off + w > 32)
          return out;
       return (struct agx_bit_slice){
          .valid = true,
          .base = base,
-         .src_off = k,
+         .src_off = src_off,
          .width = w,
-         .dst_off = dst_off,
+         .dst_off = slice_dst_off,
       };
    }
    if (op == nir_op_ubitfield_extract) {
@@ -1895,21 +2124,24 @@ parse_bit_slice_shifted(nir_scalar s, unsigned dst_off)
       } else {
          return out;
       }
-      uint64_t mask = nir_scalar_as_uint(c);
-      if (mask == 0 || mask >= UINT32_MAX ||
-          !util_is_power_of_two_nonzero(mask + 1))
+      uint32_t mask = (uint32_t)nir_scalar_as_uint(c);
+      if (mask == 0 || mask == UINT32_MAX)
          return out;
-      unsigned w = ffsll((long long)(mask + 1)) - 1;
-      if (w == 0 || dst_off + w > 32)
+      unsigned tz = (unsigned)__builtin_ctz(mask);
+      uint32_t low = mask >> tz;
+      if (!util_is_power_of_two_nonzero((uint64_t)low + 1))
          return out;
-      unsigned src_off = 0;
+      unsigned w = (unsigned)(ffsll((long long)((uint64_t)low + 1)) - 1);
+      if (w == 0 || dst_off + tz + w > 32)
+         return out;
+      unsigned src_off = tz;
       if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_ushr) {
          nir_scalar sh = nir_scalar_chase_alu_src(base, 1);
          if (nir_scalar_is_const(sh)) {
             unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 31);
-            if (k > 0 && k + w <= 32) {
+            if (k > 0 && k + tz + w <= 32) {
                base = nir_scalar_chase_alu_src(base, 0);
-               src_off = k;
+               src_off = k + tz;
             }
          }
       }
@@ -1918,7 +2150,7 @@ parse_bit_slice_shifted(nir_scalar s, unsigned dst_off)
          .base = base,
          .src_off = src_off,
          .width = w,
-         .dst_off = dst_off,
+         .dst_off = dst_off + tz,
       };
    }
    return out;
@@ -1964,6 +2196,13 @@ static nir_def *
 emit_bit_slice(nir_builder *b, const struct agx_bit_slice *sl)
 {
    nir_def *base = nir_mov_scalar(b, sl->base);
+   if (sl->src_off == sl->dst_off) {
+      if (sl->width == 32)
+         return base;
+      uint32_t mask =
+         (uint32_t)(((UINT64_C(1) << sl->width) - 1) << sl->src_off);
+      return nir_iand_imm(b, base, mask);
+   }
    nir_def *v;
    if (sl->src_off + sl->width == 32 && sl->src_off > 0)
       v = nir_ushr_imm(b, base, sl->src_off);
@@ -2073,7 +2312,10 @@ static struct hash_table *
 bitfield_slice_ranges(struct bitfield_slice_state *state,
                       nir_function_impl *impl)
 {
-   if (state->impl != impl) {
+   if (!state->ranges) {
+      state->ranges = _mesa_pointer_hash_table_create(NULL);
+      state->impl = impl;
+   } else if (state->impl != impl) {
       _mesa_hash_table_clear(state->ranges, NULL);
       state->impl = impl;
    }
@@ -2159,7 +2401,6 @@ ushr_feeds_byte_to_float(const nir_def *def, bool allow_direct_u2f,
 static bool
 opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   struct hash_table *ranges = bitfield_slice_ranges(data, b->impl);
    if (alu->def.bit_size != 32 || alu->def.num_components != 1)
       return false;
 
@@ -2222,7 +2463,8 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          if (nir_scalar_is_const(shl)) {
             unsigned a = (unsigned)(nir_scalar_as_uint(shl) & 31);
             if (a >= k && a < 32 &&
-                nir_unsigned_upper_bound(b->shader, ranges, x) <=
+                nir_unsigned_upper_bound(
+                   b->shader, bitfield_slice_ranges(data, b->impl), x) <=
                    (UINT32_MAX >> a)) {
                nir_def *base = nir_mov_scalar(b, x);
                nir_def *rep = a > k ? nir_ishl_imm(b, base, a - k) : base;
@@ -2236,7 +2478,8 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          if (is_imadshl_add_shift(src0, &ma, &mb, &a) &&
              nir_scalar_is_const(ma) && nir_scalar_as_uint(ma) == 0 &&
              a >= k && a < 32 &&
-             nir_unsigned_upper_bound(b->shader, ranges, mb) <=
+             nir_unsigned_upper_bound(
+                b->shader, bitfield_slice_ranges(data, b->impl), mb) <=
                 (UINT32_MAX >> a)) {
             nir_def *base = nir_mov_scalar(b, mb);
             nir_def *rep = a > k ? nir_ishl_imm(b, base, a - k) : base;
@@ -2304,9 +2547,11 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 
    struct agx_bit_slice slices[12];
    bool alive[12];
+   bool merged[12];
    for (unsigned i = 0; i < n; i++) {
       slices[i] = parse_bit_slice_shifted(terms[i].s, terms[i].extra_shift);
       alive[i] = true;
+      merged[i] = false;
    }
 
    bool merged_any = false;
@@ -2328,6 +2573,7 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
                 slices[j].dst_off + slices[j].width + slices[i].width <= 32) {
                slices[j].width += slices[i].width;
                alive[i] = false;
+               merged[j] = true;
                changed = true;
                merged_any = true;
             }
@@ -2343,7 +2589,7 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       if (!alive[i])
          continue;
       nir_def *v;
-      if (slices[i].valid) {
+      if (merged[i]) {
          v = emit_bit_slice(b, &slices[i]);
       } else {
          v = nir_mov_scalar(b, terms[i].s);
@@ -2366,7 +2612,6 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 static bool
 opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   struct hash_table *ranges = bitfield_slice_ranges(data, b->impl);
    if (alu->op != nir_op_ior || alu->def.bit_size != 32 ||
        alu->def.num_components != 1)
       return false;
@@ -2423,9 +2668,13 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             continue;
          nir_scalar x = nir_scalar_chase_alu_src(inner, 0);
          nir_scalar shift_s = nir_scalar_chase_alu_src(inner, 1);
-         uint64_t s_hi = MIN2(
-            (uint64_t)nir_unsigned_upper_bound(b->shader, ranges, shift_s),
-            u32_upper_bound(shift_s, 8));
+         uint64_t s_hi = u32_upper_bound(shift_s, 8);
+         if (s_hi > 32u - (tz + w)) {
+            s_hi = MIN2(
+               s_hi,
+               (uint64_t)nir_unsigned_upper_bound(
+                  b->shader, bitfield_slice_ranges(data, b->impl), shift_s));
+         }
          if (s_hi > 32u - (tz + w))
             continue;
          nir_def *off =
@@ -2471,9 +2720,7 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_bitfield_slices(nir_shader *shader)
 {
-   struct bitfield_slice_state state = {
-      .ranges = _mesa_pointer_hash_table_create(NULL),
-   };
+   struct bitfield_slice_state state = {0};
    bool progress = false;
    for (unsigned pass = 0; pass < 2; pass++) {
       bool p = nir_shader_alu_pass(shader, opt_bitfield_slice_instr,
@@ -2484,10 +2731,12 @@ agx_nir_opt_bitfield_slices(nir_shader *shader)
    }
    if (progress) {
       nir_opt_dce(shader);
-      _mesa_hash_table_clear(state.ranges, NULL);
+      if (state.ranges)
+         _mesa_hash_table_clear(state.ranges, NULL);
    }
    progress |= nir_shader_alu_pass(shader, opt_disjoint_ior_instr,
                                    nir_metadata_control_flow, &state);
-   _mesa_hash_table_destroy(state.ranges, NULL);
+   if (state.ranges)
+      _mesa_hash_table_destroy(state.ranges, NULL);
    return progress;
 }

@@ -17,6 +17,20 @@
 #include <inttypes.h>
 #include <string.h>
 
+static void
+hk_ioto_arena_free_span(struct hk_device *dev, struct hk_cmd_pool *pool,
+                        struct hk_vdm_allocation *sp)
+{
+   if (!sp)
+      return;
+   const bool cached_cmd = hk_g17p_cached_cmd_memory(&dev->dev);
+   if (sp->size == HK_CMD_SPAN_SIZE ||
+       (cached_cmd && sp->size == HK_CMD_STREAM_SPAN_SIZE))
+      hk_cmd_pool_free_ioto_span(pool, sp);
+   else
+      hk_device_free_span(dev, sp);
+}
+
 void
 hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
 {
@@ -24,17 +38,13 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (arena->spans.next) {
-      list_for_each_entry_safe(struct hk_vdm_allocation, sp, &arena->spans,
-                               link) {
+   hk_ioto_arena_free_span(dev, pool, arena->span);
+   if (arena->retired_spans.next) {
+      list_for_each_entry_safe(struct hk_vdm_allocation, sp,
+                               &arena->retired_spans, link) {
          list_del(&sp->link);
-         if (sp->size == HK_CMD_SPAN_SIZE)
-            hk_cmd_pool_free_ioto_span(pool, sp);
-         else
-            hk_device_free_span(dev, sp);
+         hk_ioto_arena_free_span(dev, pool, sp);
       }
-   } else if (arena->span) {
-      hk_cmd_pool_free_ioto_span(pool, arena->span);
    }
    memset(arena, 0, sizeof(*arena));
 }
@@ -54,10 +64,26 @@ hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
 
    if (arena->map && arena->cursor &&
        hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
-      util_flush_range_no_fence(arena->map, arena->cursor);
+      util_flush_inval_range_no_fence(arena->map, arena->cursor);
       return true;
    }
    return false;
+}
+
+static void
+hk_ioto_arena_retire_span(struct hk_ioto_arena *arena)
+{
+   if (!arena->span)
+      return;
+   /* Preserve the written extent of an overflowed slab span so explicit
+    * CPU-sync tracking (hk_cmd_buffer.c) still flushes it after arena->base
+    * switches to the next span or standalone overflow BO below. */
+   if (arena->base == arena->span->addr)
+      arena->span->used_size = arena->cursor;
+   if (!arena->retired_spans.next)
+      list_inithead(&arena->retired_spans);
+   list_addtail(&arena->span->link, &arena->retired_spans);
+   arena->span = NULL;
 }
 
 static bool
@@ -68,37 +94,34 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 
    hk_ioto_arena_clean(cmd);
 
-   /* See HK_CMD_SPAN_SIZE: one upload writes about 500 bytes of programs.
-    * Suballocate the first 16 KiB span from HK_CMD_SLAB_IOTO on both cached
-    * and write-combined command memory (Windows D3DKMT) so every command buffer
-    * does not burn a standalone 128 KiB (+guard) USC-window BO and stall on
-    * CreateAllocation2/MakeResident/UpdateGpuVA. */
-   if (!arena->map && size <= HK_CMD_SPAN_SIZE) {
+   /* Start small (16 KiB) for light recordings on both cached and
+    * write-combined command memory (Windows D3DKMT); on cached command memory,
+    * grow with recyclable 64 KiB slab spans before falling back to
+    * per-command-buffer 128 KiB BOs. */
+   const bool cached_cmd = hk_g17p_cached_cmd_memory(&dev->dev);
+   if ((!arena->map && size <= HK_CMD_SPAN_SIZE) ||
+       (cached_cmd && size <= HK_CMD_STREAM_SPAN_SIZE)) {
+      const uint32_t span_size =
+         (!arena->map && size <= HK_CMD_SPAN_SIZE) ? HK_CMD_SPAN_SIZE
+                                                   : HK_CMD_STREAM_SPAN_SIZE;
       struct agx_ptr ptr;
-      struct hk_vdm_allocation *span = NULL;
-      if (hk_cmd_pool_alloc_ioto_span(hk_cmd_buffer_pool(cmd), &ptr,
-                                      &span) != VK_SUCCESS)
+      struct hk_vdm_allocation *new_span = NULL;
+      if (hk_cmd_pool_alloc_ioto_span_size(hk_cmd_buffer_pool(cmd), span_size,
+                                           &ptr, &new_span) == VK_SUCCESS) {
+         hk_ioto_arena_retire_span(arena);
+         arena->span = new_span;
+         arena->bo = NULL;
+         new_span->used_size = 0;
+         arena->map = ptr.cpu;
+         arena->base = ptr.gpu;
+         arena->cursor = 0;
+         arena->capacity = span_size;
+         arena->chunk_bytes += span_size;
+         return true;
+      }
+      if (!cached_cmd && !arena->map)
          return false;
-
-      if (!arena->spans.next)
-         list_inithead(&arena->spans);
-      list_addtail(&span->link, &arena->spans);
-      arena->span = span;
-      arena->bo = NULL;
-      span->used_size = 0;
-      arena->map = ptr.cpu;
-      arena->base = ptr.gpu;
-      arena->cursor = 0;
-      arena->capacity = HK_CMD_SPAN_SIZE;
-      arena->chunk_bytes += HK_CMD_SPAN_SIZE;
-      return true;
    }
-
-   /* Preserve the written extent of an overflowed slab span so explicit
-    * CPU-sync tracking (hk_cmd_buffer.c) still flushes it after arena->base
-    * switches to the next span or standalone overflow BO below. */
-   if (arena->span && arena->base == arena->span->addr)
-      arena->span->used_size = arena->cursor;
 
 #ifdef _WIN32
    /* On Windows D3DKMT UMA, keep overflow Ioto chunks packed in exponential
@@ -128,9 +151,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
       if (hk_cmd_pool_alloc_span(hk_cmd_buffer_pool(cmd), HK_CMD_SLAB_IOTO,
                                  span_sz, HK_CMD_SPAN_SIZE,
                                  &ptr, &span) == VK_SUCCESS) {
-         if (!arena->spans.next)
-            list_inithead(&arena->spans);
-         list_addtail(&span->link, &arena->spans);
+         hk_ioto_arena_retire_span(arena);
          arena->span = span;
          arena->bo = NULL;
          span->used_size = 0;
@@ -175,6 +196,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    util_dynarray_append(&cmd->large_bos, bo);
    util_dynarray_append(&cmd->written_large_bos, bo);
 
+   hk_ioto_arena_retire_span(arena);
    arena->bo = bo;
    arena->map = map;
    arena->base = bo->va->addr;
@@ -212,9 +234,20 @@ hk_cmd_reserve_ioto_program_slow(struct hk_cmd_buffer *cmd, size_t size,
           * count is the number this recording actually needed. */
          mesa_loge("G17P Ioto arena exhausted requesting %zu bytes for %s "
                    "after %u programs (%" PRIu64 " program bytes "
-                   "in %" PRIu64 " bytes of USC window)",
+                   "in %" PRIu64 " bytes of USC window; %zu bytes built on "
+                   "the GPU, usage flags 0x%x); the CPU expanded %u "
+                   "indirect draws of %" PRIu64 " records, the largest %u "
+                   "records at stride %u: %s",
                    size, label ? label : "(program)", arena->programs,
-                   arena->program_bytes, arena->chunk_bytes);
+                   arena->program_bytes, arena->chunk_bytes,
+                   cmd->state.indirect_vdm_ioto_bytes, cmd->usage_flags,
+                   cmd->state.indirect_cpu.calls,
+                   cmd->state.indirect_cpu.records,
+                   cmd->state.indirect_cpu.max_records,
+                   cmd->state.indirect_cpu.stride,
+                   cmd->state.indirect_cpu.reason
+                      ? cmd->state.indirect_cpu.reason
+                      : "no reason noted");
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }

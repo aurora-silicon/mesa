@@ -13,9 +13,12 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
+#include "hk_sync.h"
 #include "vk_ycbcr_conversion.h"
 
 #include <assert.h>
@@ -393,6 +396,8 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
    simple_mtx_init(&dev->dev.usc_vma_lock, mtx_plain);
    list_inithead(&dev->dev.bo_cache.lru);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->dev.bo_cache.buckets); ++i)
+      list_inithead(&dev->dev.bo_cache.buckets[i]);
    dev->dev.ops.bo_alloc = mock_bo_alloc_fail;
    vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    dev->vk.physical = &pdev->vk;
@@ -450,6 +455,118 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
 #else
    assert(mock_bo_alloc_calls == 0);
 #endif
+
+   /* 2b. Per-type descriptor pool sizing avoids inflating small-descriptor slots
+    * to the pool-wide max_align while still covering worst-case alternating
+    * inter-binding alignment padding. */
+   {
+      const VkDescriptorPoolSize mixed_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 10000 },
+         { .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+           .descriptorCount = 10000 },
+         { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 16 },
+      };
+      const VkDescriptorPoolCreateInfo mixed_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 64,
+         .poolSizeCount = ARRAY_SIZE(mixed_sizes),
+         .pPoolSizes = mixed_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &mixed_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      /* Old global max_align (32 B on AGX3, 16 B on AGX2) bloated 10k UBO +
+       * 10k AS to >= 640 KiB on AGX3; per-type sizing stays near ~320 KiB
+       * (UBO 160 KB + AS 80 KB + SI 1.5 KB + worst-case padding + sets). */
+      const uint64_t agx3_old_size =
+         (uint64_t)32 * 10000 + (uint64_t)32 * 10000 + (uint64_t)96 * 16 +
+         (uint64_t)HK_MIN_UBO_ALIGNMENT * 64;
+      if (agx_chip_agx3_path(chip))
+         assert(mock_bo_alloc_last_size < agx3_old_size * 2 / 3);
+
+      /* Inline uniform block pool with 64 KiB of inline bytes across 8 bindings
+       * must NOT multiply every byte by HK_MIN_UBO_ALIGNMENT (64x = 4 MiB). */
+      const VkDescriptorPoolInlineUniformBlockCreateInfo iub_ci = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO,
+         .maxInlineUniformBlockBindings = 8,
+      };
+      const VkDescriptorPoolSize iub_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+           .descriptorCount = 65536 },
+         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1024 },
+      };
+      const VkDescriptorPoolCreateInfo iub_pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .pNext = &iub_ci,
+         .maxSets = 8,
+         .poolSizeCount = ARRAY_SIZE(iub_sizes),
+         .pPoolSizes = iub_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &iub_pool_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      assert(mock_bo_alloc_last_size <= 128 * 1024);
+
+      /* Adversarial alternating layout: 64 AS (8 B) interleaved with 64
+       * STORAGE_IMAGE (96 B / 32 B align on AGX3) must fit inside the computed
+       * pool BO size with zero underallocation. */
+      VkDescriptorSetLayoutBinding alt_bindings[128];
+      for (unsigned b = 0; b < 64; ++b) {
+         alt_bindings[2 * b] = (VkDescriptorSetLayoutBinding){
+            .binding = 2 * b,
+            .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+         alt_bindings[2 * b + 1] = (VkDescriptorSetLayoutBinding){
+            .binding = 2 * b + 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+      }
+      const VkDescriptorSetLayoutCreateInfo alt_layout_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(alt_bindings),
+         .pBindings = alt_bindings,
+      };
+      VkDescriptorSetLayout alt_layout_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev),
+                                          &alt_layout_ci, NULL,
+                                          &alt_layout_h) == VK_SUCCESS);
+      struct hk_descriptor_set_layout *alt_layout =
+         hk_descriptor_set_layout_from_handle(alt_layout_h);
+      const uint64_t actual_set_size =
+         align64(alt_layout->non_variable_descriptor_buffer_size,
+                 HK_MIN_UBO_ALIGNMENT);
+
+      const VkDescriptorPoolSize alt_pool_sizes[] = {
+         { .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+           .descriptorCount = 64 },
+         { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 64 },
+      };
+      const VkDescriptorPoolCreateInfo alt_pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = ARRAY_SIZE(alt_pool_sizes),
+         .pPoolSizes = alt_pool_sizes,
+      };
+      mock_bo_alloc_calls = 0;
+      mock_bo_alloc_last_size = 0;
+      assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &alt_pool_ci,
+                                     NULL, &pool) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(mock_bo_alloc_calls >= 1);
+      assert(mock_bo_alloc_last_size >= actual_set_size);
+      vk_descriptor_set_layout_unref(&dev->vk, &alt_layout->vk);
+   }
 
    /* 3. Variable-count descriptor set allocation where stride * (count + 1)
     * wraps 32 bits to 0 (both count == UINT32_MAX and count == 2^28 - 1) must
@@ -1260,6 +1377,762 @@ check_g18g_table_descriptor_slice(enum agx_chip chip)
    free(desc);
 }
 
+static void
+check_push_descriptor_image_tracking(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+
+   struct hk_image img_a = {0}, img_b = {0}, img_unsafe = {0};
+   vk_object_base_init(&dev->vk, &img_a.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_a.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_a.vk.usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   img_a.plane_count = 1;
+   img_a.planes[0].addr = UINT64_C(0x10000000);
+
+   vk_object_base_init(&dev->vk, &img_b.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_b.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_b.vk.usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   img_b.plane_count = 1;
+   img_b.planes[0].addr = UINT64_C(0x20000000);
+
+   vk_object_base_init(&dev->vk, &img_unsafe.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_unsafe.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_unsafe.vk.tiling = VK_IMAGE_TILING_LINEAR;
+   img_unsafe.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_unsafe.plane_count = 1;
+   img_unsafe.planes[0].addr = UINT64_C(0x30000000);
+
+   struct hk_image_view view_a = {0}, view_b = {0}, view_unsafe = {0};
+   vk_object_base_init(&dev->vk, &view_a.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_a.vk.image = &img_a.vk;
+   view_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_a.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_a.border_swizzle_word = UINT32_C(0x80000000);
+   view_a.plane_count = 1;
+
+   vk_object_base_init(&dev->vk, &view_b.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_b.vk.image = &img_b.vk;
+   view_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_b.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_b.border_swizzle_word = UINT32_C(0x80000000);
+   view_b.plane_count = 1;
+
+   vk_object_base_init(&dev->vk, &view_unsafe.vk.base,
+                       VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_unsafe.vk.image = &img_unsafe.vk;
+   view_unsafe.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_unsafe.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_unsafe.border_swizzle_word = UINT32_C(0x80000000);
+   view_unsafe.plane_count = 1;
+
+   struct hk_rc_sampler hw = {.index = 1};
+   struct hk_sampler samp_plain = {.plane_count = 1, .planes = {{.hw = &hw}}};
+   struct hk_sampler samp_minmax = {
+      .plane_count = 1,
+      .planes = {{.hw = &hw}},
+      .minmax_flags = 1,
+   };
+   vk_object_base_init(&dev->vk, &samp_plain.vk.base, VK_OBJECT_TYPE_SAMPLER);
+   vk_object_base_init(&dev->vk, &samp_minmax.vk.base, VK_OBJECT_TYPE_SAMPLER);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2,
+       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(dev, bindings, ARRAY_SIZE(bindings));
+
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   assert(push);
+
+   const uint64_t bloom_a = hk_sync_image_bloom(img_a.planes[0].addr);
+   const uint64_t bloom_b = hk_sync_image_bloom(img_b.planes[0].addr);
+   assert(bloom_a != bloom_b);
+
+   /* 1. Full write with img_unsafe + img_a + minmax sampler sets unsafe and
+    * minmax flags. */
+   const VkDescriptorImageInfo imgs_1[2] = {
+      {.imageView = hk_image_view_to_handle(&view_unsafe)},
+      {.imageView = hk_image_view_to_handle(&view_a)},
+   };
+   const VkDescriptorImageInfo samp_1 = {
+      .sampler = hk_sampler_to_handle(&samp_minmax),
+   };
+   const VkWriteDescriptorSet writes_1[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = imgs_1,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .pImageInfo = &samp_1,
+      },
+   };
+   assert(hk_push_descriptor_set_update(push, layout, ARRAY_SIZE(writes_1),
+                                        writes_1));
+   assert(push->gfx_img_unsafe);
+   assert(push->vs_img_unsafe);
+   assert(push->has_minmax_sampler);
+
+   /* 2. Partial write covering only element 0 must conservatively preserve
+    * prior unsafe/bloom/minmax state (same layout_hash). */
+   const VkDescriptorImageInfo img_b_info = {
+      .imageView = hk_image_view_to_handle(&view_b),
+   };
+   const VkWriteDescriptorSet partial_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &img_b_info,
+   };
+   assert(hk_push_descriptor_set_update(push, layout, 1, &partial_write));
+   assert(push->gfx_img_unsafe);
+   assert(push->vs_img_unsafe);
+   assert(push->has_minmax_sampler);
+   assert((push->gfx_img_bloom & bloom_a) == bloom_a);
+   assert((push->gfx_img_bloom & bloom_b) == bloom_b);
+
+   /* 3. Split full-coverage write (elem 0 + elem 1) without updating sampler
+    * resets image blooms/unsafe cleanly while preserving minmax sampler. */
+   const VkWriteDescriptorSet split_img_writes[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &img_b_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .dstArrayElement = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &img_b_info,
+      },
+   };
+   assert(hk_push_descriptor_set_update(
+      push, layout, ARRAY_SIZE(split_img_writes), split_img_writes));
+   assert(!push->gfx_img_unsafe);
+   assert(!push->vs_img_unsafe);
+   assert(!push->gfx_img_view_unsafe);
+   assert(push->gfx_img_bloom == bloom_b);
+   assert(push->vs_img_bloom == bloom_b);
+   assert(push->gfx_img_view_bloom == bloom_b);
+   assert(push->gfx_att_img_count == 1 &&
+          push->gfx_att_imgs[0] == &img_b.vk);
+   assert(push->has_minmax_sampler);
+
+   /* 4. Full-coverage template update (DXVK path) replaces both image and
+    * sampler tracking cleanly. */
+   struct push_tmpl_data {
+      VkDescriptorImageInfo imgs[2];
+      VkDescriptorImageInfo samp;
+   } tmpl_data = {
+      .imgs = {{.imageView = hk_image_view_to_handle(&view_a)},
+               {.imageView = hk_image_view_to_handle(&view_a)}},
+      .samp = {.sampler = hk_sampler_to_handle(&samp_plain)},
+   };
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[2];
+   } full_tmpl = {0};
+   full_tmpl.tmpl.entry_count = 2;
+   full_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 2,
+      .offset = offsetof(struct push_tmpl_data, imgs),
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   full_tmpl.entries[1] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .binding = 1,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = offsetof(struct push_tmpl_data, samp),
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(push, layout, &full_tmpl.tmpl,
+                                                 &tmpl_data));
+   assert(!push->gfx_img_unsafe);
+   assert(!push->vs_img_unsafe);
+   assert(!push->has_minmax_sampler);
+   assert(push->gfx_img_bloom == bloom_a);
+   assert(push->vs_img_bloom == bloom_a);
+   assert(push->gfx_att_img_count == 1 &&
+          push->gfx_att_imgs[0] == &img_a.vk);
+
+   /* 5. Partial template update (1 of 2 array elements) preserves prior
+    * image bloom rather than dropping img_a. */
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } partial_tmpl = {0};
+   partial_tmpl.tmpl.entry_count = 1;
+   partial_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .binding = 0,
+      .array_element = 1,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(
+      push, layout, &partial_tmpl.tmpl, &img_b_info));
+   assert((push->gfx_img_bloom & bloom_a) == bloom_a);
+   assert((push->gfx_img_bloom & bloom_b) == bloom_b);
+   assert(push->gfx_att_img_count == 2);
+
+   /* 6. Combined image sampler with immutable deferred_rgba4_border sampler:
+    * push 1 binds an RGBA4 view (setting HK_BORDER_SAMPLER_CUSTOM), then
+    * push 2 updates only an unrelated UBO binding. border_sampler_flags must
+    * NOT be wiped by the partial push (both direct writes and templates). */
+   struct hk_rc_sampler hw_b0 = {.index = 1};
+   struct hk_rc_sampler hw_b1 = {.index = 2};
+   struct hk_rc_sampler hw_b2 = {.index = 3};
+   struct hk_sampler samp_def_rgba4 = {
+      .has_border = true,
+      .deferred_rgba4_border = true,
+      .plane_count = 2,
+      .planes = {{.hw = &hw_b0}, {.hw = &hw_b1}},
+      .rgba4_clamp_1_hw = &hw_b2,
+   };
+   vk_object_base_init(&dev->vk, &samp_def_rgba4.vk.base,
+                       VK_OBJECT_TYPE_SAMPLER);
+   const VkSampler imm_samp_h = hk_sampler_to_handle(&samp_def_rgba4);
+   const VkDescriptorSetLayoutBinding imm_bindings[] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .pImmutableSamplers = &imm_samp_h,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo imm_lci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = ARRAY_SIZE(imm_bindings),
+      .pBindings = imm_bindings,
+   };
+   VkDescriptorSetLayout imm_layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &imm_lci, NULL,
+                                       &imm_layout_h) == VK_SUCCESS);
+   struct hk_descriptor_set_layout *imm_layout =
+      hk_descriptor_set_layout_from_handle(imm_layout_h);
+   assert(imm_layout->immutable_border_sampler_flags == 0);
+
+   struct hk_image_view view_rgba4 = {0};
+   vk_object_base_init(&dev->vk, &view_rgba4.vk.base,
+                       VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_rgba4.vk.image = &img_a.vk;
+   view_rgba4.vk.format = VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+   view_rgba4.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_rgba4.border_swizzle_word = UINT32_C(0x80000000);
+   view_rgba4.is_rgba4 = true;
+   view_rgba4.plane_count = 1;
+
+   const VkDescriptorImageInfo rgba4_info = {
+      .imageView = hk_image_view_to_handle(&view_rgba4),
+   };
+   const VkWriteDescriptorSet w_rgba4 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &rgba4_info,
+   };
+   assert(hk_push_descriptor_set_update(push, imm_layout, 1, &w_rgba4));
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   const VkDescriptorBufferInfo null_ubo = {
+      .buffer = VK_NULL_HANDLE,
+      .offset = 0,
+      .range = VK_WHOLE_SIZE,
+   };
+   const VkWriteDescriptorSet w_ubo = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 1,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .pBufferInfo = &null_ubo,
+   };
+   assert(hk_push_descriptor_set_update(push, imm_layout, 1, &w_ubo));
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   /* Same via update template covering only the UBO binding. */
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } ubo_tmpl = {0};
+   ubo_tmpl.tmpl.entry_count = 1;
+   ubo_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .binding = 1,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(push, imm_layout,
+                                                 &ubo_tmpl.tmpl, &null_ubo));
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   /* Rewriting binding 0 with a non-RGBA4 view DOES clear the custom flag. */
+   const VkDescriptorImageInfo non_rgba4_info = {
+      .imageView = hk_image_view_to_handle(&view_a),
+   };
+   const VkWriteDescriptorSet w_non_rgba4 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &non_rgba4_info,
+   };
+   assert(hk_push_descriptor_set_update(push, imm_layout, 1, &w_non_rgba4));
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) == 0);
+
+   vk_object_base_finish(&view_rgba4.vk.base);
+   vk_descriptor_set_layout_unref(&dev->vk, &imm_layout->vk);
+   vk_object_base_finish(&samp_def_rgba4.vk.base);
+
+   free(push);
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   vk_object_base_finish(&samp_minmax.vk.base);
+   vk_object_base_finish(&samp_plain.vk.base);
+   vk_object_base_finish(&view_unsafe.vk.base);
+   vk_object_base_finish(&view_b.vk.base);
+   vk_object_base_finish(&view_a.vk.base);
+   vk_object_base_finish(&img_unsafe.vk.base);
+   vk_object_base_finish(&img_b.vk.base);
+   vk_object_base_finish(&img_a.vk.base);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_push_coverage_pruning(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+
+   struct hk_image img_a = {0};
+   vk_object_base_init(&dev->vk, &img_a.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_a.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_a.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_a.plane_count = 1;
+   img_a.planes[0].addr = UINT64_C(0x10000000);
+
+   struct hk_image_view view_a = {0};
+   vk_object_base_init(&dev->vk, &view_a.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_a.vk.image = &img_a.vk;
+   view_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_a.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_a.plane_count = 1;
+   memset(&view_a.planes[0].sampled, 0x11, sizeof(view_a.planes[0].sampled));
+   view_a.planes[0].sampled_heap_index = 1;
+
+   struct hk_rc_sampler hw = {.index = 1};
+   struct hk_sampler imm_minmax_border = {
+      .plane_count = 1,
+      .planes = {{.hw = &hw}},
+      .minmax_flags = 1,
+      .has_border = true,
+      .deferred_rgba4_border = false,
+   };
+   struct hk_sampler dyn_minmax = {
+      .plane_count = 1,
+      .planes = {{.hw = &hw}},
+      .minmax_flags = 1,
+   };
+   struct hk_sampler dyn_plain = {
+      .plane_count = 1,
+      .planes = {{.hw = &hw}},
+   };
+   vk_object_base_init(&dev->vk, &imm_minmax_border.vk.base,
+                       VK_OBJECT_TYPE_SAMPLER);
+   vk_object_base_init(&dev->vk, &dyn_minmax.vk.base, VK_OBJECT_TYPE_SAMPLER);
+   vk_object_base_init(&dev->vk, &dyn_plain.vk.base, VK_OBJECT_TYPE_SAMPLER);
+
+   const VkDescriptorSetLayoutBinding img_binding = {
+      0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+      NULL,
+   };
+   struct hk_descriptor_set_layout *img_layout =
+      create_layout(dev, &img_binding, 1);
+
+   const VkSampler imm_h = hk_sampler_to_handle(&imm_minmax_border);
+   const VkDescriptorSetLayoutBinding imm_bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &imm_h},
+      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+       NULL},
+   };
+   struct hk_descriptor_set_layout *imm_layout =
+      create_layout(dev, imm_bindings, ARRAY_SIZE(imm_bindings));
+   assert(imm_layout->has_minmax_immutable_sampler);
+   assert((imm_layout->immutable_border_sampler_flags &
+           HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   const VkDescriptorSetLayoutBinding dyn_samp_bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+       NULL},
+   };
+   struct hk_descriptor_set_layout *dyn_samp_layout =
+      create_layout(dev, dyn_samp_bindings, ARRAY_SIZE(dyn_samp_bindings));
+
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   assert(push);
+
+   /* Seed image metadata on img_layout first. */
+   const VkDescriptorImageInfo img_info = {
+      .imageView = hk_image_view_to_handle(&view_a),
+   };
+   const VkWriteDescriptorSet w_img = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &img_info,
+   };
+   assert(hk_push_descriptor_set_update(push, img_layout, 1, &w_img));
+   assert(push->gfx_img_bloom != 0);
+
+   const VkDescriptorBufferInfo null_ubo = {
+      .buffer = VK_NULL_HANDLE,
+      .offset = 0,
+      .range = VK_WHOLE_SIZE,
+   };
+   const VkWriteDescriptorSet w_ubo = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 1,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .pBufferInfo = &null_ubo,
+   };
+
+   /* Positive: layout switch (hash_changed) clears stale image blooms and
+    * installs immutable minmax + border flags without needing a binding scan;
+    * same-layout partial UBO push retains both immutable flags and stays
+    * clean. */
+   assert(hk_push_descriptor_set_update(push, imm_layout, 1, &w_ubo));
+   assert(push->gfx_img_bloom == 0);
+   assert(push->has_minmax_sampler);
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   push->data_dirty = false;
+   assert(hk_push_descriptor_set_update(push, imm_layout, 1, &w_ubo));
+   assert(!push->data_dirty);
+   assert(push->has_minmax_sampler);
+   assert((push->border_sampler_flags & HK_BORDER_SAMPLER_CUSTOM) != 0);
+
+   /* Negative + Positive: on a dynamic sampler layout with clean image
+    * metadata, partial UBO update preserves dynamic minmax, while full
+    * overwrite with a plain sampler clears it (both direct write and
+    * template). */
+   const VkDescriptorImageInfo mm_info = {
+      .sampler = hk_sampler_to_handle(&dyn_minmax),
+   };
+   const VkDescriptorImageInfo plain_info = {
+      .sampler = hk_sampler_to_handle(&dyn_plain),
+   };
+   const VkWriteDescriptorSet w_mm = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .pImageInfo = &mm_info,
+   };
+   assert(hk_push_descriptor_set_update(push, dyn_samp_layout, 1, &w_mm));
+   assert(push->has_minmax_sampler);
+   assert(push->border_sampler_flags == 0);
+
+   assert(hk_push_descriptor_set_update(push, dyn_samp_layout, 1, &w_ubo));
+   assert(push->has_minmax_sampler);
+
+   const VkWriteDescriptorSet w_plain = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .pImageInfo = &plain_info,
+   };
+   assert(hk_push_descriptor_set_update(push, dyn_samp_layout, 1, &w_plain));
+   assert(!push->has_minmax_sampler);
+
+   /* Repeat via template update: partial UBO keeps minmax, full sampler clears
+    * it. */
+   assert(hk_push_descriptor_set_update(push, dyn_samp_layout, 1, &w_mm));
+   assert(push->has_minmax_sampler);
+
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } ubo_tmpl = {0}, samp_tmpl = {0};
+   ubo_tmpl.tmpl.entry_count = 1;
+   ubo_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .binding = 1,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(push, dyn_samp_layout,
+                                                 &ubo_tmpl.tmpl, &null_ubo));
+   assert(push->has_minmax_sampler);
+
+   samp_tmpl.tmpl.entry_count = 1;
+   samp_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(push, dyn_samp_layout,
+                                                 &samp_tmpl.tmpl, &plain_info));
+   assert(!push->has_minmax_sampler);
+
+   /* NULL push_set / layout guards still return false cleanly. */
+   assert(!hk_push_descriptor_set_update(NULL, dyn_samp_layout, 1, &w_ubo));
+   assert(!hk_push_descriptor_set_update(push, NULL, 1, &w_ubo));
+   assert(!hk_push_descriptor_set_update_template(NULL, dyn_samp_layout,
+                                                  &ubo_tmpl.tmpl, &null_ubo));
+
+   free(push);
+   vk_descriptor_set_layout_unref(&dev->vk, &dyn_samp_layout->vk);
+   vk_descriptor_set_layout_unref(&dev->vk, &imm_layout->vk);
+   vk_descriptor_set_layout_unref(&dev->vk, &img_layout->vk);
+   vk_object_base_finish(&dyn_plain.vk.base);
+   vk_object_base_finish(&dyn_minmax.vk.base);
+   vk_object_base_finish(&imm_minmax_border.vk.base);
+   vk_object_base_finish(&view_a.vk.base);
+   vk_object_base_finish(&img_a.vk.base);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_push_template_per_entry_dirty_tracking(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+
+   struct hk_image img_a = {0}, img_b = {0};
+   vk_object_base_init(&dev->vk, &img_a.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_a.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_a.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_a.plane_count = 1;
+   img_a.planes[0].addr = UINT64_C(0x10000000);
+
+   vk_object_base_init(&dev->vk, &img_b.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_b.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_b.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_b.plane_count = 1;
+   img_b.planes[0].addr = UINT64_C(0x20000000);
+
+   struct hk_image_view view_a = {0}, view_b = {0};
+   vk_object_base_init(&dev->vk, &view_a.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_a.vk.image = &img_a.vk;
+   view_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_a.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_a.plane_count = 1;
+   memset(&view_a.planes[0].sampled, 0x11, sizeof(view_a.planes[0].sampled));
+   view_a.planes[0].sampled_heap_index = 1;
+
+   vk_object_base_init(&dev->vk, &view_b.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_b.vk.image = &img_b.vk;
+   view_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_b.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_b.plane_count = 1;
+   memset(&view_b.planes[0].sampled, 0x22, sizeof(view_b.planes[0].sampled));
+   view_b.planes[0].sampled_heap_index = 2;
+
+   /* Positive: > 512 B push layout (16 separate SAMPLED_IMAGE bindings)
+    * deduplicates identical template pushes via per-entry span tracking and
+    * catches a single change in the final binding well past byte 512. */
+   VkDescriptorSetLayoutBinding many_bindings[16];
+   for (uint32_t b = 0; b < ARRAY_SIZE(many_bindings); ++b) {
+      many_bindings[b] = (VkDescriptorSetLayoutBinding){
+         .binding = b,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+   }
+   struct hk_descriptor_set_layout *large_layout =
+      create_layout(dev, many_bindings, ARRAY_SIZE(many_bindings));
+   assert(large_layout->non_variable_descriptor_buffer_size > 512);
+
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[16];
+   } many_tmpl = {0};
+   many_tmpl.tmpl.entry_count = 16;
+   VkDescriptorImageInfo imgs[16];
+   for (uint32_t b = 0; b < 16; ++b) {
+      imgs[b] = (VkDescriptorImageInfo){
+         .imageView = hk_image_view_to_handle(&view_a),
+      };
+      many_tmpl.entries[b] = (struct vk_descriptor_template_entry){
+         .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .binding = b,
+         .array_element = 0,
+         .array_count = 1,
+         .offset = b * sizeof(VkDescriptorImageInfo),
+         .stride = sizeof(VkDescriptorImageInfo),
+      };
+   }
+
+   struct canaried_push_set *push = calloc(1, sizeof(*push));
+   assert(push);
+   memset(push->after, CANARY, sizeof(push->after));
+
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(push->set.size > 512);
+   assert(push->set.data_dirty);
+
+   /* Identical re-push on > 512 B layout must leave data_dirty false. */
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(!push->set.data_dirty);
+
+   /* Mutating only binding 15 (past byte 512) must flip data_dirty true. */
+   imgs[15].imageView = hk_image_view_to_handle(&view_b);
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(push->set.data_dirty);
+
+   /* Re-pushing the updated data stays clean again. */
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(!push->set.data_dirty);
+
+   /* Negative 1: an ignored dynamic buffer entry in a template leaves a clean
+    * push set undirtied and does not touch bytes past push->set. */
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } dyn_tmpl = {0};
+   dyn_tmpl.tmpl.entry_count = 1;
+   dyn_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   const VkDescriptorBufferInfo dummy_buf = {0};
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &dyn_tmpl.tmpl, &dummy_buf));
+   assert(!push->set.data_dirty);
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+
+   /* Negative 2: a single template entry whose span exceeds 512 B falls back
+    * conservatively to data_dirty = true without overflowing stack or push
+    * storage. */
+   const VkDescriptorSetLayoutBinding big_array_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .descriptorCount = 16,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct hk_descriptor_set_layout *arr_layout =
+      create_layout(dev, &big_array_binding, 1);
+   assert(arr_layout->non_variable_descriptor_buffer_size > 512);
+
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } big_entry_tmpl = {0};
+   big_entry_tmpl.tmpl.entry_count = 1;
+   big_entry_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 16,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(&push->set, arr_layout,
+                                                 &big_entry_tmpl.tmpl, imgs));
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, arr_layout,
+                                                 &big_entry_tmpl.tmpl, imgs));
+   assert(push->set.data_dirty);
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+
+   /* Positive 2: direct push write of a 4-element sampled-image array (256..288 B,
+    * > old 256 B cap on AGX3 and <= 512 B) deduplicates on identical re-push. */
+   const VkWriteDescriptorSet w4 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 4,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = imgs,
+   };
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update(&push->set, arr_layout, 1, &w4));
+   assert(!push->set.data_dirty);
+
+   free(push);
+   vk_descriptor_set_layout_unref(&dev->vk, &arr_layout->vk);
+   vk_descriptor_set_layout_unref(&dev->vk, &large_layout->vk);
+   vk_object_base_finish(&view_b.vk.base);
+   vk_object_base_finish(&view_a.vk.base);
+   vk_object_base_finish(&img_b.vk.base);
+   vk_object_base_finish(&img_a.vk.base);
+   finish_minimal_device(instance, pdev, dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1308,6 +2181,12 @@ main(int argc, char **argv)
          check_memsize_overflow_and_push_template_dyn(chips[i]);
       if (!only || strcmp(only, "g18g-table-slice") == 0)
          check_g18g_table_descriptor_slice(chips[i]);
+      if (!only || strcmp(only, "push-image-tracking") == 0)
+         check_push_descriptor_image_tracking(chips[i]);
+      if (!only || strcmp(only, "push-coverage-pruning") == 0)
+         check_push_coverage_pruning(chips[i]);
+      if (!only || strcmp(only, "push-template-dedup") == 0)
+         check_push_template_per_entry_dirty_tracking(chips[i]);
    }
 
    printf("PASS: push descriptor size/inline/offset-wrap and descriptor set "

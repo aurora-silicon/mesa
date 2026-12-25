@@ -222,6 +222,13 @@ struct morton_ready_count {
    uint32_t done;
 };
 
+struct vk_presplit_state {
+   uint32_t sum_lo;
+   uint32_t sum_hi;
+   uint32_t orig_active_count;
+   uint32_t extra_allocated;
+};
+
 #ifdef VULKAN
 
 #define VK_FORMAT_UNDEFINED                  0
@@ -437,6 +444,7 @@ struct AccelerationStructureInstance {
 TYPE(AccelerationStructureInstance, 8);
 
 TYPE(vk_prefix_scan_partition, 4);
+TYPE(vk_presplit_state, 4);
 
 #else
 
@@ -462,12 +470,22 @@ TYPE(vk_prefix_scan_partition, 4);
 #define VK_BUILD_FLAG_NO_HEADER_BOUNDS (1 << 4)
 #define VK_BUILD_FLAG_PACKED_64BIT_KEYS (1 << 5)
 #define VK_BUILD_FLAG_PACKED_64BIT_MORTON17 (1 << 6)
-#define VK_BUILD_FLAG_COUNT 7
+/* Quantize Morton codes against the longest side of the scene box on every
+ * axis instead of each axis against its own side, as long as that leaves the
+ * shorter sides enough cells. See morton_extent(). */
+#define VK_BUILD_FLAG_UNIFORM_MORTON (1 << 7)
+/* H-PLOC credits a merge with part of the surface area of the two clusters. */
+#define VK_BUILD_FLAG_HPLOC_MERGE_CREDIT (1 << 8)
+/* The encoder refuses a structure whose bounds are not finite, so leave out the
+ * instances that would make them so. */
+#define VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS (1 << 9)
+#define VK_BUILD_FLAG_COUNT 10
 
 #define VK_PACKED_64BIT_BUILD_FLAGS (VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17)
 
 #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
-                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS)
+                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS | \
+                             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS)
 
 struct leaf_args {
    VOID_REF bvh;
@@ -477,6 +495,13 @@ struct leaf_args {
    vk_bvh_geometry_data geom_data;
 
    REF(vk_build_range_info) indirect;
+
+   /* Nonzero for an indirect build whose leaves have to be numbered by the
+    * real primitive counts, see dense_leaf_id() in leaf.h: the most leaves
+    * all geometries can have together. */
+   uint32_t leaf_count;
+   /* Bytes from the range of one geometry to that of the next. */
+   uint32_t indirect_stride;
 };
 
 #define LEAF_MORTON_WORKGROUP_SIZE 256
@@ -493,7 +518,8 @@ struct leaf_morton_args {
    uint32_t leaf_count;
 };
 
-#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)
+#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS | \
+                               VK_BUILD_FLAG_UNIFORM_MORTON)
 
 struct morton_sort_args {
    VOID_REF bvh;
@@ -501,6 +527,7 @@ struct morton_sort_args {
    VOID_REF ids_even;
    VOID_REF ids_odd;
    REF(morton_ready_count) counts;
+   VOID_REF hploc_ranges;
    uint32_t leaf_count;
    uint32_t pass;
 };
@@ -554,7 +581,8 @@ struct ploc_args {
    uint32_t ir_leaf_type;
 };
 
-#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)
+#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS | \
+                              VK_BUILD_FLAG_HPLOC_MERGE_CREDIT)
 
 struct hploc_args {
    REF(vk_ir_header) header;
@@ -585,6 +613,15 @@ struct id_prefix_sum_args {
    VOID_REF src_ids;
    VOID_REF dst_ids;
    REF(vk_prefix_scan_partition) prefix_scan_partitions;
+};
+
+struct presplit_args {
+   VOID_REF bvh;
+   REF(vk_ir_header) header;
+   VOID_REF ids;
+   REF(vk_presplit_state) state;
+   uint32_t orig_leaf_count;
+   uint32_t leaf_count;
 };
 
 #endif

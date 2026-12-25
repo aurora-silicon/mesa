@@ -8,12 +8,12 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include "util/cache_ops.h"
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
-#include "agx_device_aurora.h"
 #include "agx_perfstats.h"
 #include "decode.h"
 #include "layout.h"
@@ -77,20 +77,44 @@ agx_bo_cache_set_stale_floor(uint64_t bytes)
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
-#ifdef _WIN32
-/* Cap the Windows BO cache at 256 MiB (8 full-screen 32 MiB DWM blur/resize
- * surfaces) so transient game command/staging BOs do not pin >512 MiB of
- * locked UMA RAM under memory pressure. */
-#define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
-#else
-#define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
-#endif
+#define AGX_BO_CACHE_MAX_SIZE          (256ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_16G      (128ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_8G       (64ull * 1024 * 1024)
+#define AGX_BO_CACHE_TIGHT_THRESHOLD   (1024ull * 1024)
+
+static size_t
+agx_bo_cache_max_size(const struct agx_device *dev)
+{
+   /* When the backend cannot advise the kernel that cached BOs are purgeable
+    * under memory pressure, scale the cache ceiling conservatively with system
+    * RAM so 8-16 GiB machines do not pin 256 MiB of idle shmem pages. */
+   if ((!dev->ops.bo_madvise ||
+        p_atomic_read_relaxed(&dev->bo_cache.madvise) < 0) &&
+       dev->total_ram_B > 0) {
+      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
+         return AGX_BO_CACHE_MAX_SIZE_8G;
+      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
+         return AGX_BO_CACHE_MAX_SIZE_16G;
+   }
+   return AGX_BO_CACHE_MAX_SIZE;
+}
+
+static size_t
+agx_bo_cache_max_bo_size(size_t max_cache)
+{
+   /* Cap any single cached BO at half the cache ceiling so 4K compressed
+    * RGBA8 render targets (64.5 MiB) and 4K uncompressed FP16 attachments
+    * (128 MiB) stay cache-eligible when purgeable (max_cache = 256 MiB),
+    * while leaving half the ceiling available for other allocations. */
+   return max_cache / 2;
+}
 
 static bool
-agx_bo_cache_eligible(size_t size, uint32_t flags)
+agx_bo_cache_eligible(const struct agx_device *dev, size_t size, uint32_t flags)
 {
+   const size_t max_cache = agx_bo_cache_max_size(dev);
    return !(flags & (AGX_BO_SHARED | AGX_BO_NO_CACHE | AGX_BO_HOST_PTR)) &&
-          size <= AGX_BO_CACHE_MAX_SIZE;
+          size <= agx_bo_cache_max_bo_size(max_cache);
 }
 
 /* Helper to calculate the bucket index of a BO */
@@ -181,24 +205,27 @@ agx_bo_cache_remove_locked(struct agx_device *dev, struct agx_bo *bo)
  * BO. */
 
 /* Tell the kernel a cached BO is not needed. Only DRM backends with the
- * ioctl do anything; the first ENOTTY/EINVAL disables it for the device. */
+ * ioctl do anything; the first ENOTTY/EINVAL disables it for the device.
+ * Called outside bo_cache.lock and bo_map_lock on detached cache entries. */
 static void
 agx_bo_cache_advise_dontneed(struct agx_device *dev, struct agx_bo *bo)
 {
    /* Only VM-private objects accept advice; shareable ones are exportable. */
-   if (dev->bo_cache.madvise < 0 || !dev->ops.bo_madvise ||
+   if (p_atomic_read_relaxed(&dev->bo_cache.madvise) < 0 ||
+       !dev->ops.bo_madvise ||
        (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)))
       return;
 
    bool retained;
    int ret = dev->ops.bo_madvise(dev, bo->handle, true, &retained);
    if (ret == -ENOTTY || ret == -EINVAL) {
-      dev->bo_cache.madvise = -1;
+      p_atomic_set(&dev->bo_cache.madvise, -1);
       return;
    }
    if (ret)
       return;
-   dev->bo_cache.madvise = 1;
+   if (p_atomic_read_relaxed(&dev->bo_cache.madvise) == 0)
+      p_atomic_cmpxchg(&dev->bo_cache.madvise, 0, 1);
    bo->purgeable = true;
 }
 
@@ -206,13 +233,22 @@ agx_bo_cache_advise_dontneed(struct agx_device *dev, struct agx_bo *bo)
  * BO's pages (on A18 Pro a 4 MiB BO's DONTNEED + WILLNEED added 7.5 us to an
  * allocate/free round trip), so advise only BOs that have stayed in the
  * cache for a while; a BO reused at once is never advised. The LRU is in
- * insertion order, so stop at the first BO younger than the threshold. */
-#define AGX_BO_CACHE_ADVISE_NS (250ll * 1000 * 1000)
+ * insertion order, so stop at the first BO younger than the threshold.
+ *
+ * Detach a bounded batch of aged BOs under bo_cache.lock so GEM_MADVISE
+ * ioctls run with both bo_cache.lock and bo_map_lock unlocked, then re-insert
+ * them at their bucket tails and before next_unadvised on the LRU. */
+#define AGX_BO_CACHE_ADVISE_NS    (250ll * 1000 * 1000)
+#define AGX_BO_CACHE_ADVISE_BATCH 16
 
 static void
-agx_bo_cache_advise_aged(struct agx_device *dev, int64_t now_ns)
+agx_bo_cache_collect_aged_locked(struct agx_device *dev, int64_t now_ns,
+                                 struct list_head *to_advise)
 {
-   if (dev->bo_cache.madvise < 0 || !dev->ops.bo_madvise)
+   simple_mtx_assert_locked(&dev->bo_cache.lock);
+
+   if (p_atomic_read_relaxed(&dev->bo_cache.madvise) < 0 ||
+       !dev->ops.bo_madvise)
       return;
 
    const uint32_t handle = dev->bo_cache.next_unadvised;
@@ -221,27 +257,105 @@ agx_bo_cache_advise_aged(struct agx_device *dev, int64_t now_ns)
 
    struct agx_bo *entry = util_sparse_array_get(&dev->bo_map, handle);
    assert(entry->handle == handle);
-   bool advance = true;
-   for (struct list_head *link = &entry->lru_link;
-        link != &dev->bo_cache.lru; link = link->next) {
+
+   unsigned collected = 0;
+   struct list_head *link = &entry->lru_link;
+   while (link != &dev->bo_cache.lru && collected < AGX_BO_CACHE_ADVISE_BATCH) {
+      struct list_head *next = link->next;
       entry = list_entry(link, struct agx_bo, lru_link);
       if (now_ns - entry->cached_ns < AGX_BO_CACHE_ADVISE_NS)
          break;
-      if (!entry->purgeable)
-         agx_bo_cache_advise_dontneed(dev, entry);
 
-      /* Keep failed advice eligible for retry, but do not rescan a prefix
-       * whose objects are already purgeable or never accept advice. */
-      const bool complete = entry->purgeable ||
-         (entry->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) ||
-         dev->bo_cache.madvise < 0;
-      if (advance && complete) {
-         struct list_head *next = link->next;
-         dev->bo_cache.next_unadvised = next == &dev->bo_cache.lru ? 0 :
-            list_entry(next, struct agx_bo, lru_link)->handle;
-      } else {
-         advance = false;
+      if (entry->purgeable ||
+          (entry->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))) {
+         if (dev->bo_cache.next_unadvised == entry->handle) {
+            dev->bo_cache.next_unadvised = next == &dev->bo_cache.lru ? 0 :
+               list_entry(next, struct agx_bo, lru_link)->handle;
+         }
+         link = next;
+         continue;
       }
+
+      /* Detach so no concurrent fetch/eviction can race with the unlocked
+       * madvise ioctl; remove_locked advances next_unadvised past entry. */
+      agx_bo_cache_remove_locked(dev, entry);
+      list_addtail(&entry->bucket_link, to_advise);
+      collected++;
+      link = next;
+   }
+}
+
+static void
+agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
+                           bool *wake_idle)
+{
+   list_for_each_entry(struct agx_bo, entry, to_advise, bucket_link) {
+      agx_bo_cache_advise_dontneed(dev, entry);
+      if (p_atomic_read_relaxed(&dev->bo_cache.madvise) < 0)
+         break;
+   }
+
+   struct list_head overflow;
+   list_inithead(&overflow);
+
+   const int64_t now_sec = os_time_get_nano() / INT64_C(1000000000);
+   const bool madvise_enabled =
+      p_atomic_read_relaxed(&dev->bo_cache.madvise) >= 0;
+
+   simple_mtx_lock(&dev->bo_cache.lock);
+
+   const size_t max_cache = agx_bo_cache_max_size(dev);
+   struct list_head *insert_before = &dev->bo_cache.lru;
+   if (dev->bo_cache.next_unadvised) {
+      struct agx_bo *cursor =
+         util_sparse_array_get(&dev->bo_map, dev->bo_cache.next_unadvised);
+      assert(cursor->handle == dev->bo_cache.next_unadvised);
+      insert_before = &cursor->lru_link;
+   }
+
+   uint32_t retry_handle = 0;
+   list_for_each_entry_safe(struct agx_bo, entry, to_advise, bucket_link) {
+      list_del(&entry->bucket_link);
+
+      /* Drop entries that went stale or exceed capacity (e.g. concurrent puts
+       * filled the cache or -ENOTTY lowered max_cache) instead of evicting
+       * newer warm BOs to make room for an aged entry. */
+      if (now_sec - entry->last_used > 2 ||
+          entry->size > agx_bo_cache_max_bo_size(max_cache) ||
+          dev->bo_cache.size > max_cache - entry->size) {
+         list_addtail(&entry->bucket_link, &overflow);
+         continue;
+      }
+
+      struct list_head *bucket = agx_bucket(dev, entry->size, entry->flags);
+      /* Re-insert at the bucket tail so warm non-purgeable BOs remain at the
+       * LIFO head, and before next_unadvised on the LRU to preserve oldest-
+       * first eviction order. */
+      list_addtail(&entry->bucket_link, bucket);
+      list_addtail(&entry->lru_link, insert_before);
+
+      dev->bo_cache.size += entry->size;
+      if (dev->bo_cache.size_counter)
+         p_atomic_add(&dev->bo_cache.size_counter->value, entry->size);
+
+      /* Keep transient advice failures eligible for retry on future puts. */
+      if (!entry->purgeable && madvise_enabled && !retry_handle)
+         retry_handle = entry->handle;
+   }
+
+   if (retry_handle)
+      dev->bo_cache.next_unadvised = retry_handle;
+
+   if (!list_is_empty(&dev->bo_cache.lru) && dev->bo_cache.idle_started &&
+       !p_atomic_read(&dev->bo_cache.idle_pending))
+      *wake_idle = true;
+
+   simple_mtx_unlock(&dev->bo_cache.lock);
+
+   if (!list_is_empty(&overflow)) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      agx_bo_free_list(dev, &overflow);
+      simple_mtx_unlock(&dev->bo_map_lock);
    }
 }
 
@@ -262,14 +376,59 @@ agx_bo_cache_advise_willneed(struct agx_device *dev, struct agx_bo *bo)
    return retained;
 }
 
-/* Whether a cached BO can serve this request. Never hand out more than 2x
- * oversized BOs. */
+static bool
+agx_bo_cache_entry_is_huge(const struct agx_bo *entry)
+{
+   return entry->align >= AGX_VA_HUGE_ALIGN ||
+          (entry->va && (entry->va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+}
+
+/* Whether a cached BO can serve this request. Keep <= 2x oversize reuse for
+ * sub-MiB bucketed BOs, and tighten >= 1 MiB reuse to <= 1.25x so multi-MiB
+ * allocations do not waste up to 100% of their size in internal fragmentation. */
 static bool
 agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
                         uint32_t flags)
 {
-   return entry->size >= size && entry->flags == flags &&
-          entry->size <= 2 * size && align <= entry->align;
+   if (entry->size < size || entry->flags != flags)
+      return false;
+   if (align > entry->align &&
+       (!entry->va || !util_is_power_of_two_nonzero64(align) ||
+        (entry->va->addr & (align - 1)) != 0))
+      return false;
+
+   const size_t max_size =
+      size >= AGX_BO_CACHE_TIGHT_THRESHOLD ? size + (size >> 2) : 2 * size;
+   return entry->size <= max_size;
+}
+
+/* Bound the per-bucket best-fit refinement scan so deep buckets stay low-latency
+ * under bo_cache.lock while avoiding oversized stealing on mixed-size workloads.
+ * Only counted after finding a first fit so deep buckets never false-miss. */
+#define AGX_BO_CACHE_SEARCH_LIMIT 8u
+
+static bool
+agx_bo_cache_entry_better(const struct agx_bo *entry,
+                          const struct agx_bo *best, size_t size)
+{
+   if (!best)
+      return true;
+   /* Warm non-purgeable BOs avoid GEM_MADVISE(WILLNEED) ioctls and cannot
+    * have been discarded by the kernel under memory pressure. */
+   if (!entry->purgeable && best->purgeable)
+      return true;
+   if (entry->purgeable && !best->purgeable)
+      return false;
+   /* For >= 2 MiB requests, prefer 2 MiB-aligned cached BOs over fallback-
+    * aligned ones so callers requesting only page alignment keep PTE_CONT. */
+   if (size >= AGX_VA_HUGE_ALIGN) {
+      const bool entry_huge = agx_bo_cache_entry_is_huge(entry);
+      const bool best_huge = agx_bo_cache_entry_is_huge(best);
+      if (entry_huge != best_huge)
+         return entry_huge;
+   }
+   /* Prefer the tightest size fit (strictly smaller keeps LIFO warmth on ties). */
+   return entry->size < best->size;
 }
 
 static void
@@ -282,7 +441,7 @@ struct agx_bo *
 agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
                    uint32_t flags, const bool dontwait)
 {
-   if (!agx_bo_cache_eligible(size, flags))
+   if (!agx_bo_cache_eligible(dev, size, flags))
       return NULL;
 
    struct list_head purged;
@@ -299,19 +458,31 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       struct agx_bo *candidate = NULL;
       simple_mtx_lock(&dev->bo_cache.lock);
 
-      /* Search the matching power-of-two bucket first (LIFO for exact/same-band
-       * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
+      /* Search the matching power-of-two bucket first, then the next bucket up
+       * where oversized BOs can reside. Prefer warm non-purgeable BOs and the
+       * tightest size fit within a bounded scan so mixed-size allocations in
+       * the same bucket do not steal larger BOs and trigger avoidable cache
+       * misses or GEM_MADVISE(WILLNEED) ioctls; exact warm matches stop at the
+       * LIFO head in O(1). */
       for (unsigned b = first_bucket; b <= last_bucket && !candidate; ++b) {
          struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
-         list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-            if (!agx_bo_cache_entry_fits(entry, size, align, flags))
-               continue;
-
-            agx_bo_cache_remove_locked(dev, entry);
-            candidate = entry;
-            break;
+         unsigned scanned = 0;
+         list_for_each_entry(struct agx_bo, entry, bucket, bucket_link) {
+            if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
+               if (agx_bo_cache_entry_better(entry, candidate, size)) {
+                  candidate = entry;
+                  if (entry->size == size && !entry->purgeable &&
+                      (size < AGX_VA_HUGE_ALIGN ||
+                       agx_bo_cache_entry_is_huge(entry)))
+                     break;
+               }
+            }
+            if (candidate && ++scanned >= AGX_BO_CACHE_SEARCH_LIMIT)
+               break;
          }
       }
+      if (candidate)
+         agx_bo_cache_remove_locked(dev, candidate);
       simple_mtx_unlock(&dev->bo_cache.lock);
 
       if (!candidate)
@@ -327,6 +498,8 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       }
 
       /* This one works, use it */
+      if (align > candidate->align)
+         candidate->align = align;
       bo = candidate;
       break;
    }
@@ -353,7 +526,13 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
       flags = (uint32_t)dev->ops.bo_normalize_flags(dev, (enum agx_bo_flags)flags);
    size = agx_bo_round_size(size, (enum agx_bo_flags)flags);
 
-   if (!agx_bo_cache_eligible(size, flags))
+   if ((flags & AGX_BO_ZERO_ON_REUSE) &&
+       (flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP)))
+      return false;
+
+   flags &= ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE);
+
+   if (!agx_bo_cache_eligible(dev, size, flags))
       return false;
 
    const unsigned first_bucket = agx_bucket_index(size);
@@ -382,7 +561,7 @@ static unsigned
 agx_bo_cache_miss_reason(struct agx_device *dev, size_t size, size_t align,
                          uint32_t flags)
 {
-   if (!agx_bo_cache_eligible(size, flags))
+   if (!agx_bo_cache_eligible(dev, size, flags))
       return AGX_PERF_MISS_INELIGIBLE;
 
    const unsigned first_bucket = agx_bucket_index(size);
@@ -475,6 +654,7 @@ agx_bo_cache_idle_trim(void *data)
    struct agx_device *dev = data;
    u_thread_setname("agx-bo-cache");
 
+   bool empty_grace = false;
    mtx_lock(&dev->bo_cache.idle_lock);
    while (!dev->bo_cache.idle_stop) {
       while (!p_atomic_read(&dev->bo_cache.idle_pending) &&
@@ -484,46 +664,84 @@ agx_bo_cache_idle_trim(void *data)
       if (dev->bo_cache.idle_stop)
          break;
 
-      struct timespec deadline;
-      timespec_from_nsec(&deadline, os_time_get_nano() + INT64_C(1000000000));
-      /* Insertion wakes an empty cache, but must not postpone eviction of
-       * older entries or turn a busy cache into a polling loop. */
-      while (!dev->bo_cache.idle_stop &&
-             u_cnd_monotonic_timedwait(&dev->bo_cache.idle_cond,
-                                       &dev->bo_cache.idle_lock,
-                                       &deadline) == thrd_success) {}
-      if (dev->bo_cache.idle_stop)
-         break;
-
       p_atomic_set(&dev->bo_cache.idle_pending, false);
       mtx_unlock(&dev->bo_cache.idle_lock);
 
       struct list_head evicted;
       list_inithead(&evicted);
 
-      /* Match unreference/import lock order. Freeing also updates bo_map and
-       * VMA heaps; do not hold idle_lock while acquiring either BO lock, and
-       * defer agx_bo_free() until bo_cache.lock is released. */
-      simple_mtx_lock(&dev->bo_map_lock);
+      int64_t next_deadline_ns = 0;
       simple_mtx_lock(&dev->bo_cache.lock);
-      agx_bo_cache_evict_stale_bos(dev,
-                                   os_time_get_nano() / INT64_C(1000000000),
-                                   &evicted,
+      const int64_t now_ns = os_time_get_nano();
+      const int64_t now_sec = now_ns / INT64_C(1000000000);
 #ifdef _WIN32
-                                   16u
+      const int64_t stale_window_sec = INT64_C(11);
+      const unsigned max_evict = 16u;
 #else
-                                   0u
+      const int64_t stale_window_sec = INT64_C(3);
+      const unsigned max_evict = 0u;
 #endif
-      );
-      bool pending = !list_is_empty(&dev->bo_cache.lru);
+      agx_bo_cache_evict_stale_bos(dev, now_sec, &evicted, max_evict);
+      if (!list_is_empty(&dev->bo_cache.lru)) {
+#ifdef _WIN32
+         const uint64_t floor = p_atomic_read(&agx_bo_cache_stale_floor);
+         if (floor && dev->bo_cache.size <= floor) {
+            next_deadline_ns = 0;
+            empty_grace = false;
+         } else
+#endif
+         {
+            /* agx_bo_cache_evict_stale_bos() drops entries once
+             * now_sec - last_used > (stale_window_sec - 1). Sleep directly
+             * until the oldest remaining BO reaches that boundary instead of
+             * waking every second while nothing can be evicted. */
+            const struct agx_bo *oldest =
+               list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
+            next_deadline_ns =
+               (oldest->last_used + stale_window_sec) * INT64_C(1000000000);
+            if (next_deadline_ns <= now_ns)
+               next_deadline_ns = now_ns + INT64_C(1000000000);
+            empty_grace = false;
+         }
+      } else if (list_is_empty(&evicted) && !empty_grace) {
+         /* A put woke us but the BO was fetched again before this scan. Keep
+          * idle_pending armed for one stale window so rapid 0 -> 1 -> 0 churn
+          * stays on the lockless fast path; any BO inserted during this window
+          * has last_used >= now_sec and cannot expire before
+          * (now_sec + stale_window_sec) s. Disarm only if the scan at this
+          * deadline also finds the LRU empty. */
+         next_deadline_ns =
+            (now_sec + stale_window_sec) * INT64_C(1000000000);
+         empty_grace = true;
+      } else {
+         empty_grace = false;
+      }
       simple_mtx_unlock(&dev->bo_cache.lock);
-      agx_bo_cache_free_list(dev, &evicted);
-      simple_mtx_unlock(&dev->bo_map_lock);
+
+      /* Match agx_bo_cache_evict_all(): release bo_cache.lock first, and only
+       * take bo_map_lock when stale BOs actually need freeing. */
+      if (!list_is_empty(&evicted)) {
+         simple_mtx_lock(&dev->bo_map_lock);
+         agx_bo_cache_free_list(dev, &evicted);
+         simple_mtx_unlock(&dev->bo_map_lock);
+      }
+
+      p_atomic_inc(&dev->bo_cache.idle_scans);
 
       mtx_lock(&dev->bo_cache.idle_lock);
-      /* Preserve any insertion which occurred after we cleared pending. */
-      if (pending)
-         p_atomic_set(&dev->bo_cache.idle_pending, true);
+      if (!next_deadline_ns)
+         continue;
+
+      /* Keep idle_pending armed while sleeping until the oldest entry's expiry
+       * (or the empty-grace boundary) so steady-state puts take the lockless
+       * fast path without waking us. */
+      p_atomic_set(&dev->bo_cache.idle_pending, true);
+      struct timespec deadline;
+      timespec_from_nsec(&deadline, next_deadline_ns);
+      while (!dev->bo_cache.idle_stop &&
+             u_cnd_monotonic_timedwait(&dev->bo_cache.idle_cond,
+                                       &dev->bo_cache.idle_lock,
+                                       &deadline) == thrd_success) {}
    }
    mtx_unlock(&dev->bo_cache.idle_lock);
    return 0;
@@ -546,7 +764,10 @@ agx_bo_cache_start_idle_trim(struct agx_device *dev)
       mtx_destroy(&dev->bo_cache.idle_lock);
       return;
    }
-   p_atomic_set(&dev->bo_cache.idle_pending, true);
+   simple_mtx_lock(&dev->bo_cache.lock);
+   const bool has_entries = !list_is_empty(&dev->bo_cache.lru);
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   p_atomic_set(&dev->bo_cache.idle_pending, has_entries);
    if (u_thread_create(&dev->bo_cache.idle_thread, agx_bo_cache_idle_trim,
                       dev) != thrd_success) {
       u_cnd_monotonic_destroy(&dev->bo_cache.idle_cond);
@@ -574,7 +795,8 @@ agx_bo_cache_stop_idle_trim(struct agx_device *dev)
 
 static bool
 agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
-                        struct list_head *evicted)
+                        struct list_head *evicted,
+                        struct list_head *to_advise)
 {
    simple_mtx_assert_locked(&dev->bo_cache.lock);
 
@@ -613,12 +835,8 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
    /* Update label for debug */
    bo->label = "Unused (BO cache)";
 
-   /* Let the kernel discard BOs that stay cached under memory pressure;
-    * nothing references them until agx_bo_cache_fetch() hands them out. */
-   agx_bo_cache_advise_aged(dev, now_ns);
-
-   /* Collect stale BOs under bo_cache.lock; the caller frees them after
-    * releasing bo_cache.lock (while still holding bo_map_lock). */
+   /* Evict stale BOs before collecting aged advice candidates so we never
+    * spend a DONTNEED ioctl on a BO that is about to be freed. */
    agx_bo_cache_evict_stale_bos(dev, now_sec, evicted,
 #ifdef _WIN32
                                 2u
@@ -626,6 +844,10 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
                                 0u
 #endif
    );
+
+   /* Detach a bounded batch of aged BOs so GEM_MADVISE(DONTNEED) runs outside
+    * bo_cache.lock and bo_map_lock. */
+   agx_bo_cache_collect_aged_locked(dev, now_ns, to_advise);
 
    /* Fast-path check under bo_cache.lock avoids taking idle_lock on steady-
     * state puts. Race-free with agx_bo_cache_idle_trim():
@@ -638,48 +860,54 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
           !p_atomic_read(&dev->bo_cache.idle_pending);
 }
 
-/* Tries to add a BO to the cache. Returns if it was successful */
-static bool
-agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+static void
+agx_bo_cache_wake_idle(struct agx_device *dev)
 {
-   if (!agx_bo_cache_eligible(bo->size, bo->flags)) {
-      return false;
+   mtx_lock(&dev->bo_cache.idle_lock);
+   if (!p_atomic_read(&dev->bo_cache.idle_pending)) {
+      p_atomic_set(&dev->bo_cache.idle_pending, true);
+      p_atomic_inc(&dev->bo_cache.idle_wakes);
+      u_cnd_monotonic_signal(&dev->bo_cache.idle_cond);
    }
+   mtx_unlock(&dev->bo_cache.idle_lock);
+}
 
-   struct list_head evicted;
-   list_inithead(&evicted);
+/* Tries to add a BO to the cache and collects evicted/aged-advise lists so
+ * callers can free under bo_map_lock and issue DONTNEED outside all locks. */
+static bool
+agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
+                         struct list_head *evicted,
+                         struct list_head *to_advise, bool *wake_idle)
+{
+   if (!agx_bo_cache_eligible(dev, bo->size, bo->flags))
+      return false;
 
    simple_mtx_lock(&dev->bo_cache.lock);
 
+   /* Re-check capacity ceiling under bo_cache.lock in case a concurrent
+    * bo_madvise(-ENOTTY) lowered agx_bo_cache_max_size(). */
+   const size_t max_cache = agx_bo_cache_max_size(dev);
+   if (bo->size > agx_bo_cache_max_bo_size(max_cache)) {
+      simple_mtx_unlock(&dev->bo_cache.lock);
+      return false;
+   }
+
    /* Prefer the newly freed BO to older cache entries. Refusing it when
-    * the cache is full makes a repeated large allocation miss forever:
-    * even one small cached BO prevents a 256 MiB BO from being retained.
+    * the cache is full makes a repeated large allocation miss forever.
     * Evict only zero-reference BOs, under the same locks as stale eviction,
-    * and keep the existing total-byte limit. */
-   while (dev->bo_cache.size > AGX_BO_CACHE_MAX_SIZE - bo->size) {
+    * and keep the total-byte limit bounded by agx_bo_cache_max_size(). */
+   while (dev->bo_cache.size > max_cache - bo->size) {
       struct agx_bo *entry =
          list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
       agx_bo_cache_remove_locked(dev, entry);
-      list_addtail(&entry->bucket_link, &evicted);
+      list_addtail(&entry->bucket_link, evicted);
       agx_perf_count_free(AGX_PERF_FREE_CAPACITY, entry->size);
    }
 
-   const bool wake_idle = agx_bo_cache_put_locked(dev, bo, &evicted);
+   if (agx_bo_cache_put_locked(dev, bo, evicted, to_advise))
+      *wake_idle = true;
+
    simple_mtx_unlock(&dev->bo_cache.lock);
-
-   if (wake_idle) {
-      mtx_lock(&dev->bo_cache.idle_lock);
-      if (!p_atomic_read(&dev->bo_cache.idle_pending)) {
-         p_atomic_set(&dev->bo_cache.idle_pending, true);
-         u_cnd_monotonic_signal(&dev->bo_cache.idle_cond);
-      }
-      mtx_unlock(&dev->bo_cache.idle_lock);
-   }
-
-   /* Free evicted BOs outside bo_cache.lock (still holding bo_map_lock from
-    * agx_bo_unreference) so munmap/GEM_CLOSE do not stall concurrent fetches. */
-   agx_bo_cache_free_list(dev, &evicted);
-
    return true;
 }
 
@@ -698,7 +926,14 @@ agx_bo_cache_evict_all(struct agx_device *dev)
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   agx_bo_cache_free_list(dev, &evicted);
+   if (!list_is_empty(&evicted)) {
+      /* Match agx_bo_unreference(), agx_bo_cache_fetch(), and
+       * agx_bo_cache_finish_advise(): release bo_cache.lock first, then hold
+       * bo_map_lock while zeroing bo_map slots and closing GEM handles. */
+      simple_mtx_lock(&dev->bo_map_lock);
+      agx_bo_cache_free_list(dev, &evicted);
+      simple_mtx_unlock(&dev->bo_map_lock);
+   }
 }
 
 void
@@ -873,70 +1108,95 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (refcnt)
       return;
 
+   struct list_head evicted, to_advise;
+   list_inithead(&evicted);
+   list_inithead(&to_advise);
+   bool wake_idle = false;
 
+   /* Only shareable/shared BOs can be concurrently resurrected by
+    * agx_bo_import() or exported by agx_bo_make_shared(). Private BOs are
+    * exclusively owned once their refcount hits zero, so skip bo_map_lock on
+    * the common cache-put fast path and only take it when freeing BOs or
+    * running debug hooks. */
+   const bool shareable = (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
+   const bool bodump =
+      unlikely(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE));
+   const bool trace =
+      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+               !(bo->flags & AGX_BO_GPU_CACHED));
 
-   simple_mtx_lock(&dev->bo_map_lock);
+   if (shareable) {
+      simple_mtx_lock(&dev->bo_map_lock);
 
-   /* Someone might have imported this BO while we were waiting for the
-    * lock, let's make sure it's still not referenced before freeing it.
-    */
-   if (p_atomic_read(&bo->refcnt) == 0) {
+      /* Someone might have imported this BO while we were waiting for the
+       * lock, let's make sure it's still not referenced before freeing it.
+       */
+      if (p_atomic_read(&bo->refcnt) == 0) {
+         assert(!p_atomic_read_relaxed(&bo->writer));
+
+         if (bo->live_counted) {
+            bo->live_counted = false;
+            if (dev->live_bo_size_counter)
+               p_atomic_add(&dev->live_bo_size_counter->value,
+                            -(int64_t)bo->size);
+         }
+
+         if (trace)
+            agxdecode_track_free(dev->agxdecode, bo);
+
+         if (!agx_bo_cache_put_collect(dev, bo, &evicted, &to_advise,
+                                       &wake_idle)) {
+            agx_perf_count_free(AGX_PERF_FREE_UNCACHEABLE, bo->size);
+            agx_bo_free(dev, bo);
+         } else if (!list_is_empty(&evicted)) {
+            agx_bo_cache_free_list(dev, &evicted);
+         }
+         __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
+      }
+
+      if (bodump)
+         agx_bo_dump_all_periodic(dev);
+
+      simple_mtx_unlock(&dev->bo_map_lock);
+   } else {
       assert(!p_atomic_read_relaxed(&bo->writer));
 
       if (bo->live_counted) {
          bo->live_counted = false;
          if (dev->live_bo_size_counter)
-            p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+            p_atomic_add(&dev->live_bo_size_counter->value,
+                         -(int64_t)bo->size);
       }
 
-      if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
-          !(bo->flags & AGX_BO_GPU_CACHED))
+      if (trace) {
+         simple_mtx_lock(&dev->bo_map_lock);
          agxdecode_track_free(dev->agxdecode, bo);
+         simple_mtx_unlock(&dev->bo_map_lock);
+      }
 
-      if (!agx_bo_cache_put(dev, bo)) {
-         agx_perf_count_free(AGX_PERF_FREE_UNCACHEABLE, bo->size);
-         agx_bo_free(dev, bo);
+      const bool cached = agx_bo_cache_put_collect(dev, bo, &evicted,
+                                                   &to_advise, &wake_idle);
+
+      if (!cached || !list_is_empty(&evicted) || bodump) {
+         simple_mtx_lock(&dev->bo_map_lock);
+         if (!cached) {
+            agx_perf_count_free(AGX_PERF_FREE_UNCACHEABLE, bo->size);
+            agx_bo_free(dev, bo);
+         }
+         if (!list_is_empty(&evicted))
+            agx_bo_cache_free_list(dev, &evicted);
+         if (bodump)
+            agx_bo_dump_all_periodic(dev);
+         simple_mtx_unlock(&dev->bo_map_lock);
       }
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
    }
 
-   agx_bo_dump_all_periodic(dev);
+   if (!list_is_empty(&to_advise))
+      agx_bo_cache_finish_advise(dev, &to_advise, &wake_idle);
 
-   simple_mtx_unlock(&dev->bo_map_lock);
-}
-
-int
-agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
-{
-   assert(bo != NULL && bo->va != NULL &&
-          !(bo->va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
-
-   if (likely(p_atomic_read(&bo->ro_shadow_bound)))
-      return 0;
-
-   /* Private BOs (freshly allocated or fetched from the cache) are exclusively
-    * owned until the caller publishes them. Shared/shareable BOs may be
-    * concurrently imported by multiple threads, so serialize their first
-    * read-only shadow bind under bo_map_lock (matching agx_bo_import()). */
-   const bool shared = bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE);
-   if (shared)
-      simple_mtx_lock(&dev->bo_map_lock);
-
-   int ret = 0;
-   if (!p_atomic_read(&bo->ro_shadow_bound)) {
-      const uint32_t bind_flags =
-         DRM_ASAHI_BIND_READ | agx_aurora_bind_cache_flags(dev, bo);
-      ret = agx_bo_bind_with_guard(dev, bo, bo->va,
-                                   agx_rw_addr_to_ro(dev, bo->va->addr),
-                                   bo->size, 0, bind_flags, true);
-      if (!ret)
-         p_atomic_set(&bo->ro_shadow_bound, true);
-   }
-
-   if (shared)
-      simple_mtx_unlock(&dev->bo_map_lock);
-
-   return ret;
+   if (wake_idle)
+      agx_bo_cache_wake_idle(dev);
 }
 
 /* Hands out a freshly allocated or reused BO. */
@@ -945,6 +1205,7 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
                bool count_live)
 {
    bo->label = label;
+   p_atomic_set(&bo->user, 0);
    p_atomic_set(&bo->refcnt, 1);
    p_atomic_set(&bo->cpu_write_maps, 0);
    __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
@@ -987,8 +1248,13 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
                  struct agx_va *va, const char *label)
 {
    assert(size > 0 && va != NULL);
+   if (size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
+      agx_va_free(dev, va, false);
+      return NULL;
+   }
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
-   flags = (flags & ~AGX_BO_UNCOUNTED) | AGX_BO_NO_CACHE;
+   flags =
+      (flags & ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE)) | AGX_BO_NO_CACHE;
    if (dev->ops.bo_normalize_flags)
       flags = dev->ops.bo_normalize_flags(dev, flags);
 
@@ -1005,25 +1271,26 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    struct agx_bo *bo;
    bool reused = false;
    assert(size > 0);
+   if (size > SIZE_MAX - (AIL_PAGESIZE - 1))
+      return NULL;
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
-   flags &= ~AGX_BO_UNCOUNTED;
+   const bool zero_on_reuse = (flags & AGX_BO_ZERO_ON_REUSE) != 0;
+
+   /* GPU-cached and NO_CPU_MAP BOs cannot be safely zeroed from the CPU.
+    * Allocate a fresh kernel-zeroed BO instead of reusing one from the BO
+    * cache. Strip both AGX_BO_UNCOUNTED and AGX_BO_ZERO_ON_REUSE before cache
+    * lookup and backend allocation so bo->flags never carries transient
+    * allocation-policy bits and cached BOs stay shared across zero-on-reuse
+    * and ordinary callers. */
+   flags &= ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE);
 
    /* BOs are allocated in pages (64 KiB / sub-bucketed on Windows D3DKMT). */
    align = MAX2(align, AIL_PAGESIZE);
    if (dev->ops.bo_normalize_flags)
       flags = dev->ops.bo_normalize_flags(dev, flags);
-   size = agx_bo_round_size(size, flags);
-
-   /* GPU-cached and NO_CPU_MAP BOs cannot be safely zeroed from the CPU.
-    * Allocate a fresh kernel-zeroed BO instead of reusing one from the BO
-    * cache, and strip AGX_BO_ZERO_ON_REUSE so it can still recycle for
-    * ordinary allocations when freed. */
    const bool skip_cache =
-      (flags & AGX_BO_ZERO_ON_REUSE) &&
-      (flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP));
-   if (skip_cache)
-      flags &= ~AGX_BO_ZERO_ON_REUSE;
-
+      zero_on_reuse && (flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP));
+   size = agx_bo_round_size(size, flags);
    /* See if we have a BO already in the cache */
    bo = skip_cache ? NULL : agx_bo_cache_fetch(dev, size, align, flags, true);
    reused = bo != NULL;
@@ -1080,6 +1347,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    }
 
    if (!bo) {
+      const int saved_errno = errno;
       /* Three unrelated failures reach here -- GEM_CREATE, the userspace VA
        * heap, and a kernel VM_BIND rejection -- and every caller turns all
        * three into one VK_ERROR_OUT_OF_DEVICE_MEMORY. Print what is left in
@@ -1108,6 +1376,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       }
 
       fputc('\n', stderr);
+      errno = saved_errno;
       return NULL;
    }
 
@@ -1116,7 +1385,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
-   if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
+   if (reused && zero_on_reuse) {
       assert(!(bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP)));
       void *map = agx_bo_map(bo);
       if (!map) {

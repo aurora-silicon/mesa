@@ -124,6 +124,17 @@ struct hk_gpu_wait_timeline {
    uint64_t lru;
    /* Never lowered again until destroyed (or initialized anew). */
    bool foreign;
+   /* Completion-tracking provenance (independent of ordinal lowering, which
+    * can disqualify a single-queue timeline when a submission's ordinals do
+    * not cover it). done_queue is the only queue that has signalled the
+    * payload while completion provenance remained intact; done_last_value
+    * starts at initial_value and advances on every valid monotonic GPU
+    * signal. done_foreign is set on real completion-provenance loss (host
+    * signal, invalidation/forget, second queue, queue teardown, non-monotonic
+    * value, or decreasing queue point). */
+   const struct hk_queue *done_queue;
+   uint64_t done_last_value;
+   bool done_foreign;
    /* Device-internal GPU signal provenance (valid across multiple queues of
     * this device). gpu_only_perm_tainted is set permanently on shared/imported/
     * exported/moved/copied/reset/failed/evicted payloads. Transient external
@@ -240,6 +251,17 @@ bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                        const struct vk_sync *sync, uint64_t wait_value,
                        uint64_t floor[HK_SYNC_NUM_SQ]);
 
+/* Batched form of hk_gpu_waits_take() across a submission's wait array under
+ * a single tracker lock acquisition. Non-NULL skip[i] == true entries are
+ * skipped (taken_out[i] stays false). */
+void hk_gpu_waits_take_batch(struct hk_device *dev,
+                             const struct hk_queue *queue,
+                             uint32_t wait_count,
+                             const struct vk_sync_wait *waits,
+                             const bool *skip,
+                             uint64_t floor[HK_SYNC_NUM_SQ],
+                             bool *taken_out);
+
 /* Around a submission that installs signal payloads: begin drops the
  * records of its binary signals before the payloads can change and reserves
  * each signal; end publishes the new records once they are installed (or
@@ -301,6 +323,24 @@ bool hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
 bool hk_gpu_waits_timeline_gpu_max(struct hk_device *dev,
                                    const struct vk_sync *sync,
                                    uint64_t *gpu_max_out);
+
+enum hk_gpu_wait_classify_flag {
+   HK_GPU_WAIT_CLASS_GPU_SUBMITTED = BITFIELD_BIT(0),
+   HK_GPU_WAIT_CLASS_HAS_GPU_MAX   = BITFIELD_BIT(1),
+};
+
+struct hk_gpu_wait_class {
+   uint8_t flags;
+   uint64_t gpu_max;
+};
+
+/* Batched read-only classification equivalent to calling
+ * hk_gpu_waits_is_gpu_submitted() and hk_gpu_waits_timeline_gpu_max() for
+ * each wait under a single tracker lock hold (plus at most one batched
+ * drmSyncobjQuery when a timeline carries an unsignalled external watermark). */
+void hk_gpu_waits_classify_waits(struct hk_device *dev, uint32_t wait_count,
+                                 const struct vk_sync_wait *waits,
+                                 struct hk_gpu_wait_class *out);
 
 /* A queue is being destroyed: drop every record referencing it. */
 void hk_gpu_waits_clear_queue(struct hk_device *dev,

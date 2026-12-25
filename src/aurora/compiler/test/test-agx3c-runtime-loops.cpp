@@ -261,8 +261,16 @@ TEST(M5RuntimeLoops, BarrierRefused)
 /* for (i = 0; i < n; i++) acc += op, with op what the M5 subgroup lowering
  * leaves of subgroupElect() (active-lane index == 0), of
  * subgroupBallotBitCount(subgroupBallot(true)) (the active-lane count), or of
- * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. */
-enum lane_op { LANE_NONE, LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE };
+ * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. Or
+ * start or resume an AGX3B ray traversal in each iteration. */
+enum lane_op {
+   LANE_NONE,
+   LANE_ELECT,
+   LANE_BALLOT_COUNT,
+   LANE_QUAD_VOTE,
+   LANE_INTERSECT_RAY_GEN1,
+   LANE_CONTINUE_RAY_GEN1,
+};
 
 static nir_shader *
 lane_state_loop(lane_op op)
@@ -293,6 +301,16 @@ lane_state_loop(lane_op op)
       case LANE_QUAD_VOTE:
          v = nir_b2i32(&b, nir_ine_imm(&b, nir_quad_ballot_agx(&b, 16, cond), 0));
          break;
+      case LANE_INTERSECT_RAY_GEN1:
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 0x100),
+                                    nir_imm_int64(&b, 0x200), lane_id,
+                                    nir_imm_int(&b, 0));
+         v = nir_b2i32(&b, cond);
+         break;
+      case LANE_CONTINUE_RAY_GEN1:
+         nir_continue_ray_gen1_agx(&b, lane_id);
+         v = nir_b2i32(&b, cond);
+         break;
       }
       nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
       nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
@@ -309,7 +327,8 @@ lane_state_loop(lane_op op)
 /* These intrinsics carry no subgroup flag, but their result depends on which
  * invocations run them together: a main loop and a remainder run by
  * different lanes at once would elect once in each, or count and vote over
- * only part of the lanes. The loop is left alone; the control unrolls. */
+ * only part of the lanes. A ray traversal acts for the whole SIMD-group. The
+ * loop is left alone; the control unrolls. */
 TEST(M5RuntimeLoops, LaneStateRefused)
 {
    nir_shader *s = lane_state_loop(LANE_NONE);
@@ -318,7 +337,8 @@ TEST(M5RuntimeLoops, LaneStateRefused)
    EXPECT_EQ(count_loops(s), 2u);
    ralloc_free(s);
 
-   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE}) {
+   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE,
+                      LANE_INTERSECT_RAY_GEN1, LANE_CONTINUE_RAY_GEN1}) {
       s = lane_state_loop(op);
       EXPECT_FALSE(agx_nir_unroll_runtime_loops(s, 4, 256, NULL)) << "op " << op;
       EXPECT_EQ(count_loops(s), 1u) << "op " << op;
@@ -1770,6 +1790,38 @@ TEST(M5NarrowBarriers, SingleSubgroupDeviceScopeSharedOnly)
    }
 }
 
+/* Single-subgroup workgroups (<= 32 threads) also narrow shared/exec barriers
+ * inside loops while leaving global barriers at workgroup scope. */
+TEST(M5NarrowBarriers, SingleSubgroupWorkgroupInsideLoop)
+{
+   for (unsigned width : {32u, 16u, 64u}) {
+      nir_builder b = compute_shader("narrow-loop-barriers");
+      b.shader->info.workgroup_size[0] = width;
+      nir_push_loop(&b);
+      nir_intrinsic_instr *shared =
+         barrier_in(&b, nir_var_mem_shared, SCOPE_WORKGROUP);
+      nir_intrinsic_instr *exec =
+         barrier_in(&b, (nir_variable_mode)0, SCOPE_NONE);
+      nir_intrinsic_instr *device = barrier_in(
+         &b, (nir_variable_mode)(nir_var_mem_shared | nir_var_mem_global),
+         SCOPE_WORKGROUP);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      const bool narrows = width <= 32;
+      EXPECT_EQ(agx_nir_narrow_single_subgroup_barriers(b.shader), narrows);
+      nir_validate_shader(b.shader, "narrow loop barriers");
+      const mesa_scope expect = narrows ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+      EXPECT_EQ(nir_intrinsic_execution_scope(shared), expect);
+      EXPECT_EQ(nir_intrinsic_memory_scope(shared), expect);
+      EXPECT_EQ(nir_intrinsic_execution_scope(exec), expect);
+      EXPECT_EQ(nir_intrinsic_memory_scope(exec), SCOPE_NONE);
+      EXPECT_EQ(nir_intrinsic_execution_scope(device), SCOPE_WORKGROUP);
+      EXPECT_EQ(nir_intrinsic_memory_scope(device), SCOPE_WORKGROUP);
+      ralloc_free(b.shader);
+   }
+}
+
 /* Rotated loops for the exact-tail path; shape selects the live-outs. */
 enum tail_shape {
    TAIL_INVARIANT_FROM_OUTER_PHI, /* t = w * 3 in the loop, w an if/else phi */
@@ -2065,6 +2117,254 @@ TEST(M5UniformStride, RowsShareTheirBase)
          for (uint32_t y : v)
             for (uint32_t c = 1; c < 9; ++c)
                ASSERT_EQ((uint32_t)((t + c) * s + y), (uint32_t)((t * s + y) + c * s));
+}
+
+TEST(UniformStride, BaseRow2DStencilAndEscapingMul)
+{
+   auto count_alu = [](nir_shader *s, nir_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == op)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Base row (t * s + y) paired with a single shifted row ((t + 1) * s + y)
+    *    in either order collapses to 1 imul and adds s directly (no imul(1, s)). */
+   for (unsigned order = 0; order < 2; ++order) {
+      nir_builder b = compute_shader("uniform-stride-base-plus-1");
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *y = nir_channel(&b, nir_load_local_invocation_id(&b), 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *r0, *r1;
+      if (order == 0) {
+         r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+         r1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, t, 1), stride), y);
+      } else {
+         r1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, t, 1), stride), y);
+         r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+      }
+      nir_store_global(&b, nir_iadd(&b, r0, r1), buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader)) << "order " << order;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "base plus 1");
+      EXPECT_EQ(count_alu(b.shader, nir_op_imul), 1u) << "order " << order;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Full 3x3 2D stencil sharing row products (x + cx) * s across 3 columns
+    *    (y + cy) collapses from 3 divergent imuls to 1 divergent imul (+ uniform
+    *    offsets c * s + d for c != 0, 1). */
+   {
+      nir_builder b = compute_shader("uniform-stride-3x3");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *ys[3] = {nir_iadd_imm(&b, y, -1), y, nir_iadd_imm(&b, y, 1)};
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (int cx = -1; cx <= 1; ++cx) {
+         nir_def *row_mul = cx == 0 ? nir_imul(&b, x, stride)
+                                    : nir_imul(&b, nir_iadd_imm(&b, x, cx), stride);
+         for (int cy = 0; cy < 3; ++cy) {
+            nir_def *idx = nir_iadd(&b, row_mul, ys[cy]);
+            acc = nir_iadd(&b, acc, idx);
+         }
+      }
+      nir_store_global(&b, acc, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "3x3 stencil");
+      /* Only 1 divergent imul (x * stride) + uniform imul(-1, stride) for cx=-1. */
+      nir_divergence_analysis(b.shader);
+      unsigned div_imuls = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_imul &&
+                   nir_instr_as_alu(instr)->def.divergent)
+                  ++div_imuls;
+            }
+         }
+      }
+      EXPECT_EQ(div_imuls, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. An escaping row product (x + 1) * s with an outside use must not be
+    *    rewritten (would keep the old imul alive). */
+   {
+      nir_builder b = compute_shader("uniform-stride-escaping-mul");
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *y = nir_channel(&b, nir_load_local_invocation_id(&b), 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+      nir_def *m1 = nir_imul(&b, nir_iadd_imm(&b, t, 1), stride);
+      nir_def *r1 = nir_iadd(&b, m1, y);
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, r0, r1), m1),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "escaping mul");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(UniformStride, CrossBlockDominatingBase)
+{
+   auto count_div_imuls = [](nir_shader *s) {
+      nir_divergence_analysis(s);
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_imul &&
+                   nir_instr_as_alu(instr)->def.divergent)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Dominating base (x * s + y) reused across dominated if-branches
+    *    reduces shifted taps in child blocks to 1 divergent imul. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-reuse");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, cond);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 3), stride), y);
+      nir_def *t2 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, -3), stride),
+                             nir_iadd_imm(&b, y, 1));
+      nir_store_global(&b, nir_iadd(&b, t1, t2),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "dom reuse");
+      EXPECT_EQ(count_div_imuls(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Dominated c == 0, d != 0 taps sharing the base imul collapse onto base
+    *    so the base imul becomes single-use (fusible into imad). */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-base-mul");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *m0 = nir_imul(&b, x, stride);
+      nir_def *base = nir_iadd(&b, m0, y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, y, 0));
+      nir_def *t1 = nir_iadd(&b, m0, nir_iadd_imm(&b, y, 1));
+      nir_def *t2 = nir_iadd(&b, m0, nir_iadd_imm(&b, y, -1));
+      nir_store_global(&b, nir_iadd(&b, t1, t2),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "dom base mul");
+      unsigned m0_uses = 0;
+      nir_foreach_use(u, m0) {
+         (void)u;
+         ++m0_uses;
+      }
+      EXPECT_EQ(m0_uses, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: non-dominating sibling if/else branches must not share base. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-sibling-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 1), stride), y);
+      nir_store_global(&b, t1, buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom sibling neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: cross-loop-level reuse must not extend base live range into a loop. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-loop-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *t1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, 1), stride), y);
+      nir_store_global(&b, t1, buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom loop neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Negative: escaping shifted imul in a dominated block must not be rewritten. */
+   {
+      nir_builder b = compute_shader("uniform-stride-dom-escaping-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *base = nir_iadd(&b, nir_imul(&b, x, stride), y);
+      nir_store_global(&b, base, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      nir_def *m1 = nir_imul(&b, nir_iadd_imm(&b, x, 1), stride);
+      nir_def *t1 = nir_iadd(&b, m1, y);
+      nir_store_global(&b, nir_iadd(&b, t1, m1),
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "dom escaping neg");
+      ralloc_free(b.shader);
+   }
 }
 
 /* Every loop-header phi's sources are defined values (an undef one means a
@@ -2457,6 +2757,46 @@ loop_has_bottom_exit_only(nir_loop *loop)
    return true;
 }
 
+TEST(M5RuntimeLoops, PackedSharedBound)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = compute_shader("packed-shared-bound");
+      b.shader->info.shared_size = 1024;
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *v = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(v), 16);
+      nir_def *n = nir_channel(&b, v, 2);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_def *addr = nir_ishl_imm(&b, i, 2);
+         nir_def *x = mode == 2 ? i : nir_load_shared(&b, 1, 32, addr,
+                                                      .align_mul = 4);
+         nir_store_var(&b, acc, nir_iadd(&b, x, nir_load_var(&b, acc)), 1);
+         nir_def *next = nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next, 1);
+         nir_break_if(&b, nir_uge(&b, next, n));
+      }
+      nir_pop_loop(&b, loop);
+      nir_intrinsic_set_align_mul(
+         nir_store_global(&b, nir_load_var(&b, acc),
+                          buffer_address(&b, nir_imm_int(&b, 0))), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned widest = 0;
+      EXPECT_EQ(agx_nir_unroll_runtime_loops_ex(b.shader, 8, 320, &widest,
+                                                false, mode != 0), mode == 1);
+      nir_validate_shader(b.shader, "packed shared count");
+      EXPECT_EQ(widest, mode == 1 ? 4u : 0u);
+      EXPECT_EQ(count_loops(b.shader), mode == 1 ? 2u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
 {
    /* 1. exact_tail pure integer-ALU bottom-tested loop: rotate_main=true
@@ -2492,7 +2832,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_shader *s = b.shader;
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, rotate_main));
+         agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, rotate_main, false));
       nir_validate_shader(s, "rotate-main exact-tail");
       EXPECT_EQ(count_loops(s), 2u);
       EXPECT_EQ(loops_inside_ifs(s), rotate_main ? 2u : 1u);
@@ -2525,7 +2865,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
    {
       nir_def *hi;
       nir_shader *s = counted_loop(BOTTOM_TESTED, &hi, false, INT64_MAX);
-      EXPECT_TRUE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, true));
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, true, false));
       nir_validate_shader(s, "rotate-main mem-skip");
       EXPECT_EQ(loops_inside_ifs(s), 1u);
       ralloc_free(s);
@@ -2567,7 +2907,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_validate_shader(b.shader, "rotate-main nonexact before");
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main nonexact after");
       EXPECT_EQ(count_loops(b.shader), 2u);
       EXPECT_EQ(loops_inside_ifs(b.shader), 0u);
@@ -2606,7 +2946,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_validate_shader(b.shader, "rotate-main countdown before");
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main countdown after");
       EXPECT_EQ(count_loops(b.shader), 2u);
       EXPECT_EQ(loops_inside_ifs(b.shader), 2u);
@@ -2657,7 +2997,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_store_ssbo(&b, nir_load_var(&b, acc), nir_imm_int(&b, 0), nir_imm_int(&b, 0));
       NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main fp-skip after");
       EXPECT_EQ(loops_inside_ifs(b.shader), 1u);
       ralloc_free(b.shader);
@@ -3032,10 +3372,80 @@ TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
    EXPECT_EQ(out.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
    EXPECT_GT(out.info.ra_spill_ops, 0u);
    EXPECT_EQ(out.info.innermost_loop_ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.loop_ra_spill_ops, 0u);
    /* Runtime loop unrolling keeps multiple ffma iterations in the loop body;
     * falling back to compact factor 1 would leave only 1. */
    EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 4u);
    ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+/* The same spills around an inner loop count as loop spills once an outer loop
+ * repeats them, but not as innermost ones. */
+TEST(M5RuntimeLoops, SpillsInOuterLoopCountAsLoopSpills)
+{
+   nir_builder b = compute_shader("outer_loop_spills");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *jv = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, gid, 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+
+      nir_def *live[104];
+      nir_def *row = nir_ishl_imm(&b, nir_iadd(&b, gid, i), 9);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
+         live[k] = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_iadd_imm(&b, row, 4 * k))),
+            .align_mul = 4);
+
+      nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *j = nir_load_var(&b, jv);
+         nir_break_if(&b, nir_uge(&b, j, n));
+         nir_def *a = nir_ixor(&b, nir_imul(&b, nir_load_var(&b, acc), j), n);
+         nir_store_global(
+            &b, a, nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, j, 2))),
+            .align_mul = 4);
+         nir_store_var(&b, acc, a, 1);
+         nir_store_var(&b, jv, nir_iadd_imm(&b, j, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *sum = nir_load_var(&b, acc);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
+         sum = nir_ixor(&b, sum, live[k]);
+      nir_store_var(&b, acc, sum, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_store_global(&b, nir_load_var(&b, acc), out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_GT(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.loop_ra_spill_ops, out.info.ra_spill_ops);
+   EXPECT_LT(out.info.innermost_loop_ra_spill_ops, out.info.ra_spill_ops);
    free(out.binary);
    ralloc_free(b.shader);
 }
@@ -3070,9 +3480,7 @@ TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 16;
    key.no_preamble = true;
 
@@ -3142,9 +3550,7 @@ TEST(M5RuntimeLoops, G18GComputeOptsUnrollAndJamNestedLoop)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 24;
    key.no_preamble = true;
 
@@ -3453,5 +3859,377 @@ TEST(InBoundsCheckedOffsets, FullCompileAGX3BMixedBDAAndRobustSSBO)
    EXPECT_EQ(robust_max_comps, 1u);
 
    free(out.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(InBoundsCheckedOffsets, Wave6FastOutsPreserveMetadata)
+{
+   /* 1. Loop-free shader with no eligible global loads/stores: all wave-6
+    * passes must fast-out without computing dominance/divergence/block_index. */
+   {
+      nir_builder b = compute_shader("wave6-fastout-straight");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_store_shared(&b, nir_iadd(&b, x, y), nir_imm_int(&b, 0),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_validate_shader(b.shader, "wave6 straight");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 4, NULL));
+      EXPECT_FALSE(agx_nir_opt_u8_absdiff_fp(b.shader));
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_checked(b.shader, true, true, true));
+      EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads_ex(b.shader, true));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_divergence |
+                            nir_metadata_block_index)),
+                0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Single-loop if-free shader: unroll_and_jam must skip dominance/index
+    * (no nested loop), and unroll_runtime_loops_ex must skip divergence
+    * analysis (no if inside the loop). */
+   {
+      nir_builder b = compute_shader("wave6-fastout-single-loop");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_store_shared(&b, x, nir_imm_int(&b, 0), .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "wave6 single loop");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 4, NULL));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_block_index)),
+                0u);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(M5RuntimeLoops, LazyDivergenceSkipsBreakOnlyAndNonCandidateLoops)
+{
+   /* 1. Ordinary finite break-only loop (with barrier so runtime unroll does
+    * not fire): the exit `if (i > hi) break` must not trigger divergence. */
+   {
+      nir_def *hi;
+      nir_shader *s = counted_loop(TOP_TESTED, &hi, true, INT64_MAX);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      impl->valid_metadata = nir_metadata_none;
+      /* Poison a uniform load's divergent bit: if divergence analysis ran it
+       * would clear this bit back to false. */
+      hi->divergent = true;
+
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, false, false));
+      EXPECT_EQ((unsigned)(impl->valid_metadata & nir_metadata_divergence), 0u);
+      EXPECT_TRUE(hi->divergent);
+      EXPECT_EQ(count_loops(s), 1u);
+      ralloc_free(s);
+   }
+
+   /* 2. Loop with a loop-varying interior if/else (both arms >= 4 ops):
+    * invariance check rejects it before divergence analysis runs. */
+   {
+      nir_builder b = compute_shader("varying-interior-if");
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+         nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, i, 1), 0));
+         {
+            nir_def *v = nir_load_var(&b, acc);
+            v = nir_iadd(&b, v, i);
+            v = nir_imul(&b, v, nir_imm_int(&b, 3));
+            v = nir_ixor(&b, v, i);
+            v = nir_iadd_imm(&b, v, 7);
+            nir_store_var(&b, acc, v, 1);
+         }
+         nir_push_else(&b, nif);
+         {
+            nir_def *v = nir_load_var(&b, acc);
+            v = nir_isub(&b, v, i);
+            v = nir_imul(&b, v, nir_imm_int(&b, 5));
+            v = nir_ior(&b, v, i);
+            v = nir_iadd_imm(&b, v, 11);
+            nir_store_var(&b, acc, v, 1);
+         }
+         nir_pop_if(&b, nif);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Loop with a loop-invariant interior if whose arms are too small (< 4
+    * ops): arm-size threshold rejects it before divergence analysis runs. */
+   {
+      nir_builder b = compute_shader("small-invariant-if");
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *flag = nir_ine_imm(
+         &b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32), 0);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+         nir_if *nif = nir_push_if(&b, flag);
+         {
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), i), 1);
+         }
+         nir_push_else(&b, nif);
+         {
+            nir_store_var(&b, acc, nir_isub(&b, nir_load_var(&b, acc), i), 1);
+         }
+         nir_pop_if(&b, nif);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(M5RuntimeLoops, LazyDivergenceUnswitchesUniformAndRejectsDivergent)
+{
+   for (bool uniform_cond : {true, false}) {
+      nir_builder b = compute_shader(uniform_cond ? "unswitch-uniform"
+                                                  : "unswitch-divergent");
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *cond_val =
+         uniform_cond
+            ? nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32)
+            : nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *flag = nir_ine_imm(&b, cond_val, 0);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+         nir_if *nif = nir_push_if(&b, flag);
+         {
+            nir_def *v = nir_load_var(&b, acc);
+            v = nir_iadd(&b, v, i);
+            v = nir_imul(&b, v, nir_imm_int(&b, 3));
+            v = nir_ixor(&b, v, i);
+            v = nir_iadd_imm(&b, v, 7);
+            v = nir_ishl_imm(&b, v, 1);
+            nir_store_var(&b, acc, v, 1);
+         }
+         nir_push_else(&b, nif);
+         {
+            nir_def *v = nir_load_var(&b, acc);
+            v = nir_isub(&b, v, i);
+            v = nir_imul(&b, v, nir_imm_int(&b, 5));
+            v = nir_ior(&b, v, i);
+            v = nir_iadd_imm(&b, v, 11);
+            v = nir_ushr_imm(&b, v, 1);
+            nir_store_var(&b, acc, v, 1);
+         }
+         nir_pop_if(&b, nif);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      /* Prevent runtime unroll from firing on the divergent case so we test
+       * unswitch_uniform_ifs() in isolation. */
+      b.impl->valid_metadata = nir_metadata_none;
+      bool progress =
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 8, NULL, false, false);
+      nir_validate_shader(b.shader, "lazy-div-unswitch");
+      if (uniform_cond) {
+         EXPECT_TRUE(progress);
+         EXPECT_EQ(count_loops(b.shader), 2u);
+         EXPECT_EQ(loops_inside_ifs(b.shader), 2u);
+      } else {
+         EXPECT_FALSE(progress);
+         EXPECT_EQ(count_loops(b.shader), 1u);
+         EXPECT_NE((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(M5RuntimeLoops, Agx3cCompactUnrollSpillFallbackPolicy)
+{
+   auto make = [](unsigned nr_gprs, unsigned ra_ops, unsigned inner_ops,
+                  unsigned ra_bytes) {
+      struct agx_shader_info info = {};
+      info.nr_gprs = nr_gprs;
+      info.ra_spill_ops = ra_ops;
+      info.innermost_loop_ra_spill_ops = inner_ops;
+      info.ra_spill_bytes = ra_bytes;
+      return info;
+   };
+
+   /* 1. Strictly reduces RA spill ops/bytes at equal occupancy -> accept. */
+   {
+      auto base = make(252, 24, 16, 64);
+      auto cand_zero = make(252, 0, 0, 0);
+      auto cand_less_ops = make(252, 8, 8, 64);
+      auto cand_less_bytes = make(252, 24, 16, 32);
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_zero));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_less_ops));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_less_bytes));
+   }
+
+   /* 2. Regressing occupancy is rejected even if spills drop. */
+   {
+      auto base = make(128, 12, 8, 32);
+      auto cand_worse_occ = make(252, 0, 0, 0);
+      EXPECT_GT(agx_occupancy_for_register_count(base.nr_gprs).max_threads,
+                agx_occupancy_for_register_count(cand_worse_occ.nr_gprs)
+                   .max_threads);
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_worse_occ));
+   }
+
+   /* 3. Strictly improves occupancy without introducing new spills -> accept;
+    *    introducing new spills or growing spill frame -> reject. */
+   {
+      auto base = make(252, 8, 4, 16);
+      auto cand_better_occ = make(128, 8, 4, 16);
+      auto cand_more_ops = make(128, 12, 4, 16);
+      auto cand_more_bytes = make(128, 8, 4, 32);
+      EXPECT_GT(
+         agx_occupancy_for_register_count(cand_better_occ.nr_gprs).max_threads,
+         agx_occupancy_for_register_count(base.nr_gprs).max_threads);
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_better_occ));
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_more_ops));
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_more_bytes));
+   }
+
+   /* 4. Tie on occupancy + total spill ops/bytes falls back to
+    *    agx_unroll_tie_prefers_narrower(): complete tie keeps wider unroll,
+    *    while moving spills out of the innermost loop accepts compact. */
+   {
+      auto base = make(252, 12, 8, 32);
+      auto cand_tie = make(252, 12, 8, 32);
+      auto cand_no_inner = make(252, 12, 0, 32);
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_tie));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_no_inner));
+   }
+}
+
+TEST(M5RuntimeLoops, Agx3cUnrollSpillFallsBackToCompact)
+{
+   /* Build a compute shader with high outer live pressure across a
+    * runtime-counted innermost loop so that unrolling the loop on AGX3C
+    * (252-half register file) pushes live values into RA spilling, while the
+    * compact (factor = 1) compile reduces or eliminates spilling. */
+   nir_builder b = compute_shader("agx3c_unroll_spill_fallback");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+   constexpr unsigned nr_outer = 114;
+   nir_def *outer[nr_outer];
+   for (unsigned k = 0; k < nr_outer; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 10), 4 * k);
+      outer[k] = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 4);
+   }
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_u2f32(&b, gid), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+      nir_def *off = nir_ishl_imm(&b, i, 4);
+      nir_def *addr = nir_iadd(&b, in_ptr, nir_u2u64(&b, off));
+      nir_def *v = nir_load_global(&b, 4, 32, addr, .align_mul = 4);
+      nir_def *dot = nir_ffma(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1),
+                              nir_load_var(&b, acc));
+      dot = nir_ffma(&b, nir_channel(&b, v, 2), nir_channel(&b, v, 3), dot);
+      nir_store_global(&b, dot, nir_iadd(&b, out_ptr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      nir_store_var(&b, acc, dot, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_f2u32(&b, nir_load_var(&b, acc));
+   for (unsigned k = 0; k < nr_outer; ++k)
+      sum = nir_ixor(&b, sum, outer[k]);
+
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   /* Compare fast_compile (factor = 1) vs full unroll-choice compile. */
+   nir_shader *compact_ref_nir = nir_shader_clone(NULL, b.shader);
+   struct agx_shader_key fast_key = key;
+   fast_key.fast_compile = true;
+   struct agx_shader_part compact_ref = {};
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(compact_ref_nir, &fast_key,
+                                                 &compact_ref, NULL, NULL));
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   /* Unroll-choice must never end up with worse spilling than compact
+    * factor = 1 at equal-or-worse occupancy on AGX3C. */
+   if (agx_occupancy_for_register_count(compact_ref.info.nr_gprs).max_threads >=
+       agx_occupancy_for_register_count(out.info.nr_gprs).max_threads) {
+      EXPECT_LE(out.info.ra_spill_ops, compact_ref.info.ra_spill_ops);
+      EXPECT_LE(out.info.ra_spill_bytes, compact_ref.info.ra_spill_bytes);
+   }
+   ralloc_free(post_opt);
+   free(out.binary);
+   free(compact_ref.binary);
+   ralloc_free(compact_ref_nir);
    ralloc_free(b.shader);
 }

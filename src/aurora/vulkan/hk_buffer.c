@@ -21,6 +21,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 #include "util/cache_ops.h"
@@ -196,6 +197,36 @@ hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
    return buffer;
 }
 
+uint64_t
+hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address)
+{
+   uint64_t end = 0;
+   u_rwlock_rdlock(&dev->descriptor_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->descriptor_buffers.list,
+                       descriptor_buffer_link) {
+      const uint64_t start = buffer->vk.device_address;
+      if (address >= start && address - start < buffer->vk.size)
+         end = MAX2(end, start + buffer->vk.size);
+   }
+   u_rwlock_rdunlock(&dev->descriptor_buffers.lock);
+   return end;
+}
+
+/* Note a buffer that just got its address. */
+static void
+hk_descriptor_buffer_add(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (!(buffer->vk.usage &
+         (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+          VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) ||
+       !buffer->vk.device_address || buffer->descriptor_buffer_link.next)
+      return;
+
+   u_rwlock_wrlock(&dev->descriptor_buffers.lock);
+   list_addtail(&buffer->descriptor_buffer_link, &dev->descriptor_buffers.list);
+   u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+}
+
 bool
 hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
 {
@@ -243,8 +274,19 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
       alignment = MAX2(alignment, 16384);
 
-   /* D3D12 heaps and tiles sit on 64 KiB boundaries, and vkd3d-proton backs
-    * its heaps with sparse-capable buffers. */
+   return alignment;
+}
+
+/* Alignment of the address of a buffer with a VA range of its own. Sparse
+ * memory binds in 16 KiB pages, but D3D12 applications rely on 64 KiB aligned
+ * addresses of reserved buffers. */
+static uint32_t
+hk_get_buffer_va_alignment(const struct hk_physical_device *pdev,
+                           VkBufferUsageFlags2KHR usage_flags,
+                           VkBufferCreateFlags create_flags)
+{
+   uint32_t alignment = hk_get_buffer_alignment(pdev, usage_flags, create_flags);
+
    if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
       alignment = MAX2(alignment, 64 * 1024);
 
@@ -475,10 +517,13 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
           VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
          dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT))) {
 
-      const uint32_t alignment = hk_get_buffer_alignment(
+      const uint32_t alignment = hk_get_buffer_va_alignment(
          hk_device_physical(dev), buffer->vk.usage, buffer->vk.create_flags);
       assert(alignment >= 16384);
-      uint64_t vma_size_B = align64(buffer->vk.size, alignment);
+
+      /* Only the address has the larger alignment. The zero guard page follows
+       * the range, so it has to end where the memory does. */
+      const uint64_t vma_size_B = align64(buffer->vk.size, AIL_PAGESIZE);
 
       /* A buffer with its own VA replays it for descriptor buffers too. */
       const bool desc_capture_replay =
@@ -553,7 +598,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                               : VK_ERROR_UNKNOWN;
       }
 
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
+      if (agx_chip_agx3_path(dev->dev.chip) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);
@@ -598,7 +643,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          map->resource_base = buffer->va->addr;
          map->page_count = entries;
 
-         agx_bo_assert_range(buffer->sparse_map, 0, map_size_B);
+         agx_bo_sync_for_device(buffer->sparse_map, 0, map_size_B);
 
          if (desc_capture_replay) {
             if (sparse_map_fixed_addr % AIL_PAGESIZE != 0) {
@@ -690,6 +735,12 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
    }
 
+   if (buffer->va) {
+      hk_alias_range_add(dev, &buffer->alias_range, buffer->va->addr,
+                         buffer->vk.size);
+      hk_descriptor_buffer_add(dev, buffer);
+   }
+
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_addtail(&buffer->sparse_link, &dev->sparse_buffers.list);
@@ -733,7 +784,14 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (!buffer)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_buffer_submissions(dev, _buffer);
+   hk_alias_range_remove(dev, &buffer->alias_range);
+
+   if (buffer->descriptor_buffer_link.next) {
+      u_rwlock_wrlock(&dev->descriptor_buffers.lock);
+      list_del(&buffer->descriptor_buffer_link);
+      u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+   }
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -773,7 +831,10 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
 
+   if (unlikely(buffer->cover_reject))
+      hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sync_note_buffer_destroy(dev, buffer);
+   hk_device_memory_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -883,6 +944,73 @@ unsupported:
       };
 }
 
+/* Register private direct bindings even before the first draw input. A
+ * writable descriptor may be obtained by address before an alias is bound.
+ * Keep device-private descriptor targets distinguishable from unknown VAs. */
+static const char *
+hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
+                          struct hk_device_memory *mem, uint64_t offset)
+{
+   if (!dev->dev.ops.bo_mmap_independent) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return "no_independent_map";
+   }
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
+   if (!mem->bo || !mem->bo->va || !mem->vk.size ||
+       mem->vk.size > mem->bo->size || offset > mem->vk.size ||
+       buffer->vk.size > mem->vk.size - offset ||
+       hk_device_memory_addr(mem) > UINT64_MAX - mem->vk.size) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return "allocation_bounds";
+   }
+
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
+      ? "memory_type"
+      : hk_cover_memory_reject(mem,
+           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const VkBufferUsageFlags2 usage = buffer->vk.usage;
+   const VkBufferUsageFlags2 allowed =
+      VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+
+   if (reject)
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+   else if (!usage || (usage & ~allowed))
+      hk_cover_note_range(mem, offset, buffer->vk.size, HK_COVER_WRITE_USAGE);
+   /* All commands that write an acceleration structure set
+    * cover_physical_writes, which only counts for memory with cover_bda. */
+   if (usage & (VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR))
+      p_atomic_set(&mem->cover_bda, true);
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (!mem->cover_size) {
+      mem->cover_size = mem->vk.size;
+      mem->cover_reject = reject;
+      mem->cover_private = !reject && (mem->bo->flags & AGX_BO_GPU_CACHED);
+      rb_tree_insert(&dev->cover_inputs, &mem->cover_node, hk_cover_input_order);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+   return reject;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                      const VkBindBufferMemoryInfo *pBindInfos)
@@ -901,6 +1029,15 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
+         hk_device_memory_note_buffer_bind(dev, mem, buffer);
+
+         const uint64_t offset = pBindInfos[i].memoryOffset;
+         const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
+         if (unlikely(reject && dev->frame_anatomy)) {
+            uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)
+                                       : hk_device_memory_addr(mem) + offset;
+            hk_frame_anatomy_reject_buffer(dev, buffer, mem, addr, reject);
+         }
 
          if (mem->alias_fd) {
             buffer->alias_fd = true;
@@ -925,25 +1062,39 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          }
 
          if (dev->host_qcopy_enabled) {
+            const bool disallowed_qcopy =
+               buffer->va != NULL || buffer->vk.create_flags != 0 ||
+               !buffer->va_bind_tracked ||
+               (buffer->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0;
+            if (disallowed_qcopy &&
+                !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true)) {
+               __atomic_thread_fence(__ATOMIC_SEQ_CST);
+               if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+                  p_atomic_inc(&dev->qcopy_alias_gen);
+                  if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+                     hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+               }
+            }
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
                const bool had_qcopy =
                   p_atomic_read(&mem->has_qcopy_dst_binding);
-               if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
-                  p_atomic_set(&mem->has_gpu_readable_binding, true);
+               const bool newly_gpu_readable =
+                  !p_atomic_xchg(&mem->has_gpu_readable_binding, true);
+               if (newly_gpu_readable) {
                   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  if (p_atomic_read(&mem->has_qcopy_dst_binding))
+                  if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
                      p_atomic_inc(&dev->qcopy_alias_gen);
+                     if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+                        hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+                  }
                }
-               if ((had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-                   unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                  hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
             } else {
                /* If mem already has a GPU-readable buffer or image binding,
-                * this TRANSFER_DST-only buffer is not host-qcopy-safe and
-                * binding it introduces no new alias on any earlier safe buffer
-                * (so never bump qcopy_alias_gen here). Otherwise publish
-                * has_qcopy_dst_binding before re-checking (Dekker pair with the
-                * GPU-readable/image bind paths). */
+                * this TRANSFER_DST-only buffer is not pure-safe (though it
+                * remains eligible through the multi-usage path if mem is not
+                * demoted). Otherwise publish has_qcopy_dst_binding before
+                * re-checking (Dekker pair with the GPU-readable/image bind
+                * paths). */
                if (p_atomic_read(&mem->has_gpu_readable_binding) ||
                    p_atomic_read(&mem->has_image_binding)) {
                   buffer->qcopy_dst_mem_safe = false;
@@ -1010,7 +1161,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0;
          buffer->gpu_cached =
             dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
-            agx_aurora_cache_mapping(dev->dev.aurora_v2, mem->bo->flags);
+            agx_aurora_cache_mapping(mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
              ((mem->bo->flags &
@@ -1093,6 +1244,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       }
       if (dev->m5_native_as)
          hk_m5_as_buffer_bound(dev, &buffer->vk);
+      hk_descriptor_buffer_add(dev, buffer);
 
       if (status != NULL && status->pResult != NULL)
          *status->pResult = VK_SUCCESS;
@@ -1117,6 +1269,21 @@ hk_GetBufferOpaqueCaptureDescriptorDataEXT(
    };
    memcpy(pData, &capture, sizeof(capture));
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+hk_GetBufferDeviceAddress(VkDevice device,
+                          const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   if (dev->host_qcopy_enabled && buffer->qcopy_dst_mem &&
+       unlikely(!p_atomic_read_relaxed(
+          &buffer->qcopy_dst_mem->qcopy_bda_queried))) {
+      hk_device_memory_note_qcopy_bda_queried(dev, buffer->qcopy_dst_mem);
+   }
+   return buffer->vk.device_address;
 }
 
 VKAPI_ATTR uint64_t VKAPI_CALL

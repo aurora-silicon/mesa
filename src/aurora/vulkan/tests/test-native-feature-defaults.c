@@ -22,7 +22,6 @@ test_zls_depth_only(void)
 {
    static_assert(DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY == (1ULL << 58),
                  "DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY matches kernel UAPI");
-   unsetenv("AURORA_ENABLE_ZLS_DEPTH_ONLY");
 
    static const struct {
       enum agx_chip chip;
@@ -40,7 +39,21 @@ test_zls_depth_only(void)
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
       {AGX_CHIP_G17P, 0, true},
-      {AGX_CHIP_G17S, 0, true},
+      /* M5 on the 25G76 runtime, which reports only idle VM reclaim. */
+      {AGX_CHIP_G17G, 0, false},
+      {AGX_CHIP_G17G, DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM, false},
+      {AGX_CHIP_G17S, 0, false},
+      {AGX_CHIP_G17C, 0, false},
+      {AGX_CHIP_G17D, 0, false},
+      /* M5 on the G17 runtime, and on drm/aurora. */
+      {AGX_CHIP_G17G, DRM_ASAHI_FEATURE_RENDER_RESOURCES, true},
+      {AGX_CHIP_G17S, DRM_ASAHI_FEATURE_RENDER_RESOURCES, true},
+      {AGX_CHIP_G17C, DRM_ASAHI_FEATURE_RENDER_RESOURCES, true},
+      {AGX_CHIP_G17D, DRM_ASAHI_FEATURE_RENDER_RESOURCES, true},
+      {AGX_CHIP_G17G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G18G, 0, false},
+      {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
+      {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
    };
    static const struct {
       bool eligible, no_depth, stencil, color, writes_memory;
@@ -86,10 +99,44 @@ test_zls_depth_only(void)
    }
 }
 
+static void
+test_fragment_optional_scratch(void)
+{
+   struct agx_device dev = {0};
+
+   /* M5 takes optional fragment static TPS when the kernel carries render
+    * resources; without that feature, optional fragment spills stay off. */
+   static const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      dev.chip = m5_chips[i];
+      dev.params.features = 0;
+      assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+      dev.params.features = DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+      assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   }
+
+   /* G18G keeps optional fragment spills off so staged render prefixes are not
+    * displaced by the g18 render-scratch payload. */
+   dev.chip = AGX_CHIP_G18G;
+   dev.params.features =
+      DRM_ASAHI_FEATURE_RENDER_RESOURCES | DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+
+   /* AGX3B and AGX2 leave the decision to agx_sampled_compute_register_cap(). */
+   dev.chip = AGX_CHIP_G17P;
+   dev.params.features = 0;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   dev.chip = AGX_CHIP_G13G;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+}
+
 int
 main(void)
 {
    test_zls_depth_only();
+   test_fragment_optional_scratch();
 
    struct agx_device dev = {0};
    dev.chip = AGX_CHIP_G17P;
@@ -175,12 +222,13 @@ main(void)
    assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G18G, true, true) == 0);
 
    /* Application compute dispatch barrier elision defaults on for every chip
-    * sharing the native AGX3 CDM dispatch paths (G15, G16G/G17P HAL200, and
-    * M5 G17G/G17S/G17C HAL300), and off on AGX2 and bring-up G18G. */
+    * sharing the AGX3 CDM dispatch paths (G15, G16G/G17P HAL200, M5
+    * G17G/G17S/G17C/G17D HAL300, and G18G), and off on AGX2. */
    static const enum agx_chip elide_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
       AGX_CHIP_G16G, AGX_CHIP_G17P,
       AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_elide_app_dispatch_barrier(elide_chips[i]));
@@ -188,7 +236,6 @@ main(void)
    assert(!agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G13G));
    assert(!agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G14X));
    assert(!agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G15P));
-   assert(!agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G18G));
 
    /* Dynamic attachment feedback loop state tracks the shared depth/stencil
     * twin and draw-time selection across native AGX3, M5, and G18G. */
@@ -537,8 +584,10 @@ main(void)
       assert(!hk_queue_sibling_compute_supported(&qdev, true));
    }
 
-   /* Serialized AGX2 queues have exact_prior == false and never open siblings;
-    * chips without INDEPENDENT_QUEUES (other than legacy G17P) stay off. */
+   /* Legacy serialized AGX2 queues have exact_prior == false and never open
+    * siblings (aurora_v2 AGX2 queues pass exact_prior == true and open
+    * siblings); chips without INDEPENDENT_QUEUES (other than legacy G17P) stay
+    * off. */
    struct agx_device g16_no_indep = {
       .chip = AGX_CHIP_G16G,
       .params.features = DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
@@ -551,6 +600,16 @@ main(void)
       .params.features = sib_features,
    };
    assert(!hk_queue_sibling_compute_supported(&g13_dev, false));
+
+   /* G18G (AGX3D) keeps cumulative signals enabled but disables sibling
+    * compute kernel queues to avoid ~3x contention on concurrent multi-dispatch
+    * depth>=2 submissions. */
+   struct agx_device g18_dev = {
+      .chip = AGX_CHIP_G18G,
+      .params.features = sib_features,
+   };
+   assert(hk_queue_uses_cumulative_signals(&g18_dev));
+   assert(!hk_queue_sibling_compute_supported(&g18_dev, true));
 
    /* Memory scope on every compute and transfer dependency: an M5 device of
     * more than one die, where the scoped ordering record is grounded (the M5
@@ -768,23 +827,18 @@ main(void)
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
-   /* sparseResidency2Samples / sparseResidency4Samples are qualified on AGX2
-    * and native AGX3 (G15/G16/G17P), and stay off on HAL300 chips until
-    * qualified on their hardware. */
+   /* sparseResidency2Samples / sparseResidency4Samples are qualified on all
+    * admitted GPUs (AGX2, native AGX3, M5, and G18G). */
    static const enum agx_chip sparse_msaa_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_on); ++i)
       assert(agx_chip_has_sparse_residency_msaa(sparse_msaa_on[i]));
 
-   static const enum agx_chip sparse_msaa_off[] = {
-      AGX_CHIP_G15P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
-      AGX_CHIP_G17D, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_off); ++i)
-      assert(!agx_chip_has_sparse_residency_msaa(sparse_msaa_off[i]));
+   assert(!agx_chip_has_sparse_residency_msaa(AGX_CHIP_G15P));
 
    /* stippledBresenhamLines and extendedDynamicState3LineStippleEnable are
     * enabled on native AGX3 (G15/G16/G17P), M5 (G17G/S/C/D), G18G (M6), and
@@ -882,9 +936,9 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
    assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
 
-   /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while event-wait GPU
-    * polling stays G17P-only and VDM indirect index bounds cover all AGX3
-    * path chips (including G17D per agx_chip_vdm_indirect_index_bounds). */
+   /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while VDM indirect
+    * index bounds cover all AGX3 path chips (including G17D per
+    * agx_chip_vdm_indirect_index_bounds). */
    assert(agx_chip_isa_encoding(AGX_CHIP_G16G) == AGX_ISA_ENCODING_AGX3B);
    assert(agx_chip_isa_encoding(AGX_CHIP_G17P) == AGX_ISA_ENCODING_AGX3B);
    assert(agx_chip_isa_encoding(AGX_CHIP_G15S) == AGX_ISA_ENCODING_AGX3B);
@@ -893,18 +947,33 @@ main(void)
    assert(agx_chip_native_hal200(AGX_CHIP_G17P));
    assert(!agx_chip_native_hal200(AGX_CHIP_G15S));
    assert(!agx_chip_native_hal200(AGX_CHIP_G17G));
-   assert(hk_chip_event_wait_polls(AGX_CHIP_G17P));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G16G));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15S));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15C));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G17G));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G18G));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G16G));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17P));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G15S));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17S));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17D));
    assert(!agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G13G));
+
+   /* Ordered tile reduction uses native AGX3 simdbfly shuffles (AGX3B/C/D). */
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3B));
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3C));
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3D));
+   assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX2));
+   assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_UNKNOWN));
+
+   /* Single-sample smooth/centroid 1/W sharing applies to every AGX3 path
+    * chip (native AGX3B, M5, and G18G) and never to MSAA or unkeyed draws. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_chip_shares_center_w(elide_chips[i], 1));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 0));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 2));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 4));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 8));
+   }
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G13G, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G14X, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G15P, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_UNKNOWN, 1));
 
    puts("native feature defaults: ok");
    return 0;

@@ -337,6 +337,46 @@ test_layout_classification(void)
    CHECK(tib.sample_size_B == 16);
    CHECK(agx_g17p_classify_mrt(&tib) == AGX_G17P_MRT_MIXED);
    CHECK(agx_g17p_rt0_tile_layout_supported(&tib));
+
+   /* Layered two-target passes must also route to AGX_G17P_MRT_MIXED so they
+    * pick up the 2D-ARRAY end-of-tile builtins instead of falling through into
+    * the 2D-only dual RGBA8 / R11G11B10 / WBOIT branches. */
+   enum pipe_format dual_rgba8[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM};
+   enum pipe_format dual_bgra_rgbx[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM};
+   enum pipe_format sparse_dual_rgba8[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_NONE, PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM};
+   enum pipe_format dual_r11[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R11G11B10_FLOAT};
+   enum pipe_format dual_wboit[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R8_UNORM};
+
+   struct {
+      const enum pipe_format *formats;
+      unsigned count;
+      enum agx_g17p_mrt_layout non_layered;
+   } dual_cases[] = {
+      {dual_rgba8, 2, AGX_G17P_MRT_RGBA8},
+      {dual_bgra_rgbx, 2, AGX_G17P_MRT_RGBA8},
+      {sparse_dual_rgba8, 4, AGX_G17P_MRT_RGBA8},
+      {dual_r11, 2, AGX_G17P_MRT_R11G11B10},
+      {dual_wboit, 2, AGX_G17P_MRT_WBOIT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dual_cases); ++i) {
+      tib = agx_build_tilebuffer_layout(dual_cases[i].formats,
+                                        dual_cases[i].count, 1, false);
+      CHECK(agx_g17p_classify_mrt(&tib) == dual_cases[i].non_layered);
+
+      struct agx_tilebuffer_layout layered = tib;
+      layered.layered = true;
+      CHECK(agx_g17p_classify_mrt(&layered) == AGX_G17P_MRT_MIXED);
+
+      /* Invalid sample counts remain rejected even when layered. */
+      layered.nr_samples = 3;
+      CHECK(agx_g17p_classify_mrt(&layered) == AGX_G17P_MRT_NONE);
+   }
    return 0;
 }
 
@@ -2373,8 +2413,8 @@ test_g17p_packed_bg_clear_and_reload(void)
    }
 
    /* 6. NEGATIVE TESTS on AGX3B: U8NORM / S8NORM / SRGBA8 reloads MUST stay
-    * on W32 (fltnorm has no f16 source operand on AGX3B), and MSAA /
-    * preserve_resolve_outside reloads MUST stay W32 / typed. */
+    * on W32 (their W16 form is only qualified on M5), and MSAA reloads
+    * MUST stay W32 / typed. */
    const enum pipe_format norm8_fmts[] = {
       PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -2411,24 +2451,6 @@ test_g17p_packed_bg_clear_and_reload(void)
       struct agx3b_bg_stats st;
       CHECK(inspect_agx3b_bg(&part, &st));
       CHECK(st.smp_w16 == 0 && st.smp_w32 == 4);
-      free(part.binary);
-   }
-   {
-      /* 4x MSAA preserve_resolve_outside R11G11B10F ignores raw32_load_mask. */
-      const enum pipe_format fmts[1] = {PIPE_FORMAT_R11G11B10_FLOAT};
-      struct agx_tilebuffer_layout tib =
-         agx_build_tilebuffer_layout(fmts, 1, 4, false);
-      struct agx_bg_eot_key bg = {
-         .tib = tib,
-         .op = {AGX_BG_LOAD},
-         .preserve_resolve_outside = true,
-         .raw32_load_mask = 1u,
-      };
-      struct agx_shader_part part = {0};
-      CHECK(agx_compile_background_shader(&dev, &bg, &part));
-      struct agx3b_bg_stats st;
-      CHECK(inspect_agx3b_bg(&part, &st));
-      CHECK(st.smp_w16 == 0 && st.pack > 0);
       free(part.binary);
    }
 

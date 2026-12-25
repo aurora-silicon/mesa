@@ -24,6 +24,19 @@
 #define HK_CMD_DEVICE_ROOT_BO_MAX 64u
 #define HK_CMD_DEVICE_USC_BO_MAX 32u
 
+/* Warm watermarks retained per command pool across hk_ResetCommandPool(..., 0)
+ * so steady-state recording hits lock-free local memory without pinning peak-
+ * frame spikes indefinitely. Tight caps (4 BOs = 512 KiB/type, <= 1.5 MiB
+ * total per pool) apply on <= 16 GiB unified-memory systems and virtio; > 16 GiB
+ * native systems retain larger working sets (16 BOs / 64 small / 16 stream) to
+ * avoid per-frame BO/slab churn. */
+#define HK_CMD_POOL_RESET_WARM_BO_MAX                   4u
+#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX          16u
+#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX          4u
+#define HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM         16u
+#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM 64u
+#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM 16u
+
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
  * uploader costs it five VM binds, five mmaps and 640 KiB of first touches.
@@ -72,6 +85,52 @@ hk_cmd_span_bucket_for_size(uint32_t size)
  * bounded while letting native pools retain both MAIN and ROOT BOs up to
  * HK_G17P_CMD_POOL_MAIN_BO_MAX without bouncing through agx_bo_cache.
  */
+/* Scale idle command-BO cache caps conservatively on <= 16 GiB systems so
+ * pinned command memory stays proportional to unified system RAM. */
+static inline unsigned
+hk_cmd_ram_scale_cap(const struct agx_device *dev, unsigned cap)
+{
+   if (dev->total_ram_B > 0) {
+      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
+         return MAX2(cap / 4u, 1u);
+      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
+         return MAX2(cap / 2u, 1u);
+   }
+   return cap;
+}
+
+static inline bool
+hk_cmd_pool_use_tight_reset_warm_caps(const struct agx_device *dev)
+{
+   return dev->is_virtio ||
+          (dev->total_ram_B > 0 &&
+           dev->total_ram_B <= 16ull * 1024 * 1024 * 1024);
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_bo_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_BO_MAX
+             : HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM;
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_small_span_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX
+             : HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM;
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_stream_span_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX
+             : HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM;
+}
+
 static inline unsigned
 hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
                          enum hk_cmd_bo_type type)
@@ -82,11 +141,13 @@ hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
     * pins hundreds of MiB of resident Aperture memory and shadow slabs. */
    return 16;
 #else
-   return !dev->is_virtio &&
-             (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT ||
-              type == HK_CMD_BO_STREAM)
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base =
+      !dev->is_virtio &&
+         (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT ||
+          type == HK_CMD_BO_STREAM)
+         ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+         : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 #endif
 }
 
@@ -97,9 +158,10 @@ hk_cmd_pool_span_cache_max(const struct agx_device *dev,
 #ifdef _WIN32
    return 64;
 #else
-   return !dev->is_virtio
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base = !dev->is_virtio
+                            ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+                            : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 #endif
 }
 
@@ -109,9 +171,10 @@ hk_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 #ifdef _WIN32
    return 64;
 #else
-   return !dev->is_virtio
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base = !dev->is_virtio
+                            ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+                            : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 #endif
 }
 
@@ -143,17 +206,18 @@ hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
    return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
 }
 
-/* Keep at least 1 hot span per active command pool up to 512 pools so
- * multi-allocator D3D12 apps (e.g. 150+ command pools) stay lock-free on
- * steady-state span reuse instead of truncating to 0 and serializing every
- * recording thread on dev->vdm.lock. */
+#define HK_CMD_POOL_SPAN_SCALE_FLOOR 8u
+
+/*
+ * Sub-allocated command spans come from shared device slabs, so keeping a
+ * small per-pool floor avoids thrashing global slab locks on every reset when
+ * workloads (e.g. D3D12 command allocators) keep hundreds of pools alive.
+ */
 static inline unsigned
 hk_cmd_pool_scaled_span_max(unsigned base_max, uint32_t num_pools)
 {
-   unsigned scaled = hk_cmd_pool_scaled_max(base_max, num_pools);
-   if (scaled == 0 && base_max > 0 && num_pools <= 512u)
-      return 1u;
-   return scaled;
+   const unsigned scaled = hk_cmd_pool_scaled_max(base_max, num_pools);
+   return MAX2(scaled, MIN2(base_max, HK_CMD_POOL_SPAN_SCALE_FLOOR));
 }
 
 static inline unsigned
@@ -163,16 +227,21 @@ hk_cmd_device_bo_cache_max(const struct agx_device *dev,
    if (dev->is_virtio)
       return 0;
 
+   unsigned base = 0;
    switch (type) {
    case HK_CMD_BO_MAIN:
-      return HK_CMD_DEVICE_MAIN_BO_MAX;
+      base = HK_CMD_DEVICE_MAIN_BO_MAX;
+      break;
    case HK_CMD_BO_ROOT:
-      return HK_CMD_DEVICE_ROOT_BO_MAX;
+      base = HK_CMD_DEVICE_ROOT_BO_MAX;
+      break;
    case HK_CMD_BO_USC:
-      return HK_CMD_DEVICE_USC_BO_MAX;
+      base = HK_CMD_DEVICE_USC_BO_MAX;
+      break;
    default:
       return 0;
    }
+   return hk_cmd_ram_scale_cap(dev, base);
 }
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
@@ -188,10 +257,6 @@ struct hk_cmd_bo {
     * an uploader switches away from or burns this BO so cache publication does
     * not clean unwritten tail bytes of retired BOs. */
    uint32_t used_size;
-   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
-    * inside HK_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
-   uint32_t dirty_start;
-   uint32_t dirty_end;
    struct hk_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */
@@ -221,6 +286,38 @@ struct hk_vdm_allocation {
    uint64_t size;
    /* High-water written byte extent in this recording (<= size). */
    uint32_t used_size;
+};
+
+/* A recording's memory in the slabs that only the GPU writes: the VDM streams,
+ * vertex programs and tables of the multi-draws that pre-graphics compute
+ * builds. Every such draw needs several pieces, so each slab class hands them
+ * out in order from a chunk. A chunk is a power of two from HK_CMD_SPAN_SIZE to
+ * HK_CMD_GPU_CHUNK_MAX and doubles as the recording grows. A piece larger than
+ * HK_CMD_GPU_PIECE_MAX that the chunk has no room for gets a span of its own,
+ * and the chunk stays in use. All spans live until the recording is reset. */
+#define HK_CMD_GPU_CHUNK_MAX (256 * 1024)
+#define HK_CMD_GPU_PIECE_MAX (HK_CMD_GPU_CHUNK_MAX / 4)
+
+struct hk_cmd_gpu_chunk {
+   struct hk_vdm_allocation *span;
+   uint32_t cursor;
+};
+
+/* The pieces of one multi-draw. The spans leased for them join the recording
+ * with hk_cmd_gpu_commit(); hk_cmd_gpu_abort() returns the spans and the space
+ * in the chunks, for a draw that takes another path after all. A command buffer
+ * has one build at a time. */
+struct hk_cmd_gpu_build {
+   struct hk_cmd_gpu_chunk saved[HK_CMD_SLAB_GPU_COUNT];
+   struct list_head spans;
+};
+
+struct hk_cmd_gpu_piece {
+   uint64_t addr;
+   /* Address in the VDM alias window, or 0 without one. */
+   uint64_t alias;
+   /* Optional writable VA aliasing addr on W^X platforms (e.g. Windows WDDM). */
+   uint64_t write_va;
 };
 
 struct agx_device;
@@ -276,6 +373,7 @@ hk_cmd_bo_can_suballoc_span(const struct agx_device *dev,
    return type != HK_CMD_BO_ROOT || hk_g17p_cached_cmd_memory(dev);
 }
 
+struct hk_cmd_buffer;
 struct hk_cmd_pool;
 struct hk_push_descriptor_set;
 
@@ -322,6 +420,17 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+
+   /* Two CPU-only uniform schedules, one each for mesh and object/task.
+    * Externally synchronized with command recording on this pool. */
+   struct agx3_g17g_mesh_body_cache *mesh_bodies;
+
+   /* Set only while the pool is externally synchronized inside
+    * hk_DestroyCommandPool() or hk_ResetCommandPool() immediately after
+    * hk_device_quiesce_cmd_pool_submissions() has covered every command buffer
+    * in this pool, so hk_destroy_cmd_buffer() does not repeat per-buffer
+    * queue scans. */
+   bool submissions_quiesced;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,
@@ -353,6 +462,9 @@ VkResult hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool,
 VkResult hk_cmd_pool_alloc_ioto_span(struct hk_cmd_pool *pool,
                                      struct agx_ptr *ptr,
                                      struct hk_vdm_allocation **allocation);
+VkResult hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool,
+                                          uint32_t size, struct agx_ptr *ptr,
+                                          struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
                                 struct hk_vdm_allocation *allocation);
 VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
@@ -360,6 +472,16 @@ VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
                                     struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
                                struct hk_vdm_allocation *allocation);
+void hk_cmd_gpu_begin(const struct hk_cmd_buffer *cmd,
+                      struct hk_cmd_gpu_build *build);
+VkResult hk_cmd_gpu_alloc(struct hk_cmd_buffer *cmd,
+                          struct hk_cmd_gpu_build *build,
+                          enum hk_cmd_slab_class class, uint64_t size,
+                          uint32_t alignment, struct hk_cmd_gpu_piece *piece);
+void hk_cmd_gpu_commit(struct hk_cmd_buffer *cmd,
+                       struct hk_cmd_gpu_build *build);
+void hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd,
+                      struct hk_cmd_gpu_build *build);
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
@@ -373,7 +495,8 @@ void hk_device_finish_cmd_bos(struct hk_device *dev);
  * - Application command recordings follow Vulkan lifetime rules while the
  *   device is healthy; when a device is lost (or its VM reports a kernel
  *   error), hk_cmd_pending_retain_lost() keeps their BOs and spans out of
- *   reuse lists and BO caches until device destruction. */
+ *   reuse lists and BO caches until device destruction, unless recording
+ *   began after the loss. */
 /* This completion tracking on Windows: a build-time switch, default on
  * (drivers/AppleAgxWddm/core/agxw_agreement.h section 5). build-windows.sh
  * sets it from HONEYKRISP_COMPLETION_TRACKING. On, every submit ioctl with

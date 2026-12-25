@@ -9,6 +9,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
+#include "aurora/lib/agx_depth_bias.h"
 #include "vulkan/vulkan_core.h"
 
 #include "hk_private.h"
@@ -16,6 +17,7 @@
 #include "vk_format.h"
 #include "vk_image.h"
 #include "util/list.h"
+#include "util/rb_tree.h"
 
 /* Because small images can end up with an array_stride_B that is less than
  * the sparse block size (in bytes), we have to set SINGLE_MIPTAIL_BIT when
@@ -41,7 +43,14 @@
 #define HK_MIP_TAIL_START_OFFSET 0x6d74000000000000UL
 
 struct hk_device_memory;
+struct hk_image;
 struct hk_physical_device;
+
+struct hk_linear_alias_image_node {
+   struct list_head link;
+   struct hk_image *image;
+   uint8_t slot;
+};
 
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
@@ -51,11 +60,14 @@ VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
-/* An AX03 plane (hk_ax03.c): the compressed payload and metadata in the
- * memory binding, decoded into the plane's linear layout at addr. */
+/* An Apple Interchange plane (hk_ax03.c) for 10-bit AX03 (P010/P030,
+ * R16/R16G16, 1280/640 B slots) or 8-bit AX12 (NV12, R8/R8G8, 1024/512 B
+ * slots): the compressed payload and metadata in the memory binding, decoded
+ * into the plane's linear layout at addr. */
 struct hk_ax03_plane {
    bool enabled;
    bool uv;
+   bool is_8bit;
    uint32_t cols, rows, meta_cols, meta_rows;
    uint32_t out_w, out_h;
    /* Payload region, then the metadata region right after it. */
@@ -137,6 +149,23 @@ struct hk_image {
     * before hk_image_init() augments TRANSFER_DST with COLOR_ATTACHMENT_BIT. */
    bool wsi_transfer_dst_only;
 
+   /* True when the application requested COLOR_ATTACHMENT or
+    * DEPTH_STENCIL_ATTACHMENT usage (before TRANSFER_DST adds COLOR_ATTACHMENT
+    * internally for meta operations). */
+   bool app_attachment;
+
+   /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
+    * linear DRM modifier with SAMPLED or STORAGE usage). */
+   bool is_linear_shader_image;
+   /* True if this linear shader image conservatively holds +1 on
+    * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
+    * memory). */
+   bool linear_alias_untracked;
+   /* Per-plane (disjoint) or slot-0 (non-disjoint) private memory bindings for
+    * linear-image/buffer alias tracking, guarded by hk_device::linear_alias_lock. */
+   struct hk_device_memory *linear_alias_mems[3];
+   struct hk_linear_alias_image_node linear_alias_nodes[3];
+
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
@@ -165,9 +194,11 @@ struct hk_image {
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
     * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
    uint32_t g17p_storage_ever_compressed;
-   /* Atomic count of real decompresses on this image; once >= threshold,
-    * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
-    * fills and leave tile_uncompressed metadata intact. */
+   /* Atomic, recent tile load/store sweeps of render passes and decompresses,
+    * including those that writing uncompressed avoided. While there are few
+    * sweeps for each decompress g17p_storage_demoted is 1, and writes use
+    * uncompressed EOT / fills and leave tile_uncompressed metadata intact. */
+   uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
@@ -179,12 +210,17 @@ struct hk_image {
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
 
+   /* Atomic: the value of the last fill that later passes may start from, and
+    * how many more of them prepare for it (hk_cclear.h). */
+   uint32_t cclear_passes;
+   uint32_t cclear_value[4];
+
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
-    * for exact ALIAS_BIT att_bloom (hk_sync.c). List linkage and va_bind_mem are
+    * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
     * atomic (0 -> 1 on any overlapping or untracked image bind on the same
     * VkDeviceMemory). */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
@@ -294,6 +330,16 @@ hk_format_to_pipe_format(VkFormat vkformat)
    default:
       return vk_format_to_pipe_format(vkformat);
    }
+}
+
+/* The native opaque black border puts 1.0 in hardware channel 3, ahead of the
+ * format swizzle. Formats that read alpha from another channel get it wrong:
+ * VK R4G4B4A4 and R5G5B5A1 (PIPE A4B4G4R4, A1B5G5R5) return (1,0,0,0), VK
+ * B4G4R4A4 and B5G5R5A1 (PIPE A4R4G4B4, A1R5G5B5) return (0,0,1,0). */
+static inline bool
+hk_format_needs_opaque_black_emulation(enum pipe_format format)
+{
+   return util_format_description(format)->swizzle[3] < PIPE_SWIZZLE_W;
 }
 
 /* Scaled image samples use integer texels plus shader conversion to float.
@@ -445,10 +491,10 @@ hk_depth_bias_factor(VkFormat format, bool exact,
    if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
       return 1.0f;
    } else if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
-      return exact ? (1 << 16) : (1 << 15);
+      return agx_depth_bias_int_factor(16, exact);
    } else if (representation ==
               VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
-      return exact ? (1ull << 24) : (1ull << 23);
+      return agx_depth_bias_int_factor(24, exact);
    } else {
       return 1.0f;
    }
@@ -525,6 +571,19 @@ void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       enum pipe_format view_format,
+                       const uint32_t *clear_value,
+                       const VkImageSubresourceRange *range, bool whole_3d,
+                       bool layout_hidden);
+void hk_clear_image_with_render(struct hk_cmd_buffer *cmd,
+                                struct hk_image *image,
+                                const VkClearValue *value,
+                                const VkImageSubresourceRange *range);
+bool hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
+                                          const struct hk_image *image,
+                                          VkImageAspectFlags aspects,
+                                          uint32_t level);
 void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);

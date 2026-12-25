@@ -55,38 +55,25 @@ extern "C" {
  * decision, not a hardware limit. Keep the legacy limit unchanged.
  */
 #define HK_MAX_RAY_RECURSION_DEPTH 3
-/* Pipelines up to this depth keep the inlined megakernel. Deeper G17P
- * pipelines run their stages as continuations from one scheduler loop, which
- * holds one copy of every stage and of traversal at any depth. */
+/* Pipelines up to this depth keep the inlined megakernel unless inlining
+ * would copy 64-bit float code. Deeper G17P pipelines, and those, run their
+ * stages as continuations from one scheduler loop, which holds one copy of
+ * every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
 /* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
 /* Defensive ceiling for invalid requests from older stage-library clients. */
 #define HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH 31
 
-#define HK_RT_WORKGROUP_SIZE_X_32      32
-#define HK_RT_WORKGROUP_SIZE_X_32_LOG2 5
-#define HK_RT_TILE_2D_X_32             8
-#define HK_RT_TILE_2D_X_32_LOG2        3
-#define HK_RT_TILE_2D_Y_32             4
-#define HK_RT_TILE_2D_Y_32_LOG2        2
+#define HK_RT_WORKGROUP_SIZE_X      32
+#define HK_RT_WORKGROUP_SIZE_X_LOG2 5
+#define HK_RT_WORKGROUP_SIZE_Y      1
+#define HK_RT_WORKGROUP_SIZE_Z      1
 
-#define HK_RT_WORKGROUP_SIZE_X_64      64
-#define HK_RT_WORKGROUP_SIZE_X_64_LOG2 6
-#define HK_RT_TILE_2D_X_64             8
-#define HK_RT_TILE_2D_X_64_LOG2        3
-#define HK_RT_TILE_2D_Y_64             8
-#define HK_RT_TILE_2D_Y_64_LOG2        3
-
-#define HK_RT_WORKGROUP_SIZE_X      HK_RT_WORKGROUP_SIZE_X_64
-#define HK_RT_WORKGROUP_SIZE_X_LOG2 HK_RT_WORKGROUP_SIZE_X_64_LOG2
-#define HK_RT_WORKGROUP_SIZE_Y 1
-#define HK_RT_WORKGROUP_SIZE_Z 1
-
-#define HK_RT_TILE_2D_X      HK_RT_TILE_2D_X_64
-#define HK_RT_TILE_2D_X_LOG2 HK_RT_TILE_2D_X_64_LOG2
-#define HK_RT_TILE_2D_Y      HK_RT_TILE_2D_Y_64
-#define HK_RT_TILE_2D_Y_LOG2 HK_RT_TILE_2D_Y_64_LOG2
+#define HK_RT_TILE_2D_X      8
+#define HK_RT_TILE_2D_X_LOG2 3
+#define HK_RT_TILE_2D_Y      4
+#define HK_RT_TILE_2D_Y_LOG2 2
 
 struct hk_ray_tracing_group_handle {
    uint32_t index;
@@ -159,6 +146,26 @@ void hk_rt_write_group_handle(void *dst,
                               struct hk_ray_tracing_group_handle handle);
 
 /*
+ * Consecutive group handles that select the same shader.  A device numbers the
+ * groups of a pipeline in order, so the hit groups that share a shader are
+ * often one range, and a dispatch need not compare each of their handles.
+ */
+struct hk_rt_handle_range {
+   uint32_t first, last;
+   /* What the handles select. The caller defines the meaning. */
+   uint32_t target;
+};
+
+/*
+ * Turn `count` entries of one handle each (`first` and `target` are set) into
+ * sorted, disjoint ranges that select the same target for the same handle, and
+ * return how many there are.  Handles between two ranges select nothing.  Of
+ * entries with the same handle, the first one counts.
+ */
+uint32_t hk_rt_merge_handle_ranges(struct hk_rt_handle_range *ranges,
+                                   uint32_t count);
+
+/*
  * Per-stage scratch requirements of a compiled pipeline, in bytes.  Each is the
  * maximum over every stage of that kind that the megakernel inlined.
  */
@@ -179,8 +186,9 @@ struct hk_rt_stack_sizes {
  * a closest-hit or miss shader is another inlined copy at a higher stack
  * pointer.  So the worst case is one raygen frame, then for the first level of
  * recursion either a closest-hit frame, a miss frame, or an intersection frame
- * with an any-hit frame stacked on it, then for every further level either a
- * closest-hit or a miss frame (an intersection shader cannot itself trace).
+ * (rounded up to 16 bytes) with an any-hit frame stacked on it, then for every
+ * further level either a closest-hit or a miss frame (an intersection shader
+ * cannot itself trace).
  * The callable frames sit on top.  Only raygen, closest-hit, miss and callable
  * shaders can call a callable, so when `callables_nest` is false (no callable
  * stage calls another) a call chain stacks at most one callable frame.  When
@@ -196,11 +204,10 @@ uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
                                    bool callables_nest);
 
 /*
- * A continuation call record: resume pc, caller stack pointer, caller payload
- * offset, padding, caller shader record pointer, caller vertex position
- * address. It sits between the caller's frame and the callee's.
+ * A continuation call record: resume pc, caller stack pointer, caller vertex
+ * position address. It sits between the caller's frame and the callee's.
  */
-#define HK_RT_RETURN_RECORD_SIZE 32
+#define HK_RT_RETURN_RECORD_SIZE 16
 
 /*
  * Scratch a continuation-mode pipeline reserves above its own frame, for
@@ -248,12 +255,6 @@ uint32_t hk_rt_group_stack_size(const struct hk_rt_stack_sizes *sizes,
  * rays, for the megakernel's fixed workgroup size.  The megakernel bounds-checks
  * its own launch id, so a partial trailing workgroup is safe.
  */
-bool hk_rt_wg_64_enabled(void);
-uint32_t hk_rt_workgroup_size_x_log2(void);
-uint32_t hk_rt_workgroup_size_x(void);
-void hk_rt_launch_group_count_for_wg(uint32_t width, uint32_t height,
-                                     uint32_t depth, uint32_t wg_size_x_log2,
-                                     uint32_t out[3]);
 void hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
                               uint32_t out[3]);
 

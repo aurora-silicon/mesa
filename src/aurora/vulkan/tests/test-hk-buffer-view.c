@@ -21,6 +21,7 @@
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_pbe_agx3_core.h"
+#include "c11/threads.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_device.h"
@@ -29,6 +30,7 @@
 #include "hk_native_descriptor.h"
 #include "hk_native_descriptor_pack.h"
 #include "hk_physical_device.h"
+#include "util/os_time.h"
 #include "vk_alloc.h"
 
 struct test_fixture {
@@ -75,12 +77,12 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint32_t heap_entries)
       f->dev.sampled_images.max_alloc = heap_entries;
       f->dev.sampled_images.next_desc = 1;
       f->dev.sampled_images.map = f->heap;
-      f->dev.sampled_images.free_table =
-         calloc(heap_entries, sizeof(uint32_t));
-      f->dev.sampled_images.replay_free_table =
-         calloc(heap_entries, sizeof(uint32_t));
-      assert(f->dev.sampled_images.free_table &&
-             f->dev.sampled_images.replay_free_table);
+      f->dev.sampled_images.available.word_count =
+         DIV_ROUND_UP(heap_entries, 64u);
+      f->dev.sampled_images.available.words =
+         calloc(f->dev.sampled_images.available.word_count,
+                sizeof(*f->dev.sampled_images.available.words));
+      assert(f->dev.sampled_images.available.words);
    }
 }
 
@@ -89,8 +91,8 @@ fixture_finish(struct test_fixture *f)
 {
    hk_texel_windows_finish(&f->dev);
    if (f->heap) {
-      free(f->dev.sampled_images.free_table);
-      free(f->dev.sampled_images.replay_free_table);
+      free(f->dev.sampled_images.available.words);
+      free(f->dev.sampled_images.replay.words);
       simple_mtx_destroy(&f->dev.sampled_images.mutex);
       free(f->heap);
    }
@@ -432,7 +434,7 @@ check_agx3_g17p_unchanged(void)
       assert(view->buffer_metadata.elements == 16384);
       assert(view->buffer_metadata.offset_el == 1);
       assert(view->buffer_metadata.address == base_addr + 4);
-      assert(view->buffer_metadata.rgb32 == 0);
+      assert(view->buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_R32);
       assert(view->sampled_heap_index > 0);
 
       struct AGX_TEXTURE_GEN9 tex9;
@@ -502,52 +504,89 @@ check_agx3_g17p_unchanged(void)
       assert(meta.rgb32 == 1);
    }
 
-   /* G17P hk_CreateBufferView & descriptor buffer: non-sparse RGBA32 sets RAW_RGBA32 */
+   /* G17P hk_CreateBufferView & descriptor buffer: non-sparse R32/RG32/RGBA32
+    * set their fast raw kinds on both uniform and storage descriptors, RGB32
+    * stays uniform-only (cleared to RAW_NONE on storage), and non-32-bit or
+    * storage-only R64 views stay RAW_NONE.
+    */
    {
-      const VkBufferViewCreateInfo ci = {
-         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-         .buffer = hk_buffer_to_handle(&buf),
-         .format = VK_FORMAT_R32G32B32A32_UINT,
-         .offset = 16,
-         .range = 64 * 16,
+      const struct {
+         VkFormat format;
+         uint32_t blocksize_B;
+         uint32_t expected_raw;
+         uint32_t expected_storage_raw;
+         bool uniform_supported;
+      } cases[] = {
+         {VK_FORMAT_R32_SINT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32G32_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32B32_SFLOAT, 12, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, true},
+         {VK_FORMAT_R8G8B8A8_UNORM, 4, AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
+         {VK_FORMAT_R64_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, false},
       };
-      VkBufferView bv_handle = VK_NULL_HANDLE;
-      assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL,
-                                 &bv_handle) == VK_SUCCESS);
-      VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
 
-      assert(view->buffer_metadata.elements == 64);
-      assert(view->buffer_metadata.offset_el == 0);
-      assert(view->buffer_metadata.address == base_addr + 16);
-      assert(view->buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
-      assert(view->buffer_metadata.sparse == 0);
-      hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         const VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = cases[i].format,
+            .offset = 16,
+            .range = 64 * cases[i].blocksize_B,
+         };
+         VkBufferView bv_handle = VK_NULL_HANDLE;
+         assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL,
+                                    &bv_handle) == VK_SUCCESS);
+         VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
 
-      uint8_t packed_u[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
-      uint8_t packed_s[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
-      const VkDescriptorAddressInfoEXT info = {
-         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
-         .address = base_addr + 16,
-         .range = 64 * 16,
-         .format = VK_FORMAT_R32G32B32A32_UINT,
-      };
-      hk_texel_buffer_descriptor(&f.dev, &info, false, packed_u);
-      hk_texel_buffer_descriptor(&f.dev, &info, true, packed_s);
-      struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
-      memcpy(&meta_u, packed_u + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_u));
-      memcpy(&meta_s, packed_s + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_s));
-      assert(meta_u.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
-      assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
+         assert(view->buffer_metadata.elements == 64);
+         assert(view->buffer_metadata.offset_el == 0);
+         assert(view->buffer_metadata.address == base_addr + 16);
+         assert(view->buffer_metadata.rgb32 == cases[i].expected_raw);
+         assert(view->buffer_metadata.sparse == 0);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+
+         if (!cases[i].uniform_supported)
+            continue;
+
+         uint8_t packed_u[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         uint8_t packed_s[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = base_addr + 16,
+            .range = 64 * cases[i].blocksize_B,
+            .format = cases[i].format,
+         };
+         hk_texel_buffer_descriptor(&f.dev, &info, false, packed_u);
+         hk_texel_buffer_descriptor(&f.dev, &info, true, packed_s);
+         struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
+         memcpy(&meta_u, packed_u + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_u));
+         memcpy(&meta_s, packed_s + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_s));
+         assert(meta_u.rgb32 == cases[i].expected_raw);
+         assert(meta_s.rgb32 == cases[i].expected_storage_raw);
+      }
    }
 
    /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
-    * metadata element count; one texel more is rejected, not truncated. */
+    * metadata element count; one texel more is rejected, not truncated.
+    * pdev->long_texel_buffer waits for a descriptor, which says whether the
+    * view is a uniform or a storage texel buffer. */
    {
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
       struct hk_buffer big;
       init_buffer(&big, &f.dev, base_addr, (UINT64_C(1) << 32) + 16);
-      const VkDeviceSize ranges[] = {UINT32_MAX, UINT64_C(1) << 32};
+      const VkDeviceSize ranges[] = {UINT64_C(1) << 32, UINT32_MAX};
       for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
          const VkBufferViewCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
@@ -560,9 +599,11 @@ check_agx3_g17p_unchanged(void)
                                                   &ci, NULL, &bv_handle);
          if (ranges[i] > UINT32_MAX) {
             assert(res == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
             continue;
          }
          assert(res == VK_SUCCESS);
+         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
          VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
          assert(view->buffer_metadata.elements == UINT32_MAX);
          assert(view->buffer_metadata.rgb32 ==
@@ -720,6 +761,24 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          assert(memcmp(packed, expected_null, sizeof(expected_null)) == 0);
       }
       assert(f.dev.sampled_images.next_desc == next_before);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
+   }
+
+   /* 5. A valid > 2^28-element descriptor-buffer texel view sets the
+    * pdev->long_texel_buffer bit of its descriptor type. */
+   for (unsigned storage = 0; storage < 2; ++storage) {
+      uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+      const VkDescriptorAddressInfoEXT long_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = base_addr,
+         .range = (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE + 64,
+         .format = VK_FORMAT_R8_UINT,
+      };
+      p_atomic_set(&f.pdev.long_texel_buffer, 0);
+      hk_texel_buffer_descriptor(&f.dev, &long_info, storage, packed);
+      assert(memcmp(packed, expected_null, sizeof(expected_null)) != 0);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) ==
+             (storage ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED));
    }
 
    fixture_finish(&f);
@@ -1017,10 +1076,11 @@ check_desc_table_remove_double_free_oob(void)
    hk_descriptor_table_remove_replay(&f.dev, &table, b);
    hk_descriptor_table_remove_replay(&f.dev, &table, b);
    hk_descriptor_table_remove(&f.dev, &table, b);
-   if (table.replay_free_count != 1 || table.free_count != 0) {
-      fprintf(stderr, "FAIL: double remove_replay corrupted free counts "
-                      "(replay=%u free=%u)\n",
-              table.replay_free_count, table.free_count);
+   if (table.replay.count != 1 || table.available.count != 0) {
+      fprintf(stderr,
+              "FAIL: double remove_replay corrupted free counts "
+              "(replay=%u free=%u)\n",
+              table.replay.count, table.available.count);
       exit(1);
    }
 
@@ -1040,17 +1100,18 @@ check_desc_table_remove_double_free_oob(void)
    hk_descriptor_table_remove(&f.dev, &table, a2);
    hk_descriptor_table_remove(&f.dev, &table, a2);
    hk_descriptor_table_remove_replay(&f.dev, &table, a2);
-   assert(table.free_count == 1 && table.replay_free_count == 0);
+   assert(table.available.count == 1 && table.replay.count == 0);
 
    const uint32_t unalloc = table.next_desc;
    hk_descriptor_table_remove_replay(&f.dev, &table, unalloc);
    hk_descriptor_table_remove(&f.dev, &table, unalloc);
    hk_descriptor_table_remove_replay(&f.dev, &table, table.alloc + 100);
    hk_descriptor_table_remove(&f.dev, &table, table.alloc + 100);
-   if (table.free_count != 1 || table.replay_free_count != 0) {
-      fprintf(stderr, "FAIL: OOB/unallocated remove modified free lists "
-                      "(free=%u replay=%u)\n",
-              table.free_count, table.replay_free_count);
+   if (table.available.count != 1 || table.replay.count != 0) {
+      fprintf(stderr,
+              "FAIL: OOB/unallocated remove modified free lists "
+              "(free=%u replay=%u)\n",
+              table.available.count, table.replay.count);
       exit(1);
    }
 
@@ -1072,8 +1133,8 @@ check_desc_table_finish_uaf_and_va_null(void)
    dt_mock.fail_on_alloc = 2;
    assert(hk_descriptor_table_init(&f.dev, &table, 32, 16384, 16384) !=
           VK_SUCCESS);
-   if (table.va != NULL || table.bo != NULL || table.free_table != NULL ||
-       table.replay_free_table != NULL || table.chunk_count != 0 ||
+   if (table.va != NULL || table.bo != NULL || table.available.words != NULL ||
+       table.replay.words != NULL || table.chunk_count != 0 ||
        table.alloc != 0) {
       fprintf(stderr, "FAIL: failed init left dangling pointers in table\n");
       exit(1);
@@ -1085,7 +1146,7 @@ check_desc_table_finish_uaf_and_va_null(void)
    dt_mock.fail_on_alloc = 0;
    dt_mock.alloc_va = false;
    assert(hk_descriptor_table_init(&f.dev, &table, 32, 64, 64) != VK_SUCCESS);
-   assert(table.bo == NULL && table.free_table == NULL);
+   assert(table.bo == NULL && table.available.words == NULL);
 
    /* Positive control: once VA allocation succeeds again, init and double
     * finish both work cleanly. */
@@ -1093,7 +1154,8 @@ check_desc_table_finish_uaf_and_va_null(void)
    dt_mock.alloc_va = true;
    assert(hk_descriptor_table_init(&f.dev, &table, 32, 64, 64) == VK_SUCCESS);
    hk_descriptor_table_finish(&f.dev, &table);
-   assert(table.bo == NULL && table.free_table == NULL && table.alloc == 0);
+   assert(table.bo == NULL && table.available.words == NULL &&
+          table.alloc == 0);
    hk_descriptor_table_finish(&f.dev, &table);
 
    dt_fixture_finish(&f);
@@ -1129,8 +1191,8 @@ check_desc_table_size_mismatch_and_nulls(void)
           VK_SUCCESS);
    assert(hk_descriptor_table_add_replay(&f.dev, &table, tiny, sizeof(tiny),
                                          &idx) != VK_SUCCESS);
-   assert(table.next_desc == next_before && table.free_count == 0 &&
-          table.replay_free_count == 0);
+   assert(table.next_desc == next_before && table.available.count == 0 &&
+          table.replay.count == 0);
 
    /* Negative control B: NULL pointers across API must not crash. */
    assert(hk_descriptor_table_init(NULL, &table, 32, 16, 16) != VK_SUCCESS);
@@ -1151,6 +1213,294 @@ check_desc_table_size_mismatch_and_nulls(void)
    assert(table.next_desc == next_before);
 
    hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_cacheline_spread(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+   struct hk_descriptor_table table;
+   const uint32_t count = 32768u;
+   const uint32_t lines = count / 16u;
+   assert(hk_descriptor_table_init(&f.dev, &table, sizeof(uint64_t), count,
+                                   count) == VK_SUCCESS);
+   table.cacheline_spread = true;
+
+   uint8_t *seen = calloc(count, 1);
+   assert(seen);
+   const uint64_t zero = 0;
+
+   /* Freeing a spread index while index >= next_desc must return it to
+    * available (inverse-map check) and freeing an unallocated slot must no-op. */
+   for (uint32_t i = 0; i < 3u; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i * 16u);
+      seen[idx] = 1;
+   }
+   assert(table.next_desc == 3u);
+   hk_descriptor_table_remove(&f.dev, &table, 48u); /* unallocated: no-op */
+   assert(table.available.count == 0u);
+   hk_descriptor_table_remove(&f.dev, &table, 32u); /* 32 >= next_desc (3) */
+   assert(table.available.count == 1u);
+   seen[32u] = 0;
+   uint32_t early_reused = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &early_reused) == VK_SUCCESS);
+   assert(early_reused == 32u);
+   seen[early_reused] = 1;
+
+   /* First lines allocations each land on a distinct 128 B cache line. */
+   for (uint32_t i = 3u; i < lines; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i * 16u);
+      assert(!seen[idx]);
+      seen[idx] = 1;
+   }
+
+   /* Freeing and reallocating while <= lines slots are live stays line-aligned. */
+   hk_descriptor_table_remove(&f.dev, &table, 32u);
+   seen[32u] = 0;
+   uint32_t reused = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &reused) == VK_SUCCESS);
+   assert(reused == 32u);
+   seen[reused] = 1;
+
+   /* Remaining allocations form a bijection over all remaining indices. */
+   for (uint32_t i = lines; i < count; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx < count && !seen[idx]);
+      seen[idx] = 1;
+   }
+
+   uint32_t overflow = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &overflow) != VK_SUCCESS);
+   free(seen);
+   hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_exact_reuse(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 256, 256) == VK_SUCCESS);
+   const uint8_t desc[32] = {0xab};
+   uint32_t idx = UINT32_MAX;
+
+   /* Leave both a partial first word and a one-bit last word. */
+   assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+          VK_SUCCESS);
+   assert(idx == 0);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc), 193) ==
+          VK_SUCCESS);
+   assert(table.available.count == 192 && table.available.nonempty == 4);
+   assert(table.available.words[0].mask == UINT64_MAX - 1);
+   assert(table.available.words[3].mask == 1);
+
+   /* Empty a non-top word, then empty the word moved into its position.
+    * Both removals must leave the other two words reachable exactly once. */
+   for (uint32_t i = 64; i < 128; i++) {
+      assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                        i) == VK_SUCCESS);
+   }
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc), 192) ==
+          VK_SUCCESS);
+   assert(table.available.count == 127 && table.available.nonempty == 2);
+
+   hk_descriptor_table_remove_replay(&f.dev, &table, 0);
+   hk_descriptor_table_remove_replay(&f.dev, &table, 64);
+   hk_descriptor_table_remove_replay(&f.dev, &table, 192);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc), 64) ==
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc), 192) ==
+          VK_SUCCESS);
+   assert(table.replay.count == 1 && table.replay.nonempty == 1);
+
+   bool seen[193] = {0};
+   for (unsigned i = 0; i < 127; i++) {
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                     &idx) == VK_SUCCESS);
+      assert((idx > 0 && idx < 64) || (idx >= 128 && idx < 192));
+      assert(!seen[idx]);
+      seen[idx] = true;
+   }
+   assert(!table.available.count && !table.available.nonempty);
+   assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+          VK_SUCCESS);
+   assert(idx == 194);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, desc, sizeof(desc),
+                                         &idx) == VK_SUCCESS);
+   assert(idx == 0);
+   assert(!table.replay.count && !table.replay.nonempty);
+
+   hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_free_bitmap_high_churn(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   /* Chunked table (8192 entries per 256 KiB chunk, up to 65536 entries) so
+    * both lists grow and zero new words across multiple chunk expansions. */
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 8192, 65536) ==
+          VK_SUCCESS);
+   assert(table.available.words && table.available.word_count == 8192u / 64u);
+   assert(table.available.word_count * sizeof(*table.available.words) == 2048);
+
+   uint8_t desc[32];
+   memset(desc, 0x7c, sizeof(desc));
+
+   /* 1. add_at() skipping across a chunk boundary marks skipped slots free
+    * so remove() rejects double-frees on those slots. */
+   const uint32_t jump_idx = 8200u;
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) == VK_SUCCESS);
+   assert(table.chunk_count == 2 && table.alloc == 16384u);
+   assert(table.available.word_count == 16384u / 64u);
+   assert(table.available.count == jump_idx &&
+          table.next_desc == jump_idx + 1u);
+
+   /* Skipped slots are already freed: removing them again must be a no-op. */
+   hk_descriptor_table_remove(&f.dev, &table, 0);
+   hk_descriptor_table_remove(&f.dev, &table, 63);
+   hk_descriptor_table_remove(&f.dev, &table, 8191);
+   hk_descriptor_table_remove_replay(&f.dev, &table, 8199);
+   assert(table.available.count == jump_idx && table.replay.count == 0);
+   assert(table.replay.words == NULL);
+
+   /* In-use slot at jump_idx rejects add_at() in O(1), then accepts once freed. */
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
+   assert(table.replay.words != NULL);
+   assert(table.replay.count == 1);
+   hk_descriptor_table_remove(&f.dev, &table, jump_idx);
+   hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
+   assert(table.available.count == jump_idx && table.replay.count == 1);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) == VK_SUCCESS);
+   assert(table.replay.count == 0);
+   hk_descriptor_table_remove(&f.dev, &table, jump_idx);
+   assert(table.available.count == jump_idx + 1u);
+
+   /* Drain all skipped slots so table starts fresh for the 32,768-view churn. */
+   for (uint32_t i = 0; i <= jump_idx; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+             VK_SUCCESS);
+      assert(idx <= jump_idx);
+   }
+   assert(table.available.count == 0 && table.replay.count == 0);
+
+   /* 2. High-churn 32,768-view alloc -> remove -> double-free -> realloc
+    * proving O(1) remove speed and exact double-free protection across both
+    * normal and replay free lists. */
+   const uint32_t total = 32768u;
+   uint32_t *indices = calloc(total, sizeof(uint32_t));
+   uint8_t *seen = calloc(total, sizeof(uint8_t));
+   assert(indices != NULL && seen != NULL);
+
+   /* First jump_idx + 1 slots are already live; allocate the remainder up to
+    * 32,768 total live descriptors (mix normal + replay). */
+   for (uint32_t i = 0; i <= jump_idx; ++i)
+      indices[i] = i;
+   for (uint32_t i = jump_idx + 1u; i < total; ++i) {
+      uint32_t idx = UINT32_MAX;
+      if ((i & 3u) == 0) {
+         assert(hk_descriptor_table_add_replay(&f.dev, &table, desc,
+                                               sizeof(desc), &idx) ==
+                VK_SUCCESS);
+      } else {
+         assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                        &idx) == VK_SUCCESS);
+      }
+      assert(idx < total);
+      indices[i] = idx;
+   }
+   assert(table.alloc == total && table.available.word_count == total / 64u);
+   assert(table.replay.word_count == table.available.word_count);
+   for (uint32_t w = 0; w < table.available.word_count; ++w)
+      assert(!table.available.words[w].mask && !table.replay.words[w].mask);
+
+   const int64_t t0 = os_time_get_nano();
+   uint32_t expected_free = 0;
+   uint32_t expected_replay = 0;
+   for (uint32_t i = 0; i < total; ++i) {
+      if ((i & 3u) == 0) {
+         hk_descriptor_table_remove_replay(&f.dev, &table, indices[i]);
+         expected_replay++;
+      } else {
+         hk_descriptor_table_remove(&f.dev, &table, indices[i]);
+         expected_free++;
+      }
+   }
+   const int64_t remove_ns = os_time_get_nano() - t0;
+
+   assert(table.available.count == expected_free);
+   assert(table.replay.count == expected_replay);
+   for (uint32_t w = 0; w < table.available.word_count; ++w)
+      assert(table.available.words[w].mask == UINT64_C(0xeeeeeeeeeeeeeeee) &&
+             table.replay.words[w].mask == UINT64_C(0x1111111111111111));
+
+   /* O(N^2) linear scan over 32,768 frees takes ~300-1000 ms; O(1) bitmap
+    * takes a few milliseconds. Keep a generous 250 ms ceiling for loaded CI. */
+   if (remove_ns > 250000000ll) {
+      fprintf(stderr,
+              "FAIL: 32768 descriptor removes took %.1f ms (expected O(1) bitmap)\n",
+              (double)remove_ns / 1e6);
+      exit(1);
+   }
+
+   /* Double-free and cross-list free across all 32,768 slots must be no-ops. */
+   for (uint32_t i = 0; i < total; ++i) {
+      hk_descriptor_table_remove(&f.dev, &table, indices[i]);
+      hk_descriptor_table_remove_replay(&f.dev, &table, indices[i]);
+   }
+   assert(table.available.count == expected_free);
+   assert(table.replay.count == expected_replay);
+
+   /* Re-allocate every replay and normal slot and verify zero duplicates and
+    * fully cleared masks. */
+   for (uint32_t i = 0; i < expected_replay; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add_replay(&f.dev, &table, desc, sizeof(desc),
+                                            &idx) == VK_SUCCESS);
+      assert(idx < total && !(idx & 3u) && !seen[idx]);
+      seen[idx] = 1;
+   }
+   assert(table.replay.count == 0 && !table.replay.nonempty);
+   for (uint32_t i = 0; i < expected_free; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+             VK_SUCCESS);
+      assert(idx < total && (idx & 3u) && !seen[idx]);
+      seen[idx] = 1;
+   }
+   assert(table.available.count == 0 && table.replay.count == 0);
+   for (uint32_t w = 0; w < table.available.word_count; ++w)
+      assert(!table.available.words[w].mask && !table.replay.words[w].mask);
+
+   free(seen);
+   free(indices);
+   hk_descriptor_table_finish(&f.dev, &table);
+   assert(table.available.words == NULL && table.available.word_count == 0);
    dt_fixture_finish(&f);
 }
 
@@ -1604,6 +1954,254 @@ check_buffer_view_null_guards(void)
    fixture_finish(&f);
 }
 
+struct texel_window_race_arg {
+   struct hk_device *dev;
+   int32_t *start;
+   uint8_t expected[3][AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+   VkDescriptorAddressInfoEXT infos[3];
+};
+
+static int
+texel_window_race_worker(void *arg)
+{
+   struct texel_window_race_arg *a = arg;
+   while (!p_atomic_read(a->start))
+      thrd_yield();
+
+   uint8_t desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+   for (unsigned iter = 0; iter < 512; ++iter) {
+      for (unsigned k = 0; k < 3; ++k) {
+         hk_texel_buffer_descriptor(a->dev, &a->infos[k], k == 2, desc);
+         assert(memcmp(desc, a->expected[k], sizeof(desc)) == 0);
+      }
+   }
+   return 0;
+}
+
+static void
+check_texel_window_lockfree_concurrent(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 65536);
+   assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+   struct texel_window_race_arg arg;
+   memset(&arg, 0, sizeof(arg));
+   arg.dev = &f.dev;
+   int32_t start = 0;
+   arg.start = &start;
+
+   /* Windowed R32_UINT, RGB32_SFLOAT, and storage R32G32B32A32_SFLOAT views. */
+   arg.infos[0] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x1000,
+      .range = 4096,
+      .format = VK_FORMAT_R32_UINT,
+   };
+   arg.infos[1] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x2004,
+      .range = 3072,
+      .format = VK_FORMAT_R32G32B32_SFLOAT,
+   };
+   arg.infos[2] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x4000,
+      .range = 8192,
+      .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+   };
+
+   /* Populate expected descriptors on a separate clean fixture so worker
+    * threads race on the initial cold window publication AND subsequent
+    * lock-free reads. */
+   struct test_fixture f_ref;
+   fixture_init(&f_ref, AGX_CHIP_G17S, 65536);
+   assert(hk_texel_windows_init(&f_ref.dev) == VK_SUCCESS);
+   for (unsigned k = 0; k < 3; ++k) {
+      hk_texel_buffer_descriptor(&f_ref.dev, &arg.infos[k], k == 2,
+                                 arg.expected[k]);
+      uint32_t idx = 0;
+      memcpy(&idx, arg.expected[k] + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(idx));
+      assert(idx != 0);
+   }
+   fixture_finish(&f_ref);
+
+   thrd_t threads[4];
+   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
+      assert(thrd_create(&threads[t], texel_window_race_worker, &arg) ==
+             thrd_success);
+   p_atomic_set(&start, 1);
+   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t) {
+      int ret = -1;
+      assert(thrd_join(threads[t], &ret) == thrd_success && ret == 0);
+   }
+
+   fixture_finish(&f);
+}
+
+static void
+check_texel_window_cpu_cache_and_shift_bounds(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G18G};
+   const uint64_t step_el =
+      (uint64_t)AGX_TEXTURE_BUFFER_WIDTH * AGX_TEXTURE_BUFFER_MAX_HEIGHT / 2u;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const unsigned gen = agx_chip_descriptor_generation(chip);
+      const struct hk_storage_image_descriptor_layout layout =
+         hk_storage_image_descriptor_layout(gen);
+
+      struct test_fixture f;
+      fixture_init(&f, chip, 16384);
+      /* 4 GiB heap gives at least 2 windows for every power-of-two block size
+       * (1B..16B, max step 2 GiB). */
+      f.dev.dev.main_heap_size = UINT64_C(0x100000000);
+      assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+      /* Positive: warm lookups across window 0 and window 1 for every
+       * power-of-two block size (1, 2, 4, 8, 16 B) plus RGB32 and long raw
+       * views must serve from the CPU descriptor cache without reading back
+       * from WC heap memory, and compute exact offset_el / elements. */
+      const struct {
+         VkFormat format;
+         unsigned blocksize_B;
+         uint64_t window;
+         uint32_t offset_el;
+         uint64_t elements;
+         bool storage;
+      } cases[] = {
+         {VK_FORMAT_R8_UINT, 1, 0, 7, 128, false},
+         {VK_FORMAT_R8_UINT, 1, 1, 13, 256, true},
+         {VK_FORMAT_R16_UINT, 2, 0, 3, 64, false},
+         {VK_FORMAT_R16_UINT, 2, 1, 9, 128, true},
+         {VK_FORMAT_R32_UINT, 4, 0, 5, 1024, false},
+         {VK_FORMAT_R32_UINT, 4, 1, 11, 512, true},
+         {VK_FORMAT_R32G32_UINT, 8, 0, 2, 64, false},
+         {VK_FORMAT_R32G32_UINT, 8, 1, 6, 64, true},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, 0, 1, 32, false},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, 1, 5, 32, true},
+         {VK_FORMAT_R32G32B32_SFLOAT, 12, 0, 0, 64, false},
+         /* Long raw views (> 2^28 elements) take the format's first window:
+          * R32_UINT hits warm (already populated above) and R8G8_UINT populates
+          * cold on the raw path. */
+         {VK_FORMAT_R32_UINT, 4, 0, 0, (UINT64_C(1) << 28) + 64u, false},
+         {VK_FORMAT_R8G8_UINT, 2, 0, 0, (UINT64_C(1) << 28) + 64u, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         const uint64_t step_B = step_el * cases[i].blocksize_B;
+         const uint64_t addr =
+            f.dev.dev.main_heap_base + cases[i].window * step_B +
+            (uint64_t)cases[i].offset_el * cases[i].blocksize_B +
+            (cases[i].format == VK_FORMAT_R32G32B32_SFLOAT ? 4u : 0u);
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = addr,
+            .range = cases[i].elements * cases[i].blocksize_B,
+            .format = cases[i].format,
+         };
+
+         uint8_t desc1[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(desc1, 0, sizeof(desc1));
+         hk_texel_buffer_descriptor(&f.dev, &info, cases[i].storage, desc1);
+
+         uint32_t idx = 0;
+         memcpy(&idx, desc1 + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, sizeof(idx));
+         assert(idx != 0 && idx < f.dev.sampled_images.alloc);
+
+         /* Cold path must have published the exact texture descriptor to GPU
+          * heap memory, with exact shift-computed offset_el and elements. */
+         assert(memcmp(&f.heap[idx], desc1 + layout.texture,
+                       sizeof(f.heap[idx])) == 0);
+         struct hk_g17p_buffer_texture_metadata meta;
+         memcpy(&meta, desc1 + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta));
+         assert(meta.offset_el == cases[i].offset_el);
+         assert(meta.elements == cases[i].elements);
+         assert(meta.address == addr);
+
+         /* Poison the GPU heap slot and re-query: warm hit must come from the
+          * CPU-cached descriptor array rather than reading back WC memory. */
+         struct hk_native_texture_descriptor saved = f.heap[idx];
+         memset(&f.heap[idx], 0xde, sizeof(f.heap[idx]));
+
+         uint8_t desc2[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(desc2, 0, sizeof(desc2));
+         hk_texel_buffer_descriptor(&f.dev, &info, cases[i].storage, desc2);
+         assert(memcmp(desc1, desc2, sizeof(desc1)) == 0);
+         f.heap[idx] = saved;
+      }
+
+      /* Negative 1: failed cold lookup (unmapped heap table) must emit null
+       * and leave the slot unwritten so a subsequent mapped lookup succeeds. */
+      const VkDescriptorAddressInfoEXT cold_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = f.dev.dev.main_heap_base + 2u * step_el + 16u,
+         .range = 64,
+         .format = VK_FORMAT_R8_UINT,
+      };
+      f.dev.sampled_images.map = NULL;
+      uint8_t null_desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(null_desc, 0x55, sizeof(null_desc));
+      hk_texel_buffer_descriptor(&f.dev, &cold_info, false, null_desc);
+      uint32_t null_idx = 0xdeadbeef;
+      memcpy(&null_idx, null_desc + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(null_idx));
+      assert(null_idx == 0);
+
+      f.dev.sampled_images.map = f.heap;
+      uint8_t recovered[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(recovered, 0, sizeof(recovered));
+      hk_texel_buffer_descriptor(&f.dev, &cold_info, false, recovered);
+      uint32_t rec_idx = 0;
+      memcpy(&rec_idx, recovered + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(rec_idx));
+      assert(rec_idx != 0);
+      assert(memcmp(&f.heap[rec_idx], recovered + layout.texture,
+                    sizeof(f.heap[rec_idx])) == 0);
+
+      /* Negative 2: misaligned addresses on windowed and RGB32 formats emit
+       * null cleanly. */
+      const VkDescriptorAddressInfoEXT misaligned[] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = f.dev.dev.main_heap_base + 2u,
+            .range = 64,
+            .format = VK_FORMAT_R32_UINT,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = f.dev.dev.main_heap_base + 2u,
+            .range = 48,
+            .format = VK_FORMAT_R32G32B32_SFLOAT,
+         },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(misaligned); ++i) {
+         uint8_t bad[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(bad, 0x55, sizeof(bad));
+         hk_texel_buffer_descriptor(&f.dev, &misaligned[i], false, bad);
+         uint32_t bad_idx = 0xdeadbeef;
+         memcpy(&bad_idx, bad + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+                sizeof(bad_idx));
+         assert(bad_idx == 0);
+      }
+
+      fixture_finish(&f);
+
+      /* Negative 3: window count exceeding sampled_images.max_alloc fails
+       * cleanly before allocating descriptor cache memory. */
+      struct test_fixture small_f;
+      fixture_init(&small_f, chip, 4);
+      small_f.dev.dev.main_heap_size = UINT64_C(0x100000000);
+      assert(hk_texel_windows_init(&small_f.dev) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(small_f.dev.texel_windows == NULL);
+      fixture_finish(&small_f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1616,6 +2214,9 @@ main(int argc, char **argv)
          check_desc_table_finish_uaf_and_va_null();
       } else if (!strcmp(argv[1], "--check-desc-table-size-mismatch-and-nulls")) {
          check_desc_table_size_mismatch_and_nulls();
+      } else if (!strcmp(argv[1], "--check-desc-table-free-bitmap-high-churn")) {
+         check_desc_table_exact_reuse();
+         check_desc_table_free_bitmap_high_churn();
       } else if (!strcmp(argv[1], "--check-buffer-view-unsupported-formats")) {
          check_buffer_view_unsupported_formats();
       } else if (!strcmp(argv[1], "--check-buffer-view-offset-range-alignment")) {
@@ -1643,10 +2244,15 @@ main(int argc, char **argv)
    check_desc_table_remove_double_free_oob();
    check_desc_table_finish_uaf_and_va_null();
    check_desc_table_size_mismatch_and_nulls();
+   check_desc_table_exact_reuse();
+   check_desc_table_cacheline_spread();
+   check_desc_table_free_bitmap_high_churn();
    check_buffer_view_unsupported_formats();
    check_buffer_view_offset_range_alignment();
    check_buffer_view_windows_overflow_and_oom();
    check_buffer_view_null_guards();
+   check_texel_window_lockfree_concurrent();
+   check_texel_window_cpu_cache_and_shift_bounds();
    puts("borealis buffer view and descriptor table checks: passed");
    return 0;
 }

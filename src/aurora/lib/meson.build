@@ -26,7 +26,6 @@ libasahi_lib_files = files(
   'agx_ioto_state_core.c',
   'agx_ioto_state_core.h',
   'agx3b_draw_state_upload.h',
-  'agx_rt_result.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
   'agx_bo.c',
@@ -38,6 +37,7 @@ libasahi_lib_files = files(
   'agx_linker.c',
   'agx_bg_eot.c',
   'agx_bg_eot_key.c',
+  'agx_inflight_cache_core.h',
   'agx_tile_mip.h',
   'agx_tilebuffer.c',
   'agx_nir_lower_msaa.c',
@@ -332,6 +332,45 @@ if with_tests
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
       c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      # LTO would resolve the calls before the linker applies the wrap.
+      link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                   '-Wl,--wrap=drmIoctl'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-agx-bo-cache-bestfit',
+    executable(
+      'asahi-agx-bo-cache-bestfit',
+      files('tests/test-agx-bo-cache-bestfit.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-agx-scratch',
+    executable(
+      'asahi-agx-scratch',
+      files('tests/test-agx-scratch.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -542,6 +581,18 @@ if with_tests
   )
 
   test(
+    'asahi-d3d-float-rt-rtz',
+    executable(
+      'asahi-d3d-float-rt-rtz',
+      files('tests/test-d3d-float-rt-rtz.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-uvs-relocatable',
     executable(
       'asahi-uvs-relocatable',
@@ -563,6 +614,7 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],
+    timeout : 120,
   )
 
   test(
@@ -854,6 +906,17 @@ if with_tests
   )
 
   test(
+    'asahi-viewport',
+    executable(
+      'asahi-viewport',
+      files('tests/test-viewport.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [dep_m],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-pbe-agx3-core',
     executable(
       'asahi-pbe-agx3-core',
@@ -923,8 +986,13 @@ if with_tests
         'tests/test-primitive-varyings.cpp',
         '../vulkan/hk_nir_widen_16bit_varyings.c',
         'tests/test-dual-source-epilog.cpp',
+        'tests/test-viewport-cut.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [
+        cpp_msvc_compat_args,
+        cpp.get_supported_arguments('-Wno-c99-designator'),
+      ],
       gnu_symbol_visibility : 'hidden',
       dependencies: [
         idep_gtest, idep_agx_pack, idep_mesautil, idep_nir,
@@ -1040,4 +1108,16 @@ if with_tests
       idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
     ],
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
+  test('asahi-agx-bo-cache-locks', executable('asahi-agx-bo-cache-locks',
+    files('tests/test-agx-bo-cache-locks.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG'],
+    gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
 endif

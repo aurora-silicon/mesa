@@ -212,10 +212,30 @@ hk_drm_render_command_g18_pack_priors(
        hk_drm_ranges_overlap(out, sizeof(*out), size_out, sizeof(*size_out)))
       return false;
 
-   if (base->samples != 1u || base->layers != 1u ||
-       base->utile_width_px != 32u || base->utile_height_px != 32u ||
-       (base->sample_size_B != 0u && base->sample_size_B != 8u))
-      return false;
+   const bool wide =
+      (kernel_features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE) != 0;
+   if (wide) {
+      const bool samples_ok =
+         base->samples == 1u || base->samples == 2u || base->samples == 4u;
+      const bool utile_ok =
+         (base->utile_width_px == 16u && base->utile_height_px == 16u) ||
+         (base->utile_width_px == 32u && base->utile_height_px == 16u) ||
+         (base->utile_width_px == 32u && base->utile_height_px == 32u);
+      const uint32_t eff_sample_size_B =
+         base->sample_size_B ? base->sample_size_B : 8u;
+      const uint64_t tile_bytes = (uint64_t)base->utile_width_px *
+                                  base->utile_height_px * base->samples *
+                                  eff_sample_size_B;
+      const uint64_t max_tile_bytes = base->samples > 1u ? 98304u : 131072u;
+      if (!samples_ok || base->layers == 0u || !utile_ok ||
+          tile_bytes > max_tile_bytes)
+         return false;
+   } else {
+      if (base->samples != 1u || base->layers != 1u ||
+          base->utile_width_px != 32u || base->utile_height_px != 32u ||
+          (base->sample_size_B != 0u && base->sample_size_B != 8u))
+         return false;
+   }
 
    struct drm_asahi_g18_render_resources res = *resources;
    if (!res.version)
@@ -302,14 +322,13 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
 
    uint64_t start = pointer;
    uint64_t end = pointer + size;
+   const uint32_t count = set->count;
 
-   /* Validate all existing entries up front so a corrupted entry fails
-    * atomically without mutating set->list or set->count. Also fast-exit if
-    * [start, end] is already subsumed by an existing entry and count overlaps
-    * to guarantee capacity before mutating in-place. */
-   bool subsumed = false;
-   uint32_t overlaps = 0;
-   for (uint32_t i = 0; i < set->count; ++i) {
+   /* Validate every existing span before mutating set->list so a corrupted
+    * later entry fails atomically, and locate the first overlapping or
+    * adjacent range in the same read-only pass. */
+   uint32_t first_hit = count;
+   for (uint32_t i = 0; i < count; ++i) {
       const uint64_t current_start = set->list[i].pointer;
       const uint64_t current_size = set->list[i].size;
       if (!hk_drm_attachment_span_valid(current_start, current_size)) {
@@ -317,32 +336,40 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
          return false;
       }
 
-      const uint64_t current_end = current_start + current_size;
-      if (current_start <= start && end <= current_end) {
-         subsumed = true;
-      } else if (!(end < current_start || current_end < start)) {
-         overlaps++;
+      if (first_hit == count) {
+         const uint64_t current_end = current_start + current_size;
+         if (!(end < current_start || current_end < start))
+            first_hit = i;
       }
    }
 
-   if (subsumed)
-      return true;
-
-   if (overlaps == 0) {
-      if (set->count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
+   /* Fast path: disjoint span appends directly in-place without staging. */
+   if (first_hit == count) {
+      if (count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
          set->complete = false;
          return false;
       }
-      set->list[set->count++] = (struct drm_asahi_attachment){
+
+      set->list[count] = (struct drm_asahi_attachment){
          .pointer = start,
-         .size = end - start,
+         .size = size,
       };
+      set->count = count + 1;
       return true;
    }
 
-   /* Coalesce duplicate, overlapping, and adjacent image spans in-place.
-    * Since overlaps >= 1, final count <= set->count <= limit is guaranteed. */
-   for (uint32_t i = 0; i < set->count;) {
+   /* Coalesce duplicate, overlapping, and adjacent spans in-place. All
+    * existing entries were validated above, so updating set->list cannot
+    * fail mid-merge. */
+   {
+      const uint64_t hit_start = set->list[first_hit].pointer;
+      const uint64_t hit_end = hit_start + set->list[first_hit].size;
+      start = start < hit_start ? start : hit_start;
+      end = end > hit_end ? end : hit_end;
+   }
+
+   uint32_t new_count = count;
+   for (uint32_t i = first_hit + 1; i < new_count;) {
       const uint64_t current_start = set->list[i].pointer;
       const uint64_t current_end = current_start + set->list[i].size;
       if (end < current_start || current_end < start) {
@@ -352,13 +379,14 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
 
       start = start < current_start ? start : current_start;
       end = end > current_end ? end : current_end;
-      set->list[i] = set->list[--set->count];
+      set->list[i] = set->list[--new_count];
    }
 
-   set->list[set->count++] = (struct drm_asahi_attachment){
+   set->list[first_hit] = (struct drm_asahi_attachment){
       .pointer = start,
       .size = end - start,
    };
+   set->count = new_count;
    return true;
 }
 
@@ -413,8 +441,20 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
        (count && !attachments))
       return false;
 
-   struct hk_drm_attachment_set trial = {0};
-   hk_drm_attachment_set_copy(&trial, set);
+   if (!count) {
+      for (uint32_t i = 0; i < set->count; ++i) {
+         if (!hk_drm_attachment_span_valid(set->list[i].pointer,
+                                           set->list[i].size))
+            return false;
+      }
+      return set->count <= limit;
+   }
+
+   struct hk_drm_attachment_set trial;
+   trial.count = set->count;
+   trial.complete = set->complete;
+   if (trial.count)
+      memcpy(trial.list, set->list, (size_t)trial.count * sizeof(trial.list[0]));
    for (uint32_t i = 0; i < trial.count; ++i) {
       if (!hk_drm_attachment_span_valid(trial.list[i].pointer,
                                         trial.list[i].size))

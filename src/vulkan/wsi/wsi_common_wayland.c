@@ -28,11 +28,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <string.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/types.h>
+#ifdef HAVE_LIBDRM
+#include <xf86drm.h>
+#endif
 
 #include "drm-uapi/drm_fourcc.h"
 
@@ -43,6 +47,7 @@
 #include "vk_util.h"
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
+#include "wsi_common_wayland.h"
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
@@ -71,12 +76,6 @@
 #endif
 
 struct wsi_wayland;
-
-struct wsi_wl_format {
-   VkFormat vk_format;
-   uint32_t flags;
-   struct u_vector modifiers;
-};
 
 struct dmabuf_feedback_format_table {
    unsigned int size;
@@ -204,6 +203,7 @@ struct wsi_wl_swapchain {
 
    VkExtent2D extent;
    VkFormat vk_format;
+   bool alpha;
    enum wsi_wl_buffer_type buffer_type;
    uint32_t drm_format;
    enum wl_shm_format shm_format;
@@ -266,11 +266,6 @@ wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *devi
           display->wl_syncobj != NULL;
 }
 
-enum wsi_wl_fmt_flag {
-   WSI_WL_FMT_ALPHA = 1 << 0,
-   WSI_WL_FMT_OPAQUE = 1 << 1,
-};
-
 static struct wsi_wl_format *
 find_format(struct u_vector *formats, VkFormat format)
 {
@@ -289,8 +284,7 @@ find_format(struct u_vector *formats, VkFormat format)
 static bool
 wsi_wl_format_is_surface_format(const struct wsi_wl_format *format)
 {
-   return (format->flags & WSI_WL_FMT_ALPHA) &&
-          (format->flags & WSI_WL_FMT_OPAQUE);
+   return format->alpha_modifiers.data && format->opaque_modifiers.data;
 }
 
 static bool
@@ -430,16 +424,11 @@ next_phase_locked_time(uint64_t base, uint64_t period, uint64_t from)
 static struct wsi_wl_format *
 wsi_wl_display_add_vk_format(struct wsi_wl_display *display,
                              struct u_vector *formats,
-                             VkFormat format, uint32_t flags)
+                             VkFormat format)
 {
-   assert(flags & (WSI_WL_FMT_ALPHA | WSI_WL_FMT_OPAQUE));
-
-   /* Don't add a format that's already in the list */
    struct wsi_wl_format *f = find_format(formats, format);
-   if (f) {
-      f->flags |= flags;
+   if (f)
       return f;
-   }
 
    /* Don't add formats that aren't renderable. */
    VkFormatProperties props;
@@ -449,38 +438,41 @@ wsi_wl_display_add_vk_format(struct wsi_wl_display *display,
    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
       return NULL;
 
-   struct u_vector modifiers;
-   if (!u_vector_init_pow2(&modifiers, 4, sizeof(uint64_t)))
-      return NULL;
-
    f = u_vector_add(formats);
-   if (!f) {
-      u_vector_finish(&modifiers);
-      return NULL;
-   }
-
-   f->vk_format = format;
-   f->flags = flags;
-   f->modifiers = modifiers;
+   if (f)
+      *f = (struct wsi_wl_format) { .vk_format = format };
 
    return f;
 }
 
 static void
-wsi_wl_format_add_modifier(struct wsi_wl_format *format, uint64_t modifier)
+add_modifier(struct u_vector *modifiers, uint64_t modifier)
 {
-   uint64_t *mod;
+   if (!modifiers->data && !u_vector_init_pow2(modifiers, 4, sizeof(uint64_t)))
+      return;
 
    if (modifier == DRM_FORMAT_MOD_INVALID)
       return;
 
-   u_vector_foreach(mod, &format->modifiers)
+   uint64_t *mod;
+   u_vector_foreach(mod, modifiers)
       if (*mod == modifier)
          return;
 
-   mod = u_vector_add(&format->modifiers);
+   mod = u_vector_add(modifiers);
    if (mod)
       *mod = modifier;
+}
+
+void
+wsi_wl_format_add_modifier(struct wsi_wl_format *format, uint32_t flags,
+                           uint64_t modifier)
+{
+   /* Formats without an alpha channel use the same fourcc for both modes. */
+   if (flags & WSI_WL_FMT_OPAQUE)
+      add_modifier(&format->opaque_modifiers, modifier);
+   if (flags & WSI_WL_FMT_ALPHA)
+      add_modifier(&format->alpha_modifiers, modifier);
 }
 
 static void
@@ -491,9 +483,9 @@ wsi_wl_display_add_vk_format_modifier(struct wsi_wl_display *display,
 {
    struct wsi_wl_format *format;
 
-   format = wsi_wl_display_add_vk_format(display, formats, vk_format, flags);
+   format = wsi_wl_display_add_vk_format(display, formats, vk_format);
    if (format)
-      wsi_wl_format_add_modifier(format, modifier);
+      wsi_wl_format_add_modifier(format, flags, modifier);
 }
 
 static void
@@ -771,9 +763,9 @@ wsi_wl_display_add_wl_shm_format(struct wsi_wl_display *display,
                                           DRM_FORMAT_MOD_INVALID);
 }
 
-static uint32_t
-wl_drm_format_for_vk_format(struct wsi_device *wsi_device,
-                            VkFormat vk_format, bool alpha)
+uint32_t
+wsi_wl_drm_format_for_vk_format(struct wsi_device *wsi_device,
+                                VkFormat vk_format, bool alpha)
 {
    switch (vk_format) {
    case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
@@ -828,7 +820,7 @@ wl_shm_format_for_vk_format(struct wsi_device *wsi_device,
                             VkFormat vk_format, bool alpha)
 {
    uint32_t drm_format =
-      wl_drm_format_for_vk_format(wsi_device, vk_format, alpha);
+      wsi_wl_drm_format_for_vk_format(wsi_device, vk_format, alpha);
 
    if (drm_format == DRM_FORMAT_INVALID) {
       return 0;
@@ -896,7 +888,7 @@ dmabuf_feedback_tranche_fini(struct dmabuf_feedback_tranche *tranche)
    struct wsi_wl_format *format;
 
    u_vector_foreach(format, &tranche->formats)
-      u_vector_finish(&format->modifiers);
+      wsi_wl_format_finish(format);
 
    u_vector_finish(&tranche->formats);
 }
@@ -1653,7 +1645,7 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
 {
    struct wsi_wl_format *f;
    u_vector_foreach(f, &display->formats)
-      u_vector_finish(&f->modifiers);
+      wsi_wl_format_finish(f);
    u_vector_finish(&display->formats);
    u_vector_finish(&display->colorspaces);
    u_vector_finish(&display->color_primaries);
@@ -1683,6 +1675,55 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
       wl_proxy_wrapper_destroy(display->wl_display_wrapper);
    if (display->queue)
       wl_event_queue_destroy(display->queue);
+}
+
+static bool
+wsi_wl_dev_matches_drm_info(const struct wsi_device *wsi, dev_t dev)
+{
+   return (wsi->drm_info.hasRender &&
+           major(dev) == wsi->drm_info.renderMajor &&
+           minor(dev) == wsi->drm_info.renderMinor) ||
+          (wsi->drm_info.hasPrimary &&
+           major(dev) == wsi->drm_info.primaryMajor &&
+           minor(dev) == wsi->drm_info.primaryMinor);
+}
+
+static bool
+wsi_wl_dev_can_present(const struct wsi_device *wsi, dev_t dev)
+{
+   if (wsi_wl_dev_matches_drm_info(wsi, dev))
+      return true;
+
+   if (wsi->can_present_on_device_id)
+      return wsi->can_present_on_device_id(wsi->pdevice, (uint64_t)dev);
+
+#ifdef HAVE_LIBDRM
+   if (!wsi->can_present_on_device)
+      return false;
+
+   drmDevicePtr drm_dev = NULL;
+   if (drmGetDeviceFromDevId(dev, 0, &drm_dev) != 0)
+      return false;
+
+   bool match = false;
+   static const int node_types[] = { DRM_NODE_RENDER, DRM_NODE_PRIMARY };
+   for (unsigned i = 0; i < ARRAY_SIZE(node_types); i++) {
+      int nt = node_types[i];
+      if (!(drm_dev->available_nodes & (1 << nt)) || !drm_dev->nodes[nt])
+         continue;
+      int fd = open(drm_dev->nodes[nt], O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      match = wsi->can_present_on_device(wsi->pdevice, fd);
+      close(fd);
+      break;
+   }
+
+   drmFreeDevice(&drm_dev);
+   return match;
+#else
+   return false;
+#endif
 }
 
 static VkResult
@@ -1765,37 +1806,44 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
             {
                /*
                   For dmabuf v6 we don't get a main device, so we use the first one the compositor can sample from
-                  as default and then try to figure out, if we can use our gpu directly.
+                  as default and then try to figure out if we can use our gpu directly. Prefer an exact drm_info
+                  match first, falling back to a driver-compatible presentation device (e.g. split display/render
+                  platform SoCs) so we don't fall back to linear PRIME blits unnecessarily.
                */
+               dev_t compatible_dev = 0;
+               bool found_exact = false;
+               bool found_compatible = false;
                util_dynarray_foreach(&display->dmabuf_feedback.tranches,
                                      struct dmabuf_feedback_tranche, tranche) {
-                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) != 0
-                      && !display->display_device_dev) {
-                     display->same_gpu = false; // if this actually is the same_gpu, we'll figure out in the next loop
+                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) == 0)
+                     continue;
+
+                  if (!display->display_device_dev) {
+                     display->same_gpu = false; // if this actually is the same_gpu, we'll figure out below
                      display->display_device_dev = tranche->target_device;
                   }
 
-                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) != 0 &&
-                     ((wsi_wl->wsi->drm_info.hasRender &&
-                     major(tranche->target_device) == wsi_wl->wsi->drm_info.renderMajor &&
-                     minor(tranche->target_device) == wsi_wl->wsi->drm_info.renderMinor) ||
-                     (wsi_wl->wsi->drm_info.hasPrimary &&
-                     major(tranche->target_device) == wsi_wl->wsi->drm_info.primaryMajor &&
-                     minor(tranche->target_device) == wsi_wl->wsi->drm_info.primaryMinor)))
-                  {
+                  if (wsi_wl_dev_matches_drm_info(wsi_wl->wsi, tranche->target_device)) {
                      display->display_device_dev = tranche->target_device;
                      display->same_gpu = true;
+                     found_exact = true;
                      break;
                   }
+
+                  if (!found_compatible &&
+                      wsi_wl_dev_can_present(wsi_wl->wsi, tranche->target_device)) {
+                     compatible_dev = tranche->target_device;
+                     found_compatible = true;
+                  }
+               }
+               if (!found_exact && found_compatible) {
+                  display->display_device_dev = compatible_dev;
+                  display->same_gpu = true;
                }
             } else {
                display->same_gpu =
-                  (wsi_wl->wsi->drm_info.hasRender &&
-                  major(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.renderMajor &&
-                  minor(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.renderMinor) ||
-                  (wsi_wl->wsi->drm_info.hasPrimary &&
-                  major(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.primaryMajor &&
-                  minor(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.primaryMinor);
+                  wsi_wl_dev_can_present(wsi_wl->wsi,
+                                         display->dmabuf_feedback.main_device);
                display->display_device_dev = display->dmabuf_feedback.main_device;
             }
          }
@@ -1983,21 +2031,8 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *icd_surface,
  * refresh, and hands superseded images back only when it composites. With
  * WSI_WL_BUMPED_NUM_IMAGES the application gets two images per refresh,
  * which caps it at twice the display rate (240 fps at 120 Hz). Creating more
- * images than requested is allowed; MESA_VK_WSI_WL_UNCAPPED_IMAGES overrides
- * the count (4..16). */
+ * images than requested is allowed. */
 #define WSI_WL_UNCAPPED_NUM_IMAGES 6
-
-static uint32_t
-wsi_wl_uncapped_num_images(void)
-{
-   static int count = -1;
-   if (count < 0) {
-      const char *e = getenv("MESA_VK_WSI_WL_UNCAPPED_IMAGES");
-      int v = e ? atoi(e) : 0;
-      count = (v >= WSI_WL_BUMPED_NUM_IMAGES && v <= 16) ? v : WSI_WL_UNCAPPED_NUM_IMAGES;
-   }
-   return count;
-}
 
 static uint32_t
 wsi_wl_surface_get_min_image_count(struct wsi_wl_display *display,
@@ -2483,30 +2518,160 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
    vk_free2(&instance->alloc, pAllocator, wsi_wl_surface);
 }
 
-static struct wsi_wl_format *
-pick_format_from_surface_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface,
-                                         VkFormat vk_format)
+static struct u_vector *
+find_modifiers(struct u_vector *formats, VkFormat vk_format, bool alpha)
 {
-   struct wsi_wl_format *f = NULL;
+   struct wsi_wl_format *f = find_format(formats, vk_format);
+   return f ? wsi_wl_format_modifiers(f, alpha) : NULL;
+}
 
-   /* If the main_device was not advertised, we don't have valid feedback */
-   if (wsi_wl_surface->dmabuf_feedback.main_device == 0)
-      return NULL;
+static bool
+dmabuf_feedback_is_valid(const struct dmabuf_feedback *feedback)
+{
+   /* main_device was deprecated in linux-dmabuf v6; tranches define validity. */
+   return feedback &&
+          util_dynarray_num_elements(&feedback->tranches,
+                                     struct dmabuf_feedback_tranche) > 0;
+}
 
-   util_dynarray_foreach(&wsi_wl_surface->dmabuf_feedback.tranches,
+static bool
+dmabuf_feedback_dev_matches_display(const struct wsi_wl_display *display,
+                                    dev_t target_device)
+{
+   if (target_device == display->display_device_dev)
+      return true;
+
+   if (display->same_gpu &&
+       wsi_wl_dev_matches_drm_info(display->wsi_wl->wsi, target_device))
+      return true;
+
+#ifdef HAVE_LIBDRM
+   drmDevicePtr display_dev = NULL, target_dev = NULL;
+   bool match = false;
+   if (drmGetDeviceFromDevId(display->display_device_dev, 0, &display_dev) == 0 &&
+       drmGetDeviceFromDevId(target_device, 0, &target_dev) == 0) {
+      match = drmDevicesEqual(display_dev, target_dev);
+   }
+   drmFreeDevice(&display_dev);
+   drmFreeDevice(&target_dev);
+   return match;
+#else
+   return false;
+#endif
+}
+
+static bool
+dmabuf_feedback_sampling_has_modifier(const struct wsi_wl_display *display,
+                                      const struct dmabuf_feedback *feedback,
+                                      VkFormat vk_format, bool alpha,
+                                      uint64_t modifier)
+{
+   util_dynarray_foreach(&feedback->tranches,
                          struct dmabuf_feedback_tranche, tranche) {
-      f = find_format(&tranche->formats, vk_format);
-      if (f)
-         break;
+      if (!(tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) ||
+          !dmabuf_feedback_dev_matches_display(display, tranche->target_device))
+         continue;
+
+      struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+      if (!mods)
+         continue;
+
+      uint64_t *m;
+      u_vector_foreach(m, mods) {
+         if (*m == modifier)
+            return true;
+      }
    }
 
-   return f;
+   return false;
+}
+
+static void
+dmabuf_feedback_filter_mod_vec(struct u_vector *mods,
+                               const struct wsi_wl_display *display,
+                               const struct dmabuf_feedback *feedback,
+                               VkFormat vk_format, bool alpha)
+{
+   if (!mods->data)
+      return;
+
+   struct u_vector filtered;
+   if (!u_vector_init_pow2(&filtered, 4, sizeof(uint64_t)))
+      return;
+
+   uint64_t *m;
+   u_vector_foreach(m, mods) {
+      if (!dmabuf_feedback_sampling_has_modifier(display, feedback,
+                                                 vk_format, alpha, *m))
+         continue;
+      uint64_t *dst = u_vector_add(&filtered);
+      if (dst)
+         *dst = *m;
+   }
+
+   u_vector_finish(mods);
+   if (u_vector_length(&filtered) == 0) {
+      u_vector_finish(&filtered);
+      memset(mods, 0, sizeof(*mods));
+   } else {
+      *mods = filtered;
+   }
+}
+
+static void
+dmabuf_feedback_filter_v6(const struct wsi_wl_display *display,
+                          struct dmabuf_feedback *feedback)
+{
+   if (wl_proxy_get_version((struct wl_proxy *)display->wl_dmabuf) <
+          ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION ||
+       display->display_device_dev == 0)
+      return;
+
+   util_dynarray_foreach(&feedback->tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      if (dmabuf_feedback_dev_matches_display(display, tranche->target_device))
+         continue;
+
+      if (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) {
+         /* On v6, scanout tranches targeting a different device (for example
+          * a split KMS/display device) are only usable with modifiers that our
+          * selected sampling device can also sample from. */
+         struct wsi_wl_format *f;
+         u_vector_foreach(f, &tranche->formats) {
+            dmabuf_feedback_filter_mod_vec(&f->alpha_modifiers, display,
+                                           feedback, f->vk_format, true);
+            dmabuf_feedback_filter_mod_vec(&f->opaque_modifiers, display,
+                                           feedback, f->vk_format, false);
+         }
+      } else {
+         /* Drop non-scanout tranches targeting another device. */
+         dmabuf_feedback_tranche_fini(tranche);
+         dmabuf_feedback_tranche_init(tranche);
+      }
+   }
+}
+
+static struct u_vector *
+pick_modifiers_from_surface_dmabuf_feedback(struct wsi_wl_surface *surface,
+                                            VkFormat vk_format, bool alpha)
+{
+   if (!dmabuf_feedback_is_valid(&surface->dmabuf_feedback))
+      return NULL;
+
+   util_dynarray_foreach(&surface->dmabuf_feedback.tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+      if (mods && u_vector_length(mods) > 0)
+         return mods;
+   }
+
+   return NULL;
 }
 
 static uint32_t
 wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
                                 struct u_vector *display_formats,
-                                VkFormat vk_format,
+                                VkFormat vk_format, bool alpha,
                                 uint32_t *num_drm_modifiers_list,
                                 const uint64_t **drm_modifiers_list,
                                 bool *linear_scanout_fallback_out)
@@ -2514,25 +2679,25 @@ wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
    uint32_t num_lists = 0;
    bool linear_scanout_fallback = false;
 
-   if (feedback && feedback->main_device != 0) {
+   if (dmabuf_feedback_is_valid(feedback)) {
       util_dynarray_foreach(&feedback->tranches,
                             struct dmabuf_feedback_tranche, tranche) {
-         struct wsi_wl_format *f = find_format(&tranche->formats, vk_format);
-         if (f && u_vector_length(&f->modifiers) > 0) {
+         struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+         if (mods && u_vector_length(mods) > 0) {
             if (num_lists == 0 &&
                 (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT))
                linear_scanout_fallback = true;
-            num_drm_modifiers_list[num_lists] = u_vector_length(&f->modifiers);
-            drm_modifiers_list[num_lists] = u_vector_tail(&f->modifiers);
+            num_drm_modifiers_list[num_lists] = u_vector_length(mods);
+            drm_modifiers_list[num_lists] = u_vector_tail(mods);
             num_lists++;
          }
       }
    }
 
-   struct wsi_wl_format *display_f = find_format(display_formats, vk_format);
-   if (display_f && u_vector_length(&display_f->modifiers) > 0) {
-      num_drm_modifiers_list[num_lists] = u_vector_length(&display_f->modifiers);
-      drm_modifiers_list[num_lists] = u_vector_tail(&display_f->modifiers);
+   struct u_vector *mods = find_modifiers(display_formats, vk_format, alpha);
+   if (mods && u_vector_length(mods) > 0) {
+      num_drm_modifiers_list[num_lists] = u_vector_length(mods);
+      drm_modifiers_list[num_lists] = u_vector_tail(mods);
       num_lists++;
    }
 
@@ -2669,6 +2834,9 @@ surface_dmabuf_feedback_done(void *data,
    wsi_wl_surface->dmabuf_feedback = wsi_wl_surface->pending_dmabuf_feedback;
    dmabuf_feedback_init(&wsi_wl_surface->pending_dmabuf_feedback);
 
+   dmabuf_feedback_filter_v6(wsi_wl_surface->display,
+                             &wsi_wl_surface->dmabuf_feedback);
+
    if (!chain)
       return;
 
@@ -2688,7 +2856,7 @@ surface_dmabuf_feedback_done(void *data,
       uint32_t *num_drm_modifiers_list = stack_num_mods;
       const uint64_t **drm_modifiers_list = stack_mods;
       uint32_t max_lists = 1;
-      if (wsi_wl_surface->dmabuf_feedback.main_device != 0) {
+      if (dmabuf_feedback_is_valid(&wsi_wl_surface->dmabuf_feedback)) {
          max_lists += util_dynarray_num_elements(&wsi_wl_surface->dmabuf_feedback.tranches,
                                                  struct dmabuf_feedback_tranche);
       }
@@ -2706,7 +2874,7 @@ surface_dmabuf_feedback_done(void *data,
       uint32_t num_lists =
          wsi_wl_collect_dmabuf_modifiers(&wsi_wl_surface->dmabuf_feedback,
                                          &wsi_wl_surface->display->formats,
-                                         chain->vk_format,
+                                         chain->vk_format, chain->alpha,
                                          num_drm_modifiers_list,
                                          drm_modifiers_list,
                                          &linear_scanout_fallback);
@@ -2734,12 +2902,13 @@ surface_dmabuf_feedback_done(void *data,
          free(drm_modifiers_list);
       }
    } else {
-      struct wsi_wl_format *f =
-         pick_format_from_surface_dmabuf_feedback(wsi_wl_surface, chain->vk_format);
-      if (f && !sets_of_modifiers_are_the_same(u_vector_length(&f->modifiers),
-                                               u_vector_tail(&f->modifiers),
-                                               chain->num_drm_modifiers,
-                                               chain->drm_modifiers))
+      struct u_vector *mods =
+         pick_modifiers_from_surface_dmabuf_feedback(wsi_wl_surface,
+                                                     chain->vk_format, chain->alpha);
+      if (mods && !sets_of_modifiers_are_the_same(u_vector_length(mods),
+                                                  u_vector_tail(mods),
+                                                  chain->num_drm_modifiers,
+                                                  chain->drm_modifiers))
          wsi_wl_surface->chain->suboptimal = true;
    }
 }
@@ -3823,14 +3992,23 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
 
-   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
-      wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,
-                                        wsi_wl_surface->display->queue);
-   }
-
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
-   return VK_SUCCESS;
+   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
+      /* Read and dispatch display->queue without blocking. Under explicit
+       * sync, acquire_next_image waits on the DRM syncobj instead of Wayland
+       * events, and dispatch_pending alone never reads from the socket, so
+       * compositor surface_dmabuf_feedback updates (such as fullscreen
+       * scanout tranches) can sit unread when no other thread pumps wl_display.
+       */
+      struct timespec timeout = {0, 0};
+      if (wl_display_dispatch_queue_timeout(wsi_wl_surface->display->wl_display,
+                                            wsi_wl_surface->display->queue,
+                                            &timeout) == -1)
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
+   return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 
 static void
@@ -3978,10 +4156,17 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
    return VK_SUCCESS;
 
 fail_image:
+   /* Clear what is destroyed here. The caller frees the swapchain's images next,
+    * and must find no timeline or buffer in this one.
+    */
    for (uint32_t i = 0; i < WSI_ES_COUNT; i++) {
-      if (image->wl_syncobj_timeline[i])
+      if (image->wl_syncobj_timeline[i]) {
          wp_linux_drm_syncobj_timeline_v1_destroy(image->wl_syncobj_timeline[i]);
+         image->wl_syncobj_timeline[i] = NULL;
+      }
    }
+   if (image->wayland_buffer.buffer)
+      loader_wayland_buffer_destroy(&image->wayland_buffer);
    wsi_destroy_image(&chain->base, &image->base);
 
    return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4110,7 +4295,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    /* We need to allocate the chain handle early, since display initialization code relies on it.
     * We do not know the actual image count until we have initialized the display handle,
     * so allocate conservatively in case we need to bump the image count. */
-   size_t size = sizeof(*chain) + MAX3(WSI_WL_BUMPED_NUM_IMAGES, 16u, pCreateInfo->minImageCount) * sizeof(chain->images[0]);
+   size_t size = sizeof(*chain) + MAX3(WSI_WL_BUMPED_NUM_IMAGES, WSI_WL_UNCAPPED_NUM_IMAGES, pCreateInfo->minImageCount) * sizeof(chain->images[0]);
    chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (chain == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4192,17 +4377,20 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    }
 
    /* Uncapped presentation: enough images that the compositor's two never
-    * hold the application to twice the display rate. */
+    * hold the application to twice the display rate. Apply this even when
+    * VK_KHR_swapchain_maintenance1 supplies a present-mode group so DXVK and
+    * vkd3d-proton uncapped swapchains aren't capped to 2x display refresh. */
    {
       const VkPresentModeKHR mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
-      if (!uses_present_mode_group &&
-          (mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_MAILBOX_KHR))
-         num_images = MAX2(num_images, wsi_wl_uncapped_num_images());
+      if (mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_MAILBOX_KHR)
+         num_images = MAX2(num_images, WSI_WL_UNCAPPED_NUM_IMAGES);
    }
 
    VkPresentModeKHR present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
 
    chain->color.colorspace = pCreateInfo->imageColorSpace;
+   chain->vk_format = pCreateInfo->imageFormat;
+   chain->alpha = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
 
    enum wsi_wl_buffer_type buffer_type;
    struct wsi_base_image_params *image_params = NULL;
@@ -4213,6 +4401,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    uint32_t *num_drm_modifiers_list = NULL;
    const uint64_t **drm_modifiers_list = NULL;
    if (wsi_device->sw) {
+      chain->shm_format = wl_shm_format_for_vk_format(wsi_device,
+                                                      chain->vk_format, chain->alpha);
       cpu_image_params = (struct wsi_cpu_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_CPU,
       };
@@ -4225,6 +4415,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       }
       image_params = &cpu_image_params.base;
    } else {
+      chain->drm_format = wsi_wl_drm_format_for_vk_format(wsi_device,
+                                                          chain->vk_format, chain->alpha);
       drm_image_params = (struct wsi_drm_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_DRM,
          .same_gpu = wsi_wl_surface->display->same_gpu,
@@ -4241,7 +4433,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          uint32_t max_lists = 1;
          const struct dmabuf_feedback *feedback =
             wsi_wl_surface->wl_dmabuf_feedback ? &wsi_wl_surface->dmabuf_feedback : NULL;
-         if (feedback && feedback->main_device != 0) {
+         if (dmabuf_feedback_is_valid(feedback)) {
             max_lists += util_dynarray_num_elements(&feedback->tranches,
                                                     struct dmabuf_feedback_tranche);
          }
@@ -4263,7 +4455,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          uint32_t num_lists =
             wsi_wl_collect_dmabuf_modifiers(feedback,
                                             &chain->wsi_wl_surface->display->formats,
-                                            pCreateInfo->imageFormat,
+                                            chain->vk_format, chain->alpha,
                                             num_drm_modifiers_list,
                                             drm_modifiers_list,
                                             &linear_scanout_fallback);
@@ -4294,9 +4486,6 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       drm_modifiers = chain->base.image_info.drm_mod_list.pDrmFormatModifiers;
    }
 
-   bool alpha = pCreateInfo->compositeAlpha ==
-                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-
    chain->base.destroy = wsi_wl_swapchain_destroy;
    chain->base.get_wsi_image = wsi_wl_swapchain_get_wsi_image;
    chain->base.acquire_next_image = chain->base.image_info.explicit_sync
@@ -4322,15 +4511,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.image_count = num_images;
    chain->base.set_hdr_metadata = wsi_wl_swapchain_set_hdr_metadata;
    chain->extent = pCreateInfo->imageExtent;
-   chain->vk_format = pCreateInfo->imageFormat;
    chain->buffer_type = buffer_type;
-   if (buffer_type == WSI_WL_BUFFER_NATIVE) {
-      chain->drm_format = wl_drm_format_for_vk_format(wsi_device,
-                                                      chain->vk_format, alpha);
-   } else {
-      chain->shm_format = wl_shm_format_for_vk_format(wsi_device,
-                                                      chain->vk_format, alpha);
-   }
    chain->num_drm_modifiers = num_drm_modifiers;
    if (num_drm_modifiers) {
       uint64_t *drm_modifiers_copy =

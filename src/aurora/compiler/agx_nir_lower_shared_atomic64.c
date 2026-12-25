@@ -89,11 +89,12 @@ is_shared_atomic64(const nir_intrinsic_instr *intr)
              is_int_atomic_op(nir_intrinsic_atomic_op(intr));
    case nir_intrinsic_load_shared:
    case nir_intrinsic_load_task_payload:
-      return intr->def.bit_size == 64 &&
+      return intr->def.bit_size == 64 && intr->def.num_components == 1 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    case nir_intrinsic_store_shared:
    case nir_intrinsic_store_task_payload:
       return nir_src_bit_size(intr->src[0]) == 64 &&
+             nir_src_num_components(intr->src[0]) == 1 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    default:
       return false;
@@ -135,16 +136,21 @@ choose_lock_count(const nir_shader *shader, uint32_t lock_base)
 }
 
 /* Orders the protected accesses, task payload ones included, against the
- * lock. */
+ * lock. When locks live in device overflow memory shared across workgroups,
+ * the lock acquire and release fences must also use device scope and cover
+ * global memory. */
 static void
 emit_shared_fence(nir_builder *b, nir_memory_semantics semantics,
-                  bool payload)
+                  bool payload, bool device_lock)
 {
+   nir_variable_mode modes =
+      nir_var_mem_shared | (payload ? nir_var_mem_task_payload : 0);
+   if (device_lock)
+      modes |= nir_var_mem_global;
    nir_barrier(b, .execution_scope = SCOPE_NONE,
-               .memory_scope = SCOPE_WORKGROUP,
+               .memory_scope = device_lock ? SCOPE_DEVICE : SCOPE_WORKGROUP,
                .memory_semantics = semantics,
-               .memory_modes = nir_var_mem_shared |
-                               (payload ? nir_var_mem_task_payload : 0));
+               .memory_modes = modes);
 }
 
 /* One 32-bit word of the protected 64-bit value. */
@@ -271,6 +277,57 @@ build_overflow_lock_va(nir_builder *b, nir_def *addr,
    return nir_iadd(b, table_va, nir_u2u64(b, nir_ishl_imm(b, slot, 2)));
 }
 
+static bool
+atomic64_result_unused(const nir_def *def, unsigned depth)
+{
+   if (list_is_empty(&def->uses))
+      return true;
+   if (depth >= 4)
+      return false;
+
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      const nir_instr *parent = nir_src_use_instr(src);
+      const nir_def *parent_def = NULL;
+      if (parent->type == nir_instr_type_phi) {
+         parent_def = &nir_instr_as_phi(parent)->def;
+      } else if (parent->type == nir_instr_type_alu) {
+         parent_def = &nir_instr_as_alu(parent)->def;
+      } else {
+         return false;
+      }
+      if (!atomic64_result_unused(parent_def, depth + 1))
+         return false;
+   }
+   return true;
+}
+
+static bool
+is_minmax_atomic_op(nir_atomic_op op)
+{
+   return op == nir_atomic_op_umax || op == nir_atomic_op_umin ||
+          op == nir_atomic_op_imax || op == nir_atomic_op_imin;
+}
+
+static nir_def *
+minmax_high_word_loses(nir_builder *b, nir_atomic_op op, nir_def *rhs_hi,
+                       nir_def *cur_hi)
+{
+   switch (op) {
+   case nir_atomic_op_umax:
+      return nir_ult(b, rhs_hi, cur_hi);
+   case nir_atomic_op_umin:
+      return nir_ult(b, cur_hi, rhs_hi);
+   case nir_atomic_op_imax:
+      return nir_ilt(b, rhs_hi, cur_hi);
+   case nir_atomic_op_imin:
+      return nir_ilt(b, cur_hi, rhs_hi);
+   default:
+      UNREACHABLE("unexpected minmax atomic op");
+   }
+}
+
 static void
 lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
                            uint32_t lock_base, uint32_t num_locks,
@@ -286,6 +343,13 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
                      intr->intrinsic == nir_intrinsic_task_payload_atomic_swap;
    const bool rmw = intr->intrinsic == nir_intrinsic_shared_atomic ||
                     intr->intrinsic == nir_intrinsic_task_payload_atomic;
+   const nir_atomic_op rmw_op =
+      rmw ? nir_intrinsic_atomic_op(intr) : nir_atomic_op_iadd;
+   const bool result_unused = !store && atomic64_result_unused(&intr->def, 0);
+   const bool xchg_unused =
+      rmw && rmw_op == nir_atomic_op_xchg && result_unused;
+   const bool minmax = rmw && is_minmax_atomic_op(rmw_op);
+   const bool minmax_unused = minmax && result_unused;
 
    nir_def *addr = nir_get_io_offset_src(intr)->ssa;
    if (addr->bit_size != 32)
@@ -293,6 +357,21 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
    const unsigned base = nir_intrinsic_base(intr);
    if (base != 0)
       addr = nir_iadd_imm(b, addr, base);
+
+   nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
+
+   /* Lock-free 32-bit high-word early-out for unused-result 64-bit min/max:
+    * if the coherent high word already strictly beats rhs_hi, the full 64-bit
+    * comparison is guaranteed to be a no-op regardless of the low word, so
+    * skip the lock lookup, spinlock, and fences completely. */
+   nir_if *fast_if = NULL;
+   if (minmax_unused) {
+      nir_def *rhs_hi = nir_unpack_64_2x32_split_y(b, intr->src[1].ssa);
+      nir_def *cur_hi = load_word(b, payload, addr_hi);
+      nir_def *need_lock =
+         nir_inot(b, minmax_high_word_loses(b, rmw_op, rhs_hi, cur_hi));
+      fast_if = nir_push_if(b, need_lock);
+   }
 
    nir_def *lock_addr;
    if (use_overflow_locks) {
@@ -324,12 +403,14 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
       {
          emit_shared_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE,
-                           payload);
-
-         nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
+                           payload, use_overflow_locks);
 
          if (store) {
             store_value(b, payload, intr->src[0].ssa, addr, addr_hi);
+         } else if (xchg_unused) {
+            /* Unused-result 64-bit xchg only needs the locked 64-bit store;
+             * skip the dead 2x32 loads and intra-critical-section WAR fence. */
+            store_value(b, payload, intr->src[1].ssa, addr, addr_hi);
          } else {
             nir_def *lo = load_word(b, payload, addr);
             nir_def *hi = load_word(b, payload, addr_hi);
@@ -344,23 +425,31 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
                }
                nir_pop_if(b, match);
             } else if (rmw) {
-               const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                nir_def *rhs = intr->src[1].ssa;
                nir_def *next;
-               if (aop == nir_atomic_op_xchg) {
+               if (rmw_op == nir_atomic_op_xchg) {
                   emit_shared_fence(
-                     b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE, payload);
+                     b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE, payload,
+                     false);
                   next = rhs;
                } else {
-                  next = nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
-                                        rhs);
+                  next = nir_build_alu2(b, nir_atomic_op_to_alu(rmw_op),
+                                        old_val, rhs);
                }
-               store_value(b, payload, next, addr, addr_hi);
+               if (minmax) {
+                  nir_if *changed = nir_push_if(b, nir_ine(b, next, old_val));
+                  {
+                     store_value(b, payload, next, addr, addr_hi);
+                  }
+                  nir_pop_if(b, changed);
+               } else {
+                  store_value(b, payload, next, addr, addr_hi);
+               }
             }
          }
 
          emit_shared_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE,
-                           payload);
+                           payload, use_overflow_locks);
 
          if (use_overflow_locks) {
             nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
@@ -378,8 +467,16 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
    }
    nir_pop_loop(b, loop);
 
+   if (fast_if)
+      nir_pop_if(b, fast_if);
+
    if (store) {
       nir_instr_remove(&intr->instr);
+   } else if (xchg_unused || minmax_unused) {
+      if (list_is_empty(&intr->def.uses))
+         nir_instr_remove(&intr->instr);
+      else
+         nir_def_replace(&intr->def, nir_imm_int64(b, 0));
    } else {
       nir_def_replace(&intr->def, old_val);
    }
@@ -419,7 +516,9 @@ agx_nir_lower_shared_atomic64_ex(nir_shader *shader,
       overflow_root_offset != 0;
    const uint32_t num_locks =
       use_overflow_locks ? 0u : choose_lock_count(shader, lock_base);
-   if (!use_overflow_locks)
+   if (use_overflow_locks)
+      shader->info.writes_memory = true;
+   else
       shader->info.shared_size = lock_base + num_locks * 4u;
 
    util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {

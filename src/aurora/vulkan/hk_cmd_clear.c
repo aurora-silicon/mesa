@@ -8,6 +8,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
+#include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
 #include "layout.h"
@@ -47,7 +48,7 @@ static void
 hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                       enum pipe_format view_format, const uint32_t *clear_value,
                       const VkImageSubresourceRange *range, bool whole_3d,
-                      bool compressed_only)
+                      bool compressed_only, bool layout_hidden)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
@@ -63,10 +64,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
       last_plane = 0;
    }
 
-   const enum agx_barrier barrier =
-      agx_chip_elide_app_dispatch_barrier(hk_cmd_buffer_device(cmd)->dev.chip)
-         ? AGX_BARRIER_OVERLAP
-         : AGX_BARRIER_ALL;
+   /* Planes, mips, and split layers of one clear occupy disjoint byte ranges;
+    * let every backend that supports overlapping precompiled launches elide
+    * intermediate barriers and materialize one flush at the consumer boundary. */
+   const enum agx_barrier barrier = AGX_BARRIER_OVERLAP;
 
    /* The fills below write the layers they are given and nothing else
     * (struct hk_zclear_state). */
@@ -124,6 +125,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
             format = PIPE_FORMAT_R16_UNORM;
          } else if (format == PIPE_FORMAT_Z32_FLOAT) {
             format = PIPE_FORMAT_R32_FLOAT;
+         } else if (format == PIPE_FORMAT_R64_UINT ||
+                    format == PIPE_FORMAT_R64_SINT) {
+            /* Vulkan packs a 64-bit integer clear value across uint32[0..1],
+             * whereas u_format treats R64_{UINT,SINT} as a single 32-bit
+             * channel and drops the upper 32 bits. Reinterpret as R32G32_UINT,
+             * which has the same 8-byte blocksize and solid tile mode. */
+            format = PIPE_FORMAT_R32G32_UINT;
          }
 
          const uint32_t *source = &clear_value[stencil ? 1 : 0];
@@ -167,16 +175,20 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                bytes[i] = bytes[i % blocksize_B];
             }
          }
-         /* The packed depth, which is also the background depth word of a
-          * pass that starts from it. */
+         /* The packed depth or stencil word, which is also the background
+          * word of a pass that starts from it. */
          const bool depth_fill =
             !compressed_only &&
             (format == PIPE_FORMAT_R16_UNORM
                 ? layout->format == PIPE_FORMAT_Z16_UNORM
                 : format == PIPE_FORMAT_R32_FLOAT &&
                      layout->format == PIPE_FORMAT_Z32_FLOAT);
-         const uint32_t depth_word =
-            format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffff) : c[0];
+         const bool stencil_fill =
+            !compressed_only && stencil && layout->format == PIPE_FORMAT_S8_UINT;
+         const uint32_t zs_word =
+            stencil_fill                    ? (c[0] & 0xffu)
+            : format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffffu)
+                                              : c[0];
 
          uint64_t address =
             image->planes[plane].addr +
@@ -254,13 +266,15 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                }
             }
             if (image->g17p_storage_decomp) {
-               hk_g17p_storage_cmd_mark_dirty(cmd, image, level, 1,
-                                              base_array_layer, layer_count);
+               hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
+                                                 base_array_layer, layer_count,
+                                                 layout_hidden);
             }
-            if (depth_fill && level == 0 &&
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
                hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
-                             depth_word);
+                             zs_word);
             }
          } else if (size_uint4 <= UINT32_MAX &&
                     hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
@@ -274,6 +288,12 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                cmd, agx_2d(agx_fill_uint4_threads_x(count_uint4), layer_count),
                barrier, address, layer_stride_uint4, count_uint4, c[0], c[1],
                c[2], c[3]);
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
+                !vk_command_buffer_has_error(&cmd->vk)) {
+               hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
+                             zs_word);
+            }
          } else {
             for (uint32_t layer = 0; layer < layer_count; ++layer) {
                uint64_t chunk_addr =
@@ -289,6 +309,12 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   remaining -= chunk;
                }
             }
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
+                !vk_command_buffer_has_error(&cmd->vk)) {
+               hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
+                             zs_word);
+            }
          }
       }
    }
@@ -297,12 +323,22 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
 }
 
 void
+hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                  enum pipe_format view_format, const uint32_t *clear_value,
+                  const VkImageSubresourceRange *range, bool whole_3d,
+                  bool layout_hidden)
+{
+   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
+                         false, layout_hidden);
+}
+
+void
 hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                enum pipe_format view_format, const uint32_t *clear_value,
                const VkImageSubresourceRange *range, bool whole_3d)
 {
-   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
-                         false);
+   hk_clear_image_ex(cmd, image, view_format, clear_value, range, whole_3d,
+                     false);
 }
 
 void
@@ -310,38 +346,314 @@ hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                               const VkImageSubresourceRange *range)
 {
    const uint32_t zero[4] = {0};
-   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true);
+   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true,
+                         false);
+}
+
+/* Clear one level of an image with a render of its own for every layer: the
+ * clear is its load op, and it draws nothing. */
+void
+hk_clear_image_with_render(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                           const VkClearValue *value,
+                           const VkImageSubresourceRange *range)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_meta_save save;
+
+   assert(vk_image_subresource_level_count(&image->vk, range) == 1);
+   perf_debug(cmd, "Image clear (render)");
+
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   if (range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      vk_meta_clear_color_image(&cmd->vk, &dev->meta, &image->vk,
+                                VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                image->vk.format, &value->color, 1, range);
+   } else {
+      vk_meta_clear_depth_stencil_image(&cmd->vk, &dev->meta, &image->vk,
+                                        VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+                                        &value->depthStencil, 1, range);
+   }
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+}
+
+/* Clear a batch of disjoint same-extent whole-subresource deferred clears
+ * (up to HK_MAX_RTS colour targets plus an optional depth/stencil image) in a
+ * single empty render pass so M5/M6 compressed clear metadata is written via
+ * native EOT/ZLS without paying one VDM kick per attachment. */
+struct hk_cs *
+hk_clear_deferred_batch_with_render(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_deferred_clear *const *color_entries, unsigned color_count,
+   const struct hk_deferred_clear *depth_entry,
+   const struct hk_deferred_clear *stencil_entry, uint32_t width,
+   uint32_t height, bool from_gfx)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   if (!disp->CreateImageView || !disp->CmdBeginRendering ||
+       !disp->CmdEndRendering)
+      return NULL;
+
+   assert(color_count <= HK_MAX_RTS);
+   assert(color_count > 0 || depth_entry || stencil_entry);
+
+   VkRenderingAttachmentInfo color_atts[HK_MAX_RTS];
+   for (unsigned i = 0; i < color_count; ++i) {
+      const struct hk_deferred_clear *e = color_entries[i];
+      const VkFormat view_fmt =
+         e->format != VK_FORMAT_UNDEFINED ? e->format : e->image->vk.format;
+      const VkImageViewUsageCreateInfo view_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      const VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &view_usage,
+         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+         .image = hk_image_to_handle(e->image),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = view_fmt,
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = e->base_mip_level,
+            .levelCount = 1,
+            .baseArrayLayer = e->base_array_layer,
+            .layerCount = 1,
+         },
+      };
+      VkImageView view = VK_NULL_HANDLE;
+      VkResult res =
+         vk_meta_create_image_view(&cmd->vk, &dev->meta, &view_info, &view);
+      if (unlikely(res != VK_SUCCESS))
+         return NULL;
+
+      color_atts[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = e->value,
+      };
+   }
+
+   VkRenderingAttachmentInfo depth_att = {0}, stencil_att = {0};
+   if (depth_entry || stencil_entry) {
+      const struct hk_deferred_clear *ds =
+         depth_entry ? depth_entry : stencil_entry;
+      const VkImageAspectFlags ds_aspects =
+         (depth_entry ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+         (stencil_entry ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+      const VkImageViewUsageCreateInfo view_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      const VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = &view_usage,
+         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+         .image = hk_image_to_handle(ds->image),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = ds->image->vk.format,
+         .subresourceRange = {
+            .aspectMask = ds_aspects,
+            .baseMipLevel = ds->base_mip_level,
+            .levelCount = 1,
+            .baseArrayLayer = ds->base_array_layer,
+            .layerCount = 1,
+         },
+      };
+      VkImageView ds_view = VK_NULL_HANDLE;
+      VkResult res =
+         vk_meta_create_image_view(&cmd->vk, &dev->meta, &view_info, &ds_view);
+      if (unlikely(res != VK_SUCCESS))
+         return NULL;
+
+      if (depth_entry) {
+         depth_att = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = depth_entry->value,
+         };
+      }
+      if (stencil_entry) {
+         stencil_att = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = stencil_entry->value,
+         };
+      }
+   }
+
+   const VkRenderingInfo render_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {
+         .offset = {0, 0},
+         .extent = {width, height},
+      },
+      .layerCount = 1,
+      .colorAttachmentCount = color_count,
+      .pColorAttachments = color_count ? color_atts : NULL,
+      .pDepthAttachment = depth_entry ? &depth_att : NULL,
+      .pStencilAttachment = stencil_entry ? &stencil_att : NULL,
+   };
+
+   const unsigned saved_dc_count = cmd->state.deferred_clear_count;
+   const struct hk_pending_z_store saved_pending_z = cmd->state.pending_z_store;
+   const struct hk_pending_msaa_resolve saved_pending_resolve =
+      cmd->state.pending_msaa_resolve;
+   const struct hk_pending_dual_store saved_pending_dual =
+      cmd->state.pending_dual_store;
+   const struct hk_pass_merge_candidate saved_pass_merge = cmd->pass_merge;
+   const uint32_t saved_undef_count = cmd->undef_contents.count;
+   const uint32_t saved_oq_begin_seq =
+      cmd->used_gfx ? cmd->state.gfx.occlusion.begin_render_seq : UINT32_MAX;
+   struct list_head *const before_new = cmd->control_streams.prev;
+
+   cmd->state.deferred_clear_count = 0;
+   cmd->pass_merge.valid = false;
+   cmd->state.coalescing_clear_vdm = true;
+
+   if (!from_gfx) {
+      uint64_t lo = UINT64_MAX, hi = 0, bloom = 0;
+      bool va_ok = true;
+      for (unsigned i = 0; i < color_count; ++i) {
+         uint64_t ilo, ihi;
+         hk_image_va_range(color_entries[i]->image, &ilo, &ihi);
+         if (ilo < ihi) {
+            lo = MIN2(lo, ilo);
+            hi = MAX2(hi, ihi);
+         } else {
+            va_ok = false;
+         }
+         bloom |= hk_image_att_bloom_cmd(cmd, &color_entries[i]->image->vk);
+      }
+      if (depth_entry || stencil_entry) {
+         const struct hk_image *ds_img =
+            (depth_entry ? depth_entry : stencil_entry)->image;
+         uint64_t ilo, ihi;
+         hk_image_va_range(ds_img, &ilo, &ihi);
+         if (ilo < ihi) {
+            lo = MIN2(lo, ilo);
+            hi = MAX2(hi, ihi);
+         } else {
+            va_ok = false;
+         }
+         bloom |= hk_image_att_bloom_cmd(cmd, &ds_img->vk);
+      }
+      if (!va_ok || lo >= hi)
+         lo = hi = 0;
+      hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, bloom);
+   }
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   disp->CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &render_info);
+   disp->CmdEndRendering(hk_cmd_buffer_to_handle(cmd));
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   if (!from_gfx)
+      hk_sync_xfer_end(cmd);
+
+   cmd->state.coalescing_clear_vdm = false;
+   cmd->state.deferred_clear_count = saved_dc_count;
+   cmd->state.pending_z_store = saved_pending_z;
+   cmd->state.pending_msaa_resolve = saved_pending_resolve;
+   cmd->state.pending_dual_store = saved_pending_dual;
+   cmd->pass_merge = saved_pass_merge;
+   cmd->undef_contents.count = saved_undef_count;
+   if (cmd->used_gfx)
+      cmd->state.gfx.occlusion.begin_render_seq = saved_oq_begin_seq;
+
+   if (vk_command_buffer_has_error(&cmd->vk) ||
+       before_new->next == &cmd->control_streams ||
+       before_new->next != cmd->control_streams.prev) {
+      while (cmd->control_streams.prev != before_new) {
+         struct hk_cs *extra =
+            list_last_entry(&cmd->control_streams, struct hk_cs, node);
+         hk_drop_deferred_clear_vdm(cmd, extra);
+      }
+      return NULL;
+   }
+
+   struct hk_cs *new_cs = list_entry(before_new->next, struct hk_cs, node);
+   if (new_cs->type != HK_CS_VDM) {
+      hk_drop_deferred_clear_vdm(cmd, new_cs);
+      return NULL;
+   }
+   return new_cs;
 }
 
 static void
-hk_xfer_clearcolorimage(VkCommandBuffer commandBuffer, VkImage _image,
-                      VkImageLayout imageLayout,
-                      const VkClearColorValue *pColor, uint32_t rangeCount,
-                      const VkImageSubresourceRange *pRanges)
+hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                         const VkClearValue *value,
+                         const VkImageSubresourceRange *range,
+                         bool render_clear)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_image, image, _image);
+   if (vk_command_buffer_has_error(&cmd->vk) || range->baseMipLevel != 0)
+      return;
 
-   for (uint32_t r = 0; r < rangeCount; r++) {
-      hk_clear_image(cmd, image, PIPE_FORMAT_NONE, pColor->uint32, &pRanges[r],
-                     true /* whole 3D */);
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, range);
+   if (range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      if (range->baseArrayLayer == 0 && layer_count == 1)
+         hk_cclear_note_clear(cmd, image, PIPE_FORMAT_NONE, &value->color,
+                              false);
+   } else if (render_clear) {
+      hk_zclear_note_clear_aspect(cmd, image, range->aspectMask,
+                                  range->baseArrayLayer, layer_count,
+                                  &value->depthStencil, false);
    }
 }
 
+/* vkCmdClear*Image(), if it isn't deferred */
 static void
-hk_xfer_cleardepthstencilimage(VkCommandBuffer commandBuffer, VkImage _image,
-                             VkImageLayout imageLayout,
-                             const VkClearDepthStencilValue *pDepthStencil,
-                             uint32_t rangeCount,
-                             const VkImageSubresourceRange *pRanges)
+hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                    VkImageLayout imageLayout, const VkClearValue *value,
+                    uint32_t range_count, const VkImageSubresourceRange *ranges)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_image, image, _image);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(imageLayout);
 
-   for (uint32_t r = 0; r < rangeCount; r++) {
-      uint32_t colour[4] = {fui(pDepthStencil->depth), pDepthStencil->stencil};
-      hk_clear_image(cmd, image, PIPE_FORMAT_NONE, colour, &pRanges[r],
-                     true /* whole 3D */);
+   for (uint32_t r = 0; r < range_count; r++) {
+      VkImageSubresourceRange range = ranges[r];
+      uint32_t words[4];
+      if (range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+         memcpy(words, value->color.uint32, sizeof(words));
+      } else {
+         words[0] = fui(value->depthStencil.depth);
+         words[1] = value->depthStencil.stencil;
+         words[2] = words[3] = 0;
+      }
+
+      if (!agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
+         hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
+                           true /* whole 3D */, layout_hidden);
+         hk_xfer_note_image_clear(cmd, image, value, &range, false);
+         continue;
+      }
+
+      const uint32_t level_count =
+         vk_image_subresource_level_count(&image->vk, &range);
+      range.levelCount = 1;
+      for (uint32_t l = 0; l < level_count; l++, range.baseMipLevel++) {
+         if (hk_image_clear_leaves_stale_metadata(dev, image, range.aspectMask,
+                                                  range.baseMipLevel)) {
+            hk_clear_image_with_render(cmd, image, value, &range);
+            hk_xfer_note_image_clear(cmd, image, value, &range, true);
+         } else {
+            hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
+                              true /* whole 3D */, layout_hidden);
+            hk_xfer_note_image_clear(cmd, image, value, &range, false);
+         }
+      }
    }
 }
 
@@ -352,13 +664,15 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                       const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
 
    const VkClearValue value = {.color = *pColor};
-   if (hk_defer_clear(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
-                      rangeCount, pRanges))
+   const bool layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(imageLayout);
+   if (hk_defer_clear_ex(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
+                         rangeCount, pRanges, layout_hidden))
       return;
 
    if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
@@ -380,7 +694,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                                   hk_image_att_bloom_cmd(cmd, &image->vk), true,
                                   priv ? false : hk_primary_image_ambiguous(image),
                                   priv);
-   hk_xfer_clearcolorimage(commandBuffer, _image, imageLayout, pColor, rangeCount, pRanges);
+   hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
 
@@ -392,7 +706,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
                              const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
 
@@ -411,6 +725,6 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
                                   hk_image_att_bloom_cmd(cmd, &image->vk), true,
                                   priv ? false : hk_primary_image_ambiguous(image),
                                   priv);
-   hk_xfer_cleardepthstencilimage(commandBuffer, _image, imageLayout, pDepthStencil, rangeCount, pRanges);
+   hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }

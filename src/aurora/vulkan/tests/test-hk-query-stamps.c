@@ -16,7 +16,7 @@
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
-#include "aurora/libagx/query.h"
+#include "aurora/libagx/query_copy.h"
 #include "util/u_debug.h"
 
 #undef NDEBUG
@@ -738,10 +738,10 @@ check_copy_agx2_bounds(void)
 }
 
 static void
-check_victim_not_ready(void)
+check_victim_not_ready_for_chip(enum agx_chip chip)
 {
    struct query_test_env env;
-   query_test_env_init(&env, AGX_CHIP_G17S);
+   query_test_env_init(&env, chip);
 
    uint64_t slot = LIBAGX_QUERY_UNAVAILABLE;
    struct hk_query_pool pool;
@@ -753,8 +753,8 @@ check_victim_not_ready(void)
    pool.query_stride = 8;
    pool.bo_map = &slot;
 
-   /* On M5 with all queues idle, an unavailable query fails as a recovery
-    * victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
+   /* On HAL300 (M5 and G18G) with all queues idle, an unavailable query fails
+    * as a recovery victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
     * vkGetQueryPoolResults must return VK_NOT_READY, not VK_SUCCESS. */
    uint64_t out[2] = {0x5555555555555555ull, 0x5555555555555555ull};
    VkResult res = hk_GetQueryPoolResults(
@@ -802,6 +802,13 @@ check_victim_not_ready(void)
    assert(out2[2] == 0x1234ull && out2[3] == 1);
 
    query_test_env_fini(&env);
+}
+
+static void
+check_victim_not_ready(void)
+{
+   check_victim_not_ready_for_chip(AGX_CHIP_G17S);
+   check_victim_not_ready_for_chip(AGX_CHIP_G18G);
 }
 
 static void
@@ -1790,51 +1797,73 @@ check_large_host_qcopy(struct hk_device *dev, const struct hk_host_qcopy_op *op)
 static void
 check_host_qcopy(void)
 {
-   /* 1. Device/env eligibility: works on native AGX3 (G15/G16/G17P) regardless
-    * of COMPUTE_MULTI_CHANNEL; respects HK_HOST_QCOPY=0, AGX_DBG_SYNC,
-    * is_virtio, and excludes AGX2 (G13/G14), M5 (G17S), and HAL300 (G18G). */
+   /* 1. Device eligibility: works on every admitted chip regardless of
+    * COMPUTE_MULTI_CHANNEL, but not with AGX_DBG_SYNC or is_virtio. */
    struct agx_device adev = {
       .chip = AGX_CHIP_G17P,
       .params.features = UINT64_C(0x3597a6809dc07),
       .params.max_commands_per_submission = 64,
    };
    assert(!(adev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL));
-   assert(hk_queue_host_qcopy_supported(&adev, true));
-   assert(!hk_queue_host_qcopy_supported(&adev, false));
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.chip = AGX_CHIP_G16G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G15S;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
+   adev.chip = AGX_CHIP_G17G;
+   assert(hk_queue_host_qcopy_supported(&adev));
+   adev.chip = AGX_CHIP_G17S;
+   assert(hk_queue_host_qcopy_supported(&adev));
+   adev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   assert(hk_queue_ts_alias_pack_supported(&adev, true));
+   assert(!hk_queue_ts_alias_pack_supported(&adev, false));
+   adev.chip = AGX_CHIP_G17C;
+   assert(hk_queue_host_qcopy_supported(&adev));
+   adev.chip = AGX_CHIP_G17D;
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.is_virtio = true;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(!hk_queue_host_qcopy_supported(&adev));
    adev.is_virtio = false;
 
    adev.debug = AGX_DBG_SYNC;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(!hk_queue_host_qcopy_supported(&adev));
    adev.debug = 0;
 
    adev.chip = AGX_CHIP_G13G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G14G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
-   adev.chip = AGX_CHIP_G17S;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G18G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G17P;
 
-   /* Verify HK_HOST_QCOPY=0 env-var parsing cleanly disables. */
-   assert(setenv("HK_HOST_QCOPY", "0", 1) == 0);
-   assert(!debug_get_bool_option("HK_HOST_QCOPY", true));
-   assert(!hk_queue_host_qcopy_supported(
-      &adev, debug_get_bool_option("HK_HOST_QCOPY", true)));
-   assert(unsetenv("HK_HOST_QCOPY") == 0);
-   assert(debug_get_bool_option("HK_HOST_QCOPY", true));
+   /* M5 precompiled query-copy dispatches populate cs->compute_resources; a
+    * pure query-copy CDM stream must still qualify for host_qcopy offload. */
+   {
+      struct hk_cs m5_cs;
+      memset(&m5_cs, 0, sizeof(m5_cs));
+      m5_cs.type = HK_CS_CDM;
+      m5_cs.query_access = true;
+      m5_cs.stats.cmds = 1;
+      m5_cs.stats.query_copy_dispatches = 1;
+      m5_cs.query_copy_alias_gen_valid = true;
+      m5_cs.query_copy_alias_gen = 1;
+      m5_cs.host_qcopies = UTIL_DYNARRAY_INIT;
+      m5_cs.compute_resources = UTIL_DYNARRAY_INIT;
+      struct hk_host_qcopy_op dummy_op = {0};
+      util_dynarray_append(&m5_cs.host_qcopies, dummy_op);
+      struct drm_asahi_compute_program dummy_prog = {.threads = 32};
+      util_dynarray_append(&m5_cs.compute_resources, dummy_prog);
+      assert(hk_cs_has_only_host_qcopies(&m5_cs));
+      assert(hk_cs_is_pure_host_qcopy(&m5_cs, 1));
+      util_dynarray_fini(&m5_cs.host_qcopies);
+      util_dynarray_fini(&m5_cs.compute_resources);
+   }
 
    /* 2. Exact CPU formatting for 32-bit, 64-bit, WITH_AVAILABILITY_BIT,
     * unavailable slots (with/without PARTIAL_BIT), and custom strides. */
@@ -2387,8 +2416,8 @@ check_host_qcopy_worker_lifecycle_and_nonblocking(void)
 {
    reset_mock_syncobj();
 
-   /* Disabled device (non-native-AGX3 or HK_HOST_QCOPY=0) creates no timeline
-    * syncobj or worker mutexes. */
+   /* A device with host_qcopy_enabled off creates no timeline syncobj or
+    * worker mutexes. */
    struct query_test_env env_off;
    query_test_env_init(&env_off, AGX_CHIP_G13G);
    env_off.dev.host_qcopy_enabled = false;
@@ -3479,21 +3508,19 @@ check_host_qreset_stream_and_index(void)
    env.dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    env.dev.host_qreset_enabled =
-      hk_queue_host_qreset_supported(&env.dev.dev, true);
+      hk_queue_host_qreset_supported(&env.dev.dev);
    T("host_qreset supported on G17P NO_QUERY_ACCESS",
      env.dev.host_qreset_enabled);
-   T("HK_HOST_QRESET=0 disables support",
-     !hk_queue_host_qreset_supported(&env.dev.dev, false));
 
    struct agx_device virt_dev = env.dev.dev;
    virt_dev.is_virtio = true;
    T("host_qreset disabled on virtio",
-     !hk_queue_host_qreset_supported(&virt_dev, true));
+     !hk_queue_host_qreset_supported(&virt_dev));
 
    struct agx_device no_nqa_dev = env.dev.dev;
    no_nqa_dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    T("host_qreset disabled without NO_QUERY_ACCESS",
-     !hk_queue_host_qreset_supported(&no_nqa_dev, true));
+     !hk_queue_host_qreset_supported(&no_nqa_dev));
 
    hk_query_stamps_init(&env.dev);
    hk_gpu_waits_init(&env.dev);
@@ -3571,6 +3598,16 @@ check_host_qreset_stream_and_index(void)
 
       T("pure ts_qreset cs recognized", hk_cs_is_pure_ts_qreset(&cs_reset));
       T("render cs not pure ts_qreset", !hk_cs_is_pure_ts_qreset(&cs_render));
+
+      /* M5/Gen1 precompiled query-reset dispatches populate cs->compute_resources;
+       * a pure timestamp-reset CDM stream must still qualify for host_qreset
+       * elision (the GPU stream and its resource list are never submitted). */
+      cs_reset.compute_resources = UTIL_DYNARRAY_INIT;
+      struct drm_asahi_compute_program dummy_prog = {.threads = 32};
+      util_dynarray_append(&cs_reset.compute_resources, dummy_prog);
+      T("pure ts_qreset cs with compute_resources recognized",
+        hk_cs_is_pure_ts_qreset(&cs_reset));
+      util_dynarray_fini(&cs_reset.compute_resources);
 
       bool strip_mask[2] = {false, false};
       unsigned reset_cnt = 0, fb_cnt = 0;
@@ -3715,7 +3752,7 @@ check_host_qreset_stream_and_index(void)
    }
 
    /* 3. SIMULTANEOUS_USE CB re-submitted twice without mutating recorded CB
-    *    + HK_HOST_QRESET=0 escape hatch + >16 resets per CB (no overflow!). */
+    *    + host_qreset_enabled off + >16 resets per CB (no overflow!). */
    {
       struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
       T("alloc simultaneous cb", cb != NULL);
@@ -3757,7 +3794,7 @@ check_host_qreset_stream_and_index(void)
          .command_buffers = cbs,
       };
 
-      /* HK_HOST_QRESET=0 escape hatch retains GPU reset stream. */
+      /* With host_qreset_enabled off the GPU reset stream stays. */
       ts_slots[0] = 0xaaaa;
       ts_slots[39] = 0xbbbb;
       env.dev.host_qreset_enabled = false;
@@ -3765,7 +3802,7 @@ check_host_qreset_stream_and_index(void)
       bool untouched = true;
       VkResult vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit,
                                                    &elided, &untouched);
-      T("HK_HOST_QRESET=0 retains GPU reset",
+      T("host_qreset off retains GPU reset",
         vr == VK_SUCCESS && elided == 0 && ts_slots[0] == 0xaaaa &&
            ts_slots[39] == 0xbbbb);
 
@@ -3815,9 +3852,9 @@ check_host_qreset_stream_and_index(void)
       free(oq_cb);
 
       /* 5. Wait-only ext_wait_syncobj:
-       *    (a) HK_HOST_QRESET=0 must NOT transfer onto ext_wait_syncobj and
+       *    (a) host_qreset off must NOT transfer onto ext_wait_syncobj and
        *        must still set external_wait_point cleanly.
-       *    (b) HK_HOST_QRESET=1 transfers materialized waits onto
+       *    (b) host_qreset on transfers materialized waits onto
        *        ext_wait_syncobj, sets BOTH external_wait_point (preserving
        *        upstream hk_queue_has_pending_external_wait() /
        *        HK_GPU_WAITS_PURE_GPU_INTERNAL semantics) and
@@ -3842,20 +3879,20 @@ check_host_qreset_stream_and_index(void)
          .waits = &ext_wait,
       };
 
-      /* (a) HK_HOST_QRESET=0: no drmSyncobjTransfer, external_wait_point set. */
+      /* (a) host_qreset off: no drmSyncobjTransfer, external_wait_point set. */
       env.dev.host_qreset_enabled = false;
       mock_transfer_count = 0;
       uint64_t ext_pt = 99;
       bool tracked =
          hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
-      T("HK_HOST_QRESET=0 skips ext_wait transfer",
+      T("host_qreset off skips ext_wait transfer",
         !tracked && ext_pt == 0 && mock_transfer_count == 0);
       hk_queue_note_external_wait_submit(&q1, tracked, ext_pt);
-      T("HK_HOST_QRESET=0 still sets external_wait_point cleanly",
+      T("host_qreset off still sets external_wait_point cleanly",
         q1.drm.external_wait_point == q1.drm.timeline_value &&
            q1.drm.ext_wait_pending_point == 0 &&
            q1.drm.ext_wait_covered_point == 0);
-      T("HK_HOST_QRESET=0 blocks both external_wait helpers until GPU retires",
+      T("host_qreset off blocks both external_wait helpers until GPU retires",
         hk_queue_has_pending_external_wait(&env.dev, &q1) &&
            hk_queue_has_pending_external_wait_for_qreset(&env.dev, &q1));
       /* Retire point 15 and advance timeline for next submit. */
@@ -3864,7 +3901,7 @@ check_host_qreset_stream_and_index(void)
         !hk_queue_has_pending_external_wait(&env.dev, &q1) &&
            q1.drm.external_wait_point == 0);
 
-      /* (b) HK_HOST_QRESET=1: tracks materialized wait while preserving
+      /* (b) host_qreset on: tracks materialized wait while preserving
        *     external_wait_point for hk_queue_has_pending_external_wait(). */
       env.dev.host_qreset_enabled = true;
       q1.drm.timeline_value = 16;
@@ -3874,7 +3911,7 @@ check_host_qreset_stream_and_index(void)
       ext_pt = 0;
       tracked =
          hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
-      T("HK_HOST_QRESET=1 transfers materialized external wait",
+      T("host_qreset on transfers materialized external wait",
         tracked && ext_pt == 1 && mock_transfer_count == 1 &&
            mock_transfers[0].dst_handle == q1.drm.ext_wait_syncobj &&
            mock_transfers[0].dst_point == 1 &&
@@ -4251,9 +4288,6 @@ check_host_qreset_concurrent_get_results(void)
 static void
 check_host_qcopy_robust_index_unshatter(void)
 {
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
-
    struct hk_device dev = {
       .dev.chip = AGX_CHIP_G17P,
       .dev.params.features = UINT64_C(0x3597a6809dc07),
@@ -4327,9 +4361,9 @@ check_host_qcopy_robust_index_unshatter(void)
 
    /* 2. Non-deferrable heap CB (uses_heap=true, promoted post_gfx with
     *    heap_reset_only=false and non-overlapping LIBAGX_IMM_WRITE_HEAP_RESET)
-    *    allows host_qcopy under HK_ROBUST_IDX_UNSHATTER=1, rejects under =0,
-    *    still rejects when heap_reset_only=true (#2212 invariant!), and still
-    *    catches WAW dst overlap on LIBAGX_IMM_WRITE_HEAP_RESET. */
+    *    allows host_qcopy, still rejects when heap_reset_only=true (#2212
+    *    invariant!), and still catches WAW dst overlap on
+    *    LIBAGX_IMM_WRITE_HEAP_RESET. */
    {
       struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
       struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
@@ -4392,15 +4426,6 @@ check_host_qcopy_robust_index_unshatter(void)
       assert(!strip_mask[0] && fb_reasons[0] == HK_HOST_QCOPY_FB_SAME_WAW);
       imm_ptr->address = 0x400000;
 
-      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy cmd->uses_heap refusal. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
-                                             4, &op_cnt) == 0);
-      assert(!strip_mask[0] && op_cnt == 0);
-
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
       assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
                                              4, &op_cnt) == 1);
 
@@ -4441,12 +4466,6 @@ check_host_ts_alias_and_hazards(void)
    env.dev.ts_alias_pack_enabled = true;
    hk_query_stamps_init(&env.dev);
    hk_gpu_waits_init(&env.dev);
-
-   /* Verify HK_TS_ALIAS_PACK=0 env-var toggle disables cleanly. */
-   assert(setenv("HK_TS_ALIAS_PACK", "0", 1) == 0);
-   assert(!debug_get_bool_option("HK_TS_ALIAS_PACK", true));
-   assert(unsetenv("HK_TS_ALIAS_PACK") == 0);
-   assert(debug_get_bool_option("HK_TS_ALIAS_PACK", true));
 
    alignas(8) uint64_t ts_mem[16];
    for (unsigned i = 0; i < ARRAY_SIZE(ts_mem); ++i)
@@ -4700,6 +4719,9 @@ check_host_ts_alias_and_hazards(void)
          hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                                  req3);
          hk_sync_assign_submit_slots(cmd);
+         hk_cmd_buffer_finalize_submit_flags(cmd);
+         assert((cmd->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) != 0);
+         assert(cmd->submit_summary.last_mask[HK_SYNC_CDM] == 0);
 
          struct vk_command_buffer *in_cmds[1] = {&cmd->vk};
          struct vk_queue_submit src_sub = {
@@ -4733,6 +4755,7 @@ check_host_ts_alias_and_hazards(void)
 
          struct hk_cmd_buffer *mat_cb =
             (struct hk_cmd_buffer *)dst_sub.command_buffers[0];
+         assert((mat_cb->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) == 0);
          assert(list_length(&mat_cb->control_streams) == 4);
          struct hk_cs *ms[4];
          unsigned idx = 0;
@@ -4762,6 +4785,7 @@ check_host_ts_alias_and_hazards(void)
          assert(resolved[3].index == 2 &&
                 resolved[3].barrier[HK_SYNC_VDM] == 1 &&
                 resolved[3].barrier[HK_SYNC_CDM] == 2);
+         assert(q.sync.last_absolute[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] == 2);
 
          free(strip_heap);
          list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams,
@@ -5251,8 +5275,1116 @@ check_host_ts_alias_and_hazards(void)
       free(cmd);
    }
 
+   /* 4. Pure ts_alias jobs leave signal_barrier_inflight == 0 and
+    *    host_qcopy_signal_inflight == 0 (no signal hijacking or cross-queue
+    *    WAIT_AVAILABLE stall), while keeping inflight > 0 for query/reset
+    *    conflicts and non-blocking ready-alias flush in hk_GetQueryPoolResults.
+    *    Real host_qcopy ops with signal_count == 0 still raise
+    *    signal_barrier_inflight so later signals on the same queue FIFO-defer
+    *    behind VkBuffer writes. */
+   {
+      reset_mock_syncobj();
+      struct query_test_env env_sig;
+      query_test_env_init(&env_sig, AGX_CHIP_G17S);
+      env_sig.dev.dev.params.features =
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      env_sig.dev.host_qcopy_enabled = true;
+      env_sig.dev.ts_alias_pack_enabled = true;
+
+      struct hk_queue q_sig;
+      init_worker_test_queue(&env_sig, &q_sig, 1, 2, 10);
+
+      alignas(8) uint64_t alias_slots[4] = {
+         LIBAGX_QUERY_UNAVAILABLE, LIBAGX_QUERY_UNAVAILABLE,
+         LIBAGX_QUERY_UNAVAILABLE, LIBAGX_QUERY_UNAVAILABLE,
+      };
+      alignas(8) uint64_t copy_dst[2] = {0, 0};
+      struct agx_va alias_va = {.addr = UINT64_C(0x7000000),
+                                .size_B = sizeof(alias_slots)};
+      struct agx_bo alias_bo = {
+         .size = sizeof(alias_slots),
+         .va = &alias_va,
+         ._map = alias_slots,
+      };
+      struct agx_bo dst_bo = {.size = sizeof(copy_dst), ._map = copy_dst};
+      p_atomic_set(&alias_bo.refcnt, 10);
+      p_atomic_set(&dst_bo.refcnt, 10);
+
+      struct hk_query_pool alias_pool;
+      memset(&alias_pool, 0, sizeof(alias_pool));
+      alias_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+      alias_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+      alias_pool.vk.query_count = ARRAY_SIZE(alias_slots);
+      alias_pool.query_start = 0;
+      alias_pool.query_stride = sizeof(uint64_t);
+      alias_pool.handle = 99;
+      alias_pool.bo = &alias_bo;
+      alias_pool.bo_map = alias_slots;
+
+      /* 4a. Enqueue a pure ts_alias job (signal_count == 0) waiting on GPU
+       *     point 11 (currently 10). */
+      const struct hk_host_ts_alias_op alias_op = {
+         .src_bo = &alias_bo,
+         .src_map = alias_slots,
+         .src_handle = alias_pool.handle,
+         .src_offset_B = 0,
+         .dst_bo = &alias_bo,
+         .dst_map = alias_slots,
+         .dst_handle = alias_pool.handle,
+         .dst_offset_B = sizeof(uint64_t),
+      };
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(
+                &env_sig.dev, &q_sig, 11, 0, &alias_op, 1, 0, NULL) ==
+             VK_SUCCESS);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 1);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 1);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* Unsignalled input wait must NOT stall in wait_pending_inputs because
+       * host_qcopy_signal_inflight == 0. */
+      struct vk_drm_syncobj pending_wait_sobj = {
+         .base = {.type = &host_qcopy_test_sync_type,
+                  .flags = VK_SYNC_IS_TIMELINE},
+         .syncobj = 20,
+      };
+      struct vk_sync_wait pending_wait = {
+         .sync = &pending_wait_sobj.base,
+         .wait_value = 99,
+      };
+      struct vk_queue_submit wait_sub = {
+         .wait_count = 1,
+         .waits = &pending_wait,
+      };
+      assert(hk_host_qcopy_wait_pending_inputs(&env_sig.dev, &wait_sub) ==
+             VK_SUCCESS);
+
+      /* Non-blocking hk_GetQueryPoolResults while GPU point 11 is still
+       * pending returns VK_NOT_READY immediately without blocking. */
+      uint64_t out_ts = 0;
+      assert(hk_GetQueryPoolResults(
+                hk_device_to_handle(&env_sig.dev),
+                hk_query_pool_to_handle(&alias_pool), 1, 1, sizeof(out_ts),
+                &out_ts, sizeof(out_ts), VK_QUERY_RESULT_64_BIT) ==
+             VK_NOT_READY);
+
+      /* Complete GPU point 11 with primary timestamp published: non-blocking
+       * hk_GetQueryPoolResults flushes the ready ts_alias job and returns
+       * VK_SUCCESS with the exact aliased timestamp. */
+      const uint64_t gpu_stamp = UINT64_C(0x0000cafe12345678);
+      __atomic_store_n(&alias_slots[0], gpu_stamp, __ATOMIC_RELEASE);
+      uint64_t pt11 = 11;
+      assert(drmSyncobjTimelineSignal(-1, &q_sig.drm.syncobj, &pt11, 1) == 0);
+      assert(hk_GetQueryPoolResults(
+                hk_device_to_handle(&env_sig.dev),
+                hk_query_pool_to_handle(&alias_pool), 1, 1, sizeof(out_ts),
+                &out_ts, sizeof(out_ts), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
+      assert(out_ts == gpu_stamp);
+
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* 4b. Real host_qcopy job (op_count == 1, signal_count == 0): must raise
+       *     signal_barrier_inflight so later signals on q_sig FIFO-defer behind
+       *     the VkBuffer write, while keeping host_qcopy_signal_inflight == 0. */
+      const struct hk_host_qcopy_op copy_op = {
+         .pool_bo = &alias_bo,
+         .pool_map = alias_slots,
+         .pool_offset = 0,
+         .pool_stride = sizeof(uint64_t),
+         .pool_handle = alias_pool.handle,
+         .first_query = 0,
+         .query_count = 1,
+         .flags = VK_QUERY_RESULT_64_BIT,
+         .dst_bo = &dst_bo,
+         .dst_map = copy_dst,
+         .dst_stride = sizeof(uint64_t),
+         .dst_va = 0x80000,
+         .dst_size = sizeof(uint64_t),
+      };
+      assert(hk_host_qcopy_enqueue_direct(
+                &env_sig.dev, &q_sig, 12, 0, &copy_op, 1, 1, 0, NULL) ==
+             VK_SUCCESS);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 1);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 1);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 1);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* 4c. Signal-bearing job raises both signal_barrier_inflight and
+       *     host_qcopy_signal_inflight, and both return to 0 on completion. */
+      struct vk_drm_syncobj sig_sobj = {
+         .base = {.type = &host_qcopy_test_sync_type,
+                  .flags = VK_SYNC_IS_TIMELINE},
+         .syncobj = 21,
+      };
+      struct vk_sync_signal sig_desc = {
+         .sync = &sig_sobj.base,
+         .signal_value = 5,
+      };
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(
+                &env_sig.dev, &q_sig, 12, 0, &alias_op, 1, 1, &sig_desc) ==
+             VK_SUCCESS);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 2);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 2);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 2);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 1);
+
+      uint64_t pt12 = 12;
+      assert(drmSyncobjTimelineSignal(-1, &q_sig.drm.syncobj, &pt12, 1) == 0);
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+      assert(copy_dst[0] == gpu_stamp);
+      assert(mock_syncobj_points[sig_sobj.syncobj] == 5);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* 4d. Ring-buffered multi-frame ts_alias partial readiness:
+       *     Job 1 (wait_point=13 -> slot 1) + Job 2 (wait_point=14 -> slot 3)
+       *     in the same query pool. Once point 13 signals while point 14 is
+       *     still pending, a non-blocking hk_GetQueryPoolResults() over [0..4)
+       *     must flush Job 1 (publishing slot 1) without blocking on Job 2. */
+      for (unsigned s = 0; s < ARRAY_SIZE(alias_slots); ++s)
+         __atomic_store_n(&alias_slots[s], LIBAGX_QUERY_UNAVAILABLE,
+                          __ATOMIC_RELEASE);
+      const struct hk_host_ts_alias_op alias_op_f0 = {
+         .src_bo = &alias_bo,
+         .src_map = alias_slots,
+         .src_handle = alias_pool.handle,
+         .src_offset_B = 0,
+         .dst_bo = &alias_bo,
+         .dst_map = alias_slots,
+         .dst_handle = alias_pool.handle,
+         .dst_offset_B = sizeof(uint64_t),
+      };
+      const struct hk_host_ts_alias_op alias_op_f1 = {
+         .src_bo = &alias_bo,
+         .src_map = alias_slots,
+         .src_handle = alias_pool.handle,
+         .src_offset_B = 2 * sizeof(uint64_t),
+         .dst_bo = &alias_bo,
+         .dst_map = alias_slots,
+         .dst_handle = alias_pool.handle,
+         .dst_offset_B = 3 * sizeof(uint64_t),
+      };
+      q_sig.drm.timeline_value = 14;
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(
+                &env_sig.dev, &q_sig, 13, 0, &alias_op_f0, 1, 0, NULL) ==
+             VK_SUCCESS);
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(
+                &env_sig.dev, &q_sig, 14, 0, &alias_op_f1, 1, 0, NULL) ==
+             VK_SUCCESS);
+      const uint64_t stamp_f0 = UINT64_C(0x00001111aaaa0001);
+      const uint64_t stamp_f1 = UINT64_C(0x00002222bbbb0002);
+      __atomic_store_n(&alias_slots[0], stamp_f0, __ATOMIC_RELEASE);
+      uint64_t pt13 = 13;
+      assert(drmSyncobjTimelineSignal(-1, &q_sig.drm.syncobj, &pt13, 1) == 0);
+
+      uint64_t ring_out[4][2];
+      memset(ring_out, 0, sizeof(ring_out));
+      VkResult ring_res = hk_GetQueryPoolResults(
+         hk_device_to_handle(&env_sig.dev),
+         hk_query_pool_to_handle(&alias_pool), 0, 4, sizeof(ring_out), ring_out,
+         sizeof(ring_out[0]),
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      assert(ring_res == VK_NOT_READY);
+      assert(ring_out[0][1] == 1 && ring_out[0][0] == stamp_f0);
+      assert(ring_out[1][1] == 1 && ring_out[1][0] == stamp_f0);
+      assert(ring_out[2][1] == 0 && ring_out[3][1] == 0);
+      /* If the background worker popped f0 before hk_GetQueryPoolResults()
+       * flushed it inline, f0's output is already visible while the worker's
+       * post-op inflight decrement may still be completing. Wait briefly for
+       * inflight to settle to 1 (f1 remains blocked on pt 14). */
+      const int64_t settle_dl = os_time_get_nano() + INT64_C(2000000000);
+      while (p_atomic_read(&q_sig.host_qcopy.inflight) > 1 &&
+             os_time_get_nano() < settle_dl) {
+         thrd_yield();
+      }
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 1);
+
+      __atomic_store_n(&alias_slots[2], stamp_f1, __ATOMIC_RELEASE);
+      uint64_t pt14 = 14;
+      assert(drmSyncobjTimelineSignal(-1, &q_sig.drm.syncobj, &pt14, 1) == 0);
+      memset(ring_out, 0, sizeof(ring_out));
+      ring_res = hk_GetQueryPoolResults(
+         hk_device_to_handle(&env_sig.dev),
+         hk_query_pool_to_handle(&alias_pool), 0, 4, sizeof(ring_out), ring_out,
+         sizeof(ring_out[0]),
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      assert(ring_res == VK_SUCCESS);
+      assert(ring_out[1][1] == 1 && ring_out[1][0] == stamp_f0);
+      assert(ring_out[3][1] == 1 && ring_out[3][0] == stamp_f1);
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+
+      /* 4e. M5 survivable GPU recovery victim with VK_QUERY_RESULT_WAIT_BIT:
+       *     all queues idle while slot stays LIBAGX_QUERY_UNAVAILABLE and
+       *     device stays intact must escape the WAIT_BIT loop, write {0, 0},
+       *     and signal output syncobjs rather than deadlocking forever. */
+      __atomic_store_n(&alias_slots[0], LIBAGX_QUERY_UNAVAILABLE,
+                       __ATOMIC_RELEASE);
+      uint64_t victim_dst[2] = {UINT64_C(0xdeadbeefdeadbeef),
+                                UINT64_C(0xdeadbeefdeadbeef)};
+      struct agx_bo victim_dst_bo = {.size = sizeof(victim_dst),
+                                     ._map = victim_dst};
+      p_atomic_set(&victim_dst_bo.refcnt, 10);
+      const struct hk_host_qcopy_op victim_op = {
+         .pool_bo = &alias_bo,
+         .pool_map = alias_slots,
+         .pool_offset = 0,
+         .pool_stride = sizeof(uint64_t),
+         .pool_handle = alias_pool.handle,
+         .first_query = 0,
+         .query_count = 1,
+         .flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+         .dst_bo = &victim_dst_bo,
+         .dst_map = victim_dst,
+         .dst_stride = sizeof(victim_dst),
+         .dst_va = 0x90000,
+         .dst_size = sizeof(victim_dst),
+      };
+      struct vk_drm_syncobj victim_fence = {
+         .base = {.type = &host_qcopy_test_sync_type, .flags = 0},
+         .syncobj = 22,
+      };
+      struct vk_sync_signal victim_sig = {
+         .sync = &victim_fence.base,
+         .signal_value = 0,
+      };
+      assert(hk_host_qcopy_enqueue_direct(&env_sig.dev, &q_sig, 14, 0,
+                                          &victim_op, 1, 1, 1,
+                                          &victim_sig) == VK_SUCCESS);
+      int64_t victim_dl =
+         (int64_t)os_time_get_absolute_timeout(2000000000ull);
+      assert(drmSyncobjWait(-1, &victim_fence.syncobj, 1, victim_dl, 0, NULL) ==
+             0);
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+      assert(victim_dst[0] == 0 && victim_dst[1] == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      /* 4f. Same survivable GPU recovery victim path on G18G (HAL300). */
+      env_sig.dev.dev.chip = AGX_CHIP_G18G;
+      victim_dst[0] = UINT64_C(0xdeadbeefdeadbeef);
+      victim_dst[1] = UINT64_C(0xdeadbeefdeadbeef);
+      struct vk_drm_syncobj g18_victim_fence = {
+         .base = {.type = &host_qcopy_test_sync_type, .flags = 0},
+         .syncobj = 23,
+      };
+      struct vk_sync_signal g18_victim_sig = {
+         .sync = &g18_victim_fence.base,
+         .signal_value = 0,
+      };
+      assert(hk_host_qcopy_enqueue_direct(&env_sig.dev, &q_sig, 14, 0,
+                                          &victim_op, 1, 1, 1,
+                                          &g18_victim_sig) == VK_SUCCESS);
+      victim_dl = (int64_t)os_time_get_absolute_timeout(2000000000ull);
+      assert(drmSyncobjWait(-1, &g18_victim_fence.syncobj, 1, victim_dl, 0,
+                            NULL) == 0);
+      hk_host_qcopy_worker_wait_idle(&env_sig.dev, &q_sig);
+      assert(victim_dst[0] == 0 && victim_dst[1] == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 0);
+      assert(p_atomic_read(&q_sig.host_qcopy.signal_barrier_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_inflight) == 0);
+      assert(p_atomic_read(&env_sig.dev.host_qcopy_signal_inflight) == 0);
+
+      hk_host_qcopy_worker_finish(&env_sig.dev, &q_sig);
+      list_del(&q_sig.vk.link);
+      query_test_env_fini(&env_sig);
+   }
+
    hk_query_stamps_finish(&env.dev);
    query_test_env_fini(&env);
+}
+
+/* Timestamp queries whose slots are at their device address, so that the copy
+ * shader's code runs on them. */
+#define ROUTE_QUERIES 128u
+#define ROUTE_HANDLE  77u
+#define ROUTE_STREAMS 64u
+
+struct route_env {
+   struct hk_queue queue;
+   struct agx_va va;
+   struct agx_bo bo;
+   alignas(8) uint64_t slots[ROUTE_QUERIES];
+   struct hk_cs *streams[ROUTE_STREAMS];
+   unsigned count;
+   bool mat_mask[ROUTE_STREAMS];
+   unsigned copy_count;
+};
+
+static struct route_env *
+route_env_create(void)
+{
+   struct route_env *env = calloc(1, sizeof(*env));
+   assert(env);
+   env->va.addr = (uintptr_t)env->slots;
+   env->va.size_B = sizeof(env->slots);
+   env->bo.va = &env->va;
+   env->bo._map = env->slots;
+   env->bo.size = sizeof(env->slots);
+   for (unsigned q = 0; q < ROUTE_QUERIES; ++q)
+      env->slots[q] = LIBAGX_QUERY_UNAVAILABLE;
+   return env;
+}
+
+static void
+route_env_destroy(struct route_env *env)
+{
+   for (unsigned i = 0; i < env->count; ++i) {
+      struct hk_cs *cs = env->streams[i];
+      util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r)
+         free(r->table);
+      util_dynarray_fini(&cs->stamp_redirects);
+      util_dynarray_fini(&cs->query_access_ranges);
+      util_dynarray_fini(&cs->imm_write_query_ranges);
+      util_dynarray_fini(&cs->timestamp_end_aliases);
+      free(cs);
+   }
+   util_dynarray_fini(&env->queue.ts_mat.host_ops);
+   util_dynarray_fini(&env->queue.ts_mat.patches);
+   free(env);
+}
+
+static struct hk_cs *
+route_stream(struct route_env *env, enum hk_cs_type type)
+{
+   assert(env->count < ROUTE_STREAMS);
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   assert(cs);
+   cs->type = type;
+   env->streams[env->count++] = cs;
+   return cs;
+}
+
+static struct agx_timestamp_req
+route_query(struct route_env *env, unsigned q)
+{
+   assert(q < ROUTE_QUERIES);
+   return (struct agx_timestamp_req){
+      .addr = env->va.addr + q * sizeof(uint64_t),
+      .pool_bo = &env->bo,
+      .pool_map = env->slots,
+      .handle = ROUTE_HANDLE,
+      .offset_B = q * (uint32_t)sizeof(uint64_t),
+   };
+}
+
+/* A render that ends count queries from first on. */
+static struct hk_cs *
+route_render(struct route_env *env, unsigned first, unsigned count)
+{
+   struct hk_cs *cs = route_stream(env, HK_CS_VDM);
+   cs->stats.cmds = 1;
+   cs->timestamp.end = route_query(env, first);
+   for (unsigned a = 1; a < count; ++a)
+      assert(hk_cs_end_alias_add(cs, route_query(env, first + a)));
+   return cs;
+}
+
+enum route_copy_flags {
+   ROUTE_COPY_WAIT = 1 << 0,
+   ROUTE_COPY_TABLE = 1 << 1,
+   ROUTE_COPY_VKD3D = ROUTE_COPY_WAIT | ROUTE_COPY_TABLE,
+};
+
+/* Add a vkCmdCopyQueryPoolResults to cs, as hk_CmdCopyQueryPoolResults() does.
+ * Returns its table. */
+static uint64_t *
+route_add_copy(struct hk_cs *cs, unsigned first, unsigned count, unsigned flags)
+{
+   cs->query_access = true;
+   cs->stats.cmds++;
+   cs->stats.query_copy_dispatches++;
+   hk_cs_note_query_range(cs, ROUTE_HANDLE, first * sizeof(uint64_t),
+                          count * sizeof(uint64_t));
+   if (!(flags & ROUTE_COPY_TABLE))
+      return NULL;
+   uint64_t *table = calloc(count, sizeof(*table));
+   assert(table);
+   const struct hk_stamp_redirect r = {
+      .table = table,
+      .handle = ROUTE_HANDLE,
+      .count = count,
+      .offset_B = first * sizeof(uint64_t),
+      .stride_B = sizeof(uint64_t),
+      .wait = (flags & ROUTE_COPY_WAIT) != 0,
+   };
+   util_dynarray_append(&cs->stamp_redirects, r);
+   return table;
+}
+
+/* Add a vkCmdResetQueryPool to cs. */
+static void
+route_add_reset(struct hk_cs *cs, unsigned first, unsigned count)
+{
+   cs->query_access = true;
+   cs->stats.cmds++;
+   cs->stats.query_reset_dispatches++;
+   hk_cs_note_query_range(cs, ROUTE_HANDLE, first * sizeof(uint64_t),
+                          count * sizeof(uint64_t));
+}
+
+/* Add what resolving occlusion queries leaves in the stream of a later copy
+ * when the command buffer joins them: a copy that has no table, and stores of
+ * availability. */
+static void
+route_add_occlusion(struct hk_cs *cs)
+{
+   cs->query_access = true;
+   cs->stats.cmds += 2;
+   cs->stats.query_copy_dispatches++;
+   hk_cs_note_query_range(cs, ROUTE_HANDLE + 1, 0, 8);
+   for (unsigned i = 0; i < 3; ++i)
+      hk_cs_note_query_range(cs, ROUTE_HANDLE + 1, i * 8, 8);
+}
+
+static uint64_t *
+route_copy(struct route_env *env, unsigned first, unsigned count,
+           unsigned flags)
+{
+   return route_add_copy(route_stream(env, HK_CS_CDM), first, count, flags);
+}
+
+static bool
+route_submit(struct route_env *env, const bool *strip_mask, bool host_ok)
+{
+   memset(env->mat_mask, 0, sizeof(env->mat_mask));
+   return hk_queue_route_ts_aliases(&env->queue, env->streams, env->count,
+                                    strip_mask, host_ok, env->mat_mask,
+                                    &env->copy_count);
+}
+
+static unsigned
+route_host_ops(const struct route_env *env)
+{
+   return util_dynarray_num_elements(&env->queue.ts_mat.host_ops,
+                                     struct hk_host_ts_alias_op);
+}
+
+/* Run the copy shader over the queries. It must not have to wait. */
+static void
+route_run_copy(struct route_env *env, unsigned first, unsigned count,
+               uint64_t *table, uint64_t *dst)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      libagx_copy_single_query(NULL, env->slots, NULL, (uintptr_t)dst,
+                               sizeof(*dst), first, VK_QUERY_RESULT_64_BIT, i,
+                               false, LIBAGX_QUERY_LAYOUT_SENTINEL, table);
+   }
+}
+
+/* A D3D12 frame as vkd3d-proton submits it: renders that end several profiler
+ * zones each, then ResolveQueryData of the whole range. The aliases are left to
+ * the copy, without a command or a job of the host worker for any of them. In
+ * some frames the copy shares its stream with those of occlusion queries. */
+static void
+check_ts_alias_copy_route(void)
+{
+   for (unsigned k = 0; k < 4; ++k) {
+      const bool host_ok = k & 1, joined = k & 2;
+      struct route_env *env = route_env_create();
+      unsigned q = 0;
+      while (q < 72) {
+         /* 1 to 17 queries: inline aliases, and some in the dynarray. */
+         const unsigned n = MIN2(1 + (env->count * 8) % 24, 72 - q);
+         route_render(env, q, n);
+         q += n;
+      }
+      const unsigned renders = env->count;
+      struct hk_cs *resolve = route_stream(env, HK_CS_CDM);
+      if (joined)
+         route_add_occlusion(resolve);
+      uint64_t *table = route_add_copy(resolve, 0, 72, ROUTE_COPY_VKD3D);
+
+      assert(!route_submit(env, NULL, host_ok));
+      assert(env->copy_count == 72 - renders && route_host_ops(env) == 0);
+      for (unsigned i = 0; i < env->count; ++i)
+         assert(!env->mat_mask[i]);
+
+      /* The kernel publishes one timestamp per render. */
+      uint64_t expected[72], dst[72];
+      for (unsigned i = 0; i < renders; ++i) {
+         const struct hk_cs *cs = env->streams[i];
+         const unsigned src = cs->timestamp.end.offset_B / 8;
+         env->slots[src] = expected[src] = 1000 + i;
+         assert(table[src] == 0);
+         for (unsigned a = 0; a < hk_cs_end_alias_count(cs); ++a) {
+            const unsigned d = hk_cs_end_alias_get(cs, a)->offset_B / 8;
+            expected[d] = expected[src];
+            assert(table[d] == cs->timestamp.end.addr);
+         }
+      }
+      memset(dst, 0xaa, sizeof(dst));
+      route_run_copy(env, 0, 72, table, dst);
+      assert(!memcmp(dst, expected, sizeof(dst)));
+      /* vkGetQueryPoolResults and later copies find them too. */
+      assert(!memcmp(env->slots, expected, sizeof(expected)));
+      assert(env->slots[72] == LIBAGX_QUERY_UNAVAILABLE);
+      route_env_destroy(env);
+   }
+
+   /* Render 0 ends queries 0 to 2, and the copy of 0 to 3 is the first command
+    * after it that uses them, or not. */
+   enum {
+      BASE,
+      REWRITE_AFTER,
+      RESET_AFTER,
+      SOURCE_COPIED_FIRST,
+      TWO_COPIES,
+      COPY_IN_TWO_PARTS,
+      OTHER_POOL_RESET,
+      OCCLUSION_IN_COPY,
+      OTHER_STORE_IN_COPY,
+      OTHER_RESET_IN_COPY,
+      SOURCE_COPIED_WITH_OCCLUSION,
+      COPY_CASES,
+      NO_WAIT = COPY_CASES,
+      NO_TABLE,
+      ONE_WITHOUT_TABLE,
+      SOURCE_NOT_COPIED,
+      RESET_BETWEEN,
+      SOURCE_RESET_BETWEEN,
+      SOURCE_STAMPED_AGAIN,
+      ALIAS_STAMPED_AGAIN,
+      ALIASED_AGAIN,
+      PLAIN_COPY_FIRST,
+      UNTRACKED,
+      UNTRACKED_COPY,
+      IMM_WRITE_IN_COPY,
+      RESET_IN_COPY,
+      SOURCE_RESET_IN_COPY,
+      COPY_STAMPS_ALIAS,
+      NO_ADDRESS,
+      CASES,
+   };
+   static const char *const names[CASES] = {
+      "base", "stamped again after the copy", "reset after the copy",
+      "source copied first", "two copies", "source and aliases in two copies",
+      "reset of another pool",
+      "occlusion queries in the copy", "store to another query in the copy",
+      "reset of another query in the copy",
+      "source copied first, with occlusion queries", "copy does not wait", "copy without a table",
+      "one copy without a table", "source not copied", "alias reset",
+      "source reset", "source stamped again", "alias stamped again",
+      "aliased again", "other reader first", "unknown access",
+      "unknown access in the copy", "query store in the copy",
+      "reset in the copy", "source reset in the copy", "copy stamps an alias", "source without an address",
+   };
+   for (unsigned c = 0; c < CASES; ++c) {
+      struct route_env *env = route_env_create();
+      struct hk_cs *render = route_render(env, 0, 3);
+      struct hk_cs *cs;
+      uint64_t *table = NULL, *late = NULL;
+
+      switch (c) {
+      case SOURCE_COPIED_FIRST:
+         late = route_copy(env, 0, 1, ROUTE_COPY_VKD3D);
+         break;
+      case SOURCE_COPIED_WITH_OCCLUSION:
+         cs = route_stream(env, HK_CS_CDM);
+         route_add_occlusion(cs);
+         late = route_add_copy(cs, 0, 1, ROUTE_COPY_VKD3D);
+         break;
+      case OTHER_POOL_RESET:
+         cs = route_stream(env, HK_CS_CDM);
+         cs->query_access = true;
+         hk_cs_note_query_range(cs, ROUTE_HANDLE + 1, 0, 4 * 8);
+         break;
+      case RESET_BETWEEN:
+      case SOURCE_RESET_BETWEEN:
+         cs = route_stream(env, HK_CS_CDM);
+         cs->query_access = true;
+         cs->stats.cmds = 1;
+         hk_cs_note_query_range(cs, ROUTE_HANDLE, c == RESET_BETWEEN ? 8 : 0, 8);
+         break;
+      case SOURCE_STAMPED_AGAIN:
+         route_render(env, 0, 1);
+         break;
+      case ALIAS_STAMPED_AGAIN:
+         route_render(env, 2, 1);
+         break;
+      case ALIASED_AGAIN:
+         assert(hk_cs_end_alias_add(route_render(env, 5, 1),
+                                    route_query(env, 2)));
+         break;
+      case PLAIN_COPY_FIRST:
+         route_copy(env, 1, 1, ROUTE_COPY_WAIT);
+         break;
+      case UNTRACKED:
+         route_stream(env, HK_CS_CDM)->query_access_untracked = true;
+         break;
+      case NO_ADDRESS:
+         render->timestamp.end.addr = 0;
+         break;
+      default:
+         break;
+      }
+
+      cs = route_stream(env, HK_CS_CDM);
+      if (c == OCCLUSION_IN_COPY)
+         route_add_occlusion(cs);
+      if (c == SOURCE_NOT_COPIED) {
+         table = route_add_copy(cs, 1, 3, ROUTE_COPY_VKD3D);
+      } else if (c == COPY_IN_TWO_PARTS) {
+         late = route_add_copy(cs, 0, 1, ROUTE_COPY_VKD3D);
+         table = route_add_copy(cs, 1, 3, ROUTE_COPY_VKD3D);
+      } else {
+         table = route_add_copy(cs, 0, 4,
+                                c == NO_WAIT    ? ROUTE_COPY_TABLE
+                                : c == NO_TABLE ? ROUTE_COPY_WAIT
+                                                : ROUTE_COPY_VKD3D);
+      }
+
+      switch (c) {
+      case REWRITE_AFTER:
+         route_render(env, 0, 3);
+         late = route_copy(env, 0, 4, ROUTE_COPY_VKD3D);
+         break;
+      case RESET_AFTER: {
+         struct hk_cs *reset = route_stream(env, HK_CS_CDM);
+         reset->query_access = true;
+         reset->stats.cmds = 1;
+         hk_cs_note_query_range(reset, ROUTE_HANDLE, 0, 4 * 8);
+         break;
+      }
+      case TWO_COPIES:
+         late = route_copy(env, 0, 4, ROUTE_COPY_VKD3D);
+         break;
+      case ONE_WITHOUT_TABLE:
+         route_add_copy(cs, 1, 1, ROUTE_COPY_WAIT);
+         break;
+      case UNTRACKED_COPY:
+         cs->query_access_untracked = true;
+         break;
+      case IMM_WRITE_IN_COPY:
+         hk_cs_note_imm_write_query_range(cs, ROUTE_HANDLE, 8, 8);
+         break;
+      case OTHER_STORE_IN_COPY:
+         hk_cs_note_imm_write_query_range(cs, ROUTE_HANDLE, 5 * 8, 8);
+         hk_cs_note_imm_write_query_range(cs, ROUTE_HANDLE + 1, 0, 4 * 8);
+         break;
+      case OTHER_RESET_IN_COPY:
+         route_add_reset(cs, 4, 4);
+         break;
+      case RESET_IN_COPY:
+         route_add_reset(cs, 1, 1);
+         break;
+      case SOURCE_RESET_IN_COPY:
+         route_add_reset(cs, 0, 1);
+         break;
+      case COPY_STAMPS_ALIAS:
+         cs->timestamp.end = route_query(env, 1);
+         break;
+      default:
+         break;
+      }
+
+      const bool need = route_submit(env, NULL, true);
+      const bool routed = !env->mat_mask[0];
+      const uint64_t src = env->va.addr;
+      if (routed != (c < COPY_CASES)) {
+         fprintf(stderr, "alias route, %s: %s\n", names[c],
+                 routed ? "left to the copy" : "not left to the copy");
+         abort();
+      }
+      assert(route_host_ops(env) == 0);
+
+      if (c >= COPY_CASES) {
+         assert(need && env->mat_mask[0]);
+         /* Nothing of the stream is left behind in the table. */
+         for (unsigned i = 0; table && i < (c == SOURCE_NOT_COPIED ? 3 : 4); ++i)
+            assert(table[i] != src || !src);
+      } else if (c == COPY_IN_TWO_PARTS) {
+         assert(!need && env->copy_count == 2 && late[0] == 0);
+         assert(table[0] == src && table[1] == src && table[2] == 0);
+      } else {
+         assert(!need && table[0] == 0 && table[1] == src && table[2] == src &&
+                table[3] == 0);
+         assert(env->copy_count == (c == REWRITE_AFTER ? 4 : 2));
+         if (c == REWRITE_AFTER)
+            assert(late[0] == 0 && late[1] == src && late[2] == src);
+         else if (c == SOURCE_COPIED_FIRST ||
+                  c == SOURCE_COPIED_WITH_OCCLUSION)
+            assert(late[0] == 0);
+         else if (c == TWO_COPIES)
+            assert(!late[0] && !late[1] && !late[2] && !late[3]);
+      }
+      route_env_destroy(env);
+   }
+
+   /* Without a reader in the submission the host worker takes the aliases, or a
+    * command if it cannot. A copy that runs on the host is no reader, until it
+    * goes back to the GPU. */
+   for (unsigned stripped = 0; stripped < 2; ++stripped) {
+      struct route_env *env = route_env_create();
+      route_render(env, 0, 12);
+      uint64_t *table =
+         stripped ? route_copy(env, 0, 12, ROUTE_COPY_VKD3D) : NULL;
+      const bool strip_mask[2] = {false, true};
+      assert(!route_submit(env, strip_mask, true));
+      assert(env->copy_count == 0 && route_host_ops(env) == 11);
+      util_dynarray_foreach(&env->queue.ts_mat.host_ops,
+                            struct hk_host_ts_alias_op, op) {
+         assert(op->src_bo == &env->bo && op->src_map == env->slots &&
+                op->src_handle == ROUTE_HANDLE && op->src_offset_B == 0 &&
+                op->dst_bo == &env->bo && op->dst_map == env->slots &&
+                op->dst_handle == ROUTE_HANDLE && op->dst_offset_B);
+      }
+      for (unsigned i = 0; stripped && i < 12; ++i)
+         assert(table[i] == 0);
+
+      assert(route_submit(env, strip_mask, false));
+      assert(env->mat_mask[0] && env->copy_count == 0 &&
+             route_host_ops(env) == 0);
+
+      if (stripped) {
+         assert(!route_submit(env, NULL, false));
+         assert(env->copy_count == 11 && route_host_ops(env) == 0);
+         for (unsigned i = 0; i < 12; ++i)
+            assert(table[i] == (i ? env->va.addr : 0));
+      }
+      route_env_destroy(env);
+   }
+
+   /* Each stream picks for itself: 0 to 2 are copied, 10 to 12 are not used
+    * again, and of 20 to 22 only two are copied. The last one needs a command,
+    * so none of the three is routed. Query 31 is not copied either, and goes to
+    * the host worker next to one the copy takes. */
+   {
+      struct route_env *env = route_env_create();
+      route_render(env, 0, 3);
+      route_render(env, 10, 3);
+      route_render(env, 20, 3);
+      struct hk_cs *split = route_render(env, 29, 2);
+      assert(hk_cs_end_alias_add(split, route_query(env, 31)));
+      struct hk_cs *copy = route_stream(env, HK_CS_CDM);
+      uint64_t *t0 = route_add_copy(copy, 0, 3, ROUTE_COPY_VKD3D);
+      uint64_t *t1 = route_add_copy(copy, 20, 2, ROUTE_COPY_VKD3D);
+      uint64_t *t2 = route_add_copy(copy, 29, 2, ROUTE_COPY_VKD3D);
+      route_copy(env, 22, 1, ROUTE_COPY_WAIT);
+
+      assert(route_submit(env, NULL, true));
+      assert(!env->mat_mask[0] && !env->mat_mask[1] && env->mat_mask[2] &&
+             !env->mat_mask[3] && !env->mat_mask[4] && !env->mat_mask[5]);
+      assert(t0[0] == 0 && t0[1] == env->va.addr && t0[2] == env->va.addr);
+      assert(t1[0] == 0 && t1[1] == 0);
+      assert(t2[0] == 0 && t2[1] == env->va.addr + 29 * 8);
+      assert(env->copy_count == 3 && route_host_ops(env) == 3);
+      route_env_destroy(env);
+   }
+}
+
+static uint32_t
+route_rand(uint32_t *state)
+{
+   *state = *state * 1664525u + 1013904223u;
+   return *state >> 8;
+}
+
+struct alias_wait_arg {
+   struct hk_device *dev;
+   struct hk_queue *queue;
+   struct hk_cmd_buffer *cmd;
+   int done;
+};
+
+static int
+alias_wait_thread(void *data)
+{
+   struct alias_wait_arg *a = data;
+   hk_host_qcopy_wait_conflicts(a->dev, a->queue, &a->cmd, 1, NULL, 0);
+   p_atomic_set(&a->done, 1);
+   return 0;
+}
+
+/* A submission that reads a timestamp alias waits for the host worker to copy
+ * it. Only genuine GPU stalls within HK_HOST_TS_ALIAS_WAIT_WINDOW jobs count
+ * towards HK_HOST_TS_ALIAS_MAX_WAITS on the producing queue, after which that
+ * queue stops leaving aliases to the worker. */
+static void
+check_host_ts_alias_waits(void)
+{
+   reset_mock_syncobj();
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17P);
+   env.dev.host_qcopy_enabled = true;
+   env.dev.ts_alias_pack_enabled = true;
+
+   struct hk_queue q1, q2;
+   init_worker_test_queue(&env, &q1, 1, 2, 4);
+   init_worker_test_queue(&env, &q2, 3, 4, 4);
+
+   alignas(8) uint64_t slots[2] = {0x1234, LIBAGX_QUERY_UNAVAILABLE};
+   alignas(8) uint64_t hold_slots[2] = {0x5678, LIBAGX_QUERY_UNAVAILABLE};
+   struct agx_bo pool_bo = {0};
+   p_atomic_set(&pool_bo.refcnt, 100);
+   const struct hk_host_ts_alias_op op = {
+      .src_bo = &pool_bo,
+      .src_map = slots,
+      .src_handle = 7,
+      .dst_bo = &pool_bo,
+      .dst_map = slots,
+      .dst_handle = 7,
+      .dst_offset_B = 8,
+   };
+   const struct hk_host_ts_alias_op hold_op = {
+      .src_bo = &pool_bo,
+      .src_map = hold_slots,
+      .src_handle = 9,
+      .dst_bo = &pool_bo,
+      .dst_map = hold_slots,
+      .dst_handle = 9,
+      .dst_offset_B = 8,
+   };
+
+   struct hk_cmd_buffer *cmd = alloc_test_cmdbuf(&env.dev);
+   struct hk_cs cs;
+   init_cdm_cs(&cs);
+   cs.cmd = cmd;
+   cs.sync.kind = HK_SYNC_COMPUTE;
+   cs.stats.cmds = 1;
+   cs.query_access = true;
+   list_addtail(&cs.node, &cmd->control_streams);
+
+   /* A job whose GPU point has already signalled does not count even if the
+    * host worker has not retired it yet and signalled_value is still stale.
+    * Hold the FIFO worker behind an unrelated pending job (point 20) while
+    * raising the mock syncobj to 5 so pool 7's job stays armed and unretired
+    * with signalled_value == 4 < 5 == done. */
+   slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+   mock_syncobj_set_point(q1.drm.syncobj, 5);
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 20, 0, &hold_op,
+                                                1, 0, NULL) == VK_SUCCESS);
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 5, 0, &op, 1, 0,
+                                                NULL) == VK_SUCCESS);
+   util_dynarray_clear(&cs.query_access_ranges);
+   hk_cs_note_query_range(&cs, 7, 0, 16);
+   uint64_t waits_before = p_atomic_read(&q1.host_qcopy.stats_conflict_waits);
+   struct alias_wait_arg done_arg = {
+      .dev = &env.dev,
+      .queue = &q1,
+      .cmd = cmd,
+   };
+   thrd_t thr;
+   assert(thrd_create(&thr, alias_wait_thread, &done_arg) == thrd_success);
+   while (p_atomic_read(&q1.host_qcopy.stats_conflict_waits) == waits_before)
+      thrd_yield();
+   assert(!p_atomic_read(&done_arg.done));
+   assert(p_atomic_read(&q1.drm.signalled_value) >= 5);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0);
+   mock_syncobj_set_point(q1.drm.syncobj, 20);
+   thrd_join(thr, NULL);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(slots[1] == slots[0]);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0);
+
+   /* An isolated stall followed by more than HK_HOST_TS_ALIAS_WAIT_WINDOW
+    * worker jobs resets the count instead of accumulating forever. */
+   slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 21, 0, &op, 1, 0,
+                                                NULL) == VK_SUCCESS);
+   struct alias_wait_arg first_arg = {
+      .dev = &env.dev,
+      .queue = &q1,
+      .cmd = cmd,
+   };
+   assert(thrd_create(&thr, alias_wait_thread, &first_arg) == thrd_success);
+   while (p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0)
+      thrd_yield();
+   assert(!p_atomic_read(&first_arg.done));
+   mock_syncobj_set_point(q1.drm.syncobj, 21);
+   thrd_join(thr, NULL);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(slots[1] == slots[0]);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 1);
+
+   q1.host_qcopy.next_point += HK_HOST_TS_ALIAS_WAIT_WINDOW + 1;
+   q1.host_qcopy.completed_point = q1.host_qcopy.next_point;
+
+   /* Genuine GPU stalls within the window count on the producing queue (q1),
+    * whether q1 or another queue (q2) is waiting. */
+   for (unsigned i = 0; i < HK_HOST_TS_ALIAS_MAX_WAITS; ++i) {
+      const uint64_t point = 25 + i;
+      struct hk_queue *waiter = (i & 1) ? &q2 : &q1;
+      const uint32_t expected_before = (i == 0) ? 1 : i;
+      slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, point, 0, &op,
+                                                   1, 0, NULL) == VK_SUCCESS);
+
+      /* Another pool's queries: no wait. */
+      util_dynarray_clear(&cs.query_access_ranges);
+      hk_cs_note_query_range(&cs, 8, 0, 16);
+      hk_host_qcopy_wait_conflicts(&env.dev, waiter, &cmd, 1, NULL, 0);
+      assert(p_atomic_read(&q1.host_qcopy.inflight) == 1);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == expected_before);
+
+      util_dynarray_clear(&cs.query_access_ranges);
+      hk_cs_note_query_range(&cs, 7, 0, 16);
+      waits_before = p_atomic_read(&waiter->host_qcopy.stats_conflict_waits);
+      struct alias_wait_arg arg = {
+         .dev = &env.dev,
+         .queue = waiter,
+         .cmd = cmd,
+      };
+      assert(thrd_create(&thr, alias_wait_thread, &arg) == thrd_success);
+      while (p_atomic_read(&waiter->host_qcopy.stats_conflict_waits) ==
+             waits_before)
+         thrd_yield();
+      assert(!p_atomic_read(&arg.done));
+      mock_syncobj_set_point(q1.drm.syncobj, point);
+      thrd_join(thr, NULL);
+      hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+      assert(slots[1] == slots[0]);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == i + 1);
+      assert(p_atomic_read(&q2.host_qcopy.ts_alias_waits) == 0);
+
+      /* The alias is there now: no wait. */
+      hk_host_qcopy_wait_conflicts(&env.dev, waiter, &cmd, 1, NULL, 0);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == i + 1);
+      assert(p_atomic_read(&q2.host_qcopy.ts_alias_waits) == 0);
+   }
+
+   util_dynarray_fini(&cs.query_access_ranges);
+   hk_host_qcopy_worker_finish(&env.dev, &q2);
+   hk_host_qcopy_worker_finish(&env.dev, &q1);
+   free(cmd);
+   query_test_env_fini(&env);
+
+   /* The worker only loses the aliases that it would have copied. */
+   for (unsigned waits = HK_HOST_TS_ALIAS_MAX_WAITS - 1;
+        waits <= HK_HOST_TS_ALIAS_MAX_WAITS; ++waits) {
+      for (unsigned copied = 0; copied < 2; ++copied) {
+         const bool host = waits < HK_HOST_TS_ALIAS_MAX_WAITS;
+         struct route_env *renv = route_env_create();
+         renv->queue.host_qcopy.ts_alias_waits = waits;
+         route_render(renv, 0, 3);
+         if (copied)
+            route_copy(renv, 0, 3, ROUTE_COPY_VKD3D);
+
+         assert(route_submit(renv, NULL, true) == (!copied && !host));
+         assert(renv->mat_mask[0] == (!copied && !host));
+         assert(route_host_ops(renv) == (!copied && host ? 2 : 0));
+         assert(renv->copy_count == (copied ? 2 : 0));
+         route_env_destroy(renv);
+      }
+   }
+}
+
+/* Random submissions, run command by command as routed: the kernel publishes
+ * the end timestamp of each stream, commands added for the aliases store them
+ * right after it, copies run the shader's code, and the host worker comes last.
+ * Every copy and the queries left at the end must hold what they would if each
+ * command had stored all of its queries itself. */
+static void
+check_ts_alias_routes_random(void)
+{
+   enum { QUERIES = 12, OPS = 8, ROUNDS = 40000 };
+   uint32_t seed = 1;
+   unsigned by_copy = 0, by_host = 0, by_command = 0;
+
+   for (unsigned round = 0; round < ROUNDS; ++round) {
+      struct route_env *env = route_env_create();
+      struct {
+         enum { STAMP, COPY, RESET } op;
+         unsigned first, count, stream;
+         uint64_t *table;
+      } ops[OPS];
+      const unsigned n = 2 + route_rand(&seed) % (OPS - 1);
+
+      for (unsigned i = 0; i < n; ++i) {
+         const unsigned kind = route_rand(&seed) % 8;
+         const unsigned first = route_rand(&seed) % QUERIES;
+         const unsigned count = 1 + route_rand(&seed) % (QUERIES - first);
+         ops[i].first = first;
+         ops[i].count = count;
+         ops[i].table = NULL;
+         /* A copy or reset may join the stream of the one before. */
+         struct hk_cs *cs = NULL;
+         if (kind >= 4) {
+            cs = i && ops[i - 1].op != STAMP && route_rand(&seed) % 2
+                    ? env->streams[env->count - 1]
+                    : route_stream(env, HK_CS_CDM);
+            if (route_rand(&seed) % 4 == 0)
+               route_add_occlusion(cs);
+         }
+         if (kind < 4) {
+            ops[i].op = STAMP;
+            ops[i].count = MIN2(count, 4);
+            route_render(env, first, ops[i].count);
+         } else if (kind < 7) {
+            const unsigned r = route_rand(&seed) % 8;
+            ops[i].op = COPY;
+            ops[i].table = route_add_copy(cs, first, count,
+                                          r == 0   ? ROUTE_COPY_WAIT
+                                          : r == 1 ? ROUTE_COPY_TABLE
+                                                   : ROUTE_COPY_VKD3D);
+         } else {
+            ops[i].op = RESET;
+            route_add_reset(cs, first, count);
+         }
+         ops[i].stream = env->count - 1;
+      }
+
+      const bool host_ok = route_rand(&seed) % 4 != 0;
+      const bool need = route_submit(env, NULL, host_ok);
+      by_copy += env->copy_count;
+      by_host += route_host_ops(env);
+      assert(host_ok || !route_host_ops(env));
+
+      uint64_t expected[QUERIES];
+      for (unsigned q = 0; q < QUERIES; ++q)
+         expected[q] = LIBAGX_QUERY_UNAVAILABLE;
+      bool any = false;
+      for (unsigned i = 0; i < n; ++i) {
+         const uint64_t stamp = 100 + i;
+         const bool command = env->mat_mask[ops[i].stream];
+         any |= command;
+         assert(!command || (ops[i].op == STAMP && ops[i].count > 1));
+         for (unsigned k = 0; k < ops[i].count && ops[i].op != COPY; ++k) {
+            const unsigned q = ops[i].first + k;
+            expected[q] =
+               ops[i].op == STAMP ? stamp : LIBAGX_QUERY_UNAVAILABLE;
+            if (ops[i].op == RESET || k == 0 || command)
+               env->slots[q] = expected[q];
+         }
+         if (command)
+            by_command += ops[i].count - 1;
+         if (ops[i].op == COPY) {
+            uint64_t want[QUERIES], got[QUERIES];
+            memset(want, 0x55, sizeof(want));
+            memset(got, 0x55, sizeof(got));
+            for (unsigned k = 0; k < ops[i].count; ++k) {
+               if (expected[ops[i].first + k] != LIBAGX_QUERY_UNAVAILABLE)
+                  want[k] = expected[ops[i].first + k];
+            }
+            route_run_copy(env, ops[i].first, ops[i].count, ops[i].table, got);
+            if (memcmp(want, got, sizeof(want))) {
+               fprintf(stderr, "alias routes, round %u: copy %u is wrong\n",
+                       round, i);
+               abort();
+            }
+         }
+      }
+      assert(any == need);
+      hk_host_ts_alias_execute(env->queue.ts_mat.host_ops.data,
+                               route_host_ops(env));
+      if (memcmp(env->slots, expected, sizeof(expected))) {
+         fprintf(stderr, "alias routes, round %u: queries are wrong\n", round);
+         abort();
+      }
+      route_env_destroy(env);
+   }
+   /* All three routes were taken often. */
+   assert(by_copy > ROUNDS / 20 && by_host > ROUNDS / 20 &&
+          by_command > ROUNDS / 20);
 }
 
 int
@@ -5507,10 +6639,14 @@ main(int argc, char **argv)
    for (unsigned q = 0; q < ARRAY_SIZE(many_queues); ++q)
       hk_query_stamps_clear_queue(&dev, &many_queues[q]);
 
-   /* Conflict scan budget: a retired stamp followed by > 4096 live stamps
-    * fails closed in O(1) bounded time without retiring in place or rebuilding
-    * the hash index under the lock. Keep point 199 unsignalled while inserting
-    * all stamps so insertion-time pruning cannot remove it before the checks. */
+   /* Hash-indexed conflict lookup vs linear scan budget: with > 4096 live
+    * stamps, small aligned ranges resolve via slot_index in O(words * queues)
+    * without hitting the linear scan budget or mutating pending[]/slot_index[],
+    * disjoint pools reject in O(1) via pending_handle_mask, while a large
+    * range (> 256 words) falls back to the budgeted linear scan and fails
+    * closed in O(1) bounded time without retiring or rebuilding. Keep point
+    * 199 unsignalled while inserting all stamps so insertion-time pruning
+    * cannot remove it before the checks. */
    p_atomic_set(&q1.drm.signalled_value, 198);
    mock_syncobj_points[1] = 198;
    const size_t base_budget_size = dev.query_stamps.pending.size;
@@ -5539,14 +6675,31 @@ main(int argc, char **argv)
    p_atomic_set(&q1.drm.signalled_value, 199);
    mock_syncobj_points[1] = 199;
    uint32_t *const slot_index_before = dev.query_stamps.slot_index;
+   /* Retired slot [0, 8) resolves cleanly via O(1) hash probe (no false budget fail). */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 300, 0, 8);
-   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);
    util_dynarray_fini(&cons.query_access_ranges);
+   /* Live slot [8, 16) still reports conflict via hash probe (both other submit and same submit). */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 8, 16);
+   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(hk_query_stamps_conflict(&dev, &q1, 200, &cons));
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Disjoint pool rejects in O(1) via pending_handle_mask without touching pending[]. */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 301, 0, 8);
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(dev.query_stamps.pending.size == before_budget_check);
+   assert(dev.query_stamps.slot_index == slot_index_before);
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Large non-overlapping range (> 256 words) on same handle falls back to
+    * the linear scan and fails closed on HK_QUERY_STAMPS_CONFLICT_BUDGET
+    * without mutating pending[] or slot_index[]. */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 5000 * 8, 5300 * 8);
    assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);
@@ -5851,6 +7004,249 @@ main(int argc, char **argv)
    check_host_qcopy_heap_reset_and_monotonic();
    check_host_qcopy_robust_index_unshatter();
    check_host_ts_alias_and_hazards();
+   check_ts_alias_copy_route();
+   check_host_ts_alias_waits();
+   check_ts_alias_routes_random();
+   /* Verify 2-way gpu_access_hint deduplicates across >64 distinct entries
+    * and remains sound across prune/reuse without growing unboundedly. */
+   {
+      struct hk_device hdev;
+      memset(&hdev, 0, sizeof(hdev));
+      hdev.dev.fd = -1;
+      hdev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_query_stamps_init(&hdev);
+
+      struct hk_queue hq;
+      memset(&hq, 0, sizeof(hq));
+      p_atomic_set(&hq.drm.signalled_value, 0);
+
+      for (uint32_t i = 0; i < 80; ++i) {
+         struct hk_cs cs;
+         init_cdm_cs(&cs);
+         hk_cs_note_query_range(&cs, 100u + i, 0, 8);
+         hk_query_stamps_note_cs(&hdev, &hq, 10, &cs);
+         util_dynarray_fini(&cs.query_access_ranges);
+      }
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Pick an entry strictly past the old 64-entry scan window (idx < 16)
+       * that remains resident in the 2-way hint table regardless of stack ASLR
+       * on &hq, and verify O(1) in-place deduplication. */
+      uint32_t probe_idx = UINT32_MAX;
+      for (size_t s = 0; s < ARRAY_SIZE(hdev.query_stamps.gpu_access_hint); ++s) {
+         const uint32_t raw = hdev.query_stamps.gpu_access_hint[s];
+         if (raw >= 1u && raw <= 16u) {
+            probe_idx = raw - 1u;
+            break;
+         }
+      }
+      assert(probe_idx < 16u);
+      const uint32_t probe_handle = 100u + probe_idx;
+      const uint32_t other_handle = 100u + (probe_idx == 0u ? 1u : 0u);
+
+      struct hk_cs dup_cs;
+      init_cdm_cs(&dup_cs);
+      hk_cs_note_query_range(&dup_cs, probe_handle, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 25, &dup_cs);
+      util_dynarray_fini(&dup_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Advance signalled_value past point 10 and trigger prune: the re-noted
+       * entry (point 25) survives while stale hint indices remain safe. */
+      p_atomic_set(&hq.drm.signalled_value, 15);
+      hdev.query_stamps.gpu_access_prune_threshold = 1;
+      struct hk_cs post_cs;
+      init_cdm_cs(&post_cs);
+      hk_cs_note_query_range(&post_cs, 999u, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 30, &post_cs);
+      util_dynarray_fini(&post_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 2);
+
+      /* Re-noted entry (point 25) still conflicts with host reset while pruned
+       * peer entry (point 10) does not. */
+      struct hk_query_pool p_live = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = probe_handle,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_query_pool p_pruned = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = other_handle,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_ts_query_reset r_live = {.pool = &p_live, .first_query = 0, .query_count = 1};
+      struct hk_ts_query_reset r_pruned = {.pool = &p_pruned, .first_query = 0, .query_count = 1};
+      assert(hk_query_stamps_host_reset_conflict(&hdev, &r_live, 1, NULL));
+      assert(!hk_query_stamps_host_reset_conflict(&hdev, &r_pruned, 1, NULL));
+
+      hk_query_stamps_finish(&hdev);
+   }
+
+   /* Multi-usage host_qcopy eligibility, 64B line conflicts, same-submit BDA
+    * barriers, and pre-registration untracked transfer checks. */
+   {
+      struct hk_device_memory mem = {0};
+      struct hk_buffer buf = {
+         .vk = {
+            .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+            .create_flags = 0,
+         },
+         .storage_backing_handle = 1,
+         .va_bind_tracked = true,
+         .qcopy_dst_mem = &mem,
+      };
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      assert(!hk_buffer_qcopy_dst_mem_is_safe(&buf));
+
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = 0;
+
+      buf.va_bind_tracked = false;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.va_bind_tracked = true;
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      mem.has_image_binding = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_image_binding = false;
+      mem.has_sparse_qcopy_alias = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_sparse_qcopy_alias = false;
+      mem.has_qcopy_disallowed_usage = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_qcopy_disallowed_usage = false;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.qcopy_gpu_conflict_demoted = false;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      struct hk_device udev = {0};
+      udev.dev.chip = AGX_CHIP_G17P;
+      udev.host_qcopy_enabled = true;
+
+      struct hk_host_qcopy_op multi_op = {
+         .pool_handle = 11,
+         .pool_offset = 0,
+         .pool_stride = 8,
+         .first_query = 0,
+         .query_count = 1,
+         .dst_va = 0x90000,
+         .dst_size = 8,
+         .dst_mem = &mem,
+         .dst_bind_gen = 2,
+         .dst_multi_usage = true,
+      };
+
+      /* 64B cache-line conflict for multi-usage slabs (same line conflicts;
+       * next 64B line does not). */
+      struct hk_cmd_buffer *cb_qc = alloc_test_cmdbuf(&udev);
+      cb_qc->qcopy_record_gen = 2;
+      struct hk_cs qc_cs;
+      init_host_qcopy_test_cs(&qc_cs, cb_qc, &multi_op, 7, false);
+      qc_cs.qcopy_mem_barrier_gen = 1;
+      qc_cs.qcopy_exec_barrier_gen = 1;
+
+      struct hk_cmd_buffer *cb_next = alloc_test_cmdbuf(&udev);
+      cb_next->qcopy_record_gen = 2;
+      struct hk_cs next_cs;
+      init_cdm_cs(&next_cs);
+      next_cs.cmd = cb_next;
+      next_cs.sync.kind = HK_SYNC_XFER;
+      next_cs.stats.cmds = 1;
+      list_addtail(&next_cs.node, &cb_next->control_streams);
+
+      bool mask[4];
+      uint8_t fb[4];
+      unsigned ops_out = 0;
+      struct hk_cmd_buffer *pair[] = {cb_qc, cb_next};
+
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90010, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE);
+
+      util_dynarray_clear(&next_cs.qcopy_dst_writes);
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90040, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      assert(mask[0] && ops_out == 1);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) == 0);
+      util_dynarray_fini(&next_cs.qcopy_dst_writes);
+
+      /* Pre-registration untracked host transfer blocks only CBs recorded
+       * before dst_bind_gen. */
+      cb_next->qcopy_had_untracked_host_xfer = true;
+      cb_next->qcopy_record_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      cb_next->qcopy_record_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED);
+      cb_next->qcopy_had_untracked_host_xfer = false;
+      cb_next->qcopy_record_gen = 2;
+
+      /* Same-submit BDA barrier + shader checks. */
+      next_cs.sync.kind = HK_SYNC_COMPUTE;
+      next_cs.stats.calls = 1;
+      next_cs.uses_bda = true;
+      next_cs.bda_mem_barrier_gen = 1;
+      /* BDA not queried yet -> no BDA hazard. */
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* BDA queried + cross-CB mem barrier before next_cs -> blocked! */
+      mem.qcopy_bda_queried = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* No mem barrier before next_cs (bda_mem_barrier_gen == 0 and no
+       * barrier in cb_qc after qc_cs) -> still allowed! */
+      next_cs.bda_mem_barrier_gen = 0;
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* Barrier at end of cb_qc after qc_cs -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Execution-only barrier + writes_bda -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      next_cs.uses_bda = false;
+      next_cs.writes_bda = true;
+      next_cs.bda_exec_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Demoted mem is rejected immediately at selection time. */
+      next_cs.writes_bda = false;
+      next_cs.bda_exec_barrier_gen = 0;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+
+      util_dynarray_fini(&qc_cs.host_qcopies);
+      free(cb_qc);
+      free(cb_next);
+   }
+
    puts("hk_query_stamps: ok");
    return 0;
 }

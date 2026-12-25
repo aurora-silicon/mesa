@@ -92,6 +92,54 @@ test_vkd3d_multisample_bounded_layer_zero(void)
 }
 
 static void
+test_vkd3d_m5_layered_native_imageblock_bounded_layer_zero(void)
+{
+   /* M5's layered native-imageblock layout reserves one empty 8-byte sample
+    * without colour attachments; it must still collapse from its draws. */
+   struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
+   cs.tib.nr_samples = 1;
+   cs.tib.native_imageblock = true;
+   cs.tib.layered = true;
+   cs.tib.sample_size_B = 8;
+   cs.stats.cmds = 2;
+   cs.layer_zero_draws = 2;
+   cs.attachmentless_bounded_draws = 2;
+   cs.attachmentless_max_x = 1280;
+   cs.attachmentless_max_y = 720;
+   CHECK(hk_attachmentless_render(&cs),
+         "M5 1x layered native-imageblock pass without attachments");
+
+   uint32_t w = 0, h = 0, layers = 0;
+   hk_attachmentless_vdm_bounds(&cs, &w, &h, &layers);
+   CHECK(w == 1280 && h == 720 && layers == 1,
+         "M5 layered attachmentless bounds to 1280x720x1, got %ux%ux%u",
+         w, h, layers);
+
+   cs.tib.logical_format[0] = PIPE_FORMAT_R32_FLOAT;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 layered native-imageblock colour attachment");
+
+   cs.tib.logical_format[0] = PIPE_FORMAT_NONE;
+   cs.tib.sample_size_B = 16;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 layered native-imageblock layout with 16-byte storage");
+
+   cs.tib.sample_size_B = 8;
+   cs.tib.layered = false;
+   CHECK(!hk_attachmentless_render(&cs),
+         "M5 unlayered native-imageblock layout with storage");
+
+   cs.tib.native_imageblock = false;
+   cs.tib.layered = true;
+   CHECK(!hk_attachmentless_render(&cs),
+         "non-native-imageblock layered 1x layout with storage");
+
+   cs.tib.layered = false;
+   CHECK(!hk_attachmentless_render(&cs),
+         "non-native-imageblock unlayered 1x layout with storage");
+}
+
+static void
 test_rasterizer_discard_clamps_to_1x1(void)
 {
    struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
@@ -184,16 +232,51 @@ test_attachments_and_empty_tiles_excluded(void)
          "area_x1/y1 still clamps to 64x32x1, got %ux%ux%u", w, h, layers);
 }
 
+static void
+test_g18g_partial_depth_render_bounds(void)
+{
+   struct hk_cs cs = make_attachmentless_cs(256, 256, 1);
+   cs.cr.depth.buffer = 0x1000;
+   cs.cr.zls_width = 1920;
+   cs.cr.zls_height = 1080;
+
+   struct agx_device dev = {.chip = AGX_CHIP_G18G};
+   struct agx_aurora_v2_state *fake_v2 = (struct agx_aurora_v2_state *)(uintptr_t)1;
+   uint32_t w = 0, h = 0, layers = 0;
+
+   /* Legacy drm/asahi keeps full ZLS bounds on G18G. */
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 1920 && h == 1080 && layers == 1,
+         "G18G drm/asahi expands depth pass to 1920x1080x1, got %ux%ux%u",
+         w, h, layers);
+
+   /* drm/aurora keeps sub-rectangle render bounds on G18G. */
+   dev.aurora_v2 = fake_v2;
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 256 && h == 256 && layers == 1,
+         "G18G drm/aurora keeps sub-rect 256x256x1, got %ux%ux%u",
+         w, h, layers);
+
+   /* M5 keeps sub-rectangle render bounds regardless of backend. */
+   dev.chip = AGX_CHIP_G17G;
+   dev.aurora_v2 = NULL;
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 256 && h == 256 && layers == 1,
+         "G17G keeps sub-rect 256x256x1, got %ux%ux%u", w, h, layers);
+}
+
 int
 main(void)
 {
    test_empty_attachmentless();
    test_vkd3d_bounded_layer_zero();
    test_vkd3d_multisample_bounded_layer_zero();
+   test_vkd3d_m5_layered_native_imageblock_bounded_layer_zero();
    test_rasterizer_discard_clamps_to_1x1();
    test_multiview_keeps_layers_but_bounds_xy();
    test_untracked_emitter_disqualifies_both();
    test_attachments_and_empty_tiles_excluded();
+   test_g18g_partial_depth_render_bounds();
 
    if (failures) {
       fprintf(stderr, "test-hk-attachmentless: %u failure(s)\n", failures);

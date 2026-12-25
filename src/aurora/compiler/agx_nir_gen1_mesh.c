@@ -5,6 +5,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/u_math.h"
+#include "libagx.h"
 #include <string.h>
 #define M5_REFUSE() return false
 
@@ -346,7 +347,7 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 }
 
 #define USER_VARYINGS BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32)
-#define MESH_CLIP_SLOTS (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)
+#define MESH_DISTANCE_SLOTS BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 4)
 #define PRIMITIVE_SLOTS (USER_VARYINGS | VARYING_BIT_PRIMITIVE_ID | \
                          VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)
 
@@ -426,8 +427,9 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
             if (slot == VARYING_SLOT_PSIZ &&
                 s->info.mesh.primitive_type != MESA_PRIM_POINTS)
                continue;
-            if (slot >= 64 || !((USER_VARYINGS | VARYING_BIT_PSIZ | MESH_CLIP_SLOTS) &
-                                BITFIELD64_BIT(slot)))
+            if (slot >= 64 ||
+                !((USER_VARYINGS | VARYING_BIT_PSIZ | MESH_DISTANCE_SLOTS) &
+                  BITFIELD64_BIT(slot)))
                M5_REFUSE();
             const unsigned end = nir_intrinsic_component(i) +
                                  util_last_bit(nir_intrinsic_write_mask(i));
@@ -462,11 +464,13 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
        AGX_G17P_MESH_STORAGE_MAX_B)
       M5_REFUSE();
 
-   /* Cull distances follow the clip distances in the CLIP_DIST slots. They
-    * are user words for the fragment shader; agx_nir_lower_gen1_mesh drops
-    * the primitives they cull. */
-   const bool clip_written = varyings->components[VARYING_SLOT_CLIP_DIST0] ||
-                             varyings->components[VARYING_SLOT_CLIP_DIST1];
+   /* Cull distances follow the clip distances in the CLIP_DIST slots, or are
+    * in the CULL_DIST slots (agx_nir_separate_cull_distances()). They are user
+    * words for the fragment shader; agx_nir_lower_gen1_mesh drops the
+    * primitives they cull. */
+   bool clip_written = false;
+   u_foreach_bit64(slot, MESH_DISTANCE_SLOTS)
+      clip_written |= varyings->components[slot] != 0;
    if (clip_written != (s->info.clip_distance_array_size +
                         s->info.cull_distance_array_size != 0))
       M5_REFUSE();
@@ -539,13 +543,13 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
       }
       user += v->clip_count;
    }
-   /* The CLIP_DIST slots are user words, in front of the clip group. */
+   /* The distance slots are user words, in front of the clip group. */
    for (unsigned slot = 0; slot < 64; ++slot) {
       if (!v->components[slot])
          continue;
       if (slot == VARYING_SLOT_PSIZ)
          continue;
-      if ((!((USER_VARYINGS | MESH_CLIP_SLOTS) & BITFIELD64_BIT(slot)) &&
+      if ((!((USER_VARYINGS | MESH_DISTANCE_SLOTS) & BITFIELD64_BIT(slot)) &&
            !(slot == AGX_MESH_PRIMITIVE_PAGE_SLOT && v->primitive_stride_B != 0 &&
              v->components[slot] == PAGE_CARRIER_WORDS) &&
            !(slot == AGX_LINE_STIPPLE_SLOT && v->line_stipple_root_B != 0 &&
@@ -599,42 +603,6 @@ nir_line_stipple_clip_plane(nir_builder *b, nir_def *a, nir_def *bv,
    *t1 = nir_bcsel(b, neg, nir_fmin(b, *t1, t), *t1);
 }
 
-static nir_def *
-nir_line_stipple_exits_diamond(nir_builder *b, nir_def *x0, nir_def *y0,
-                               nir_def *x1, nir_def *y1, nir_def *cx,
-                               nir_def *cy)
-{
-   nir_def *half = nir_imm_float(b, 0.5f);
-   nir_def *in1 = nir_flt(
-      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x1, cx)),
-                  nir_fabs(b, nir_fsub(b, y1, cy))),
-      half);
-   nir_def *in0 = nir_flt(
-      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x0, cx)),
-                  nir_fabs(b, nir_fsub(b, y0, cy))),
-      half);
-
-   nir_def *dx = nir_fsub(b, x1, x0);
-   nir_def *dy = nir_fsub(b, y1, y0);
-   nir_def *rx = nir_fsub(b, x0, cx);
-   nir_def *ry = nir_fsub(b, y0, cy);
-
-   nir_def *t0 = nir_imm_float(b, 0.0f);
-   nir_def *t1 = nir_imm_float(b, 1.0f);
-   nir_def *p_xy = nir_fadd(b, rx, ry);
-   nir_def *d_xy = nir_fadd(b, dx, dy);
-   nir_def *p_my = nir_fsub(b, rx, ry);
-   nir_def *d_my = nir_fsub(b, dx, dy);
-
-   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_xy), nir_fneg(b, d_xy), &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_my), nir_fneg(b, d_my), &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_my), d_my, &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_xy), d_xy, &t0, &t1);
-
-   nir_def *crosses = nir_flt(b, t0, t1);
-   return nir_iand(b, nir_inot(b, in1), nir_ior(b, in0, crosses));
-}
-
 nir_def *
 agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
                                  uint16_t root_B, bool z_already_0_1)
@@ -685,6 +653,10 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *y0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 1), rcp_w0), sy, ty);
    nir_def *x1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 0), rcp_w1), sx, tx);
    nir_def *y1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 1), rcp_w1), sy, ty);
+   x0 = libagx_line_stipple_snap(b, x0);
+   y0 = libagx_line_stipple_snap(b, y0);
+   x1 = libagx_line_stipple_snap(b, x1);
+   y1 = libagx_line_stipple_snap(b, y1);
 
    nir_def *wdx = nir_fsub(b, x1, x0);
    nir_def *wdy = nir_fsub(b, y1, y0);
@@ -695,30 +667,20 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *u1 = nir_bcsel(b, is_y_major, y1, x1);
    nir_def *v1 = nir_bcsel(b, is_y_major, x1, y1);
 
-   nir_def *even_w = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
-   nir_def *half = nir_imm_float(b, 0.5f);
-   v0 = nir_bcsel(b, even_w, nir_fsub(b, v0, half), v0);
-   v1 = nir_bcsel(b, even_w, nir_fsub(b, v1, half), v1);
-
-   nir_def *dir = nir_bcsel(b, nir_flt(b, u0, u1), nir_imm_int(b, 1),
-                            nir_imm_int(b, -1));
-   nir_def *i0 = nir_f2i32(b, nir_ffloor(b, u0));
-   nir_def *cu = nir_fadd(b, nir_i2f32(b, i0), half);
-   nir_def *du = nir_fsub(b, u1, u0);
-   nir_def *v_mid = nir_fadd(b, v0,
-                             nir_fmul(b, nir_fsub(b, v1, v0),
-                                      nir_fdiv(b, nir_fsub(b, cu, u0), du)));
-   nir_def *j_mid = nir_f2i32(b, nir_ffloor(b, v_mid));
-
-   nir_def *exits = nir_imm_false(b);
-   for (int dj = -1; dj <= 1; ++dj) {
-      nir_def *cv = nir_fadd(b, nir_i2f32(b, nir_iadd_imm(b, j_mid, dj)), half);
-      exits = nir_ior(b, exits,
-                      nir_line_stipple_exits_diamond(b, u0, v0, u1, v1, cu, cv));
-   }
+   nir_def *wide = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
+   nir_def *forward = nir_flt(b, u0, u1);
+   nir_def *dir = nir_bcsel(b, forward, nir_imm_int(b, 1), nir_imm_int(b, -1));
+   nir_def *i0 = libagx_line_stipple_col(b, u0, is_y_major);
+   nir_def *exits =
+      libagx_line_stipple_col_exits(b, u0, v0, u1, v1, i0, wide, is_y_major);
 
    nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
-   return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
+   start_coord = libagx_line_stipple_visible_col(b, start_coord, u0, u1,
+                                                 is_y_major, sy, ty);
+   /* As line_stipple_start(). */
+   nir_def *start = nir_ior(b, nir_ishl_imm(b, start_coord, 1),
+                            nir_b2i32(b, nir_inot(b, forward)));
+   return nir_vec2(b, start, nir_b2i32(b, is_y_major));
 }
 
 bool
@@ -734,7 +696,7 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       (s->info.per_primitive_outputs & ~(VARYING_BIT_PRIMITIVE_INDICES | PRIMITIVE_SLOTS |
                                          VARYING_BIT_CULL_PRIMITIVE)) ||
       (s->info.outputs_written & ~s->info.per_primitive_outputs) &
-         ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_CLIP_SLOTS|USER_VARYINGS|
+         ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_DISTANCE_SLOTS|USER_VARYINGS|
            (varyings->vertex_layer ? VARYING_BIT_LAYER : 0)) ||
       !varyings_valid(varyings))
       M5_REFUSE();
@@ -786,8 +748,15 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          pinned[p] = true;
       const unsigned clip_sz = s->info.clip_distance_array_size;
       const unsigned cull_sz = s->info.cull_distance_array_size;
-      for (unsigned d = clip_sz; d < clip_sz + cull_sz; ++d) {
-         unsigned p = varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+      const bool separate_cull = varyings->components[VARYING_SLOT_CULL_DIST0] ||
+                                 varyings->components[VARYING_SLOT_CULL_DIST1];
+      for (unsigned i = 0; i < cull_sz; ++i) {
+         const unsigned d = separate_cull ? i : clip_sz + i;
+         unsigned p =
+            varyings->first[(separate_cull ? VARYING_SLOT_CULL_DIST0
+                                           : VARYING_SLOT_CLIP_DIST0) +
+                            d / 4] +
+            d % 4;
          if (p < ARRAY_SIZE(pinned))
             pinned[p] = true;
       }
@@ -1149,6 +1118,8 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       nir_def *storage = varyings->primitive_stride_B
          ? nir_pack_64_2x32(&b, nir_load_mesh_primitive_storage_agx(&b)) : NULL;
       const unsigned prim_words = storage ? (varyings->primitive_stride_B / 4) : 0;
+      const bool separate = varyings->components[VARYING_SLOT_CULL_DIST0] ||
+                            varyings->components[VARYING_SLOT_CULL_DIST1];
       if (physical_threads >= 32 && prim_words <= 8) {
          /* 32-lane subgroup-parallel compaction in API order. All 32 lanes of
           * subgroup 0 read batch [base, base+32) before any lane writes
@@ -1197,9 +1168,13 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                   ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
                        nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
                   : nir_imm_false(&b);
-               for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
+               for (unsigned i = 0; i < cull_size; ++i) {
+                  const unsigned d = separate ? i : clip_size + i;
                   const unsigned plane =
-                     varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+                     varyings->first[(separate ? VARYING_SLOT_CULL_DIST0
+                                               : VARYING_SLOT_CLIP_DIST0) +
+                                     d / 4] +
+                     d % 4;
                   nir_def *outside = nir_imm_true(&b);
                   for (unsigned c = 0; c < corners; ++c) {
                      nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
@@ -1298,9 +1273,13 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
                     nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
                : nir_imm_false(&b);
-            for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
+            for (unsigned i = 0; i < cull_size; ++i) {
+               const unsigned d = separate ? i : clip_size + i;
                const unsigned plane =
-                  varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+                  varyings->first[(separate ? VARYING_SLOT_CULL_DIST0
+                                            : VARYING_SLOT_CLIP_DIST0) +
+                                  d / 4] +
+                  d % 4;
                nir_def *outside = nir_imm_true(&b);
                for (unsigned c = 0; c < corners; ++c) {
                   nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
@@ -1573,6 +1552,16 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       }
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
+   if (varyings->viewport_remap_root_B) {
+      /* Last, as everything above reads or moves positions in the viewport of
+       * the application. */
+      const int lv = varyings->primitive_comps[VARYING_SLOT_VIEWPORT]
+         ? (int)arena_offset(&layout, varyings->lv_first) : -1;
+      agx_nir_remap_mesh_viewport(&b, varyings->viewport_remap_root_B, v,
+         s->info.mesh.max_vertices_out,
+         arena_offset(&layout, first_plane(varyings, VARYING_SLOT_POS)),
+         layout.plane_stride, lv);
    }
    if (cull || varyings->clip_m1_1 || line_bias || unweld || primitive_lv ||
        line_stipple || varyings->primitive_stride_B) {

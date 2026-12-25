@@ -14,17 +14,75 @@ libagx_fill(global uint32_t *address, uint32_t value)
 }
 
 KERNEL(256)
-libagx_copy_uint4(global uint4 *dest, global uint4 *src, uint rb_swap__2)
+libagx_copy_uint4(global uint4 *dest, global uint4 *src, uint count_uint4)
 {
    assert((((uintptr_t)dest) & 0xf) == 0);
    assert((((uintptr_t)src) & 0xf) == 0);
 
-   uint4 v = src[cl_global_id.x];
-   if (rb_swap__2) {
-      v = (v & 0xff00ff00u) | ((v & 0x00ff0000u) >> 16) |
-          ((v & 0x000000ffu) << 16);
+   if (count_uint4 == 0u || cl_global_id.x > ((count_uint4 - 1u) >> 2))
+      return;
+
+   uint base = cl_global_id.x * 4u;
+   uint rem = count_uint4 - base;
+   global uint4 *d = dest + base;
+   global uint4 *s = src + base;
+
+   if (rem >= 4u) {
+      uint4 v0 = s[0];
+      uint4 v1 = s[1];
+      uint4 v2 = s[2];
+      uint4 v3 = s[3];
+      d[0] = v0;
+      d[1] = v1;
+      d[2] = v2;
+      d[3] = v3;
+   } else {
+      d[0] = s[0];
+      if (rem >= 2u)
+         d[1] = s[1];
+      if (rem >= 3u)
+         d[2] = s[2];
    }
-   dest[cl_global_id.x] = v;
+}
+
+static inline uint4
+libagx_rb_swap_u8x4(uint4 v)
+{
+   return (v & 0xff00ff00u) | ((v & 0x00ff0000u) >> 16) |
+          ((v & 0x000000ffu) << 16);
+}
+
+KERNEL(256)
+libagx_copy_uint4_rb_swap(global uint4 *dest, global uint4 *src,
+                          uint count_uint4)
+{
+   assert((((uintptr_t)dest) & 0xf) == 0);
+   assert((((uintptr_t)src) & 0xf) == 0);
+
+   if (count_uint4 == 0u || cl_global_id.x > ((count_uint4 - 1u) >> 2))
+      return;
+
+   uint base = cl_global_id.x * 4u;
+   uint rem = count_uint4 - base;
+   global uint4 *d = dest + base;
+   global uint4 *s = src + base;
+
+   if (rem >= 4u) {
+      uint4 v0 = libagx_rb_swap_u8x4(s[0]);
+      uint4 v1 = libagx_rb_swap_u8x4(s[1]);
+      uint4 v2 = libagx_rb_swap_u8x4(s[2]);
+      uint4 v3 = libagx_rb_swap_u8x4(s[3]);
+      d[0] = v0;
+      d[1] = v1;
+      d[2] = v2;
+      d[3] = v3;
+   } else {
+      d[0] = libagx_rb_swap_u8x4(s[0]);
+      if (rem >= 2u)
+         d[1] = libagx_rb_swap_u8x4(s[1]);
+      if (rem >= 3u)
+         d[2] = libagx_rb_swap_u8x4(s[2]);
+   }
 }
 
 KERNEL(32)
@@ -74,24 +132,6 @@ libagx_space_bits_7(uint x)
  * or placed footprint before this kernel is dispatched.  The coordinate
  * guard is a second line of defence against an over-wide launch.
  */
-static uint
-libagx_copy_image_offset(uint x, uint y, uint pitch_B, uint stride_el,
-                         uint tile_width_el, uint tile_height_el,
-                         uint blocksize_B, uint tiled)
-{
-   if (!tiled)
-      return y * pitch_B + x * blocksize_B;
-
-   uint tiles_per_row = (stride_el + tile_width_el - 1) / tile_width_el;
-   uint tile_idx = (y / tile_height_el) * tiles_per_row +
-                   (x / tile_width_el);
-   uint tile_area_el = tile_width_el * tile_height_el;
-   uint morton_el = libagx_space_bits(x & (tile_width_el - 1)) |
-                    (libagx_space_bits(y & (tile_height_el - 1)) << 1);
-
-   return (tile_idx * tile_area_el + morton_el) * blocksize_B;
-}
-
 /* Reduce power-of-two tile geometry on the CPU. Small tiles can use the
  * seven-bit encoder, but legacy AIL mip tails may use larger square tiles.
  * Keep their high coordinate bits just as the generic helper does. */
@@ -116,6 +156,22 @@ libagx_copy_image_offset_pow2(uint x, uint y, uint pitch_B,
       : libagx_space_bits(tile_x) | (libagx_space_bits(tile_y) << 1);
 
    return (tile_idx * tile_area_el + morton_el) * blocksize_B;
+}
+
+static uint
+libagx_copy_image_offset(uint x, uint y, uint pitch_B, uint stride_el,
+                         uint tile_width_el, uint tile_height_el,
+                         uint blocksize_B, uint tiled)
+{
+   if (!tiled)
+      return y * pitch_B + x * blocksize_B;
+
+   uint tw_log2 = 31u - clz(tile_width_el);
+   uint th_log2 = 31u - clz(tile_height_el);
+   uint tiles_per_row = (stride_el + tile_width_el - 1u) >> tw_log2;
+
+   return libagx_copy_image_offset_pow2(x, y, pitch_B, tiles_per_row, tw_log2,
+                                        th_log2, blocksize_B, 1u);
 }
 
 KERNEL2D(8, 8)
@@ -449,8 +505,8 @@ libagx_resolve_unorm8x4(global uint8_t *dest, global uint8_t *src,
    if (id >= width_px * height_px)
       return;
 
-   uint x = id % width_px;
    uint y = id / width_px;
+   uint x = id - y * width_px;
    uint dest_offset_B = libagx_copy_image_offset(
       dest_x_px + x, dest_y_px + y, dest_pitch_B, dest_stride_el,
       dest_tile_width_el, dest_tile_height_el, 4, dest_tiled);
@@ -460,39 +516,75 @@ libagx_resolve_unorm8x4(global uint8_t *dest, global uint8_t *src,
       src_tile_width_el, src_tile_height_el,
       4 * sample_count, src_tiled);
 
-   if (resolve_mode == 0 && sample_count == 4) {
-      uint p0 = *(global uint32_t *)(src + src_offset_B);
-      uint p1 = *(global uint32_t *)(src + src_offset_B + 4);
-      uint p2 = *(global uint32_t *)(src + src_offset_B + 8);
-      uint p3 = *(global uint32_t *)(src + src_offset_B + 12);
-      uint rb = (p0 & 0x00ff00ffu) + (p1 & 0x00ff00ffu) +
-                (p2 & 0x00ff00ffu) + (p3 & 0x00ff00ffu);
-      uint ga = ((p0 >> 8) & 0x00ff00ffu) + ((p1 >> 8) & 0x00ff00ffu) +
-                ((p2 >> 8) & 0x00ff00ffu) + ((p3 >> 8) & 0x00ff00ffu);
+   const global uint32_t *src32 =
+      (const global uint32_t *)(src + src_offset_B);
+
+   if (resolve_mode == 0u && sample_count == 4u) {
+      uint4 s = (((uintptr_t)src) & 0xfu) == 0u
+                   ? *(const global uint4 *)src32
+                   : vload4(0, src32);
+      uint rb = (s.x & 0x00ff00ffu) + (s.y & 0x00ff00ffu) +
+                (s.z & 0x00ff00ffu) + (s.w & 0x00ff00ffu);
+      uint ga = ((s.x >> 8) & 0x00ff00ffu) + ((s.y >> 8) & 0x00ff00ffu) +
+                ((s.z >> 8) & 0x00ff00ffu) + ((s.w >> 8) & 0x00ff00ffu);
       rb = ((rb + 0x00020002u) >> 2) & 0x00ff00ffu;
       ga = ((ga + 0x00020002u) >> 2) & 0x00ff00ffu;
       *(global uint32_t *)(dest + dest_offset_B) = rb | (ga << 8);
-   } else if (resolve_mode == 0 && sample_count == 2) {
-      uint p0 = *(global uint32_t *)(src + src_offset_B);
-      uint p1 = *(global uint32_t *)(src + src_offset_B + 4);
+   } else if (resolve_mode == 0u && sample_count == 2u) {
+      uint2 s = (((uintptr_t)src) & 0x7u) == 0u
+                   ? *(const global uint2 *)src32
+                   : vload2(0, src32);
       *(global uint32_t *)(dest + dest_offset_B) =
-         libagx_average2_unorm8x4(p0, p1);
-   } else {
-      uint packed = 0;
-      for (uint b = 0; b < 4; ++b) {
-         uint sum = 0;
-         uint extrema = resolve_mode == 1 ? 255 : 0;
-         for (uint s = 0; s < sample_count; ++s) {
-            uint value = src[src_offset_B + s * 4 + b];
-            sum += value;
-            extrema = resolve_mode == 1 ? min(extrema, value)
-                                         : max(extrema, value);
-         }
-         packed |= ((resolve_mode
-                        ? extrema
-                        : (sum + sample_count / 2) / sample_count) & 0xffu)
-                   << (b * 8);
+         libagx_average2_unorm8x4(s.x, s.y);
+   } else if (resolve_mode == 0u && sample_count == 8u) {
+      uint4 s0, s1;
+      if ((((uintptr_t)src) & 0xfu) == 0u) {
+         const global uint4 *src4 = (const global uint4 *)src32;
+         s0 = src4[0];
+         s1 = src4[1];
+      } else {
+         s0 = vload4(0, src32);
+         s1 = vload4(1, src32);
       }
+      uint rb = (s0.x & 0x00ff00ffu) + (s0.y & 0x00ff00ffu) +
+                (s0.z & 0x00ff00ffu) + (s0.w & 0x00ff00ffu) +
+                (s1.x & 0x00ff00ffu) + (s1.y & 0x00ff00ffu) +
+                (s1.z & 0x00ff00ffu) + (s1.w & 0x00ff00ffu);
+      uint ga = ((s0.x >> 8) & 0x00ff00ffu) + ((s0.y >> 8) & 0x00ff00ffu) +
+                ((s0.z >> 8) & 0x00ff00ffu) + ((s0.w >> 8) & 0x00ff00ffu) +
+                ((s1.x >> 8) & 0x00ff00ffu) + ((s1.y >> 8) & 0x00ff00ffu) +
+                ((s1.z >> 8) & 0x00ff00ffu) + ((s1.w >> 8) & 0x00ff00ffu);
+      rb = ((rb + 0x00040004u) >> 3) & 0x00ff00ffu;
+      ga = ((ga + 0x00040004u) >> 3) & 0x00ff00ffu;
+      *(global uint32_t *)(dest + dest_offset_B) = rb | (ga << 8);
+   } else if (resolve_mode != 0u) {
+      uint acc = resolve_mode == 1u ? 0xffffffffu : 0u;
+      for (uint s = 0u; s < sample_count; ++s) {
+         uint v = src32[s];
+         uint out = 0u;
+         for (uint b = 0u; b < 4u; ++b) {
+            uint shift = b * 8u;
+            uint a = (acc >> shift) & 0xffu;
+            uint c = (v >> shift) & 0xffu;
+            out |= (resolve_mode == 1u ? min(a, c) : max(a, c)) << shift;
+         }
+         acc = out;
+      }
+      *(global uint32_t *)(dest + dest_offset_B) = acc;
+   } else {
+      uint r = 0u, g = 0u, b = 0u, a = 0u;
+      for (uint s = 0u; s < sample_count; ++s) {
+         uint v = src32[s];
+         r += v & 0xffu;
+         g += (v >> 8) & 0xffu;
+         b += (v >> 16) & 0xffu;
+         a += (v >> 24) & 0xffu;
+      }
+      uint half_sc = sample_count >> 1;
+      uint packed = (((r + half_sc) / sample_count) & 0xffu) |
+                    ((((g + half_sc) / sample_count) & 0xffu) << 8) |
+                    ((((b + half_sc) / sample_count) & 0xffu) << 16) |
+                    ((((a + half_sc) / sample_count) & 0xffu) << 24);
       *(global uint32_t *)(dest + dest_offset_B) = packed;
    }
 }

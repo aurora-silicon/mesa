@@ -534,6 +534,11 @@ check_layered_multisample_pbe(void)
    assert((word0 & 0xf) == 8);
    assert(((word0 >> 58) & 3) == 0);
    assert(((word1 >> 44) & 0xffff) == 11);
+
+   semantic.samples = AGX_SAMPLE_COUNT_4;
+   assert(hk_pack_native_pbe(10, &packed, &semantic));
+   memcpy(&word0, (const uint8_t *)packed.opaque, sizeof(word0));
+   assert(((word0 >> 58) & 3) == 1);
 }
 
 static void
@@ -784,7 +789,7 @@ check_sparse_translation(void)
    const enum agx_chip chips[] = {
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
       AGX_CHIP_G17D, AGX_CHIP_G16G, AGX_CHIP_G15G, AGX_CHIP_G15S,
-      AGX_CHIP_G15C,
+      AGX_CHIP_G15C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -797,7 +802,7 @@ check_sparse_translation(void)
 
    /* Chips without that row do not get it. */
    const enum agx_chip unmeasured[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(unmeasured); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -2351,7 +2356,8 @@ main(void)
       assert(!hk_pack_native_pbe(10, &packed, &semantic));
       semantic.buffer -= 16;
       semantic.page_aligned_layers = true;
-      assert(!hk_pack_native_pbe(10, &packed, &semantic));
+      assert(hk_pack_native_pbe(10, &packed, &semantic));
+      assert(!memcmp(&packed, expected_pbe, sizeof(expected_pbe)));
       semantic.page_aligned_layers = false;
       semantic.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       assert(hk_pack_native_pbe(10, &packed, &semantic));

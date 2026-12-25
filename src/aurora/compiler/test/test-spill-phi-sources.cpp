@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * Phis whose incoming value is spilled on one edge.
@@ -93,12 +94,11 @@ class SpillPhiSources : public testing::Test {
       return phi;
    }
 
-   /* 16 halves: 24 less the 8 kept for memory swaps. els holds x and eight
-    * 32-bit values, two halves over. */
+   /* els holds x and eight 32-bit values, two halves over. */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
    }
 
    agx_instr *phi_in(agx_block *block)
@@ -167,6 +167,37 @@ TEST_F(SpillPhiSources, SpilledPhiKeepsImmediateSource)
    EXPECT_EQ(phi->src[0].type, AGX_INDEX_IMMEDIATE);
    EXPECT_EQ(phi->src[0].value, 9u);
    EXPECT_EQ(memory_writes(entry), 0u);
+}
+
+/* An edge that gives the phi no value writes nothing, whether the phi is
+ * spilled or stays in registers.
+ */
+TEST_F(SpillPhiSources, SpilledPhiKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_TRUE(phi->src[1].memory);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+TEST_F(SpillPhiSources, PhiInRegistersKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), true);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_FALSE(phi->src[1].memory);
+   EXPECT_EQ(fills(then), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
 }
 
 /* A uniform the program writes is read where the phi's value is defined, at
@@ -446,7 +477,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
 
    EXPECT_EQ(memory_writes(b_entry), 1u);
    EXPECT_EQ(memory_writes(b_othen), 0u);
@@ -496,7 +527,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
    agx_compute_liveness(sh);
 
    EXPECT_LE(agx_calc_register_demand(sh, false), 24u);
@@ -810,4 +841,267 @@ TEST_F(SpillPhiSources, PhiWithEvictedRematSourceStaysInRegisters)
    EXPECT_EQ(memory_writes(then), 0u);
    EXPECT_EQ(memory_writes(els), 0u);
    EXPECT_EQ(fills(tail), 0u);
+}
+
+/* Block-entry ELSE_* headers switch the hardware execution mask and must stay
+ * ahead of any spill/reload instructions emitted by min_algorithm() (for
+ * example when a remat-only pass with allow_remat_only_repeat enters an else
+ * block with nW > k and a fallback spill survives spill DCE). */
+TEST_F(SpillPhiSources, RematOnlyPreservesBlockEntryElseHeader)
+{
+   b->shader->occupancy_remat_cap = 24;
+
+   /* In remat-only mode k_remat = 22 halves. Twelve 32-bit non-remat values
+    * (24h) plus a repeatable ALU rep = fadd(live[0], c) using a remat constant
+    * leaves nW = 26h > 22h at els entry. Evicting rep at els entry emits a
+    * fallback spill store; reloading rep for merge's phi has room = 0 (< 2h
+    * needed to materialize c), so the reload falls back to memory and the
+    * spill store survives agx_spill_dce(). It must follow else_fcmp. */
+   b->cursor = agx_after_block(entry);
+   agx_index live[12];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = leaf(1 + i);
+   agx_index c = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_index rep = agx_fadd(b, live[0], c);
+   agx_unit_test(b, rep);
+
+   b->cursor = agx_after_block(then);
+   agx_unit_test(b, rep);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   b->cursor = agx_after_block(els);
+   agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, merge);
+   for (unsigned k = 0; k < 2; ++k)
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = u(30);
+   phi->src[1] = rep;
+   agx_unit_test(b, p);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 24, true);
+
+   agx_instr *first = agx_first_instr(els);
+   ASSERT_NE(first, nullptr);
+   EXPECT_EQ(first->op, AGX_OPCODE_ELSE_FCMP);
+   agx_validate(b->shader, "remat_only else_fcmp header");
+}
+
+/* When loop-header pruning drops doomed W_entry values that never survive to
+ * any backedge, promote backedge-resident loop-used values into the freed
+ * header slots across all GPU families once a second dry run proves zero
+ * in-loop eviction/reload and zero regression on already-surviving header
+ * values. */
+TEST(SpillLoopHeaderPromotion, PromotesBackedgeResidentAfterPruning)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *then_ = agx_test_block(b->shader);
+      agx_block *else_ = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, then_);
+      agx_block_add_successor(header, else_);
+      agx_block_add_successor(then_, latch);
+      agx_block_add_successor(else_, latch);
+      agx_block_add_successor(latch, header);
+      agx_block_add_successor(latch, exit);
+      header->loop_header = true;
+
+      auto leaf = [&](unsigned i) {
+         return agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+      };
+
+      /* Spill all four loop-live values in entry so d1/d2 are in S on both
+       * diamond branches and dropped at latch in dry-run 1, freeing 4 halves
+       * of header entry budget. */
+      b->cursor = agx_after_block(entry);
+      agx_index d1 = leaf(0);
+      agx_index d2 = leaf(1);
+      agx_index kept = leaf(2);
+      agx_index promo = leaf(3);
+      agx_index e0 = leaf(4);
+      agx_index e1 = leaf(5);
+      agx_index e2 = leaf(6);
+      agx_unit_test(b, e0);
+      agx_unit_test(b, e1);
+      agx_unit_test(b, e2);
+
+      b->cursor = agx_after_block(then_);
+      agx_index t0 = leaf(10);
+      agx_unit_test(b, t0);
+      agx_unit_test(b, d1);
+
+      b->cursor = agx_after_block(else_);
+      agx_index t1 = leaf(11);
+      agx_unit_test(b, t1);
+      agx_unit_test(b, d2);
+
+      b->cursor = agx_after_block(latch);
+      agx_unit_test(b, kept);
+      agx_unit_test(b, promo);
+      agx_unit_test(b, kept);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, kept);
+
+      agx_compute_liveness(b->shader);
+      agx_test_spill(b->shader, 6);
+
+      EXPECT_FALSE(b->shader->ra_failed);
+      agx_validate(b->shader, "loop header backedge promotion");
+      agx_compute_liveness(b->shader);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false),
+                6u + agx_reserved_registers(b->shader));
+
+      auto count_fills = [](agx_block *blk) {
+         unsigned n = 0;
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+               n++;
+         }
+         return n;
+      };
+      auto count_stores = [](agx_block *blk) {
+         unsigned n = 0;
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+               n++;
+         }
+         return n;
+      };
+
+      /* promo enters once via entry and stays resident across the entire loop
+       * with zero in-loop fills in latch and zero in-loop spills. */
+      EXPECT_EQ(count_fills(header), 0u);
+      EXPECT_EQ(count_fills(latch), 0u);
+      EXPECT_EQ(count_stores(then_), 0u);
+      EXPECT_EQ(count_stores(else_), 0u);
+      EXPECT_EQ(count_stores(latch), 0u);
+      EXPECT_EQ(count_fills(entry), 2u);
+
+      ralloc_free(mem);
+   }
+}
+
+/* If promoting a backedge-resident candidate would cause that candidate to be
+ * evicted mid-loop, the verification dry run rejects it instead of wasting a
+ * preheader fill and an in-loop eviction. */
+TEST(SpillLoopHeaderPromotion, SkipsCandidateEvictedMidLoop)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *then_ = agx_test_block(b->shader);
+   agx_block *else_ = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, then_);
+   agx_block_add_successor(header, else_);
+   agx_block_add_successor(then_, latch);
+   agx_block_add_successor(else_, latch);
+   agx_block_add_successor(latch, header);
+   agx_block_add_successor(latch, exit);
+   header->loop_header = true;
+
+   auto leaf = [&](unsigned i) {
+      return agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+   };
+
+   b->cursor = agx_after_block(entry);
+   agx_index d1 = leaf(0);
+   agx_index d2 = leaf(1);
+   agx_index kept = leaf(2);
+   agx_index promo = leaf(3);
+   agx_index e0 = leaf(4);
+   agx_index e1 = leaf(5);
+   agx_index e2 = leaf(6);
+   agx_unit_test(b, e0);
+   agx_unit_test(b, e1);
+   agx_unit_test(b, e2);
+
+   /* Two overlapping temporaries in then_ leave room for only kept (2h), so
+    * promoting promo into W_entry(header) would evict promo in then_. */
+   b->cursor = agx_after_block(then_);
+   agx_unit_test(b, d1);
+   agx_index t0 = leaf(10);
+   agx_index t1 = leaf(11);
+   agx_unit_test(b, t0);
+   agx_unit_test(b, t1);
+
+   b->cursor = agx_after_block(else_);
+   agx_index t2 = leaf(12);
+   agx_unit_test(b, t2);
+   agx_unit_test(b, d2);
+
+   b->cursor = agx_after_block(latch);
+   agx_unit_test(b, kept);
+   agx_unit_test(b, promo);
+   agx_unit_test(b, kept);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, kept);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 6);
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   agx_validate(b->shader, "loop header promotion negative");
+   agx_compute_liveness(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false),
+             6u + agx_reserved_registers(b->shader));
+
+   auto count_fills = [](agx_block *blk) {
+      unsigned n = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            n++;
+      }
+      return n;
+   };
+   auto count_stores = [](agx_block *blk) {
+      unsigned n = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+            n++;
+      }
+      return n;
+   };
+
+   EXPECT_EQ(count_fills(entry), 1u);
+   EXPECT_EQ(count_fills(latch), 1u);
+   EXPECT_EQ(count_stores(then_), 0u);
+   EXPECT_EQ(count_stores(else_), 0u);
+   EXPECT_EQ(count_stores(latch), 0u);
+
+   ralloc_free(mem);
 }

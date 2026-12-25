@@ -115,6 +115,11 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
       !nir_src_is_const(tex->src[level_src].src);
    const bool register_bias = tex->op == nir_texop_txb && bias_src >= 0 &&
       !nir_src_is_const(tex->src[bias_src].src);
+   /* Native AGX3 backends keep a cube or cube-array comparison's nonzero
+    * constant level or bias in a register (agx_optimizer_inline_imm on AGX3B;
+    * all nonzero LODs stay in registers on AGX3C), so it stages beside the
+    * cube face (and layer) just like a per-lane level or bias (#3926). */
+   const bool cube_shadow_const_lod = tex->is_shadow && cube;
 
    if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
        tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
@@ -162,14 +167,17 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
         (tex->op != nir_texop_tex && tex->op != nir_texop_tg4 && !query_lod &&
          !((!tex->is_shadow || shadow_level_zero ||
             (!cube_array && level_src >= 0 &&
-             !nir_src_is_const(tex->src[level_src].src)) ||
-            (cube_array && register_level)) &&
+             (!nir_src_is_const(tex->src[level_src].src) ||
+              cube_shadow_const_lod)) ||
+            (cube_array &&
+             (register_level || (cube_shadow_const_lod && level_src >= 0)))) &&
             tex->op == nir_texop_txl) &&
          !(tex->op == nir_texop_txb &&
            (!tex->is_shadow ||
             nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) >= 0 ||
-            register_bias) &&
-           !(tex->is_shadow && cube_array && !register_bias)))) ||
+            register_bias || (cube_shadow_const_lod && bias_src >= 0)) &&
+           !(tex->is_shadow && cube_array && !register_bias &&
+             !(cube_shadow_const_lod && bias_src >= 0))))) ||
        /* Sparse residency rides on the ordinary sample: the encoder sets
         * three extra fields and the instruction writes one more register.
         * A depth comparison and a LOD query have no sparse witness. */
@@ -230,7 +238,7 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
            /* AGX3B native backends also take a constant level or bias: the
             * backend keeps it in a register (agx_optimizer_inline_imm), so it
             * is staged beside the layer like a per-lane one. */
-           !(g17p && !cube &&
+           !(((g17p || m5) || cube) &&
              ((tex->op == nir_texop_txl && level_src >= 0) ||
               (tex->op == nir_texop_txb && bias_src >= 0))) &&
            tex->op != nir_texop_txd &&
@@ -632,37 +640,6 @@ agx_nir_lower_g17p_combined_sampler(
    return true;
 }
 
-bool
-agx_nir_lower_g17g_combined_sampler(
-   nir_shader *shader, struct agx_g17p_combined_sampler_binding *binding)
-{
-   if (!shader || !binding || shader->info.stage != MESA_SHADER_FRAGMENT)
-      return false;
-
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_tex)
-               continue;
-            const nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-            if (tex->op != nir_texop_txl ||
-                tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
-                tex->is_shadow || tex->dest_type != nir_type_float32 ||
-                lod < 0 || !nir_src_is_const(tex->src[lod].src) ||
-                nir_src_as_float(tex->src[lod].src) != 0.0)
-               return false;
-         }
-      }
-   }
-
-   /* Both generations place the sampler word at +32 and its heap index at
-    * +40. The common pass validates a single static set-0 resource and
-    * rewrites only that resource's descriptor crawls. No API LOD bias is
-    * removed here: the bounded M5 shape has an explicit zero level. */
-   return agx_nir_lower_g17p_combined_sampler(shader, binding, false);
-}
-
 /* Ordinary native integer-coordinate read. The descriptor selects float,
  * signed, or unsigned texel interpretation; the result is a 32-bit register
  * value in each case. Input attachments arrive as 2D-array reads. */
@@ -692,8 +669,6 @@ g17p_indexed_fetch_shape(const nir_tex_instr *tex, bool m5)
                                  : GLSL_SAMPLER_DIM_2D) ||
        (three_d && tex->is_array) ||
        tex->is_shadow || tex->texture_index ||
-       /* Sparse multisample reads are qualified on AGX3B; keep AGX3C closed. */
-       (tex->is_sparse && multisample && m5) ||
        tex->sampler_index || tex->def.bit_size != 32 ||
        tex->def.num_components != (tex->is_sparse ? 5u : 4u) ||
        (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
@@ -797,7 +772,6 @@ g17p_indexed_image_fetch_shape(const nir_intrinsic_instr *intr, bool m5)
     * packer refuses the shape it cannot encode. */
    const bool sparse = intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
    if ((intr->intrinsic != nir_intrinsic_bindless_image_load && !sparse) ||
-       (sparse && ms && m5) ||
       !(ms || image_dim == GLSL_SAMPLER_DIM_2D ||
         image_dim == GLSL_SAMPLER_DIM_1D ||
         image_dim == GLSL_SAMPLER_DIM_CUBE ||
@@ -1345,100 +1319,6 @@ g17p_storage_handle_offset(const nir_intrinsic_instr *intr,
 {
    uint8_t set;
    return g17p_storage_handle_binding(intr, &set, offset_B) && set == 0;
-}
-
-bool
-agx_nir_lower_g17p_indexed_storage(
-   nir_shader *shader, struct agx_g17p_indexed_storage_binding *binding)
-{
-   if (!shader || !binding || shader->info.stage != MESA_SHADER_COMPUTE)
-      return false;
-
-   nir_intrinsic_instr *store = NULL;
-   bool has_buffer_fetch = false;
-   uint8_t pbe_set = 0;
-   uint32_t pbe_offset_B = 0;
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *tex = nir_instr_as_tex(instr);
-               /* Buffer textures are lowered to a 2D txf whose coordinate is
-                * carried in backend1; ordinary 2D texelFetch keeps coord. */
-               has_buffer_fetch |=
-                  tex->op == nir_texop_txf &&
-                  nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0;
-               continue;
-            }
-
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
-               const enum pipe_format format = nir_intrinsic_format(intr);
-               const bool r32 = format == PIPE_FORMAT_R32_UINT;
-               if (store ||
-                   nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_2D ||
-                   nir_intrinsic_image_array(intr) ||
-                   (format != PIPE_FORMAT_R8G8B8A8_UNORM &&
-                    format != PIPE_FORMAT_R10G10B10A2_UNORM && !r32) ||
-                   nir_src_num_components(intr->src[1]) != 4 ||
-                   nir_src_bit_size(intr->src[1]) != 32 ||
-                   (nir_src_num_components(intr->src[3]) != 4 &&
-                    !(r32 && nir_src_num_components(intr->src[3]) == 1)) ||
-                   nir_src_bit_size(intr->src[3]) != 32 ||
-                   !nir_src_is_const(intr->src[2]) ||
-                   nir_src_as_uint(intr->src[2]) != 0 ||
-                   !nir_src_is_const(intr->src[4]) ||
-                   nir_src_as_uint(intr->src[4]) != 0 ||
-                   (nir_intrinsic_access(intr) &
-                    (ACCESS_COHERENT | ACCESS_VOLATILE)) ||
-                   !g17p_storage_handle_binding(intr, &pbe_set,
-                                                 &pbe_offset_B) ||
-                   (pbe_offset_B & 7) != 0)
-                  return false;
-               store = intr;
-            } else if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
-                       intr->intrinsic ==
-                          nir_intrinsic_bindless_image_sparse_load ||
-                       intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
-                       intr->intrinsic ==
-                          nir_intrinsic_bindless_image_atomic_swap ||
-                       intr->intrinsic == nir_intrinsic_bindless_image_size ||
-                       intr->intrinsic == nir_intrinsic_bindless_image_samples) {
-               return false;
-            }
-         }
-      }
-   }
-
-   if (!store)
-      return false;
-
-   /* The indexed texture path occupies the first native state pair with the
-    * texture/sampler heap roots.  A normalized immediate-state write after a
-    * lowered texel-buffer fetch currently resolves state 1 as empty on G17P,
-    * producing an all-zero destination.  Keep the working bindless PBE form
-    * for this mixed shape; integer state 1 and straight-line sampled-storage
-    * retain their independently witnessed specialized paths. */
-   if (has_buffer_fetch &&
-       (nir_intrinsic_format(store) == PIPE_FORMAT_R8G8B8A8_UNORM ||
-        nir_intrinsic_format(store) == PIPE_FORMAT_R10G10B10A2_UNORM))
-      return false;
-
-   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
-   nir_src_rewrite(&store->src[0], nir_imm_intN_t(&b, 1, 16));
-   store->intrinsic = nir_intrinsic_image_store;
-   nir_progress(true, nir_shader_get_entrypoint(shader),
-                nir_metadata_control_flow);
-   NIR_PASS(_, shader, nir_opt_dce);
-
-   *binding = (struct agx_g17p_indexed_storage_binding){
-      .pbe_offset_B = pbe_offset_B,
-      .pbe_set = pbe_set,
-   };
-   return true;
 }
 
 /* any_format (G18G): the write PBE converts from its own descriptor format,
@@ -2142,11 +2022,13 @@ agx_nir_lower_g18g_storage_images(
  * Constant descriptor offsets only; anything else declines. */
 static int
 g18g_table_find(const struct agx_g18g_table_entry *entries, unsigned count,
-                uint8_t set, uint32_t offset_B, bool clamp_0)
+                uint8_t set, uint32_t offset_B, bool clamp_0,
+                uint8_t alt_border)
 {
    for (unsigned i = 0; i < count; ++i) {
       if (entries[i].set == set && entries[i].offset_B == offset_B &&
-          entries[i].clamp_0 == clamp_0)
+          entries[i].clamp_0 == clamp_0 &&
+          entries[i].alt_border == alt_border)
          return (int)i;
    }
    return -1;
@@ -2165,31 +2047,12 @@ g18g_const_handle(nir_src *src, nir_intrinsic_op op, uint8_t *set,
    return true;
 }
 
-/* Trace a custom-border companion sampler index produced by
- * hk_nir_lower_descriptors(): iand(load_global_constant[_offset](set, off),
- * 0x3fff) on a tex with AGX_TEXTURE_FLAG_CLAMP_TO_0. */
+/* Trace a constant 16-bit load from a bound descriptor set produced by
+ * hk_nir_lower_descriptors(). */
 static bool
-g18g_const_clamp0_sampler(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
-                          uint32_t *offset_B)
+g18g_const_desc_u16(nir_scalar s, uint8_t *set, uint32_t *offset_B)
 {
-   if (!(tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) ||
-       src->ssa->bit_size != 16 || src->ssa->num_components != 1)
-      return false;
-
-   nir_scalar s = nir_scalar_resolved(src->ssa, 0);
-   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
-      return false;
-
-   nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
-   nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
-   if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0x3fff)
-      s = s1;
-   else if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0x3fff)
-      s = s0;
-   else
-      return false;
-
-   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(s.def);
    if (!load || s.def->bit_size != 16)
       return false;
    uint64_t base_off = 0;
@@ -2208,10 +2071,10 @@ g18g_const_clamp0_sampler(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
             nir_scalar a1 = nir_scalar_chase_alu_src(addr, 1);
             if (nir_scalar_is_const(a0)) {
                base_off = nir_scalar_as_uint(a0);
-               set_intr = nir_def_as_intrinsic(a1.def);
+               set_intr = nir_def_as_intrinsic_or_null(a1.def);
             } else if (nir_scalar_is_const(a1)) {
                base_off = nir_scalar_as_uint(a1);
-               set_intr = nir_def_as_intrinsic(a0.def);
+               set_intr = nir_def_as_intrinsic_or_null(a0.def);
             }
          }
       }
@@ -2225,20 +2088,141 @@ g18g_const_clamp0_sampler(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
    return true;
 }
 
+/* Trace a custom-border companion sampler index produced by
+ * hk_nir_lower_descriptors(): iand(load_global_constant[_offset](set, off),
+ * 0x1fff|0x3fff) on a tex with AGX_TEXTURE_FLAG_CLAMP_TO_0. */
+static bool
+g18g_const_clamp0_sampler(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
+                          uint32_t *offset_B)
+{
+   if (!(tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0) ||
+       src->ssa->bit_size != 16 || src->ssa->num_components != 1)
+      return false;
+
+   nir_scalar s = nir_scalar_resolved(src->ssa, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+   if (nir_scalar_is_const(s0) &&
+       (nir_scalar_as_uint(s0) == 0x1fff || nir_scalar_as_uint(s0) == 0x3fff))
+      s = s1;
+   else if (nir_scalar_is_const(s1) &&
+            (nir_scalar_as_uint(s1) == 0x1fff ||
+             nir_scalar_as_uint(s1) == 0x3fff))
+      s = s0;
+   else
+      return false;
+
+   return g18g_const_desc_u16(s, set, offset_B);
+}
+
+/* Match the resolved Gen10 deferred RGBA4 border-sampler selection emitted by
+ * hk_resolve_border_sampler():
+ *   bcsel(ieq/ine(iand(flags, 0x8000 | 0x2000), 0x2000), white, orig)
+ * where flags sits at base_B + 10 (clamp_0_sampler_index_or_negative), and
+ * (orig, white) are either (base_B + 8, base_B + 12) or (base_B, base_B + 14).
+ */
+static bool
+g18g_const_alt_border_select(nir_scalar s, uint8_t set, uint32_t base_B,
+                             uint32_t *offset_B, uint8_t *alt_border)
+{
+   if (base_B > UINT32_MAX - 16 || !nir_scalar_is_alu(s) ||
+       nir_scalar_alu_op(s) != nir_op_bcsel)
+      return false;
+
+   nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar t_val = nir_scalar_chase_alu_src(s, 1);
+   nir_scalar f_val = nir_scalar_chase_alu_src(s, 2);
+
+   if (!nir_scalar_is_alu(cond))
+      return false;
+   const nir_op cmp_op = nir_scalar_alu_op(cond);
+   if (cmp_op != nir_op_ieq && cmp_op != nir_op_ine)
+      return false;
+
+   nir_scalar c0 = nir_scalar_chase_alu_src(cond, 0);
+   nir_scalar c1 = nir_scalar_chase_alu_src(cond, 1);
+   nir_scalar masked;
+   if (nir_scalar_is_const(c0) && nir_scalar_as_uint(c0) == 0x2000)
+      masked = c1;
+   else if (nir_scalar_is_const(c1) && nir_scalar_as_uint(c1) == 0x2000)
+      masked = c0;
+   else
+      return false;
+
+   if (!nir_scalar_is_alu(masked) || nir_scalar_alu_op(masked) != nir_op_iand)
+      return false;
+   nir_scalar m0 = nir_scalar_chase_alu_src(masked, 0);
+   nir_scalar m1 = nir_scalar_chase_alu_src(masked, 1);
+   nir_scalar flags;
+   if (nir_scalar_is_const(m0) && nir_scalar_as_uint(m0) == 0xa000)
+      flags = m1;
+   else if (nir_scalar_is_const(m1) && nir_scalar_as_uint(m1) == 0xa000)
+      flags = m0;
+   else
+      return false;
+
+   uint8_t f_set, w_set, o_set;
+   uint32_t f_off, w_off, o_off;
+   if (!g18g_const_desc_u16(flags, &f_set, &f_off) ||
+       f_set != set || f_off != base_B + 10)
+      return false;
+
+   nir_scalar white = cmp_op == nir_op_ieq ? t_val : f_val;
+   nir_scalar orig = cmp_op == nir_op_ieq ? f_val : t_val;
+   if (!g18g_const_desc_u16(white, &w_set, &w_off) ||
+       !g18g_const_desc_u16(orig, &o_set, &o_off) ||
+       w_set != set || o_set != set)
+      return false;
+
+   if (o_off == base_B + 8 && w_off == base_B + 12) {
+      *offset_B = base_B + 8;
+      *alt_border = AGX_G18G_ALT_BORDER_BIASED;
+      return true;
+   }
+   if (o_off == base_B && w_off == base_B + 14) {
+      *offset_B = base_B;
+      *alt_border = AGX_G18G_ALT_BORDER_UNBIASED;
+      return true;
+   }
+   return false;
+}
+
 static bool
 g18g_tex_sampler_entry(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
-                       uint32_t *offset_B, bool *clamp_0)
+                       uint32_t *offset_B, bool *clamp_0, uint8_t *alt_border)
 {
-   if (g18g_const_handle(src, nir_intrinsic_bindless_sampler_agx, set,
-                         offset_B)) {
+   nir_intrinsic_instr *h = nir_src_as_intrinsic(*src);
+   if (h && h->intrinsic == nir_intrinsic_bindless_sampler_agx &&
+       nir_intrinsic_desc_set(h) < 8 && nir_src_is_const(h->src[0])) {
+      const uint8_t s = nir_intrinsic_desc_set(h);
+      const uint32_t base_B = nir_src_as_uint(h->src[0]);
+      if (base_B > UINT32_MAX - 16)
+         return false;
+      *set = s;
+      *clamp_0 = false;
+
+      nir_scalar idx = nir_scalar_resolved(h->src[1].ssa, 0);
+      if (nir_scalar_is_alu(idx) && nir_scalar_alu_op(idx) == nir_op_bcsel)
+         return g18g_const_alt_border_select(idx, s, base_B, offset_B,
+                                             alt_border);
+
+      nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic_or_null(idx.def);
+      if (idx_intr &&
+          idx_intr->intrinsic == nir_intrinsic_hk_border_sampler_agx)
+         return false;
+
       /* The handle names the descriptor's sampler word; the published heap
        * index sits 8 bytes after it (hk_sampled_image_descriptor_layout). */
-      *offset_B += 8;
-      *clamp_0 = false;
+      *offset_B = base_B + 8;
+      *alt_border = AGX_G18G_ALT_BORDER_NONE;
       return true;
    }
    if (g18g_const_clamp0_sampler(tex, src, set, offset_B)) {
       *clamp_0 = true;
+      *alt_border = AGX_G18G_ALT_BORDER_NONE;
       return true;
    }
    return false;
@@ -2246,14 +2230,20 @@ g18g_tex_sampler_entry(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
 
 static bool
 g18g_table_add(struct agx_g18g_table_entry *entries, unsigned *count,
-               unsigned max, uint8_t set, uint32_t offset_B, bool clamp_0)
+               unsigned max, uint8_t set, uint32_t offset_B, bool clamp_0,
+               uint8_t alt_border)
 {
-   if (g18g_table_find(entries, *count, set, offset_B, clamp_0) >= 0)
+   if (g18g_table_find(entries, *count, set, offset_B, clamp_0, alt_border) >=
+       0)
       return true;
    if (*count == max)
       return false;
-   entries[(*count)++] =
-      (struct agx_g18g_table_entry){set, clamp_0, offset_B};
+   entries[(*count)++] = (struct agx_g18g_table_entry){
+      .set = set,
+      .clamp_0 = clamp_0,
+      .alt_border = alt_border,
+      .offset_B = offset_B,
+   };
    return true;
 }
 
@@ -2294,17 +2284,19 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                    (offset_B & 7) != 0 ||
                    !g18g_table_add(textures, &texture_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES, set,
-                                   offset_B, false)) {
+                                   offset_B, false, AGX_G18G_ALT_BORDER_NONE)) {
                   ok = false;
                   continue;
                }
                if (si >= 0) {
                   bool clamp_0 = false;
+                  uint8_t alt_border = AGX_G18G_ALT_BORDER_NONE;
                   if (!g18g_tex_sampler_entry(tex, &tex->src[si].src, &set,
-                                              &offset_B, &clamp_0) ||
+                                              &offset_B, &clamp_0,
+                                              &alt_border) ||
                       !g18g_table_add(samplers, &sampler_count,
                                       AGX_G18G_TABLE_MAX_SAMPLERS - 1, set,
-                                      offset_B, clamp_0))
+                                      offset_B, clamp_0, alt_border))
                      ok = false;
                }
                continue;
@@ -2327,7 +2319,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                       &key, &set) ||
                    !g18g_table_add(images, &image_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES / 2, set, key,
-                                   false))
+                                   false, AGX_G18G_ALT_BORDER_NONE))
                   ok = false;
                image_ops++;
                break;
@@ -2364,18 +2356,22 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                                       nir_intrinsic_bindless_image_agx, &set,
                                       &offset_B))
                   return false;
-               const int t =
-                  g18g_table_find(textures, texture_count, set, offset_B, false);
+               const int t = g18g_table_find(textures, texture_count, set,
+                                             offset_B, false,
+                                             AGX_G18G_ALT_BORDER_NONE);
                unsigned sampler_entry = 0;
                const int si =
                   nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
                if (si >= 0) {
                   bool clamp_0 = false;
+                  uint8_t alt_border = AGX_G18G_ALT_BORDER_NONE;
                   if (!g18g_tex_sampler_entry(tex, &tex->src[si].src, &set,
-                                              &offset_B, &clamp_0))
+                                              &offset_B, &clamp_0,
+                                              &alt_border))
                      return false;
                   sampler_entry = 1 + g18g_table_find(samplers, sampler_count,
-                                                      set, offset_B, clamp_0);
+                                                      set, offset_B, clamp_0,
+                                                      alt_border);
                }
                nir_steal_tex_src(tex, nir_tex_src_texture_handle);
                if (si >= 0)
@@ -2395,7 +2391,8 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
             uint8_t set;
             if (!g18g_storage_image_key(intr, load, &key, &set))
                return false;
-            const int i = g18g_table_find(images, image_count, set, key, false);
+            const int i = g18g_table_find(images, image_count, set, key, false,
+                                          AGX_G18G_ALT_BORDER_NONE);
             b.cursor = nir_before_instr(instr);
             nir_src_rewrite(&intr->src[0],
                             nir_imm_intN_t(&b, 2 * i + (load ? 0 : 1), 16));
@@ -2447,8 +2444,12 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
    struct agx_g18g_table_binding out = {0};
    for (unsigned i = 0; i < image_count; ++i) {
       out.textures[out.texture_count++] = images[i];
-      out.textures[out.texture_count++] =
-         (struct agx_g18g_table_entry){images[i].set, false, images[i].offset_B + 32};
+      out.textures[out.texture_count++] = (struct agx_g18g_table_entry){
+         .set = images[i].set,
+         .clamp_0 = false,
+         .alt_border = AGX_G18G_ALT_BORDER_NONE,
+         .offset_B = images[i].offset_B + 32,
+      };
    }
    for (unsigned i = 0; i < texture_count; ++i)
       out.textures[out.texture_count++] = textures[i];

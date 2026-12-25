@@ -393,11 +393,15 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_abort_buffer_size:
    case nir_intrinsic_load_samples_log2_agx:
    case nir_intrinsic_load_sample_positions_agx:
+   case nir_intrinsic_load_sample_positions_hi_agx:
+   case nir_intrinsic_load_api_sample_mask_agx:
    case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_load_depth_never_agx:
    case nir_intrinsic_load_is_first_fan_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_descriptor_set_agx:
+   case nir_intrinsic_load_uvs_index_agx:
+   case nir_intrinsic_load_tex_sprite_mask_agx:
    case nir_intrinsic_load_sm_count_nv:
    case nir_intrinsic_load_warps_per_sm_nv:
    case nir_intrinsic_load_fs_config_intel:
@@ -848,6 +852,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    /* Intrinsics with divergence depending on sources */
    case nir_intrinsic_convert_alu_types:
    case nir_intrinsic_unpack_local_pixel_agx:
+   case nir_intrinsic_unpack_format_agx:
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddx_coarse:
@@ -947,12 +952,19 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_reg:
    case nir_intrinsic_load_constant_agx:
    case nir_intrinsic_load_texture_handle_agx:
+   case nir_intrinsic_load_sampler_handle_agx:
    case nir_intrinsic_load_bindless_texture_descriptor_etna:
    case nir_intrinsic_load_from_texture_handle_agx:
+   case nir_intrinsic_load_texture_descriptor_word_agx:
+   case nir_intrinsic_load_image_descriptor_word_agx:
+   case nir_intrinsic_load_image_block_size_agx:
    case nir_intrinsic_load_vbo_base_agx:
+   case nir_intrinsic_load_vbo_stride_agx:
    case nir_intrinsic_load_attrib_clamp_agx:
+   case nir_intrinsic_load_polygon_stipple_agx:
    case nir_intrinsic_bindless_image_agx:
    case nir_intrinsic_bindless_sampler_agx:
+   case nir_intrinsic_hk_border_sampler_agx:
    case nir_intrinsic_load_reg_indirect:
    case nir_intrinsic_load_const_ir3:
    case nir_intrinsic_load_frag_size_ir3:

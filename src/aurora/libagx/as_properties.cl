@@ -79,39 +79,44 @@ libagx_gen1_as_property(global uint64_t *image, global uint64_t *metadata,
    }
 }
 
-/* Copy the source's vertex table and point the destination's directory entry
- * at it, or clear the entry if there is none: a clone keeps the table's
+/* Find the source's vertex table and point the destination's directory entry
+ * at its copy, or clear the entry if there is none: a clone keeps the table's
  * offset, a compacted copy puts it 16-aligned after the compacted span, as
- * libagx_gen1_as_property() sized it. Grid-stride over 16-byte chunks copies
- * the table's bytes among invocations.
+ * libagx_gen1_as_property() sized it. Returns the size of the table, which the
+ * caller copies from offset in the source to target in the destination.
  */
-static inline void
+static inline uint64_t
 gen1_vertex_table_copy(global uint32_t *destination, global uint32_t *source,
                        struct libagx_gen1_as_metadata live,
                        global uint32_t *destination_entry,
                        global uint32_t *source_entry,
                        uint64_t destination_bytes, uint64_t source_bytes,
-                       uint32_t compact, uint32_t stride)
+                       uint32_t compact, uint64_t *offset, uint64_t *target)
 {
-   uint64_t offset = 0;
+   *offset = 0;
    uint64_t bytes = gen1_vertex_table(source_entry, (uint64_t)source,
-                                      source_bytes, live, &offset);
-   uint64_t target = compact ? gen1_compacted_table_offset(live) : offset;
-   if (target > destination_bytes || bytes > destination_bytes - target)
+                                      source_bytes, live, offset);
+   *target = compact ? gen1_compacted_table_offset(live) : *offset;
+   if (*target > destination_bytes || bytes > destination_bytes - *target)
       bytes = 0;
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   uint64_t chunks = (bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < chunks; idx += step) {
-      uint64_t rel = idx * 16;
-      for (uint64_t d = 0; d < 16 && rel + d < bytes; d += 4)
-         destination[(target + rel + d) / 4] = source[(offset + rel + d) / 4];
-   }
    if (cl_global_id.x == 0 && destination_entry) {
-      uint64_t table = bytes ? (uint64_t)destination + target : 0;
+      uint64_t table = bytes ? (uint64_t)destination + *target : 0;
       destination_entry[0] = (uint32_t)table;
       destination_entry[1] = (uint32_t)(table >> 32);
       destination_entry[2] = bytes ? source_entry[2] : 0;
       destination_entry[3] = bytes ? source_entry[3] : 0;
+   }
+   return bytes;
+}
+
+/* Copy the 16-byte piece of a bytes long range that starts at first. */
+static inline void
+gen1_copy_piece(global uint32_t *destination, global uint32_t *source,
+                uint64_t first, uint64_t bytes)
+{
+   for (uint64_t at = first; at < first + 16; at += 4) {
+      if (at < bytes)
+         destination[at / 4] = source[at / 4];
    }
 }
 
@@ -137,7 +142,7 @@ gen1_serial_id(global struct libagx_gen1_as_address *map, uint32_t count,
 KERNEL(32)
 libagx_gen1_as_serialize(global uint64_t *serialized, global uint64_t *image,
                          global uint64_t *metadata, global uint64_t *uuid,
-                         uint64_t source_bytes, uint32_t stride)
+                         uint64_t source_bytes)
 {
    struct libagx_gen1_as_metadata live =
       *(global struct libagx_gen1_as_metadata *)metadata;
@@ -150,25 +155,17 @@ libagx_gen1_as_serialize(global uint64_t *serialized, global uint64_t *image,
    uint64_t image_offset = libagx_gen1_as_serial_image_offset(handles);
    global uint32_t *output = (global uint32_t *)((global uint8_t *)serialized + image_offset);
    global uint32_t *input = (global uint32_t *)image;
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   uint64_t img_chunks = (live.image_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < img_chunks; idx += step) {
-      uint64_t first = idx * 4;
-      for (uint32_t i = 0; i < 4; ++i) {
-         uint64_t word = first + i;
-         if (word * 4 < live.image_bytes) output[word] = input[word];
-      }
+   uint64_t first = (uint64_t)cl_global_id.x * 4;
+   for (uint32_t i = 0; i < 4; ++i) {
+      uint64_t word = first + i;
+      if (word * 4 < live.image_bytes) output[word] = input[word];
    }
    uint64_t retained = libagx_gen1_as_compacted_retained_offset(live.image_bytes);
    global uint32_t *src_ir = (global uint32_t *)((global uint8_t *)image + live.retained_offset);
    global uint32_t *dst_ir = (global uint32_t *)((global uint8_t *)output + retained);
-   uint64_t ret_chunks = (live.retained_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < ret_chunks; idx += step) {
-      uint64_t first = idx * 4;
-      for (uint32_t i = 0; i < 4; ++i) {
-         uint64_t word = first + i;
-         if (word * 4 < live.retained_bytes) dst_ir[word] = src_ir[word];
-      }
+   for (uint32_t i = 0; i < 4; ++i) {
+      uint64_t word = first + i;
+      if (word * 4 < live.retained_bytes) dst_ir[word] = src_ir[word];
    }
    if (cl_global_id.x != 0) return;
    for (uint32_t i = 0; i < 4; ++i) serialized[i] = uuid[i];
@@ -195,8 +192,7 @@ libagx_gen1_as_serialize(global uint64_t *serialized, global uint64_t *image,
 KERNEL(32)
 libagx_gen1_as_deserialize(global uint64_t *image, global uint64_t *serialized,
                            global uint64_t *metadata, global uint64_t *uuid,
-                           uint64_t destination_bytes, uint32_t destination_id,
-                           uint32_t stride)
+                           uint64_t destination_bytes, uint32_t destination_id)
 {
    for (uint32_t i = 0; i < 4; ++i)
       if (serialized[i] != uuid[i]) return;
@@ -211,27 +207,20 @@ libagx_gen1_as_deserialize(global uint64_t *image, global uint64_t *serialized,
        handles > live.leaf_bound) return;
    global uint64_t *input = (global uint64_t *)((global uint8_t *)serialized +
       libagx_gen1_as_serial_image_offset(handles));
+   uint64_t first = (uint64_t)cl_global_id.x * 2;
    uint64_t header_size = input[LIBAGX_GEN1_AS_SIZE_WORD];
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   uint64_t img_chunks = (live.image_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < img_chunks; idx += step) {
-      uint64_t first = idx * 2;
-      for (uint32_t i = 0; i < 2; ++i) {
-         uint64_t word = first + i;
-         if (word * 8 < live.image_bytes)
-            image[word] = libagx_gen1_as_relocate_word(input[word], word,
-               header_size, (uint64_t)image, destination_id);
-      }
+   for (uint32_t i = 0; i < 2; ++i) {
+      uint64_t word = first + i;
+      if (word * 8 < live.image_bytes)
+         image[word] = libagx_gen1_as_relocate_word(input[word], word,
+            header_size, (uint64_t)image, destination_id);
    }
    global uint32_t *src_ir = (global uint32_t *)((global uint8_t *)input + live.retained_offset);
    global uint32_t *dst_ir = (global uint32_t *)((global uint8_t *)image + live.retained_offset);
-   uint64_t ret_chunks = (live.retained_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < ret_chunks; idx += step) {
-      uint64_t first = idx * 4;
-      for (uint32_t i = 0; i < 4; ++i) {
-         uint64_t word = first + i;
-         if (word * 4 < live.retained_bytes) dst_ir[word] = src_ir[word];
-      }
+   first = (uint64_t)cl_global_id.x * 4;
+   for (uint32_t i = 0; i < 4; ++i) {
+      uint64_t word = first + i;
+      if (word * 4 < live.retained_bytes) dst_ir[word] = src_ir[word];
    }
    if (cl_global_id.x == 0) {
       live.native_base = (uint64_t)image;
@@ -244,7 +233,7 @@ KERNEL(32)
 libagx_gen1_as_deserialize_references(global uint64_t *image,
    global uint64_t *serialized, global struct libagx_gen1_as_address *map,
    uint32_t map_count, volatile global uint64_t *addresses, uint32_t id_bound,
-   global uint64_t *uuid, uint64_t destination_bytes, uint32_t stride)
+   global uint64_t *uuid, uint64_t destination_bytes)
 {
    for (uint32_t j = 0; j < 4; ++j)
       if (serialized[j] != uuid[j]) return;
@@ -257,19 +246,19 @@ libagx_gen1_as_deserialize_references(global uint64_t *image,
        count > live.leaf_bound ||
        serialized[4] != libagx_gen1_as_serial_size(&live, count)) return;
    global uint64_t *records = serialized + 7 + count + LIBAGX_GEN1_AS_METADATA_STRIDE / 8;
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   for (uint64_t i = cl_global_id.x; i < count; i += step) {
-      uint64_t address = serialized[7 + i];
-      global uint32_t *record = (global uint32_t *)((global uint8_t *)image + records[i]);
-      record[1] = gen1_serial_id(map, map_count, address, addresses, id_bound);
-      *(global uint64_t *)((global uint8_t *)record + 88) = address;
-   }
+   uint64_t i = cl_global_id.x;
+   if (i >= count) return;
+   uint64_t address = serialized[7 + i];
+   global uint32_t *record = (global uint32_t *)((global uint8_t *)image + records[i]);
+   record[1] = gen1_serial_id(map, map_count, address, addresses, id_bound);
+   *(global uint64_t *)((global uint8_t *)record + 88) = address;
 }
 
-/* Every invocation owns disjoint image/IR pieces. CLONE keeps the retained
- * offset; COMPACT places IR immediately after the encoded image. IR is a
- * u32 array: vk_ir_header is108 bytes, so a u64 tail copy would overrun it.
- * Later consumers use the existing command completion/barrier ordering.
+/* Every invocation owns disjoint image/IR/vertex table pieces: every
+ * threads-th one, where threads is the size of the launch. CLONE keeps the
+ * retained offset; COMPACT places IR immediately after the encoded image. IR
+ * is a u32 array: vk_ir_header is108 bytes, so a u64 tail copy would overrun
+ * it. Later consumers use the existing command completion/barrier ordering.
  */
 KERNEL(32)
 libagx_gen1_as_copy(global uint64_t *destination, global uint64_t *source,
@@ -278,38 +267,36 @@ libagx_gen1_as_copy(global uint64_t *destination, global uint64_t *source,
                   uint32_t compact, global uint32_t *destination_table_entry,
                   global uint32_t *source_table_entry,
                   uint64_t destination_bytes, uint64_t source_bytes,
-                  uint32_t stride)
+                  uint32_t threads)
 {
    struct libagx_gen1_as_metadata live =
       *(global struct libagx_gen1_as_metadata *)source_metadata;
-   gen1_vertex_table_copy((global uint32_t *)destination, (global uint32_t *)source,
-                          live, destination_table_entry, source_table_entry,
-                          destination_bytes, source_bytes, compact, stride);
+   uint64_t table_source, table_target;
+   uint64_t table_bytes = gen1_vertex_table_copy(
+      (global uint32_t *)destination, (global uint32_t *)source, live,
+      destination_table_entry, source_table_entry, destination_bytes,
+      source_bytes, compact, &table_source, &table_target);
    uint64_t retained_offset = compact
       ? libagx_gen1_as_compacted_retained_offset(live.image_bytes)
       : live.retained_offset;
    uint64_t size = source[LIBAGX_GEN1_AS_SIZE_WORD];
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   uint64_t img_chunks = (live.image_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < img_chunks; idx += step) {
-      uint64_t first = idx * 2;
+   global uint32_t *dst_ir = (global uint32_t *)((global uint8_t *)destination + retained_offset);
+   global uint32_t *src_ir = (global uint32_t *)((global uint8_t *)source + live.retained_offset);
+   global uint32_t *dst_table = (global uint32_t *)((global uint8_t *)destination + table_target);
+   global uint32_t *src_table = (global uint32_t *)((global uint8_t *)source + table_source);
+   /* No range is longer than the source, whatever the metadata says. */
+   uint64_t span = min(max(max(live.image_bytes, live.retained_bytes), table_bytes),
+                       source_bytes);
+   for (uint64_t first = (uint64_t)cl_global_id.x * 16; first < span;
+        first += (uint64_t)threads * 16) {
       for (uint32_t i = 0; i < 2; ++i) {
-         uint64_t word = first + i;
+         uint64_t word = first / 8 + i;
          if (word * 8 < live.image_bytes)
             destination[word] = libagx_gen1_as_relocate_word(
                source[word], word, size, (uint64_t)destination, destination_id);
       }
-   }
-   global uint32_t *dst_ir = (global uint32_t *)((global uint8_t *)destination + retained_offset);
-   global uint32_t *src_ir = (global uint32_t *)((global uint8_t *)source + live.retained_offset);
-   uint64_t ret_chunks = (live.retained_bytes + 15u) / 16u;
-   for (uint64_t idx = cl_global_id.x; idx < ret_chunks; idx += step) {
-      uint64_t first = idx * 4;
-      for (uint32_t i = 0; i < 4; ++i) {
-         uint64_t word = first + i;
-         if (word * 4 < live.retained_bytes)
-            dst_ir[word] = src_ir[word];
-      }
+      gen1_copy_piece(dst_ir, src_ir, first, live.retained_bytes);
+      gen1_copy_piece(dst_table, src_table, first, table_bytes);
    }
    if (cl_global_id.x == 0) {
       live.native_base = (uint64_t)destination;
@@ -331,25 +318,25 @@ gen1_rebase_image(global uint64_t *base, uint32_t serialized)
 }
 
 /* Moves an image to a structure whose traversal base is delta slots further
- * from its image (see gen1_as.h): grid-stride over every node slot below the
- * tail adds delta to its child reference. Serialized images are stored with
- * delta 0. Instance images also need libagx_gen1_as_restore_records afterwards.
+ * from its image (see gen1_as.h): adds delta to the child reference of every
+ * node slot below the tail, of the at most max_slots that the structure has
+ * room for. Each of the threads invocations takes every threads-th slot.
+ * Serialized images are stored with delta 0. Instance images also need
+ * libagx_gen1_as_restore_records afterwards.
  */
 KERNEL(32)
-libagx_gen1_as_rebase(global uint64_t *base, uint32_t serialized, uint32_t delta,
-                      uint32_t stride)
+libagx_gen1_as_rebase(global uint64_t *base, uint32_t serialized,
+                      uint32_t delta, uint32_t max_slots, uint32_t threads)
 {
    global uint32_t *image = gen1_rebase_image(base, serialized);
    global uint64_t *words = (global uint64_t *)image;
    if (!words[LIBAGX_GEN1_AS_SIZE_WORD])
       return;
-   uint64_t total_slots = words[LIBAGX_GEN1_AS_TAIL_WORD] / LIBAGX_GEN1_AS_SLOT_BYTES;
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   for (uint64_t slot = cl_global_id.x; slot < total_slots; slot += step) {
-      if (slot == 1 || slot == 2)
-         continue;
+   uint64_t slots = min(words[LIBAGX_GEN1_AS_TAIL_WORD] / LIBAGX_GEN1_AS_SLOT_BYTES,
+                        (uint64_t)max_slots);
+   for (uint64_t slot = cl_global_id.x; slot < slots; slot += threads) {
       global uint32_t *node = image + slot * (LIBAGX_GEN1_AS_SLOT_BYTES / 4);
-      if (!libagx_gen1_as_is_node(node[0]))
+      if (slot == 1 || slot == 2 || !libagx_gen1_as_is_node(node[0]))
          continue;
       uint32_t child = libagx_gen1_as_child_slot(node[10], node[12]) + delta;
       node[10] = (node[10] & 0xffff0000u) | (child >> 16);
@@ -358,14 +345,17 @@ libagx_gen1_as_rebase(global uint64_t *base, uint32_t serialized, uint32_t delta
 }
 
 /* The second slot of an instance record starts with the instance's lower x
- * bound, which libagx_gen1_as_rebase may have taken for a node marker.
- * Grid-stride over instances rewrites that slot from the unmodified source.
+ * bound, which libagx_gen1_as_rebase may have taken for a node marker. Rewrite
+ * that slot of every instance, of the at most max_records that the structure
+ * has room for, from the unmodified source. Each of the threads invocations
+ * takes every threads-th instance.
  */
 KERNEL(32)
 libagx_gen1_as_restore_records(global uint64_t *base, uint32_t serialized,
                                global uint64_t *source_base,
                                uint32_t source_serialized,
-                               global uint64_t *metadata, uint32_t stride)
+                               global uint64_t *metadata,
+                               uint32_t max_records, uint32_t threads)
 {
    struct libagx_gen1_as_metadata live =
       *(global struct libagx_gen1_as_metadata *)metadata;
@@ -377,8 +367,8 @@ libagx_gen1_as_restore_records(global uint64_t *base, uint32_t serialized,
       return;
    global uint64_t *pointers =
       (global uint64_t *)(source + words[LIBAGX_GEN1_AS_POINTER_WORD]);
-   uint64_t step = stride ? (uint64_t)stride : UINT64_C(0xffffffff);
-   for (uint64_t i = cl_global_id.x; i < live.leaf_bound; i += step) {
+   uint64_t records = min(live.leaf_bound, max_records);
+   for (uint64_t i = cl_global_id.x; i < records; i += threads) {
       if (pointers[2 * i + 1] != 1)
          continue;
       uint64_t offset = pointers[2 * i] - 4 + LIBAGX_GEN1_AS_SLOT_BYTES;
@@ -397,11 +387,6 @@ libagx_gen1_as_empty(global uint64_t *image, global uint64_t *metadata,
    global uint32_t *header = (global uint32_t *)image;
    for (uint32_t i = 0; i < LIBAGX_GEN1_AS_EMPTY_BYTES / 4; ++i)
       header[i] = i >= 20 && i < 26 ? 0x7fc00000u : 0;
-   header[0] = 0x000001a0u;
-   header[1] = 0xfffff800u;
-   header[8] = 0x0101u;
-   header[12] = 3u;
-   header[14] = 0x1f01u;
    image[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)image;
    image[LIBAGX_GEN1_AS_ID_WORD] = resource_id;
    struct libagx_gen1_as_metadata live = {

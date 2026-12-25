@@ -35,69 +35,143 @@ increment_ia_restart(global uint32_t *ia_vertices,
                      unsigned verts_per_patch, bool pointers_nonnull,
                      local uint *scratch)
 {
-   uint tid = cl_global_id.x;
-   unsigned count = draw[0];
+   const uint count = draw[0];
+   const uint inst_count = draw[1];
+   const bool need_verts = pointers_nonnull || ia_vertices || vs_invocations;
+   const bool need_prims =
+      pointers_nonnull || ia_primitives || c_prims || c_invs;
 
-   uint start = draw[2];
-   uint partial = 0;
+   if (count == 0u || inst_count == 0u || (!need_verts && !need_prims))
+      return;
 
-   /* Count non-restart indices */
-   for (uint i = tid; i < count; i += 1024) {
-      uint index = poly_load_index(index_buffer, index_buffer_range_el,
-                                   start + i, index_size_B);
+   const uint sg_id = get_sub_group_id();
+   const uint lid = get_sub_group_local_id();
+   const uint tid = sg_id * 32u + lid;
+   const uint start = draw[2];
 
-      if (index != restart_index)
-         partial++;
-   }
+   uint local_verts = 0u;
+   uint local_prims = 0u;
+   uint carry_len = 0u;
 
-   /* Reduce within each subgroup first, then accumulate across subgroups
-    * with a single atomic per subgroup instead of one per thread. */
-   uint sg_partial = sub_group_scan_exclusive_add(partial) + partial;
-   sg_partial = sub_group_broadcast(sg_partial, get_sub_group_size() - 1u);
-   *scratch = 0;
-   barrier(CLK_LOCAL_MEM_FENCE);
-   if (get_sub_group_local_id() == 0)
-      atomic_add(scratch, sg_partial);
-   barrier(CLK_LOCAL_MEM_FENCE);
+   /* Single coalesced 1024-wide pass over the index buffer: count non-restart
+    * vertices and decompose every restart-delimited run in parallel using
+    * subgroup ballots and a 32-entry per-subgroup summary in scratch[0..31]. */
+   uint base = 0u;
+   uint remaining = count;
+   while (remaining > 0u) {
+      const uint tile_len = min(1024u, remaining);
+      const bool in_tile = tid < tile_len;
+      bool is_restart = false;
 
-   /* Elect a single thread from the workgroup to increment the counters */
-   if (tid == 0) {
-      uint count = *scratch * draw[1];
-      if (pointers_nonnull) {
-         *ia_vertices += count;
-         *vs_invocations += count;
-      } else {
-         poly_increment_counters(ia_vertices, vs_invocations, NULL, count);
-      }
-   }
-
-   /* TODO: We should vectorize this */
-   if ((pointers_nonnull || ia_primitives || c_prims || c_invs) && tid == 0) {
-      uint accum = 0;
-      int last_restart = -1;
-      for (uint i = 0; i < count; ++i) {
+      if (in_tile) {
          uint index = poly_load_index(index_buffer, index_buffer_range_el,
-                                      start + i, index_size_B);
+                                      start + base + tid, index_size_B);
+         is_restart = (index == restart_index);
+         if (!is_restart)
+            local_verts++;
+      }
 
-         if (index == restart_index) {
-            accum += poly_decomposed_prims_for_vertices_with_tess(
-               prim, i - last_restart - 1, verts_per_patch);
-            last_restart = i;
+      if (need_prims) {
+         uint mask = sub_group_ballot(is_restart).x;
+         uint sg_last_p1 = mask ? (sg_id * 32u + 32u - clz(mask)) : 0u;
+
+         if (base > 0u)
+            barrier(CLK_LOCAL_MEM_FENCE);
+         if (lid == 0u)
+            scratch[sg_id] = sg_last_p1;
+         barrier(CLK_LOCAL_MEM_FENCE);
+
+         uint s_last = scratch[lid];
+         uint sg_nz = sub_group_ballot(s_last != 0u).x;
+
+         if (sg_nz == 0u) {
+            carry_len += tile_len;
+         } else {
+            uint last_sg = 31u - clz(sg_nz);
+            uint tile_last_p1 = scratch[last_sg];
+
+            uint prev_sg_mask = sg_nz & ((1u << sg_id) - 1u);
+            uint prev_sg_last_p1 =
+               prev_sg_mask ? scratch[31u - clz(prev_sg_mask)] : 0u;
+
+            if (is_restart) {
+               uint before_mask = mask & ((1u << lid) - 1u);
+               uint prev_p1 = before_mask
+                                 ? (sg_id * 32u + 32u - clz(before_mask))
+                                 : prev_sg_last_p1;
+               uint run_len = prev_p1 ? (tid - prev_p1) : (carry_len + tid);
+               if (run_len > 0u) {
+                  local_prims += poly_decomposed_prims_for_vertices_with_tess(
+                     prim, run_len, verts_per_patch);
+               }
+            }
+
+            carry_len = tile_len - tile_last_p1;
          }
       }
 
-      {
-         accum += poly_decomposed_prims_for_vertices_with_tess(
-            prim, count - last_restart - 1, verts_per_patch);
+      base += tile_len;
+      remaining -= tile_len;
+   }
+
+   if (need_prims && tid == 0u && carry_len > 0u) {
+      local_prims += poly_decomposed_prims_for_vertices_with_tess(
+         prim, carry_len, verts_per_patch);
+   }
+
+   /* Atomic-free two-level subgroup reduction using scratch[0..63]. */
+   uint sg_verts = 0u;
+   if (need_verts)
+      sg_verts = sub_group_scan_exclusive_add(local_verts) + local_verts;
+   uint sg_prims = 0u;
+   if (need_prims) {
+      sg_prims = sub_group_scan_exclusive_add(local_prims) + local_prims;
+      barrier(CLK_LOCAL_MEM_FENCE);
+   }
+
+   if (lid == 31u) {
+      if (need_verts)
+         scratch[sg_id] = sg_verts;
+      if (need_prims)
+         scratch[32u + sg_id] = sg_prims;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (sg_id == 0u) {
+      uint total_verts = 0u;
+      if (need_verts) {
+         uint v = scratch[lid];
+         total_verts = sub_group_scan_exclusive_add(v) + v;
+      }
+      uint total_prims = 0u;
+      if (need_prims) {
+         uint p = scratch[32u + lid];
+         total_prims = sub_group_scan_exclusive_add(p) + p;
       }
 
-      uint count = accum * draw[1];
-      if (pointers_nonnull) {
-         *ia_primitives += count;
-         *c_prims += count;
-         *c_invs += count;
-      } else {
-         poly_increment_counters(ia_primitives, c_prims, c_invs, count);
+      if (lid == 31u) {
+         if (need_verts) {
+            uint vert_inc = total_verts * inst_count;
+            if (pointers_nonnull) {
+               *ia_vertices += vert_inc;
+               *vs_invocations += vert_inc;
+            } else {
+               poly_increment_counters(ia_vertices, vs_invocations, NULL,
+                                       vert_inc);
+            }
+         }
+
+         if (need_prims) {
+            uint prim_inc = total_prims * inst_count;
+            if (pointers_nonnull) {
+               *ia_primitives += prim_inc;
+               *c_prims += prim_inc;
+               *c_invs += prim_inc;
+            } else {
+               poly_increment_counters(ia_primitives, c_prims, c_invs,
+                                       prim_inc);
+            }
+         }
       }
    }
 }
@@ -112,11 +186,11 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
                             uint32_t restart_index, uint32_t index_size_B,
                             enum mesa_prim prim, unsigned verts_per_patch)
 {
-   local uint scratch;
+   local uint scratch[64];
    increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
                         c_invs, draw, index_buffer, index_buffer_range_el,
                         restart_index, index_size_B, prim, verts_per_patch,
-                        false, &scratch);
+                        false, scratch);
 }
 
 /* Honeykrisp's native G17P path passes the scratch page for every disabled
@@ -131,11 +205,11 @@ libagx_increment_ia_restart_nonnull(
    uint32_t index_buffer_range_el, uint32_t restart_index,
    uint32_t index_size_B, enum mesa_prim prim, unsigned verts_per_patch)
 {
-   local uint scratch;
+   local uint scratch[64];
    increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
                         c_invs, draw, index_buffer, index_buffer_range_el,
                         restart_index, index_size_B, prim, verts_per_patch,
-                        true, &scratch);
+                        true, scratch);
 }
 
 KERNEL(1024)
@@ -290,23 +364,11 @@ libagx_prefix_sum_geom(constant struct poly_geometry_params *p)
                    p->count_buffer_stride / 4, cl_group_id.x, 1024);
 }
 
-KERNEL(1024)
-libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
-                       global uint *c_invs, global uint *prims_generated,
-                       uint increment_stats__2)
+/* Allocate the index buffer for the `total` indices of a tessellated draw and
+ * write the draw. Returns the number of indices drawn: 0 without room. */
+static uint
+tess_write_draw(global struct poly_tess_params *p, uint64_t total)
 {
-   local uint scratch[32];
-   /* Each workgroup sums at most 1024 patches of bounded tessellation
-    * output. Across groups the index count can exceed 32 bits. */
-   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
-                                    1 /* words */, 0 /* word */, 1024);
-
-   /* After prefix summing, we know the total # of indices, so allocate the
-    * index buffer now. Elect a thread for the allocation.
-    */
-   if (cl_local_id.x != 0)
-      return;
-
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
    uint64_t size_B = total * elsize_B;
@@ -327,8 +389,30 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    desc[3] = 0;                  /* index_bias */
    desc[4] = 0;                  /* start_instance */
 
-   if (!allocated)
+   if (!allocated && !p->no_abort_on_overflow)
       abort();
+
+   return total;
+}
+
+KERNEL(1024)
+libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
+                       global uint *c_invs, global uint *prims_generated,
+                       uint increment_stats__2)
+{
+   local uint scratch[32];
+   /* Each workgroup sums at most 1024 patches of bounded tessellation
+    * output. Across groups the index count can exceed 32 bits. */
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   /* After prefix summing, we know the total # of indices, so allocate the
+    * index buffer now. Elect a thread for the allocation.
+    */
+   if (cl_local_id.x != 0)
+      return;
+
+   total = tess_write_draw(p, total);
 
    /* If necessary, increment clipper statistics too. This is only used when
     * there's no geometry shader following us. See poly_nir_lower_gs.c for more
@@ -342,6 +426,27 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
 
       poly_increment_counters(c_prims, c_invs, prims_generated, prims);
    }
+}
+
+/* Batched software-tessellation prefix sum + index allocation across N draws
+ * without pipeline/clipper statistics counters. One 1024-thread workgroup per
+ * draw executes poly_prefix_sum() and atomic poly_heap_try_alloc_offs() in
+ * parallel so a tessellation batch emits one launch instead of N launches. */
+KERNEL(1024)
+libagx_prefix_sum_tess_batch(constant uint64_t *params, uint32_t count)
+{
+   local uint scratch[32];
+   uint draw = cl_group_id.x;
+   if (draw >= count)
+      return;
+
+   global struct poly_tess_params *p =
+      (global struct poly_tess_params *)(uintptr_t)params[draw];
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   if (cl_local_id.x == 0)
+      tess_write_draw(p, total);
 }
 
 static inline bool
@@ -360,61 +465,108 @@ line_stipple_clip_plane(float a, float b, float *t0, float *t1)
    return *t0 <= *t1;
 }
 
-static inline bool
-line_stipple_diamond_inside(float x, float y, float cx, float cy)
+/* The hardware rounds window coordinates to 1/256 pixel, and halves up, before
+ * it picks pixels. Do the same, or a point that this moves to a pixel center or
+ * the outline of a diamond seems to be next to it. Also used by
+ * agx_nir_mesh_line_stipple_record().
+ */
+float
+libagx_line_stipple_snap(float x)
 {
-   return (fabs(x - cx) + fabs(y - cy)) < 0.5f;
+   return floor(x * 256.0f + 0.5f) / 256.0f;
 }
 
-static inline bool
-line_stipple_exits_diamond(float x0, float y0, float x1, float y1,
-                           float cx, float cy)
+/* The column a point is in. On the edge between two rows it is in the row
+ * above, whose diamonds have their bottom tips there
+ * (line_stipple_in_diamond()). Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_col(float u, bool y_major)
 {
-   if (line_stipple_diamond_inside(x1, y1, cx, cy))
-      return false;
-   if (line_stipple_diamond_inside(x0, y0, cx, cy))
-      return true;
-
-   float dx = x1 - x0;
-   float dy = y1 - y0;
-   float rx = x0 - cx;
-   float ry = y0 - cy;
-
-   float t0 = 0.0f, t1 = 1.0f;
-   if (!line_stipple_clip_plane(0.5f - (rx + ry), -(dx + dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (rx - ry), -(dx - dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (-rx + ry), -(-dx + dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (-rx - ry), -(-dx - dy), &t0, &t1))
-      return false;
-
-   return t0 < t1;
+   return (int)(y_major ? ceil(u) - 1.0f : floor(u));
 }
 
+/* Whether the hardware takes a point to be in a diamond of the column with
+ * center cu. The lower half of the outline (larger y) and the bottom tip belong
+ * to the diamond, the upper half and the top tip do not. The side tips do not
+ * matter: a line that starts or ends on one draws the same columns either way.
+ */
 static inline bool
-line_stipple_col_exits(float u0, float v0, float u1, float v1, int col)
+line_stipple_in_diamond(float u, float v, float cu, bool y_major)
 {
-   float du = u1 - u0;
-   float v_mid = v0 + (v1 - v0) * (((float)col + 0.5f - u0) / du);
-   int j_mid = (int)floor(v_mid);
+   float du = u - cu;
+   float dv = y_major ? v - floor(v) - 0.5f : v - ceil(v) + 0.5f;
+   float dist = fabs(du) + fabs(dv);
+   return dist < 0.5f || (dist == 0.5f && (y_major ? du : dv) > 0.0f);
+}
+
+/* Whether a line draws fragments in a column. u is the major coordinate and v
+ * the minor one, in window space: y_major lines have rows as their columns. Also
+ * used by the native mesh shader lowering (agx_nir_mesh_line_stipple_record()).
+ *
+ * The hardware draws a line wider than 1 pixel in the columns with their center
+ * between the ends of the line, including a center at the lower end but not at
+ * the upper one, whichever way the line goes. v has no part in it, and neither
+ * has the half pixel that Vulkan moves lines of even width by.
+ *
+ * At width 1 it uses the diamond-exit rule. v changes no faster than u, so a
+ * line only gets closer to the diamonds of a column until it passes the
+ * column's center, and only leaves them after that. It is in a diamond of the
+ * column if it starts in one or passes the center, and exits it unless it ends
+ * in one.
+ *
+ * Exactly on a pixel edge, a line passes the center where the tips of two
+ * diamonds touch. The hardware draws the fragment there too.
+ */
+bool
+libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col,
+                              bool wide, bool y_major)
+{
    float cu = (float)col + 0.5f;
-   for (int dj = -1; dj <= 1; ++dj) {
-      if (line_stipple_exits_diamond(u0, v0, u1, v1, cu,
-                                     (float)(j_mid + dj) + 0.5f))
-         return true;
-   }
-   return false;
+   if (wide)
+      return (u0 <= cu) != (u1 <= cu);
+
+   bool passes = u0 < u1 ? (u0 <= cu && cu < u1) : (u0 >= cu && cu > u1);
+   return (passes || line_stipple_in_diamond(u0, v0, cu, y_major)) &&
+          !line_stipple_in_diamond(u1, v1, cu, y_major);
 }
 
-/* Compute {start_coord, (step_count << 1) | is_y_major} for a single clip-space
- * line segment (p0 -> p1). Returns step_count == 0 when clipped or empty. */
-static inline uint2
-line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
-                            bool even_line_width,
-                            float vp_scale_x, float vp_scale_y,
-                            float vp_trans_x, float vp_trans_y)
+/* The first column of a line that is not above the viewport, where col is the
+ * first one it draws. u0 and u1 are the major coordinates of its ends.
+ *
+ * A line of width 1 that goes down from a bottom tip draws the pixel above it
+ * too. On the top edge of the viewport nobody sees that pixel, so the pattern
+ * must not count it. Lines that cross the edge start there after clipping. The
+ * edge is rounded like the ends, as a fractional height can make it inexact.
+ * Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_visible_col(int col, float u0, float u1, bool y_major,
+                                float vp_scale_y, float vp_trans_y)
+{
+   float top = libagx_line_stipple_snap(vp_trans_y - fabs(vp_scale_y));
+   return y_major && u0 < u1 && (float)(col + 1) <= top ? col + 1 : col;
+}
+
+/* The first word of a record. The pattern starts at a column and goes on in the
+ * direction of the line. The hardware does not clip lines at the edges of the
+ * viewport, so it can draw the column before if the edge is between two pixels.
+ * The fragment shader needs the direction to hide it.
+ */
+static inline uint
+line_stipple_start(int col, int dir)
+{
+   return ((uint)col << 1) | (dir < 0 ? 1u : 0u);
+}
+
+/* Compute {(start_coord << 1) | is_backward, (step_count << 1) | is_y_major} for
+ * a single clip-space line segment (p0 -> p1). Returns step_count == 0 when
+ * clipped or empty. Not static, so that tests can evaluate it. */
+uint2
+libagx_line_stipple_segment_record(float4 p0, float4 p1,
+                                   uint32_t depth_clip_flags, bool wide,
+                                   float vp_scale_x, float vp_scale_y,
+                                   float vp_trans_x, float vp_trans_y)
 {
    float4 d = p1 - p0;
    float t0 = 0.0f, t1 = 1.0f;
@@ -446,10 +598,10 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
    if (!(c0.w > 0.0f) || !(c1.w > 0.0f))
       return (uint2)(0u, 0u);
 
-   float x0 = (c0.x / c0.w) * vp_scale_x + vp_trans_x;
-   float y0 = (c0.y / c0.w) * vp_scale_y + vp_trans_y;
-   float x1 = (c1.x / c1.w) * vp_scale_x + vp_trans_x;
-   float y1 = (c1.y / c1.w) * vp_scale_y + vp_trans_y;
+   float x0 = libagx_line_stipple_snap((c0.x / c0.w) * vp_scale_x + vp_trans_x);
+   float y0 = libagx_line_stipple_snap((c0.y / c0.w) * vp_scale_y + vp_trans_y);
+   float x1 = libagx_line_stipple_snap((c1.x / c1.w) * vp_scale_x + vp_trans_x);
+   float y1 = libagx_line_stipple_snap((c1.y / c1.w) * vp_scale_y + vp_trans_y);
 
    float dx = x1 - x0;
    float dy = y1 - y0;
@@ -462,32 +614,39 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
    float u1 = is_y_major ? y1 : x1;
    float v1 = is_y_major ? x1 : y1;
 
-   /* Vulkan §27.6.1.2: even-width Bresenham lines shift the minor coordinate
-    * by -0.5 before applying the diamond-exit rule. */
-   if (even_line_width) {
-      v0 -= 0.5f;
-      v1 -= 0.5f;
-   }
-
    int dir = (u1 > u0) ? 1 : -1;
-   int i0 = (int)floor(u0);
-   int i1 = (int)floor(u1);
+
+   /* The hardware does not clip lines at the edges of the viewport. A line that
+    * crosses the bottom edge does not end in the last row, even if the clipped
+    * end is on the bottom tip of a diamond there. Move it past the tip.
+    */
+   if (is_y_major && dir > 0 && t1 < 1.0f && u1 == floor(u1) &&
+       u1 >= libagx_line_stipple_snap(vp_trans_y + fabs(vp_scale_y)))
+      u1 += 0.5f;
+
+   int i0 = libagx_line_stipple_col(u0, is_y_major);
+   int i1 = libagx_line_stipple_col(u1, is_y_major);
 
    int start_c;
-   if (line_stipple_col_exits(u0, v0, u1, v1, i0))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0, wide, is_y_major))
       start_c = i0;
-   else if (line_stipple_col_exits(u0, v0, u1, v1, i0 + dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir, wide,
+                                          is_y_major))
       start_c = i0 + dir;
    else
-      return (uint2)((uint)i0, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(i0, dir), is_y_major ? 1u : 0u);
+
+   start_c = libagx_line_stipple_visible_col(start_c, u0, u1, is_y_major,
+                                             vp_scale_y, vp_trans_y);
 
    int end_c;
-   if (line_stipple_col_exits(u0, v0, u1, v1, i1))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide, is_y_major))
       end_c = i1;
-   else if (line_stipple_col_exits(u0, v0, u1, v1, i1 - dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir, wide,
+                                          is_y_major))
       end_c = i1 - dir;
    else
-      return (uint2)((uint)start_c, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(start_c, dir), is_y_major ? 1u : 0u);
 
    uint steps = 0u;
    if (dir > 0) {
@@ -498,7 +657,8 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
          steps = (uint)(start_c - end_c + 1);
    }
 
-   return (uint2)((uint)start_c, (steps << 1) | (is_y_major ? 1u : 0u));
+   return (uint2)(line_stipple_start(start_c, dir),
+                  (steps << 1) | (is_y_major ? 1u : 0u));
 }
 
 static inline void
@@ -604,7 +764,7 @@ libagx_line_stipple_setup(
    bool is_adj = (flags & 2u) != 0u;
    bool orig_restart = (flags & 4u) != 0u;
    uint32_t depth_clip_flags = (flags >> 3) & 3u;
-   bool even_line_width = (flags & 32u) != 0u;
+   bool wide = (flags & 32u) != 0u;
    bool unrolled_list = !is_strip || orig_restart;
    uint period = stipple_period ? stipple_period : 16u;
 
@@ -625,10 +785,9 @@ libagx_line_stipple_setup(
       float4 p0 = out_buf[poly_tcs_in_offs_el(gv0, VARYING_SLOT_POS, vs_outputs)];
       float4 p1 = out_buf[poly_tcs_in_offs_el(gv1, VARYING_SLOT_POS, vs_outputs)];
 
-      uint2 rec = line_stipple_segment_record(p0, p1, depth_clip_flags,
-                                              even_line_width,
-                                              vp_scale_x, vp_scale_y,
-                                              vp_trans_x, vp_trans_y);
+      uint2 rec = libagx_line_stipple_segment_record(
+         p0, p1, depth_clip_flags, wide, vp_scale_x, vp_scale_y, vp_trans_x,
+         vp_trans_y);
       if (!is_strip)
          rec.y &= 1u;
       records[p] = rec;

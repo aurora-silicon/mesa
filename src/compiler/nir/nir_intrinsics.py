@@ -2608,7 +2608,7 @@ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINA
 intrinsic("load_active_subgroup_count_agx", dest_comp=1, flags=[CAN_ELIMINATE])
 
 # Like ballot() but only within a quad.
-intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=[CAN_ELIMINATE])
+intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=QUADGROUP_FLAGS)
 
 # With [0, 1] clipping, no transform is needed on the output z' = z. But with [-1,
 # 1] clipping, we need to transform z' = (z + w) / 2. We express both cases as a
@@ -2669,12 +2669,10 @@ intrinsic("load_from_texture_handle_agx", [1], 1, [],
 # Load the coefficient register corresponding to a given fragment shader input.
 # Coefficient registers are vec3s that are dotted with <x, y, 1> to interpolate
 # the input, where x and y are relative to the 32x32 supertile.
-# FLAGS: 0 = normal (uses interp_mode / draw provoking vertex),
-#        1..3 = explicit per-vertex flat vertex (flags - 1) in {0, 1, 2}.
 intrinsic("load_coefficients_agx", [1],
           bit_sizes = [32],
           dest_comp = 3,
-          indices=[COMPONENT, IO_SEMANTICS, INTERP_MODE, FLAGS],
+          indices=[COMPONENT, IO_SEMANTICS, INTERP_MODE],
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # src[] = { value, index }
@@ -2733,6 +2731,14 @@ intrinsic("load_sample_groups_agx", src_comp=[1], dest_comp=1, bit_sizes=[16],
 #
 # src[] = { raw word }
 intrinsic("unpack_local_pixel_agx", src_comp=[1], dest_comp=0,
+          indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Decode one raw 32-bit word into normalized or packed float channels using
+# AGX3's native `normflt` (U8NORM, S8NORM, U16NORM, S16NORM) or `unpack`
+# (RGB10A2, RG11B10F) conversion.
+#
+# src[] = { raw word }
+intrinsic("unpack_format_agx", src_comp=[1], dest_comp=0, bit_sizes=[32],
           indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
@@ -2944,6 +2950,11 @@ intrinsic("bindless_image_agx", [1], dest_comp=1, bit_sizes=[32],
 # source) to allow optimal pushing heuristics.
 intrinsic("bindless_sampler_agx", [1, 1], dest_comp=1, bit_sizes=[16],
           indices=[DESC_SET], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# HK variant selection before AGX compilation. The three inputs are the
+# native heap index, signed clamp-to-zero field, and alternate white index.
+intrinsic("hk_border_sampler_agx", [1, 1, 1], dest_comp=1, bit_sizes=[16],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Intel-specific query for loading from the isl_image_param struct passed
 # into the shader as a uniform.  The variable is a deref to the image
@@ -3635,3 +3646,8 @@ intrinsic("object_payload_exit_barrier_agx")
 system_value("line_stipple_buf_agx", 1, bit_sizes=[64])
 system_value("line_stipple_params_agx", 1, bit_sizes=[32])
 system_value("line_stipple_recip_agx", 1, bit_sizes=[32])
+
+# Address of the table that agx_nir_lower_discard_rects() reads: a vec4 of
+# 16-bit coordinates (x0, y0, x1, y1) for each discard rectangle, with x1 and
+# y1 outside of the rectangle.
+system_value("discard_rects_agx", 1, bit_sizes=[64])
