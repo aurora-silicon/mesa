@@ -1773,13 +1773,27 @@ check_gen10_upload(struct pipe_screen *screen)
    CHECK(!rsrc->layout.compressed && rsrc->upload_uncompressed);
    pipe_resource_reference(&res, NULL);
 
-   /* A sibling can be created after a full upload, before any flush. */
+   /* Repeated full updates of a 1 MiB texture should not each submit
+    * a staging render, even when the first update covers every pixel.
+    */
    res = screen->resource_create(screen, &templ);
    CHECK(res != NULL);
    rsrc = agx_resource(res);
-   const struct pipe_box full = {.width = 512, .height = 512, .depth = 1};
-   static const uint8_t pixels[512 * 512 * 4] = {123};
-   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &full, pixels, 512 * 4, 0);
+   struct pipe_box full = {.width = 512, .height = 512, .depth = 1};
+   static const uint8_t pixels[1024 * 512 * 4] = {123};
+   for (unsigned i = 0; i < 3; ++i) {
+      a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &full, pixels, 512 * 4, 0);
+      CHECK(!rsrc->layout.compressed && rsrc->upload_uncompressed);
+      CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
+   }
+   pipe_resource_reference(&res, NULL);
+
+   /* A sibling can be created after a large full upload, before any flush. */
+   res = screen->resource_create(screen, &large);
+   CHECK(res != NULL);
+   rsrc = agx_resource(res);
+   full.width = large.width0;
+   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &full, pixels, 1024 * 4, 0);
    CHECK(rsrc->layout.compressed);
    CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
 

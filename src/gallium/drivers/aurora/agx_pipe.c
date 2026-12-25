@@ -2353,22 +2353,24 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
 
-   /* A small partial first upload is typical of an atlas. Start it
-    * uncompressed on Gen10 so later patches can be tiled directly, even
-    * if a sibling context is created after this upload. There is no data
-    * to copy and no previous writer to orphan on a fresh single level.
+   /* On Gen10, small atlas patches and repeated full RGBA8 updates
+    * through 512x512 cost more as separately submitted staging renders
+    * than as direct CPU writes. Choose before the first write, while
+    * there is no valid level to copy or pending writer to orphan.
     */
    if (level == 0 && prsrc->target == PIPE_TEXTURE_2D && !prsrc->last_level &&
        prsrc->nr_samples <= 1 && rsrc->layout.compressed &&
        agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
        !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
        !util_format_is_depth_or_stencil(prsrc->format) &&
-       (uint64_t)box->width * box->height <=
-          ((uint64_t)prsrc->width0 * prsrc->height0) / 16 &&
+       ((uint64_t)box->width * box->height <=
+           ((uint64_t)prsrc->width0 * prsrc->height0) / 16 ||
+        (prsrc->format == PIPE_FORMAT_R8G8B8A8_UNORM &&
+         (uint64_t)prsrc->width0 * prsrc->height0 <= 512 * 512)) &&
        !rsrc->rendered_to && !agx_resource_is_shared(rsrc) &&
        !agx_resource_valid(rsrc, 0) && !BITSET_TEST(rsrc->invalidated_levels, 0) &&
        !agx_any_batch_uses_resource(ctx, rsrc)) {
-      agx_decompress(ctx, rsrc, "Initial partial Gen10 texture upload");
+      agx_decompress(ctx, rsrc, "Initial Gen10 texture upload");
       if (!rsrc->layout.compressed)
          rsrc->upload_uncompressed = true;
    }
