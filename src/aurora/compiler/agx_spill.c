@@ -550,6 +550,8 @@ can_remat_load(const agx_context *ctx, const agx_instr *L)
    return true;
 }
 
+/* Arithmetic that gives the same value again wherever its sources are at hand.
+ * Not normflt: it drops its source register, so it runs once per source. */
 static bool
 can_repeat_alu(const agx_context *ctx, const agx_instr *I)
 {
@@ -600,7 +602,6 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_FFS:
    case AGX_OPCODE_CONVERT:
    case AGX_OPCODE_FLTNORM_AGX3:
-   case AGX_OPCODE_NORMFLT_AGX3:
    case AGX_OPCODE_PACK_RGB10A2_AGX3:
    case AGX_OPCODE_UNPACK_RGB10A2_AGX3:
    case AGX_OPCODE_BITTEST_SELECT_AGX3:

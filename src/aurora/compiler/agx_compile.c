@@ -23859,6 +23859,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_opt_dedup_phis);
       AGX_PASS(ctx, agx_opt_cse);
       AGX_PASS(ctx, agx_opt_agx3_normflt_byte_pairs);
+      AGX_PASS(ctx, agx_opt_agx3_unorm8);
 
       /* After DCE, use counts are right so we can run the optimizer. */
       AGX_PASS(ctx, agx_optimizer_backward);
@@ -24301,6 +24302,9 @@ after_schedule:
        agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_shader_profile(nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
+
+   if (agx_isa_is_agx3(ctx->key->dev.encoding))
+      AGX_PASS(ctx, agx_lower_agx3_normflt_sources);
 
    /* Record provenance before RA can create stack instructions. */
    const bool imports_only_before_ra = agx3_cprog_spill_provenance(ctx);
@@ -24945,6 +24949,85 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 }
 
 /*
+ * For each block, the index of the header of the innermost loop around it, or 0
+ * outside loops. In structured AGX control flow a loop spans the source-order
+ * interval from its header to the block holding the back edge.
+ *
+ * A use runs again without its definition iff some loop holds the use but not
+ * the definition. Loops nest, so the innermost one around the use tells: the
+ * definition must not come before its header. Its other iterations count even
+ * if the use then leaves the loop, as other threads still run them.
+ */
+static unsigned *
+agx_innermost_loop_headers(void *memctx, agx_context *ctx)
+{
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+
+   unsigned *header = rzalloc_array(memctx, unsigned, MAX2(nr_blocks, 1));
+   agx_foreach_block(ctx, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->loop_header && succ->index <= block->index) {
+            for (unsigned i = succ->index; i <= block->index; ++i)
+               header[i] = MAX2(header[i], succ->index);
+         }
+      }
+   }
+   return header;
+}
+
+/*
+ * normflt drops its source register: every known encoding of it has the
+ * last-use bit set, and what reads the register next gets zero. Give each
+ * normflt a source with no other use, defined in the innermost loop around it.
+ * Where the shader needs the value again, that is a copy.
+ *
+ * This runs right before register allocation. Passes from there on must not
+ * merge, hoist or read again the source of a normflt.
+ */
+void
+agx_lower_agx3_normflt_sources(agx_context *ctx)
+{
+   bool any = false;
+   agx_foreach_instr_global(ctx, I)
+      any |= I->op == AGX_OPCODE_NORMFLT_AGX3;
+   if (!any)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   const unsigned nalloc = ctx->alloc;
+   uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
+   unsigned *def_block = rzalloc_array(memctx, unsigned, nalloc);
+   const unsigned *loop_header = agx_innermost_loop_headers(memctx, ctx);
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         def_block[I->dest[d].value] = v_block->index;
+      agx_foreach_ssa_src(I, s)
+         uses[I->src[s].value]++;
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_NORMFLT_AGX3 ||
+          I->src[0].type != AGX_INDEX_NORMAL)
+         continue;
+
+      const agx_index src = I->src[0];
+      assert(src.value < nalloc);
+      if (uses[src.value] == 1 &&
+          def_block[src.value] >= loop_header[v_block->index])
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      I->src[0] = agx_vec_temp(ctx, src.size, agx_channels(src));
+      agx_mov_to(&b, I->src[0], src);
+   }
+
+   ralloc_free(memctx);
+}
+
+/*
  * Pair low/high unsigned-byte float32 conversions of the same 16-bit half (or
  * paired halves of a 32-bit word) on AGX3B and AGX3C (not AGX3D) into one
  * two-lane `normflt` (U8NORM) followed by scaling by 255.
@@ -24964,8 +25047,9 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
  * `f32(b/255) * 255.0f` recover exact `float(b)` for every `b in 0..255`.
  *
  * Only rewrite halves whose sole uses in the shader are the paired low/high
- * byte unpacks so the source half is guaranteed dead at `normflt`, matching
- * the witnessed `f29 = 1` source-discard encoding.
+ * byte unpacks, and that no loop around the pair keeps for its next iteration,
+ * so the source half is guaranteed dead at `normflt`, matching the witnessed
+ * `f29 = 1` source-discard encoding.
  */
 static bool
 agx_normflt_pair_use_f16(const agx_context *ctx, const agx_instr *lo,
@@ -25295,9 +25379,15 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
    agx_block **word_ext_blk = rzalloc_array(memctx, agx_block *, nalloc);
    agx_index *word_ext_src = rzalloc_array(memctx, agx_index, nalloc);
    uint8_t *word_ext_lane = rzalloc_array(memctx, uint8_t, nalloc);
+   unsigned *def_block = rzalloc_array(memctx, unsigned, nalloc);
+   const unsigned *loop_header = agx_innermost_loop_headers(memctx, ctx);
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value < nalloc)
+               def_block[I->dest[d].value] = block->index;
+         }
          if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
              I->dest[0].value < nalloc) {
             def_instr[I->dest[0].value] = I;
@@ -25588,7 +25678,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          const unsigned h = candidates[ci];
          agx_instr *lo = lo_conv[h];
          agx_instr *hi = hi_conv[h];
-         if (!lo || !hi || uses[h] != 2)
+         if (!lo || !hi || uses[h] != 2 ||
+             def_block[h] < loop_header[block->index])
             continue;
          agx_instr *anchor = lo_pos[h] < hi_pos[h] ? lo : hi;
          uint32_t apos = MIN2(lo_pos[h], hi_pos[h]);
@@ -25615,7 +25706,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          const bool has_lo = c[0] && c[1];
          const bool has_hi = c[2] && c[3];
          const unsigned need = (has_lo ? 2u : 0u) + (has_hi ? 2u : 0u);
-         if (!need || uses[w] != need)
+         if (!need || uses[w] != need ||
+             def_block[w] < loop_header[block->index])
             continue;
          if (has_lo) {
             agx_instr *anchor = p[0] < p[1] ? c[0] : c[1];
@@ -25672,7 +25764,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          agx_instr *hi = hi_conv[h];
          lo_conv[h] = NULL;
          hi_conv[h] = NULL;
-         if (!lo || !hi || uses[h] != 2)
+         if (!lo || !hi || uses[h] != 2 ||
+             def_block[h] < loop_header[block->index])
             continue;
 
          agx_instr *sh = bfeil_def[hi->src[1].value];
@@ -25708,7 +25801,8 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
          const bool has_lo = c[0] && c[1];
          const bool has_hi = c[2] && c[3];
          const unsigned need = (has_lo ? 2u : 0u) + (has_hi ? 2u : 0u);
-         if (!need || uses[w] != need)
+         if (!need || uses[w] != need ||
+             def_block[w] < loop_header[block->index])
             continue;
 
          agx_instr *ext[4] = {
@@ -25870,6 +25964,274 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
                   I->src[s] = agx_replace_index(I->src[s], narrow_remap[v]);
             }
          }
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
+struct agx_unorm8_use {
+   agx_instr *I;
+   uint32_t next;
+};
+
+struct agx_unorm8_ctx {
+   unsigned nalloc;
+   agx_instr **defs;
+   uint32_t *uses;
+
+   /* The block that defines each value, and the header of the innermost loop
+    * around each block */
+   unsigned *def_block;
+   const unsigned *loop_header;
+
+   /* The uses of each value, as a list of 1-based indices into "list" */
+   uint32_t *head;
+   struct util_dynarray list;
+};
+
+/* The 32-bit float constant that a value is */
+static bool
+agx_unorm8_constant(const struct agx_unorm8_ctx *ctx, agx_index idx, float *k)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.value >= ctx->nalloc)
+      return false;
+
+   const agx_instr *def = ctx->defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_MOV_IMM)
+      return false;
+
+   *k = uif(def->imm);
+   return isnormal(*k) && isnormal((float)(*k * 255.0));
+}
+
+/* Which multiplicand of an instruction is the value, if it is multiplied by
+ * nothing but a constant, or -1 */
+static int
+agx_unorm8_scaled_source(const struct agx_unorm8_ctx *ctx, const agx_instr *I,
+                         unsigned value, float *k)
+{
+   if ((I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FFMA) ||
+       I->no_contraction || I->dest[0].size != AGX_SIZE_32)
+      return -1;
+
+   int source = -1;
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].value == value) {
+         if (source >= 0 || s > 1)
+            return -1;
+         source = s;
+      }
+   }
+
+   return source >= 0 && agx_unorm8_constant(ctx, I->src[1 - source], k)
+             ? source
+             : -1;
+}
+
+/* The value of a byte that normflt has unpacked, before the scale of 255 that
+ * agx_opt_agx3_normflt_byte_pairs() puts on it. */
+static bool
+agx_unorm8_match_lane(const struct agx_unorm8_ctx *ctx, const agx_instr *I,
+                      agx_index *lane)
+{
+   if (I->op != AGX_OPCODE_FMUL || I->saturate ||
+       I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index src = I->src[s];
+      float k;
+      if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 || src.abs ||
+          src.neg || src.value >= ctx->nalloc ||
+          !agx_unorm8_constant(ctx, I->src[1 - s], &k) || k != 255.0f)
+         continue;
+
+      const agx_instr *split = ctx->defs[src.value];
+      if (!split || split->op != AGX_OPCODE_SPLIT ||
+          split->src[0].type != AGX_INDEX_NORMAL ||
+          split->src[0].value >= ctx->nalloc)
+         continue;
+
+      const agx_instr *norm = ctx->defs[split->src[0].value];
+      if (norm && norm->op == AGX_OPCODE_NORMFLT_AGX3 &&
+          norm->format == AGX_FORMAT_U8NORM && norm->mask == 0) {
+         *lane = src;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Whether nothing needs a half after its only use, in a block: neither another
+ * use nor the next iteration of a loop around it. The encoding of normflt drops
+ * its source register. */
+static bool
+agx_unorm8_dies(const struct agx_unorm8_ctx *ctx, unsigned value,
+                const agx_block *block)
+{
+   return ctx->uses[value] == 1 &&
+          ctx->def_block[value] >= ctx->loop_header[block->index];
+}
+
+/* The half that a conversion in a block reads a byte of */
+static bool
+agx_unorm8_match_byte(const struct agx_unorm8_ctx *ctx, const agx_block *block,
+                      const agx_instr *I, agx_index *half, unsigned *byte)
+{
+   if (I->op != AGX_OPCODE_CONVERT || I->saturate ||
+       I->dest[0].size != AGX_SIZE_32 || I->src[0].type != AGX_INDEX_IMMEDIATE)
+      return false;
+
+   agx_index src = I->src[1];
+   if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_16 || src.abs ||
+       src.neg || agx_channels(src) != 1 || src.value >= ctx->nalloc ||
+       ctx->uses[src.value] != 1)
+      return false;
+
+   if (I->src[0].value == AGX_CONVERT_U8_TO_F) {
+      *half = src;
+      *byte = 0;
+      return agx_unorm8_dies(ctx, src.value, block);
+   }
+
+   const agx_instr *shift = ctx->defs[src.value];
+   if (I->src[0].value != AGX_CONVERT_U16_TO_F || !shift ||
+       shift->op != AGX_OPCODE_BFEIL || shift->bfi_mask != 0 ||
+       !agx_is_equiv(shift->src[0], agx_immediate(0)) ||
+       !agx_is_equiv(shift->src[2], agx_immediate(8)))
+      return false;
+
+   src = shift->src[1];
+   if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_16 || src.abs ||
+       src.neg || agx_channels(src) != 1 || src.value >= ctx->nalloc)
+      return false;
+
+   *half = src;
+   *byte = 1;
+   return agx_unorm8_dies(ctx, src.value, block);
+}
+
+/*
+ * Shaders unpack RGBA8 as float(byte) * (1 / 255). normflt gives that without a
+ * multiply. With any other constant,
+ *
+ *    float(byte) * k = normflt(byte) * (255 * k)
+ *
+ * still saves the scale by 255 that a pair of bytes gets from
+ * agx_opt_agx3_normflt_byte_pairs(). This rounds differently, so only
+ * multiplies that need not be exact take part.
+ */
+void
+agx_opt_agx3_unorm8(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+      return;
+
+   bool any = false;
+   agx_foreach_instr_global(ctx, I)
+      any |= I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_NORMFLT_AGX3;
+   if (!any)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   struct agx_unorm8_ctx c = {
+      .nalloc = ctx->alloc,
+      .defs = rzalloc_array(memctx, agx_instr *, ctx->alloc),
+      .uses = rzalloc_array(memctx, uint32_t, ctx->alloc),
+      .def_block = rzalloc_array(memctx, unsigned, ctx->alloc),
+      .loop_header = agx_innermost_loop_headers(memctx, ctx),
+      .head = rzalloc_array(memctx, uint32_t, ctx->alloc),
+   };
+   agx_index *replacement = rzalloc_array(memctx, agx_index, c.nalloc);
+   util_dynarray_init(&c.list, memctx);
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d) {
+         c.defs[I->dest[d].value] = I;
+         c.def_block[I->dest[d].value] = v_block->index;
+      }
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         struct agx_unorm8_use use = {I, c.head[v]};
+         util_dynarray_append(&c.list, use);
+         c.head[v] = util_dynarray_num_elements(&c.list, struct agx_unorm8_use);
+         c.uses[v]++;
+      }
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      agx_index lane = agx_null(), half = agx_null();
+      unsigned byte = 0;
+      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+          agx_channels(I->dest[0]) != 1 || I->dest[0].value >= c.nalloc)
+         continue;
+
+      const bool is_lane = agx_unorm8_match_lane(&c, I, &lane);
+      if (!is_lane && !agx_unorm8_match_byte(&c, v_block, I, &half, &byte))
+         continue;
+
+      const unsigned value = I->dest[0].value;
+      bool all = c.head[value] != 0, saves = is_lane;
+      for (uint32_t u = c.head[value]; u && all;) {
+         const struct agx_unorm8_use *use =
+            util_dynarray_element(&c.list, struct agx_unorm8_use, u - 1);
+         float k;
+         all = agx_unorm8_scaled_source(&c, use->I, value, &k) >= 0;
+         saves |=
+            all && use->I->op == AGX_OPCODE_FMUL && (float)(k * 255.0) == 1.0f;
+         u = use->next;
+      }
+      if (!all || !saves)
+         continue;
+
+      if (!is_lane) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_index out = agx_temp(ctx, AGX_SIZE_32);
+         out.channels_m1 = byte;
+         agx_normflt_agx3_to(&b, out, half, AGX_FORMAT_U8NORM)->mask = 0;
+
+         agx_index lanes[2] = {out};
+         if (byte)
+            agx_emit_split(&b, lanes, out, 2);
+         lane = lanes[byte];
+      }
+
+      for (uint32_t u = c.head[value]; u;) {
+         const struct agx_unorm8_use *use =
+            util_dynarray_element(&c.list, struct agx_unorm8_use, u - 1);
+         agx_instr *mul = use->I;
+         float k;
+         const int s = agx_unorm8_scaled_source(&c, mul, value, &k);
+         assert(s >= 0);
+         k = (float)(k * 255.0);
+
+         if (mul->op == AGX_OPCODE_FMUL && k == 1.0f && !mul->saturate &&
+             !mul->src[s].neg && mul->dest[0].type == AGX_INDEX_NORMAL) {
+            replacement[mul->dest[0].value] = lane;
+         } else {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(mul));
+            mul->src[s] = agx_replace_index(mul->src[s], lane);
+            mul->src[1 - s] = agx_mov_imm(&b, 32, fui(k));
+         }
+         u = use->next;
+      }
+      agx_remove_instruction(I);
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].value < c.nalloc &&
+          !agx_is_null(replacement[I->dest[0].value])) {
+         agx_remove_instruction(I);
+         continue;
+      }
+
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (v < c.nalloc && !agx_is_null(replacement[v]))
+            I->src[s] = agx_replace_index(I->src[s], replacement[v]);
       }
    }
 

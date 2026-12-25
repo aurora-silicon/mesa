@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <limits.h>
 #include <stdlib.h>
 #include "aurora/isa/disasm.h"
 #include "util/bitset.h"
@@ -617,6 +618,20 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                   reg_epoch[r] = epoch;
                }
             }
+            /* normflt drops its source register. Loading the same value there
+             * again is not redundant. */
+            if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+                I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory) {
+               const unsigned n = agx_index_size_16(I->src[0]);
+               if (I->src[0].value + n > AGX_NUM_REGS) {
+                  agx_reset_reg_epoch(&epoch, reg_epoch);
+               } else {
+                  for (unsigned c = 0; c < n; ++c) {
+                     value[I->src[0].value + c] = ++serial;
+                     reg_epoch[I->src[0].value + c] = epoch;
+                  }
+               }
+            }
          }
       }
    }
@@ -1077,7 +1092,11 @@ instr_writes_reg_range(const agx_instr *I, unsigned reg, unsigned count)
       if (reg_overlaps(I->dest[d].value, agx_index_size_16(I->dest[d]), reg, count))
          return true;
    }
-   return false;
+   /* normflt drops its source register, so its old value is gone too. */
+   return I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+          I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory &&
+          reg_overlaps(I->src[0].value, agx_index_size_16(I->src[0]), reg,
+                       count);
 }
 
 static bool
@@ -1119,6 +1138,26 @@ reg_is_live_after(const agx_block *block, const agx_instr *after, unsigned half)
          return false;
    }
    return BITSET_TEST(block->reg_live_out, half);
+}
+
+/* Whether the whole SIMD-group is done with the registers of I's source s
+ * (other than those I overwrites for every thread that reads them). Needs the
+ * liveness and divergent inactive sets of agx_compute_register_cache().
+ * Masked-off threads in divergent control flow do not execute I, so a register
+ * in block->reg_phys_inactive is never dead even if I overwrites it. */
+bool
+agx_postra_source_dies(const agx_block *block, const agx_instr *I, unsigned s)
+{
+   assert(I->src[s].type == AGX_INDEX_REGISTER && !I->src[s].memory);
+
+   for (unsigned c = 0; c < agx_index_size_16(I->src[s]); ++c) {
+      const unsigned reg = I->src[s].value + c;
+      if (reg >= AGX_NUM_REGS || BITSET_TEST(block->reg_phys_inactive, reg))
+         return false;
+      if (!writes_reg(I, reg) && reg_is_live_after(block, I, reg))
+         return false;
+   }
+   return true;
 }
 
 /* Bound full-shader per-candidate fallback trials on AGX3B so large shaders
@@ -1620,38 +1659,70 @@ agx_opt_select_shifted_half(agx_context *ctx)
 void
 agx_compute_register_cache(agx_context *ctx)
 {
-   /* A last-use hint releases the register for the whole SIMD-group (a
-    * wrong one destroys the value), so divergent blocks take their last uses
-    * from physical liveness (physical_liveness()), which knows what
-    * masked-off threads still need. Last uses inside divergent control flow
-    * are then marked as densely as outside it.
+   /* A last-use hint (and normflt's hardcoded last-use bit) releases the
+    * register for the whole SIMD-group (a wrong one destroys the value), so
+    * divergent blocks take their inactive sets from physical liveness
+    * (physical_liveness()), which knows what masked-off threads still need.
+    * Last uses inside divergent control flow are then marked as densely as
+    * outside it on targets that enable divergent hints.
     */
+   const bool agx3 = ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
+   const bool want_div_hints = agx_divergent_last_use(ctx);
    struct physical_live phys = {0};
    bool have_phys = false;
-   if (agx_divergent_last_use(ctx)) {
-      bool any = false;
-      agx_foreach_block(ctx, block)
-         any |= block->cf_divergent;
+   {
+      bool any_div = false;
+      bool any_div_normflt = false;
+      agx_foreach_block(ctx, block) {
+         if (!block->cf_divergent)
+            continue;
+         any_div = true;
+         if (agx3 && !want_div_hints && !any_div_normflt) {
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+                  any_div_normflt = true;
+                  break;
+               }
+            }
+         }
+      }
 
-      have_phys = any && physical_liveness(ctx, &phys);
+      have_phys = any_div && (want_div_hints || any_div_normflt) &&
+                  physical_liveness(ctx, &phys);
    }
 
    /* agx_lower_divergent_shuffle routes register lane indices through a
     * scratch register that must read zero in every inactive thread: the
     * shuffle adds the index up over the whole quad. Never release it. */
-   const bool agx3 = ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
    const unsigned scratch_lo = agx3 ? 2 : 1, scratch_hi = agx3 ? 3 : 1;
-   const bool keep_scratch = have_phys && ctx->any_quad_divergent_shuffle;
+   const bool keep_scratch =
+      have_phys && want_div_hints && ctx->any_quad_divergent_shuffle;
 
    /* Analyze the shader globally */
    postra_liveness(ctx);
 
    agx_foreach_block(ctx, block) {
-      /* Blocks outside divergent control flow keep logical liveness. */
-      const bool physical = have_phys && block->cf_divergent;
-      const BITSET_WORD *inactive =
-         physical ? phys.inactive + (size_t)phys.pos[block->index] * phys.words
-                  : NULL;
+      const BITSET_WORD *phys_inactive =
+         have_phys && block->cf_divergent
+            ? phys.inactive + (size_t)phys.pos[block->index] * phys.words
+            : NULL;
+      if (phys_inactive) {
+         memcpy(block->reg_phys_inactive, phys_inactive,
+                sizeof(block->reg_phys_inactive));
+      } else if (block->cf_divergent && agx3) {
+         BITSET_ONES(block->reg_phys_inactive);
+      } else {
+         BITSET_ZERO(block->reg_phys_inactive);
+      }
+      if (agx3 && block->cf_divergent && ctx->any_quad_divergent_shuffle) {
+         BITSET_SET_COUNT(block->reg_phys_inactive, scratch_lo,
+                          scratch_hi - scratch_lo + 1);
+      }
+
+      /* Blocks outside divergent control flow (and targets that do not emit
+       * divergent last-use hints) keep logical liveness for hints. */
+      const bool physical = have_phys && want_div_hints && block->cf_divergent;
+      const BITSET_WORD *inactive = physical ? phys_inactive : NULL;
 
       /* Live-set at each point in the program */
       BITSET_DECLARE(live, AGX_NUM_REGS);
@@ -1844,6 +1915,166 @@ agx_compute_register_cache(agx_context *ctx)
    }
 }
 
+static unsigned
+find_free_normflt_tmp(const BITSET_WORD *live, const agx_block *block,
+                      const agx_instr *I, unsigned nr, unsigned start,
+                      unsigned end)
+{
+   const unsigned align = nr > 1 ? 2u : 1u;
+   const unsigned src = I->src[0].value;
+   const bool has_reg_dest = I->nr_dests > 0 &&
+                             I->dest[0].type == AGX_INDEX_REGISTER &&
+                             !I->dest[0].memory;
+   const unsigned dst = has_reg_dest ? I->dest[0].value : 0;
+   const unsigned dst_nr = has_reg_dest ? agx_index_size_16(I->dest[0]) : 0;
+
+   for (unsigned cand = ALIGN_POT(start, align); cand + nr <= end;
+        cand += align) {
+      if (reg_overlaps(cand, nr, src, nr))
+         continue;
+      if (has_reg_dest && reg_overlaps(cand, nr, dst, dst_nr))
+         continue;
+
+      bool busy = false;
+      for (unsigned c = 0; c < nr; ++c) {
+         if (BITSET_TEST(live, cand + c) ||
+             BITSET_TEST(block->reg_phys_inactive, cand + c)) {
+            busy = true;
+            break;
+         }
+      }
+      if (!busy)
+         return cand;
+   }
+
+   return UINT_MAX;
+}
+
+/*
+ * normflt's encoding hardcodes f29 = 1, which discards its source register for
+ * the whole SIMD-group. Pre-RA lowering (agx_lower_agx3_normflt_sources)
+ * handles logical multi-use and loop-invariant sources, but in divergent
+ * control flow a masked-off thread in another branch or waiting at a loop exit
+ * can still hold a live value in the same physical register (or RA can
+ * coalesce a pre-RA copy back onto it).
+ *
+ * Copy any surviving normflt source into a dead, non-inactive register right
+ * before normflt so only the scratch copy is discarded. If no free register
+ * exists (e.g. a full register file or physical-liveness overflow), leave the
+ * instruction untouched so the packer refuses loudly via
+ * agx_postra_source_dies().
+ */
+static bool
+agx_fixup_agx3_normflt_sources(agx_context *ctx)
+{
+   bool any_needed = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+             I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory &&
+             !agx_postra_source_dies(block, I, 0)) {
+            any_needed = true;
+            break;
+         }
+      }
+      if (any_needed)
+         break;
+   }
+   if (!any_needed)
+      return false;
+
+   const unsigned reserved = agx_reserved_registers(ctx);
+   const unsigned file_limit =
+      ctx->key->is_helper
+         ? 32u
+         : (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+               ? (unsigned)AGX3B_NUM_REGS
+               : (unsigned)(ctx->key->dev.emit_agx3d ? AGX3D_NUM_REGS
+                                                     : AGX3C_NUM_REGS));
+   const unsigned grow_limit =
+      ctx->key->is_helper ? 32u : (file_limit - 16u);
+   bool progress = false;
+
+   agx_foreach_block(ctx, block) {
+      bool block_needed = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+             I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory &&
+             !agx_postra_source_dies(block, I, 0)) {
+            block_needed = true;
+            break;
+         }
+      }
+      if (!block_needed)
+         continue;
+
+      BITSET_DECLARE(live, AGX_NUM_REGS);
+      BITSET_OR(live, block->reg_live_out, block->reg_phys_inactive);
+
+      list_for_each_entry_safe_rev(agx_instr, I, &block->instructions, link) {
+         agx_block *target = fused_break_target(I);
+         if (target) {
+            BITSET_OR(live, live, target->reg_live_in);
+            BITSET_OR(live, live, target->reg_phys_inactive);
+         }
+
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+             I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory) {
+            const unsigned reg = I->src[0].value;
+            const unsigned nr = agx_index_size_16(I->src[0]);
+            bool dies = true;
+            for (unsigned c = 0; c < nr; ++c) {
+               const unsigned r = reg + c;
+               if (r >= AGX_NUM_REGS ||
+                   BITSET_TEST(block->reg_phys_inactive, r) ||
+                   (!writes_reg(I, r) && BITSET_TEST(live, r))) {
+                  dies = false;
+                  break;
+               }
+            }
+
+            if (!dies && nr > 0 && reg + nr <= AGX_NUM_REGS) {
+               unsigned tmp = find_free_normflt_tmp(
+                  live, block, I, nr, reserved,
+                  MIN2(ctx->max_reg + 1u, file_limit));
+               if (tmp == UINT_MAX) {
+                  tmp = find_free_normflt_tmp(
+                     live, block, I, nr, MAX2(reserved, ctx->max_reg + 1u),
+                     grow_limit);
+               }
+
+               /* Advance liveness using the original source so earlier
+                * instructions see `reg` (read by the copy) as live and `tmp`
+                * (written by the copy) as dead. */
+               postra_liveness_ins(live, I);
+               BITSET_OR(live, live, block->reg_phys_inactive);
+
+               if (tmp != UINT_MAX) {
+                  agx_builder b =
+                     agx_init_builder(ctx, agx_before_instr(I));
+                  for (unsigned c = 0; c < nr; ++c) {
+                     agx_bitop_to(&b, agx_register(tmp + c, AGX_SIZE_16),
+                                  agx_register(reg + c, AGX_SIZE_16),
+                                  agx_zero(), UTIL_LUT2(a));
+                  }
+                  I->src[0].value = tmp;
+                  I->src[0].cache = false;
+                  I->src[0].discard = false;
+                  ctx->max_reg = MAX2(ctx->max_reg, tmp + nr - 1);
+                  progress = true;
+               }
+               continue;
+            }
+         }
+
+         postra_liveness_ins(live, I);
+         BITSET_OR(live, live, block->reg_phys_inactive);
+      }
+   }
+
+   return progress;
+}
+
 /*
  * Mark last-use sources to allow the hardware to discard from the register
  * cache. Last use information follows immediately from (post-RA) liveness
@@ -1857,4 +2088,7 @@ agx_opt_register_cache(agx_context *ctx)
 {
    agx_remove_redundant_physical_copies(ctx);
    agx_compute_register_cache(ctx);
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
+       agx_fixup_agx3_normflt_sources(ctx))
+      agx_compute_register_cache(ctx);
 }

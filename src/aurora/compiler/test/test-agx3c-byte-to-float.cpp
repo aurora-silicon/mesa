@@ -589,11 +589,13 @@ TEST(M5ByteToFloat, AGX3BNormfltLoopKeepsScaleInGpr)
       agx_block_add_successor(loop, exit_blk);
 
       b->cursor = agx_after_block(entry);
-      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_16));
       agx_index weight = agx_preload(b, agx_register(2, AGX_SIZE_32));
       agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
 
+      /* normflt needs a half that the loop defines. */
       b->cursor = agx_after_block(loop);
+      agx_index h0 = agx_mov(b, seed);
       agx_index mask = agx_mov_imm(b, 16, 0xff);
       agx_index zero = agx_mov_imm(b, 16, 0);
       agx_index sh8 = agx_mov_imm(b, 16, 8);
@@ -1114,3 +1116,399 @@ TEST(M5ByteToFloat, AGX3BUnpack8HighBytesMatchAGX3C)
 }
 
 } // namespace
+
+/* float(byte) * k reads normflt, which is byte / 255, times 255 * k. The scale
+ * goes away for k = 1 / 255.
+ */
+enum unorm8_case {
+   UNORM8_BYTE,        /* byte 0 of a half, times 1 / 255 */
+   UNORM8_HIGH_BYTE,   /* byte 1 */
+   UNORM8_PAIR,        /* both bytes */
+   UNORM8_PAIR_SCALED, /* both bytes, times 0.25 */
+   UNORM8_KEPT_FIRST,
+   UNORM8_EXACT = UNORM8_KEPT_FIRST, /* the multiply has to be exact */
+   UNORM8_SHARED,                    /* something else reads the half */
+   UNORM8_NO_SAVING,                 /* only a multiply-add by 1 / 255 */
+   UNORM8_OTHER_USE,                 /* something else reads the float */
+   NUM_UNORM8_CASES,
+};
+
+TEST(M5ByteToFloat, AGX3ScaledBytesReadNormflt)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (unsigned c = 0; c < NUM_UNORM8_CASES; ++c) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(c);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         b->shader->key = &key;
+
+         agx_index half = agx_preload(b, agx_register(0, AGX_SIZE_16));
+         agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         const bool pair = c == UNORM8_PAIR || c == UNORM8_PAIR_SCALED;
+         const float k = c == UNORM8_PAIR_SCALED ? 0.25f : 1.0f / 255.0f;
+         agx_index scale = agx_mov_imm(b, 32, fui(k));
+
+         for (unsigned byte = 0; byte < 2; ++byte) {
+            if (!pair && byte != (c == UNORM8_HIGH_BYTE))
+               continue;
+            agx_index src = half;
+            if (byte)
+               src = agx_bfeil(b, agx_immediate(0), half, agx_immediate(8), 0);
+            agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+            agx_convert_to(
+               b, f,
+               agx_immediate(byte ? AGX_CONVERT_U16_TO_F : AGX_CONVERT_U8_TO_F),
+               src, AGX_ROUND_RTE);
+            if (c == UNORM8_NO_SAVING) {
+               agx_unit_test(b, agx_ffma(b, f, scale, acc));
+               continue;
+            }
+            agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *mul = agx_fmul_to(b, out, f, scale);
+            mul->no_contraction = c == UNORM8_EXACT;
+            agx_unit_test(b, out);
+            if (c == UNORM8_OTHER_USE)
+               agx_unit_test(b, f);
+         }
+         if (c == UNORM8_SHARED)
+            agx_unit_test(b, half);
+
+         agx_opt_agx3_normflt_byte_pairs(b->shader);
+         agx_opt_agx3_unorm8(b->shader);
+         agx_compute_liveness(b->shader);
+
+         unsigned normflt = 0, fmul = 0, ffma = 0, converts = 0, scaled = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+               normflt++;
+               EXPECT_EQ(I->format, AGX_FORMAT_U8NORM);
+               EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+               EXPECT_EQ(I->dest[0].channels_m1, c != UNORM8_BYTE);
+               EXPECT_TRUE(I->src[0].kill);
+            }
+            fmul += I->op == AGX_OPCODE_FMUL;
+            ffma += I->op == AGX_OPCODE_FFMA;
+            converts += I->op == AGX_OPCODE_CONVERT;
+            scaled += I->op == AGX_OPCODE_MOV_IMM && I->imm == fui(63.75f);
+         }
+
+         if (c >= UNORM8_KEPT_FIRST) {
+            EXPECT_EQ(normflt, 0u);
+            EXPECT_EQ(converts, 1u);
+            EXPECT_EQ(fmul + ffma, 1u);
+         } else {
+            EXPECT_EQ(normflt, 1u);
+            EXPECT_EQ(converts, 0u);
+            EXPECT_EQ(fmul, c == UNORM8_PAIR_SCALED ? 2u : 0u);
+            EXPECT_EQ(scaled > 0, c == UNORM8_PAIR_SCALED);
+         }
+         agx_validate(b->shader, "scaled bytes");
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* normflt drops its source register. A half that the next iteration of a loop
+ * reads again keeps its conversions, whether one byte is unpacked or both.
+ */
+TEST(M5ByteToFloat, AGX3NormfltKeepsHalvesLiveAroundLoops)
+{
+   /* Blocks 1 to 5 are a loop, and 2 to 4 are a loop in it. Block 3 is behind
+    * an if. */
+   const unsigned edges[][2] = {{0, 1}, {1, 2}, {2, 3}, {2, 4}, {3, 4},
+                                {4, 2}, {4, 5}, {5, 1}, {5, 6}};
+   const struct {
+      unsigned def, use;
+      bool dies;
+   } cases[] = {
+      {0, 0, true},  /* no loop */
+      {0, 6, true},  /* read once, after the loops */
+      {2, 3, true},  /* read in a branch, in the loop that defines it */
+      {1, 5, true},  /* read after the inner loop, in the outer one */
+      {2, 5, true},  /* defined in the inner loop, read after it */
+      {0, 3, false}, /* defined before both loops, read in a branch */
+      {0, 5, false}, /* defined before the outer loop */
+      {1, 4, false}, /* defined in the outer loop, read in the inner one */
+   };
+
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (bool pair : {false, true}) {
+         for (auto c : cases) {
+            SCOPED_TRACE(chip);
+            SCOPED_TRACE(pair ? "both bytes" : "one byte");
+            SCOPED_TRACE(testing::Message() << c.def << " to " << c.use);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            b->shader->key = &key;
+
+            agx_block *blocks[7] = {agx_start_block(b->shader)};
+            for (unsigned i = 1; i < ARRAY_SIZE(blocks); ++i)
+               blocks[i] = agx_test_block(b->shader);
+            blocks[1]->loop_header = blocks[2]->loop_header = true;
+            for (auto &e : edges)
+               agx_block_add_successor(blocks[e[0]], blocks[e[1]]);
+
+            agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_16));
+            b->cursor = agx_after_block(blocks[c.def]);
+            agx_index half = agx_mov(b, seed);
+
+            b->cursor = agx_after_block(blocks[c.use]);
+            agx_index scale = agx_mov_imm(b, 32, fui(1.0f / 255.0f));
+            for (unsigned byte = 0; byte < (pair ? 2 : 1); ++byte) {
+               agx_index src = half;
+               if (byte) {
+                  src =
+                     agx_bfeil(b, agx_immediate(0), half, agx_immediate(8), 0);
+               }
+               agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+               agx_convert_to(b, f,
+                              agx_immediate(byte ? AGX_CONVERT_U16_TO_F
+                                                 : AGX_CONVERT_U8_TO_F),
+                              src, AGX_ROUND_RTE);
+               agx_unit_test(b, agx_fmul(b, f, scale));
+            }
+
+            auto count = [b](enum agx_opcode op) {
+               unsigned n = 0;
+               agx_foreach_instr_global(b->shader, I)
+                  n += I->op == op;
+               return n;
+            };
+            agx_opt_agx3_normflt_byte_pairs(b->shader);
+            EXPECT_EQ(count(AGX_OPCODE_NORMFLT_AGX3), pair && c.dies ? 1u : 0u);
+            agx_opt_agx3_unorm8(b->shader);
+            EXPECT_EQ(count(AGX_OPCODE_NORMFLT_AGX3), c.dies ? 1u : 0u);
+            EXPECT_EQ(count(AGX_OPCODE_CONVERT),
+                      c.dies ? 0u : pair ? 2u : 1u);
+
+            agx_compute_liveness(b->shader);
+            agx_foreach_instr_global(b->shader, I) {
+               if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+                  EXPECT_EQ(I->src[0].value, half.value);
+                  EXPECT_TRUE(I->src[0].kill);
+               }
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+/* The 32-bit word path in agx_opt_agx3_normflt_byte_pairs() must also reject
+ * loop-invariant words defined outside the enclosing loop while still folding
+ * words defined in the same loop or outside any loop. */
+TEST(M5ByteToFloat, AGX3NormfltKeepsWordsLiveAroundLoops)
+{
+   const unsigned edges[][2] = {{0, 1}, {1, 2}, {2, 3}, {2, 4}, {3, 4},
+                                {4, 2}, {4, 5}, {5, 1}, {5, 6}};
+   const struct {
+      unsigned def, use;
+      bool dies;
+   } cases[] = {
+      {0, 0, true},  /* no loop */
+      {0, 6, true},  /* read once, after the loops */
+      {2, 3, true},  /* read in a branch, in the loop that defines it */
+      {1, 5, true},  /* read after the inner loop, in the outer one */
+      {2, 5, true},  /* defined in the inner loop, read after it */
+      {0, 3, false}, /* defined before both loops, read in a branch */
+      {0, 5, false}, /* defined before the outer loop */
+      {1, 4, false}, /* defined in the outer loop, read in the inner one */
+   };
+
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (auto c : cases) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(testing::Message() << c.def << " to " << c.use);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         b->shader->key = &key;
+
+         agx_block *blocks[7] = {agx_start_block(b->shader)};
+         for (unsigned i = 1; i < ARRAY_SIZE(blocks); ++i)
+            blocks[i] = agx_test_block(b->shader);
+         blocks[1]->loop_header = blocks[2]->loop_header = true;
+         for (auto &e : edges)
+            agx_block_add_successor(blocks[e[0]], blocks[e[1]]);
+
+         agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         b->cursor = agx_after_block(blocks[c.def]);
+         agx_index word = agx_mov(b, seed);
+
+         b->cursor = agx_after_block(blocks[c.use]);
+         agx_index b0 = agx_and(b, word, agx_mov_imm(b, 32, 0xff));
+         agx_index b1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bfeil_to(b, b1, agx_immediate(0), word, agx_immediate(8), 8);
+
+         agx_index f0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index f1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, f0, agx_immediate(AGX_CONVERT_U32_TO_F), b0,
+                        AGX_ROUND_RTE);
+         agx_convert_to(b, f1, agx_immediate(AGX_CONVERT_U32_TO_F), b1,
+                        AGX_ROUND_RTE);
+         agx_unit_test(b, agx_fadd(b, f0, f1));
+
+         agx_opt_agx3_normflt_byte_pairs(b->shader);
+
+         unsigned normflt = 0, converts = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            normflt += I->op == AGX_OPCODE_NORMFLT_AGX3;
+            converts += I->op == AGX_OPCODE_CONVERT;
+         }
+         EXPECT_EQ(normflt, c.dies ? 1u : 0u);
+         EXPECT_EQ(converts, c.dies ? 0u : 2u);
+
+         agx_compute_liveness(b->shader);
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_NORMFLT_AGX3)
+               EXPECT_TRUE(I->src[0].kill);
+         }
+         agx_validate(b->shader, "word normflt loop");
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* Full end-to-end compilation of loop-invariant and divergent-if unorm8
+ * byte unpacks across AGX3B, AGX3C, and G18G. */
+TEST(M5ByteToFloat, AGX3LoopAndDivergentUnorm8CompileSafely)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P,
+                         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+
+      /* Loop-invariant 16-bit source read across iterations. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "unorm8-loop-inv");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *n = nir_load_global(&b, 1, 32, addr);
+         nir_def *h = nir_load_global(
+            &b, 1, 16,
+            nir_iadd(&b, nir_iadd_imm(&b, addr, 16),
+                     nir_u2u64(&b, nir_ishl_imm(&b, lid, 1))),
+            .align_mul = 2);
+         nir_def *zero_i = nir_imm_int(&b, 0);
+         nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+         nir_block *pre = nir_cursor_current_block(b.cursor);
+         nir_loop *loop = nir_push_loop(&b);
+         nir_block *header = nir_loop_first_block(loop);
+
+         nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+         nir_phi_instr_add_src(i_phi, pre, zero_i);
+
+         nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+         nir_phi_instr_add_src(acc_phi, pre, zero_f);
+
+         nir_def *i = &i_phi->def;
+         nir_def *acc = &acc_phi->def;
+         nir_push_if(&b, nir_uge(&b, i, n));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *h32 = nir_u2u32(&b, h);
+         nir_def *u0 =
+            nir_fmul_imm(&b, nir_u2f32(&b, nir_u2u8(&b, h)), 1.0f / 255.0f);
+         nir_def *u1 = nir_fmul_imm(
+            &b, nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, h32, 8))),
+            1.0f / 255.0f);
+         nir_def *acc_next = nir_fadd(&b, acc, nir_fadd(&b, u0, u1));
+         nir_def *i_next = nir_iadd_imm(&b, i, 1);
+
+         nir_block *latch = nir_cursor_current_block(b.cursor);
+         nir_phi_instr_add_src(i_phi, latch, i_next);
+         nir_phi_instr_add_src(acc_phi, latch, acc_next);
+         nir_instr_insert(nir_before_block(header), &i_phi->instr);
+         nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+         nir_pop_loop(&b, loop);
+
+         nir_store_global(&b, acc,
+                          nir_iadd(&b, nir_iadd_imm(&b, addr, 256),
+                                   nir_u2u64(&b, nir_ishl_imm(&b, lid, 2))),
+                          .align_mul = 4);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+         agx_preprocess_nir(b.shader);
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_GT(part.info.stats.instrs, 0u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* Divergent if/else where then unpacks bytes via normflt while else
+       * reads the shared 16-bit source directly. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "unorm8-div-if");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *off2 = nir_u2u64(&b, nir_ishl_imm(&b, lid, 1));
+         nir_def *h = nir_load_global(&b, 1, 16, nir_iadd(&b, addr, off2),
+                                      .align_mul = 2);
+         nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, lid, 1), 0);
+
+         nir_if *nif = nir_push_if(&b, cond);
+         nir_def *h2 = nir_load_global(
+            &b, 1, 16, nir_iadd(&b, nir_iadd_imm(&b, addr, 128), off2),
+            .align_mul = 2);
+         nir_def *h32 = nir_u2u32(&b, h);
+         nir_def *h2_32 = nir_u2u32(&b, h2);
+         nir_def *t0 =
+            nir_fmul_imm(&b, nir_u2f32(&b, nir_u2u8(&b, h)), 1.0f / 255.0f);
+         nir_def *t1 = nir_fmul_imm(
+            &b, nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, h32, 8))),
+            1.0f / 255.0f);
+         nir_def *t2 =
+            nir_fmul_imm(&b, nir_u2f32(&b, nir_u2u8(&b, h2)), 1.0f / 255.0f);
+         nir_def *t3 = nir_fmul_imm(
+            &b, nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, h2_32, 8))),
+            1.0f / 255.0f);
+         nir_def *t_val = nir_fadd(&b, nir_fadd(&b, t0, t1), nir_fadd(&b, t2, t3));
+         nir_push_else(&b, nif);
+         nir_def *e_val = nir_u2f32(&b, h);
+         nir_pop_if(&b, nif);
+
+         nir_def *res = nir_if_phi(&b, t_val, e_val);
+         nir_store_global(&b, res,
+                          nir_iadd(&b, nir_iadd_imm(&b, addr, 256),
+                                   nir_u2u64(&b, nir_ishl_imm(&b, lid, 2))),
+                          .align_mul = 4);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+         agx_preprocess_nir(b.shader);
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_GT(part.info.stats.instrs, 0u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}

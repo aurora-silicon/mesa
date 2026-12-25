@@ -30939,6 +30939,74 @@ TEST_F(AGX3PackBinary, SaturatedAbsoluteMinifloatAddPacksOnEveryAgx3)
    }
 }
 
+TEST_F(AGX3PackBinary, NormfltRefusesLiveOrInactiveSourceAndPacksAfterFixup)
+{
+   for (agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+
+      /* Live source read again in the same block: refused before fixup,
+       * accepted after agx_opt_register_cache() inserts a scratch copy. */
+      {
+         memset(&key, 0, sizeof(key));
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_index dst = agx_register(4, AGX_SIZE_32);
+         dst.channels_m1 = 1;
+         agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x1234);
+         agx_normflt_agx3_to(b, dst, agx_register(2, AGX_SIZE_16),
+                             AGX_FORMAT_U8NORM);
+         agx_convert_to(b, agx_register(8, AGX_SIZE_32),
+                        agx_immediate(AGX_CONVERT_U16_TO_F),
+                        agx_register(2, AGX_SIZE_16), AGX_ROUND_RTE);
+         agx_stop(b);
+
+         agx_compute_register_cache(b->shader);
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+         util_dynarray_fini(&bin);
+
+         agx_opt_register_cache(b->shader);
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (key.dev.emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << why << " at " << at;
+         }
+         util_dynarray_fini(&bin);
+      }
+
+      /* Dead locally, but held by masked-off threads in reg_phys_inactive:
+       * packer must refuse loudly rather than silently dropping it. */
+      {
+         memset(&key, 0, sizeof(key));
+         agx_device_key_set_target(&key.dev, chip);
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_index dst = agx_register(4, AGX_SIZE_32);
+         dst.channels_m1 = 1;
+         agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x1234);
+         agx_normflt_agx3_to(b, dst, agx_register(2, AGX_SIZE_16),
+                             AGX_FORMAT_U8NORM);
+         agx_stop(b);
+
+         agx_compute_register_cache(b->shader);
+         BITSET_SET(agx_start_block(b->shader)->reg_phys_inactive, 2);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, LodGradForwardsKilledGprCopies)
 {
    for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {

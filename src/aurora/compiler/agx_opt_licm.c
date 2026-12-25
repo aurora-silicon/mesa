@@ -92,6 +92,14 @@ plain_use(const agx_instr *I)
    }
 }
 
+/* normflt drops its source register (agx_lower_agx3_normflt_sources()), so its
+ * source must neither be live around a loop nor have another use. */
+static bool
+drops_source(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+          I->src[0].type == AGX_INDEX_NORMAL;
+}
 static bool
 hoistable(const agx_context *ctx, const agx_instr *I, const BITSET_WORD *pinned,
           const struct licm_loop *loop, const unsigned *def_block_idx)
@@ -1855,6 +1863,8 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
                BITSET_SET(pinned, I->src[s].value);
          } else if (agx3c_unpacked_scalar_lod(ctx, I)) {
             BITSET_SET(pinned, I->src[1].value);
+         } else if (drops_source(I)) {
+            BITSET_SET(pinned, I->src[0].value);
          }
       }
    }
@@ -2755,6 +2765,8 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
             BITSET_SET(pinned, I->src[s].value);
       } else if (agx3c_unpacked_scalar_lod(ctx, I)) {
          BITSET_SET(pinned, I->src[1].value);
+      } else if (drops_source(I)) {
+         BITSET_SET(pinned, I->src[0].value);
       }
    }
 

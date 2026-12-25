@@ -473,7 +473,8 @@ instrs_equal(const void *_i1, const void *_i2)
  * accumulating matmad16_agx3 writes its result over its accumulator, which
  * agx_lower_agx3_matrix_sources() copies for each one: merging two of those
  * copies leaves the first matmad16 nothing it may overwrite, and RA refuses
- * the shader. */
+ * the shader. A normflt drops its source register
+ * (agx_lower_agx3_normflt_sources()). */
 static int
 src_must_die(const agx_context *ctx, const agx_instr *I)
 {
@@ -483,6 +484,8 @@ src_must_die(const agx_context *ctx, const agx_instr *I)
        !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM) &&
        I->src[2].type == AGX_INDEX_NORMAL)
       return 2;
+   if (I->op == AGX_OPCODE_NORMFLT_AGX3 && I->src[0].type == AGX_INDEX_NORMAL)
+      return 0;
    return -1;
 }
 

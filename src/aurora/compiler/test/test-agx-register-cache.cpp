@@ -1323,3 +1323,185 @@ TEST(RegisterCache, LoweredAgx2WhileKeepsFusedBreakExitValue)
    EXPECT_EQ(whl->target, exit);
    EXPECT_FALSE(whl->src[0].discard);
 }
+
+/* normflt hardcodes f29 = 1, releasing its source register for the whole
+ * SIMD-group. In divergent control flow, a source held by masked-off threads in
+ * the other arm or waiting at a loop exit must be flagged by
+ * agx_postra_source_dies() and copied to a non-inactive scratch register by
+ * agx_opt_register_cache() (including on G18G where divergent hints stay off).
+ */
+TEST(DivergentLastUse, NormfltCopiesInactiveSourceInDivergentIfElse)
+{
+   const struct {
+      enum agx_isa_encoding encoding;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &t : targets) {
+      for (bool overlap_dest : {false, true}) {
+         SCOPED_TRACE(t.encoding);
+         SCOPED_TRACE(t.emit_agx3d);
+         SCOPED_TRACE(overlap_dest);
+         Shader s(t.encoding);
+         if (t.emit_agx3d)
+            agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
+         agx_builder *b = s.b;
+         agx_block *entry = agx_start_block(b->shader);
+         agx_block *then_ = agx_test_block(b->shader);
+         agx_block *else_ = agx_test_block(b->shader);
+         agx_block *merge = agx_test_block(b->shader);
+         agx_block_add_successor(entry, then_);
+         agx_block_add_successor(entry, else_);
+         agx_block_add_successor(then_, merge);
+         agx_block_add_successor(else_, merge);
+         then_->cf_divergent = else_->cf_divergent = true;
+
+         b->cursor = agx_after_block(entry);
+         agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x1234);
+
+         b->cursor = agx_after_block(then_);
+         agx_index dst = agx_register(overlap_dest ? 2 : 4, AGX_SIZE_32);
+         dst.channels_m1 = 1;
+         agx_instr *nf = agx_normflt_agx3_to(
+            b, dst, agx_register(2, AGX_SIZE_16), AGX_FORMAT_U8NORM);
+         agx_unit_test(b, dst);
+
+         b->cursor = agx_after_block(else_);
+         agx_iadd_to(b, agx_register(8, AGX_SIZE_16),
+                     agx_register(2, AGX_SIZE_16), agx_immediate(1), 0);
+         agx_unit_test(b, agx_register(8, AGX_SIZE_16));
+
+         b->cursor = agx_after_block(merge);
+         agx_unit_test(b, agx_register(8, AGX_SIZE_16));
+
+         /* Before fixup, physical inactive liveness rejects normflt on r1l even
+          * when normflt overwrites its own source register. */
+         agx_compute_register_cache(b->shader);
+         EXPECT_TRUE(BITSET_TEST(then_->reg_phys_inactive, 2));
+         EXPECT_FALSE(agx_postra_source_dies(then_, nf, 0));
+
+         /* agx_opt_register_cache() copies r1l into a non-inactive scratch
+          * half so only the scratch register is discarded. */
+         agx_opt_register_cache(b->shader);
+         EXPECT_NE(nf->src[0].value, 2u);
+         EXPECT_FALSE(BITSET_TEST(then_->reg_phys_inactive, nf->src[0].value));
+         EXPECT_TRUE(agx_postra_source_dies(then_, nf, 0));
+
+         agx_instr *prev = list_entry(nf->link.prev, agx_instr, link);
+         ASSERT_NE(&prev->link, &then_->instructions);
+         EXPECT_EQ(prev->op, AGX_OPCODE_BITOP);
+         EXPECT_EQ(prev->truth_table, UTIL_LUT2(a));
+         EXPECT_EQ(prev->dest[0].value, nf->src[0].value);
+         EXPECT_EQ(prev->src[0].value, 2u);
+         EXPECT_FALSE(prev->src[0].discard);
+      }
+   }
+}
+
+TEST(DivergentLastUse, NormfltCopiesExitLiveSourceInDivergentLoop)
+{
+   const struct {
+      enum agx_isa_encoding encoding;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.encoding);
+      SCOPED_TRACE(t.emit_agx3d);
+      Shader s(t.encoding);
+      if (t.emit_agx3d)
+         agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+      loop->loop_header = true;
+      loop->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x5678);
+
+      /* Logically r1l is overwritten right after normflt, so logical liveness
+       * considers it dead, yet exited threads waiting at exit still need r1l.
+       */
+      b->cursor = agx_after_block(loop);
+      agx_index dst = agx_register(6, AGX_SIZE_32);
+      dst.channels_m1 = 1;
+      agx_instr *nf = agx_normflt_agx3_to(
+         b, dst, agx_register(2, AGX_SIZE_16), AGX_FORMAT_U8NORM);
+      agx_unit_test(b, dst);
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x1111);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, agx_register(2, AGX_SIZE_16));
+
+      agx_compute_register_cache(b->shader);
+      EXPECT_TRUE(BITSET_TEST(loop->reg_phys_inactive, 2));
+      EXPECT_FALSE(agx_postra_source_dies(loop, nf, 0));
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_NE(nf->src[0].value, 2u);
+      EXPECT_FALSE(BITSET_TEST(loop->reg_phys_inactive, nf->src[0].value));
+      EXPECT_TRUE(agx_postra_source_dies(loop, nf, 0));
+   }
+}
+
+TEST(DivergentLastUse, NormfltKeepsLocalDeadSourceWithoutCopy)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_ = agx_test_block(b->shader);
+      agx_block *else_ = agx_test_block(b->shader);
+      agx_block *merge = agx_test_block(b->shader);
+      agx_block_add_successor(entry, then_);
+      agx_block_add_successor(entry, else_);
+      agx_block_add_successor(then_, merge);
+      agx_block_add_successor(else_, merge);
+      then_->cf_divergent = else_->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x1234);
+
+      /* r5l (half 10) is defined and consumed locally in then_, untouched in
+       * else_ and merge: no extra copy should be emitted. */
+      b->cursor = agx_after_block(then_);
+      agx_mov_imm_to(b, agx_register(10, AGX_SIZE_16), 0x4321);
+      agx_index dst = agx_register(4, AGX_SIZE_32);
+      dst.channels_m1 = 1;
+      agx_instr *nf = agx_normflt_agx3_to(
+         b, dst, agx_register(10, AGX_SIZE_16), AGX_FORMAT_U8NORM);
+      agx_unit_test(b, dst);
+
+      b->cursor = agx_after_block(else_);
+      agx_unit_test(b, agx_register(2, AGX_SIZE_16));
+
+      b->cursor = agx_after_block(merge);
+      agx_unit_test(b, agx_register(2, AGX_SIZE_16));
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(nf->src[0].value, 10u);
+      EXPECT_TRUE(agx_postra_source_dies(then_, nf, 0));
+
+      unsigned copies = 0;
+      agx_foreach_instr_in_block(then_, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            copies++;
+      }
+      EXPECT_EQ(copies, 0u);
+   }
+}

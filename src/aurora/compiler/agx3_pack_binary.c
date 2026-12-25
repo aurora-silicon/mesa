@@ -20704,6 +20704,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+            /* agx3_normflt_encode() always sets the last-use bit. Refuse the
+             * shader if a later read would get zero for it. */
+            if (I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory &&
+                !agx_postra_source_dies(block, I, 0))
+               AGX3_REFUSE_WHY(I, "source register is read again");
             if (!agx3_emit_normflt(emission, enc, ctx->key->dev.emit_agx3d, I,
                                    wait))
                AGX3_REFUSE(I);

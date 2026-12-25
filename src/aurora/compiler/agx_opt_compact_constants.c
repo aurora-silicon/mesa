@@ -176,6 +176,7 @@ mov_imm16_user_is_ineligible(const agx_instr *I)
    case AGX_OPCODE_DFDY:
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_FLTNORM_AGX3:
+   case AGX_OPCODE_NORMFLT_AGX3:
       return true;
    default:
       return false;
