@@ -5898,8 +5898,13 @@ agx_ra(agx_context *ctx)
       const unsigned alignment = ra_file_alignment(ctx);
       const unsigned pair_file = assignment_file(
          ctx, effective_demand, alignment, max_possible_regs, force_spilling);
-      const unsigned pair_tier = post_spill_licm_demand(
+      unsigned pair_tier = post_spill_licm_demand(
          ctx, effective_demand, max_possible_regs, pair_file);
+      if (agx_has_static_register_split(ctx)) {
+         const unsigned static_tier =
+            agx_occupancy_for_register_count(effective_demand).max_registers;
+         pair_tier = MIN2(pair_tier, static_tier);
+      }
       const unsigned pair_cap = pair_tier > 4u ? pair_tier - 4u : 0u;
       if (agx3_opt_pair_mov_imm16(ctx, pair_cap)) {
          agx_validate(ctx, "agx3_opt_pair_mov_imm16");
