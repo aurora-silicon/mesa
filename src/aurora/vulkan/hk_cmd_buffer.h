@@ -3698,10 +3698,12 @@ struct hk_cs {
     * window (hk_m5_rt_window_holds()). */
    uint32_t m5_max_workgroup_threads;
 
-   /* Threads of the application's direct dispatches in this stream, and
-    * whether it holds an indirect one (hk_queue::sib only takes streams with
-    * enough work to overlap). */
+   /* Threads of the application's direct dispatches in this stream, the
+    * largest single direct dispatch's thread count (used on G18G to avoid
+    * destructive multi-channel fan-out on cluster-saturating dispatches while
+    * keeping small-dispatch fan-out), and whether it holds an indirect one. */
    uint64_t sib_threads;
+   uint64_t g18_max_dispatch_threads;
    bool sib_indirect;
    uint16_t placement_ops; /* Only for a single direct dispatch. */
 
@@ -5278,6 +5280,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->has_indirect_groups |= b->has_indirect_groups;
    a->pack_loops |= b->pack_loops;
    a->calls_stream |= b->calls_stream;
+   a->sib_indirect |= b->sib_indirect;
+   a->sib_threads = b->sib_threads > UINT64_MAX - a->sib_threads
+                       ? UINT64_MAX : a->sib_threads + b->sib_threads;
+   a->g18_max_dispatch_threads =
+      MAX2(a->g18_max_dispatch_threads, b->g18_max_dispatch_threads);
    /* Indirect launches can leave pack_dispatches unchanged. A merged
     * stream no longer has a single known grid for kernel placement. */
    if (b->sib_indirect || b->sib_threads)

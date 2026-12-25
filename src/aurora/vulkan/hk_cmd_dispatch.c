@@ -10290,6 +10290,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       }
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
+      if (threads > cs->g18_max_dispatch_threads)
+         cs->g18_max_dispatch_threads = threads;
 
       if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
           selected->pack_loop_bound.valid &&
@@ -11612,6 +11614,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    }
    cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                         ? UINT64_MAX : cs->sib_threads + threads;
+   if (threads > cs->g18_max_dispatch_threads)
+      cs->g18_max_dispatch_threads = threads;
    uint64_t work = 0;
    cs->pack_loops |= hk_pack_account_dispatch_work_eff_limit(
       threads, fast->instrs, fast->has_loops, 0, fast->max_static_work, &work);
