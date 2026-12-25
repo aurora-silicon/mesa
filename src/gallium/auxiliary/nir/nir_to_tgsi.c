@@ -47,12 +47,20 @@
 #define NTT_LO64 (UTIL_ARCH_BIG_ENDIAN ? TGSI_SWIZZLE_Y : TGSI_SWIZZLE_X)
 #define NTT_HI64 (UTIL_ARCH_BIG_ENDIAN ? TGSI_SWIZZLE_X : TGSI_SWIZZLE_Y)
 
+struct ntt_tex_offset {
+   int32_t Index;
+   unsigned File : 4;
+   unsigned SwizzleX : 2;
+   unsigned SwizzleY : 2;
+   unsigned SwizzleZ : 2;
+};
+
 struct ntt_insn {
    enum tgsi_opcode opcode;
    struct ureg_dst dst[2];
    struct ureg_src src[4];
    enum tgsi_texture_type tex_target;
-   struct tgsi_texture_offset tex_offset[4];
+   struct ntt_tex_offset tex_offset[4];
 
    unsigned mem_qualifier;
    enum pipe_format mem_format;
@@ -2868,7 +2876,6 @@ ntt_emit_texture(struct ntt_compile *c, nir_tex_instr *instr)
       insn->tex_offset[0].SwizzleX = offset.SwizzleX;
       insn->tex_offset[0].SwizzleY = offset.SwizzleY;
       insn->tex_offset[0].SwizzleZ = offset.SwizzleZ;
-      insn->tex_offset[0].Padding = 0;
    }
 
    if (nir_tex_instr_has_explicit_tg4_offsets(instr)) {
@@ -3080,15 +3087,24 @@ ntt_emit_block_ureg(struct ntt_compile *c, struct nir_block *block)
 
       default:
          if (insn->is_tex) {
+            struct tgsi_texture_offset offsets[ARRAY_SIZE(insn->tex_offset)] = {0};
             int num_offsets = 0;
             for (int i = 0; i < ARRAY_SIZE(insn->tex_offset); i++) {
-               if (insn->tex_offset[i].File != TGSI_FILE_NULL)
+               if (insn->tex_offset[i].File != TGSI_FILE_NULL) {
+                  assert((int16_t)insn->tex_offset[i].Index ==
+                         insn->tex_offset[i].Index);
+                  offsets[i].File = insn->tex_offset[i].File;
+                  offsets[i].Index = insn->tex_offset[i].Index;
+                  offsets[i].SwizzleX = insn->tex_offset[i].SwizzleX;
+                  offsets[i].SwizzleY = insn->tex_offset[i].SwizzleY;
+                  offsets[i].SwizzleZ = insn->tex_offset[i].SwizzleZ;
                   num_offsets = i + 1;
+               }
             }
             ureg_tex_insn(c->ureg, insn->opcode,
                           insn->dst, opcode_info->num_dst,
                           insn->tex_target,
-                          insn->tex_offset,
+                          offsets,
                           num_offsets,
                           insn->src, opcode_info->num_src);
          } else if (insn->is_mem) {
