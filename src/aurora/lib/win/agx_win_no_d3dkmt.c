@@ -352,3 +352,10 @@ agx_d3dkmt_bo_set_conservative_write(struct agx_device *dev, struct agx_bo *bo,
 {
    (void)dev, (void)bo, (void)enable;
 }
+
+void
+agx_d3dkmt_bo_mark_primary_shader_readable(struct agx_device *dev,
+                                           struct agx_bo *bo)
+{
+   (void)dev, (void)bo;
+}

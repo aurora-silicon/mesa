@@ -100,6 +100,7 @@ struct agx_d3dkmt_ctx {
    uint16_t defer_cdm_cmds;
    uint32_t defer_flags;
    bool defer_flushing;
+   bool defer_include_ambient_reads;
    struct agx_primary_write_set defer_primary_writes;
    struct agx_primary_write_set defer_primary_reads;
    struct agx_cpu_read_range defer_cpu_reads[AGXW_MAX_READ_RANGES_PER_SUBMIT];
@@ -233,6 +234,7 @@ struct agx_d3dkmt_winsys {
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
+   uint32_t shader_readable_primary_count; /* live AGX_BO_PRIMARY BOs with SHADER_READABLE */
 
    /* Cached live BO interval snapshots protected by dev->bo_map_lock, keyed
     * by dev->bo_table_gen so steady-state submits avoid scanning 0..max_handle. */
@@ -241,6 +243,9 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_primaries;
    uint32_t cached_primary_count;
    uint32_t cached_primary_cap;
+   struct agxw_submit_read_range *cached_shader_readable_primaries;
+   uint32_t cached_shader_readable_primary_count;
+   uint32_t cached_shader_readable_primary_cap;
    struct agx_d3dkmt_cached_wb {
       uint64_t gpu_va;
       uint64_t length;

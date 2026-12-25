@@ -2876,6 +2876,7 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
    const int64_t perf_t0 = unlikely(agx_perfstats_on) ? os_time_get_nano() : 0;
 
    ws->cached_primary_count = 0;
+   ws->cached_shader_readable_primary_count = 0;
    ws->cached_mappable_wb_count = 0;
    ws->cached_mappable_wc_count = 0;
    ws->cached_writable_cpu_count = 0;
@@ -2899,6 +2900,15 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
                                        &ws->cached_primary_cap, addr, size)) {
             ws->bo_cache_valid = false;
             return false;
+         }
+         if ((bo->flags & AGX_BO_PRIMARY_SHADER_READABLE) != 0) {
+            if (!d3dkmt_cached_range_push(
+                   &ws->cached_shader_readable_primaries,
+                   &ws->cached_shader_readable_primary_count,
+                   &ws->cached_shader_readable_primary_cap, addr, size)) {
+               ws->bo_cache_valid = false;
+               return false;
+            }
          }
          continue;
       }
@@ -2944,6 +2954,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
 
    ws->bo_cache_gen = gen;
    ws->bo_cache_valid = true;
+   __atomic_store_n(&ws->shader_readable_primary_count,
+                    ws->cached_shader_readable_primary_count, __ATOMIC_RELEASE);
    if (ws->wb_track_cap == 0u) {
       struct d3dkmt_read_bo_bounds amb_bo[AGXW_MAX_READ_RANGES_PER_SUBMIT];
       memset(amb_bo, 0, sizeof(amb_bo));
@@ -3152,6 +3164,27 @@ agx_d3dkmt_bo_set_conservative_write(struct agx_device *dev, struct agx_bo *bo,
    }
    if (changed)
       __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
+void
+agx_d3dkmt_bo_mark_primary_shader_readable(struct agx_device *dev,
+                                           struct agx_bo *bo)
+{
+   if (dev == NULL || bo == NULL || dev->hdev == NULL)
+      return;
+   if ((bo->flags & AGX_BO_PRIMARY) == 0 ||
+       (bo->flags & AGX_BO_PRIMARY_SHADER_READABLE) != 0)
+      return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   simple_mtx_lock(&dev->bo_map_lock);
+   if ((bo->flags & AGX_BO_PRIMARY) != 0 &&
+       (bo->flags & AGX_BO_PRIMARY_SHADER_READABLE) == 0) {
+      bo->flags |= AGX_BO_PRIMARY_SHADER_READABLE;
+      __atomic_add_fetch(&ws->shader_readable_primary_count, 1u,
+                         __ATOMIC_RELEASE);
+      __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
+   }
    simple_mtx_unlock(&dev->bo_map_lock);
 }
 
@@ -3835,6 +3868,7 @@ static int
 d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                       struct agx_bo *staging,
                       const struct agx_primary_write_set *primary_reads,
+                      bool include_ambient_reads,
                       const struct agx_cpu_read_range *cpu_reads,
                       uint32_t cpu_read_count, bool cpu_reads_overflow,
                       struct agxw_submit_read_range *ranges,
@@ -3871,6 +3905,45 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                   return -1;
                }
                named++;
+            }
+            if (__atomic_load_n(&ws->shader_readable_primary_count,
+                                __ATOMIC_ACQUIRE) != 0u) {
+               simple_mtx_lock(&dev->bo_map_lock);
+               if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
+                  for (uint32_t i = 0;
+                       i < ws->cached_shader_readable_primary_count; i++) {
+                     if (agx_d3dkmt_read_range_add_layout(
+                            &ws->policy.layout, ranges, &count,
+                            AGXW_MAX_READ_RANGES_PER_SUBMIT,
+                            ws->cached_shader_readable_primaries[i].gpu_va,
+                            ws->cached_shader_readable_primaries[i].length) !=
+                         AGX_D3DKMT_OK) {
+                        simple_mtx_unlock(&dev->bo_map_lock);
+                        errno = ENOSPC;
+                        return -1;
+                     }
+                     named++;
+                  }
+               } else {
+                  for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+                     struct agx_bo *bo = agx_lookup_bo(dev, handle);
+                     if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                         (bo->flags & (AGX_BO_PRIMARY |
+                                       AGX_BO_PRIMARY_SHADER_READABLE)) !=
+                            (AGX_BO_PRIMARY | AGX_BO_PRIMARY_SHADER_READABLE))
+                        continue;
+                     if (agx_d3dkmt_read_range_add_layout(
+                            &ws->policy.layout, ranges, &count,
+                            AGXW_MAX_READ_RANGES_PER_SUBMIT,
+                            bo->va->addr, bo->size) != AGX_D3DKMT_OK) {
+                        simple_mtx_unlock(&dev->bo_map_lock);
+                        errno = ENOSPC;
+                        return -1;
+                     }
+                     named++;
+                  }
+               }
+               simple_mtx_unlock(&dev->bo_map_lock);
             }
          } else {
             simple_mtx_lock(&dev->bo_map_lock);
@@ -3938,7 +4011,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                                   &read_pages, &named, explicit_sync_fallback,
                                   &fallback_reason, &exp_dirty, &nonexp_dirty,
                                   dirty_snapshot_gen);
-      if (!(primary_reads && primary_reads->observed)) {
+      if (include_ambient_reads || !(primary_reads && primary_reads->observed)) {
          simple_mtx_lock(&dev->bo_map_lock);
          uint32_t dropped_wb = 0;
          uint32_t dropped_wc = 0;
@@ -4734,6 +4807,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    const uint32_t submit_flags = ctx->defer_flags;
    const struct agx_primary_write_set primary_writes = ctx->defer_primary_writes;
    const struct agx_primary_write_set primary_reads = ctx->defer_primary_reads;
+   const bool include_ambient_reads = ctx->defer_include_ambient_reads;
    const uint32_t cpu_read_count = ctx->defer_cpu_read_count;
    const uint32_t n_wait = ctx->defer_wait_count;
    agx_kmt_handle waits[AGX_D3DKMT_DEFER_MAX_WAITS];
@@ -4811,6 +4885,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    uint64_t dirty_snapshot_gen = 0;
    if (d3dkmt_build_read_set(
           dev, ctx, staging, primary_reads.observed ? &primary_reads : NULL,
+          include_ambient_reads,
           ctx->defer_cpu_reads, cpu_read_count, false,
           read_ranges, &priv->read_range_count, &named_bos,
           wb_syncs, &wb_sync_count, 64u, &explicit_sync_fallback,
@@ -5534,6 +5609,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          if (dctx->defer_hw_cmds == 0) {
             dctx->defer_flags = submit->flags;
+            dctx->defer_include_ambient_reads = false;
             dctx->defer_vdm_cmds = 0;
             dctx->defer_cdm_cmds = 0;
             dctx->defer_wait_count = dn_wait;
@@ -5545,6 +5621,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          dctx->defer_primary_writes = merged_writes;
          dctx->defer_primary_reads = merged_reads;
+         if (virt && virt->include_ambient_reads)
+            dctx->defer_include_ambient_reads = true;
          if (dev->primary_write_contract && cread_count > 0) {
             d3dkmt_cpu_reads_merge_inplace(
                dctx->defer_cpu_reads, &dctx->defer_cpu_read_count,
@@ -5762,6 +5840,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint64_t dirty_snapshot_gen = 0;
    if (d3dkmt_build_read_set(
           dev, ctx, staging, virt ? virt->primary_reads : NULL,
+          virt ? virt->include_ambient_reads : false,
           virt ? virt->cpu_read_ranges : NULL,
           virt ? virt->cpu_read_count : 0u,
           virt ? virt->cpu_reads_overflow : false,
@@ -7982,6 +8061,7 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    simple_mtx_destroy(&ws->explicit_dirty_lock);
    simple_mtx_destroy(&ws->lock);
    free(ws->cached_primaries);
+   free(ws->cached_shader_readable_primaries);
    free(ws->cached_mappable_wb);
    free(ws->cached_mappable_wc);
    free(ws->cached_writable_cpu);

@@ -17,11 +17,15 @@
 #include "agx_nir_texture.h"
 #include "agx_pack.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
+#ifdef _WIN32
+#include "aurora/lib/agx_device_d3dkmt.h"
+#endif
 
 #include "layout.h"
 #include "vk_format.h"
@@ -1417,6 +1421,20 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       hk_g17p_storage_note_storage_view(dev, image);
    }
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract &&
+       !(view->vk.create_flags &
+         VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+       (view->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_STORAGE_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))) {
+      for (unsigned p = 0; p < image->plane_count; ++p) {
+         struct hk_device_memory *pmem = image->planes[p].mem;
+         if (pmem && pmem->bo && (pmem->bo->flags & AGX_BO_PRIMARY))
+            agx_d3dkmt_bo_mark_primary_shader_readable(&dev->dev, pmem->bo);
+      }
+   }
+#endif
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(
           &image->planes[view->planes[0].image_plane].layout,

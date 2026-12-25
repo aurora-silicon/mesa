@@ -15,6 +15,9 @@
 #include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
 #include "hk_device.h"
+#ifdef _WIN32
+#include "aurora/lib/agx_device_d3dkmt.h"
+#endif
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -890,6 +893,11 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
+#ifdef _WIN32
+         if (dev->dev.primary_write_contract && mem->bo &&
+             (mem->bo->flags & AGX_BO_PRIMARY))
+            agx_d3dkmt_bo_mark_primary_shader_readable(&dev->dev, mem->bo);
+#endif
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);

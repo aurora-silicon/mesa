@@ -126,6 +126,7 @@ struct agx_submit_virt {
    const struct agx_cpu_read_range *cpu_read_ranges;
    uint32_t cpu_read_count;
    bool cpu_reads_overflow;
+   bool include_ambient_reads;
    bool has_primary_write;
    bool defer_submit;
 };

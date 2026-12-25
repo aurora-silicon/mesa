@@ -276,4 +276,10 @@ void agx_d3dkmt_bo_set_conservative_write(struct agx_device *dev,
                                           struct agx_bo *bo,
                                           bool enable);
 
+/* Mark an AGX_BO_PRIMARY BO as reachable by shader reads (SAMPLED/STORAGE/
+ * INPUT_ATTACHMENT image view or buffer binding) so precise v6 primary_reads
+ * always keeps it pinned in KMD submit read_ranges while alive. */
+void agx_d3dkmt_bo_mark_primary_shader_readable(struct agx_device *dev,
+                                                struct agx_bo *bo);
+
 extern const agx_device_ops_t agx_device_d3dkmt_ops;

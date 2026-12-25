@@ -10095,6 +10095,7 @@ hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
    if (_src != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_image, src, _src);
       bloom |= hk_image_att_bloom_cmd(cmd, &src->vk);
+      hk_cmd_note_primary_read_image(cmd, src);
    }
    const bool priv = hk_image_is_no_cpu_map_private(dst);
    hk_sync_xfer_begin_dst_primary(cmd, lo, hi, false, bloom, true,
@@ -10653,6 +10654,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
+   hk_cmd_note_primary_read_image(cmd, src_image);
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
    cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);

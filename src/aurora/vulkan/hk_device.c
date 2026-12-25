@@ -248,10 +248,11 @@ hk_upload_rodata(struct hk_device *dev)
     */
    const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
    const size_t heap_overflow_B = HK_HEAP_SLOTS * sizeof(uint32_t);
-   dev->rodata.heap_bo = agx_bo_create(&dev->dev,
-                                       heap_descs_B + heap_overflow_B,
-                                       0, AGX_BO_WRITEBACK,
-                                       "Geometry heap descriptor");
+   dev->rodata.heap_bo = agx_bo_create(
+      &dev->dev, heap_descs_B + heap_overflow_B, 0,
+      AGX_BO_WRITEBACK |
+         (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 

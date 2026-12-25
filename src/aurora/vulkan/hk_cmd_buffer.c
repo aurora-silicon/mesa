@@ -1175,6 +1175,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->uploader.streams.bos);
    list_inithead(&cmd->vdm_allocations);
    list_inithead(&cmd->control_streams);
+   cmd->primary_reads = (struct agx_primary_write_set){ .observed = true };
    /* Freshly zalloc'd command buffers already match post-reset state. */
    cmd->g17p_pristine = true;
 
@@ -1443,6 +1444,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    hk_render_pack_reset(&cmd->render_pack);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
+   cmd->primary_reads = (struct agx_primary_write_set){ .observed = true };
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -11117,6 +11119,38 @@ hk_primary_capture_render_attachments(const struct hk_device *dev,
 }
 
 void
+hk_cmd_note_primary_read_image(struct hk_cmd_buffer *cmd,
+                               const struct hk_image *image)
+{
+   if (!cmd || !image || !hk_cmd_buffer_device(cmd)->dev.primary_write_contract)
+      return;
+   if (hk_image_is_no_cpu_map_private(image))
+      return;
+   cmd->primary_reads.observed = true;
+   if (hk_primary_image_ambiguous(image)) {
+      cmd->primary_reads.conservative_primaries = true;
+      return;
+   }
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const struct hk_image_plane *plane = &image->planes[p];
+      if (!plane->mem || !plane->mem->bo) {
+         cmd->primary_reads.conservative_primaries = true;
+         return;
+      }
+      if ((plane->mem->bo->flags & AGX_BO_PRIMARY) == 0)
+         continue;
+      if (!plane->addr || !plane->layout.size_B) {
+         cmd->primary_reads.conservative_primaries = true;
+         return;
+      }
+      agx_primary_write_add(&cmd->primary_reads, plane->addr,
+                            plane->layout.size_B);
+      if (cmd->primary_reads.incomplete)
+         cmd->primary_reads.conservative_primaries = true;
+   }
+}
+
+void
 hk_primary_note_render(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -11131,6 +11165,18 @@ hk_primary_note_render(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          agx_primary_write_refuse(&cs->primary_writes, AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
       for (unsigned i = 0; i < set.count; i++)
          agx_primary_write_add(&cs->primary_writes, set.list[i].pointer, set.list[i].size);
+      const struct hk_rendering_state *r = &cmd->state.gfx.render;
+      for (unsigned i = 0; i < r->color_att_count; ++i) {
+         if (r->color_att[i].iview && r->color_att[i].iview->vk.image)
+            hk_cmd_note_primary_read_image(
+               cmd, container_of(r->color_att[i].iview->vk.image, struct hk_image, vk));
+      }
+      if (r->depth_att.iview && r->depth_att.iview->vk.image)
+         hk_cmd_note_primary_read_image(
+            cmd, container_of(r->depth_att.iview->vk.image, struct hk_image, vk));
+      if (r->stencil_att.iview && r->stencil_att.iview->vk.image)
+         hk_cmd_note_primary_read_image(
+            cmd, container_of(r->stencil_att.iview->vk.image, struct hk_image, vk));
       cs->primary_writes_attachments_captured = true;
    }
    if (cs->m5_shader_writes_memory)
