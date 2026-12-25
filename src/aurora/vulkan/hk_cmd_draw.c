@@ -4541,6 +4541,76 @@ hk_draw_topology_is_polygon(const struct hk_graphics_state *gfx,
    }
 }
 
+/* The depth and stencil planes that a draw with the current state may write,
+ * and in *tested those that it reads or writes.
+ *
+ * Depth is read or written only by the depth test or by a depth bounds test
+ * that can fail (Vulkan 1.4, "Depth Test": depth writes are disabled whenever
+ * depthTestEnable is VK_FALSE, and COMPARE_OP_NEVER never passes to write
+ * depth). A depth test with COMPARE_OP_ALWAYS and depthWriteEnable == VK_FALSE
+ * always passes without reading or writing the depth buffer. Likewise, a
+ * stencil test with COMPARE_OP_ALWAYS on all unculled faces and no modifying
+ * stencil ops neither rejects nor modifies stencil. */
+static inline VkImageAspectFlags
+hk_draw_zs_use(const struct hk_cmd_buffer *cmd, VkImageAspectFlags *tested)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   if (unlikely(dyn->rs.rasterizer_discard_enable)) {
+      *tested = 0;
+      return 0;
+   }
+
+   /* Face culling applies only to polygon primitives (Vulkan 1.4, "Basic
+    * Polygon Rasterization"); points, lines, and shader-generated topologies
+    * keep both faces active. */
+   const bool is_polygon = hk_draw_topology_is_polygon(&cmd->state.gfx, dyn);
+   const bool front_active =
+      !is_polygon || !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
+   const bool back_active =
+      !is_polygon || !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   if (unlikely(!front_active && !back_active)) {
+      *tested = 0;
+      return 0;
+   }
+
+   const bool has_z = hk_render_has_active_depth(render);
+   const bool has_s = hk_render_has_active_stencil(render);
+   const bool depth_test = has_z && dyn->ds.depth.test_enable;
+   VkImageAspectFlags written = 0, read = 0;
+
+   if (depth_test && dyn->ds.depth.write_enable &&
+       dyn->ds.depth.compare_op != VK_COMPARE_OP_NEVER)
+      written |= VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (has_z && (hk_depth_bounds_test_active(&dyn->ds) ||
+                 (depth_test &&
+                  dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS)))
+      read |= VK_IMAGE_ASPECT_DEPTH_BIT;
+
+   const bool depth_can_fail =
+      depth_test && dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS;
+   const bool depth_can_pass =
+      !depth_test || dyn->ds.depth.compare_op != VK_COMPARE_OP_NEVER;
+   if (has_s && dyn->ds.stencil.test_enable) {
+      if ((front_active &&
+           hk_stencil_face_may_write(&dyn->ds.stencil.front, depth_can_fail,
+                                     depth_can_pass)) ||
+          (back_active &&
+           hk_stencil_face_may_write(&dyn->ds.stencil.back, depth_can_fail,
+                                     depth_can_pass)))
+         written |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      if ((front_active &&
+           dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS) ||
+          (back_active &&
+           dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS))
+         read |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   }
+
+   *tested = read | written;
+   return written;
+}
+
 static inline void
 hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
 {
@@ -4551,59 +4621,15 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
    if (unlikely(dyn->rs.rasterizer_discard_enable))
       return;
-
-   /* Face culling applies only to polygon primitives (Vulkan 1.4, "Basic
-    * Polygon Rasterization"); points, lines, and shader-generated topologies
-    * keep both faces active. */
    const bool is_polygon = hk_draw_topology_is_polygon(&cmd->state.gfx, dyn);
-   const bool front_active =
-      !is_polygon || !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
-   const bool back_active =
-      !is_polygon || !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
-   if (unlikely(!front_active && !back_active))
+   if (unlikely(is_polygon &&
+                (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_AND_BACK) ==
+                   VK_CULL_MODE_FRONT_AND_BACK))
       return;
 
-   const bool has_z = hk_render_has_active_depth(render);
-   const bool has_s = hk_render_has_active_stencil(render);
-   const bool depth_test = has_z && dyn->ds.depth.test_enable;
-   /* Depth is read or written only by the depth test or by a depth bounds test
-    * that can fail (Vulkan 1.4, "Depth Test": depth writes are disabled
-    * whenever depthTestEnable is VK_FALSE, and COMPARE_OP_NEVER never passes
-    * to write depth). A depth test with COMPARE_OP_ALWAYS and
-    * depthWriteEnable == VK_FALSE always passes without reading or writing the
-    * depth buffer. Likewise, a stencil test with COMPARE_OP_ALWAYS on all
-    * unculled faces and no modifying stencil ops neither rejects nor modifies
-    * stencil. */
-   const bool depth_writes =
-      depth_test && dyn->ds.depth.write_enable &&
-      dyn->ds.depth.compare_op != VK_COMPARE_OP_NEVER;
-   const bool depth_reads =
-      has_z && (hk_depth_bounds_test_active(&dyn->ds) ||
-                (depth_test &&
-                 dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS));
-   if (depth_reads || depth_writes)
-      render->g17p_zls_touched |= VK_IMAGE_ASPECT_DEPTH_BIT;
-
-   const bool depth_can_fail =
-      depth_test && dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS;
-   const bool depth_can_pass =
-      !depth_test || dyn->ds.depth.compare_op != VK_COMPARE_OP_NEVER;
-   const bool stencil_writes =
-      has_s && dyn->ds.stencil.test_enable &&
-      ((front_active &&
-        hk_stencil_face_may_write(&dyn->ds.stencil.front, depth_can_fail,
-                                  depth_can_pass)) ||
-       (back_active &&
-        hk_stencil_face_may_write(&dyn->ds.stencil.back, depth_can_fail,
-                                  depth_can_pass)));
-   const bool stencil_reads =
-      has_s && dyn->ds.stencil.test_enable &&
-      ((front_active &&
-        dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS) ||
-       (back_active &&
-        dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS));
-   if (stencil_reads || stencil_writes)
-      render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   VkImageAspectFlags tested;
+   const VkImageAspectFlags written = hk_draw_zs_use(cmd, &tested);
+   render->g17p_zls_touched |= tested;
 
    /* A draw that reads the clear as an input attachment gets it from memory. So
     * the first stream has to store it, whatever splits the pass. */
@@ -4617,10 +4643,7 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
          render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
    }
 
-   if (depth_writes)
-      render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
-   if (stencil_writes)
-      render->g17p_zls_written |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   render->g17p_zls_written |= written;
 }
 
 void
@@ -4635,6 +4658,44 @@ static const void *
 hk_zls_portion_cs(const struct hk_rendering_state *render)
 {
    return render->zls_first_cs ? render->zls_first_cs : render->zls_resume_cs;
+}
+
+static void
+hk_zls_drop_planes(struct hk_cs *cs, VkImageAspectFlags aspects)
+{
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
+   /* An absent attachment must also have zero layer strides. */
+   if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      memset(&cs->cr.depth, 0, sizeof(cs->cr.depth));
+      control.z_load = control.z_store = false;
+      control.z_load_compress = control.z_store_compress = false;
+      control.z_load_tiling = control.z_store_tiling = 0;
+      control.z_format = 0;
+      control.z_resolve = false;
+   }
+   if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      memset(&cs->cr.stencil, 0, sizeof(cs->cr.stencil));
+      control.s_load = control.s_store = false;
+      control.s_load_compress = control.s_store_compress = false;
+      control.s_load_tiling = control.s_store_tiling = 0;
+      control.s_resolve = false;
+   }
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg = control;
+   }
+}
+
+static void
+hk_zls_drop_stores(struct hk_cs *cs, VkImageAspectFlags aspects)
+{
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
+   if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+      control.z_store = false;
+   if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+      control.s_store = false;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg = control;
+   }
 }
 
 /* Drop each untouched plane independently. Using stencil must not let an
@@ -4674,26 +4735,7 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
             }
          }
       }
-      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
-      /* An absent attachment must also have zero layer strides. */
-      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
-         memset(&cs->cr.depth, 0, sizeof(cs->cr.depth));
-         control.z_load = control.z_store = false;
-         control.z_load_compress = control.z_store_compress = false;
-         control.z_load_tiling = control.z_store_tiling = 0;
-         control.z_format = 0;
-         control.z_resolve = false;
-      }
-      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-         memset(&cs->cr.stencil, 0, sizeof(cs->cr.stencil));
-         control.s_load = control.s_store = false;
-         control.s_load_compress = control.s_store_compress = false;
-         control.s_load_tiling = control.s_store_tiling = 0;
-         control.s_resolve = false;
-      }
-      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
-         cfg = control;
-      }
+      hk_zls_drop_planes(cs, aspects);
       cs->render_pack_zls_elided_aspects |= (uint8_t)aspects;
    }
 }
@@ -4718,16 +4760,24 @@ hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
-      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
-      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
-         control.z_store = false;
-      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
-         control.s_store = false;
-      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
-         cfg = control;
-      }
+      hk_zls_drop_stores(cs, aspects);
       cs->render_pack_zls_elided_store |= (uint8_t)aspects;
    }
+}
+
+/* Nothing in the stream wrote the planes that a continuation added to it
+ * (hk_cs::zs_read_only), so it stores none of them, and it needs those that
+ * its draws tested only. What follows in the pass loads the planes from
+ * memory, as the pass would have without the continuation. */
+void
+hk_cs_end_zs_read_only(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const VkImageAspectFlags planes =
+      (render->depth_att.iview ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+      (render->stencil_att.iview ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+   hk_zls_drop_stores(cs, planes & cs->zs_tested);
+   hk_zls_drop_planes(cs, planes & ~cs->zs_tested);
 }
 
 /* Whether an attachment that nothing wrote holds undefined values at the end of
@@ -7891,6 +7941,11 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
       return "g17p storage shader";
    if (gfx->xfb_enabled)
       return "transform feedback";
+   if (cmd->current_cs.gfx && cmd->current_cs.gfx->zs_read_only) {
+      VkImageAspectFlags tested;
+      if (hk_draw_zs_use(cmd, &tested))
+         return "depth or stencil write";
+   }
 
    /* Software and mesh stages run user programs in pre-graphics compute,
     * ahead of the whole merged pass; adjacency is materialised there too. */
@@ -7915,6 +7970,247 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
    return NULL;
 }
 
+
+/* Set up the depth and stencil planes of a pass from its attachments, which
+ * render->depth_att and stencil_att already hold: addresses, clear values,
+ * control words, and what the pass may still leave out of them. False if the
+ * command buffer has an error. */
+static bool
+hk_render_init_zls(struct hk_cmd_buffer *cmd, struct hk_rendering_state *render,
+                   const VkRenderingInfo *info, uint32_t layer_count,
+                   bool incomplete_render_area)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   render->cr.isp_bgobjvals = 0x300;
+
+   const VkRenderingAttachmentInfo *attach_z = info->pDepthAttachment;
+   const VkRenderingAttachmentInfo *attach_s =
+      info->pStencilAttachment;
+
+   struct ail_layout *z_layout = NULL, *s_layout = NULL;
+
+   if (attach_z != NULL && attach_z != VK_NULL_HANDLE && attach_z->imageView) {
+      struct hk_image_view *view = render->depth_att.iview;
+      struct hk_image *image =
+         container_of(view->vk.image, struct hk_image, vk);
+
+      z_layout = &image->planes[0].layout;
+
+      unsigned level = view->vk.base_mip_level;
+      unsigned first_layer = view->vk.base_array_layer;
+
+      const struct util_format_description *desc =
+         util_format_description(hk_format_to_pipe_format(view->vk.format));
+
+      assert(desc->format == PIPE_FORMAT_Z32_FLOAT ||
+             desc->format == PIPE_FORMAT_Z16_UNORM ||
+             desc->format == PIPE_FORMAT_Z16_UNORM_S8_UINT ||
+             desc->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+
+      render->cr.depth.buffer =
+         hk_image_base_address(image, 0) +
+         ail_get_layer_level_B(z_layout, first_layer, level);
+
+      /* Main stride in pages */
+      assert((z_layout->depth_px == 1 ||
+              util_is_aligned(z_layout->layer_stride_B, AIL_PAGESIZE)) &&
+             "Page aligned Z layers");
+
+      unsigned stride_pages = z_layout->layer_stride_B / AIL_PAGESIZE;
+      render->cr.depth.stride = ((stride_pages - 1) << 14) | 1;
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
+          z_layout->policy == AIL_LAYOUT_POLICY_M5) {
+         /* Gallium agx_zls_layer_stride(): an M5-policy layout rendered as one
+          * layer has no array stride on G18G either (the M6 vkcube frame sent
+          * ((120 - 1) << 14) | 1 for a single-layer D16), and a layered one
+          * uses pages or 128-byte cachelines. */
+         if (!hk_zls_m5_layer_stride(
+                true,
+                hk_agx3_g17p_single_layer_rendering(render->view_mask,
+                                                    layer_count),
+                z_layout->layer_stride_B, &render->cr.depth.stride)) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+      }
+
+      /* A compressed single-layer image is not page padded, so a small one
+       * has a zero-page layer stride and the expression above underflows.
+       * The stride is unused for one layer; Apple's G17P Framebuffer writes
+       * 0 for a sub-cacheline layer and cacheline units below one page, a
+       * form the G17P kernel's ZLS validation does not accept. Send 0. */
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
+          stride_pages == 0) {
+         assert(z_layout->depth_px == 1);
+         render->cr.depth.stride = 0;
+      }
+
+      assert(z_layout->tiling != AIL_TILING_LINEAR && "must tile");
+
+      if (z_layout->compressed) {
+         render->cr.depth.meta =
+            hk_image_base_address(image, 0) + z_layout->metadata_offset_B +
+            (first_layer * z_layout->compression_layer_stride_B) +
+            z_layout->level_offsets_compressed_B[level];
+
+         /* Meta stride in cache lines */
+         assert(util_is_aligned(z_layout->compression_layer_stride_B,
+                                AIL_CACHELINE) &&
+                "Cacheline aligned Z meta layers");
+
+         unsigned stride_lines =
+            z_layout->compression_layer_stride_B / AIL_CACHELINE;
+         render->cr.depth.meta_stride = (stride_lines - 1) << 14;
+      }
+
+      float clear_depth = attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
+                             ? attach_z->clearValue.depthStencil.depth
+                             : 1.0f;
+
+      if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
+         render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
+      } else {
+         render->cr.isp_bgobjdepth = fui(clear_depth);
+      }
+   }
+
+   if (attach_s != NULL && attach_s != VK_NULL_HANDLE && attach_s->imageView) {
+      struct hk_image_view *view = render->stencil_att.iview;
+      struct hk_image *image =
+         container_of(view->vk.image, struct hk_image, vk);
+
+      /* Stencil is always the last plane (possibly the only plane) */
+      unsigned plane = image->plane_count - 1;
+      s_layout = &image->planes[plane].layout;
+      assert(s_layout->format == PIPE_FORMAT_S8_UINT);
+
+      unsigned level = view->vk.base_mip_level;
+      unsigned first_layer = view->vk.base_array_layer;
+
+      render->cr.stencil.buffer =
+         hk_image_base_address(image, plane) +
+         ail_get_layer_level_B(s_layout, first_layer, level);
+
+      /* Main stride in pages */
+      assert((s_layout->depth_px == 1 ||
+              util_is_aligned(s_layout->layer_stride_B, AIL_PAGESIZE)) &&
+             "Page aligned S layers");
+      unsigned stride_pages = s_layout->layer_stride_B / AIL_PAGESIZE;
+      render->cr.stencil.stride = ((stride_pages - 1) << 14) | 1;
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
+          s_layout->policy == AIL_LAYOUT_POLICY_M5 &&
+          !hk_zls_m5_layer_stride(
+             true,
+             hk_agx3_g17p_single_layer_rendering(render->view_mask,
+                                                 layer_count),
+             s_layout->layer_stride_B, &render->cr.stencil.stride)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
+          stride_pages == 0) {
+         assert(s_layout->depth_px == 1);
+         render->cr.stencil.stride = 0;
+      }
+
+      if (s_layout->compressed) {
+         render->cr.stencil.meta =
+            hk_image_base_address(image, plane) + s_layout->metadata_offset_B +
+            (first_layer * s_layout->compression_layer_stride_B) +
+            s_layout->level_offsets_compressed_B[level];
+
+         /* Meta stride in cache lines */
+         assert(util_is_aligned(s_layout->compression_layer_stride_B,
+                                AIL_CACHELINE) &&
+                "Cacheline aligned S meta layers");
+
+         unsigned stride_lines =
+            s_layout->compression_layer_stride_B / AIL_CACHELINE;
+
+         render->cr.stencil.meta_stride = (stride_lines - 1) << 14;
+      }
+
+      if (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         render->cr.isp_bgobjvals |=
+            attach_s->clearValue.depthStencil.stencil & 0xff;
+   }
+
+   hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
+                       attach_s, incomplete_render_area, false);
+
+   hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
+                       attach_z, attach_s, incomplete_render_area, true);
+
+   /* Per-aspect ZLS elision (untouched plane removal and read-only store
+    * elision) is safe across all agx3_path chips (including G18G) and
+    * hardware-verified G13G (M1). Precise final stores
+    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on native
+    * AGX3 / M5 and on G18G kernels advertising
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
+   const bool ds_precise =
+      agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
+   render->zls_precise = (agx_chip_agx3bc_path(dev->dev.chip) ||
+                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
+                         (z_layout != NULL || s_layout != NULL);
+   render->g17p_zls_touched = 0;
+   render->g17p_zls_written = 0;
+   render->g17p_zls_elide_mask = 0;
+   render->g17p_zls_elide_store_mask = 0;
+   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
+   if (ds_precise && (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                       VK_RENDERING_RESUMING_BIT))) {
+      if (z_layout && hk_g17p_zls_portion_loads(attach_z, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (s_layout && hk_g17p_zls_portion_loads(attach_s, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   } else if (ds_precise) {
+      if (z_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
+      }
+      if (s_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         }
+      }
+   }
+   if (render->zls_precise) {
+      hk_pack_zls_control_final(&render->zls_control_only, z_layout,
+                                s_layout, attach_z, attach_s,
+                                incomplete_render_area, false);
+      hk_pack_zls_control_final(&render->zls_control_last, z_layout,
+                                s_layout, attach_z, attach_s,
+                                incomplete_render_area, true);
+   }
+
+   /* A single-stream pass that stores depth and/or stencil may learn later
+    * that one or both stores are dead (hk_take_pending_z_store()). */
+   render->pending_zs_store_mask = 0;
+   if (render->zls_precise) {
+      if (z_layout && attach_z && attach_z->imageView &&
+          attach_z->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
+          attach_z->resolveMode == VK_RESOLVE_MODE_NONE)
+         render->pending_zs_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (s_layout && attach_s && attach_s->imageView &&
+          attach_s->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
+          attach_s->resolveMode == VK_RESOLVE_MODE_NONE)
+         render->pending_zs_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   }
+   return true;
+}
 
 /* Continue the ended instance's render stream with the instance beginning
  * with info when everything above holds. When `allow_owned_deferred_clear` is
@@ -8368,7 +8664,7 @@ hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
       !why && cmd->m5_superset.patchable && cmd->m5_superset.cs == cs &&
       cs == prev->zls_first_cs && cs->stats.cmds <= HK_M5_SUPERSET_MAX_DRAWS &&
       !m->any_image_transition && !cs->m5_shader_writes_memory &&
-      !hk_sync_xfer_pending(&cmd->sync);
+      !hk_sync_xfer_pending(&cmd->sync) && !cs->zs_read_only;
    bool allow_upgrade = can_try_upgrade;
 retry_eval:
    if (!why) {
@@ -8445,6 +8741,7 @@ retry_eval:
    const bool color_upgraded = subset.color_upgraded;
    const bool depth_added = subset.depth_added;
    const bool stencil_added = subset.stencil_added;
+   const bool zs_added = subset.zs_added;
    const bool superset_upgrade =
       color_upgraded || depth_added || stencil_added;
    const bool color_eot_changed = subset.color_eot_changed;
@@ -8456,8 +8753,9 @@ retry_eval:
     * final-pass resolves out of ordered continuations and out of streams
     * preceded by a barrier whose first scope covers non-attachment graphics
     * stages, so earlier fragment shaders cannot race against the newly added
-    * resolve target. */
-   const bool ordered = m->ordered || cs->m5_ordered;
+    * resolve target. Added depth and stencil planes make the continuation
+    * ordered too: that ends the stream before a draw that writes them. */
+   const bool ordered = m->ordered || cs->m5_ordered || zs_added;
    const bool non_local_src = m->non_local_src || cs->m5_non_local_src;
    const bool color_att_src = m->color_att_src || cs->m5_color_att_src;
    const bool att_available = m->att_available || cs->m5_att_available;
@@ -8545,6 +8843,11 @@ retry_eval:
                                        ordered_att_imgs, ordered_att_img_count,
                                        ordered_att_bloom, &layout_proof);
       if (why) {
+         if (superset_upgrade && allow_upgrade) {
+            allow_upgrade = false;
+            why = NULL;
+            goto retry_eval;
+         }
          hk_frame_anatomy_note(dev, "pass-merge end: ordered, %s", why);
          return false;
       }
@@ -8585,6 +8888,40 @@ retry_eval:
       }
    }
 
+   /* The planes are loaded at the start of the stream, before the draws of the
+    * earlier instances. Those are ordered after everything recorded before
+    * them that wrote the image as an attachment, once the stream takes the
+    * waits of hk_sync_merge_footprints_done(). */
+   if (zs_added) {
+      if (hk_sync_xfer_pending(&cmd->sync)) {
+         hk_frame_anatomy_note(dev, "pass-merge end: depth-add pending xfer");
+         return false;
+      }
+      const VkRenderingAttachmentInfo *const planes[] = {
+         info->pDepthAttachment, info->pStencilAttachment};
+      for (unsigned i = 0; i < ARRAY_SIZE(planes); ++i) {
+         if (!planes[i] || planes[i]->imageView == VK_NULL_HANDLE)
+            continue;
+         VK_FROM_HANDLE(hk_image_view, iview, planes[i]->imageView);
+         const struct vk_image *image = iview->vk.image;
+         const unsigned level = iview->vk.base_mip_level;
+         if (!hk_pass_merge_att_pnext_is_noop(planes[i]->pNext)) {
+            hk_frame_anatomy_note(dev, "pass-merge end: depth-add pNext");
+            return false;
+         }
+         if (u_minify(image->extent.width, level) != prev->cr.width ||
+             u_minify(image->extent.height, level) != prev->cr.height) {
+            hk_frame_anatomy_note(dev, "pass-merge end: depth-add extent");
+            return false;
+         }
+         if (hk_m5_image_is_attachment(prev, image) ||
+             hk_m5_image_aliases_attachment(prev, image)) {
+            hk_frame_anatomy_note(dev, "pass-merge end: depth-add aliases prev");
+            return false;
+         }
+      }
+   }
+
    struct agx_tilebuffer_layout added_color_tib = {0};
    uint8_t added_color_clear_mask = 0;
    bool need_boundary_color_clear = false;
@@ -8609,8 +8946,8 @@ retry_eval:
           !prev->cr.whole_attachments ||
           agx_tilebuffer_spills(&prev->tilebuffer) ||
           cs->m5_shader_writes_memory || m->any_image_transition ||
-          hk_sync_xfer_pending(&cmd->sync) ||
-          any_resolve || deferred_color_mask || color_added) {
+          hk_sync_xfer_pending(&cmd->sync) || cs->zs_read_only ||
+          any_resolve || deferred_color_mask || color_added || zs_added) {
          up_fail = "superset state";
       } else if (cs->stats.cmds > 0 &&
                  ((depth_added && cmd->m5_superset.any_writes_z) ||
@@ -8896,12 +9233,14 @@ retry_eval:
       }
 
       if (up_fail) {
-         hk_frame_anatomy_note(dev, "pass-merge end: %s", up_fail);
-         /* Retry without upgrade so deferred-color continuations keep working. */
+         /* Retry without upgrade so read-only depth/stencil-add and
+          * deferred-color continuations keep working. */
          if (allow_upgrade) {
             allow_upgrade = false;
+            why = NULL;
             goto retry_eval;
          }
+         hk_frame_anatomy_note(dev, "pass-merge end: %s", up_fail);
          return false;
       }
    }
@@ -10029,6 +10368,50 @@ retry_eval:
       render->pending_zs_store_mask = 0;
    }
 
+   if (zs_added) {
+      assert(!superset_upgrade && !depth_added && !stencil_added);
+      hk_attachment_init(&render->depth_att, info->pDepthAttachment);
+      hk_attachment_init(&render->stencil_att, info->pStencilAttachment);
+      struct hk_image_view *const zs =
+         render->depth_att.iview ?: render->stencil_att.iview;
+      hk_merge_render_iview(render, zs, true);
+      if (render->depth_att.iview)
+         render->att_bloom |=
+            hk_image_att_bloom_cmd(cmd, render->depth_att.iview->vk.image);
+      if (render->stencil_att.iview)
+         render->att_bloom |=
+            hk_image_att_bloom_cmd(cmd, render->stencil_att.iview->vk.image);
+      if (!hk_render_init_zls(cmd, render, info, render->cr.layers, false)) {
+         hk_m5_superset_clear(cmd);
+         hk_sync_merge_rendering(cmd, cs);
+         return true;
+      }
+      render->pending_zs_store_mask = 0;
+
+      cs->cr.depth = render->cr.depth;
+      cs->cr.stencil = render->cr.stencil;
+      cs->cr.zls_control = render->cr.zls_control;
+      cs->cr.zls_control_partial = render->cr.zls_control_partial;
+      cs->cr.isp_bgobjvals = render->cr.isp_bgobjvals;
+      cs->cr.isp_bgobjdepth = render->cr.isp_bgobjdepth;
+      cs->cr.zls_width = render->cr.zls_width;
+      cs->cr.zls_height = render->cr.zls_height;
+      cs->zs_read_only = true;
+      cs->zs_tested = 0;
+      if (agx_uses_fragment_attachments(&dev->dev)) {
+         hk_drm_attachment_set_init(&cs->fragment_attachments);
+         hk_cs_capture_fragment_attachments(dev, render, cs);
+      }
+
+      /* The descriptor that the command buffer's first render was described
+       * with for submit-time packing has no such planes. */
+      cs->render_pack_unsafe = true;
+      if (cmd->render_pack.head && cmd->render_pack.head_stream == cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_why = "depth added";
+      }
+   }
+
    if (superset_upgrade) {
       if (upgraded_demote_pass_type) {
          for (unsigned k = 0; k < cmd->m5_superset.pass_type_site_count; ++k)
@@ -10136,6 +10519,19 @@ retry_eval:
          hk_note_initial_transition(cmd, att, pass_layers);
       }
    }
+   if (zs_added) {
+      const struct hk_attachment *const planes[] = {&render->depth_att,
+                                                    &render->stencil_att};
+      for (unsigned i = 0; i < ARRAY_SIZE(planes); ++i) {
+         hk_note_render_footprint(
+            cmd, planes[i]->iview,
+            i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
+            planes[i]->layout, render->area, MAX2(render->cr.layers, 1), false,
+            planes[i]->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+         hk_note_initial_transition(cmd, planes[i], render->cr.layers);
+      }
+      hk_sync_merge_footprints_done(cmd, cs);
+   }
    if (render->g17p_direct_color_resolve) {
       const uint32_t pass_layers = render->cr.layers;
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -10183,7 +10579,7 @@ retry_eval:
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
    cs->g17p_bind_tail.valid = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
-   if (color_added || superset_upgrade) {
+   if (color_added || superset_upgrade || zs_added) {
       cmd->state.gfx.linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
       cmd->state.gfx.dirty = ~0u;
    }
@@ -10195,12 +10591,13 @@ retry_eval:
    }
 
    hk_frame_anatomy_note(
-      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s%s%s%s%s",
+      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s%s%s%s%s%s",
       render->cr.width, render->cr.height, cs->stats.cmds,
       ordered ? " ordered" : "", subset.is_subset ? " subset" : "",
       subset.color_remapped ? " remapped" : "",
       color_added ? " color-added" : "",
       superset_upgrade ? " superset-upgrade" : "",
+      zs_added ? " depth-added" : "",
       need_boundary_color_clear ? " boundary-clear" : "",
       deferred_color_mask ? " deferred-color" : "");
    perf_debug(cmd, "Continuing the previous render pass instance");
@@ -12226,180 +12623,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
 
-   render->cr.isp_bgobjvals = 0x300;
+   if (!hk_render_init_zls(cmd, render, pRenderingInfo, layer_count,
+                           incomplete_render_area))
+      return;
 
    const VkRenderingAttachmentInfo *attach_z = pRenderingInfo->pDepthAttachment;
    const VkRenderingAttachmentInfo *attach_s =
       pRenderingInfo->pStencilAttachment;
 
-   struct ail_layout *z_layout = NULL, *s_layout = NULL;
-
-   if (attach_z != NULL && attach_z != VK_NULL_HANDLE && attach_z->imageView) {
-      struct hk_image_view *view = render->depth_att.iview;
-      struct hk_image *image =
-         container_of(view->vk.image, struct hk_image, vk);
-
-      z_layout = &image->planes[0].layout;
-
-      unsigned level = view->vk.base_mip_level;
-      unsigned first_layer = view->vk.base_array_layer;
-
-      const struct util_format_description *desc =
-         util_format_description(hk_format_to_pipe_format(view->vk.format));
-
-      assert(desc->format == PIPE_FORMAT_Z32_FLOAT ||
-             desc->format == PIPE_FORMAT_Z16_UNORM ||
-             desc->format == PIPE_FORMAT_Z16_UNORM_S8_UINT ||
-             desc->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
-
-      render->cr.depth.buffer =
-         hk_image_base_address(image, 0) +
-         ail_get_layer_level_B(z_layout, first_layer, level);
-
-      /* Main stride in pages */
-      assert((z_layout->depth_px == 1 ||
-              util_is_aligned(z_layout->layer_stride_B, AIL_PAGESIZE)) &&
-             "Page aligned Z layers");
-
-      unsigned stride_pages = z_layout->layer_stride_B / AIL_PAGESIZE;
-      render->cr.depth.stride = ((stride_pages - 1) << 14) | 1;
-      if (agx_chip_is_agx3d(dev->dev.chip) &&
-          z_layout->policy == AIL_LAYOUT_POLICY_M5) {
-         /* Gallium agx_zls_layer_stride(): an M5-policy layout rendered as one
-          * layer has no array stride on G18G either (the M6 vkcube frame sent
-          * ((120 - 1) << 14) | 1 for a single-layer D16), and a layered one
-          * uses pages or 128-byte cachelines. */
-         if (!hk_zls_m5_layer_stride(
-                true,
-                hk_agx3_g17p_single_layer_rendering(render->view_mask,
-                                                    layer_count),
-                z_layout->layer_stride_B, &render->cr.depth.stride)) {
-            vk_command_buffer_set_error(&cmd->vk,
-                                        VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-      }
-
-      /* A compressed single-layer image is not page padded, so a small one
-       * has a zero-page layer stride and the expression above underflows.
-       * The stride is unused for one layer; Apple's G17P Framebuffer writes
-       * 0 for a sub-cacheline layer and cacheline units below one page, a
-       * form the G17P kernel's ZLS validation does not accept. Send 0. */
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
-          stride_pages == 0) {
-         assert(z_layout->depth_px == 1);
-         render->cr.depth.stride = 0;
-      }
-
-      assert(z_layout->tiling != AIL_TILING_LINEAR && "must tile");
-
-      if (z_layout->compressed) {
-         render->cr.depth.meta =
-            hk_image_base_address(image, 0) + z_layout->metadata_offset_B +
-            (first_layer * z_layout->compression_layer_stride_B) +
-            z_layout->level_offsets_compressed_B[level];
-
-         /* Meta stride in cache lines */
-         assert(util_is_aligned(z_layout->compression_layer_stride_B,
-                                AIL_CACHELINE) &&
-                "Cacheline aligned Z meta layers");
-
-         unsigned stride_lines =
-            z_layout->compression_layer_stride_B / AIL_CACHELINE;
-         render->cr.depth.meta_stride = (stride_lines - 1) << 14;
-      }
-
-      float clear_depth = attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
-                             ? attach_z->clearValue.depthStencil.depth
-                             : 1.0f;
-
-      if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
-         render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
-      } else {
-         render->cr.isp_bgobjdepth = fui(clear_depth);
-      }
-   }
-
-   if (attach_s != NULL && attach_s != VK_NULL_HANDLE && attach_s->imageView) {
-      struct hk_image_view *view = render->stencil_att.iview;
-      struct hk_image *image =
-         container_of(view->vk.image, struct hk_image, vk);
-
-      /* Stencil is always the last plane (possibly the only plane) */
-      unsigned plane = image->plane_count - 1;
-      s_layout = &image->planes[plane].layout;
-      assert(s_layout->format == PIPE_FORMAT_S8_UINT);
-
-      unsigned level = view->vk.base_mip_level;
-      unsigned first_layer = view->vk.base_array_layer;
-
-      render->cr.stencil.buffer =
-         hk_image_base_address(image, plane) +
-         ail_get_layer_level_B(s_layout, first_layer, level);
-
-      /* Main stride in pages */
-      assert((s_layout->depth_px == 1 ||
-              util_is_aligned(s_layout->layer_stride_B, AIL_PAGESIZE)) &&
-             "Page aligned S layers");
-      unsigned stride_pages = s_layout->layer_stride_B / AIL_PAGESIZE;
-      render->cr.stencil.stride = ((stride_pages - 1) << 14) | 1;
-      if (agx_chip_is_agx3d(dev->dev.chip) &&
-          s_layout->policy == AIL_LAYOUT_POLICY_M5 &&
-          !hk_zls_m5_layer_stride(
-             true,
-             hk_agx3_g17p_single_layer_rendering(render->view_mask,
-                                                 layer_count),
-             s_layout->layer_stride_B, &render->cr.stencil.stride)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
-          stride_pages == 0) {
-         assert(s_layout->depth_px == 1);
-         render->cr.stencil.stride = 0;
-      }
-
-      if (s_layout->compressed) {
-         render->cr.stencil.meta =
-            hk_image_base_address(image, plane) + s_layout->metadata_offset_B +
-            (first_layer * s_layout->compression_layer_stride_B) +
-            s_layout->level_offsets_compressed_B[level];
-
-         /* Meta stride in cache lines */
-         assert(util_is_aligned(s_layout->compression_layer_stride_B,
-                                AIL_CACHELINE) &&
-                "Cacheline aligned S meta layers");
-
-         unsigned stride_lines =
-            s_layout->compression_layer_stride_B / AIL_CACHELINE;
-
-         render->cr.stencil.meta_stride = (stride_lines - 1) << 14;
-      }
-
-      if (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-         render->cr.isp_bgobjvals |=
-            attach_s->clearValue.depthStencil.stencil & 0xff;
-   }
-
-   hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false);
-
-   hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true);
-
-   /* Per-aspect ZLS elision (untouched plane removal and read-only store
-    * elision) is safe across all agx3_path chips (including G18G) and
-    * hardware-verified G13G (M1). Precise final stores
-    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on native
-    * AGX3 / M5 and on G18G kernels advertising
-    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
-   const bool ds_precise =
-      agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = (agx_chip_agx3bc_path(dev->dev.chip) ||
-                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
-                         (z_layout != NULL || s_layout != NULL);
-   render->g17p_zls_touched = 0;
-   render->g17p_zls_written = 0;
    render->m5_attachments_reach_memory = false;
    render->att_bloom = 0;
    render->m5_attachments_alias_image = false;
@@ -12449,59 +12680,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
    hk_render_sync_atts(render, app_info, layer_count, false);
-   render->g17p_zls_elide_mask = 0;
-   render->g17p_zls_elide_store_mask = 0;
-   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
-   if (ds_precise && (render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                                       VK_RENDERING_RESUMING_BIT))) {
-      if (z_layout && hk_g17p_zls_portion_loads(attach_z, resuming)) {
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      }
-      if (s_layout && hk_g17p_zls_portion_loads(attach_s, resuming)) {
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-      }
-   } else if (ds_precise) {
-      if (z_layout) {
-         if (hk_g17p_zls_attachment_elidable(attach_z)) {
-            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-         } else if (hk_g17p_zls_attachment_clear_discard(attach_z)) {
-            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-         }
-      }
-      if (s_layout) {
-         if (hk_g17p_zls_attachment_elidable(attach_s)) {
-            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-         } else if (hk_g17p_zls_attachment_clear_discard(attach_s)) {
-            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-         }
-      }
-   }
-   if (render->zls_precise) {
-      hk_pack_zls_control_final(&render->zls_control_only, z_layout,
-                                s_layout, attach_z, attach_s,
-                                incomplete_render_area, false);
-      hk_pack_zls_control_final(&render->zls_control_last, z_layout,
-                                s_layout, attach_z, attach_s,
-                                incomplete_render_area, true);
-   }
-
-   /* A single-stream pass that stores depth and/or stencil may learn later
-    * that one or both stores are dead (hk_take_pending_z_store()). */
-   render->pending_zs_store_mask = 0;
-   if (render->zls_precise) {
-      if (z_layout && attach_z && attach_z->imageView &&
-          attach_z->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
-          attach_z->resolveMode == VK_RESOLVE_MODE_NONE)
-         render->pending_zs_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (s_layout && attach_s && attach_s->imageView &&
-          attach_s->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
-          attach_s->resolveMode == VK_RESOLVE_MODE_NONE)
-         render->pending_zs_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-   }
 
    /* If multiview is disabled, always read 0. If multiview is enabled,
     * hk_set_view_index will dirty the root each draw.
@@ -13505,6 +13683,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
+   if (unlikely(cs && cs->zs_read_only))
+      hk_cs_end_zs_read_only(cmd, cs);
 
    /* The last stream may have ended already, with no draw after it. */
    const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
@@ -31772,6 +31952,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             hk_flush_robust_index_batch(cmd, batch);
          hk_m5_pass_merge_end_ordered(cmd, hazard);
          hk_g17p_note_depth_use(cmd);
+      } else if (cmd->current_cs.gfx->zs_read_only) {
+         VkImageAspectFlags tested;
+         hk_draw_zs_use(cmd, &tested);
+         cmd->current_cs.gfx->zs_tested |= tested;
       }
    }
 

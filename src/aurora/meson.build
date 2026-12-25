@@ -607,6 +607,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A pass that loads a depth or stencil attachment that the pass before it
+  # doesn't have runs in the tiles of that one until something writes it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-depth-add',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_pass_merge_depth_add_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A draw that samples what its pass cleared, in a feedback loop and after a
   # barrier, gets the clear.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

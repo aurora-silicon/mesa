@@ -1948,6 +1948,11 @@ void hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending);
  * bookkeeping starts as if cs had just been created for the instance. The
  * caller guarantees cs is the latest stream of the command buffer. */
 void hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+/* The instance continued in cs has attachments that cs didn't have, and their
+ * footprints are recorded: cs takes the tile-hazard waits of a stream created
+ * now. Call it after hk_sync_merge_rendering(). */
+void hk_sync_merge_footprints_done(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *cs);
 void hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   const struct hk_sync_stream *saved_sync,
                                   struct hk_cs *saved_last_non_exact_gfx_vdm);

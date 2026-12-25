@@ -5,6 +5,7 @@
 #include "aurora/vulkan/hk_pass_merge.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned checks;
 #define CHECK(x)                                                              \
@@ -334,6 +335,98 @@ main(void)
       struct hk_pass_merge_pass_desc gbuf_noz = gbuf;
       gbuf_noz.depth = (struct hk_pass_merge_att_desc){0};
       CHECK(hk_pass_merge_eval_subset(chip, &gbuf_noz, &p2, &res) != NULL);
+
+      /* Pass 1 has neither depth nor stencil: Pass 2 may add planes that it
+       * loads, or leaves alone. The caller keeps the render from writing them. */
+      struct hk_pass_merge_pass_desc plain = gbuf;
+      plain.color_count = 4;
+      plain.color[4] = (struct hk_pass_merge_att_desc){0};
+      plain.depth = plain.stencil = (struct hk_pass_merge_att_desc){0};
+      struct hk_pass_merge_pass_desc p_z = plain;
+      for (unsigned i = 0; i < 4; ++i)
+         p_z.color[i].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      p_z.depth = p2.depth;
+      p_z.stencil = (struct hk_pass_merge_att_desc){0};
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_z, &res) == NULL);
+      CHECK(res.zs_added && res.active_depth && !res.active_stencil &&
+            !res.zls_changed && res.active_color_mask == 0xf);
+      p_z.stencil = p2.depth;
+      p_z.stencil.load_op = VK_ATTACHMENT_LOAD_OP_NONE;
+      p_z.stencil.store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_z, &res) == NULL);
+      CHECK(res.zs_added && res.active_depth && res.active_stencil);
+      p_z.depth = (struct hk_pass_merge_att_desc){0};
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_z, &res) == NULL);
+      CHECK(res.zs_added && !res.active_depth && res.active_stencil);
+
+      /* With allow_upgrade=true, #4359's writable superset path is chosen
+       * first when every added plane qualifies, and falls back to read-only
+       * zs_added (never setting both) when #4359 refuses (secondary CBs,
+       * NONE/NONE, or STORE_OP_DONT_CARE). */
+      p_z.depth = p2.depth;
+      p_z.stencil = (struct hk_pass_merge_att_desc){0};
+      CHECK(hk_pass_merge_eval_subset_ex(chip, &plain, &p_z, true, &res) ==
+            NULL);
+      CHECK(res.depth_added && !res.stencil_added && !res.zs_added &&
+            res.zls_changed && res.active_depth && !res.active_stencil);
+      {
+         struct hk_pass_merge_pass_desc p_sec = p_z;
+         p_sec.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+         CHECK(hk_pass_merge_eval_subset_ex(chip, &plain, &p_sec, true, &res) ==
+               NULL);
+         CHECK(res.zs_added && !res.depth_added && !res.stencil_added &&
+               !res.zls_changed && res.active_depth && !res.active_stencil);
+
+         struct hk_pass_merge_pass_desc p_mixed = p_z;
+         p_mixed.stencil = p2.depth;
+         p_mixed.stencil.load_op = VK_ATTACHMENT_LOAD_OP_NONE;
+         p_mixed.stencil.store_op = VK_ATTACHMENT_STORE_OP_NONE;
+         CHECK(hk_pass_merge_eval_subset_ex(chip, &plain, &p_mixed, true,
+                                            &res) == NULL);
+         CHECK(res.zs_added && !res.depth_added && !res.stencil_added &&
+               !res.zls_changed && res.active_depth && res.active_stencil);
+
+         struct hk_pass_merge_pass_desc p_dc = p_z;
+         p_dc.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         CHECK(hk_pass_merge_eval_subset_ex(chip, &plain, &p_dc, true, &res) ==
+               NULL);
+         CHECK(res.zs_added && !res.depth_added && !res.stencil_added &&
+               !res.zls_changed && res.active_depth && !res.active_stencil);
+      }
+
+      /* A pass with the same attachments as the one before adds nothing. */
+      CHECK(hk_pass_merge_eval_subset(chip, &gbuf, &p2, &res) == NULL);
+      CHECK(!res.zs_added);
+
+      /* The added plane has to hold what the memory holds, and nothing may be
+       * able to change it on the way. */
+      p_z.depth = p2.depth;
+      p_z.stencil = (struct hk_pass_merge_att_desc){0};
+      static const VkAttachmentLoadOp no_load[] = {
+         VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         VK_ATTACHMENT_LOAD_OP_NONE};
+      for (unsigned i = 0; i < 3; ++i) {
+         struct hk_pass_merge_pass_desc p_op = p_z;
+         p_op.depth.load_op = no_load[i];
+         CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_op, &res) != NULL);
+      }
+      struct hk_pass_merge_pass_desc p_bad = p_z;
+      p_bad.depth.aliasable = true;
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_bad, &res) != NULL);
+      p_bad = p_z;
+      p_bad.depth.feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_bad, &res) != NULL);
+      p_bad = p_z;
+      p_bad.depth.resolve_mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_bad, &res) != NULL);
+      p_bad = plain;
+      p_bad.whole_attachments = false;
+      CHECK(hk_pass_merge_eval_subset(chip, &p_bad, &p_z, &res) != NULL);
+      /* Without a colour attachment in common there is nothing to gain. */
+      p_bad = p_z;
+      p_bad.color_count = 0;
+      memset(p_bad.color, 0, sizeof(p_bad.color));
+      CHECK(hk_pass_merge_eval_subset(chip, &plain, &p_bad, &res) != NULL);
 
       /* Negative 6: attachmentless Pass 2 (0 RTs, no Z, no S) -> MUST REFUSE! */
       struct hk_pass_merge_pass_desc p_empty = gbuf;

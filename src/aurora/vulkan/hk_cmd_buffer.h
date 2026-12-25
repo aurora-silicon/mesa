@@ -3753,6 +3753,14 @@ struct hk_cs {
     * stream ends first (hk_m5_ordered_draw_hazard()). */
    bool m5_ordered;
 
+   /* An instance continued in this stream added depth or stencil planes that
+    * the stream didn't have before. Its earlier draws may sample the same
+    * image, so the stream may test the planes but not write them: it ends
+    * before the first draw or clear that does (hk_m5_ordered_draw_hazard()).
+    * zs_tested are the planes that its draws tested. */
+   bool zs_read_only;
+   uint8_t zs_tested;
+
    /* M5: an earlier continuation of this stream crossed a barrier whose first
     * scope covers graphics work outside the attachment stages
     * (hk_m5_pass_merge_non_local_src()). A later instance may not terminate
@@ -8267,6 +8275,9 @@ void hk_cs_add_direct_resolves(const struct hk_device *dev,
 void hk_cs_capture_fragment_attachments(const struct hk_device *dev,
                                         const struct hk_rendering_state *render,
                                         struct hk_cs *cs);
+/* An hk_cs::zs_read_only stream ends, before its pass does or with it. */
+void hk_cs_end_zs_read_only(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
 /* A depth/stencil clear touched the pass's attachment (ZLS elision). */
 void hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd,
                               VkImageAspectFlags aspects);
@@ -10359,6 +10370,9 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 
       /* TODO: maybe free scissor/depth_bias now? */
       cs->current = hk_cmd_buffer_emit_vdm_terminate(cmd, cs->current);
+
+      if (unlikely(cs->zs_read_only) && !final_end)
+         hk_cs_end_zs_read_only(cmd, cs);
 
       /* A mid-pass physical render end (e.g. an intra-pass BY_REGION barrier
        * split) stores every non-spilled colour attachment through partial EOT

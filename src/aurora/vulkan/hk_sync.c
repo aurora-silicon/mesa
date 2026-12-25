@@ -9379,6 +9379,26 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_merge_footprints_done(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   assert(st->in_pass && st->pass_vdm == cs);
+   hk_sync_pass_footprints_done(cmd);
+
+   struct hk_sync_dep tile[HK_SYNC_NUM_SQ] = {0};
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      tile[sq].cut = st->pass_tile_wait[sq];
+   clamp_dep_before(cmd, cs, tile, true);
+   hk_sync_stream_wait(cs, tile);
+
+   struct hk_sync_dep load[HK_SYNC_NUM_SQ] = {
+      {.cut = st->pass_tile_wait_frag}, {0}};
+   clamp_dep_before(cmd, cs, load, true);
+   stream_wait_frag(cs, load);
+   usc_inval_update_coverage(cs);
+}
+
+void
 hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              const struct hk_sync_stream *saved_sync,
                              struct hk_cs *saved_last_non_exact_gfx_vdm)

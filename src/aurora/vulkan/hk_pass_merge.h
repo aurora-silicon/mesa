@@ -687,6 +687,7 @@ struct hk_pass_merge_subset_result {
    bool color_upgraded;
    bool depth_added;
    bool stencil_added;
+   bool zs_added;
    bool color_eot_changed;
    bool zls_changed;
    bool any_resolve;
@@ -800,6 +801,43 @@ hk_pass_merge_att_pnext_is_noop(const void *pNext)
    return true;
 }
 
+/* Whether depth and stencil planes that `next` binds may join a render of
+ * `prev`, which has neither: NULL, or why not. The draws of `prev` don't test
+ * or write them, so planes loaded at the start of the tiles still hold what
+ * `next` would have loaded. The caller has to keep the render from writing the
+ * planes, because the draws of `prev` may sample the same image. */
+static inline const char *
+hk_pass_merge_zs_add_refusal(const struct hk_pass_merge_pass_desc *prev,
+                             const struct hk_pass_merge_pass_desc *next)
+{
+   if (prev->samples != 1 || prev->layer_count != 1 || !prev->whole_attachments)
+      return "presence";
+
+   const struct hk_pass_merge_att_desc *const planes[] = {&next->depth,
+                                                          &next->stencil};
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct hk_pass_merge_att_desc *p = planes[i];
+      if (!p->iview)
+         continue;
+      if (p->samples != 1)
+         return "sample count";
+      if (p->load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          (p->load_op != VK_ATTACHMENT_LOAD_OP_NONE ||
+           p->store_op != VK_ATTACHMENT_STORE_OP_NONE))
+         return "load op";
+      if (p->resolve_mode != VK_RESOLVE_MODE_NONE)
+         return "resolve";
+      if (p->flags != 0)
+         return "flags";
+      if (p->feedback_loop ||
+          p->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+         return "feedback loop";
+      if (p->aliasable)
+         return "aliasable image";
+   }
+   return NULL;
+}
+
 /* Whether an attachment absent from `prev` may be added as a single-sample
  * load-only/stored depth or stencil plane when continuing into `next`. */
 static inline bool
@@ -876,6 +914,9 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
       allow_upgrade_in && allow_subset && prev->samples == 1 &&
       prev->layer_count == 1 && prev->whole_attachments &&
       !(next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+   const bool can_zs_add =
+      allow_subset && prev->color_count > 0 && !prev->depth.iview &&
+      !prev->stencil.iview && (next->depth.iview || next->stencil.iview);
 
    const char *why = hk_pass_merge_slot_continues(
       &next->depth, &prev->depth, prev->samples, false, prev->zls_precise,
@@ -888,27 +929,48 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
          out->depth_added = true;
          out->active_depth = true;
          out->zls_changed = true;
-      } else {
+         why = NULL;
+      } else if (!can_zs_add) {
          out->slot = "depth";
          return why;
       }
    }
 
-   why = hk_pass_merge_slot_continues(
-      &next->stencil, &prev->stencil, prev->samples, false, prev->zls_precise,
-      prev->whole_attachments, prev->width, prev->height, allow_subset,
-      &out->active_stencil, &out->is_subset, &out->zls_changed,
-      &out->any_resolve);
+   if (!why) {
+      why = hk_pass_merge_slot_continues(
+         &next->stencil, &prev->stencil, prev->samples, false,
+         prev->zls_precise, prev->whole_attachments, prev->width, prev->height,
+         allow_subset, &out->active_stencil, &out->is_subset, &out->zls_changed,
+         &out->any_resolve);
+      if (why) {
+         if (allow_upgrade && !prev->stencil.iview &&
+             hk_pass_merge_zs_slot_addable(&next->stencil)) {
+            out->stencil_added = true;
+            out->active_stencil = true;
+            out->zls_changed = true;
+            why = NULL;
+         } else if (!can_zs_add) {
+            out->slot = "stencil";
+            return why;
+         }
+      }
+   }
+
+   /* Fall back to read-only depth/stencil add when `prev` has colour only
+    * (neither depth nor stencil) and the writable superset upgrade does not
+    * apply. Only one of depth_added/stencil_added vs zs_added may be set. */
    if (why) {
-      if (allow_upgrade && !prev->stencil.iview &&
-          hk_pass_merge_zs_slot_addable(&next->stencil)) {
-         out->stencil_added = true;
-         out->active_stencil = true;
-         out->zls_changed = true;
-      } else {
-         out->slot = "stencil";
+      out->depth_added = false;
+      out->stencil_added = false;
+      out->zls_changed = false;
+      why = hk_pass_merge_zs_add_refusal(prev, next);
+      if (why) {
+         out->slot = next->depth.iview ? "depth" : "stencil";
          return why;
       }
+      out->zs_added = true;
+      out->active_depth = next->depth.iview != NULL;
+      out->active_stencil = next->stencil.iview != NULL;
    }
 
    /* Depth/stencil-only Pass 1 -> Color(CLEAR/DONT_CARE) + Depth/Stencil Pass 2:
@@ -1091,8 +1153,8 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
           * additional colour slots in `next` are single-sample, non-resolving
           * attachments that can be promoted into `prev`'s tilebuffer layout
           * while re-linking `prev`'s small draw set. */
-         if (!matched && allow_upgrade && prev->color_count > 0 &&
-             next->color_count > 0) {
+         if (!matched && allow_upgrade && !out->zs_added &&
+             prev->color_count > 0 && next->color_count > 0) {
             int8_t up_prev_to_next[HK_PASS_MERGE_MAX_COLOR];
             for (unsigned i = 0; i < HK_PASS_MERGE_MAX_COLOR; ++i)
                up_prev_to_next[i] = -1;
@@ -1175,7 +1237,7 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
 
          if (!matched) {
             if (!id_why && id_deferred_mask &&
-                !out->depth_added && !out->stencil_added) {
+                !out->depth_added && !out->stencil_added && !out->zs_added) {
                out->active_color_mask = id_active_mask;
                out->deferred_color_mask = id_deferred_mask;
                out->is_subset = id_is_subset;
@@ -1196,6 +1258,14 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
    if (!out->active_color_mask && !out->active_depth && !out->active_stencil)
       return "no active attachments";
 
+   /* Only a colour attachment that both instances keep in the tiles makes up
+    * for the planes that are loaded for the draws of `prev` as well. */
+   if (out->zs_added && (!out->active_color_mask || out->deferred_color_mask ||
+                         out->any_resolve || out->color_upgraded)) {
+      out->slot = next->depth.iview ? "depth" : "stencil";
+      return "presence";
+   }
+
    if (out->deferred_color_mask &&
        (out->active_color_mask != 0 ||
         (out->active_depth &&
@@ -1204,8 +1274,8 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
          prev->stencil.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
         (next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
         out->color_added || out->color_upgraded || out->color_remapped ||
-        out->depth_added || out->stencil_added || out->color_eot_changed ||
-        out->zls_changed || out->any_resolve)) {
+        out->depth_added || out->stencil_added || out->zs_added ||
+        out->color_eot_changed || out->zls_changed || out->any_resolve)) {
       out->slot = "color";
       return "view";
    }

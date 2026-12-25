@@ -13011,12 +13011,22 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    }
 
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
-   struct vk_meta_rendering_info render_info;
-   hk_meta_init_render(cmd, &render_info);
-
    const VkImageAspectFlags active_zs =
       (hk_render_has_active_depth(render) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
       (hk_render_has_active_stencil(render) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+
+   /* The clear writes planes that its stream may only test. */
+   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.gfx->zs_read_only)) {
+      for (uint32_t i = 0; i < attachmentCount; ++i) {
+         if (pAttachments[i].aspectMask & active_zs) {
+            hk_m5_pass_merge_end_ordered(cmd, "depth or stencil clear");
+            break;
+         }
+      }
+   }
+
+   struct vk_meta_rendering_info render_info;
+   hk_meta_init_render(cmd, &render_info);
 
    VkClearAttachment filtered_stack[HK_MAX_RTS + 2];
    VkClearAttachment *filtered = filtered_stack;
