@@ -1375,3 +1375,174 @@ TEST(NarrowBarriers, PruneAllMemoryBarrierEndToEndAllChipFamilies)
       }
    }
 }
+
+TEST(NarrowBarriers, Subgroup0BroadPredicatesAndQuadDerivatives)
+{
+   /* Test subgroup_id, shifted/divided/masked tid, 2D/3D axis bounds (single,
+    * compound &&, nested if, bitwise-OR zero), and DERIVATIVE_GROUP_QUADS
+    * soundness. Each shader has:
+    *   store_shared (unguarded) -> barrier[0] (stays WG)
+    *   if (pred) { shared read+write } -> barrier[1] (narrows iff pred => sg0)
+    *   if (subgroup_id == 0) { shared read -> global store }
+    */
+   enum pred_kind {
+      SG_EQ_0,
+      SG_LT_1,
+      SG_NE_0_ELSE,
+      SG_EQ_1_NEG,
+      TID_SHR5_EQ_0,
+      TID_SHR4_LT_2,
+      TID_SHR6_EQ_0_NEG,
+      TID_UDIV32_EQ_0,
+      TID_AND_NOT31_EQ_0,
+      TID_AND_32_WG64,
+      TID_AND_32_WG128_NEG,
+      AXIS_2D_Y_EQ_0,
+      AXIS_2D_Y_LT_2,
+      AXIS_2D_Y_LT_3_NEG,
+      AXIS_2D_OR_XY_EQ_0,
+      AXIS_3D_COMPOUND_AND,
+      AXIS_3D_NESTED_IF,
+      AXIS_3D_Y_LT_5_NEG,
+      QUAD_DERIV_TID_NEG,
+      QUAD_DERIV_SG0_POS,
+   };
+   const struct {
+      enum pred_kind kind;
+      uint16_t wg[3];
+      bool quad_deriv;
+      bool expect_narrow;
+   } cases[] = {
+      {SG_EQ_0, {256, 1, 1}, false, true},
+      {SG_LT_1, {256, 1, 1}, false, true},
+      {SG_NE_0_ELSE, {256, 1, 1}, false, true},
+      {SG_EQ_1_NEG, {256, 1, 1}, false, false},
+      {TID_SHR5_EQ_0, {256, 1, 1}, false, true},
+      {TID_SHR4_LT_2, {256, 1, 1}, false, true},
+      {TID_SHR6_EQ_0_NEG, {256, 1, 1}, false, false},
+      {TID_UDIV32_EQ_0, {256, 1, 1}, false, true},
+      {TID_AND_NOT31_EQ_0, {256, 1, 1}, false, true},
+      {TID_AND_32_WG64, {64, 1, 1}, false, true},
+      {TID_AND_32_WG128_NEG, {128, 1, 1}, false, false},
+      {AXIS_2D_Y_EQ_0, {32, 8, 1}, false, true},
+      {AXIS_2D_Y_LT_2, {16, 16, 1}, false, true},
+      {AXIS_2D_Y_LT_3_NEG, {16, 16, 1}, false, false},
+      {AXIS_2D_OR_XY_EQ_0, {16, 16, 1}, false, true},
+      {AXIS_3D_COMPOUND_AND, {8, 8, 4}, false, true},
+      {AXIS_3D_NESTED_IF, {8, 8, 4}, false, true},
+      {AXIS_3D_Y_LT_5_NEG, {8, 8, 4}, false, false},
+      {QUAD_DERIV_TID_NEG, {16, 16, 1}, true, false},
+      {QUAD_DERIV_SG0_POS, {16, 16, 1}, true, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.kind);
+      nir_builder b = compute_shader("sg0-pred", c.wg[0], c.wg[1], c.wg[2]);
+      b.shader->info.shared_size = 1024;
+      if (c.quad_deriv)
+         b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *lx = nir_channel(&b, lid, 0);
+      nir_def *ly = nir_channel(&b, lid, 1);
+      nir_def *lz = nir_channel(&b, lid, 2);
+      nir_def *sg = nir_load_subgroup_id(&b);
+      nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, tid, 2));
+
+      store_shared_word(&b, tid, addr);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      if (c.kind == SG_NE_0_ELSE) {
+         nir_push_if(&b, nir_ine_imm(&b, sg, 0));
+         nir_push_else(&b, NULL);
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+      } else if (c.kind == AXIS_3D_NESTED_IF) {
+         nir_push_if(&b, nir_ieq_imm(&b, lz, 0));
+         nir_push_if(&b, nir_ult_imm(&b, ly, 4));
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+      } else {
+         nir_def *cond = NULL;
+         switch (c.kind) {
+         case SG_EQ_0:
+         case QUAD_DERIV_SG0_POS:
+            cond = nir_ieq_imm(&b, sg, 0);
+            break;
+         case SG_LT_1:
+            cond = nir_ult_imm(&b, sg, 1);
+            break;
+         case SG_EQ_1_NEG:
+            cond = nir_ieq_imm(&b, sg, 1);
+            break;
+         case TID_SHR5_EQ_0:
+            cond = nir_ieq_imm(&b, nir_ushr_imm(&b, tid, 5), 0);
+            break;
+         case TID_SHR4_LT_2:
+            cond = nir_ult_imm(&b, nir_ushr_imm(&b, tid, 4), 2);
+            break;
+         case TID_SHR6_EQ_0_NEG:
+            cond = nir_ieq_imm(&b, nir_ushr_imm(&b, tid, 6), 0);
+            break;
+         case TID_UDIV32_EQ_0:
+            cond = nir_ieq_imm(&b, nir_udiv(&b, tid, nir_imm_int(&b, 32)), 0);
+            break;
+         case TID_AND_NOT31_EQ_0:
+            cond = nir_ieq_imm(&b, nir_iand_imm(&b, tid, ~31u), 0);
+            break;
+         case TID_AND_32_WG64:
+         case TID_AND_32_WG128_NEG:
+            cond = nir_ieq_imm(&b, nir_iand_imm(&b, tid, 32u), 0);
+            break;
+         case AXIS_2D_Y_EQ_0:
+            cond = nir_ieq_imm(&b, ly, 0);
+            break;
+         case AXIS_2D_Y_LT_2:
+            cond = nir_ult_imm(&b, ly, 2);
+            break;
+         case AXIS_2D_Y_LT_3_NEG:
+            cond = nir_ult_imm(&b, ly, 3);
+            break;
+         case AXIS_2D_OR_XY_EQ_0:
+            cond = nir_ieq_imm(&b, nir_ior(&b, lx, ly), 0);
+            break;
+         case AXIS_3D_COMPOUND_AND:
+            cond = nir_iand(&b, nir_ieq_imm(&b, lz, 0), nir_ult_imm(&b, ly, 4));
+            break;
+         case AXIS_3D_Y_LT_5_NEG:
+            cond = nir_iand(&b, nir_ieq_imm(&b, lz, 0), nir_ult_imm(&b, ly, 5));
+            break;
+         case QUAD_DERIV_TID_NEG:
+            cond = nir_ult_imm(&b, tid, 32);
+            break;
+         default:
+            UNREACHABLE("handled above");
+         }
+         nir_push_if(&b, cond);
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+      }
+
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      nir_push_if(&b, nir_ieq_imm(&b, sg, 0));
+      nir_def *res = load_shared_word(&b, nir_imm_intN_t(&b, 0, 16));
+      store_global_word(&b, res, nir_imm_int64(&b, 0));
+      nir_pop_if(&b, NULL);
+
+      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), c.expect_narrow)
+         << "kind=" << c.kind;
+      nir_validate_shader(b.shader, "sg0-pred");
+      mesa_scope scopes[2];
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, scopes, 2));
+      EXPECT_EQ(scopes[0], SCOPE_WORKGROUP) << "kind=" << c.kind;
+      EXPECT_EQ(scopes[1], c.expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+         << "kind=" << c.kind;
+      ralloc_free(b.shader);
+   }
+}
