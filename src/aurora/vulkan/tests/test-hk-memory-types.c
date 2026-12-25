@@ -36,6 +36,7 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    struct hk_instance instance = {0};
    struct hk_physical_device pdev = {0};
    struct hk_device dev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
    pdev.vk.instance = &instance.vk;
    pdev.dev.chip = AGX_CHIP_G13G;
    strcpy(pdev.dev.name, "test");
@@ -200,6 +201,7 @@ main(void)
       struct hk_physical_device pdev = {0};
       struct hk_device dev = {0};
       struct agx_aurora_v2_state v2 = {0};
+      pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
       pdev.vk.instance = &instance.vk;
       pdev.dev.chip = AGX_CHIP_G17G;
       strcpy(pdev.dev.name, "test");
