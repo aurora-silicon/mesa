@@ -1779,12 +1779,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
       return;
    }
 
-   const bool allow_shadow = !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER);
+   const bool allow_shadow =
+      !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER) &&
+      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT);
    const bool try_discard_shadow =
       allow_shadow && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
    const bool try_copy_shadow =
       allow_shadow &&
-      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
       !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
       rsrc->layout.size_B <= MAX_SHADOW_BYTES &&
       rsrc->shadowed_bytes < MAX_TOTAL_SHADOW_BYTES;
