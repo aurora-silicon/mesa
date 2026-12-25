@@ -16581,7 +16581,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       ((enc == AGX_ISA_ENCODING_AGX3C &&
         (ctx->stage == MESA_SHADER_COMPUTE ||
          ctx->stage == MESA_SHADER_FRAGMENT ||
-         (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
+         ctx->stage == MESA_SHADER_VERTEX)) ||
        (enc == AGX_ISA_ENCODING_AGX3B &&
         (ctx->stage == MESA_SHADER_FRAGMENT ||
          ctx->stage == MESA_SHADER_COMPUTE ||

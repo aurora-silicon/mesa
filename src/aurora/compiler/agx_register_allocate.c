@@ -5729,8 +5729,7 @@ agx_ra(agx_context *ctx)
          bool excessive = false;
          const bool reject_loop_spill =
             ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !ctx->key->dev.emit_agx3d;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
 
          agx_foreach_block(ctx, blk) {
             const unsigned depth =
@@ -7298,8 +7297,7 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
              * the whole file instead of spilling inside hot loops. */
             if (depth > 0 &&
                 ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !ctx->key->dev.emit_agx3d) {
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
                free(loop_depth);
                return true;
             }

@@ -6009,15 +6009,21 @@ agx_ilp_schedule(agx_context *ctx)
             continue;
       }
       const bool pure_load_block =
-         ((!pf_subpeak_only && agx3b_compute) ||
-          (m5_compute && !ctx->key->dev.emit_agx3d)) &&
-         dynamic && !copy && samples == 0 && device_loads >= 2 &&
+         ((!pf_subpeak_only && agx3b_compute && dynamic) ||
+          (m5_compute && !ctx->key->is_helper &&
+           !(ctx->out && ctx->out->uses_ray_traversal))) &&
+         !copy && samples == 0 && device_loads >= 2 &&
          ilp_is_pure_noncoherent_load_block(block);
       if (pure_load_block && ctx->out)
          ctx->out->has_pure_load_block = true;
       if (pure_load_block && ctx->m5_load_width_budget > 0 && ra_size16) {
          const signed orig_ra =
             ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+         const signed eff_load_budget =
+            dynamic
+               ? (signed)load_budget
+               : MIN2((signed)agx_ilp_effective_register_budget(ctx),
+                      g18_static_compute_cap + AGX_ILP_M5_OCCUPANCY_MARGIN);
          const signed target_cap =
             ctx->occupancy_remat_cap > 0
                ? (signed)ctx->occupancy_remat_cap
@@ -6025,8 +6031,7 @@ agx_ilp_schedule(agx_context *ctx)
                      ? (signed)ctx->m5_load_width_target
                      : (agx3_cs_step_ra_cap > 0
                            ? agx3_cs_step_ra_cap
-                           : ((signed)load_budget > 4 ? (signed)load_budget - 4
-                                                      : 0)));
+                           : (eff_load_budget > 4 ? eff_load_budget - 4 : 0)));
          const unsigned eff_wb = ctx->m5_load_width_budget;
          const signed w_slack =
             (target_cap > 0 && orig_ra <= target_cap)
