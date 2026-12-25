@@ -1073,7 +1073,8 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16 ||
        I->op == AGX_OPCODE_NORMFLT_AGX3 ||
-       I->op == AGX_OPCODE_UNPACK_RGB10A2_AGX3)
+       I->op == AGX_OPCODE_UNPACK_RGB10A2_AGX3 ||
+       I->op == AGX_OPCODE_SAMPLE_MASK_AGX3)
       return;
    /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
     * expects register/uniform sources on AGX_OPCODE_MOV and immediate values

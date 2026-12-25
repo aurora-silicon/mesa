@@ -3262,7 +3262,7 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 12; ++step) {
+   for (unsigned step = 0; step < 16; ++step) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
       nir_def *ld = nir_load_global(&b, 4, 32, addr);
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
@@ -3276,10 +3276,10 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       }
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }
@@ -3359,10 +3359,10 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
       acc[step % A] = nir_fadd(&b, acc[step % A], ld);
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }

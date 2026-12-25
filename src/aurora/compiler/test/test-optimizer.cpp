@@ -4193,12 +4193,15 @@ TEST_F(Optimizer, CrossGpuBitopConstantFolding)
       }
 
       /* 7. Redundant AND exposed after NOT fusion: andn1(not(wx & 0x0f), 0xff)
-       *    -> wx & 0x0f. */
+       *    -> wx & 0x0f. Keep a second use on `inner` so backward NOT fusion
+       *    leaves `inv` as AGX_OPCODE_NOT for forward `agx_optimizer_bitop`
+       *    followed by `agx_optimizer_bitop_const`. */
       {
          agx_builder *b = agx_test_builder(mem_ctx);
          b->shader->key = &keys[k];
          agx_index inner = agx_temp(b->shader, AGX_SIZE_32);
          agx_and_to(b, inner, wx, agx_immediate(0x0f));
+         agx_unit_test(b, inner);
          agx_index inv = agx_temp(b->shader, AGX_SIZE_32);
          agx_not_to(b, inv, inner);
          agx_index outer = agx_temp(b->shader, AGX_SIZE_32);

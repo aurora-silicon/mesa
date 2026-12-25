@@ -832,6 +832,7 @@ TEST(TextureLayerLowering, IntegerArrayLayerRoundTripElimination)
          nir_shader *s = build_sampled_array_layer_shader(kind);
          nir_validate_shader(s, "before array layer lower");
          EXPECT_TRUE(agx_nir_lower_texture_for_generation(s, gen));
+         nir_opt_copy_prop(s);
          nir_opt_constant_folding(s);
          nir_opt_dce(s);
          nir_validate_shader(s, "after array layer lower");

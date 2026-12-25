@@ -289,7 +289,7 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
     * of gl_LocalInvocationIndex / HLSL SV_GroupIndex). Barriers after tid < 32
     * and tid < 16 must narrow while the initial full-workgroup barrier stays
     * SCOPE_WORKGROUP. */
-   for (unsigned mode = 0; mode < 5; ++mode) {
+   for (unsigned mode = 0; mode < 6; ++mode) {
       const bool is_3d = mode == 2;
       nir_builder b = is_3d ? compute_shader("linear-3d", 8, 8, 4)
                             : compute_shader("linear-2d", 16, 16, 1);
@@ -308,11 +308,16 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
                                        nir_imm_int(&b, 3));
          t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), yz, nir_imm_int(&b, 3));
       } else if (mode == 3) {
-         /* Wrong stride (8 instead of 16): tid < 32 reaches y=2..3 (subgroup 1)! */
-         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 3));
-      } else {
+         /* Wrong stride (4 instead of 16): even tid < 16 reaches y=3 (subgroup 1)! */
+         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 2));
+      } else if (mode == 4) {
          /* Transposed (ly + lx * 16): tid < 32 covers x=0..1 across all y=0..15! */
          t = nir_imadshl_agx(&b, ly, nir_imm_int(&b, 1), lx, nir_imm_int(&b, 4));
+      } else {
+         /* Half stride (8 instead of 16): t < 32 reaches y=2..3 (subgroup 1,
+          * must stay SCOPE_WORKGROUP), while t < 16 forces y<=1 so true linear
+          * tid <= 31 (provably subgroup 0, narrows to SCOPE_SUBGROUP). */
+         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 3));
       }
       nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, t, 2));
       store_shared_word(&b, t, addr);
@@ -331,16 +336,17 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
       store_global_word(&b, sum, nir_imm_int64(&b, 0));
       nir_pop_if(&b, NULL);
 
-      const bool expect_narrow = mode < 3;
-      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), expect_narrow)
+      const bool expect_narrow_32 = mode < 3;
+      const bool expect_narrow_16 = mode < 3 || mode == 5;
+      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), expect_narrow_16)
          << "mode=" << mode;
       nir_validate_shader(b.shader, "linear-local-id");
       mesa_scope scopes[3];
       collect_barrier_exec_scopes(b.shader, scopes, 3);
       EXPECT_EQ(scopes[0], SCOPE_WORKGROUP) << "mode=" << mode;
-      EXPECT_EQ(scopes[1], expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+      EXPECT_EQ(scopes[1], expect_narrow_32 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
          << "mode=" << mode;
-      EXPECT_EQ(scopes[2], expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+      EXPECT_EQ(scopes[2], expect_narrow_16 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
          << "mode=" << mode;
       ralloc_free(b.shader);
    }
