@@ -3128,8 +3128,13 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             break;
          }
       }
-      /* The deferred dependency still covers the passes before this one. */
-      if (att_deferred && open_cs->strong_flush_end == last_flush)
+      /* The deferred dependency still covers the passes before this one.
+       * On G18G, hk_fs2cs_dispatch_m5() always appends an inline flags=5
+       * strong tail after the new pass (advancing strong_flush_end even when
+       * it elided the preceding launch's barrier and overlapped the passes),
+       * so re-arm pending_att_flush whenever att_deferred stayed active. */
+      if (att_deferred && (open_cs->strong_flush_end == last_flush ||
+                           agx_chip_is_agx3d(dev->dev.chip)))
          open_cs->pending_att_flush = true;
       if (!dispatched && emitted == 0) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);

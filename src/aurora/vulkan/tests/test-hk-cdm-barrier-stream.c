@@ -8451,6 +8451,171 @@ test_g18g_merge_compute_resources_indirect_local(void)
 }
 
 static void
+test_g18g_cdm_overlap_preservation(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+
+   f.cs.current = f.stream + 64;
+   f.cs.stats.cmds = 1;
+   f.cs.strong_flush_end = f.cs.current;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   uint32_t *word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *word = 0x60001560u;
+
+   /* 1. COMPUTE -> strictly graphics-only barrier preserves app_dispatch_end
+    *    and overlap_precomp_end while arming pending_gfx_visibility_flush and
+    *    pending_gfx_chain; a chaining FRAGMENT -> COMPUTE barrier commits the
+    *    trailing flags=5 barrier and disarms overlap (never flags=0). */
+   const VkMemoryBarrier2 comp_to_frag_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo comp_to_frag = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &comp_to_frag_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &comp_to_frag));
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(f.cs.overlap_precomp_end == f.cs.current);
+   assert(f.cs.pending_gfx_visibility_flush);
+   assert(f.cs.pending_gfx_chain == HK_SYNC_GFX_STAGE_FRAGMENT);
+   assert(*word == 0x60001560u);
+
+   const VkMemoryBarrier2 frag_to_comp_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo frag_to_comp = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &frag_to_comp_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &frag_to_comp));
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+   assert(!f.cs.pending_gfx_visibility_flush);
+   assert(f.cs.pending_gfx_chain == HK_SYNC_GFX_STAGE_NONE);
+   assert(*word == 0x60001560u);
+
+   /* 2. COMPUTE -> ALL_GRAPHICS carries HK_SYNC_GFX_INDIRECT and must disarm
+    *    overlap immediately. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   f.cs.alias_pin = NULL;
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   const VkMemoryBarrier2 comp_to_all_gfx_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo comp_to_all_gfx = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &comp_to_all_gfx_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &comp_to_all_gfx));
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+   assert(!f.cs.pending_gfx_visibility_flush);
+   assert(*word == 0x60001560u);
+
+   /* 3. Deferrable TRANSFER_WRITE -> FRAGMENT_SHADER upload barrier preserves
+    *    overlap for subsequent uploads (xfer_upload_recording == true) and
+    *    disarms overlap on the first non-upload consumer or xfer_chain. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   f.cs.alias_pin = NULL;
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   f.cs.has_unflushed_xfer_write = true;
+   const VkMemoryBarrier2 xfer_to_frag_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo xfer_to_frag = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_to_frag_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &xfer_to_frag));
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(f.cs.overlap_precomp_end == f.cs.current);
+   assert(f.cs.pending_xfer_visibility_flush);
+
+   /* Subsequent tiled upload keeps overlap armed. */
+   f.cmd.state.xfer_upload_recording = true;
+   hk_g18_prepare_cdm_launch(&f.cmd, &f.cs);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(f.cs.overlap_precomp_end == f.cs.current);
+   assert(f.cs.pending_xfer_visibility_flush);
+
+   /* Non-upload consumer materializes the flush and disarms overlap. */
+   f.cmd.state.xfer_upload_recording = false;
+   hk_g18_prepare_cdm_launch(&f.cmd, &f.cs);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+   assert(!f.cs.pending_xfer_visibility_flush);
+   assert(*word == 0x60001560u);
+
+   /* 4. Disjoint FS2CS attachment-only barrier (defer_att) preserves overlap
+    *    between FS2CS passes and disarms overlap before non-FS2CS launches. */
+   f.cs.sync.kind = HK_SYNC_GFX;
+   f.cs.fs2cs_flushed = false;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   f.cs.alias_pin = NULL;
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   const VkMemoryBarrier2 att_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &att_dep));
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(f.cs.pending_att_flush);
+   assert(*word == 0x60001560u);
+
+   hk_g18_prepare_cdm_launch(&f.cmd, &f.cs);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+   assert(!f.cs.pending_att_flush);
+   assert(*word == 0x60001560u);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+}
+
+static void
 test_m5_indirect_arg_weak_barrier(void)
 {
    static const struct {
@@ -10508,6 +10673,8 @@ record_app_launch(struct fixture *f, bool images)
    hk_flush_query_resets(&f->cmd, &f->cs);
    if (!agx_chip_is_agx3d(f->dev.dev.chip))
       hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, images, images);
+   else
+      hk_g18_prepare_cdm_launch(&f->cmd, &f->cs);
    emit_native_launch(f);
 }
 
@@ -14279,6 +14446,7 @@ main(void)
    test_g18g_app_dispatch_barrier_elision_guards();
    test_g18g_cdm_barrier_alias_scope_upgrade();
    test_g18g_merge_compute_resources_indirect_local();
+   test_g18g_cdm_overlap_preservation();
    test_g17p_query_reset_skips_alias_site();
    test_precomp_and_dispatch_explicit_barriers();
    test_defer_flush_g13(AGX_CHIP_G13G);

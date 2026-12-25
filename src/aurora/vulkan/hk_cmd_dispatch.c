@@ -1787,12 +1787,118 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
           !cs->query_reset_pending && !cs->timestamp.end.handle &&
           !host_barrier) {
+         const bool alias_scope = hk_cmd_alias_scope(cmd);
+         const bool fs2cs_stream = hk_cs_has_unflushed_fs2cs(dev, cs);
+         uint16_t src_kinds = 0, dst_kinds = 0;
+         hk_sync_dependency_kinds(dep, hk_sync_image_class(cmd),
+                                  &src_kinds, &dst_kinds);
+         const bool defer_att = hk_cdm_defer_att_barrier(cmd, cs, dep);
+         const bool disjoint_fs2cs_att_only =
+            !defer_att && fs2cs_stream &&
+            !(cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+            !alias_scope &&
+            cs->current == cs->strong_flush_end &&
+            !cs->unflushed_cut && !cs->pending_indirect.size &&
+            !cs->pending_gfx_visibility_flush &&
+            !cs->pending_xfer_visibility_flush &&
+            !cs->has_unflushed_xfer_write &&
+            !cmd->copy_pending.batch.count &&
+            !cmd->tiled_upload_pending.count &&
+            hk_sync_dependency_is_disjoint_att_only(
+               cmd, dep, cs->fs2cs_dirty_att_bloom);
+         if (!defer_att && !disjoint_fs2cs_att_only)
+            hk_cdm_flush_deferred_att(cmd, cs);
+
+         const bool chains_fetch =
+            hk_sync_dependency_chains_cdm_fetch(cs, dep);
+         bool chains_cdm_host = false;
+         const bool chains_cdm =
+            hk_sync_dependency_chains_cdm(cs, dep, &chains_cdm_host);
+         const bool exec_only =
+            !(!gfx_open && !fs2cs_stream
+                 ? hk_dependency_needs_cdm_cache_flush(cmd, dep)
+                 : hk_dependency_needs_cache_flush(cmd, dep));
+         bool chain_fetch = false;
+         const uint16_t chain_links =
+            cs->pending_xfer_visibility_flush
+               ? hk_dependency_chain_links(dep, cs->pending_xfer_reaches,
+                                           &chain_fetch)
+               : 0;
+         const bool xfer_chain =
+            (chain_links & HK_SYNC_XFER) &&
+            (exec_only ||
+             !(src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                            (fs2cs_stream ? HK_SYNC_GFX : 0))));
+         const bool xfer_forgets_to_gfx =
+            (src_kinds & HK_SYNC_XFER) &&
+            (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
+                          HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                          HK_SYNC_GFX_VTX_UBO)) &&
+            hk_sync_xfer_pending(&cmd->sync);
+
+         /* Preserve app_dispatch_end / overlap_precomp_end across
+          * non-CDM-consuming barriers while NEVER emitting flags=0 weak
+          * barriers on G18G: each launch keeps its inline flags=5 strong
+          * barrier, and only subsequent independent launches elide it. */
+         bool preserve_overlap = false;
+         if (defer_att) {
+            cs->pending_att_flush = true;
+            preserve_overlap = true;
+         } else if (disjoint_fs2cs_att_only) {
+            if (cs->fs2cs_reads.bloom)
+               cs->pending_att_read_order = true;
+            cs->pending_att_flush = true;
+            preserve_overlap = true;
+         } else if (!xfer_chain && !chains_cdm && !chains_fetch &&
+                    cs->has_unflushed_xfer_write &&
+                    !cmd->state.as_build_recording && !cs->as_build &&
+                    !cmd->copy_pending.batch.count &&
+                    !alias_scope &&
+                    cs->current == cs->strong_flush_end &&
+                    hk_dependency_is_deferrable_xfer_visibility(dep)) {
+            cs->pending_xfer_visibility_flush = true;
+            preserve_overlap = true;
+         } else if (!xfer_chain && !chains_cdm && !chains_fetch &&
+                    agx_chip_is_agx3_single_die(dev->dev.chip) &&
+                    !fs2cs_stream && !cmd->state.as_build_recording &&
+                    !cs->as_build && !cmd->copy_pending.batch.count &&
+                    !cmd->tiled_upload_pending.count &&
+                    !cs->has_unflushed_xfer_write && !xfer_forgets_to_gfx &&
+                    !hk_dependency_has_host_dst_stage(dep) &&
+                    !hk_dependency_has_qf_transfer_or_pnext(dep) &&
+                    (src_kinds & HK_SYNC_COMPUTE) && dst_kinds &&
+                    !(dst_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                                   HK_SYNC_GFX_INDIRECT)) &&
+                    cs->current == cs->strong_flush_end) {
+            cs->pending_gfx_visibility_flush = true;
+            cs->pending_gfx_visibility_alias |= alias_scope;
+            preserve_overlap = true;
+         }
+
+         if (preserve_overlap) {
+            if (cs->pending_xfer_visibility_flush) {
+               cs->pending_xfer_reaches |= chain_links;
+               if (!exec_only) {
+                  bool direct_fetch = false;
+                  cs->pending_xfer_reaches |= hk_dependency_chain_links(
+                     dep, HK_SYNC_XFER, &direct_fetch);
+                  chain_fetch |= direct_fetch;
+               }
+               cs->pending_xfer_chain |= chain_fetch;
+            }
+            hk_sync_note_gfx_chain(cs, dep);
+            return false;
+         }
+
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
          if (cs->current == cs->strong_flush_end) {
-            const bool alias_scope = hk_cmd_alias_scope(cmd);
-            hk_cdm_visibility_flush(dev, cs, alias_scope);
-            if (!alias_scope && cs->current != cs->memory_flush_end)
+            const bool flush_mem =
+               alias_scope || chains_cdm_host ||
+               cs->pending_gfx_visibility_alias;
+            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_visibility_flush(dev, cs, flush_mem);
+            if (!flush_mem && cs->current != cs->memory_flush_end)
                hk_cdm_note_alias_site(cmd, cs);
          }
          return false;
@@ -7284,6 +7390,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cmd_buffer_retain_bo(cmd, s->bo);
    }
 
+   if (g18)
+      hk_g18_prepare_cdm_launch(cmd, cs);
+
    /* (rel28b: the native-path homogeneity seal is REVERTED — batching mixed
     * descriptors is where the 3.4x came from; only the precomp helper is
     * sealed away now, in hk_dispatch_precomp.) */
@@ -7364,7 +7473,10 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
       cs->strong_flush_end = NULL;
    }
-   const bool flush_mem = g18 && hk_cmd_alias_scope(cmd);
+   const bool flush_mem =
+      g18 && (hk_cmd_alias_scope(cmd) ||
+              ((cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES || rt_replay) &&
+               cs->pending_gfx_visibility_alias));
    const bool appended = g18_indirect
       ? (ind_local
             ? agx3_g17g_native_indirect_compute_launch_append_ex(

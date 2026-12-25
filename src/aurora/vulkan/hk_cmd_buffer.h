@@ -11413,6 +11413,43 @@ uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 bool hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                     const struct hk_cs *cs, bool memory);
 
+/* Before emitting a non-FS2CS G18G CDM launch: materialize any deferred
+ * attachment or upload visibility barrier (for non-upload consumers, chained
+ * transfer barriers, or active VA aliasing) before barrier elision can rewind
+ * the preceding launch's trailing flags=5 strong barrier. */
+static inline void
+hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs)
+      return;
+
+   if (unlikely(cs->pending_att_flush))
+      hk_cdm_flush_deferred_att(cmd, cs);
+   if (unlikely(cs->pending_xfer_visibility_flush) &&
+       (!cmd->state.xfer_upload_recording || cs->pending_xfer_chain ||
+        hk_cmd_alias_scope(cmd))) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool flush_mem = hk_cmd_alias_scope(cmd);
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      if (cs->current == cs->strong_flush_end) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, flush_mem);
+         if (!flush_mem && cs->current != cs->memory_flush_end)
+            hk_cdm_note_alias_site(cmd, cs);
+      }
+      cs->pending_xfer_visibility_flush = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
+   }
+   if (unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
+      cs->has_unflushed_xfer_write = true;
+      if (!cmd->sync.xfer_dst.img_bloom_known ||
+          cmd->sync.xfer_dst.img_bloom != 0)
+         cs->has_unflushed_xfer_image_write = true;
+   }
+}
+
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                                  struct agx_cdm_launch_word_0_packed launch,
                                  uint32_t usc, struct agx_grid grid,
