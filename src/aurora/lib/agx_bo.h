@@ -110,6 +110,11 @@ enum agx_bo_flags {
     * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora. Must never
     * be CPU-mapped while bound. */
    AGX_BO_GPU_CACHED = 1 << 18,
+
+   /* Windows D3DKMT UMD-only: this AGX_BO_PRIMARY BO has a shader-readable
+    * image view (SAMPLED/STORAGE/INPUT_ATTACHMENT) or buffer binding and must
+    * remain in v6 read_ranges on every submit while alive. Never passed to KMD. */
+   AGX_BO_PRIMARY_SHADER_READABLE = 1 << 19,
 };
 
 enum agx_va_flags {

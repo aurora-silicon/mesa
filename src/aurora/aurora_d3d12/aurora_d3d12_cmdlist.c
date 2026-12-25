@@ -1288,6 +1288,16 @@ vk_layout_to_stage_access(VkImageLayout lay, bool is_src,
       ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       break;
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      break;
    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
       st = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
@@ -1769,7 +1779,9 @@ flush_pending_uav_barrier_for_compute(struct aurora_d3d12_cmdlist *cmd)
       .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT,
    };
    VkDependencyInfo dep = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -2119,6 +2131,8 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
    memset(&depth_att, 0, sizeof(depth_att));
    memset(&stencil_att, 0, sizeof(stencil_att));
    bool bind_depth = false, bind_stencil = false;
+   bool dsv_ro_d = false, dsv_ro_s = false;
+   VkImageLayout dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
    uint32_t dsv_w = 0, dsv_h = 0, dsv_layers = 1;
    struct aurora_d3d12_resource *dsv_res =
       cmd->has_dsv ? aurora_d3d12_res_ref_live(cmd->dsv.res_ref) : NULL;
@@ -2132,14 +2146,30 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
          h = dsv_h;
          layers = dsv_layers;
       }
+      bool has_s = res_has_stencil_vk(dsv_res);
+      dsv_ro_d = (cmd->dsv.dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_DEPTH) != 0;
+      dsv_ro_s = has_s &&
+                 ((cmd->dsv.dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_STENCIL) != 0);
+      if (dsv_ro_d && (!has_s || dsv_ro_s))
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+      else if (dsv_ro_d && has_s && !dsv_ro_s)
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+      else if (!dsv_ro_d && has_s && dsv_ro_s)
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+      else
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
       depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
       depth_att.imageView = cmd->dsv.vk_image_view;
-      depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      depth_att.imageLayout = dsv_layout;
       depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-      depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      depth_att.storeOp = dsv_ro_d ? VK_ATTACHMENT_STORE_OP_NONE
+                                   : VK_ATTACHMENT_STORE_OP_STORE;
       bind_depth = true;
-      if (res_has_stencil_vk(dsv_res)) {
+      if (has_s) {
          stencil_att = depth_att;
+         stencil_att.storeOp = dsv_ro_s ? VK_ATTACHMENT_STORE_OP_NONE
+                                        : VK_ATTACHMENT_STORE_OP_STORE;
          bind_stencil = true;
       }
    }
@@ -2169,7 +2199,9 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
                }
             } else if (bind_depth &&
                        depth_att.imageView == p->desc.vk_image_view &&
-                       dsv_w == w && dsv_h == h && dsv_layers == layers) {
+                       dsv_w == w && dsv_h == h && dsv_layers == layers &&
+                       (!p->clear_depth || !dsv_ro_d) &&
+                       (!p->clear_stencil || !dsv_ro_s)) {
                if (p->clear_depth) {
                   depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                   depth_att.clearValue.depthStencil.depth = p->depth;
@@ -2195,8 +2227,7 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
          transition_image(cmd, rt_res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
    }
    if (dsv_res && cmd->dsv.vk_image_view) {
-      transition_image(cmd, dsv_res,
-                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+      transition_image(cmd, dsv_res, dsv_layout);
    }
 
    /* Attachmentless (UAV-only) rendering: derive renderArea from viewports/scissors */
@@ -4710,6 +4741,13 @@ aurora_d3d12_CopyTextureRegion(
          w = (uint32_t)(pSrcBox->Right - pSrcBox->Left);
          h = (uint32_t)(pSrcBox->Bottom - pSrcBox->Top);
          d = (uint32_t)(pSrcBox->Back - pSrcBox->Front);
+         uint32_t smw = mip_dim(src->desc.Width, smip);
+         uint32_t smh = mip_dim(src->desc.Height, smip);
+         uint32_t smd = (src->desc.ResourceType == D3D12DDI_RT_TEXTURE3D)
+                           ? mip_dim(src->desc.DepthOrArraySize, smip) : 1u;
+         if ((uint32_t)sx < smw && w > smw - (uint32_t)sx) w = smw - (uint32_t)sx;
+         if ((uint32_t)sy < smh && h > smh - (uint32_t)sy) h = smh - (uint32_t)sy;
+         if ((uint32_t)sz < smd && d > smd - (uint32_t)sz) d = smd - (uint32_t)sz;
       }
 
       if (saspect == daspect) {
@@ -6368,6 +6406,7 @@ aurora_d3d12_Dispatch(D3D12DDI_HCOMMANDLIST hCmd, UINT X, UINT Y, UINT Z)
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
    flush_pending_uav_barrier_for_compute(cmd);
    cmd->dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                   cmd->pso->vk_pipeline);
@@ -7198,6 +7237,7 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       if (!cmd->pso || !cmd->pso->is_compute || !cmd->pso->vk_pipeline)
          return;
       end_render_pass_if_active(cmd);
+      flush_pending_clears(cmd);
       flush_pending_uav_barrier_for_compute(cmd);
       /* Vulkan has no DispatchIndirectCount: honor the count buffer by
        * zeroing the commands past it in a copy of the arguments. */
@@ -7860,7 +7900,23 @@ aurora_d3d12_BeginRenderPass_0053(
       struct aurora_d3d12_resource *ds_res =
          d->res_ref ? aurora_d3d12_res_ref_live(d->res_ref) : NULL;
       if (ds_res && d->vk_image_view) {
-         transition_image(cmd, ds_res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+         bool has_s = res_has_stencil_vk(ds_res);
+         bool ro_d = (d->dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_DEPTH) != 0 &&
+                     pDS->DepthBeginningAccess.Type !=
+                        D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR;
+         bool ro_s = has_s &&
+                     (d->dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_STENCIL) != 0 &&
+                     pDS->StencilBeginningAccess.Type !=
+                        D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR;
+         VkImageLayout ds_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+         if (ro_d && (!has_s || ro_s))
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+         else if (ro_d && has_s && !ro_s)
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+         else if (!ro_d && has_s && ro_s)
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+
+         transition_image(cmd, ds_res, ds_layout);
          if (w == 0) {
             w = mip_dim(ds_res->desc.Width, d->mip_slice);
             h = mip_dim(ds_res->desc.Height, d->mip_slice);
@@ -7868,7 +7924,7 @@ aurora_d3d12_BeginRenderPass_0053(
          }
          d_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
          d_att.imageView = d->vk_image_view;
-         d_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+         d_att.imageLayout = ds_layout;
          d_att.loadOp = (pDS->DepthBeginningAccess.Type ==
                          D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR)
                            ? VK_ATTACHMENT_LOAD_OP_CLEAR
@@ -7876,12 +7932,14 @@ aurora_d3d12_BeginRenderPass_0053(
                               D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_PRESERVE
                                  ? VK_ATTACHMENT_LOAD_OP_LOAD
                                  : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-         d_att.storeOp = (pDS->DepthEndingAccess.Type ==
-                          D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE ||
-                          pDS->DepthEndingAccess.Type ==
-                          D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
-                            ? VK_ATTACHMENT_STORE_OP_STORE
-                            : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         d_att.storeOp = ro_d
+                            ? VK_ATTACHMENT_STORE_OP_NONE
+                            : ((pDS->DepthEndingAccess.Type ==
+                                D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE ||
+                                pDS->DepthEndingAccess.Type ==
+                                D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
+                                  ? VK_ATTACHMENT_STORE_OP_STORE
+                                  : VK_ATTACHMENT_STORE_OP_DONT_CARE);
          if (pDS->DepthEndingAccess.Type ==
              D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
             push_rp_resolve(cmd, &pDS->DepthEndingAccess.Resolve);
@@ -7890,7 +7948,7 @@ aurora_d3d12_BeginRenderPass_0053(
          bind_d = (pDS->DepthBeginningAccess.Type !=
                    D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS);
 
-         if (res_has_stencil_vk(ds_res) &&
+         if (has_s &&
              pDS->StencilBeginningAccess.Type !=
                 D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS) {
             s_att = d_att;
@@ -7901,10 +7959,12 @@ aurora_d3d12_BeginRenderPass_0053(
                                  D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_PRESERVE
                                     ? VK_ATTACHMENT_LOAD_OP_LOAD
                                     : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-            s_att.storeOp = (pDS->StencilEndingAccess.Type ==
-                             D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE)
-                               ? VK_ATTACHMENT_STORE_OP_STORE
-                               : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            s_att.storeOp = ro_s
+                               ? VK_ATTACHMENT_STORE_OP_NONE
+                               : ((pDS->StencilEndingAccess.Type ==
+                                   D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE)
+                                     ? VK_ATTACHMENT_STORE_OP_STORE
+                                     : VK_ATTACHMENT_STORE_OP_DONT_CARE);
             s_att.clearValue.depthStencil.stencil =
                pDS->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil;
             bind_s = true;
@@ -8651,7 +8711,8 @@ aurora_d3d12_OMSetRenderTargets(
          same_targets = false;
    }
    if (same_targets && new_has_dsv &&
-       new_dsv.vk_image_view != cmd->dsv.vk_image_view)
+       (new_dsv.vk_image_view != cmd->dsv.vk_image_view ||
+        new_dsv.dsv_flags != cmd->dsv.dsv_flags))
       same_targets = false;
    if (same_targets)
       return;

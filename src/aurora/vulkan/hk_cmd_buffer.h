@@ -4876,6 +4876,10 @@ struct hk_cmd_buffer {
     * The WDDM page walker needs the individual mapped destinations. */
    struct agx_primary_write_set primary_xfer_writes;
 
+   /* Version-6 contract: AGX_BO_PRIMARY image planes read by transfers or
+    * render-pass attachments recorded in this command buffer. */
+   struct agx_primary_write_set primary_reads;
+
    /* Version-6 contract: nesting of driver-owned helper writes (events,
     * queries, indirect-draw setup) whose destination is proven to lie in a
     * never-shared driver BO. */
@@ -5705,6 +5709,8 @@ hk_primary_private_end(struct hk_cmd_buffer *cmd)
 }
 
 void hk_primary_note_render(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cmd_note_primary_read_image(struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image);
 
 static inline void
 hk_primary_note_render_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)

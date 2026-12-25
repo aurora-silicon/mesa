@@ -9537,7 +9537,8 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
       .size = size,
    };
 #ifdef _WIN32
-   util_post_flush_fence();
+   agx_bo_sync_for_device(dev->rodata.heap_bo, slot * sizeof(struct poly_heap),
+                          sizeof(struct poly_heap));
 #endif
    dev->heap_slot_bytes[slot] = size;
    __atomic_store_n(&dev->heap_slots[slot], heap, __ATOMIC_RELEASE);
@@ -9635,6 +9636,12 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
       /* Clear only what was read: a later report raised the word again and is
        * handled on the next check. */
       p_atomic_cmpxchg(&status[s], overflow_MiB, 0);
+#ifdef _WIN32
+      agx_bo_sync_for_device(dev->rodata.heap_bo,
+                             HK_HEAP_SLOTS * sizeof(struct poly_heap) +
+                                s * sizeof(uint32_t),
+                             sizeof(uint32_t));
+#endif
    }
    simple_mtx_unlock(&dev->heap_lock);
    return ok;
@@ -9683,7 +9690,9 @@ hk_device_resize_idle_heap_slot_locked(struct hk_device *dev, uint8_t slot)
    if (hk_device_alloc_geometry_heap_slot_locked(dev, slot) != VK_SUCCESS) {
       map[slot] = (struct poly_heap){.base = old->va->addr, .size = old_B};
 #ifdef _WIN32
-      util_post_flush_fence();
+      agx_bo_sync_for_device(dev->rodata.heap_bo,
+                             slot * sizeof(struct poly_heap),
+                             sizeof(struct poly_heap));
 #endif
       dev->heap_slot_bytes[slot] = old_B;
       __atomic_store_n(&dev->heap_slots[slot], old, __ATOMIC_RELEASE);

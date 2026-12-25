@@ -2434,7 +2434,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
     */
    {
       struct agx_bo *bo =
-         agx_create_fixed_bo(dev, AGX_ZERO_PAGE_SIZE, 0, AGX_ZERO_PAGE_ADDRESS,
+         agx_create_fixed_bo(dev, AGX_ZERO_PAGE_SIZE,
+                             dev->primary_write_contract
+                                ? AGX_BO_EXPLICIT_CPU_SYNC
+                                : 0,
+                             AGX_ZERO_PAGE_ADDRESS,
                              DRM_ASAHI_BIND_READ, "Zero page");
       if (bo == NULL) {
          fprintf(stderr, "Failed to bind zero page");
@@ -2501,8 +2505,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * Keep CPU-initialized fixed runtime BOs write-combined and explicitly
     * drain the store buffer so the GPU never reads stale or cached lines. */
    const enum agx_bo_flags fixed_wb_flag = 0;
+   const enum agx_bo_flags fixed_private_sync_flag =
+      dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
 #else
    const enum agx_bo_flags fixed_wb_flag = AGX_BO_WRITEBACK;
+   const enum agx_bo_flags fixed_private_sync_flag = 0;
 #endif
 
    if (agx_chip_has_native_render_context(dev->chip)) {
@@ -2559,7 +2566,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * heavy 3D mesh/render workloads. */
       const size_t g15_ctx_size = 0x10000u;
       struct agx_bo *context = agx_bo_create(
-         dev, g15_ctx_size, 0, fixed_wb_flag, "G15C client context store");
+         dev, g15_ctx_size, 0, fixed_wb_flag | fixed_private_sync_flag,
+         "G15C client context store");
       if (context == NULL) {
          fprintf(stderr, "Failed to bind G15C client context store\n");
          goto fail;
@@ -2586,10 +2594,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
    const bool dynamic_printf = agx_chip_agx3_path(dev->chip);
    struct agx_bo *bo =
       dynamic_printf
-         ? agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0, fixed_wb_flag,
+         ? agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0,
+                         fixed_wb_flag | fixed_private_sync_flag,
                          "Printf/abort")
          : agx_create_fixed_bo(
-              dev, LIBAGX_PRINTF_BUFFER_SIZE, fixed_wb_flag,
+              dev, LIBAGX_PRINTF_BUFFER_SIZE,
+              fixed_wb_flag | fixed_private_sync_flag,
               LIBAGX_PRINTF_BUFFER_ADDRESS,
               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "Printf/abort");
    if (bo == NULL) {
@@ -2616,6 +2626,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
    if (!printf_map)
       goto fail;
    u_printf_init(&dev->printf, bo, printf_map);
+#ifdef _WIN32
+   agx_bo_sync_for_device(bo, 0, LIBAGX_PRINTF_BUFFER_SIZE);
+#endif
    initialized |= AGX_INIT_PRINTF;
 
    /* Map the stage helper tables at the USC execution-window base. */
@@ -2638,7 +2651,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
       /* Always populate the USC base page before publishing it into the shared
        * process TTBR0 (both bridge and standalone Vulkan), so a live sibling
        * never observes a transient zeroed page during a replacing bind. */
-      usc_base = agx_bo_create(dev, usc_base_size, 0, fixed_wb_flag,
+      usc_base = agx_bo_create(dev, usc_base_size, 0,
+                               fixed_wb_flag | fixed_private_sync_flag,
                                "G17P USC window base");
 #else
       usc_base = agx_create_fixed_bo(

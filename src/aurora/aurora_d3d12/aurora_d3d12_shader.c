@@ -551,11 +551,13 @@ note_binding_image_dim(struct remap_ctx *ctx, uint32_t idx,
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_1D:
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_2D:
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_2DMS:
+   case DXIL_SPV_RESOURCE_KIND_TEXTURE_CUBE:
       dim = AURORA_BINDING_IMAGE_PLAIN;
       break;
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_1D_ARRAY:
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_2D_ARRAY:
    case DXIL_SPV_RESOURCE_KIND_TEXTURE_2D_MS_ARRAY:
+   case DXIL_SPV_RESOURCE_KIND_TEXTURE_CUBE_ARRAY:
       dim = AURORA_BINDING_IMAGE_ARRAY;
       break;
    default:
@@ -2641,9 +2643,10 @@ compile_graphics_vk_pipeline(struct aurora_d3d12_device *dev,
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = (VkSampleCountFlagBits)pso->sample_count,
       .pSampleMask = &sample_mask,
-      /* D3D12 spec: SV_Coverage export in PS disables AlphaToCoverage. */
+      /* D3D12 spec: SV_Coverage export in PS disables AlphaToCoverage, and
+       * AlphaToCoverage is a no-op on single-sample (SampleCount == 1) targets. */
       .alphaToCoverageEnable = (pso->blend && pso->blend->desc.AlphaToCoverageEnable &&
-                                !pso->ps_exports_coverage)
+                                !pso->ps_exports_coverage && pso->sample_count > 1u)
                                   ? VK_TRUE : VK_FALSE,
    };
 

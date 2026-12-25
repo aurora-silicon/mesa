@@ -1812,6 +1812,7 @@ static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
                     unsigned ring_idx, bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_primary_write_set *reads,
                     const struct agx_cpu_read_range *cpu_reads,
                     uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool defer_submit)
@@ -1819,9 +1820,11 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    struct agx_submit_virt virt = {
       .ring_idx = ring_idx,
       .primary_writes = writes,
+      .primary_reads = reads,
       .cpu_read_ranges = cpu_reads,
       .cpu_read_count = cpu_read_count,
       .cpu_reads_overflow = cpu_reads_overflow,
+      .include_ambient_reads = reads != NULL,
       .defer_submit = defer_submit,
    };
 
@@ -2057,6 +2060,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_cmd_pending *pending, bool async_submit,
                     bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_primary_write_set *reads,
                     const struct agx_cpu_read_range *cpu_reads,
                     uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool can_defer_tail)
@@ -2302,7 +2306,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          can_defer_tail && last && count < max_batch;
       VkResult result = queue_submit_single(
          dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL,
-         chunk_writes_ptr, first ? cpu_reads : NULL,
+         chunk_writes_ptr, reads, first ? cpu_reads : NULL,
          first ? cpu_read_count : 0u, first ? cpu_reads_overflow : false,
          defer_chunk);
       if (async_syncobj)
@@ -8997,16 +9001,34 @@ check_ts_aliases:
    }
    struct util_dynarray explicit_reads = UTIL_DYNARRAY_INIT;
    bool explicit_reads_overflow = false;
+   struct agx_primary_write_set submit_primary_reads = { .observed = true };
+   const struct agx_primary_write_set *submit_primary_reads_ptr = NULL;
 #ifdef _WIN32
    if (dev->dev.primary_write_contract) {
       for (unsigned i = 0; i < original->command_buffer_count; ++i) {
-         if (!hk_cmd_buffer_collect_explicit_cpu_ranges(
-                (const struct hk_cmd_buffer *)original->command_buffers[i],
-                &explicit_reads)) {
+         const struct hk_cmd_buffer *ocmd =
+            (const struct hk_cmd_buffer *)original->command_buffers[i];
+         if (ocmd->primary_reads.conservative_primaries ||
+             ocmd->primary_reads.incomplete) {
+            submit_primary_reads.conservative_primaries = true;
+         } else if (!submit_primary_reads.conservative_primaries) {
+            for (uint32_t r = 0; r < ocmd->primary_reads.count; ++r) {
+               agx_primary_write_add(&submit_primary_reads,
+                                     ocmd->primary_reads.ranges[r].address,
+                                     ocmd->primary_reads.ranges[r].size);
+               if (submit_primary_reads.incomplete) {
+                  submit_primary_reads.conservative_primaries = true;
+                  break;
+               }
+            }
+         }
+         if (!explicit_reads_overflow &&
+             !hk_cmd_buffer_collect_explicit_cpu_ranges(
+                ocmd, &explicit_reads)) {
             explicit_reads_overflow = true;
-            break;
          }
       }
+      submit_primary_reads_ptr = &submit_primary_reads;
    }
 #endif
    const struct agx_cpu_read_range *cpu_reads =
@@ -9065,7 +9087,8 @@ check_ts_aliases:
             result = queue_submit_single(dev, &submit_ioctl,
                                          queue->drm.virt_ring_idx,
                                          may_refuse ? &refused : NULL,
-                                         single_writes_ptr, cpu_reads,
+                                         single_writes_ptr,
+                                         submit_primary_reads_ptr, cpu_reads,
                                          cpu_read_count,
                                          explicit_reads_overflow, can_defer);
             hk_queue_async_fence_end(dev, queue, async_seq,
@@ -9075,7 +9098,8 @@ check_ts_aliases:
          result = queue_submit_single(dev, &submit_ioctl,
                                       queue->drm.virt_ring_idx,
                                       may_refuse ? &refused : NULL,
-                                      single_writes_ptr, cpu_reads,
+                                      single_writes_ptr,
+                                      submit_primary_reads_ptr, cpu_reads,
                                       cpu_read_count, explicit_reads_overflow,
                                       can_defer);
       }
@@ -9086,6 +9110,7 @@ check_ts_aliases:
          anatomy, pending, target_async, may_refuse ? &refused : NULL,
          dev->dev.primary_write_contract ? util_dynarray_begin(&primary_sets)
                                          : NULL,
+         submit_primary_reads_ptr,
          cpu_reads, cpu_read_count, explicit_reads_overflow, can_defer_tail);
    }
    util_dynarray_fini(&explicit_reads);
@@ -15798,7 +15823,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   const bool pre_cached = hk_g17p_cached_cmd_memory(&dev->dev);
                   struct agx_bo *pre_bo = agx_bo_create(
                      &dev->dev, ALIGN_POT(pre_total_bytes, 4096u), 0,
-                     pre_cached ? AGX_BO_WRITEBACK : 0,
+                     (pre_cached ? AGX_BO_WRITEBACK : 0) |
+                        (dev->dev.primary_write_contract
+                            ? AGX_BO_EXPLICIT_CPU_SYNC
+                            : 0),
                      "Render pack pre_cs");
                   uint8_t *pre_map = pre_bo ? agx_bo_map(pre_bo) : NULL;
                   if (pre_bo && pre_map && pre_bo->va) {
@@ -15827,6 +15855,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                         util_flush_range_no_fence(pre_map, pre_total_bytes);
                         util_post_flush_fence();
                      }
+#ifdef _WIN32
+                     if (dev->dev.primary_write_contract)
+                        agx_bo_sync_for_device(pre_bo, 0, pre_total_bytes);
+#endif
                      queue->rpack.pre_bo = pre_bo;
                   } else if (pre_bo) {
                      agx_bo_unreference(&dev->dev, pre_bo);

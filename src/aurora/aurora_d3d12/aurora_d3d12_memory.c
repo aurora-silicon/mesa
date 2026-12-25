@@ -1259,16 +1259,18 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
             }
          }
 
-         VkBufferCreateInfo bci = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = byte_size,
-            .usage = default_vk_buffer_usage(dev),
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-         };
-         if (dev->vkt->CreateBuffer(dev->vk_device, &bci, NULL,
-                                    &heap->vk_buffer) == VK_SUCCESS) {
-            dev->vkt->BindBufferMemory(dev->vk_device, heap->vk_buffer,
-                                       heap->vk_mem, 0);
+         if (!heap->is_primary) {
+            VkBufferCreateInfo bci = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+               .size = byte_size,
+               .usage = default_vk_buffer_usage(dev),
+               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            if (dev->vkt->CreateBuffer(dev->vk_device, &bci, NULL,
+                                       &heap->vk_buffer) == VK_SUCCESS) {
+               dev->vkt->BindBufferMemory(dev->vk_device, heap->vk_buffer,
+                                          heap->vk_mem, 0);
+            }
          }
       } else {
          aurora_d3d12_log("hk_AllocateMemory local import FAILED vr=%d alloc=0x%x size=%llu",
@@ -2228,16 +2230,18 @@ aurora_d3d12_OpenHeapAndResource_0003(
                heap->track_external_map = true;
             }
 
-            VkBufferCreateInfo bci = {
-               .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-               .size = size,
-               .usage = default_vk_buffer_usage(dev),
-               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-            };
-            if (dev->vkt->CreateBuffer(dev->vk_device, &bci, NULL,
-                                       &heap->vk_buffer) == VK_SUCCESS) {
-               dev->vkt->BindBufferMemory(dev->vk_device, heap->vk_buffer,
-                                          heap->vk_mem, 0);
+            if (!heap->is_primary) {
+               VkBufferCreateInfo bci = {
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                  .size = size,
+                  .usage = default_vk_buffer_usage(dev),
+                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+               };
+               if (dev->vkt->CreateBuffer(dev->vk_device, &bci, NULL,
+                                          &heap->vk_buffer) == VK_SUCCESS) {
+                  dev->vkt->BindBufferMemory(dev->vk_device, heap->vk_buffer,
+                                             heap->vk_mem, 0);
+               }
             }
          }
       }

@@ -1146,15 +1146,21 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
       };
       hk_pipeline_statistics_reset_host(pool_map, &layout, first_index,
                                         num_queries, set_available);
+#ifdef _WIN32
+      if (pool->bo && (pool->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+         agx_bo_sync_for_device(pool->bo, 0, pool->bo->size);
+#endif
       return;
    }
 
    const bool has_avail = hk_has_available(pool);
    if (has_avail) {
       const uint64_t avail_size = hk_query_available_size(pool);
-      char *avail_dst = pool_map + hk_query_available_offset(pool, first_index);
+      const uint64_t avail_off = hk_query_available_offset(pool, first_index);
+      const size_t avail_bytes = (size_t)num_queries * (size_t)avail_size;
+      char *avail_dst = pool_map + avail_off;
       if (!set_available) {
-         memset(avail_dst, 0, (size_t)num_queries * (size_t)avail_size);
+         memset(avail_dst, 0, avail_bytes);
       } else if (pool->avail_shift) {
          uint64_t *slots = (uint64_t *)avail_dst;
          for (uint32_t i = 0; i < num_queries; ++i)
@@ -1164,6 +1170,11 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
          for (uint32_t i = 0; i < num_queries; ++i)
             slots[i] = 1;
       }
+#ifdef _WIN32
+      if (pool->bo && (pool->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) &&
+          avail_bytes > 0)
+         agx_bo_sync_for_device(pool->bo, avail_off, avail_bytes);
+#endif
    }
 
    if (pool->oq_queries) {
@@ -1181,9 +1192,15 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
 
    static_assert(LIBAGX_QUERY_UNAVAILABLE == UINT64_MAX,
                  "bulk memset relies on 0xff byte fill for unavailable sentinel");
+   const uint64_t report_off = hk_query_offset(pool, first_index);
    const size_t report_bytes = (size_t)num_queries * (size_t)pool->query_stride;
-   char *report_dst = pool_map + hk_query_offset(pool, first_index);
+   char *report_dst = pool_map + report_off;
    memset(report_dst, (has_avail || set_available) ? 0x00 : 0xff, report_bytes);
+#ifdef _WIN32
+   if (pool->bo && (pool->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) &&
+       report_bytes > 0)
+      agx_bo_sync_for_device(pool->bo, report_off, report_bytes);
+#endif
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1287,6 +1304,11 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       enum agx_bo_flags flags = hk_query_pool_bo_flags(
          timestamp, can_bind_stamped,
          hk_own_timestamps(dev) || hk_stamps_published(dev));
+#ifdef _WIN32
+      if (dev->dev.primary_write_contract &&
+          (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+         flags |= AGX_BO_EXPLICIT_CPU_SYNC;
+#endif
 
       pool->bo = agx_bo_create(&dev->dev, bo_size, 0, flags, "Query pool");
       pool->bo_map = pool->bo ? agx_bo_map(pool->bo) : NULL;
@@ -1337,8 +1359,14 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    /* Applications may reserve far more queries than they use. Keep the pool's
     * logical indices independent of the finite hardware counter heap, and
     * assign a counter only when a command needs one. */
-   if (occlusion_queries)
+   if (occlusion_queries) {
       memset(oq_index, 0xff, occlusion_queries * sizeof(*oq_index));
+#ifdef _WIN32
+      if (pool->bo && (pool->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+         agx_bo_sync_for_device(pool->bo, pool->query_start,
+                                occlusion_queries * sizeof(*oq_index));
+#endif
+   }
    pool->oq_queries = occlusion_queries;
 
    if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
