@@ -2193,20 +2193,43 @@ test_pass_software_graphics_dependencies(void)
    T("local barrier and later software draw resolve without cycle",
      submit(local_queue, local));
 
+   /* A spilling render pass's pre-graphics decompression retains external
+    * fragment requirements without letting a local in-pass fragment-only
+    * barrier pull the current render into pre_gfx. */
    local = new_cmd();
    struct hk_cs *external = add(local, false);
    hk_sync_barrier(local, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
    hk_sync_begin_rendering(local, false);
+   local->state.gfx.render.color_att_count = 1;
+   local->state.gfx.render.tilebuffer.spilled[0] = true;
    render = add_slot(local, &local->current_cs.gfx, false);
    hk_sync_pass_barrier(local, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
    pre = add_slot(local, &local->current_cs.pre_gfx, true);
-   T("pre-graphics producer retains external fragment requirements",
+   T("spilling pre-graphics producer retains external fragment requirements",
      pre->sync.dep[HK_SYNC_VDM].cut == external);
    T("local requirement does not replace producer's external source",
      pre->sync.dep[HK_SYNC_VDM].cut != render);
    hk_sync_end_rendering(local, false);
    local_queue = new_queue(true);
    T("external and local requirements resolve without cycle",
+     submit(local_queue, local));
+
+   /* A non-spilling color pass does not touch color attachments in pre_gfx,
+    * so external fragment-only requirements stay on the render alone. */
+   local = new_cmd();
+   external = add(local, false);
+   hk_sync_barrier(local, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+   hk_sync_begin_rendering(local, false);
+   local->state.gfx.render.color_att_count = 1;
+   render = add_slot(local, &local->current_cs.gfx, false);
+   hk_sync_pass_barrier(local, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+   pre = add_slot(local, &local->current_cs.pre_gfx, true);
+   T("non-spilling pre-graphics skips external fragment-only requirements",
+     pre->sync.pre_gfx_no_frag_sync && !pre->sync.dep[HK_SYNC_VDM].cut &&
+     render->sync.dep[HK_SYNC_VDM].cut == external);
+   hk_sync_end_rendering(local, false);
+   local_queue = new_queue(true);
+   T("non-spilling external and local requirements resolve without cycle",
      submit(local_queue, local));
 
    struct hk_cmd_buffer *cmd = new_cmd();
@@ -2776,31 +2799,34 @@ test_depth_only_pre_graphics(void)
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
       for (unsigned separate = 0; separate < 2; separate++) {
-         for (unsigned color = 0; color < 2; color++) {
+         /* mode 0: depth-only; mode 1: non-spilling color; mode 2: spilling color. */
+         for (unsigned mode = 0; mode < 3; mode++) {
+            const bool spills = (mode == 2);
             struct hk_cmd_buffer *a = timestamp_cmd(chips[i], true);
             struct hk_cmd_buffer *b = separate ? timestamp_cmd(chips[i], true) : a;
             struct hk_cs *producer = add(a, false);
             hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
             hk_sync_begin_rendering(b, false);
-            b->state.gfx.render.color_att_count = color;
+            b->state.gfx.render.color_att_count = mode > 0 ? 1 : 0;
+            b->state.gfx.render.tilebuffer.spilled[0] = spills;
             b->state.gfx.render.depth_att.iview =
                (struct hk_image_view *)(uintptr_t)1;
             struct hk_cs *render = add_slot(b, &b->current_cs.gfx, false);
             struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
             if (!separate) {
-               T("the local fragment wait stays off depth-only pre-graphics",
-                 pre->sync.dep[HK_SYNC_VDM].cut == (color ? producer : NULL));
+               T("the local fragment wait stays off non-spilling pre-graphics",
+                 pre->sync.dep[HK_SYNC_VDM].cut == (spills ? producer : NULL));
             }
             hk_sync_end_rendering(b, false);
 
             struct hk_queue *queue = new_queue(true);
             struct hk_cmd_buffer *pair[] = {a, b};
-            T("depth-only pre-graphics submit resolves",
+            T("non-spilling pre-graphics submit resolves",
               hk_sync_resolve_submit(queue, pair, separate ? 2 : 1,
                                      false, false, 0, NULL));
-            T("fragment-only dependency does not reach depth-only CDM",
-              waits_on_nothing(pre, HK_SYNC_VDM) == !color);
+            T("fragment-only dependency only reaches spilling pre-graphics CDM",
+              waits_on_nothing(pre, HK_SYNC_VDM) == !spills);
             T("the render keeps the fragment wait and its draw-data producer",
               render->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
               render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
@@ -7957,7 +7983,46 @@ test_color_att_only_barrier_narrowing(void)
       hk_sync_end_rendering(cmd, false);
 
       T("depth-only pre_gfx skips pass_att_wait",
-        pre->sync.depth_only_pre_gfx && pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+        pre->sync.pre_gfx_no_frag_sync && pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      /* Non-spilling color pass pre_gfx also skips pass_att_wait, whereas a
+       * spilling color pass keeps pass_att_wait for attachment decompression. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.color_att_count = 1;
+      cmd->state.gfx.render.tilebuffer.spilled[0] = false;
+      struct hk_cs *r3 = add(cmd, false);
+      cmd->current_cs.gfx = r3;
+      struct hk_cs *pre_color = test_alloc(sizeof(*pre_color));
+      pre_color->type = HK_CS_CDM;
+      list_addtail(&pre_color->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, pre_color, &cmd->current_cs.pre_gfx, true);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      T("non-spilling color pass pre_gfx skips pass_att_wait",
+        pre_color->sync.pre_gfx_no_frag_sync &&
+        pre_color->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.color_att_count = 1;
+      cmd->state.gfx.render.tilebuffer.spilled[0] = true;
+      struct hk_cs *r4 = add(cmd, false);
+      cmd->current_cs.gfx = r4;
+      struct hk_cs *pre_spill = test_alloc(sizeof(*pre_spill));
+      pre_spill->type = HK_CS_CDM;
+      list_addtail(&pre_spill->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, pre_spill, &cmd->current_cs.pre_gfx, true);
+      cmd->current_cs.gfx = NULL;
+      cmd->state.gfx.render.tilebuffer.spilled[0] = false;
+      hk_sync_end_rendering(cmd, false);
+      T("spilling color pass pre_gfx keeps pass_att_wait",
+        !pre_spill->sync.pre_gfx_no_frag_sync &&
+        pre_spill->sync.dep[HK_SYNC_VDM].cut == r1);
    }
 
    /* 14. Query begun outside pass folds att_barrier_vdm; pass with one exact
@@ -11024,7 +11089,7 @@ test_false_gfx_mem_alias_split(void)
       hk_sync_stream_created(cbw, pre_depth, &cbw->current_cs.pre_gfx, true);
       cbw->current_cs.pre_gfx = pre_depth;
       T("depth-only pre_gfx initially skips optimal RT before VS/GS write",
-        pre_depth->sync.depth_only_pre_gfx &&
+        pre_depth->sync.pre_gfx_no_frag_sync &&
         pre_depth->sync.dep[HK_SYNC_VDM].cut == NULL);
       hk_sync_vertex_exec(cbw, r_depth);
       cbw->current_cs.gfx = NULL;
@@ -11668,7 +11733,7 @@ test_ta_img_sync_tight(void)
     * CB2 runs a depth-only render pass with a
     * memory-writing GS on pre_gfx. Both when pre_gfx is created after the GS
     * is bound and when pre_gfx is upgraded via hk_sync_vertex_exec(),
-    * depth_only_pre_gfx must be cleared so pre_gfx carries the VDM barrier
+    * pre_gfx_no_frag_sync must be cleared so pre_gfx carries the VDM barrier
     * on R1 at submit resolution. */
    {
       const VkBufferMemoryBarrier2 war_gs_bar = {
@@ -11688,9 +11753,9 @@ test_ta_img_sync_tight(void)
       struct hk_api_shader *gs_wr = test_api_shader(MESA_SHADER_GEOMETRY);
       gs_wr->variants[HK_GS_VARIANT_MAIN].info.writes_external_memory = true;
 
-      /* (a) pre_gfx opens first with depth_only_pre_gfx=true, then a draw
+      /* (a) pre_gfx opens first with pre_gfx_no_frag_sync=true, then a draw
        * binds a memory-writing GS and calls hk_note_pre_raster_images() ->
-       * hk_sync_vertex_exec() must clear depth_only_pre_gfx. */
+       * hk_sync_vertex_exec() must clear pre_gfx_no_frag_sync. */
       struct hk_queue *q1 = new_queue(true);
       struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17P, true);
       struct hk_cs *r1 = add(cb1, false);
@@ -11713,13 +11778,13 @@ test_ta_img_sync_tight(void)
       list_addtail(&pre->node, &cb2->control_streams);
       hk_sync_stream_created(cb2, pre, &cb2->current_cs.pre_gfx, true);
       cb2->current_cs.pre_gfx = pre;
-      T("depth-only clean GS opens pre_gfx with depth_only_pre_gfx=true",
-        pre->sync.depth_only_pre_gfx);
+      T("depth-only clean GS opens pre_gfx with pre_gfx_no_frag_sync=true",
+        pre->sync.pre_gfx_no_frag_sync);
 
       cb2->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_wr;
       hk_note_pre_raster_images(cb2, r2);
-      T("hk_sync_vertex_exec clears depth_only_pre_gfx on open pre_gfx",
-        !pre->sync.depth_only_pre_gfx && !pre->sync.pre_gfx_no_img_sync);
+      T("hk_sync_vertex_exec clears pre_gfx_no_frag_sync on open pre_gfx",
+        !pre->sync.pre_gfx_no_frag_sync && !pre->sync.pre_gfx_no_img_sync);
       hk_sync_end_rendering(cb2, false);
       cb2->current_cs.gfx = NULL;
       cb2->current_cs.pre_gfx = NULL;
@@ -11731,7 +11796,7 @@ test_ta_img_sync_tight(void)
         pre->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
 
       /* (b) memory-writing GS already bound when pre_gfx is created in
-       * hk_sync_stream_created() suppresses depth_only_pre_gfx directly. */
+       * hk_sync_stream_created() suppresses pre_gfx_no_frag_sync directly. */
       struct hk_queue *q2 = new_queue(true);
       struct hk_cmd_buffer *cb3 = timestamp_cmd(AGX_CHIP_G17P, true);
       struct hk_cs *r3 = add(cb3, false);
@@ -11754,8 +11819,8 @@ test_ta_img_sync_tight(void)
       list_addtail(&pre2->node, &cb4->control_streams);
       hk_sync_stream_created(cb4, pre2, &cb4->current_cs.pre_gfx, true);
       cb4->current_cs.pre_gfx = pre2;
-      T("depth-only memory-writing GS suppresses depth_only_pre_gfx at creation",
-        !pre2->sync.depth_only_pre_gfx);
+      T("depth-only memory-writing GS suppresses pre_gfx_no_frag_sync at creation",
+        !pre2->sync.pre_gfx_no_frag_sync);
       hk_sync_end_rendering(cb4, false);
       cb4->current_cs.gfx = NULL;
       cb4->current_cs.pre_gfx = NULL;
@@ -11767,7 +11832,7 @@ test_ta_img_sync_tight(void)
         pre2->sync.resolved.barrier[HK_SYNC_VDM] == r3->sync.resolved.index);
 
       /* (c) Prior draw in depth-only pass set r->sync.vtx_exec before pre_gfx
-       * opened: hk_sync_stream_created() also suppresses depth_only_pre_gfx. */
+       * opened: hk_sync_stream_created() also suppresses pre_gfx_no_frag_sync. */
       struct hk_cmd_buffer *cb5 = timestamp_cmd(AGX_CHIP_G17P, true);
       hk_sync_begin_rendering(cb5, false);
       cb5->state.gfx.render.color_att_count = 0;
@@ -11786,11 +11851,84 @@ test_ta_img_sync_tight(void)
       list_addtail(&pre3->node, &cb5->control_streams);
       hk_sync_stream_created(cb5, pre3, &cb5->current_cs.pre_gfx, true);
       cb5->current_cs.pre_gfx = pre3;
-      T("depth-only pre_gfx after vtx_exec suppresses depth_only_pre_gfx",
-        !pre3->sync.depth_only_pre_gfx);
+      T("depth-only pre_gfx after vtx_exec suppresses pre_gfx_no_frag_sync",
+        !pre3->sync.pre_gfx_no_frag_sync);
       hk_sync_end_rendering(cb5, false);
       cb5->current_cs.gfx = NULL;
       cb5->current_cs.pre_gfx = NULL;
+
+      /* (d) Non-spilling color pass with clean GS skips fragment-only barrier
+       * while r6 keeps it, and upgrades cleanly when a memory-writing GS binds. */
+      struct hk_queue *q3 = new_queue(true);
+      struct hk_cmd_buffer *cb6 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r6_prev = add(cb6, false);
+      hk_sync_barrier(cb6, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+      hk_sync_begin_rendering(cb6, false);
+      cb6->state.gfx.render.color_att_count = 2;
+      cb6->state.gfx.render.tilebuffer.spilled[0] = false;
+      struct hk_cs *r6 = test_alloc(sizeof(*r6));
+      r6->type = HK_CS_VDM;
+      list_addtail(&r6->node, &cb6->control_streams);
+      hk_sync_stream_created(cb6, r6, &cb6->current_cs.gfx, false);
+      cb6->current_cs.gfx = r6;
+      cb6->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_clean;
+      cb6->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_clean;
+      struct hk_cs *pre6 = test_alloc(sizeof(*pre6));
+      pre6->type = HK_CS_CDM;
+      list_addtail(&pre6->node, &r6->node);
+      hk_sync_stream_created(cb6, pre6, &cb6->current_cs.pre_gfx, true);
+      cb6->current_cs.pre_gfx = pre6;
+      T("non-spilling color pass clean GS skips fragment-only barrier on pre_gfx",
+        pre6->sync.pre_gfx_no_frag_sync &&
+        pre6->sync.dep[HK_SYNC_VDM].cut == NULL &&
+        r6->sync.dep[HK_SYNC_VDM].cut == r6_prev);
+      hk_sync_end_rendering(cb6, false);
+      cb6->current_cs.gfx = NULL;
+      cb6->current_cs.pre_gfx = NULL;
+      T("non-spilling color pass clean GS submit resolves without pre_gfx VDM wait",
+        submit(q3, cb6) &&
+        waits_on_nothing(pre6, HK_SYNC_VDM) &&
+        r6->sync.resolved.barrier[HK_SYNC_VDM] == r6_prev->sync.resolved.index &&
+        r6->sync.resolved.barrier_ta[HK_SYNC_CDM] == pre6->sync.resolved.index);
+
+      /* (e) Same non-spilling color pass upgraded by memory-writing GS via
+       * cross-CB WAR barrier MUST clear pre_gfx_no_frag_sync and wait on R1. */
+      struct hk_queue *q4 = new_queue(true);
+      struct hk_cmd_buffer *cb7 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r7_prev = add(cb7, false);
+      hk_sync_pipeline_barrier_info(cb7, &war_gs_dep, true);
+
+      struct hk_cmd_buffer *cb8 = timestamp_cmd(AGX_CHIP_G17P, true);
+      hk_sync_begin_rendering(cb8, false);
+      cb8->state.gfx.render.color_att_count = 2;
+      struct hk_cs *r8 = test_alloc(sizeof(*r8));
+      r8->type = HK_CS_VDM;
+      list_addtail(&r8->node, &cb8->control_streams);
+      hk_sync_stream_created(cb8, r8, &cb8->current_cs.gfx, false);
+      cb8->current_cs.gfx = r8;
+      cb8->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_clean;
+      cb8->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_clean;
+      struct hk_cs *pre8 = test_alloc(sizeof(*pre8));
+      pre8->type = HK_CS_CDM;
+      list_addtail(&pre8->node, &cb8->control_streams);
+      hk_sync_stream_created(cb8, pre8, &cb8->current_cs.pre_gfx, true);
+      cb8->current_cs.pre_gfx = pre8;
+      T("color pass clean GS opens pre_gfx with pre_gfx_no_frag_sync=true",
+        pre8->sync.pre_gfx_no_frag_sync);
+      cb8->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_wr;
+      hk_note_pre_raster_images(cb8, r8);
+      T("color pass hk_sync_vertex_exec clears pre_gfx_no_frag_sync",
+        !pre8->sync.pre_gfx_no_frag_sync && !pre8->sync.pre_gfx_no_img_sync);
+      hk_sync_end_rendering(cb8, false);
+      cb8->current_cs.gfx = NULL;
+      cb8->current_cs.pre_gfx = NULL;
+
+      struct hk_cmd_buffer *cbs4[2] = {cb7, cb8};
+      T("cross-CB color pass pre_gfx upgrade WAR resolves",
+        hk_sync_resolve_submit(q4, cbs4, 2, false, false, 0, NULL));
+      T("cross-CB color pass pre_gfx upgrade carries VDM barrier on R1",
+        pre8->sync.resolved.barrier[HK_SYNC_VDM] == r7_prev->sync.resolved.index);
    }
 
    /* 11. Two-barrier VDM transfer availability chain:
@@ -12752,14 +12890,13 @@ test_ta_gfx_mem_gate(void)
         !hk_sync_submit_needs_prior_prune(pq, &p_vtx, 1, zero_floor, false));
 
       /* 7. In-pass split barrier + color-attachment pre_gfx (software GS/Tess):
-       *    Inside a color-attachment render pass (in_pass == true,
-       *    depth_only_pre_gfx == false), an in-pass split SHADER_WRITE ->
-       *    pre-raster SHADER_READ memory/buffer barrier records r1 only in
-       *    st->pass_req[FRAG|IMG|VTX_MEM][VDM]. A following pre_gfx stream
-       *    (CDM) must merge st->pass_req[k][sq] for non-fragment classes so
-       *    Draw 2's software GS/Tess SSBO read waits on r1's VDM write, while
-       *    an in-pass fragment-only barrier (pass_req[HK_SYNC_GFX_FRAG])
-       *    still does NOT leak into pre_gfx. */
+       *    Inside a color-attachment render pass (in_pass == true), an in-pass
+       *    split SHADER_WRITE -> pre-raster SHADER_READ memory/buffer barrier
+       *    records r1 only in st->pass_req[FRAG|IMG|VTX_MEM][VDM]. A following
+       *    pre_gfx stream (CDM) must merge st->pass_req[k][sq] for
+       *    non-fragment classes so Draw 2's software GS/Tess SSBO read waits
+       *    on r1's VDM write, while an in-pass fragment-only barrier
+       *    (pass_req[HK_SYNC_GFX_FRAG]) still does NOT leak into pre_gfx. */
       {
          const VkMemoryBarrier2 mb_gs_ssbo = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -12812,7 +12949,7 @@ test_ta_gfx_mem_gate(void)
          cmd->current_cs.pre_gfx = NULL;
 
          T("in-pass split barrier + color-att pre_gfx waits on r1 VDM",
-           !pre->sync.depth_only_pre_gfx &&
+           pre->sync.pre_gfx_no_frag_sync &&
            pre->sync.dep[HK_SYNC_VDM].cut == r1 &&
            pre->sync.dep_ta[HK_SYNC_VDM].cut == r1 &&
            r2->sync.dep[HK_SYNC_CDM].cut == pre &&
@@ -12849,7 +12986,7 @@ test_ta_gfx_mem_gate(void)
                                 true);
          hk_sync_end_rendering(cmd_frag, false);
          T("in-pass fragment-only pass_req[GFX_FRAG] does not leak into pre_gfx",
-           !fpre->sync.depth_only_pre_gfx &&
+           fpre->sync.pre_gfx_no_frag_sync &&
            fpre->sync.dep[HK_SYNC_VDM].cut == NULL);
       }
    }
@@ -12882,13 +13019,13 @@ test_pre_gfx_unbarriered_write(void)
    list_del(&pre->node);
    list_addtail(&pre->node, &pass2->node);
    pass2->sync.dep[HK_SYNC_CDM].cut = pre;
-   pre->sync.depth_only_pre_gfx = true;
+   pre->sync.pre_gfx_no_frag_sync = true;
    pre->sync.pre_gfx_no_img_sync = true;
 
    hk_sync_pre_gfx_unbarriered_write(cmd, pre);
 
    T("unbarriered pre_gfx clears narrowing flags",
-     !pre->sync.depth_only_pre_gfx && !pre->sync.pre_gfx_no_img_sync);
+     !pre->sync.pre_gfx_no_frag_sync && !pre->sync.pre_gfx_no_img_sync);
    T("unbarriered pre_gfx closes open earlier compute stream",
      cmd->current_cs.cs == NULL);
    T("unbarriered pre_gfx waits on earlier unbarriered render and prior VDM",
@@ -12936,7 +13073,7 @@ test_pre_gfx_wait_all_clears_narrowing(void)
    struct hk_cmd_buffer *cmd = new_cmd();
    hk_sync_begin_rendering(cmd, false);
    struct hk_cs *pre = add_slot(cmd, &cmd->current_cs.pre_gfx, true);
-   pre->sync.depth_only_pre_gfx = true;
+   pre->sync.pre_gfx_no_frag_sync = true;
    pre->sync.robust_index_pre_gfx = true;
    pre->sync.pre_gfx_no_img_sync = true;
 
@@ -12947,7 +13084,7 @@ test_pre_gfx_wait_all_clears_narrowing(void)
 
    hk_sync_pre_gfx_wait_all(cmd, pre);
    T("hk_sync_pre_gfx_wait_all clears all pre_gfx narrowing flags",
-     !pre->sync.depth_only_pre_gfx &&
+     !pre->sync.pre_gfx_no_frag_sync &&
      !pre->sync.robust_index_pre_gfx &&
      !pre->sync.pre_gfx_no_img_sync);
 
@@ -13736,7 +13873,7 @@ test_robust_index_pre_gfx_sync(void)
          struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
          b->state.robust_index_recording = false;
          T("pure robust-index pre_gfx sets robust_index_pre_gfx on color pass",
-           pre->sync.robust_index_pre_gfx && !pre->sync.depth_only_pre_gfx);
+           pre->sync.robust_index_pre_gfx && pre->sync.pre_gfx_no_frag_sync);
          if (!separate) {
             T("local frag/img wait stays off pure robust-index pre_gfx",
               pre->sync.dep[HK_SYNC_VDM].cut == NULL);
@@ -13781,8 +13918,9 @@ test_robust_index_pre_gfx_sync(void)
            pre2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
            r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 2);
 
-         /* 3. Promoting robust-index pre_gfx restores fragment/image wait when
-          *    non-robust-index work later joins the same pre_gfx stream. */
+         /* 3. Promoting robust-index pre_gfx restores fragment wait on a
+          *    spilling color pass and restores image wait (while staying off
+          *    fragment-only wait) on a non-spilling color pass. */
          struct hk_cmd_buffer *p1 = timestamp_cmd(chips[i], true);
          struct hk_cmd_buffer *p2 = separate ? timestamp_cmd(chips[i], true) : p1;
          struct hk_cs *prod_p = add(p1, false);
@@ -13790,25 +13928,59 @@ test_robust_index_pre_gfx_sync(void)
 
          hk_sync_begin_rendering(p2, false);
          p2->state.gfx.render.color_att_count = 2;
+         p2->state.gfx.render.tilebuffer.spilled[0] = true;
          add_slot(p2, &p2->current_cs.gfx, false);
          p2->state.robust_index_recording = true;
          struct hk_cs *pre_p = add_slot(p2, &p2->current_cs.pre_gfx, true);
          p2->state.robust_index_recording = false;
+         T("spilling color pass keeps pre_gfx_no_frag_sync=false under robust_index",
+           pre_p->sync.robust_index_pre_gfx && !pre_p->sync.pre_gfx_no_frag_sync);
          hk_sync_promote_robust_index_pre_gfx(p2, pre_p);
          T("promotion clears robust_index_pre_gfx",
-           !pre_p->sync.robust_index_pre_gfx);
+           !pre_p->sync.robust_index_pre_gfx && !pre_p->sync.pre_gfx_no_img_sync);
          if (!separate) {
-            T("promotion restores local fragment wait on pre_gfx",
+            T("promotion restores local fragment wait on spilling pre_gfx",
               pre_p->sync.dep[HK_SYNC_VDM].cut == prod_p);
          }
          hk_sync_end_rendering(p2, false);
          struct hk_queue *qp = new_queue(true);
          struct hk_cmd_buffer *pair_p[] = {p1, p2};
-         T("promoted pre_gfx submit resolves",
+         T("promoted spilling pre_gfx submit resolves",
            hk_sync_resolve_submit(qp, pair_p, separate ? 2 : 1,
                                   false, false, 0, NULL));
-         T("promoted pre_gfx waits on prior fragment producer",
+         T("promoted spilling pre_gfx waits on prior fragment producer",
            pre_p->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+         /* 3b. Non-spilling color pass promotion restores HK_SYNC_GFX_IMG
+          *     (including across CBs) without stalling on HK_SYNC_GFX_FRAG. */
+         struct hk_cmd_buffer *pi1 = timestamp_cmd(chips[i], true);
+         struct hk_cmd_buffer *pi2 = separate ? timestamp_cmd(chips[i], true) : pi1;
+         struct hk_cs *prod_pi = add(pi1, false);
+         hk_sync_barrier(pi1, HK_SYNC_GFX, HK_SYNC_GFX_IMG);
+
+         hk_sync_begin_rendering(pi2, false);
+         pi2->state.gfx.render.color_att_count = 2;
+         add_slot(pi2, &pi2->current_cs.gfx, false);
+         pi2->state.robust_index_recording = true;
+         struct hk_cs *pre_pi = add_slot(pi2, &pi2->current_cs.pre_gfx, true);
+         pi2->state.robust_index_recording = false;
+         hk_sync_promote_robust_index_pre_gfx(pi2, pre_pi);
+         T("non-spilling promotion clears robust_index_pre_gfx and pre_gfx_no_img_sync",
+           !pre_pi->sync.robust_index_pre_gfx &&
+           !pre_pi->sync.pre_gfx_no_img_sync &&
+           pre_pi->sync.pre_gfx_no_frag_sync);
+         if (!separate) {
+            T("non-spilling promotion restores local image wait on pre_gfx",
+              pre_pi->sync.dep[HK_SYNC_VDM].cut == prod_pi);
+         }
+         hk_sync_end_rendering(pi2, false);
+         struct hk_queue *qpi = new_queue(true);
+         struct hk_cmd_buffer *pair_pi[] = {pi1, pi2};
+         T("promoted non-spilling pre_gfx submit resolves",
+           hk_sync_resolve_submit(qpi, pair_pi, separate ? 2 : 1,
+                                  false, false, 0, NULL));
+         T("promoted non-spilling pre_gfx waits on prior image producer",
+           pre_pi->sync.resolved.barrier[HK_SYNC_VDM] == 1);
       }
    }
 }

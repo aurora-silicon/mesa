@@ -909,9 +909,13 @@ struct hk_sync_stream {
     * what earlier dependencies ask of later transfer work. */
    bool brl_transition;
    uint16_t brl_carry;
-   /* Pre-rasterization helpers in a depth-only render do not access
-    * spilled color attachments on behalf of the fragment stages. */
-   bool depth_only_pre_gfx;
+   /* Pre-graphics CDM stream created inside a non-spilling render pass while
+    * no pre-rasterization stage writes external memory: pre_gfx does not
+    * decompress spilled color attachments or require fragment-only WAR
+    * ordering, so HK_SYNC_GFX_FRAG and deferred color-attachment barriers stay
+    * on the render stream unless upgraded by hk_sync_vertex_exec() /
+    * hk_sync_pre_gfx_wait_all() / hk_sync_pre_gfx_unbarriered_write(). */
+   bool pre_gfx_no_frag_sync;
    /* Pure robust-index repair pre-graphics stream: reads only draw-indirect
     * and index buffers and writes only driver-owned VDM / scratch / heap
     * memory, never attachments or images. Fragment-only (HK_SYNC_GFX_FRAG)
@@ -1011,7 +1015,7 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
       return stream->brl_carry;
 
    uint16_t carry = hk_sync_full_kinds(kind);
-   if (stream->depth_only_pre_gfx)
+   if (stream->pre_gfx_no_frag_sync)
       carry &= ~HK_SYNC_GFX_FRAG;
    if (stream->robust_index_pre_gfx || stream->indirect_vdm_pre_gfx)
       carry &= ~(HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);

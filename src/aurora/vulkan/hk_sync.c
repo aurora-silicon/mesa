@@ -4828,7 +4828,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
       pre && hk_sync_before(pre, cs) &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.pre_gfx_no_frag_sync ||
        pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre)
@@ -4863,7 +4863,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       dep_max(&pdep[HK_SYNC_CDM], &pcdm);
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
-      pre->sync.depth_only_pre_gfx = false;
+      pre->sync.pre_gfx_no_frag_sync = false;
       pre->sync.indirect_vdm_pre_gfx = false;
       hk_sync_stream_wait(pre, pdep);
    }
@@ -5038,7 +5038,7 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
 {
    if (!pre_gfx)
       return;
-   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_frag_sync = false;
    pre_gfx->sync.robust_index_pre_gfx = false;
    pre_gfx->sync.indirect_vdm_pre_gfx = false;
    pre_gfx->sync.pre_gfx_no_img_sync = false;
@@ -5063,7 +5063,7 @@ hk_sync_pre_gfx_unbarriered_write(struct hk_cmd_buffer *cmd,
 {
    if (!pre_gfx)
       return;
-   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_frag_sync = false;
    pre_gfx->sync.robust_index_pre_gfx = false;
    pre_gfx->sync.indirect_vdm_pre_gfx = false;
    pre_gfx->sync.pre_gfx_no_img_sync = false;
@@ -5298,8 +5298,9 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
       return;
    cs->sync.robust_index_pre_gfx = false;
    cs->sync.indirect_vdm_pre_gfx = false;
+   cs->sync.pre_gfx_no_img_sync = false;
    uint16_t mask = HK_SYNC_GFX_IMG;
-   if (!cs->sync.depth_only_pre_gfx)
+   if (!cs->sync.pre_gfx_no_frag_sync)
       mask |= HK_SYNC_GFX_FRAG;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, mask, dep);
@@ -5454,12 +5455,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const bool pre_gfx_writes_mem =
             writes_mem || cmd->state.gfx.xfb_enabled ||
             (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec);
-         cs->sync.depth_only_pre_gfx =
+         const bool tilebuffer_spills =
+            agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
+         cs->sync.pre_gfx_no_frag_sync =
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
-            !cmd->state.gfx.render.color_att_count &&
-            (cmd->state.gfx.render.depth_att.iview ||
-             cmd->state.gfx.render.stencil_att.iview) &&
-            !pre_gfx_writes_mem;
+            !tilebuffer_spills && !pre_gfx_writes_mem;
          cs->sync.robust_index_pre_gfx =
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
@@ -5468,14 +5468,16 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              cmd->state.vdm_truncate_recording ||
              cmd->state.dgc_patch_recording) &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
-            !agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
-         /* A depth-only pass, a pure robust-index repair stream, or a pure GPU
-          * indirect-VDM build stream has no color attachment work in pre_gfx.
-          * Keep fragment-only dependencies on the render itself so draw
-          * preparation can run while the preceding fragment work finishes and
-          * fuse with an adjacent preceding compute stream. */
+            !tilebuffer_spills;
+         /* A non-spilling render pass without external-memory-writing
+          * pre-raster stages (or a pure robust-index / GPU indirect-VDM build
+          * stream) has no color attachment decompression work in pre_gfx. Keep
+          * fragment-only dependencies on the render itself so pre-graphics
+          * helpers (SW GS/tess/task/mesh, hoisted VS preambles, draw prep) can
+          * overlap preceding fragment work and fuse with an adjacent preceding
+          * compute stream. */
          uint16_t classes = stream_carry(cs);
-         if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
+         if (!tilebuffer_spills &&
              !non_vs_needs_img && !cmd->state.gfx.xfb_enabled) {
             cs->sync.pre_gfx_no_img_sync = true;
             classes &= ~HK_SYNC_GFX_IMG;
@@ -7196,7 +7198,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
     * pure: submission must not defer it behind later CDM work, which may
     * wait for what the other work writes (a WAIT copy polls availability). */
    into->sync.heap_reset_only &= from->sync.heap_reset_only;
-   into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
+   into->sync.pre_gfx_no_frag_sync &= from->sync.pre_gfx_no_frag_sync;
    into->sync.robust_index_pre_gfx &= from->sync.robust_index_pre_gfx;
    into->sync.indirect_vdm_pre_gfx &= from->sync.indirect_vdm_pre_gfx;
    into->robust_index_only &= from->robust_index_only;

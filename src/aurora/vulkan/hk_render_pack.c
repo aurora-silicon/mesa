@@ -3695,7 +3695,7 @@ hk_render_pack_pre_cs_coalesce(
             rpack_merge_precomp_anatomy(&merged, s);
 
             merged.sync.kind |= s->sync.kind;
-            merged.sync.depth_only_pre_gfx &= s->sync.depth_only_pre_gfx;
+            merged.sync.pre_gfx_no_frag_sync &= s->sync.pre_gfx_no_frag_sync;
             merged.sync.robust_index_pre_gfx &= s->sync.robust_index_pre_gfx;
             merged.sync.indirect_vdm_pre_gfx &= s->sync.indirect_vdm_pre_gfx;
             merged.sync.pre_gfx_no_img_sync &= s->sync.pre_gfx_no_img_sync;
