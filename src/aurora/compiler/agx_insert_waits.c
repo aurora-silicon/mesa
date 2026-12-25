@@ -11,6 +11,14 @@
 #define AGX_MAX_PENDING (8)
 
 /*
+ * Rough issue-to-result latencies, in instructions, used only to weigh one slot
+ * against another. A wrong guess costs performance, never correctness.
+ */
+#define AGX_LATENCY_TEXTURE (128)
+#define AGX_LATENCY_MEMORY  (96)
+#define AGX_LATENCY_LOCAL   (16)
+
+/*
  * Returns whether an instruction is asynchronous and needs a scoreboard slot
  */
 static bool
@@ -35,7 +43,55 @@ struct slot {
     * memory_barrier/block exit is reached).
     */
    bool drain_on_tg_barrier;
+
+   /* Position of the earliest instruction that must wait for this slot, and the
+    * estimated position by which all of its messages have completed. Only
+    * meaningful while messages are pending.
+    */
+   unsigned first_use, ready;
 };
+
+static unsigned
+estimate_latency(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return AGX_LATENCY_TEXTURE;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_ATOMIC:
+      return AGX_LATENCY_MEMORY;
+   default:
+      return AGX_LATENCY_LOCAL;
+   }
+}
+
+/*
+ * Estimate the extra stall from issuing a message at pos on this slot rather
+ * than on a slot of its own.
+ *
+ * A wait retires the whole slot, so the first use of either the message or the
+ * slot's older messages stalls for all of them. That is free when whatever is
+ * used first is also the last to complete, and expensive when a new message
+ * joins a slot that is about to be waited for.
+ */
+static unsigned
+slot_join_cost(const struct slot *slot, unsigned pos, unsigned first_use,
+               unsigned ready)
+{
+   if (slot->nr_pending == 0)
+      return 0;
+
+   /* A full slot must drain before it can take another message */
+   if (slot->nr_pending >= AGX_MAX_PENDING)
+      return slot->ready > pos ? slot->ready - pos : 0;
+
+   unsigned wait = MIN2(first_use, slot->first_use);
+   unsigned needed = first_use <= slot->first_use ? ready : slot->ready;
+
+   return MAX3(ready, slot->ready, wait) - MAX2(needed, wait);
+}
 
 /*
  * Insert waits within a block to stall after every async instruction. Useful
@@ -52,17 +108,10 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
    }
 }
 
-/*
- * Insert waits within a block, assuming scoreboard slots have already been
- * assigned. This waits for everything at the end of the block, rather than
- * doing something more intelligent/global. This should be optimized.
- *
- * XXX: Do any instructions read their sources asynchronously?
- */
 /* Precompute the first-use (or next-draining-barrier) instruction index for
- * every instruction in the block in a single O(N) backward pass so smart-wait
- * slot assignment and its 16-instruction lookahead run in linear time even on
- * long blocks with many independent async loads.
+ * every instruction in the block in a single O(N) backward pass so slot
+ * assignment runs in linear time even on long blocks with many independent
+ * async loads.
  */
 static unsigned *
 compute_first_use_positions(agx_block *block, unsigned *stack_buf,
@@ -147,21 +196,21 @@ compute_first_use_positions(agx_block *block, unsigned *stack_buf,
    return first_use;
 }
 
+/*
+ * Assign scoreboard slots and insert waits within a block. This waits for
+ * everything at the end of the block, rather than doing something more
+ * intelligent/global. This should be optimized.
+ *
+ * XXX: Do any instructions read their sources asynchronously?
+ */
 static void
 agx_insert_waits_local(agx_context *ctx, agx_block *block)
 {
    struct slot slots[2] = {0};
-   unsigned slot_min_use[2] = {UINT_MAX, UINT_MAX};
-   const bool smart_waits =
-      ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-      agx_chip_is_agx2(ctx->key->dev.chip);
    unsigned block_len = 0;
    unsigned stack_first_use[512];
-   unsigned *first_use =
-      smart_waits
-         ? compute_first_use_positions(block, stack_first_use,
-                                       ARRAY_SIZE(stack_first_use), &block_len)
-         : NULL;
+   unsigned *first_use = compute_first_use_positions(
+      block, stack_first_use, ARRAY_SIZE(stack_first_use), &block_len);
    unsigned pos = 0;
 
    agx_foreach_instr_in_block_safe(block, I) {
@@ -210,69 +259,25 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          }
       }
 
-      unsigned my_use = UINT_MAX;
-      /* Try to assign a slot */
+      /* Assign the slot expected to stall the least. On a tie, share a busy slot
+       * so that one wait covers more messages and the other slot stays free.
+       */
+      unsigned my_use = block_len, my_ready = 0;
       if (instr_is_async(I)) {
-         if (!smart_waits) {
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-               if (slots[slot].nr_pending == 0) {
-                  I->scoreboard = slot;
-                  break;
-               }
-            }
-         } else {
-            my_use = (first_use && pos < block_len) ? first_use[pos] : block_len;
-            unsigned p0 = (wait_mask & 1u) ? 0u : slots[0].nr_pending;
-            unsigned p1 = (wait_mask & 2u) ? 0u : slots[1].nr_pending;
-            unsigned u0 = p0 ? slot_min_use[0] : UINT_MAX;
-            unsigned u1 = p1 ? slot_min_use[1] : UINT_MAX;
+         if (first_use)
+            my_use = first_use[pos];
+         my_ready = pos + estimate_latency(I);
 
-            if (p0 == 0 && p1 == 0) {
-               I->scoreboard = 0;
-            } else if (p0 == 0 || p1 == 0) {
-               unsigned free_s = (p0 == 0) ? 0u : 1u;
-               unsigned busy_s = 1u - free_s;
-               unsigned bp = busy_s ? p1 : p0;
-               unsigned bu = busy_s ? u1 : u0;
-               unsigned diff = (my_use > bu) ? (my_use - bu) : (bu - my_use);
-               bool upcoming_far = false;
-               unsigned look = 0;
-               for (agx_instr *K = list_entry(I->link.next, agx_instr, link);
-                    &K->link != &block->instructions && look < 16;
-                    K = list_entry(K->link.next, agx_instr, link), ++look) {
-                  if (instr_is_async(K)) {
-                     unsigned kpos = pos + 1 + look;
-                     unsigned ku = (first_use && kpos < block_len)
-                                      ? first_use[kpos]
-                                      : block_len;
-                     unsigned kdiff = (ku > bu) ? (ku - bu) : (bu - ku);
-                     if (kdiff > 64) {
-                        upcoming_far = true;
-                        break;
-                     }
-                  }
-               }
-               if (bp < AGX_MAX_PENDING && diff <= 48 && upcoming_far)
-                  I->scoreboard = busy_s;
-               else
-                  I->scoreboard = free_s;
-            } else {
-               if (p0 >= AGX_MAX_PENDING && p1 < AGX_MAX_PENDING) {
-                  I->scoreboard = 1;
-               } else if (p1 >= AGX_MAX_PENDING && p0 < AGX_MAX_PENDING) {
-                  I->scoreboard = 0;
-               } else {
-                  unsigned d0 = (my_use > u0) ? (my_use - u0) : (u0 - my_use);
-                  unsigned d1 = (my_use > u1) ? (my_use - u1) : (u1 - my_use);
-                  if (d0 < d1)
-                     I->scoreboard = 0;
-                  else if (d1 < d0)
-                     I->scoreboard = 1;
-                  else
-                     I->scoreboard = (p0 <= p1) ? 0 : 1;
-               }
-            }
-         }
+         /* This instruction's own hazards drain these slots before it issues */
+         u_foreach_bit(slot, wait_mask)
+            slots[slot].nr_pending = 0;
+
+         unsigned cost0 = slot_join_cost(&slots[0], pos, my_use, my_ready);
+         unsigned cost1 = slot_join_cost(&slots[1], pos, my_use, my_ready);
+
+         I->scoreboard = cost0 != cost1
+                            ? cost1 < cost0
+                            : slots[1].nr_pending > slots[0].nr_pending;
       }
 
       /* Check for slot overflow */
@@ -289,7 +294,6 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
          slots[slot].drain_on_tg_barrier = false;
-         slot_min_use[slot] = UINT_MAX;
       }
 
       /* Record access */
@@ -306,9 +310,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          if (I->op != AGX_OPCODE_DEVICE_LOAD || !I->memory_can_reorder)
             slots[I->scoreboard].drain_on_tg_barrier = true;
 
-         slots[I->scoreboard].nr_pending++;
-         if (smart_waits && my_use < slot_min_use[I->scoreboard])
-            slot_min_use[I->scoreboard] = my_use;
+         struct slot *slot = &slots[I->scoreboard];
+         bool empty = slot->nr_pending++ == 0;
+         slot->first_use = empty ? my_use : MIN2(slot->first_use, my_use);
+         slot->ready = empty ? my_ready : MAX2(slot->ready, my_ready);
       }
 
       pos++;

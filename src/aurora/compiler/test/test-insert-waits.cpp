@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <algorithm>
 #include <chrono>
+#include <random>
+#include <vector>
 #include <gtest/gtest.h>
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -166,7 +169,10 @@ TEST_F(InsertWaits, SmartWaitsAvoidsMidBurstOverflowOnG14X)
    EXPECT_TRUE(agx_shader_equal(g13g, g14x));
    EXPECT_TRUE(agx_shader_equal(g13x, g14x));
    EXPECT_TRUE(agx_shader_equal(g14g, g14x));
-   EXPECT_GE(count_waits_before_first_alu(agx_start_block(frag)), 2u);
+
+   /* Slot choice does not depend on the stage */
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(frag)), 1u);
+   EXPECT_TRUE(agx_shader_equal(frag, g14x));
    EXPECT_TRUE(agx_shader_equal(frag, g13g_frag));
 }
 
@@ -213,6 +219,341 @@ TEST_F(InsertWaits, SmartWaitsLinearOnLongIndependentLoadBlock)
       }
    }
    EXPECT_GT(total_waits, 0u);
+}
+
+/*
+ * Independent model of the scoreboard: tracks every message on its own, rather
+ * than per slot like the pass, and reports whether each instruction is safe.
+ */
+struct Message {
+   unsigned slot, first, count;
+   bool tg_barrier;
+};
+
+static bool
+is_async(const agx_instr *I)
+{
+   return agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD;
+}
+
+static bool
+overlaps(const std::vector<Message> &pending, agx_index idx)
+{
+   if (idx.type != AGX_INDEX_REGISTER)
+      return false;
+
+   for (const Message &m : pending) {
+      if (idx.value < m.first + m.count &&
+          m.first < idx.value + agx_index_size_16(idx))
+         return true;
+   }
+   return false;
+}
+
+static bool
+waits_are_sufficient(agx_context *ctx, const agx_instr *ignored_wait = NULL)
+{
+   agx_foreach_block(ctx, block) {
+      /* Predecessors must leave nothing in flight, so each block starts empty */
+      std::vector<Message> pending;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_WAIT) {
+            if (I != ignored_wait) {
+               pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                            [&](const Message &m) {
+                                               return m.slot == I->scoreboard;
+                                            }),
+                             pending.end());
+            }
+            continue;
+         }
+
+         agx_foreach_src(I, s) {
+            if (overlaps(pending, I->src[s]))
+               return false;
+         }
+         agx_foreach_dest(I, d) {
+            if (overlaps(pending, I->dest[d]))
+               return false;
+         }
+
+         for (const Message &m : pending) {
+            if (I->op == AGX_OPCODE_MEMORY_BARRIER ||
+                (I->op == AGX_OPCODE_THREADGROUP_BARRIER && m.tg_barrier))
+               return false;
+         }
+
+         if (is_async(I)) {
+            Message m = {};
+            m.slot = I->scoreboard;
+            m.tg_barrier =
+               I->op != AGX_OPCODE_DEVICE_LOAD || !I->memory_can_reorder;
+            if (I->nr_dests && !agx_is_null(I->dest[0])) {
+               m.first = I->dest[0].value;
+               m.count = agx_index_size_16(I->dest[0]);
+            }
+            pending.push_back(m);
+
+            unsigned nr_on_slot = 0;
+            for (const Message &o : pending)
+               nr_on_slot += o.slot == m.slot;
+            if (nr_on_slot > 8)
+               return false;
+         }
+      }
+
+      bool exits = !block->successors[0] && !block->successors[1];
+      if (!pending.empty() && (!exits || ctx->is_preamble))
+         return false;
+   }
+   return true;
+}
+
+static unsigned
+count_waits(agx_context *ctx)
+{
+   unsigned waits = 0;
+   agx_foreach_instr_global(ctx, I)
+      waits += I->op == AGX_OPCODE_WAIT;
+   return waits;
+}
+
+/* Every hazard is covered, and dropping any one wait exposes one. The second
+ * half also shows that the model can see each kind of missing wait.
+ */
+static void
+check_waits(agx_context *ctx)
+{
+   ASSERT_TRUE(waits_are_sufficient(ctx));
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_WAIT) {
+         ASSERT_FALSE(waits_are_sufficient(ctx, I)) << "redundant wait";
+      }
+   }
+}
+
+static agx_instr *
+emit_reg_sample(agx_builder *b, unsigned reg_16)
+{
+   agx_index dst = agx_register(reg_16, AGX_SIZE_32);
+   return agx_texture_sample_to(b, dst, agx_register(200, AGX_SIZE_32),
+                                agx_immediate(0), agx_immediate(0),
+                                agx_immediate(0), agx_immediate(0), agx_null(),
+                                AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1, false,
+                                false, false, AGX_GATHER_NONE, false);
+}
+
+static agx_instr *
+emit_alu(agx_builder *b, unsigned dst, unsigned src)
+{
+   return agx_iadd_to(b, agx_register(dst, AGX_SIZE_32),
+                      agx_register(src, AGX_SIZE_32), agx_immediate(1), 0);
+}
+
+static void
+emit_filler(agx_builder *b, unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i)
+      emit_alu(b, 180, 180);
+}
+
+/* A new sample must not join the slot that is about to be waited for */
+TEST_F(InsertWaits, NewSampleAvoidsSlotAboutToBeWaitedFor)
+{
+   const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
+                                       MESA_SHADER_COMPUTE};
+   for (mesa_shader_stage stage : stages) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = stage;
+
+      agx_instr *soon = emit_reg_sample(b, 0);
+      emit_filler(b, 20);
+      agx_instr *late = emit_reg_sample(b, 2);
+      emit_filler(b, 20);
+      agx_instr *next = emit_reg_sample(b, 4);
+      agx_instr *use_soon = emit_alu(b, 100, 0);
+      emit_filler(b, 150);
+      agx_instr *use_late = emit_alu(b, 102, 2);
+      agx_instr *use_next = emit_alu(b, 104, 4);
+
+      agx_insert_waits(b->shader);
+      check_waits(b->shader);
+
+      agx_block *blk = agx_start_block(b->shader);
+      EXPECT_NE(soon->scoreboard, late->scoreboard);
+      EXPECT_EQ(next->scoreboard, late->scoreboard);
+      EXPECT_EQ(count_waits_before(blk, use_soon), 1u);
+      EXPECT_EQ(count_waits_before(blk, use_late), 2u);
+      EXPECT_EQ(count_waits_before(blk, use_next), 2u);
+   }
+}
+
+/* Results first needed together share one slot, and so one wait */
+TEST_F(InsertWaits, ResultsUsedTogetherShareOneWait)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_instr *first = emit_reg_sample(b, 0);
+   agx_instr *second = emit_reg_sample(b, 2);
+   agx_iadd_to(b, agx_register(100, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+               agx_register(2, AGX_SIZE_32), 0);
+
+   agx_insert_waits(b->shader);
+   check_waits(b->shader);
+
+   EXPECT_EQ(first->scoreboard, second->scoreboard);
+   EXPECT_EQ(count_waits(b->shader), 1u);
+}
+
+TEST_F(InsertWaits, OverwritingPendingResultWaits)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   emit_reg_sample(b, 0);
+   agx_instr *alu = emit_alu(b, 0, 100);
+   emit_reg_sample(b, 2);
+   agx_instr *sample = emit_reg_sample(b, 2);
+
+   agx_insert_waits(b->shader);
+   check_waits(b->shader);
+
+   agx_block *blk = agx_start_block(b->shader);
+   EXPECT_EQ(count_waits_before(blk, alu), 1u);
+   EXPECT_EQ(count_waits_before(blk, sample), 2u);
+}
+
+TEST_F(InsertWaits, NinthMessageDrainsAFullSlot)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   for (unsigned i = 0; i < 17; ++i)
+      emit_reg_sample(b, 2 * i);
+   for (unsigned i = 0; i < 17; ++i)
+      emit_alu(b, 100, 2 * i);
+
+   agx_insert_waits(b->shader);
+   check_waits(b->shader);
+}
+
+/* An if/else inside a loop, with results produced in one block and consumed or
+ * overwritten in another, including around the backedge.
+ */
+TEST_F(InsertWaits, ResultsDoNotEscapeBranchesOrLoops)
+{
+   for (bool preamble : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      ctx->is_preamble = preamble;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *header = agx_test_block(ctx);
+      agx_block *then_block = agx_test_block(ctx);
+      agx_block *else_block = agx_test_block(ctx);
+      agx_block *latch = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, then_block);
+      agx_block_add_successor(header, else_block);
+      agx_block_add_successor(then_block, latch);
+      agx_block_add_successor(else_block, latch);
+      agx_block_add_successor(latch, header);
+      agx_block_add_successor(latch, exit);
+
+      emit_reg_sample(b, 0);
+      emit_reg_load(b, 2);
+
+      b->cursor = agx_after_block(header);
+      emit_alu(b, 100, 0);
+      emit_reg_sample(b, 4);
+
+      b->cursor = agx_after_block(then_block);
+      emit_reg_load(b, 6);
+      emit_alu(b, 4, 100);
+
+      b->cursor = agx_after_block(else_block);
+      emit_alu(b, 102, 4);
+      emit_reg_sample(b, 6);
+      emit_reg_load(b, 2);
+
+      b->cursor = agx_after_block(latch);
+      emit_alu(b, 104, 6);
+      emit_reg_sample(b, 0);
+
+      b->cursor = agx_after_block(exit);
+      emit_alu(b, 106, 0);
+      emit_reg_load(b, 8);
+
+      agx_insert_waits(ctx);
+      check_waits(ctx);
+
+      agx_foreach_block(ctx, block) {
+         bool drains = block != exit || preamble;
+         EXPECT_EQ(agx_last_instr(block)->op == AGX_OPCODE_WAIT, drains);
+      }
+   }
+}
+
+TEST_F(InsertWaits, RandomProgramsHaveExactlyTheWaitsTheyNeed)
+{
+   std::mt19937 rng(0x5b);
+   auto pick = [&](unsigned n) { return (unsigned)(rng() % n); };
+
+   for (unsigned iter = 0; iter < 400; ++iter) {
+      void *iter_ctx = ralloc_context(mem_ctx);
+      agx_builder *b = agx_test_builder(iter_ctx);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      ctx->is_preamble = pick(8) == 0;
+
+      agx_block *blocks[4] = {agx_start_block(ctx), agx_test_block(ctx),
+                              agx_test_block(ctx), agx_test_block(ctx)};
+      agx_block_add_successor(blocks[0], blocks[1]);
+      agx_block_add_successor(blocks[1], blocks[2]);
+      agx_block_add_successor(blocks[2], blocks[1]);
+      agx_block_add_successor(blocks[2], blocks[3]);
+
+      /* Few registers make hazards common, many make overflow common */
+      unsigned regs = iter & 1 ? 6 : 48;
+      for (agx_block *block : blocks) {
+         b->cursor = agx_after_block(block);
+         for (unsigned n = pick(80); n; --n) {
+            unsigned dst = 2 * pick(regs), src = 2 * pick(regs);
+            switch (pick(10)) {
+            case 0:
+            case 1:
+            case 2:
+               emit_reg_sample(b, dst);
+               break;
+            case 3:
+            case 4:
+               emit_reg_load(b, dst)->memory_can_reorder = pick(2);
+               break;
+            case 5:
+               if (pick(8) == 0)
+                  agx_threadgroup_barrier(b);
+               else if (pick(8) == 0)
+                  agx_memory_barrier(b);
+               break;
+            default:
+               emit_alu(b, dst, src);
+               break;
+            }
+         }
+      }
+
+      agx_insert_waits(ctx);
+      check_waits(ctx);
+      if (HasFatalFailure())
+         FAIL() << "iteration " << iter;
+      ralloc_free(iter_ctx);
+   }
 }
 
 enum class SampleCase { Independent, Dependent, Full, Boundary };
