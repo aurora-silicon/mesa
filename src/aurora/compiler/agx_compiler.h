@@ -1993,6 +1993,9 @@ bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
 bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
+bool agx2_occupancy_remat_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand,
+                                 unsigned target);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
 bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,

@@ -5832,9 +5832,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
     * excessive).
     */
    const bool allow_remat_only_repeat =
-      remat_only && ctx->key &&
-      agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      ctx->occupancy_remat_cap != 0;
+      remat_only && ctx->key && ctx->occupancy_remat_cap != 0;
    BITSET_WORD *remat_pinned =
       allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *remat_src_covers =
