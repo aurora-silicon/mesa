@@ -816,8 +816,8 @@ build_sampled_array_layer_shader(ArrayLayerKind kind)
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
 
-   nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 0xf,
-                     .align_mul = 16);
+   nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                     .write_mask = 0xf);
    return b.shader;
 }
 
@@ -949,8 +949,8 @@ TEST(TextureLayerLowering, BoundedHwTxfAndImageLoadElideU16Saturation)
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 0xf,
-                        .align_mul = 16);
+      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
 
       EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
          b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, false, 0, false));
@@ -988,8 +988,8 @@ TEST(TextureLayerLowering, BoundedHwTxfAndImageLoadElideU16Saturation)
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sample);
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 0xf,
-                        .align_mul = 16);
+      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
 
       EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
          b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, false, 0, false));
@@ -1018,7 +1018,7 @@ TEST(TextureLayerLowering, BoundedHwTxfAndImageLoadElideU16Saturation)
          &b, 4, 32, handle, coord, zero, nir_imm_intN_t(&b, 0, 16),
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
          .format = PIPE_FORMAT_R32_FLOAT, .dest_type = nir_type_float32);
-      nir_store_scratch(&b, load, zero, .write_mask = 0xf, .align_mul = 16);
+      nir_store_scratch(&b, load, zero, .align_mul = 16, .write_mask = 0xf);
 
       EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
          b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false));
