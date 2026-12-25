@@ -386,6 +386,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    }
    if (info.feat_compat & DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES)
       f |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   if (info.feat_compat & DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH)
+      f |= DRM_ASAHI_FEATURE_G18_CONSTANT_SCRATCH;
    if (info.feat_compat & DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
    p->features = f;

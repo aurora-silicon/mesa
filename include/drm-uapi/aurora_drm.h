@@ -256,6 +256,11 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
+	/*
+	 * constant_scratch_bytes in struct drm_aurora_g18_compute_resources may
+	 * be nonzero. Without this bit such packets are refused with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH		= 1ULL << 31,
 };
 
 enum drm_aurora_sched_tier {

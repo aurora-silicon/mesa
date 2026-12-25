@@ -758,6 +758,51 @@ agx3_g17p_graphics_program_template_relocate(
    return true;
 }
 
+/* Give a composed compute program its constant program. As in the M5 compute
+ * loader (g17g_graphics_program_generate()), the state records and the
+ * profile helper move in front of the whole body, so that they come before
+ * the stores that publish the constant program's inputs, and the constant
+ * program replaces the final END. */
+static bool
+g18g_append_constant_program(enum agx_chip chip,
+                             const struct agx3_g17p_graphics_program_desc *desc,
+                             const struct agx_ioto_state_tail_output *tail,
+                             const uint8_t *body, size_t body_size,
+                             struct agx3_g17p_graphics_program *staged,
+                             size_t *written)
+{
+   static const uint8_t absent[AGX_IOTO_PROGRAM_TERMINATE_SIZE] = {0x0e};
+   const size_t state_size = AGX_IOTO_STATE_TAIL_TYPE0_SIZE;
+   const size_t helper_size = AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
+   const size_t prefix_size = state_size + helper_size;
+   const size_t suffix_offset = prefix_size + body_size;
+   if (*written != suffix_offset + sizeof(absent) ||
+       memcmp(staged->bytes + suffix_offset, absent, sizeof(absent)))
+      return false;
+
+   /* The composer puts the prefix where the body's trailing copies start */
+   size_t copies;
+   if (!agx_ioto_program_copy_suffix_offset(chip, body, body_size, &copies) ||
+       copies > body_size ||
+       memcmp(staged->bytes + copies, tail->bytes, state_size))
+      return false;
+   uint8_t helper[AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE];
+   memcpy(helper, staged->bytes + copies + state_size, helper_size);
+   memcpy(staged->bytes, tail->bytes, state_size);
+   memcpy(staged->bytes + state_size, helper, helper_size);
+   memcpy(staged->bytes + prefix_size, body, body_size);
+
+   struct agx_ioto_preshader_output suffix;
+   if (!agx_ioto_constant_program_emit(chip, &desc->constant_program,
+                                       desc->program_va + suffix_offset,
+                                       &suffix) ||
+       suffix.length > sizeof(staged->bytes) - suffix_offset)
+      return false;
+   memcpy(staged->bytes + suffix_offset, suffix.bytes, suffix.length);
+   *written = suffix_offset + suffix.length;
+   return true;
+}
+
 /* G18G only: the G18G layer's G17G-form program builder, kept apart from
  * agx3c's agx3c_graphics_program.c, which serves the other GPUs on the
  * G17G-family encoding. Its range bound is agx3_g17g_graphics_program_bound()
@@ -778,6 +823,10 @@ g18g_graphics_program_generate(
    size_t bound;
    if (chip != AGX_CHIP_G17G || !desc || !program ||
        !desc->shader_binary_size ||
+       /* A constant program: compute only, not as a relocatable template */
+       ((desc->constant_program.code_size || desc->cprog_inputs) &&
+        (stage != AGX_IOTO_G17G_PROGRAM_COMPUTE || template ||
+         !desc->constant_program.code_size)) ||
        !desc->nr_gprs || desc->nr_gprs > 256 ||
        (desc->scratch_size && !g18_tps) ||
        /* Native G18 TPS frames: compute (fp64 TPS captures) and the vertex
@@ -924,7 +973,18 @@ g18g_graphics_program_generate(
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
       .patchable_mask = desc->patchable_mask,
+      .cprog_inputs = desc->cprog_inputs,
    };
+   /* The range bound leaves out the input stores and the constant program's
+    * suffix; the program buffer is the bound then, as on M5. */
+   if (desc->constant_program.code_size) {
+      size_t input_bound, input_chunks;
+      if (!agx3_ioto_uniform_program_desc_body_bound(
+             chip, &load_desc, &input_bound, &input_chunks) ||
+          input_chunks > ARRAY_SIZE(loads) || input_bound > sizeof(body))
+         return false;
+      bound = sizeof(program->bytes);
+   }
    const struct agx3_ioto_uniform_program_workspace workspace = {
       .body = body, .body_capacity = sizeof(body),
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
@@ -943,6 +1003,10 @@ g18g_graphics_program_generate(
           stage, MAX2(desc->colour_classes, 1),
           staged.bytes, sizeof(staged.bytes), &written) ||
        written > bound || written > UINT16_MAX)
+      return false;
+   if (desc->constant_program.code_size &&
+       !g18g_append_constant_program(chip, desc, &tail, body, body_size,
+                                     &staged, &written))
       return false;
    if (template) {
       /* The composer inserts the state prefix where the body's COPY suffix

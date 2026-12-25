@@ -671,6 +671,12 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES ((1ULL) << 59)
 
+/**
+ * DRM_ASAHI_FEATURE_G18_CONSTANT_SCRATCH: constant_scratch_bytes in struct
+ * drm_asahi_g18_compute_resources may be nonzero.
+ */
+#define DRM_ASAHI_FEATURE_G18_CONSTANT_SCRATCH ((1ULL) << 60)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3

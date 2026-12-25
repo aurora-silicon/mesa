@@ -865,13 +865,28 @@ agx_dev_cdm_returning_link(const struct agx_device *dev)
                                         AGX_SUBMISSION_MODEL_CLASSIC);
 }
 
+/* Whether the kernel accepts a G18 compute command whose constant programs use
+ * thread-private memory (constant_scratch_bytes in struct
+ * drm_asahi_g18_compute_resources). Every constant program with inputs does:
+ * the loader hands them over in that memory. */
+static inline bool
+agx_g18_constant_scratch(const struct agx_device *dev)
+{
+   const uint64_t need = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+                         DRM_ASAHI_FEATURE_G18_CONSTANT_SCRATCH;
+   return agx_chip_is_agx3d(dev->chip) &&
+          (dev->params.features & need) == need;
+}
+
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
- * firmware takes the spill-carrying compute launch. */
+ * firmware takes the spill-carrying compute launch, plus G18 whose kernel
+ * reserves the constant program's thread-private memory. */
 static inline bool
 agx_dev_native_compute_preamble(const struct agx_device *dev)
 {
-   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+   return agx_chip_native_preamble(dev->chip) ||
+          agx_dev_g15_spill_launch(dev) || agx_g18_constant_scratch(dev);
 }
 
 /* Whether this device may form native preambles/constant programs for

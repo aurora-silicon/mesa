@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "aurora/compiler/agx3_compose/agx3_decode.h"
+#include "aurora/compiler/agx3_cprog_input.h"
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/isa/disasm.h"
@@ -105,6 +106,118 @@ check_program(struct agx3_reencode_cache *cache,
       n->hits++;
    else
       n->misses++;
+   return 0;
+}
+
+/* A G18G compute loader with a constant program: in its G17G form it is the
+ * M5 loader for the same launch, inputs and all; re-encoded, it ends in one
+ * relative branch that lands on the constant program from any address. */
+static int
+test_compute_constant_program(void)
+{
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x4000001000)},
+      {.start_halfs = 8, .size_halfs = 24, .address = UINT64_C(0x4000002040)},
+   };
+   uint64_t halves[AGX3_CPROG_INPUT_WORDS] = {0};
+   halves[0] = 0xf0ff;
+   struct agx3_cprog_inputs inputs;
+   CHECK(agx3_cprog_inputs_init(halves, &inputs));
+
+   /* Below, above, and far from the code */
+   static const uint64_t programs[] = {
+      UINT64_C(0x10000010000), UINT64_C(0x10000abcd40), UINT64_C(0x1000fff0000),
+   };
+   const uint64_t code_va = UINT64_C(0x10000500680);
+
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      const bool has_inputs = mode & 1, prelude = mode & 2;
+      for (unsigned p = 0; p < ARRAY_SIZE(programs); ++p) {
+         struct agx3_g17p_graphics_program_desc desc = {
+            .program_va = programs[p],
+            .shader_va = UINT64_C(0x10000000400),
+            .uniform_ranges = ranges,
+            .uniform_range_count = ARRAY_SIZE(ranges),
+            .shader_binary_size = 128,
+            .nr_gprs = 16,
+            .compiler_d_valid = true,
+            .compiler_d = 32,
+            .usc_clusters = 1,
+            .cprog_inputs = has_inputs ? &inputs : NULL,
+            .constant_program = {
+               .code_size = 144,
+               .code_va = code_va,
+               .force_external = true,
+               .absolute_branch = true,
+               .request_prelude = prelude,
+            },
+         };
+         struct agx3_g17p_graphics_program m5, m6;
+         CHECK(agx3_g17g_compute_program_generate(AGX_CHIP_G17G, &desc, &m5));
+         CHECK(agx3_g18g_compute_program_generate(&desc, &m6));
+         CHECK(m5.length == m6.length &&
+               !memcmp(m5.bytes, m6.bytes, m5.length));
+
+         struct agx3_transcode_ioto ioto = {
+            .api_program = true,
+            .shader_gprs = 16,
+         };
+         const struct agx3_g17p_graphics_program form = m6;
+         const char *why = NULL;
+         CHECK(!agx3_reencode_program(&m6, &ioto, &why, NULL) && why);
+         CHECK(!memcmp(&m6, &form, sizeof(form)));
+         ioto.program_va = programs[p];
+         struct agx3_reencode_cache cache = AGX3_REENCODE_CACHE_INITIALIZER;
+         CHECK(agx3_reencode_cached(&cache, &m6, &ioto, NULL, NULL) ==
+               AGX3_REENCODE_UNCACHEABLE);
+         agx3_reencode_cache_clear(&cache);
+         CHECK(agx3_reencode_program(&m6, &ioto, NULL, NULL));
+
+         unsigned branches = 0, off = 0;
+         while (off < m6.length) {
+            const signed n = agx3d_instr_length(m6.bytes + off,
+                                                m6.length - off, NULL);
+            CHECK(n > 0);
+            uint64_t f[AGX3_MAX_FIELDS];
+            if (agx3_decode(&agx3d_table, m6.bytes + off, n, AGX3_MN_b, f) >=
+                0) {
+               CHECK(n == 10 && off + n == m6.length && !f[11]);
+               CHECK(((programs[p] + off + f[0]) & BITFIELD64_MASK(48)) ==
+                     code_va);
+               ++branches;
+            }
+            off += n;
+         }
+         CHECK(branches == 1);
+      }
+   }
+
+   /* Inputs without a program, templates and graphics stay refused */
+   struct agx3_g17p_graphics_program_desc bad = {
+      .program_va = programs[0],
+      .shader_va = UINT64_C(0x10000000400),
+      .uniform_ranges = ranges,
+      .uniform_range_count = ARRAY_SIZE(ranges),
+      .shader_binary_size = 128,
+      .nr_gprs = 16,
+      .compiler_d_valid = true,
+      .usc_clusters = 1,
+      .cprog_inputs = &inputs,
+   };
+   struct agx3_g17p_graphics_program out;
+   CHECK(!agx3_g18g_compute_program_generate(&bad, &out));
+   bad.constant_program = (struct agx_ioto_constant_program){
+      .code_size = 144,
+      .code_va = code_va,
+      .force_external = true,
+      .absolute_branch = true,
+   };
+   CHECK(!agx3_g18g_graphics_program_generate(&bad, &out));
+   struct agx3_g17p_graphics_program_template *tmpl = malloc(sizeof(*tmpl));
+   CHECK(tmpl);
+   const bool templated = agx3_g18g_compute_program_template_generate(&bad, tmpl);
+   free(tmpl);
+   CHECK(!templated);
    return 0;
 }
 
@@ -515,5 +628,5 @@ main(void)
       util_dynarray_fini(&mcode);
       free(tmpl);
    }
-   return 0;
+   return test_compute_constant_program();
 }

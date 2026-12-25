@@ -593,6 +593,8 @@ struct pending_branch {
    unsigned out_offset;
    unsigned in_offset;
    int64_t in_target;
+   /* Nonzero: the absolute address of a target outside the program. */
+   uint64_t external_va;
    int32_t form;
    uint64_t fields[AGX3_MAX_FIELDS];
 };
@@ -604,31 +606,39 @@ struct offset_pair {
 
 static bool
 relocate_branches(struct util_dynarray *out, const struct util_dynarray *map,
-                  const struct util_dynarray *branches, const char **why,
-                  unsigned *fail_offset)
+                  const struct util_dynarray *branches, uint64_t program_va,
+                  const char **why, unsigned *fail_offset)
 {
    const struct offset_pair *pairs = map->data;
    const unsigned count = util_dynarray_num_elements(map, struct offset_pair);
 
    util_dynarray_foreach(branches, struct pending_branch, br) {
       *fail_offset = br->in_offset;
-      /* The map is in ascending agx3c order; find the target boundary. */
-      unsigned lo = 0, hi = count;
-      while (lo < hi) {
-         const unsigned mid = lo + (hi - lo) / 2;
-         if ((int64_t)pairs[mid].in < br->in_target)
-            lo = mid + 1;
-         else
-            hi = mid;
+      int64_t displacement;
+      if (br->external_va) {
+         displacement =
+            (int64_t)br->external_va - (int64_t)(program_va + br->out_offset);
+      } else {
+         /* The map is in ascending agx3c order; find the target boundary. */
+         unsigned lo = 0, hi = count;
+         while (lo < hi) {
+            const unsigned mid = lo + (hi - lo) / 2;
+            if ((int64_t)pairs[mid].in < br->in_target)
+               lo = mid + 1;
+            else
+               hi = mid;
+         }
+         if (br->in_target < 0 || lo == count ||
+             (int64_t)pairs[lo].in != br->in_target) {
+            *why = "branch target is not an instruction boundary of the program";
+            return false;
+         }
+         displacement = (int64_t)pairs[lo].out - (int64_t)br->out_offset;
       }
-      if (br->in_target < 0 || lo == count ||
-          (int64_t)pairs[lo].in != br->in_target) {
-         *why = "branch target is not an instruction boundary of the program";
+      if (sign_extend_48((uint64_t)displacement) != displacement) {
+         *why = "branch displacement does not fit 48 bits";
          return false;
       }
-
-      const int64_t displacement =
-         (int64_t)pairs[lo].out - (int64_t)br->out_offset;
       uint64_t fields[AGX3_MAX_FIELDS];
       memcpy(fields, br->fields, sizeof(fields));
       fields[0] = (uint64_t)displacement & DISPLACEMENT_MASK;
@@ -893,6 +903,19 @@ transcode(struct util_dynarray *binary, unsigned start,
             .in_target = (int64_t)i + sign_extend_48(fields[0]),
             .form = agx3_form_index(&agx3d_table, name, G18G_BRANCH_EP),
          };
+         /* f11 selects an absolute target. No G18G program shows it, so a
+          * loader's branch to its constant program becomes a relative one,
+          * the only kind Apple's G18G code has. */
+         if (fields[11]) {
+            const uint64_t va_limit = UINT64_C(1) << 48;
+            if (!ioto || !ioto->program_va || ioto->program_va >= va_limit ||
+                !fields[0] || fields[0] >= va_limit) {
+               *why = "absolute branch without the program's address";
+               goto fail;
+            }
+            br.external_va = fields[0];
+            fields[11] = 0;
+         }
          fields[0] = 0;
          memcpy(br.fields, fields, sizeof(br.fields));
          dform = br.form;
@@ -945,7 +968,8 @@ transcode(struct util_dynarray *binary, unsigned start,
       *why = "flag slot above 1 while a predicate lives across instructions";
       goto fail;
    }
-   if (!relocate_branches(&out, &map, &branches, why, fail_offset))
+   if (!relocate_branches(&out, &map, &branches, ioto ? ioto->program_va : 0,
+                          why, fail_offset))
       goto fail;
 
    /* Validate every marker before changing any caller-owned offsets. The

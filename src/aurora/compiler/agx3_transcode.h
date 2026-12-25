@@ -46,6 +46,12 @@ struct agx3_transcode_ioto {
    /* The launched shader's register count in 16-bit halves (the compiler's
     * nr_gprs); G18G allocates from it through specTPR f24. */
    unsigned shader_gprs;
+
+   /* The GPU address the re-encoded program will run from. Only a program
+    * with an absolute branch (one that ends in an external constant program)
+    * needs it: every G18G branch is written relative to itself. Zero refuses
+    * such a branch. */
+   uint64_t program_va;
 };
 
 bool agx3_transcode_agx3d_ioto(struct util_dynarray *binary, unsigned start,

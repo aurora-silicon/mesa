@@ -280,7 +280,9 @@ agx3_reencode_cached(struct agx3_reencode_cache *cache,
    uint32_t immediates[AGX3_REENCODE_MAX_LDIMMS];
    unsigned ldimm_count;
 
-   if (!cache || !program || !ioto || program->length > sizeof(program->bytes) ||
+   /* With program_va the output also depends on the program's address */
+   if (!cache || !program || !ioto || ioto->program_va ||
+       program->length > sizeof(program->bytes) ||
        !agx3_reencode_key(program, key, ldimm_in, immediates, &ldimm_count))
       return AGX3_REENCODE_UNCACHEABLE;
 

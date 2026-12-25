@@ -5535,6 +5535,10 @@ struct hk_rt_stack_replay {
    uint32_t compiler_d;
    uint32_t threadgroup_memory_size_B;
    uint8_t usc_clusters;
+   /* The constant program, if it has code, and its inputs, if any */
+   struct agx_ioto_constant_program constant_program;
+   struct agx3_cprog_inputs cprog_inputs;
+   uint32_t constant_frame_B;
    bool uses_resource_info_query;
    bool uses_ray_traversal;
    bool ray_traversal_depth_nonzero;

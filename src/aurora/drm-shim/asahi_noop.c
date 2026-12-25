@@ -1690,6 +1690,9 @@ shim_features(void)
       /* Replays a kernel that accepts DRM_ASAHI_COMPUTE_G18_RESOURCES. */
       if (shim_env_on("ASAHI_SHIM_G18_COMPUTE_RESOURCES"))
          features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      /* ... and one that also accepts constant_scratch_bytes in them. */
+      if (shim_env_on("ASAHI_SHIM_G18_CONSTANT_SCRATCH"))
+         features |= DRM_ASAHI_FEATURE_G18_CONSTANT_SCRATCH;
       /* Replays a kernel that admits the native 40/56/72-byte 32x32 tiles. */
       if (shim_env_on("ASAHI_SHIM_G18_NATIVE_TILE_SAMPLES"))
          features |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES;

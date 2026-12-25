@@ -19625,7 +19625,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
       agx_dev_native_compute_preamble(&dev->dev) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
+   const bool g18_compute_cprog = agx_chip_is_agx3d(dev->dev.chip) &&
+      agx_dev_native_compute_preamble(&dev->dev) &&
+      sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool compute_cprog =
+      m5_compute_cprog || g17p_compute_cprog || g18_compute_cprog;
 
    /* A fragment shader that reads descriptor-backed memory forms its native
     * constant program, as on G17P. The native HAL300 fragment program state
@@ -19720,9 +19724,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * texture/sampler-state-store protocol. Only G17P's constant program
        * is qualified among the AGX3B chips; G15 forms one only for compute,
        * with the spill-carrying launch (agx_dev_native_compute_preamble()).
-       * G18G never forms a preamble. */
+       * G18G forms one for compute, on a kernel that gives it memory. */
       .agx3_native_cprog = compute_cprog,
-      .no_preamble = agx_chip_is_agx3d(dev->dev.chip) ||
+      .no_preamble =
+         (agx_chip_is_agx3d(dev->dev.chip) && !g18_compute_cprog) ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
           !m5_fs_cprog) ||
          /* Native AGX3B forms a preamble when the device supports native
@@ -19920,7 +19925,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       cprog_key.agx3_cprog_max_spill_B = max_cprog_spill_B;
       cprog_key.agx3_cprog_max_local_B = 32768;
       cprog_key.agx3_cprog_reject_tex_state = true;
-      if (g17p_compute_cprog)
+      if (g17p_compute_cprog || g18_compute_cprog)
          cprog_key.agx3_cprog_require_qualified = true;
       compiled = attempt &&
                  agx_compile_shader_nir(attempt, &cprog_key, &shader->b);
@@ -19965,10 +19970,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
           * enabled while g17p_uniform_dma remains active for non-preamble
           * compute (hk_g17p_compute_uniform_ranges()). On M5, compute never
           * sets g17p_native_uniforms and enables g17p_uniform_dma only for
-          * native constant programs (hk_m5_compute_uniform_dma_ranges()). */
+          * native constant programs (hk_m5_compute_uniform_dma_ranges()).
+          * G18G copies either way, as it does without preambles. */
          if (g17p_compute_cprog)
             backend_key.g17p_native_uniforms = false;
-         else
+         else if (m5_compute_cprog)
             backend_key.g17p_uniform_dma = false;
       }
    }
