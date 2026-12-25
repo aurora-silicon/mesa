@@ -3133,6 +3133,371 @@ test_tail_merge_alu_dag_negatives(void)
    }
 }
 
+static unsigned
+count_undefs(const nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_undef)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+/* Regression test for multi-merge resume_block handling in
+ * try_tail_merge_alu_dags / tail_merge_cf_list:
+ *  - Mode 0: two independent pure-ALU cones merged across iter=0 and iter=1
+ *            on the same if/else (iter=1 unlinks iter=0's after_if block).
+ *  - Mode 1: straight-line try_tail_merge_if suffix followed by a DAG cone
+ *            merge on the same if/else (DAG merge unlinks suffix's after_if).
+ *  - Mode 2: nested-CF try_tail_merge_if suffix (resume_block != after_if)
+ *            followed by a DAG cone merge on the same if/else (must preserve
+ *            the live post-nested-CF resume_block).
+ * Every mode places a second mergeable if/else immediately after if1 so we
+ * verify tail_merge_cf_list resumes cleanly without crashing or skipping it. */
+static void
+test_tail_merge_alu_dag_multi_merge_resume_block(void)
+{
+   for (unsigned mode = 0; mode < 3; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "tail_merge_multi_resume");
+      nir_def *inv = nir_load_local_invocation_index(&b);
+      nir_def *cond1 = nir_ine_imm(&b, nir_iand_imm(&b, inv, 1), 0);
+      nir_def *cond2 = nir_ine_imm(&b, nir_iand_imm(&b, inv, 2), 0);
+      nir_def *cond_in = nir_ine_imm(&b, nir_iand_imm(&b, inv, 4), 0);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_imm_int(&b, 0x10000),
+                                             nir_imm_int(&b, 0));
+      nir_def *x = nir_u2f32(&b, inv);
+
+      nir_def *t1, *e1, *t2, *e2, *td, *ed;
+      nir_push_if(&b, cond1);
+      {
+         nir_def *a = nir_fadd_imm(&b, x, 1.0f);
+         nir_def *c = nir_fadd_imm(&b, x, 2.0f);
+         t1 = emit_alu_chain(&b, a, 26, nir_fp_fast_math);
+         if (mode == 0) {
+            t2 = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+            td = nir_iadd_imm(&b, inv, 11);
+         } else if (mode == 1) {
+            td = nir_iadd_imm(&b, inv, 11);
+            t2 = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+         } else {
+            td = nir_iadd_imm(&b, inv, 11);
+            nir_def *nt, *ne;
+            nir_push_if(&b, cond_in);
+            {
+               nt = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+            }
+            nir_push_else(&b, NULL);
+            {
+               ne = nir_fadd_imm(&b, c, 5.0f);
+            }
+            nir_pop_if(&b, NULL);
+            t2 = nir_fadd_imm(&b, nir_if_phi(&b, nt, ne), 3.0f);
+         }
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *a = nir_fmul_imm(&b, x, 3.0f);
+         nir_def *c = nir_fmul_imm(&b, x, 4.0f);
+         if (mode == 0) {
+            /* Reverse cone order vs then arm so straight-line match stops. */
+            e2 = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+            e1 = emit_alu_chain(&b, a, 26, nir_fp_fast_math);
+            ed = nir_imul_imm(&b, inv, 7);
+         } else if (mode == 1) {
+            e1 = emit_alu_chain(&b, a, 26, nir_fp_fast_math);
+            ed = nir_imul_imm(&b, inv, 7);
+            e2 = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+         } else {
+            e1 = emit_alu_chain(&b, a, 26, nir_fp_fast_math);
+            ed = nir_imul_imm(&b, inv, 7);
+            nir_def *nt, *ne;
+            nir_push_if(&b, cond_in);
+            {
+               nt = emit_alu_chain(&b, c, 26, nir_fp_fast_math);
+            }
+            nir_push_else(&b, NULL);
+            {
+               ne = nir_fadd_imm(&b, c, 5.0f);
+            }
+            nir_pop_if(&b, NULL);
+            e2 = nir_fadd_imm(&b, nir_if_phi(&b, nt, ne), 3.0f);
+         }
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, t1, e1);
+      nir_def *p2 = nir_if_phi(&b, t2, e2);
+      nir_def *pd = nir_if_phi(&b, td, ed);
+
+      /* Second top-level if immediately following if1: must be visited and
+       * merged via the live resume_block returned for if1. */
+      nir_def *t3, *e3;
+      nir_push_if(&b, cond2);
+      {
+         t3 = emit_alu_chain(&b, nir_fadd_imm(&b, p1, 0.25f), 28,
+                             nir_fp_fast_math);
+      }
+      nir_push_else(&b, NULL);
+      {
+         e3 = emit_alu_chain(&b, nir_fmul_imm(&b, p2, 0.75f), 28,
+                             nir_fp_fast_math);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *p3 = nir_if_phi(&b, t3, e3);
+
+      nir_def *out = nir_fadd(&b, p3, nir_u2f32(&b, pd));
+      nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before multi_merge_resume_block");
+      CHECK(count_alu_op(b.shader, nir_op_ffma) == 160u);
+
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after multi_merge_resume_block");
+      CHECK(count_alu_op(b.shader, nir_op_ffma) == 80u);
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: legal 1-src phis in the first block of a CF arm (which can
+ * exist before nir_opt_remove_phis) must not be orphaned and turned into undef
+ * by unwrap_always_true_empty_else_if or try_hoist_trivial_switch_arm. */
+static void
+test_switch_transforms_preserve_first_block_one_src_phi(void)
+{
+   /* Case 1: 1-src phi in first block of unwrap_always_true_empty_else_if. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "unwrap_first_block_phi");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *mat = nir_iand_imm(&b, lid, 0xf);
+      nir_def *x = nir_u2f32(&b, lid);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *c2 = nir_ieq_imm(&b, mat, 2);
+      nir_def *c3 = nir_ieq_imm(&b, mat, 3);
+      nir_def *c23 = nir_ior(&b, c2, c3);
+
+      nir_def *g_out;
+      nir_push_if(&b, c23);
+      {
+         nir_def *a2;
+         nir_push_if(&b, c2);
+         {
+            a2 = nir_fadd_imm(&b, x, 2.0f);
+         }
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *p2 = nir_if_phi(&b, a2, zero);
+
+         nir_def *a3;
+         nir_if *if3 = nir_push_if(&b, c3);
+         {
+            nir_block *b_then = nir_if_first_then_block(if3);
+            nir_block *pred =
+               nir_cf_node_as_block(nir_cf_node_prev(&if3->cf_node));
+            nir_phi_instr *one_phi = nir_phi_instr_create(b.shader);
+            nir_def_init(&one_phi->instr, &one_phi->def, 1, 32);
+            nir_phi_instr_add_src(one_phi, pred, x);
+            nir_instr_insert(nir_before_block(b_then), &one_phi->instr);
+            b.cursor = nir_after_instr(&one_phi->instr);
+            a3 = nir_fadd_imm(&b, &one_phi->def, 3.0f);
+         }
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         g_out = nir_if_phi(&b, a3, p2);
+      }
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *out = nir_if_phi(&b, g_out, zero);
+      nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before unwrap 1-src phi");
+      agx_nir_opt_tail_merge_if(b.shader);
+      nir_validate_shader(b.shader, "after unwrap 1-src phi");
+      CHECK(count_undefs(b.shader) == 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: 1-src phi in first block of small_list, big1_list, or big2_list
+    * in try_hoist_trivial_switch_arm must decline rotation and emit 0 undefs. */
+   for (unsigned arm = 0; arm < 3; arm++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "rotate_first_block_phi");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *key = nir_iand_imm(&b, lid, 0x1f);
+      nir_def *idx = nir_ishl_imm(&b, lid, 2);
+      nir_def *x = nir_u2f32(&b, lid);
+
+      nir_def *v_then, *v_else;
+      nir_if *outer = nir_push_if(&b, nir_ult_imm(&b, key, 16));
+      {
+         nir_def *v_small, *v_big1;
+         nir_if *inner = nir_push_if(&b, nir_ieq_imm(&b, key, 14));
+         {
+            nir_def *in_x = x;
+            if (arm == 0) {
+               nir_block *blk = nir_if_first_then_block(inner);
+               nir_block *pred =
+                  nir_cf_node_as_block(nir_cf_node_prev(&inner->cf_node));
+               nir_phi_instr *p = nir_phi_instr_create(b.shader);
+               nir_def_init(&p->instr, &p->def, 1, 32);
+               nir_phi_instr_add_src(p, pred, x);
+               nir_instr_insert(nir_before_block(blk), &p->instr);
+               b.cursor = nir_after_instr(&p->instr);
+               in_x = &p->def;
+            }
+            v_small = nir_fadd_imm(&b, in_x, 1.0f);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *in_x = x;
+            if (arm == 1) {
+               nir_block *blk = nir_if_first_else_block(inner);
+               nir_block *pred =
+                  nir_cf_node_as_block(nir_cf_node_prev(&inner->cf_node));
+               nir_phi_instr *p = nir_phi_instr_create(b.shader);
+               nir_def_init(&p->instr, &p->def, 1, 32);
+               nir_phi_instr_add_src(p, pred, x);
+               nir_instr_insert(nir_before_block(blk), &p->instr);
+               b.cursor = nir_after_instr(&p->instr);
+               in_x = &p->def;
+            }
+            v_big1 = emit_large_arm_with_common_load(&b, buf, idx, in_x, 1.1f);
+         }
+         nir_pop_if(&b, NULL);
+         v_then = nir_if_phi(&b, v_small, v_big1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *in_x = x;
+         if (arm == 2) {
+            nir_block *blk = nir_if_first_else_block(outer);
+            nir_block *pred =
+               nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
+            nir_phi_instr *p = nir_phi_instr_create(b.shader);
+            nir_def_init(&p->instr, &p->def, 1, 32);
+            nir_phi_instr_add_src(p, pred, x);
+            nir_instr_insert(nir_before_block(blk), &p->instr);
+            b.cursor = nir_after_instr(&p->instr);
+            in_x = &p->def;
+         }
+         v_else = emit_large_arm_with_common_load(&b, buf, idx, in_x, 2.2f);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *out = nir_if_phi(&b, v_then, v_else);
+      nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before rotate 1-src phi");
+      CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after rotate 1-src phi");
+      CHECK(count_undefs(b.shader) == 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: when pure-ALU DAG canonicalization (including 3-way root
+ * reassociation and commutative operand swaps) fails to reach try_tail_merge_if
+ * profitability across two below-threshold cones, all temporary IR mutations
+ * must roll back cleanly so nir_metadata_all stays valid and rerunning is
+ * idempotent. */
+static void
+test_tail_merge_alu_dag_failed_cone_rollback_and_idempotency(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "tail_merge_dag_rollback");
+   nir_def *inv = nir_load_local_invocation_index(&b);
+   nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, inv, 1), 0);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_imm_int(&b, 0x10000),
+                                          nir_imm_int(&b, 0));
+
+   nir_def *t1, *e1, *t2, *e2, *td, *ed;
+   nir_if *nif = nir_push_if(&b, cond);
+   {
+      /* Cone 1: 10 ops with 3-way associative ior root. */
+      nir_def *px = nir_iand_imm(&b, nir_ishr_imm(&b, nir_iadd_imm(&b, inv, 1), 1), 0xffu);
+      nir_def *py = nir_ishl_imm(&b, nir_iand_imm(&b, nir_iadd_imm(&b, inv, 2), 0xffu), 8);
+      nir_def *inner = nir_ior(&b, nir_imm_int(&b, 0x7f000000u), py);
+      t1 = nir_ior(&b, px, inner);
+      /* Cone 2: 8 ops, combined with cone 1 still < TAIL_MERGE_MIN_INSTRS (24). */
+      nir_def *v = nir_u2f32(&b, nir_iadd_imm(&b, inv, 3));
+      t2 = emit_alu_chain(&b, v, 6, nir_fp_fast_math);
+      td = nir_iadd_imm(&b, inv, 5);
+   }
+   nir_push_else(&b, NULL);
+   {
+      /* Reversed cone order + different 3-way ior parenthesization. */
+      nir_def *v = nir_u2f32(&b, nir_imul_imm(&b, inv, 3));
+      e2 = emit_alu_chain(&b, v, 6, nir_fp_fast_math);
+      nir_def *py = nir_ishl_imm(&b, nir_iand_imm(&b, nir_iadd_imm(&b, inv, 12), 0xffu), 8);
+      nir_def *px = nir_iand_imm(&b, nir_ishr_imm(&b, nir_iadd_imm(&b, inv, 11), 1), 0xffu);
+      nir_def *r = nir_ishl_imm(&b, nir_iand_imm(&b, inv, 0xffu), 16);
+      nir_def *inner = nir_ior(&b, px, r);
+      e1 = nir_ior(&b, py, inner);
+      ed = nir_imul_imm(&b, inv, 9);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *p1 = nir_if_phi(&b, t1, e1);
+   nir_def *p2 = nir_if_phi(&b, t2, e2);
+   nir_def *pd = nir_if_phi(&b, td, ed);
+   nir_store_global(&b, nir_iadd(&b, nir_ixor(&b, p1, pd), nir_f2u32(&b, p2)),
+                    base, .write_mask = 0x1, .align_mul = 4);
+
+   nir_block *then_last = nir_if_last_then_block(nif);
+   nir_block *else_last = nir_if_last_else_block(nif);
+   nir_instr *snap_t[128], *snap_e[128];
+   unsigned nt = 0, ne = 0;
+   nir_foreach_instr(instr, then_last) {
+      CHECK(nt < ARRAY_SIZE(snap_t));
+      snap_t[nt++] = instr;
+   }
+   nir_foreach_instr(instr, else_last) {
+      CHECK(ne < ARRAY_SIZE(snap_e));
+      snap_e[ne++] = instr;
+   }
+   nir_alu_instr *root_e = nir_instr_as_alu(nir_def_instr(e1));
+   nir_def *root_e_s0 = root_e->src[0].src.ssa;
+   nir_def *root_e_s1 = root_e->src[1].src.ssa;
+
+   nir_metadata_require(b.impl, nir_metadata_block_index |
+                                   nir_metadata_instr_index |
+                                   nir_metadata_live_defs);
+   nir_validate_shader(b.shader, "before failed cone rollback");
+
+   CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+   nir_validate_shader(b.shader, "after failed cone rollback");
+
+   /* Exact instruction order and root operands must be preserved. */
+   unsigned idx = 0;
+   nir_foreach_instr(instr, then_last) {
+      CHECK(idx < nt && snap_t[idx] == instr);
+      idx++;
+   }
+   CHECK(idx == nt);
+   idx = 0;
+   nir_foreach_instr(instr, else_last) {
+      CHECK(idx < ne && snap_e[idx] == instr);
+      idx++;
+   }
+   CHECK(idx == ne);
+   CHECK(root_e->src[0].src.ssa == root_e_s0);
+   CHECK(root_e->src[1].src.ssa == root_e_s1);
+
+   /* Second run must also cleanly return false. */
+   CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+   nir_validate_shader(b.shader, "after second run rollback");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3187,6 +3552,9 @@ main(int argc, char **argv)
    test_e2e_agx3b_g15s_switch_nesting_compiles();
    test_tail_merge_alu_dag_interleaved_and_3way_reassoc();
    test_tail_merge_alu_dag_negatives();
+   test_tail_merge_alu_dag_multi_merge_resume_block();
+   test_switch_transforms_preserve_first_block_one_src_phi();
+   test_tail_merge_alu_dag_failed_cone_rollback_and_idempotency();
 
    glsl_type_singleton_decref();
 
