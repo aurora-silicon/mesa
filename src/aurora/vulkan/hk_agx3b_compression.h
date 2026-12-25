@@ -478,8 +478,9 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
  * Kept separate from hk_hal200_compression_eligible() so the pure non-storage
  * policy contract stays untouched. */
 static inline bool
-hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
-                                        const VkImageCreateInfo *info)
+hk_g17p_storage_rt_compression_eligible_ex(enum agx_chip chip, unsigned plane,
+                                           const VkImageCreateInfo *info,
+                                           bool float_image_atomics)
 {
    if (!agx_chip_native_agx3(chip) || plane != 0 || !info)
       return false;
@@ -501,6 +502,17 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
          return false;
       next = following;
    }
+
+   /* Never compress raw image-atomic formats: R32_UINT and R32_SINT always
+    * support storage image atomics, and R32_SFLOAT supports them whenever
+    * float32 image atomics are enabled or a mutable view can reinterpret it
+    * as R32_UINT/R32_SINT (matching hk_m5_storage_compression_eligible()). */
+   if (info->format == VK_FORMAT_R32_UINT ||
+       info->format == VK_FORMAT_R32_SINT ||
+       (info->format == VK_FORMAT_R32_SFLOAT &&
+        (float_image_atomics ||
+         (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))))
+      return false;
 
    if (!hk_g17p_compression_color_format(info->format) &&
        !hk_g17p_compression_color_format_16b(info->format) &&
@@ -536,6 +548,13 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
           (info->usage & required_usage) == required_usage &&
           !(info->usage & ~allowed_usage) &&
           info->extent.width >= 16 && info->extent.height >= 16;
+}
+
+static inline bool
+hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
+                                        const VkImageCreateInfo *info)
+{
+   return hk_g17p_storage_rt_compression_eligible_ex(chip, plane, info, false);
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through
