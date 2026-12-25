@@ -3202,3 +3202,60 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    EXPECT_LE(high_hoisted, 4u);
    EXPECT_LE(block_peak_halves(hctx, hbody), 208);
 }
+
+/* On AGX3B compute, a single block with wide fan-out chains (where multiple
+ * independent state chains depend on a shared producer from lane 0) can exceed
+ * the 192-half register budget under bottom-up scheduling because every
+ * bottom-up root order opens multiple chains before retiring the shared
+ * producer. Verify that agx_pressure_schedule() invokes the top-down LIFO
+ * fallback and brings the block cleanly under the 192-half budget. */
+TEST_F(Agx3bComputeOccupancySchedule, TopDownFallbackDrainsFanOutChains)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+
+   b->cursor = agx_after_block(blk);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+   /* Shared lane-0 producer feeding 4 independent 26-wide reduction chains
+    * (each chain requires ~54 halves live at its crest; stacking all 4
+    * simultaneously exceeds the 192-half AGX3B spill budget). */
+   constexpr unsigned CHAINS = 4;
+   constexpr unsigned WIDTH = 26;
+   agx_index shared = agx_fadd(b, seed, agx_mov_imm(b, 32, 0x3f800000u));
+
+   std::array<std::vector<agx_index>, CHAINS> vals;
+   for (unsigned w = 0; w < WIDTH; ++w) {
+      for (unsigned c = 0; c < CHAINS; ++c) {
+         agx_index prev = w == 0 ? shared : vals[c][w - 1];
+         agx_index k = agx_mov_imm(b, 32, 0x3f800000u + (c << 8) + w);
+         vals[c].push_back(agx_ffma(b, prev, shared, k));
+      }
+   }
+
+   agx_index sum = agx_mov_imm(b, 32, 0);
+   for (unsigned c = 0; c < CHAINS; ++c) {
+      agx_index acc = vals[c][0];
+      for (unsigned w = 1; w < WIDTH; ++w)
+         acc = agx_fadd(b, acc, vals[c][w]);
+      sum = agx_fadd(b, sum, acc);
+   }
+
+   agx_device_store(b, sum, base, agx_immediate(0), AGX_FORMAT_I32,
+                    BITFIELD_MASK(1), 0, 0);
+   agx_stop(b);
+
+   agx_validate(ctx, "before top-down fan-out schedule");
+   const int peak_before = block_peak_halves(ctx, blk);
+   ASSERT_GT(peak_before, 192);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after top-down fan-out schedule");
+
+   const int peak_after = block_peak_halves(ctx, blk);
+   EXPECT_LT(peak_after, 128);
+}
