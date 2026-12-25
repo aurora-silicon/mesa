@@ -24339,15 +24339,15 @@ after_schedule:
             hoist_max_dist_out, attempt, snap, pack_gate);
       }
 
-      /* On AGX3, attempt 0 omits the 8-half spill parallel-copy prefix and
-       * borrows per-edge scratch instead. If RA failed after spilling (e.g.
-       * 16-bit values occupying half of every pair across a phi edge), retry
-       * once at the full register budget with the reserved prefix restored
-       * before changing the schedule or cutting the spill budget. */
+      /* Attempt 0 omits the 8-half spill parallel-copy prefix and borrows
+       * per-edge scratch instead. If RA failed after spilling (e.g. 16-bit
+       * values occupying half of every pair across a phi edge), retry once at
+       * the full register budget with the reserved prefix restored before
+       * changing the schedule or cutting the spill budget. */
       if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
           key->has_scratch && !key->is_helper &&
           !ra_budget_cut && !force_spill_pcopy_prefix &&
-          agx_isa_is_agx3(key->dev.encoding) && ctx->has_spill_pcopy_reserved) {
+          ctx->has_spill_pcopy_reserved) {
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          *out = initial_out;
