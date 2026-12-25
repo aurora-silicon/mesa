@@ -17020,12 +17020,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                nir_metadata_control_flow, NULL);
    }
 
-   /* Sink large structurally isomorphic if/else suffixes on AGX3B/M5 (excluding
+   /* Sink large structurally isomorphic if/else suffixes (excluding
     * AGX3D/G18G) after set_speculate (so soft-fault loads carry
     * ACCESS_CAN_SPECULATE for hoisting tiny unmatched nested-block load
     * prefixes) and before vectorization, address lowering, and preamble
     * formation. */
-   if ((agx3b || m5) && !g18_scans && !single_block && !nir->info.internal) {
+   if (!g18_scans && !single_block && !nir->info.internal) {
       bool tail_merged = false;
       NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
       if (tail_merged) {
@@ -23442,8 +23442,7 @@ agx_schedule_before_hoist(agx_context *ctx)
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
        agx_opt_sink_immediates(ctx)) {
       agx_validate(ctx, "agx_opt_sink_immediates");
-      if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
-          agx_isa_is_agx3(ctx->key->dev.encoding))
+      if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE)
          AGX_PASS(ctx, agx_dce, true);
    }
    /* The bottom-up register-pressure scheduler moves each load next to its
