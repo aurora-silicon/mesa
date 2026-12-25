@@ -1650,11 +1650,7 @@ test_aligned_cmp_phi_loop_iv_and_merge(void)
    nir_phi_instr *iv_rsub = nir_phi_instr_create(b.shader);
    nir_def_init(&iv_rsub->instr, &iv_rsub->def, 1, 32);
 
-   nir_instr_insert(nir_before_block(hdr), &iv4->instr);
-   nir_instr_insert(nir_before_block(hdr), &iv_sub->instr);
-   nir_instr_insert(nir_before_block(hdr), &iv_odd->instr);
-   nir_instr_insert(nir_before_block(hdr), &iv_rsub->instr);
-   b.cursor = nir_after_phis(hdr);
+   b.cursor = nir_before_block(hdr);
 
    nir_intrinsic_instr *st_iv4_eq =
       nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &iv4->def, 1)), base,
@@ -1690,6 +1686,10 @@ test_aligned_cmp_phi_loop_iv_and_merge(void)
    nir_phi_instr_add_src(iv_odd, latch, n_odd);
    nir_phi_instr_add_src(iv_rsub, pre, c1);
    nir_phi_instr_add_src(iv_rsub, latch, n_rsub);
+   nir_instr_insert(nir_before_block(hdr), &iv4->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_sub->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_odd->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_rsub->instr);
    nir_pop_loop(&b, loop);
 
    nir_validate_shader(b.shader, "aligned_cmp_phi before");
