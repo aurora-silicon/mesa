@@ -66,10 +66,19 @@ translate_texsamp_compare_op(VkCompareOp op)
 static enum agx_filter
 translate_filter(VkFilter filter)
 {
-   static_assert((enum agx_filter)VK_FILTER_NEAREST == AGX_FILTER_NEAREST);
-   static_assert((enum agx_filter)VK_FILTER_LINEAR == AGX_FILTER_LINEAR);
+   switch (filter) {
+   case VK_FILTER_NEAREST:
+      return AGX_FILTER_NEAREST;
 
-   return (enum agx_filter)filter;
+   case VK_FILTER_LINEAR:
+      return AGX_FILTER_LINEAR;
+
+   case VK_FILTER_CUBIC_EXT:
+      return AGX_FILTER_BICUBIC;
+
+   default:
+      UNREACHABLE("Invalid filter");
+   }
 }
 
 static enum agx_mip_filter

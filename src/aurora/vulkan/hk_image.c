@@ -147,7 +147,8 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
             rgb |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
       }
       if (rgb & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-         rgb |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+         rgb |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
       return rgb;
    }
 
@@ -257,7 +258,8 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    }
 
    if (features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-      features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+      features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT |
+                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
 
    if (features != 0) {
       features |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT;
@@ -312,7 +314,8 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
       ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
         VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
         VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
-        VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
+        VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT);
 
    /* This is supported on all YCbCr formats */
    features |=
@@ -980,6 +983,10 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       vk_find_struct_const(pImageFormatInfo->pNext,
                            PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
 
+   const VkPhysicalDeviceImageViewImageFormatInfoEXT *image_view_info =
+      vk_find_struct_const(pImageFormatInfo->pNext,
+                           PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT);
+
    /* Initialize to zero in case we return VK_ERROR_FORMAT_NOT_SUPPORTED */
    memset(&pImageFormatProperties->imageFormatProperties, 0,
           sizeof(pImageFormatProperties->imageFormatProperties));
@@ -1394,6 +1401,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = s;
          ycbcr_props->combinedImageSamplerDescriptorCount = plane_count;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_FILTER_CUBIC_IMAGE_VIEW_IMAGE_FORMAT_PROPERTIES_EXT: {
+         VkFilterCubicImageViewImageFormatPropertiesEXT *cubic_props = s;
+         const bool view_type_ok =
+            image_view_info != NULL
+               ? (image_view_info->imageViewType == VK_IMAGE_VIEW_TYPE_2D ||
+                  image_view_info->imageViewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+               : (pImageFormatInfo->type == VK_IMAGE_TYPE_2D);
+         cubic_props->filterCubic =
+            view_type_ok && pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
+            ycbcr_info == NULL && !ax03 &&
+            (features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT) !=
+               0;
+         cubic_props->filterCubicMinmax = VK_FALSE;
          break;
       }
       case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT: {
