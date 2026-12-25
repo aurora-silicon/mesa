@@ -6530,7 +6530,8 @@ build_cs_texel_fetch_case(bool is_ms, bool is_array, int32_t const_lod_or_sample
       "AGX3 texel fetch hw bounds");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   /* workgroup_size[2] = 2 lets gid.z exceed UINT16_MAX (2 * 65535 - 1). */
+   b.shader->info.workgroup_size[2] = 2;
 
    nir_def *handle = nir_bindless_image_agx(
       &b, nir_imm_int(&b, 64), .desc_set = 0);
