@@ -949,6 +949,9 @@ struct hk_api_shader {
     * original API NIR, before lowering descriptors to global addresses.
     * Missing evidence (including native imports) is unsafe. */
    bool cover_no_physical_writes;
+   /* Nothing in the shader reads or writes through a physical pointer. Same
+    * provenance and conservative false default as cover_no_physical_writes. */
+   bool no_physical_access;
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
@@ -976,6 +979,13 @@ struct hk_api_shader {
     * needing it would have left out (serialized; such a binary is refused
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
+
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a custom-border candidate op (valid whenever
+    * border_source != NULL; serialized). Draws/dispatches only promote to
+    * hk_border_twin() when a bound descriptor set in this mask carries an
+    * active emulated border sampler. */
+   uint16_t border_set_mask;
 
    /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
     * emulation because the device had created no non-point MIN/MAX sampler yet:
@@ -1372,6 +1382,7 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
                                                    struct hk_api_shader *obj,
                                                    bool force_full,
+                                                   bool need_border,
                                                    bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
@@ -2459,4 +2470,13 @@ static inline bool
 hk_chip_raw_vbo_fetch(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
+}
+
+/* Single-sample AGX3 fragment shaders share one smooth 1/W reciprocal across
+ * smooth pixel and smooth centroid interpolants because Borealis offers
+ * programmable sample locations only for multisampling. */
+static inline bool
+hk_chip_shares_center_w(enum agx_chip chip, unsigned samples)
+{
+   return agx_chip_agx3_path(chip) && samples == 1;
 }

@@ -1097,6 +1097,10 @@ struct hk_sync_state {
     * state compares it to know whether anything happened since. */
    uint32_t epoch;
 
+   /* Incremented by every hk_sync_write_timestamp(). Unlike stamp_copy_count
+    * it does not go back when a batch of copies launches. */
+   uint32_t timestamp_writes;
+
    /* A meta helper selected an exact stream; do not replace it. */
    bool pin_cs;
 
@@ -1398,6 +1402,10 @@ struct hk_sync_queue {
    uint32_t retired_next, retired_count;
 
    uint64_t submitted[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest CDM ordinal on this queue already covered by a
+    * memory-scoped deferred host flush (used to elide redundant host flushes
+    * when host_qcopy strips the sole CDM stream of a render-only submit). */
+   uint64_t host_flushed_cdm;
    /* Exact priors: every command of the submission being resolved waits
     * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
     * Set by the submitter around hk_sync_resolve_submit_ex() and
@@ -1822,6 +1830,11 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
+                               struct hk_cs *const *old_vdms,
+                               unsigned old_count,
+                               struct hk_cs *const *new_vdms,
+                               unsigned new_count);
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);
