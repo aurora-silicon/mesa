@@ -2714,6 +2714,15 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
          } else {
             assert((tex->layout.tiling != AIL_TILING_LINEAR) || (layers == 1));
             cfg.layers = layers;
+
+            /* The depth of a 3D store is that of level zero and halves with
+             * every level, while a view's layers are those of its own level:
+             * all of them for an array, the minified depth for a 3D texture.
+             * Scale them so that, at this level, they bound the whole view.
+             */
+            if (agx_chip_g17_m5(dev->chip) && !block_access &&
+                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+               cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 
          if (tex->layout.tiling == AIL_TILING_LINEAR) {
