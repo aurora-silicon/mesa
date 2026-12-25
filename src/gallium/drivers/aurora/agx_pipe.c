@@ -2363,9 +2363,8 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
        agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
        !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
        !util_format_is_depth_or_stencil(prsrc->format) &&
-       (box->width < prsrc->width0 || box->height < prsrc->height0) &&
-       (uint64_t)prsrc->width0 * prsrc->height0 *
-             util_format_get_blocksize(prsrc->format) <= 1024 * 1024 &&
+       (uint64_t)box->width * box->height <=
+          ((uint64_t)prsrc->width0 * prsrc->height0) / 16 &&
        !rsrc->rendered_to && !agx_resource_is_shared(rsrc) &&
        !agx_resource_valid(rsrc, 0) && !BITSET_TEST(rsrc->invalidated_levels, 0) &&
        !agx_any_batch_uses_resource(ctx, rsrc)) {

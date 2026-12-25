@@ -1762,7 +1762,7 @@ check_gen10_upload(struct pipe_screen *screen)
    CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
    pipe_resource_reference(&res, NULL);
 
-   /* Larger textures keep compression and single-context batching. */
+   /* A small patch also needs this on a larger atlas. */
    struct pipe_resource large = templ;
    large.width0 = 1024;
    res = screen->resource_create(screen, &large);
@@ -1770,6 +1770,17 @@ check_gen10_upload(struct pipe_screen *screen)
    rsrc = agx_resource(res);
    CHECK(rsrc->layout.compressed);
    a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, data, 64, 0);
+   CHECK(!rsrc->layout.compressed && rsrc->upload_uncompressed);
+   pipe_resource_reference(&res, NULL);
+
+   /* A full initial upload keeps compression and single-context batching. */
+   res = screen->resource_create(screen, &templ);
+   CHECK(res != NULL);
+   rsrc = agx_resource(res);
+   const struct pipe_box full = {.width = 512, .height = 512, .depth = 1};
+   static const uint8_t pixels[512 * 512 * 4] = {123};
+   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &full, pixels, 512 * 4, 0);
+   CHECK(rsrc->layout.compressed);
    CHECK(agx_any_batch_uses_resource(ctx, rsrc));
    a->flush(a, NULL, 0);
 
