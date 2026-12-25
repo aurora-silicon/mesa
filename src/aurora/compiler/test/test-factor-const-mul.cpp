@@ -989,6 +989,72 @@ TEST(HoistFaninAlu, ManyConesAndManyBlocksHeapFallback)
    }
 }
 
+TEST(FactorConstMul, HoistFaninSkipsUniformIfButAllowsDivergentIf)
+{
+   /* Case 1: fan-in cone inside a workgroup-uniform branch must stay inside
+    * that branch rather than speculating dead-arm ALU into the entry block. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-fanin-uniform-if");
+
+      nir_def *v[4];
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_iand_imm(&b,
+                             nir_load_push_constant(&b, 1, 32,
+                                                    nir_imm_int(&b, i * 4),
+                                                    .range = 4),
+                             0xff);
+      nir_def *ucond = nir_ine_imm(
+         &b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 16), .range = 4),
+         0);
+
+      nir_push_if(&b, ucond);
+      nir_def *packed = nir_ior(
+         &b, nir_ior(&b, v[0], nir_ishl_imm(&b, v[1], 8)),
+         nir_ior(&b, nir_ishl_imm(&b, v[2], 16), nir_ishl_imm(&b, v[3], 24)));
+      nir_store_global(&b, packed, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_block *then_blk = nir_def_instr(packed)->block;
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_hoist_fanin_alu(b.shader));
+      nir_validate_shader(b.shader, "hoist-fanin-uniform-if");
+      EXPECT_EQ(nir_def_instr(packed)->block, then_blk);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: fan-in cone inside a lane-divergent branch still hoists to the
+    * entry block to collapse live halves across the branch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-fanin-divergent-if");
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *v[4];
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_iand_imm(&b,
+                             nir_load_global(&b, 1, 32,
+                                             nir_u2u64(&b, nir_iadd_imm(&b, gid, i * 4)),
+                                             .align_mul = 4),
+                             0xff);
+      nir_def *dcond = nir_ine_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+
+      nir_push_if(&b, dcond);
+      nir_def *packed = nir_ior(
+         &b, nir_ior(&b, v[0], nir_ishl_imm(&b, v[1], 8)),
+         nir_ior(&b, nir_ishl_imm(&b, v[2], 16), nir_ishl_imm(&b, v[3], 24)));
+      nir_store_global(&b, packed, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_block *entry = nir_start_block(nir_shader_get_entrypoint(b.shader));
+      EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu(b.shader));
+      nir_validate_shader(b.shader, "hoist-fanin-divergent-if");
+      EXPECT_EQ(nir_def_instr(packed)->block, entry);
+
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(FactorConstMul, Agx3bEndToEndWideningAndNegWeights)
 {
    nir_builder b = nir_builder_init_simple_shader(
