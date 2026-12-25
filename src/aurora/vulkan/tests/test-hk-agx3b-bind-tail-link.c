@@ -636,7 +636,7 @@ test_emit_native_bind_tail_dyn_gen_match(void)
    prepared->stencil_ref = hk_g17p_pack_stencil_ref(dyn);
    prepared->stencil_masks = hk_g17p_pack_stencil_masks(&f.cmd);
    prepared->depth_bias_enable = hk_g17p_depth_bias_enabled(&f.cmd);
-   hk_g17p_bind_tail_dyn_capture(dyn, &gfx->g17p_bind_tail_dyn);
+   hk_g17p_bind_tail_dyn_capture(dyn, &gfx->g17p_bind_tail_dyn, false);
 
    gfx->g17p_bind_tail_memo.fs = &fs_api->variants[0];
    gfx->g17p_bind_tail_memo.hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];

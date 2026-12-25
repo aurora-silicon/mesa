@@ -2482,7 +2482,7 @@ check_identity_depth_bounds(struct hk_device *dev)
          hk_g17p_note_depth_use(cmd);
          touched[i] = r->g17p_zls_touched;
          written[i] = r->g17p_zls_written;
-         hk_g17p_bind_tail_dyn_capture(dyn, &snap[i]);
+         hk_g17p_bind_tail_dyn_capture(dyn, &snap[i], false);
       }
       CHECK(touched[0] == touched[1] && written[0] == written[1]);
       CHECK(touched[2] == (touched[0] | z) && written[2] == written[0]);

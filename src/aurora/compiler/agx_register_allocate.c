@@ -7324,8 +7324,7 @@ unsigned
 agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx)
 {
    if (!ctx || !ctx->key || ctx->ra_budget_cut ||
-       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
        ctx->sampled_cap_level >= AGX_SAMPLED_CAP_OFF ||
        ctx->is_preamble || ctx->key->is_helper || !ctx->key->has_scratch ||
        (ctx->out && ctx->out->uses_ray_traversal) ||
@@ -7333,16 +7332,14 @@ agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx)
          ctx->stage == MESA_SHADER_FRAGMENT))
       return 0;
 
-   const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    unsigned tex_ops = 0;
    unsigned instrs = 0;
    agx_foreach_instr_global(ctx, I) {
-      if (is_agx3b && ++instrs > AGX_AGX3B_DEEP_TRIAL_INSTRS)
+      if (++instrs > AGX_AGX3B_DEEP_TRIAL_INSTRS)
          return 0;
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD) {
-         if (++tex_ops >= 24u && !is_agx3b)
-            return 160u;
+         tex_ops++;
       }
    }
    return tex_ops >= 24u ? 160u : 0;
