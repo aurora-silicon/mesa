@@ -261,12 +261,15 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
                }
             } else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx) {
                const unsigned base = nir_intrinsic_base(intr);
-               if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)
+               if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) {
                   sweep_touches++;
+                  continue;
+               }
                if (base == 2432)
                   saw_inst_2432 = true;
                if (base == 1024) {
                   CHECK(intr->def.num_components == 2);
+                  CHECK(nir_intrinsic_component(intr) == 3);
                   saw_leaf_1024 = true;
                }
                if (base == 8320 || base == 8960 || base == 9152)

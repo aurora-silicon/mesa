@@ -295,9 +295,11 @@ check_rq_lowering(bool compact, bool multi_query)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx) {
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
                if (nir_intrinsic_base(intr) == 1024) {
                   CHECK(intr->def.num_components == 2);
+                  CHECK(nir_intrinsic_component(intr) == 3);
                   ++load_leaf_1024;
                } else if (nir_intrinsic_base(intr) == 2432) {
                   ++load_inst_2432;
