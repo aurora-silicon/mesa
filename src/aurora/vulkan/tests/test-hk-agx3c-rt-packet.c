@@ -204,7 +204,216 @@ main(void)
       EXPECT(fb2.ones, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
       EXPECT(fb2.zeros & SpvRayFlagsNoOpaqueKHRMask, SpvRayFlagsNoOpaqueKHRMask);
       EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(dyn_xor, 0)), 1);
+
+      /* Acyclic nir_phi merges across if/else, plus conversions/extracts. */
+      nir_def *cond = nir_ine_imm(&db, u, 0);
+      nir_push_if(&db, cond);
+      nir_def *arm_op_sa =
+         nir_imm_int(&db, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+      nir_def *arm_op = nir_imm_int(&db, SpvRayFlagsOpaqueKHRMask);
+      nir_push_else(&db, NULL);
+      nir_def *arm_cno_sa = nir_imm_int(
+         &db, SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+      nir_def *arm_cno = nir_imm_int(&db, SpvRayFlagsCullNoOpaqueKHRMask);
+      nir_def *arm_st = nir_imm_int(&db, SpvRayFlagsSkipTrianglesKHRMask);
+      nir_def *arm_no = nir_imm_int(&db, SpvRayFlagsNoOpaqueKHRMask);
+      nir_pop_if(&db, NULL);
+      nir_def *phi_oc_sa = nir_if_phi(&db, arm_op_sa, arm_cno_sa);
+      nir_def *phi_oc = nir_if_phi(&db, arm_op, arm_cno);
+      nir_def *phi_os = nir_if_phi(&db, arm_op, arm_st);
+      nir_def *phi_on = nir_if_phi(&db, arm_op, arm_no);
+
+      EXPECT(nir_def_instr(phi_oc_sa)->type, nir_instr_type_phi);
+      struct hk_m5_rt_flag_bits fb_phi =
+         hk_m5_rt_analyze_flags(nir_get_scalar(phi_oc_sa, 0));
+      EXPECT(fb_phi.ones, SpvRayFlagsSkipAABBsKHRMask);
+      EXPECT(fb_phi.zeros, ~(SpvRayFlagsOpaqueKHRMask |
+                             SpvRayFlagsCullNoOpaqueKHRMask |
+                             SpvRayFlagsSkipAABBsKHRMask));
+      EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(phi_oc_sa, 0)), 1);
+      EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(phi_on, 0)), 0);
+
+      /* TraceRay flag specialization across phi(Opaque, CullNoOpaque) and
+       * phi(Opaque, SkipTriangles), with positive and negative has_isec cases. */
+      bool has_isec = true, has_ahit = true, drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_oc, false, false, &has_isec,
+                                           &has_ahit, true, &drain_only);
+      EXPECT(has_isec, 1);
+      EXPECT(has_ahit, 0);
+      EXPECT(drain_only, 0);
+
+      has_isec = false;
+      has_ahit = true;
+      drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_oc, false, false, &has_isec,
+                                           &has_ahit, true, &drain_only);
+      EXPECT(has_ahit, 0);
+      EXPECT(drain_only, 1);
+
+      has_isec = false;
+      has_ahit = true;
+      drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_oc, false, false, &has_isec,
+                                           &has_ahit, false, &drain_only);
+      EXPECT(has_ahit, 0);
+      EXPECT(drain_only, 1);
+
+      has_isec = false;
+      has_ahit = true;
+      drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_os, false, false, &has_isec,
+                                           &has_ahit, true, &drain_only);
+      EXPECT(has_ahit, 0);
+      EXPECT(drain_only, 1);
+
+      /* Negative: SkipTriangles does not exclude AABB any-hit when has_isec. */
+      has_isec = true;
+      has_ahit = true;
+      drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_os, false, false, &has_isec,
+                                           &has_ahit, true, &drain_only);
+      EXPECT(has_isec, 1);
+      EXPECT(has_ahit, 1);
+      EXPECT(drain_only, 0);
+
+      /* Negative: NoOpaque arm keeps any-hit live. */
+      has_isec = false;
+      has_ahit = true;
+      drain_only = false;
+      (void)hk_m5_rt_trace_ray_query_flags(&db, phi_on, false, false, &has_isec,
+                                           &has_ahit, true, &drain_only);
+      EXPECT(has_ahit, 1);
+      EXPECT(drain_only, 0);
+
+      /* Narrowing conversions and bitfield extracts prove upper zero bits. */
+      nir_def *b2i_dyn = nir_b2i32(&db, cond);
+      struct hk_m5_rt_flag_bits fb_b2i =
+         hk_m5_rt_analyze_flags(nir_get_scalar(b2i_dyn, 0));
+      EXPECT(fb_b2i.ones, 0);
+      EXPECT(fb_b2i.zeros, ~1u);
+
+      nir_def *b2i_const = nir_b2i32(&db, nir_imm_true(&db));
+      struct hk_m5_rt_flag_bits fb_b2ic =
+         hk_m5_rt_analyze_flags(nir_get_scalar(b2i_const, 0));
+      EXPECT(fb_b2ic.ones, 1u);
+      EXPECT(fb_b2ic.zeros, ~1u);
+
+      nir_def *u8_dyn = nir_u2u32(
+         &db, nir_load_global(&db, 1, 8, nir_imm_int64(&db, 0x2008), .align_mul = 1));
+      struct hk_m5_rt_flag_bits fb_u8 =
+         hk_m5_rt_analyze_flags(nir_get_scalar(u8_dyn, 0));
+      EXPECT(fb_u8.ones, 0);
+      EXPECT(fb_u8.zeros, ~0xffu);
+
+      nir_def *u16_dyn = nir_u2u32(
+         &db, nir_load_global(&db, 1, 16, nir_imm_int64(&db, 0x200a), .align_mul = 2));
+      struct hk_m5_rt_flag_bits fb_u16 =
+         hk_m5_rt_analyze_flags(nir_get_scalar(u16_dyn, 0));
+      EXPECT(fb_u16.ones, 0);
+      EXPECT(fb_u16.zeros, ~0xffffu);
+
+      nir_def *u8_const =
+         nir_u2u32(&db, nir_imm_intN_t(&db, SpvRayFlagsOpaqueKHRMask, 8));
+      struct hk_m5_rt_flag_bits fb_u8c =
+         hk_m5_rt_analyze_flags(nir_get_scalar(u8_const, 0));
+      EXPECT(fb_u8c.ones, SpvRayFlagsOpaqueKHRMask);
+      EXPECT(fb_u8c.zeros, ~SpvRayFlagsOpaqueKHRMask);
+
+      nir_def *ex8_c = nir_extract_u8(
+         &db, nir_ior_imm(&db, u, (uint32_t)SpvRayFlagsOpaqueKHRMask << 8),
+         nir_imm_int(&db, 1));
+      struct hk_m5_rt_flag_bits fb_ex8c =
+         hk_m5_rt_analyze_flags(nir_get_scalar(ex8_c, 0));
+      EXPECT(fb_ex8c.ones, SpvRayFlagsOpaqueKHRMask);
+      EXPECT(fb_ex8c.zeros, ~0xffu);
+
+      nir_def *ex8_d = nir_extract_u8(&db, u, v);
+      struct hk_m5_rt_flag_bits fb_ex8d =
+         hk_m5_rt_analyze_flags(nir_get_scalar(ex8_d, 0));
+      EXPECT(fb_ex8d.ones, 0);
+      EXPECT(fb_ex8d.zeros, ~0xffu);
+
+      nir_def *ex16_c = nir_extract_u16(
+         &db, nir_ior_imm(&db, u, (uint32_t)SpvRayFlagsSkipAABBsKHRMask << 16),
+         nir_imm_int(&db, 1));
+      struct hk_m5_rt_flag_bits fb_ex16c =
+         hk_m5_rt_analyze_flags(nir_get_scalar(ex16_c, 0));
+      EXPECT(fb_ex16c.ones, SpvRayFlagsSkipAABBsKHRMask);
+      EXPECT(fb_ex16c.zeros, ~0xffffu);
+
+      nir_def *bfe_c = nir_ubitfield_extract(
+         &db, nir_ior_imm(&db, u, (uint32_t)SpvRayFlagsOpaqueKHRMask << 4),
+         nir_imm_int(&db, 4), nir_imm_int(&db, 4));
+      struct hk_m5_rt_flag_bits fb_bfec =
+         hk_m5_rt_analyze_flags(nir_get_scalar(bfe_c, 0));
+      EXPECT(fb_bfec.ones, SpvRayFlagsOpaqueKHRMask);
+      EXPECT(fb_bfec.zeros, ~0xfu);
+
+      nir_def *bfe_d = nir_ubitfield_extract(&db, u, v, nir_imm_int(&db, 8));
+      struct hk_m5_rt_flag_bits fb_bfed =
+         hk_m5_rt_analyze_flags(nir_get_scalar(bfe_d, 0));
+      EXPECT(fb_bfed.ones, 0);
+      EXPECT(fb_bfed.zeros, ~0xffu);
+
+      nir_def *bfe_zero = nir_ubitfield_extract(&db, u, v, nir_imm_int(&db, 0));
+      struct hk_m5_rt_flag_bits fb_bfe0 =
+         hk_m5_rt_analyze_flags(nir_get_scalar(bfe_zero, 0));
+      EXPECT(fb_bfe0.ones, 0);
+      EXPECT(fb_bfe0.zeros, UINT32_MAX);
+
+      /* Negative: out-of-range bitfield extract fails closed. */
+      nir_def *bfe_oob = nir_ubitfield_extract(
+         &db, u, nir_imm_int(&db, 30), nir_imm_int(&db, 4));
+      struct hk_m5_rt_flag_bits fb_oob =
+         hk_m5_rt_analyze_flags(nir_get_scalar(bfe_oob, 0));
+      EXPECT(fb_oob.ones, 0);
+      EXPECT(fb_oob.zeros, 0);
+
+      nir_validate_shader(db.shader, "flags");
       ralloc_free(db.shader);
+
+      /* Negative: cyclic loop-carried nir_phi must fail closed without
+       * infinite recursion. */
+      nir_builder cb =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "phi_cyc");
+      nir_def *cu = nir_load_global(&cb, 1, 32, nir_imm_int64(&cb, 0x2000), .align_mul = 4);
+      nir_variable *fv = nir_local_variable_create(cb.impl, glsl_uint_type(), "fv");
+      nir_store_var(&cb, fv,
+                    nir_imm_int(&cb, SpvRayFlagsOpaqueKHRMask |
+                                     SpvRayFlagsSkipAABBsKHRMask),
+                    1);
+      nir_loop *loop = nir_push_loop(&cb);
+      {
+         nir_def *cur = nir_load_var(&cb, fv);
+         nir_store_global(&cb, cur, nir_imm_int64(&cb, 0x2010), .align_mul = 4,
+                          .write_mask = 1);
+         nir_break_if(&cb, nir_ine_imm(&cb, cu, 0));
+         nir_store_var(&cb, fv, nir_ior(&cb, cur, cu), 1);
+      }
+      nir_pop_loop(&cb, loop);
+      NIR_PASS(_, cb.shader, nir_lower_vars_to_ssa);
+      nir_validate_shader(cb.shader, "phi_cyc");
+
+      nir_def *loop_phi = NULL;
+      nir_foreach_block(block, cb.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_global) {
+               loop_phi = nir_instr_as_intrinsic(instr)->src[0].ssa;
+            }
+         }
+      }
+      EXPECT(loop_phi != NULL, 1);
+      if (loop_phi) {
+         EXPECT(nir_def_instr(loop_phi)->type, nir_instr_type_phi);
+         struct hk_m5_rt_flag_bits fb_cyc =
+            hk_m5_rt_analyze_flags(nir_get_scalar(loop_phi, 0));
+         EXPECT(fb_cyc.ones, 0);
+         EXPECT(fb_cyc.zeros, 0);
+         EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(loop_phi, 0)), 0);
+      }
+      ralloc_free(cb.shader);
    }
 
    /* Bound encoding rounds up. */

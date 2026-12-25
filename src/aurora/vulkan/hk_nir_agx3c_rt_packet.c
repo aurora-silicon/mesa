@@ -16,6 +16,8 @@
  * box. Eight ulps of binary32 at that distance, then one more ulp outward. */
 #define HK_M5_RT_BOUND_SCALE (1.0f / (1 << 20))
 
+#define HK_M5_RT_FLAG_PHI_MAX_DEPTH 16
+
 static struct hk_m5_rt_flag_bits
 common_flag_bits(struct hk_m5_rt_flag_bits a, struct hk_m5_rt_flag_bits b)
 {
@@ -23,9 +25,15 @@ common_flag_bits(struct hk_m5_rt_flag_bits a, struct hk_m5_rt_flag_bits b)
 }
 
 static struct hk_m5_rt_flag_bits
-analyze_flags_rec(nir_scalar flags, unsigned *budget)
+analyze_flags_rec(nir_scalar flags, unsigned *budget,
+                  nir_phi_instr *visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH],
+                  unsigned visited_count)
 {
    if (!flags.def || !*budget)
+      return (struct hk_m5_rt_flag_bits){0};
+   flags = nir_scalar_chase_movs(flags);
+   if (!flags.def || flags.def->bit_size != 32 ||
+       flags.comp >= flags.def->num_components)
       return (struct hk_m5_rt_flag_bits){0};
    --(*budget);
 
@@ -33,54 +41,163 @@ analyze_flags_rec(nir_scalar flags, unsigned *budget)
       uint32_t v = nir_scalar_as_uint(flags);
       return (struct hk_m5_rt_flag_bits){v, ~v};
    }
+
+   nir_instr *instr = nir_def_instr(flags.def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned i = 0; i < visited_count; ++i) {
+         if (visited[i] == phi)
+            return (struct hk_m5_rt_flag_bits){0};
+      }
+      if (visited_count >= HK_M5_RT_FLAG_PHI_MAX_DEPTH ||
+          exec_list_is_empty(&phi->srcs))
+         return (struct hk_m5_rt_flag_bits){0};
+      visited[visited_count] = phi;
+      struct hk_m5_rt_flag_bits acc = {0};
+      bool first = true;
+      nir_foreach_phi_src(src, phi) {
+         struct hk_m5_rt_flag_bits s = analyze_flags_rec(
+            nir_get_scalar(src->src.ssa, flags.comp), budget, visited,
+            visited_count + 1);
+         if (first) {
+            acc = s;
+            first = false;
+         } else {
+            acc = common_flag_bits(acc, s);
+         }
+         if (!acc.ones && !acc.zeros)
+            return acc;
+      }
+      return acc;
+   }
+
    if (!nir_scalar_is_alu(flags))
       return (struct hk_m5_rt_flag_bits){0};
 
    switch (nir_scalar_alu_op(flags)) {
    case nir_op_iand: {
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
+      struct hk_m5_rt_flag_bits b = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), budget, visited, visited_count);
       return (struct hk_m5_rt_flag_bits){a.ones & b.ones, a.zeros | b.zeros};
    }
    case nir_op_ior: {
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
+      struct hk_m5_rt_flag_bits b = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), budget, visited, visited_count);
       return (struct hk_m5_rt_flag_bits){a.ones | b.ones, a.zeros & b.zeros};
    }
    case nir_op_bcsel: {
-      struct hk_m5_rt_flag_bits t =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      struct hk_m5_rt_flag_bits f =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 2), budget);
+      struct hk_m5_rt_flag_bits t = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), budget, visited, visited_count);
+      struct hk_m5_rt_flag_bits f = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 2), budget, visited, visited_count);
       return common_flag_bits(t, f);
    }
    case nir_op_ixor: {
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
+      struct hk_m5_rt_flag_bits b = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), budget, visited, visited_count);
       return (struct hk_m5_rt_flag_bits){
          (a.ones & b.zeros) | (a.zeros & b.ones),
          (a.ones & b.ones) | (a.zeros & b.zeros),
       };
    }
    case nir_op_inot: {
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
       return (struct hk_m5_rt_flag_bits){a.zeros, a.ones};
+   }
+   case nir_op_b2i32: {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 0));
+      if (s0.def && nir_scalar_is_const(s0)) {
+         uint32_t v = nir_scalar_as_bool(s0) ? 1u : 0u;
+         return (struct hk_m5_rt_flag_bits){v, ~v};
+      }
+      return (struct hk_m5_rt_flag_bits){0, ~1u};
+   }
+   case nir_op_u2u32: {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 0));
+      if (!s0.def)
+         return (struct hk_m5_rt_flag_bits){0};
+      if (s0.def->bit_size == 32)
+         return analyze_flags_rec(s0, budget, visited, visited_count);
+      if (s0.def->bit_size < 32) {
+         const uint32_t mask = BITFIELD_MASK(s0.def->bit_size);
+         if (nir_scalar_is_const(s0)) {
+            uint32_t v = (uint32_t)nir_scalar_as_uint(s0) & mask;
+            return (struct hk_m5_rt_flag_bits){v, ~v};
+         }
+         return (struct hk_m5_rt_flag_bits){0, ~mask};
+      }
+      if (nir_scalar_is_const(s0)) {
+         uint32_t v = (uint32_t)nir_scalar_as_uint(s0);
+         return (struct hk_m5_rt_flag_bits){v, ~v};
+      }
+      return (struct hk_m5_rt_flag_bits){0};
+   }
+   case nir_op_extract_u8:
+   case nir_op_extract_u16: {
+      const bool is_u8 = nir_scalar_alu_op(flags) == nir_op_extract_u8;
+      const uint32_t mask = is_u8 ? 0xffu : 0xffffu;
+      const unsigned shift_mul = is_u8 ? 8u : 16u;
+      const unsigned max_idx = is_u8 ? 4u : 2u;
+      nir_scalar idx_s =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 1));
+      nir_scalar src0 = nir_scalar_chase_alu_src(flags, 0);
+      if (idx_s.def && nir_scalar_is_const(idx_s) && src0.def &&
+          src0.def->bit_size == 32) {
+         const uint64_t idx = nir_scalar_as_uint(idx_s);
+         if (idx < max_idx) {
+            const unsigned sh = (unsigned)idx * shift_mul;
+            struct hk_m5_rt_flag_bits a =
+               analyze_flags_rec(src0, budget, visited, visited_count);
+            return (struct hk_m5_rt_flag_bits){
+               (a.ones >> sh) & mask,
+               ((a.zeros >> sh) & mask) | ~mask,
+            };
+         }
+      }
+      return (struct hk_m5_rt_flag_bits){0, ~mask};
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits_s =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 2));
+      if (!bits_s.def || !nir_scalar_is_const(bits_s))
+         return (struct hk_m5_rt_flag_bits){0};
+      const int64_t width = nir_scalar_as_int(bits_s);
+      if (width == 0)
+         return (struct hk_m5_rt_flag_bits){0, UINT32_MAX};
+      if (width < 0 || width > 32)
+         return (struct hk_m5_rt_flag_bits){0};
+      const uint32_t mask = BITFIELD_MASK((unsigned)width);
+      nir_scalar off_s =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 1));
+      if (off_s.def && nir_scalar_is_const(off_s)) {
+         const int64_t off = nir_scalar_as_int(off_s);
+         if (off < 0 || off + width > 32)
+            return (struct hk_m5_rt_flag_bits){0};
+         struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+            nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
+         return (struct hk_m5_rt_flag_bits){
+            (a.ones >> (unsigned)off) & mask,
+            ((a.zeros >> (unsigned)off) & mask) | ~mask,
+         };
+      }
+      return (struct hk_m5_rt_flag_bits){0, ~mask};
    }
    case nir_op_ishl:
    case nir_op_ushr: {
-      nir_scalar shift = nir_scalar_chase_alu_src(flags, 1);
-      if (!nir_scalar_is_const(shift))
+      nir_scalar shift =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(flags, 1));
+      if (!shift.def || !nir_scalar_is_const(shift))
          return (struct hk_m5_rt_flag_bits){0};
       const unsigned n = nir_scalar_as_uint(shift) & 31;
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
       if (nir_scalar_alu_op(flags) == nir_op_ishl)
          return (struct hk_m5_rt_flag_bits){a.ones << n,
                                            (a.zeros << n) | BITFIELD_MASK(n)};
@@ -90,10 +207,10 @@ analyze_flags_rec(nir_scalar flags, unsigned *budget)
    case nir_op_iadd: {
       /* A sum has no set bit below the lowest bit either addend may set, nor
        * above one past the highest. */
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), budget, visited, visited_count);
+      struct hk_m5_rt_flag_bits b = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), budget, visited, visited_count);
       const uint32_t maybe = ~a.zeros | ~b.zeros;
       if (!maybe)
          return (struct hk_m5_rt_flag_bits){0, UINT32_MAX};
@@ -112,53 +229,88 @@ struct hk_m5_rt_flag_bits
 hk_m5_rt_analyze_flags(nir_scalar flags)
 {
    unsigned budget = 64;
-   return analyze_flags_rec(flags, &budget);
+   nir_phi_instr *visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH] = {0};
+   return analyze_flags_rec(flags, &budget, visited, 0);
 }
 
 static bool
-no_nonopaque_triangles_rec(nir_scalar flags, unsigned *budget)
+no_nonopaque_rec(nir_scalar flags, uint32_t elim_mask, unsigned *budget,
+                 nir_phi_instr *visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH],
+                 unsigned visited_count)
 {
    if (!flags.def || !*budget)
       return false;
+   flags = nir_scalar_chase_movs(flags);
+   if (!flags.def || flags.def->bit_size != 32 ||
+       flags.comp >= flags.def->num_components)
+      return false;
    --(*budget);
 
-   const uint32_t elim = SpvRayFlagsOpaqueKHRMask |
-                         SpvRayFlagsCullNoOpaqueKHRMask |
-                         SpvRayFlagsSkipTrianglesKHRMask;
    unsigned sub_budget = 64;
-   struct hk_m5_rt_flag_bits bits = analyze_flags_rec(flags, &sub_budget);
-   if ((bits.zeros & SpvRayFlagsNoOpaqueKHRMask) && (bits.ones & elim))
+   nir_phi_instr *sub_visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH] = {0};
+   struct hk_m5_rt_flag_bits bits =
+      analyze_flags_rec(flags, &sub_budget, sub_visited, 0);
+   if ((bits.zeros & SpvRayFlagsNoOpaqueKHRMask) && (bits.ones & elim_mask))
       return true;
+
+   nir_instr *instr = nir_def_instr(flags.def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned i = 0; i < visited_count; ++i) {
+         if (visited[i] == phi)
+            return false;
+      }
+      if (visited_count >= HK_M5_RT_FLAG_PHI_MAX_DEPTH ||
+          exec_list_is_empty(&phi->srcs))
+         return false;
+      visited[visited_count] = phi;
+      nir_foreach_phi_src(src, phi) {
+         if (!no_nonopaque_rec(nir_get_scalar(src->src.ssa, flags.comp),
+                               elim_mask, budget, visited, visited_count + 1))
+            return false;
+      }
+      return true;
+   }
+
    if (!nir_scalar_is_alu(flags))
       return false;
 
    switch (nir_scalar_alu_op(flags)) {
    case nir_op_bcsel:
-      return no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 1),
-                                        budget) &&
-             no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 2),
-                                        budget);
+      return no_nonopaque_rec(nir_scalar_chase_alu_src(flags, 1), elim_mask,
+                              budget, visited, visited_count) &&
+             no_nonopaque_rec(nir_scalar_chase_alu_src(flags, 2), elim_mask,
+                              budget, visited, visited_count);
    case nir_op_ior: {
       unsigned b0 = 64, b1 = 64;
-      struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), &b0);
-      struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), &b1);
+      struct hk_m5_rt_flag_bits a = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 0), &b0, sub_visited, 0);
+      struct hk_m5_rt_flag_bits b = analyze_flags_rec(
+         nir_scalar_chase_alu_src(flags, 1), &b1, sub_visited, 0);
       if (!((a.zeros & b.zeros) & SpvRayFlagsNoOpaqueKHRMask))
          return false;
-      return no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 0),
-                                        budget) ||
-             no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 1),
-                                        budget);
+      return no_nonopaque_rec(nir_scalar_chase_alu_src(flags, 0), elim_mask,
+                              budget, visited, visited_count) ||
+             no_nonopaque_rec(nir_scalar_chase_alu_src(flags, 1), elim_mask,
+                              budget, visited, visited_count);
    }
    case nir_op_iand: {
       unsigned b0 = 64, b1 = 64;
+      nir_scalar s0 = nir_scalar_chase_alu_src(flags, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(flags, 1);
       struct hk_m5_rt_flag_bits a =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), &b0);
+         analyze_flags_rec(s0, &b0, sub_visited, 0);
       struct hk_m5_rt_flag_bits b =
-         analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), &b1);
-      return ((a.zeros | b.zeros) & SpvRayFlagsNoOpaqueKHRMask) &&
-             ((a.ones & b.ones) & elim);
+         analyze_flags_rec(s1, &b1, sub_visited, 0);
+      if (!((a.zeros | b.zeros) & SpvRayFlagsNoOpaqueKHRMask))
+         return false;
+      if ((a.ones & b.ones) & elim_mask)
+         return true;
+      const uint32_t m0 = elim_mask & b.ones;
+      if (m0 && no_nonopaque_rec(s0, m0, budget, visited, visited_count))
+         return true;
+      const uint32_t m1 = elim_mask & a.ones;
+      return m1 && no_nonopaque_rec(s1, m1, budget, visited, visited_count);
    }
    default:
       return false;
@@ -168,8 +320,12 @@ no_nonopaque_triangles_rec(nir_scalar flags, unsigned *budget)
 bool
 hk_m5_rt_no_nonopaque_triangles(nir_scalar flags)
 {
+   const uint32_t elim = SpvRayFlagsOpaqueKHRMask |
+                         SpvRayFlagsCullNoOpaqueKHRMask |
+                         SpvRayFlagsSkipTrianglesKHRMask;
    unsigned budget = 32;
-   return no_nonopaque_triangles_rec(flags, &budget);
+   nir_phi_instr *visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH] = {0};
+   return no_nonopaque_rec(flags, elim, &budget, visited, 0);
 }
 
 nir_def *
@@ -188,17 +344,18 @@ hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
       *has_isec = false;
 
    if (*has_ahit) {
-      const bool no_opaque_clear =
-         (in_bits.zeros & SpvRayFlagsNoOpaqueKHRMask) != 0;
-      const bool forced_or_culled =
-         no_opaque_clear &&
-         (in_bits.ones & (SpvRayFlagsOpaqueKHRMask |
-                          SpvRayFlagsCullNoOpaqueKHRMask)) != 0;
+      const uint32_t elim_mask =
+         SpvRayFlagsOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask |
+         (*has_isec ? 0u : SpvRayFlagsSkipTrianglesKHRMask);
       const bool all_skipped =
          !*has_isec &&
          (pipeline_skip_triangles ||
           (in_bits.ones & SpvRayFlagsSkipTrianglesKHRMask) != 0);
-      if (forced_or_culled || all_skipped)
+      unsigned budget = 32;
+      nir_phi_instr *visited[HK_M5_RT_FLAG_PHI_MAX_DEPTH] = {0};
+      if (all_skipped ||
+          no_nonopaque_rec(nir_get_scalar(flags, 0), elim_mask, &budget,
+                           visited, 0))
          *has_ahit = false;
    }
 

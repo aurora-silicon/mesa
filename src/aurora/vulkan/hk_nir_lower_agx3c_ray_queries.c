@@ -67,7 +67,7 @@
 #define M5_NODE_CAPACITY_MASK  0x7u
 
 /* Child box quantization: lower X, Y, Z then upper X, Y, Z. */
-static const unsigned m5_box_shift[6] = {57, 50, 43, 36, 29, 22};
+/* A node's child records follow its header (64 bytes per slot). */
 
 /* Triangle pair record, 64 bytes: marker (opacity type), X, Y and Z of four
  * vertices, geometry index, primitive words of triangles A = (v0, v1, v2)
@@ -557,48 +557,82 @@ m5_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def *v2_x)
    return nir_iand(b, nir_fle_imm(b, e0, 0.0), nir_fgt_imm(b, e1, 0.0));
 }
 
-/* Watertight ray/triangle test (Woop, Benthin and Wald 2013, with the tie
- * rule of hk_nir_ray_tracing.c). Returns (t, det, b1, b2), where b1 and b2
- * are the barycentrics of v1 and v2; hit is set when the ray's line meets
- * the triangle with a nonzero determinant. */
+/* Watertight 4-select ray shear basis (Woop et al. 2013), matching
+ * hk_agx3c_rt.c. z is the major axis; swapping x and y when x_over_y !=
+ * xy_over_z negates every edge function, folded into swapped alongside dz < 0. */
+struct m5_shear {
+   nir_def *x_over_y;  /* |dx| >= |dy| */
+   nir_def *xy_over_z; /* max(|dx|, |dy|) >= |dz| */
+   nir_def *swapped;   /* (z component < 0) ^ (x and y exchanged) */
+   nir_def *sx, *sy, *sz;
+};
+
+static nir_def *
+m5_shear_permute(nir_builder *b, const struct m5_shear *s, nir_def *v)
+{
+   nir_def *v0 = nir_channel(b, v, 0);
+   nir_def *v1 = nir_channel(b, v, 1);
+   nir_def *v2 = nir_channel(b, v, 2);
+   nir_def *larger = nir_bcsel(b, s->x_over_y, v0, v1);
+   nir_def *smaller = nir_bcsel(b, s->x_over_y, v1, v0);
+   return nir_vec3(b, smaller, nir_bcsel(b, s->xy_over_z, v2, larger),
+                   nir_bcsel(b, s->xy_over_z, larger, v2));
+}
+
+static struct m5_shear
+m5_shear_basis(nir_builder *b, nir_def *dir)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *abs_dir = nir_fabs(b, dir);
+   nir_def *ax = nir_channel(b, abs_dir, 0);
+   nir_def *ay = nir_channel(b, abs_dir, 1);
+   nir_def *az = nir_channel(b, abs_dir, 2);
+   struct m5_shear s = {
+      .x_over_y = nir_fge(b, ax, ay),
+      .xy_over_z = nir_fge(b, nir_fmax(b, ax, ay), az),
+   };
+   nir_def *d = m5_shear_permute(b, &s, dir);
+   nir_def *dz = nir_channel(b, d, 2);
+   s.sz = nir_frcp(b, dz);
+   s.sx = nir_fmul(b, nir_channel(b, d, 0), s.sz);
+   s.sy = nir_fmul(b, nir_channel(b, d, 1), s.sz);
+   s.swapped = nir_ixor(b, nir_flt_imm(b, dz, 0.0f),
+                        nir_ixor(b, s.x_over_y, s.xy_over_z));
+   b->fp_math_ctrl = fp_math_ctrl;
+   return s;
+}
+
+/* Watertight ray/triangle test (Woop, Benthin and Wald 2013, matching
+ * hk_agx3c_rt.c). Returns (t, b1, b2), where b1 and b2 are the barycentrics
+ * of v1 and v2; hit is set when the ray's line meets the triangle with a
+ * nonzero determinant, and frontface reflects the unflipped triangle winding. */
 static nir_def *
 m5_intersect_triangle(nir_builder *b, nir_def *v[3], nir_def *origin,
-                      nir_def *dir, nir_def **hit)
+                      const struct m5_shear *s, nir_def **hit,
+                      nir_def **frontface)
 {
    /* No contraction: the two triangles sharing an edge must compute
     * exactly negated edge functions for the tie rule to hold. */
    uint32_t fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl |= nir_fp_exact;
-   nir_def *abs_dir = nir_fabs(b, dir);
-   nir_def *ax_ = nir_channel(b, abs_dir, 0), *ay_ = nir_channel(b, abs_dir, 1),
-           *az_ = nir_channel(b, abs_dir, 2);
-   nir_def *kz = nir_bcsel(
-      b, nir_fge(b, ax_, ay_),
-      nir_bcsel(b, nir_fge(b, ax_, az_), nir_imm_int(b, 0), nir_imm_int(b, 2)),
-      nir_bcsel(b, nir_fge(b, ay_, az_), nir_imm_int(b, 1), nir_imm_int(b, 2)));
-   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
-   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
-   /* Swap kx and ky to preserve the winding when the major axis is negative. */
-   nir_def *neg = nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f);
-   nir_def *kx2 = nir_bcsel(b, neg, ky, kx);
-   nir_def *ky2 = nir_bcsel(b, neg, kx, ky);
-   kx = kx2;
-   ky = ky2;
 
-   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
-   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
-   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+   nir_def *pa = m5_shear_permute(b, s, nir_fsub(b, v[0], origin));
+   nir_def *pb = m5_shear_permute(b, s, nir_fsub(b, v[1], origin));
+   nir_def *pc = m5_shear_permute(b, s, nir_fsub(b, v[2], origin));
 
-   nir_def *va = nir_fsub(b, v[0], origin);
-   nir_def *vb = nir_fsub(b, v[1], origin);
-   nir_def *vc = nir_fsub(b, v[2], origin);
+   nir_def *paz = nir_channel(b, pa, 2);
+   nir_def *pbz = nir_channel(b, pb, 2);
+   nir_def *pcz = nir_channel(b, pc, 2);
+   nir_def *neg_sx = nir_fneg(b, s->sx);
+   nir_def *neg_sy = nir_fneg(b, s->sy);
 
-#define SHEAR(p, k, s) \
-   nir_fsub(b, nir_vector_extract(b, p, k), nir_fmul(b, s, nir_vector_extract(b, p, kz)))
-   nir_def *ax = SHEAR(va, kx, sx), *ay = SHEAR(va, ky, sy);
-   nir_def *bx = SHEAR(vb, kx, sx), *by = SHEAR(vb, ky, sy);
-   nir_def *cx = SHEAR(vc, kx, sx), *cy = SHEAR(vc, ky, sy);
-#undef SHEAR
+   nir_def *ax = nir_ffma(b, neg_sx, paz, nir_channel(b, pa, 0));
+   nir_def *ay = nir_ffma(b, neg_sy, paz, nir_channel(b, pa, 1));
+   nir_def *bx = nir_ffma(b, neg_sx, pbz, nir_channel(b, pb, 0));
+   nir_def *by = nir_ffma(b, neg_sy, pbz, nir_channel(b, pb, 1));
+   nir_def *cx = nir_ffma(b, neg_sx, pcz, nir_channel(b, pc, 0));
+   nir_def *cy = nir_ffma(b, neg_sy, pcz, nir_channel(b, pc, 1));
 
    nir_def *u = nir_fsub(b, nir_fmul(b, cx, by), nir_fmul(b, cy, bx));
    nir_def *vv = nir_fsub(b, nir_fmul(b, ax, cy), nir_fmul(b, ay, cx));
@@ -610,42 +644,64 @@ m5_intersect_triangle(nir_builder *b, nir_def *v[3], nir_def *origin,
                               nir_fgt_imm(b, w, 0.0f));
    nir_def *inside = nir_inot(b, nir_iand(b, any_neg, any_pos));
 
-   /* A ray through an edge or vertex: report it for one triangle only. */
+   /* A ray through an edge or vertex: report it for one triangle only.
+    * s->swapped restores the x/y order the ownership rules are stated in. */
    nir_def *edge_a = nir_feq_imm(b, u, 0.0f);
    nir_def *edge_b = nir_feq_imm(b, vv, 0.0f);
    nir_def *edge_c = nir_feq_imm(b, w, 0.0f);
    nir_def *tie = inside;
-   nir_push_if(b, nir_ior(b, edge_a, nir_ior(b, edge_b, edge_c)));
+   nir_push_if(b, nir_iand(b, inside,
+                           nir_ior(b, edge_a, nir_ior(b, edge_b, edge_c))));
    {
+      nir_def *tax = nir_bcsel(b, s->swapped, ay, ax);
+      nir_def *tay = nir_bcsel(b, s->swapped, ax, ay);
+      nir_def *tbx = nir_bcsel(b, s->swapped, by, bx);
+      nir_def *tby = nir_bcsel(b, s->swapped, bx, by);
+      nir_def *tcx = nir_bcsel(b, s->swapped, cy, cx);
+      nir_def *tcy = nir_bcsel(b, s->swapped, cx, cy);
       nir_def *own_edge =
-         nir_ior(b, nir_ior(b, nir_iand(b, edge_a, m5_intersect_edge(b, bx, by, cx, cy)),
-                            nir_iand(b, edge_b, m5_intersect_edge(b, cx, cy, ax, ay))),
-                 nir_iand(b, edge_c, m5_intersect_edge(b, ax, ay, bx, by)));
+         nir_ior(b, nir_ior(b, nir_iand(b, edge_a, m5_intersect_edge(b, tbx, tby, tcx, tcy)),
+                            nir_iand(b, edge_b, m5_intersect_edge(b, tcx, tcy, tax, tay))),
+                 nir_iand(b, edge_c, m5_intersect_edge(b, tax, tay, tbx, tby)));
       nir_def *vert_a = nir_iand(b, edge_b, edge_c);
       nir_def *vert_b = nir_iand(b, edge_a, edge_c);
       nir_def *vert_c = nir_iand(b, edge_a, edge_b);
       nir_def *own_vertex =
-         nir_ior(b, nir_ior(b, nir_iand(b, vert_a, m5_intersect_vertex(b, ax, bx, cx)),
-                            nir_iand(b, vert_b, m5_intersect_vertex(b, bx, cx, ax))),
-                 nir_iand(b, vert_c, m5_intersect_vertex(b, cx, ax, bx)));
+         nir_ior(b, nir_ior(b, nir_iand(b, vert_a, m5_intersect_vertex(b, tax, tbx, tcx)),
+                            nir_iand(b, vert_b, m5_intersect_vertex(b, tbx, tcx, tax))),
+                 nir_iand(b, vert_c, m5_intersect_vertex(b, tcx, tax, tbx)));
       nir_def *is_vertex = nir_ior(b, nir_ior(b, vert_a, vert_b), vert_c);
-      tie = nir_iand(b, inside,
-                     nir_iand(b, own_edge, nir_ior(b, nir_inot(b, is_vertex), own_vertex)));
+      tie = nir_iand(b, own_edge, nir_ior(b, nir_inot(b, is_vertex), own_vertex));
    }
    nir_pop_if(b, NULL);
    inside = nir_if_phi(b, tie, inside);
 
-   nir_def *det = nir_fadd(b, u, nir_fadd(b, vv, w));
-   nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, va, kz));
-   nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, vb, kz));
-   nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, vc, kz));
-   nir_def *t = nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, vv, bz)),
-                         nir_fmul(b, w, cz));
-   nir_def *inv_det = nir_frcp(b, det);
+   /* Guard determinant, depth, reciprocal, and barycentrics behind coverage so
+    * missed triangles skip frcp(det) and 12 exact FP ops. */
+   nir_def *no_hit = nir_imm_false(b);
+   nir_def *no_res = nir_undef(b, 3, 32);
+   nir_def *hit_in = no_hit;
+   nir_def *ff_in = no_hit;
+   nir_def *res_in = no_res;
+   nir_push_if(b, inside);
+   {
+      nir_def *det = nir_fadd(b, u, nir_fadd(b, vv, w));
+      nir_def *az = nir_fmul(b, s->sz, paz);
+      nir_def *bz = nir_fmul(b, s->sz, pbz);
+      nir_def *cz = nir_fmul(b, s->sz, pcz);
+      nir_def *t = nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, vv, bz)),
+                            nir_fmul(b, w, cz));
+      nir_def *inv_det = nir_frcp(b, det);
+      hit_in = nir_fneu_imm(b, det, 0.0f);
+      ff_in = nir_ixor(b, nir_fgt_imm(b, det, 0.0f), s->swapped);
+      res_in = nir_vec3(b, nir_fmul(b, t, inv_det), nir_fmul(b, vv, inv_det),
+                        nir_fmul(b, w, inv_det));
+   }
+   nir_pop_if(b, NULL);
 
-   *hit = nir_iand(b, inside, nir_fneu_imm(b, det, 0.0f));
-   nir_def *res = nir_vec4(b, nir_fmul(b, t, inv_det), det, nir_fmul(b, vv, inv_det),
-                           nir_fmul(b, w, inv_det));
+   *hit = nir_if_phi(b, hit_in, no_hit);
+   *frontface = nir_if_phi(b, ff_in, no_hit);
+   nir_def *res = nir_if_phi(b, res_in, no_res);
    b->fp_math_ctrl = fp_math_ctrl;
    return res;
 }
@@ -740,6 +796,8 @@ struct m5_proceed {
    nir_variable *result;
    nir_variable *stop;
    nir_variable *inv_dir;
+   nir_variable *shear_s;
+   nir_variable *shear_bits;
 };
 
 /* Leave the traversal loop at the end of this iteration. The loop body is
@@ -769,12 +827,44 @@ m5_interval_upper(nir_builder *b, struct m5_proceed *p, nir_def *t, nir_def *tma
 }
 
 static void
+m5_store_shear(nir_builder *b, struct m5_proceed *p, nir_def *dir)
+{
+   if (!p->shear_s)
+      return;
+   struct m5_shear s = m5_shear_basis(b, dir);
+   nir_store_var(b, p->shear_s, nir_vec3(b, s.sx, s.sy, s.sz), 0x7);
+   nir_def *bits = nir_ior(
+      b, nir_b2i32(b, s.x_over_y),
+      nir_ior(b, nir_ishl_imm(b, nir_b2i32(b, s.xy_over_z), 1),
+              nir_ishl_imm(b, nir_b2i32(b, s.swapped), 2)));
+   nir_store_var(b, p->shear_bits, bits, 0x1);
+}
+
+static struct m5_shear
+m5_load_shear(nir_builder *b, struct m5_proceed *p, nir_def *dir)
+{
+   if (!p->shear_s)
+      return m5_shear_basis(b, dir);
+   nir_def *sv = nir_load_var(b, p->shear_s);
+   nir_def *bits = nir_load_var(b, p->shear_bits);
+   return (struct m5_shear){
+      .x_over_y = nir_test_mask(b, bits, 1u),
+      .xy_over_z = nir_test_mask(b, bits, 2u),
+      .swapped = nir_test_mask(b, bits, 4u),
+      .sx = nir_channel(b, sv, 0),
+      .sy = nir_channel(b, sv, 1),
+      .sz = nir_channel(b, sv, 2),
+   };
+}
+
+static void
 m5_store_traversal_ray(nir_builder *b, struct m5_proceed *p, nir_def *origin,
                        nir_def *dir)
 {
    rq_store(b, p->index, p->vars->trav_origin, origin);
    rq_store(b, p->index, p->vars->trav_direction, dir);
    nir_store_var(b, p->inv_dir, m5_inv_dir(b, dir), 0x7);
+   m5_store_shear(b, p, dir);
 }
 
 static void
@@ -916,11 +1006,20 @@ m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
 
    nir_def *mask = nir_imm_int(b, 0);
    for (unsigned t = 0; t < 8; ++t) {
-      nir_def *word = nir_pack_64_2x32_split(b, d[2 * t], d[2 * t + 1]);
-      nir_def *q[6];
-      for (unsigned i = 0; i < 6; ++i)
-         q[i] = nir_u2f32(b, nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, word, m5_box_shift[i])),
-                                         0x7f));
+      nir_def *lo_w = d[2 * t];
+      nir_def *hi_w = d[2 * t + 1];
+      /* Unpack the six 7-bit child coordinates directly from the 32-bit halves
+       * (lo.xyz at bits 57/50/43, hi.xyz at bits 36/29/22) without 64-bit
+       * shifts; hi.y straddles lo_w[31:29] and hi_w[3:0]. */
+      nir_def *q[6] = {
+         nir_u2f32(b, nir_ushr_imm(b, hi_w, 25)),
+         nir_u2f32(b, nir_ubitfield_extract_imm(b, hi_w, 18, 7)),
+         nir_u2f32(b, nir_ubitfield_extract_imm(b, hi_w, 11, 7)),
+         nir_u2f32(b, nir_ubitfield_extract_imm(b, hi_w, 4, 7)),
+         nir_u2f32(b, nir_ior(b, nir_ushr_imm(b, lo_w, 29),
+                              nir_ishl_imm(b, nir_iand_imm(b, hi_w, 0xf), 3))),
+         nir_u2f32(b, nir_ubitfield_extract_imm(b, lo_w, 22, 7)),
+      };
       nir_def *lo = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[0], q[1], q[2]), qstep));
       nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[3], q[4], q[5]), qstep));
       nir_def *hit = nir_iand(b, nir_ult(b, nir_imm_int(b, t), count),
@@ -1083,13 +1182,15 @@ m5_test_triangle(nir_builder *b, struct m5_proceed *p, nir_def *bit)
       };
       nir_def *word = nir_bcsel(b, second, word_b, word_a);
 
-      nir_def *hit;
-      nir_def *res = m5_intersect_triangle(b, tri, rq_load(b, p->index, vars->trav_origin),
-                                           rq_load(b, p->index, vars->trav_direction), &hit);
+      struct m5_shear shear =
+         m5_load_shear(b, p, rq_load(b, p->index, vars->trav_direction));
+      nir_def *hit, *frontface;
+      nir_def *res =
+         m5_intersect_triangle(b, tri, rq_load(b, p->index, vars->trav_origin),
+                               &shear, &hit, &frontface);
       nir_def *t = nir_channel(b, res, 0);
       nir_def *iflags = rq_load(b, p->index, vars->instance_flags);
 
-      nir_def *frontface = nir_fgt_imm(b, nir_channel(b, res, 1), 0.0f);
       frontface = nir_ixor(b, frontface, nir_test_mask(b, iflags, M5_INST_FLIP_FACING));
       nir_def *facing_cull = nir_bcsel(b, frontface, p->rf.cull_front, p->rf.cull_back);
       facing_cull = nir_iand(b, facing_cull,
@@ -1114,7 +1215,7 @@ m5_test_triangle(nir_builder *b, struct m5_proceed *p, nir_def *bit)
          rq_store(b, p->index, c->geometry, nir_iand_imm(b, d[13], M5_TRI_GEOMETRY_MASK));
          rq_store(b, p->index, c->barycentrics,
                   m5_rotate_barycentrics(b, nir_ushr_imm(b, word, M5_PRIM_ROTATION_SHIFT),
-                                         nir_channel(b, res, 2), nir_channel(b, res, 3)));
+                                         nir_channel(b, res, 1), nir_channel(b, res, 2)));
          rq_store(b, p->index, c->frontface, frontface);
          rq_store(b, p->index, c->opaque, opaque);
          rq_store(b, p->index, c->instance, rq_load(b, p->index, vars->instance));
@@ -2176,7 +2277,9 @@ m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
    nir_def *index = p->index;
    struct m5_rq_vars *vars = p->vars;
       p->rf = m5_ray_flags(b, rq_load(b, index, vars->flags));
-      nir_store_var(b, p->inv_dir, m5_inv_dir(b, rq_load(b, index, vars->trav_direction)), 0x7);
+      nir_def *trav_dir = rq_load(b, index, vars->trav_direction);
+      nir_store_var(b, p->inv_dir, m5_inv_dir(b, trav_dir), 0x7);
+      m5_store_shear(b, p, trav_dir);
 
       nir_loop *loop = nir_push_loop(b);
       {
@@ -2338,6 +2441,15 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       .stop = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_stop"),
       .inv_dir = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3),
                                            "rq_inv_dir"),
+      .shear_s = vars->short_stack
+                    ? NULL
+                    : nir_local_variable_create(b->impl,
+                                                glsl_vector_type(GLSL_TYPE_FLOAT, 3),
+                                                "rq_shear_s"),
+      .shear_bits = vars->short_stack
+                       ? NULL
+                       : nir_local_variable_create(b->impl, glsl_uint_type(),
+                                                   "rq_shear_bits"),
    };
    nir_store_var(b, p.result, nir_imm_false(b), 0x1);
    nir_store_var(b, p.stop, nir_imm_false(b), 0x1);
@@ -2987,35 +3099,6 @@ struct m5_rq_usage {
    struct hk_m5_rt_flag_bits flag_bits;
    unsigned num_inits;
 };
-
-static bool
-m5_flags_guarantee_skip_aabbs(nir_scalar s, unsigned depth)
-{
-   if (depth > 8 || !s.def || s.def->bit_size != 32 ||
-       s.comp >= s.def->num_components)
-      return false;
-   s = nir_scalar_chase_movs(s);
-   if (!s.def || s.def->bit_size != 32 || s.comp >= s.def->num_components)
-      return false;
-   if (nir_scalar_is_const(s))
-      return (nir_scalar_as_uint(s) & SpvRayFlagsSkipAABBsKHRMask) != 0;
-   if (!nir_scalar_is_alu(s))
-      return false;
-   const nir_op op = nir_scalar_alu_op(s);
-   if (op == nir_op_ior) {
-      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 0),
-                                           depth + 1) ||
-             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
-                                           depth + 1);
-   }
-   if (op == nir_op_bcsel) {
-      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
-                                           depth + 1) &&
-             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 2),
-                                           depth + 1);
-   }
-   return false;
-}
 
 static struct m5_rq_usage
 m5_rq_usage_init(void)
@@ -4273,12 +4356,12 @@ analyze_all_query_usages(nir_shader *shader, struct hash_table *usage_ht)
                if (!init_immediately_followed_by_proceed(intr, var))
                   u->all_inits_eager = false;
                nir_scalar flag_s = nir_get_scalar(intr->src[2].ssa, 0);
+               struct hk_m5_rt_flag_bits fb = hk_m5_rt_analyze_flags(flag_s);
                if (deref->deref_type != nir_deref_type_var ||
-                   !m5_flags_guarantee_skip_aabbs(flag_s, 0))
+                   !(fb.ones & SpvRayFlagsSkipAABBsKHRMask))
                   u->all_inits_skip_aabbs = false;
                if (!hk_m5_rt_no_nonopaque_triangles(flag_s))
                   u->all_inits_no_nonopaque = false;
-               struct hk_m5_rt_flag_bits fb = hk_m5_rt_analyze_flags(flag_s);
                if (!u->flags_analyzed) {
                   u->flag_bits = fb;
                   u->flags_analyzed = true;
