@@ -56,7 +56,7 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
                          bool legacy_vbo, bool no_tex_extent_spare,
                          uint8_t vbo_robustness, uint8_t rt_count,
                          uint8_t pbe_set, uint8_t block_fmt,
-                         bool no_compute_cprog)
+                         bool no_compute_cprog, bool block_full_mip)
 {
    hk_fs2cs_put_le32(out + 0, attribs_read);
    out[4] = num_verts;
@@ -71,7 +71,8 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
    out[7] = rt_count;
    out[8] = pbe_set;
    out[9] = block_fmt;
-   out[10] = no_compute_cprog ? 1u : 0u;
+   out[10] = (uint8_t)((no_compute_cprog ? (1u << 0) : 0u) |
+                       (block_full_mip ? (1u << 1) : 0u));
    out[11] = 0u;
 }
 

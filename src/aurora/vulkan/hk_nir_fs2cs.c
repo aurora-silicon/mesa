@@ -2334,7 +2334,8 @@ emit_fs2cs_block_rt_val(nir_builder *b, const struct hk_fs2cs_key *key,
                         nir_def *px, nir_def *py, nir_def *in_mip,
                         nir_def *in_ra, nir_def *covered,
                         nir_def *load_clear_mask, nir_def *clear_color,
-                        nir_def *fs_color, nir_def *blend_constants)
+                        nir_def *fs_color, nir_def *blend_constants,
+                        bool uncond_dst_read)
 {
    const struct hk_fs2cs_rt_key *rk = &key->rts[0];
    nir_def *rt_clear =
@@ -2345,20 +2346,28 @@ emit_fs2cs_block_rt_val(nir_builder *b, const struct hk_fs2cs_key *key,
    if (key->needs_dst_read) {
       const bool covered_needs_dst =
          rk->write_mask == 0 || rk->blend_enable || rk->write_mask != 0xf;
-      nir_def *need_read =
-         covered_needs_dst
-            ? nir_iand(b, in_mip, nir_inot(b, in_ra_clear))
-            : nir_iand(b, nir_inot(b, covered),
-                       nir_iand(b, in_mip, nir_inot(b, in_ra_clear)));
-      nir_variable *dv = nir_local_variable_create(
-         b->impl, glsl_uvec4_type(), "fs2cs_blk_dst");
-      nir_store_var(b, dv, clear_color, 0xf);
-      nir_push_if(b, need_read);
-      {
-         nir_store_var(b, dv, emit_fs2cs_txf_dst(b, 0, key, px, py), 0xf);
+      if (uncond_dst_read && covered_needs_dst) {
+         /* Full-mip non-clearing pass: every in-mip pixel reads dst, out-of-mip
+          * texel fetches are hardware-bounds-checked by the texture unit, and
+          * IMGWBLK clips out-of-mip pixels on store. Keeping all 4 quadrants
+          * single-block lets the scheduler overlap dst loads with FS samples. */
+         dst_val = emit_fs2cs_txf_dst(b, 0, key, px, py);
+      } else {
+         nir_def *need_read =
+            covered_needs_dst
+               ? nir_iand(b, in_mip, nir_inot(b, in_ra_clear))
+               : nir_iand(b, nir_inot(b, covered),
+                          nir_iand(b, in_mip, nir_inot(b, in_ra_clear)));
+         nir_variable *dv = nir_local_variable_create(
+            b->impl, glsl_uvec4_type(), "fs2cs_blk_dst");
+         nir_store_var(b, dv, clear_color, 0xf);
+         nir_push_if(b, need_read);
+         {
+            nir_store_var(b, dv, emit_fs2cs_txf_dst(b, 0, key, px, py), 0xf);
+         }
+         nir_pop_if(b, NULL);
+         dst_val = nir_load_var(b, dv);
       }
-      nir_pop_if(b, NULL);
-      dst_val = nir_load_var(b, dv);
    }
 
    if (rk->write_mask == 0)
@@ -3403,6 +3412,19 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    }
 
    const bool fs_has_derivs = fs_uses_implicit_derivs(fs);
+   const bool fs_reads_helper =
+      BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION);
+   /* On AGX3B compressed block-store, IMGWBLK clips out-of-mip pixels in
+    * hardware. When the pass key guarantees the dispatch rectangle and
+    * renderArea cover the entire mip (and, for dst-reading passes, loadOp is
+    * not CLEAR) and the FS does not read gl_HelperInvocation, every in-mip
+    * pixel in the 4x-unrolled fast path is covered and inside renderArea,
+    * eliminating per-quadrant bounds checks, clear-color live registers, and
+    * 16 coverage selects. Partial viewports (e.g. dynamic resolution) and
+    * CLEAR+blend passes select key->block_full_mip = 0 and keep the original
+    * 4x-unrolled fast path unchanged. */
+   const bool block_full_mip_fast =
+      block_store && key->block_full_mip && !fs_reads_helper;
 
    /* Split cleanly on dispatch-uniform full_cover for BOTH 1-tri and 2-tri:
     * - Fast branch (full_cover): ZERO per-pixel raster/clip ops, strictly affine
@@ -3439,12 +3461,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       px_f_fast = nir_fadd_imm(&b, raw_x_fast, 0.5f);
       py_f_fast = nir_fadd_imm(&b, raw_y_fast, 0.5f);
 
-      nir_def *in_disp = nir_iand(
-         &b,
-         nir_iand(&b, nir_ige(&b, px_fast, disp_x0),
-                  nir_ilt(&b, px_fast, disp_x1)),
-         nir_iand(&b, nir_ige(&b, py_fast, disp_y0),
-                  nir_ilt(&b, py_fast, disp_y1)));
+      nir_def *in_disp = block_full_mip_fast
+                            ? nir_imm_true(&b)
+                            : nir_iand(
+                                 &b,
+                                 nir_iand(&b, nir_ige(&b, px_fast, disp_x0),
+                                          nir_ilt(&b, px_fast, disp_x1)),
+                                 nir_iand(&b, nir_ige(&b, py_fast, disp_y0),
+                                          nir_ilt(&b, py_fast, disp_y1)));
 
       struct hash_table *fs_remap = _mesa_pointer_hash_table_create(cs);
       nir_variable *cs_frag_coord = nir_variable_create(
@@ -3503,17 +3527,25 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          fs_colors[rt] = nir_load_var(&b, cs_out_color[rt]);
 
       if (block_store) {
-         nir_def *in_ra_q = nir_iand(
-            &b,
-            nir_iand(&b, nir_ige(&b, px_fast, ra_x0),
-                     nir_ilt(&b, px_fast, ra_x1)),
-            nir_iand(&b, nir_ige(&b, py_fast, ra_y0),
-                     nir_ilt(&b, py_fast, ra_y1)));
+         nir_def *in_ra_q =
+            block_full_mip_fast
+               ? nir_imm_true(&b)
+               : nir_iand(
+                    &b,
+                    nir_iand(&b, nir_ige(&b, px_fast, ra_x0),
+                             nir_ilt(&b, px_fast, ra_x1)),
+                    nir_iand(&b, nir_ige(&b, py_fast, ra_y0),
+                             nir_ilt(&b, py_fast, ra_y1)));
          nir_def *in_mip_q = nir_iand(&b, nir_ult(&b, px_fast, mip_w),
                                       nir_ult(&b, py_fast, mip_h));
+         nir_def *fast_clear_mask =
+            (block_full_mip_fast && key->needs_dst_read)
+               ? nir_imm_int(&b, 0)
+               : load_clear_mask;
          nir_def *val_q = emit_fs2cs_block_rt_val(
             &b, key, px_fast, py_fast, in_mip_q, in_ra_q, in_disp,
-            load_clear_mask, clear_colors[0], fs_colors[0], blend_constants);
+            fast_clear_mask, clear_colors[0], fs_colors[0], blend_constants,
+            block_full_mip_fast);
          nir_def *packed_q = emit_fs2cs_block_pack_val(
             &b, block_fmt, val_q,
             key->rts[0].float_rtz == HK_FS2CS_FLOAT_RTZ_F16);
@@ -3830,7 +3862,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
             nir_iand(&b, nir_ult(&b, px, mip_w), nir_ult(&b, py, mip_h));
          nir_def *val_q = emit_fs2cs_block_rt_val(
             &b, key, px, py, in_mip_q, in_ra, covered, load_clear_mask,
-            clear_colors[0], fs_colors[0], blend_constants);
+            clear_colors[0], fs_colors[0], blend_constants, false);
          nir_def *packed_q = emit_fs2cs_block_pack_val(
             &b, block_fmt, val_q,
             key->rts[0].float_rtz == HK_FS2CS_FLOAT_RTZ_F16);

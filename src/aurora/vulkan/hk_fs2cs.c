@@ -2407,6 +2407,14 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       topo, count, instance_count, num_tris, indexed, any_dst_read);
    key.num_verts = multi_tri ? HK_FS2CS_NUM_VERTS_MULTI_TRI : (uint8_t)count;
    key.needs_dst_read = any_dst_read ? 1 : 0;
+   key.block_full_mip =
+      (use_block_store && disp_x0 == 0 && disp_y0 == 0 &&
+       disp_x1 == (int32_t)mip_w && disp_y1 == (int32_t)mip_h &&
+       ra_x0 == 0 && ra_y0 == 0 &&
+       ra_x1 == (int32_t)mip_w && ra_y1 == (int32_t)mip_h &&
+       (!any_dst_read || !load_clear))
+         ? 1
+         : 0;
    key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
    key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
    key.no_tex_extent_spare =

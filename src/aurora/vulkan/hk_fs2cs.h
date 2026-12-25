@@ -227,6 +227,7 @@ struct hk_fs2cs_key {
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
+   uint8_t block_full_mip;      /* 1 when block-store disp+ra cover full mip (and !CLEAR when needs_dst_read) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -259,7 +260,8 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->dynamic_strides != 0, key->raw_tex_desc != 0,
                             key->legacy_vbo != 0, key->no_tex_extent_spare != 0,
                             key->vbo_robustness, key->rt_count, key->pbe_set,
-                            key->block_fmt, key->no_compute_cprog != 0);
+                            key->block_fmt, key->no_compute_cprog != 0,
+                            key->block_full_mip != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {

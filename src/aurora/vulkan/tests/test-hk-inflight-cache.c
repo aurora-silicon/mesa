@@ -895,54 +895,57 @@ test_fs2cs_prefusion_key_and_flags(void)
    uint8_t h1[HK_FS2CS_PREFUSION_HEADER_BYTES];
    memset(h0, 0xaa, sizeof(h0));
    hk_fs2cs_pack_key_header(h0, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(h0[0] == 0x78u && h0[1] == 0x56u && h0[2] == 0x34u && h0[3] == 0x12u);
    CHECK(h0[4] == 3u && h0[5] == 1u);
-   CHECK(h0[7] == 1u && h0[8] == 3u && h0[9] == 4u && h0[10] == 1u &&
+   CHECK(h0[7] == 1u && h0[8] == 3u && h0[9] == 4u && h0[10] == 3u &&
          h0[11] == 0u);
 
    /* Every single header parameter must change the packed bytes. */
    hk_fs2cs_pack_key_header(h1, 0x12345679u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 6u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 2u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, false, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, true, true, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, false, false,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, true,
-                            true, false, 2u, 1u, 3u, 4u, true);
+                            true, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            false, false, 2u, 1u, 3u, 4u, true);
+                            false, false, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, true, 2u, 1u, 3u, 4u, true);
+                            true, true, 2u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 3u, 1u, 3u, 4u, true);
+                            true, false, 3u, 1u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 2u, 3u, 4u, true);
+                            true, false, 2u, 2u, 3u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 4u, 4u, true);
+                            true, false, 2u, 1u, 4u, 4u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 5u, true);
+                            true, false, 2u, 1u, 3u, 5u, true, true);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
    hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
-                            true, false, 2u, 1u, 3u, 4u, false);
+                            true, false, 2u, 1u, 3u, 4u, false, true);
+   CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
+   hk_fs2cs_pack_key_header(h1, 0x12345678u, 3u, 1u, true, false, true, false,
+                            true, false, 2u, 1u, 3u, 4u, true, false);
    CHECK(memcmp(h0, h1, sizeof(h0)) != 0);
 
    /* 9b. Vertex element packing determinism & full field sensitivity. */
