@@ -2860,6 +2860,9 @@ check_sw_traversal_and_phi_flags(const struct hk_m5_rt_hw_config *hw)
       store_committed_t(&b, q, 0);
 
       CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_dead_cf);
+      NIR_PASS(_, b.shader, nir_opt_dce);
       nir_validate_shader(b.shader, "phi flags lowered");
 
       bool saw_skip_tri_ior = false;
