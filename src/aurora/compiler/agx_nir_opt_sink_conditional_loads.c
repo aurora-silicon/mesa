@@ -80,7 +80,7 @@ is_sinkable_load(nir_instr *instr, bool *can_reorder_out,
          return false;
       if (nir_deref_mode_must_be(deref, nir_var_mem_shared))
          *domain_out = AGX_SINK_MEM_SHARED;
-      else if (nir_deref_mode_must_be(deref, nir_var_mem_function_temp))
+      else if (nir_deref_mode_must_be(deref, nir_var_function_temp))
          *domain_out = AGX_SINK_MEM_SCRATCH;
       else if (nir_deref_mode_must_be(deref,
                                       nir_var_mem_ssbo | nir_var_mem_global))
@@ -302,7 +302,7 @@ instr_may_interfere(const nir_instr *instr, enum agx_sink_mem_domain domain)
          return false;
       if (nir_deref_mode_must_be(deref, nir_var_mem_shared))
          return domain == AGX_SINK_MEM_SHARED;
-      if (nir_deref_mode_must_be(deref, nir_var_mem_function_temp))
+      if (nir_deref_mode_must_be(deref, nir_var_function_temp))
          return domain == AGX_SINK_MEM_SCRATCH;
       if (nir_deref_mode_must_be(deref, nir_var_mem_ssbo | nir_var_mem_global))
          return domain == AGX_SINK_MEM_GLOBAL_TEX;
