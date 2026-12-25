@@ -509,54 +509,92 @@ hk_build_aabb_case(nir_builder *b, const struct hk_ray_traversal_args *args,
    nir_pop_if(b, NULL);
 }
 
+/* A place to go on at, with the type of a rare leaf so that only the path of
+ * those has to look for it. HK_BVH_BEGIN: this node just found the stack full. */
+#define HK_BVH_STEP  (HK_BVH_RESUME | hk_bvh_node_aabb)
+#define HK_BVH_BEGIN (1u << 4)
+static_assert((hk_bvh_node_internal | hk_bvh_node_aabb) == hk_bvh_node_aabb, "links become steps");
+
 /*
- * A ray hits both children of a node. Visit the nearer one next and leave the
- * other one on the stack.
+ * One step of the traversal without a stack, see hk_bvh.h. The children of a node
+ * are visited in the order of their references, the lower one first. Together
+ * with the links to the nodes above, that order is enough to find what is left to
+ * visit below the node where this began.
  *
- * With a full stack, visit the children in the order of their references instead,
- * the lower one first. Together with the links to the nodes above, that order is
- * enough to find what is left to visit below the node where this began, so
- * nothing is lost however deep the tree is. See hk_build_resume().
- *
- * The capacity comes from the array the caller actually supplied rather than
- * a shared constant, so a ray-tracing-pipeline caller that sizes its own
- * stack differently is still checked against its own bound.
+ * The place is a node that finds the stack full, or a popped place to go on at.
+ * tmax only gets smaller, so a box that was missed on the way down is missed
+ * again.
  */
 static void
-hk_build_visit_both(nir_builder *b, const struct hk_ray_traversal_args *args,
-                    nir_def *bvh_node, nir_def *nearer, nir_def *farther)
+hk_build_stackless_step(nir_builder *b, const struct hk_ray_traversal_args *args,
+                        nir_def *place, nir_def *tmax)
 {
    const unsigned entries = glsl_get_length(args->vars.stack->type);
    assert(entries > 2 * HK_STACK_RESUME_ENTRIES);
    const unsigned full = entries - 2 * HK_STACK_RESUME_ENTRIES;
-   nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+   nir_def *top = nir_load_deref(b, args->vars.stack_ptr);
+   nir_def *offset = nir_iand_imm(b, place, ~(uint32_t)(sizeof(struct hk_bvh_box_node) - 1));
+   nir_def *node = nir_ior_imm(b, offset, hk_bvh_node_internal);
+   nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, offset));
 
-   nir_push_if(b, nir_ult_imm(b, stack_ptr, full));
+   nir_push_if(b, nir_test_mask(b, place, HK_BVH_RESUME_LAST));
    {
-      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), farther, 0x1);
-      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
+      nir_def *began = nir_load_deref(
+         b, nir_build_deref_array(b, args->vars.stack, nir_iadd_imm(b, top, -1)));
+      nir_push_if(b, nir_ieq(b, began, node));
+      {
+         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, -1), 0x1);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *above = nir_load_global(
+            b, 1, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, resume)),
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, top),
+                         nir_ior_imm(b, above, HK_BVH_STEP), 0x1);
+         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, 1), 0x1);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_deref(b, args->vars.current_node, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
    }
    nir_push_else(b, NULL);
    {
+      nir_def *resumed = nir_inot(b, nir_test_mask(b, place, HK_BVH_BEGIN));
+
       /* The top level can have begun this too, but its entries are below
        * stack_base while the ray is in an instance. */
       nir_def *base = nir_imax(b, nir_load_deref(b, args->vars.stack_base), nir_imm_int(b, full));
-      nir_def *begun = nir_ilt(b, base, stack_ptr);
-      nir_push_if(b, nir_inot(b, begun));
+      nir_def *begun = nir_ilt(b, base, top);
+      nir_push_if(b, nir_inot(b, nir_ior(b, resumed, begun)));
       {
-         nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), bvh_node, 0x1);
+         nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, top), node, 0x1);
       }
       nir_pop_if(b, NULL);
 
-      /* The nearer child is invalid if the ray enters the other one at infinity.
-       * There is nothing to go on with then. */
-      nir_def *done = nir_bcsel(b, nir_ieq_imm(b, nearer, HK_BVH_INVALID_NODE),
-                                nir_imm_int(b, HK_BVH_RESUME | HK_BVH_RESUME_LAST),
-                                nir_imm_int(b, HK_BVH_RESUME));
-      nir_def *top = nir_iadd(b, stack_ptr, nir_bcsel(b, begun, nir_imm_int(b, -1), nir_imm_int(b, 1)));
-      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, top), nir_ior(b, bvh_node, done), 0x1);
-      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, 1), 0x1);
-      nir_store_deref(b, args->vars.current_node, nir_umin(b, nearer, farther), 0x1);
+      /* A place to go on at has been popped, one from further up is replaced. */
+      nir_def *entry = nir_iadd(b, top, nir_bcsel(b, resumed, nir_imm_int(b, 0),
+                                                  nir_bcsel(b, begun, nir_imm_int(b, -1),
+                                                            nir_imm_int(b, 1))));
+      nir_def *next = nir_bcsel(b, resumed, nir_imm_int(b, HK_BVH_STEP | HK_BVH_RESUME_LAST),
+                                nir_imm_int(b, HK_BVH_STEP));
+      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, entry),
+                      nir_ior(b, node, next), 0x1);
+      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, entry, 1), 0x1);
+
+      nir_def *children = nir_load_global(
+         b, 2, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, children)),
+         .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *child0 = nir_channel(b, children, 0);
+      nir_def *child1 = nir_channel(b, children, 1);
+      nir_def *child = nir_bcsel(b, resumed, nir_umax(b, child0, child1),
+                                 nir_umin(b, child0, child1));
+      nir_def *hits = hk_build_intersect_ray_box(b, node_addr, tmax,
+                                                 nir_load_deref(b, args->vars.origin),
+                                                 nir_load_deref(b, args->vars.inv_dir));
+      nir_def *hit = nir_ior(b, nir_ieq(b, child, nir_channel(b, hits, 0)),
+                             nir_ieq(b, child, nir_channel(b, hits, 1)));
+      nir_store_deref(b, args->vars.current_node,
+                      nir_bcsel(b, hit, child, nir_imm_int(b, HK_BVH_INVALID_NODE)), 0x1);
    }
    nir_pop_if(b, NULL);
 }
@@ -567,74 +605,6 @@ hk_build_pop_stack(nir_builder *b, const struct hk_ray_traversal_args *args)
    nir_def *stack_ptr = nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), -1);
    nir_store_deref(b, args->vars.stack_ptr, stack_ptr, 0x1);
    return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr));
-}
-
-/*
- * Go on at a place without a stack, one step at a time: from the lower child of
- * a node to the other one if the ray hits it, and from there to the node above,
- * up to the node where this began. The place has been popped. It stays on the
- * stack until then, below that node.
- *
- * Whether the other child was hit on the way down does not have to be known.
- * tmax only gets smaller, so a box that was missed is missed again.
- */
-static void
-hk_build_resume(nir_builder *b, const struct hk_ray_traversal_args *args, nir_def *place)
-{
-   nir_def *top = nir_load_deref(b, args->vars.stack_ptr);
-   nir_deref_instr *entry = nir_build_deref_array(b, args->vars.stack, top);
-   nir_def *offset = nir_iand_imm(b, place, ~(uint32_t)(sizeof(struct hk_bvh_box_node) - 1));
-   nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, offset));
-
-   nir_push_if(b, nir_test_mask(b, place, HK_BVH_RESUME_LAST));
-   {
-      nir_def *began = nir_load_deref(
-         b, nir_build_deref_array(b, args->vars.stack, nir_iadd_imm(b, top, -1)));
-      nir_push_if(b, nir_ieq(b, began, nir_ior_imm(b, offset, hk_bvh_node_internal)));
-      {
-         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, -1), 0x1);
-      }
-      nir_push_else(b, NULL);
-      {
-         nir_def *above = nir_load_global(
-            b, 1, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, resume)),
-            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-         nir_store_deref(b, entry, above, 0x1);
-         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, 1), 0x1);
-      }
-      nir_pop_if(b, NULL);
-   }
-   nir_push_else(b, NULL);
-   {
-      nir_store_deref(b, entry, nir_ior_imm(b, place, HK_BVH_RESUME_LAST), 0x1);
-      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, 1), 0x1);
-
-      nir_def *children = nir_load_global(
-         b, 2, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, children)),
-         .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-      nir_def *child0 = nir_channel(b, children, 0);
-      nir_def *child1 = nir_channel(b, children, 1);
-      nir_def *bounds_addr = nir_iadd(
-         b, node_addr,
-         nir_u2u64(b, nir_bcsel(b, nir_ult(b, child0, child1),
-                                nir_imm_int(b, offsetof(struct hk_bvh_box_node, bounds[1])),
-                                nir_imm_int(b, offsetof(struct hk_bvh_box_node, bounds[0])))));
-      nir_def *corners[2];
-      for (unsigned i = 0; i < 2; ++i) {
-         corners[i] = nir_load_global(b, 3, 32, nir_iadd_imm(b, bounds_addr, i * 12),
-                                      .align_mul = 4,
-                                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-      }
-
-      nir_def *distance;
-      nir_def *hit = hk_build_hit_box(
-         b, corners[0], corners[1], nir_load_deref(b, args->vars.tmax),
-         nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.inv_dir), &distance);
-      nir_store_deref(b, args->vars.current_node,
-                      nir_bcsel(b, hit, nir_umax(b, child0, child1),
-                                nir_imm_int(b, HK_BVH_INVALID_NODE)), 0x1);
-   }
-   nir_pop_if(b, NULL);
 }
 
 nir_def *
@@ -687,15 +657,7 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          }
          nir_pop_if(b, NULL);
 
-         nir_def *popped = hk_build_pop_stack(b, args);
-         nir_push_if(b, nir_test_mask(b, popped, HK_BVH_RESUME));
-         {
-            hk_build_resume(b, args, popped);
-            nir_jump(b, nir_jump_continue);
-         }
-         nir_pop_if(b, NULL);
-
-         nir_store_deref(b, args->vars.current_node, popped, 0x1);
+         nir_store_deref(b, args->vars.current_node, hk_build_pop_stack(b, args), 0x1);
       }
       nir_pop_if(b, NULL);
 
@@ -712,7 +674,15 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          {
             nir_push_if(b, nir_ieq_imm(b, node_type, hk_bvh_node_aabb));
             {
-               hk_build_aabb_case(b, args, &ray_flags, node_addr);
+               nir_push_if(b, nir_test_mask(b, bvh_node, HK_BVH_RESUME));
+               {
+                  hk_build_stackless_step(b, args, bvh_node, tmax);
+               }
+               nir_push_else(b, NULL);
+               {
+                  hk_build_aabb_case(b, args, &ray_flags, node_addr);
+               }
+               nir_pop_if(b, NULL);
             }
             nir_push_else(b, NULL);
             {
@@ -762,13 +732,23 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                b, node_addr, tmax,
                nir_load_deref(b, args->vars.origin),
                nir_load_deref(b, args->vars.inv_dir));
+            nir_def *farther = nir_channel(b, result, 1);
+            nir_def *both = nir_ine_imm(b, farther, HK_BVH_INVALID_NODE);
+            nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+            nir_def *room = nir_ult_imm(
+               b, stack_ptr, glsl_get_length(args->vars.stack->type) - 2 * HK_STACK_RESUME_ENTRIES);
 
-            nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
-
-            nir_push_if(b, nir_ine_imm(b, nir_channel(b, result, 1), HK_BVH_INVALID_NODE));
+            /* Leave the farther child on the stack. With a full stack, visit this
+             * node again as a step without one. */
+            nir_store_deref(b, args->vars.current_node,
+                            nir_bcsel(b, nir_iand(b, both, nir_inot(b, room)),
+                                      nir_ior_imm(b, bvh_node, HK_BVH_STEP | HK_BVH_BEGIN),
+                                      nir_channel(b, result, 0)), 0x1);
+            nir_push_if(b, nir_iand(b, both, room));
             {
-               hk_build_visit_both(b, args, bvh_node, nir_channel(b, result, 0),
-                                   nir_channel(b, result, 1));
+               nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr),
+                               farther, 0x1);
+               nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
             }
             nir_pop_if(b, NULL);
          }
