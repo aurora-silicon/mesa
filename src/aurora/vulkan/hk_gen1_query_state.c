@@ -139,7 +139,7 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
       };
       memcpy((uint8_t *)u.cpu + 110 * 2, candidate_constants,
              sizeof(candidate_constants));
-      uw[104 / 2] = 304;
+      uw[104 / 2] = 256;
    }
    if (profile) {
       memcpy(p.cpu, &packed, sizeof(packed));

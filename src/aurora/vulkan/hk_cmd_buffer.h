@@ -10336,7 +10336,7 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 /* The stream for an AGX3B compute ray-query launch, given the open stream
  * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
  * adjacent dispatches switch between compact (88 B/thread) and candidate
- * (304 B/thread) profiles, end the open stream and open the next one waiting
+ * (256 B/thread) profiles, end the open stream and open the next one waiting
  * on it so the two kicks never share per-core SCS[0x600c] or overlap on
  * multi-channel compute. */
 static inline struct hk_cs *

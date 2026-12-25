@@ -329,8 +329,8 @@ test_agx3b_rq_indirect_contract(void)
    assert(candidate.cliques == 96);
    assert(candidate.physical_slots == HK_GEN1_RQ_PHYSICAL_SLOTS);
    assert(candidate.query_base == 0x2f8000);
-   assert(candidate.query_stride == 304u * 32u);
-   assert(candidate.driver_end == 0x2f8000 + 96u * 304u * 32u);
+   assert(candidate.query_stride == 256u * 32u);
+   assert(candidate.driver_end == 0x2f8000 + 96u * 256u * 32u);
 
    /* Every native AGX3B libagx table must satisfy the indirect trace-rays
     * setup metadata contract (including when rodata folds away and push_count
@@ -489,7 +489,7 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
       assert(cs_layout.payload_uniform == 124);
       assert(cs_layout.status_uniform == 130);
 
-      /* Graphics stages stay on the 304 B/thread candidate layout. */
+      /* Graphics stages stay on the 256 B/thread candidate layout. */
       const struct agx_gen1_ray_query_layout fs_layout =
          hk_gen1_ray_query_layout(&f->dev, fs);
       assert(fs_layout.candidates);

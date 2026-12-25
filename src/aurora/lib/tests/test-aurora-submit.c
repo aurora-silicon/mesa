@@ -2088,7 +2088,7 @@ test_ray_queries(void)
          .cdm_ctrl_stream_base = 0x10000ull,
          .cdm_ctrl_stream_end = 0x10080ull,
       },
-      .scs_layout = 0x0130000060010070ull,
+      .scs_layout = 0x0100000060010070ull,
       .intersection_pool = 0x100040000ull,
       .intersection_pool_bytes = 0x4000,
       .intersection_first = 1,
@@ -2215,7 +2215,7 @@ test_scs_program(unsigned stage)
    return (struct drm_asahi_render_program_v2){
       .legacy.stage = stage,
       .usage_flags = DRM_ASAHI_RENDER_PROGRAM_SCS,
-      .scs_layout = 0x0130000060010070ull,
+      .scs_layout = 0x0100000060010070ull,
       .intersection_pool = 0x1000400000ull + stage * 0x4000ull,
       .intersection_pool_bytes = 0x4000,
       .intersection_first = 1,

@@ -15,7 +15,7 @@
 #undef NDEBUG
 #include <assert.h>
 
-static const uint64_t packed = UINT64_C(0x0130000060010070);
+static const uint64_t packed = UINT64_C(0x0100000060010070);
 static const uint64_t table = UINT64_C(0x4321000000);
 static void *allocations[16];
 static uint32_t allocation_sizes[16];
@@ -464,7 +464,7 @@ main(int argc, char **argv)
    assert(cs->gen1_native_fragment_rq && cs->gen1_native_vertex_rq);
    reset_allocations();
 
-   /* Per-shader compact (88 B/thread, 0x0058) vs candidate (304 B/thread, 0x0130)
+   /* Per-shader compact (88 B/thread, 0x0058) vs candidate (256 B/thread, 0x0100)
     * compute uniform upload selects the matching state BO, stride, and constants. */
    struct agx_va compact_va = {.addr = UINT64_C(0x4678000000)};
    struct agx_bo compact_bo = {.va = &compact_va};
@@ -479,7 +479,7 @@ main(int argc, char **argv)
       assert(range.start_halfs == 0 && range.size_halfs == 168);
       assert(read64(u + 144) == compact_va.addr + 0x4000);
       assert(uw[106 / 2] == 88);
-      assert(uw[104 / 2] != 304);
+      assert(uw[104 / 2] != 256);
       assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0058000060010070));
       assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
       assert(uw[122 / 2] == 0x6000 && uw[124 / 2] == 0x8000 &&
@@ -495,11 +495,11 @@ main(int argc, char **argv)
       u = allocations[0];
       uw = (const uint32_t *)u;
       assert(read64(u + 144) == va.addr + 0x4000);
-      assert(uw[104 / 2] == 304);
-      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0130000060010070));
-      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
-      assert(context[2] == (uint32_t)UINT64_C(0x0130000060010070));
-      assert(context[3] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
+      assert(uw[104 / 2] == 256);
+      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0100000060010070));
+      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0100000060010070) >> 32));
+      assert(context[2] == (uint32_t)UINT64_C(0x0100000060010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0100000060010070) >> 32));
       reset_allocations();
    }
    dev->gen1_rq_compact_state = NULL;
