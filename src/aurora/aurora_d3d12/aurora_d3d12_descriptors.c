@@ -689,7 +689,8 @@ create_image_view_ex(struct aurora_d3d12_device *dev,
                      UINT comp_mapping,
                      bool is_srv,
                      bool is_dsv,
-                     float min_lod)
+                     float min_lod,
+                     VkImageUsageFlags usage_override)
 {
    if (!dev || !dev->hk_ready || !res || !res->vk_image)
       return VK_NULL_HANDLE;
@@ -762,6 +763,14 @@ create_image_view_ex(struct aurora_d3d12_device *dev,
          pnext = &min_lod_ci;
    }
 
+   VkImageViewUsageCreateInfo usage_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .pNext = pnext,
+      .usage = usage_override,
+   };
+   if (usage_override != 0)
+      pnext = &usage_ci;
+
    VkImageViewCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .pNext = pnext,
@@ -803,7 +812,9 @@ create_image_view(struct aurora_d3d12_device *dev,
 {
    return create_image_view_ex(dev, res, fmt, vtype, base_mip, mip_count,
                                base_layer, layer_count, plane_slice,
-                               comp_mapping, is_srv, is_dsv, 0.0f);
+                               comp_mapping, is_srv, is_dsv, 0.0f,
+                               is_dsv ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                      : 0u);
 }
 
 /* A Texture3D UAV over [first_w, first_w + wsize) of one mip: a plain 3D
@@ -886,6 +897,12 @@ view_ref_set_alt(struct aurora_d3d12_view_ref *vr, VkImageViewType primary_type,
    } else if (primary_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
       vr->alt_type = VK_IMAGE_VIEW_TYPE_1D;
       vr->alt_target_dim = AURORA_BINDING_IMAGE_PLAIN;
+   } else if (primary_type == VK_IMAGE_VIEW_TYPE_CUBE) {
+      vr->alt_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+      vr->alt_target_dim = AURORA_BINDING_IMAGE_ARRAY;
+   } else if (primary_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      vr->alt_type = VK_IMAGE_VIEW_TYPE_CUBE;
+      vr->alt_target_dim = AURORA_BINDING_IMAGE_PLAIN;
    } else {
       return;
    }
@@ -922,11 +939,14 @@ aurora_d3d12_view_ref_image_view(struct aurora_d3d12_view_ref *vr,
    if (!alt_res)
       return plain;
 
+   uint32_t alt_layers =
+      (vr->alt_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       vr->alt_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) ? 6u : 1u;
    alt = create_image_view_ex(vr->dev, alt_res, vr->alt_format, vr->alt_type,
                               vr->alt_base_mip, vr->alt_mip_count,
-                              vr->alt_base_layer, 1, vr->alt_plane,
+                              vr->alt_base_layer, alt_layers, vr->alt_plane,
                               vr->alt_mapping, vr->alt_is_srv, false,
-                              vr->alt_min_lod);
+                              vr->alt_min_lod, 0u);
    if (!alt)
       return plain;
 
@@ -1306,7 +1326,7 @@ aurora_d3d12_CreateShaderResourceView(
          pDesc->Tex2D.FirstArraySlice, arr,
          pDesc->Tex2D.PlaneSlice,
          pDesc->Shader4ComponentMapping, true, false,
-         pDesc->Tex2D.ResourceMinLODClamp);
+         pDesc->Tex2D.ResourceMinLODClamp, 0u);
       tmp.vk_image_view = iv;
       tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
       view_ref_set_alt(tmp.view_ref, vt, res, fmt,
@@ -1327,7 +1347,7 @@ aurora_d3d12_CreateShaderResourceView(
          pDesc->Tex1D.MostDetailedMip, pDesc->Tex1D.MipLevels,
          pDesc->Tex1D.FirstArraySlice, arr, 0,
          pDesc->Shader4ComponentMapping, true, false,
-         pDesc->Tex1D.ResourceMinLODClamp);
+         pDesc->Tex1D.ResourceMinLODClamp, 0u);
       tmp.vk_image_view = iv;
       tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
       view_ref_set_alt(tmp.view_ref, vt, res, fmt,
@@ -1344,7 +1364,7 @@ aurora_d3d12_CreateShaderResourceView(
          pDesc->Tex3D.MostDetailedMip, pDesc->Tex3D.MipLevels,
          0, 1, 0,
          pDesc->Shader4ComponentMapping, true, false,
-         pDesc->Tex3D.ResourceMinLODClamp);
+         pDesc->Tex3D.ResourceMinLODClamp, 0u);
       tmp.vk_image_view = iv;
       tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURECUBE) {
@@ -1372,9 +1392,13 @@ aurora_d3d12_CreateShaderResourceView(
          pDesc->TexCube.MostDetailedMip, pDesc->TexCube.MipLevels,
          first_face, layer_count, 0,
          pDesc->Shader4ComponentMapping, true, false,
-         pDesc->TexCube.ResourceMinLODClamp);
+         pDesc->TexCube.ResourceMinLODClamp, 0u);
       tmp.vk_image_view = iv;
       tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      view_ref_set_alt(tmp.view_ref, vt, res, fmt,
+                       pDesc->TexCube.MostDetailedMip, pDesc->TexCube.MipLevels,
+                       first_face, 0, pDesc->Shader4ComponentMapping, true,
+                       pDesc->TexCube.ResourceMinLODClamp);
    }
 
    commit_descriptor_slot(dev, slot, &tmp);
@@ -1604,10 +1628,11 @@ aurora_d3d12_CreateRenderTargetView(
    tmp.plane_slice = plane;
 
    if (pDesc->ResourceDimension != D3D12DDI_RD_BUFFER) {
-      VkImageView iv = create_image_view(
+      VkImageView iv = create_image_view_ex(
          dev, res, fmt, vt,
          mip, 1, first_slice, arr_size, plane,
-         D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, false);
+         D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, false, 0.0f,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
       tmp.vk_image_view = iv;
       tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    }
