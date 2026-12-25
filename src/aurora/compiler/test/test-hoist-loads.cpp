@@ -3254,7 +3254,7 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
    nir_def *row_base =
       nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
 
-   constexpr unsigned A = 12;
+   constexpr unsigned A = 10;
    nir_def *acc[A];
    for (unsigned a = 0; a < A; ++a) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);
@@ -3262,13 +3262,18 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 16; ++step) {
-      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
-      nir_def *ld = nir_load_global(&b, 4, 32, addr);
-      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
-      nir_def *t =
-         nir_fexp2(&b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * step)));
-      for (unsigned r = 0; r < 2; ++r) {
+   for (unsigned step = 0; step < 6; ++step) {
+      nir_def *t = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         unsigned idx = step * 4 + k;
+         nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + idx) * 16);
+         nir_def *ld = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+         nir_def *u = nir_fexp2(
+            &b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * idx)));
+         t = t ? nir_fadd(&b, t, u) : u;
+      }
+      for (unsigned r = 0; r < 4; ++r) {
          for (unsigned a = 0; a < A; ++a) {
             acc[a] = nir_ffma(&b, t, nir_imm_float(&b, 0.5f + 0.05f * a), acc[a]);
          }
@@ -3342,7 +3347,7 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
    nir_def *row_base =
       nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
 
-   /* Hold 17 vec4 accumulators (136 halves) while streaming 12 independent vec4
+   /* Hold 17 vec4 accumulators (136 halves) while streaming 6 independent vec4
     * loads with just 1 fadd per load (low ALU-to-load ratio) so pressure-first
     * yields only a single-tier (+128 thread) jump below the +256 big_occ_jump
     * override and the gate keeps the baseline hoisted schedule. */
@@ -3354,7 +3359,7 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 12; ++step) {
+   for (unsigned step = 0; step < 6; ++step) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
       nir_def *ld = nir_load_global(&b, 4, 32, addr);
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
