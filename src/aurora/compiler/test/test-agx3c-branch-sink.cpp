@@ -20,6 +20,17 @@ agx3c_key(void)
 }
 
 static struct agx_shader_key
+agx3d_key(void)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   return key;
+}
+
+static struct agx_shader_key
 agx3b_key(enum agx_chip chip)
 {
    struct agx_shader_key key = {};
@@ -174,6 +185,30 @@ TEST(Agx3cBranchSink, ExpensiveLimitPreservesLargeFrsqBranch)
    /* Short arm (4 ops + frsq <= 24) still flattens cleanly. */
    nir_shader *small = build_frsq_branch_shader(4);
    agx_preprocess_nir_m5(small);
+   EXPECT_EQ(count_ifs(small), 0u);
+   ralloc_free(small);
+}
+
+TEST(Agx3cBranchSink, G18gComputeExpensiveLimitPreservesLargeFrsqBranch)
+{
+   /* 26 non-movelike ops + frsq exceeds expensive_limit (24) while staying well
+    * under limit (64): must stay a branch on G18G compute just as on M5. */
+   nir_shader *large = build_frsq_branch_shader(26);
+   agx_preprocess_nir_g18g(large);
+   EXPECT_GE(count_ifs(large), 1u);
+   EXPECT_TRUE(has_op_inside_if(large, nir_op_frsq));
+
+   struct agx_shader_key key = agx3d_key();
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(large, &key, &out));
+   EXPECT_GE(count_ifs(large), 1u);
+   EXPECT_TRUE(has_op_inside_if(large, nir_op_frsq));
+   free(out.binary);
+   ralloc_free(large);
+
+   /* Short arm (4 ops + frsq <= 24) still flattens cleanly on G18G compute. */
+   nir_shader *small = build_frsq_branch_shader(4);
+   agx_preprocess_nir_g18g(small);
    EXPECT_EQ(count_ifs(small), 0u);
    ralloc_free(small);
 }
