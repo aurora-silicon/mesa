@@ -60,9 +60,20 @@ struct hk_cclear_layer {
    bool compressed;
    /* Filled earlier in the same command buffer (needs no prior-CB live entry). */
    bool local;
-   /* A shader whose bindings are not known ran since the fill, or for a pass,
-    * since its command buffer began. */
+   /* A shader whose bindings are not known ran while this image's layout
+    * could allow storage descriptors, or for a pass, since its command buffer
+    * began. */
    bool exposed;
+   /* A shader whose bindings are not known ran while this image was in a
+    * layout that forbids storage descriptors on this image itself
+    * (hk_g17p_storage_layout_hides_storage()). Buffers, ineligible storage
+    * images, and live overlapping storage images still reject elision. */
+   bool exposed_hidden;
+   /* Recording-time only: the image is still in a layout that hides storage
+    * descriptors (hk_g17p_storage_layout_hides_storage()). Cleared by
+    * hk_cclear_note_barrier() on any transition to a storage-capable layout,
+    * queue-family ownership transfer, or unknown/aliasing image barrier. */
+   bool layout_hidden;
 };
 
 /* On the first stream of a pass (hk_cs::cclear), owned by the command
@@ -107,9 +118,16 @@ bool hk_cclear_texel_value(enum pipe_format format,
 
 /* Invalidate tracked colour layers overlapping GPU VA range [lo, hi). */
 void hk_cclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi);
+/* Clear layout_hidden on tracked colour layers exposed by a pipeline barrier. */
+void hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
+                            const VkDependencyInfo *info);
 
 /* Around the fills of deferred clears, and for each cleared image. */
 void hk_cclear_fills_begin(struct hk_cmd_buffer *cmd);
+void hk_cclear_note_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                             enum pipe_format format,
+                             const VkClearColorValue *value, bool exposed,
+                             bool exposed_hidden, bool layout_hidden);
 void hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                           enum pipe_format format,
                           const VkClearColorValue *value, bool exposed);

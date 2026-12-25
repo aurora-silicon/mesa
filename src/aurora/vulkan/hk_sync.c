@@ -3480,6 +3480,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
 
    bool bumped = false;
    bool poison_all = false;
+   uint64_t storage_alias_lo = UINT64_MAX;
+   uint64_t storage_alias_hi = 0;
    if (!eligible) {
       if (!mem->image_va_binds_all_aliased) {
          bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
@@ -3498,27 +3500,39 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                                &image->va_bind_node);
          image->va_bind_mem = NULL;
       }
+      const bool img_storage =
+         ((image->vk.usage | image->vk.stencil_usage) &
+          VK_IMAGE_USAGE_STORAGE_BIT) != 0;
       const struct uinterval units = hk_va_bind_units(lo, hi);
-      bool overlaps = mem->image_va_binds_all_aliased;
-      if (!overlaps) {
-         uinterval_tree_foreach(struct hk_image, other, units,
-                                &mem->image_va_binds, va_bind_node) {
-            if (other->va_bind_lo < hi && lo < other->va_bind_hi) {
-               overlaps = true;
-               if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
-                  __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
-                  bumped = true;
-               }
+      const bool was_all_aliased = mem->image_va_binds_all_aliased;
+      bool overlaps = was_all_aliased;
+      uinterval_tree_foreach(struct hk_image, other, units,
+                             &mem->image_va_binds, va_bind_node) {
+         if (other->va_bind_lo < hi && lo < other->va_bind_hi) {
+            overlaps = true;
+            if (!was_all_aliased &&
+                !__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
+               bumped = true;
+            }
+            const bool other_storage =
+               ((other->vk.usage | other->vk.stencil_usage) &
+                VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+            if (img_storage || other_storage) {
+               storage_alias_lo =
+                  MIN2(storage_alias_lo, MIN2(lo, other->va_bind_lo));
+               storage_alias_hi =
+                  MAX2(storage_alias_hi, MAX2(hi, other->va_bind_hi));
             }
          }
-         if (!overlaps) {
-            uinterval_tree_foreach(struct hk_buffer, buf, units,
-                                   &mem->buffer_va_binds, va_bind_node) {
-               if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
-                  overlaps = true;
-                  bumped = true;
-                  break;
-               }
+      }
+      if (!overlaps) {
+         uinterval_tree_foreach(struct hk_buffer, buf, units,
+                                &mem->buffer_va_binds, va_bind_node) {
+            if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
+               overlaps = true;
+               bumped = true;
+               break;
             }
          }
       }
@@ -3540,6 +3554,14 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+
+   if (agx_chip_zclear_depth_load(dev->dev.chip)) {
+      if (poison_all)
+         hk_device_memory_note_non_storage_all(mem);
+      else if (storage_alias_lo < storage_alias_hi)
+         hk_device_memory_note_non_storage_binding(mem, storage_alias_lo,
+                                                   storage_alias_hi);
+   }
 }
 
 void
@@ -3598,6 +3620,9 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+
+   if (poison_all && agx_chip_zclear_depth_load(dev->dev.chip))
+      hk_device_memory_note_non_storage_all(mem);
 }
 
 void
@@ -3620,8 +3645,13 @@ void
 hk_sync_note_memory_va_alias_all(struct hk_device *dev,
                                  struct hk_device_memory *mem)
 {
-   if (!dev || !mem ||
-       __atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE))
+   if (!dev || !mem)
+      return;
+
+   if (agx_chip_zclear_depth_load(dev->dev.chip))
+      hk_device_memory_note_non_storage_all(mem);
+
+   if (__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE))
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);

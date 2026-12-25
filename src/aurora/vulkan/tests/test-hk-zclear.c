@@ -314,6 +314,45 @@ test_pre_gfx_and_stream_starts_guards(void)
    hk_zclear_resolve_mode(&f.dev, submit, 1, true);
    assert(!pass.zclear.depth.start_from_value);
 
+   /* Driver-only pre_gfx helpers wrapped in hk_zclear_internal_begin/end must
+    * preserve pass->zclear (e.g. indirect VDM builders in shadow/G-buffer
+    * passes), whereas unguarded pre_gfx acquisition must cancel it. */
+   init_cmd(&cb, &f.dev, true);
+   record_fast_clear(&cb, &f.img, 0, 1, 0xffff);
+   hk_zclear_begin_rendering(&cb, &info);
+   attach_vdm_pass(&cb, &pass, &f, 0);
+   struct hk_cs pre = {.cmd = &cb, .type = HK_CS_CDM};
+   cb.current_cs.gfx = &pass;
+   cb.current_cs.pre_gfx = &pre;
+   hk_zclear_internal_begin(&cb);
+   assert(hk_cmd_buffer_get_cs_general(&cb, &cb.current_cs.pre_gfx, true) ==
+          &pre);
+   hk_zclear_internal_end(&cb);
+   assert(hk_zclear_pass_has_use(&pass.zclear));
+   assert(!cb.zclear.wrote_unknown);
+   cb.current_cs.gfx = NULL;
+   cb.current_cs.pre_gfx = NULL;
+   cb.zclear.pass_depth--;
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
+   assert(pass.zclear.depth.start_from_value);
+
+   init_cmd(&cb, &f.dev, true);
+   record_fast_clear(&cb, &f.img, 0, 1, 0xffff);
+   hk_zclear_begin_rendering(&cb, &info);
+   attach_vdm_pass(&cb, &pass, &f, 0);
+   pre = (struct hk_cs){.cmd = &cb, .type = HK_CS_CDM};
+   cb.current_cs.gfx = &pass;
+   cb.current_cs.pre_gfx = &pre;
+   assert(hk_cmd_buffer_get_cs_general(&cb, &cb.current_cs.pre_gfx, true) ==
+          &pre);
+   assert(!hk_zclear_pass_has_use(&pass.zclear));
+   assert(cb.zclear.wrote_unknown);
+   cb.current_cs.gfx = NULL;
+   cb.current_cs.pre_gfx = NULL;
+   cb.zclear.pass_depth--;
+   hk_zclear_resolve_mode(&f.dev, submit, 1, true);
+   assert(!pass.zclear.depth.start_from_value);
+
    /* Verify hk_zclear_stream_starts() guards. */
    init_cmd(&cb, &f.dev, true);
    record_fast_clear(&cb, &f.img, 0, 1, 0xffff);

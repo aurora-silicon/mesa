@@ -4731,26 +4731,26 @@ hk_barrier_deferred_clears(struct hk_cmd_buffer *cmd,
                            const VkDependencyInfo *info)
 {
    hk_barrier_pending_z_store(cmd, info);
-   if (!cmd->state.deferred_clear_count)
-      return;
+   if (cmd->state.deferred_clear_count) {
+      bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
+      if (hk_deferred_clear_barrier_flush_mask(cmd, info, flush))
+         hk_flush_deferred_clears_masked(cmd, __func__, flush, false);
 
-   bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
-   if (hk_deferred_clear_barrier_flush_mask(cmd, info, flush))
-      hk_flush_deferred_clears_masked(cmd, __func__, flush, false);
-
-   if (cmd->state.deferred_clear_count &&
-       hk_deferred_clear_note_barrier(cmd, info) && cmd->sync.in_pass) {
-      bool in_pass_flush[HK_MAX_DEFERRED_CLEARS] = {false};
-      bool any = false;
-      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-         if (cmd->state.deferred_clear[i].non_att_visible) {
-            in_pass_flush[i] = true;
-            any = true;
+      if (cmd->state.deferred_clear_count &&
+          hk_deferred_clear_note_barrier(cmd, info) && cmd->sync.in_pass) {
+         bool in_pass_flush[HK_MAX_DEFERRED_CLEARS] = {false};
+         bool any = false;
+         for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+            if (cmd->state.deferred_clear[i].non_att_visible) {
+               in_pass_flush[i] = true;
+               any = true;
+            }
          }
+         if (any)
+            hk_flush_deferred_clears_masked(cmd, __func__, in_pass_flush, true);
       }
-      if (any)
-         hk_flush_deferred_clears_masked(cmd, __func__, in_pass_flush, true);
    }
+   hk_cclear_note_barrier(cmd, info);
 }
 
 /* In-pass dependencies stay scoped to the API pass, even when its
@@ -4875,6 +4875,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (lowered)
          return;
    }
+
+   hk_cclear_note_barrier(cmd, pDependencyInfo);
 
    if (unlikely(cmd->state.fs2cs.end_held) &&
        hk_fs2cs_hold_barrier(cmd, pDependencyInfo))
@@ -15145,8 +15147,9 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    if (!zs && skip_unstored && att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
        range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
        layer_count == 1 && !vk_command_buffer_has_error(&cmd->vk)) {
-      hk_cclear_note_clear(cmd, image, clear_fmt,
-                           (const VkClearColorValue *)att->clear_colour, false);
+      hk_cclear_note_clear_ex(cmd, image, clear_fmt,
+                              (const VkClearColorValue *)att->clear_colour,
+                              false, false, layout_hidden);
    }
 }
 
@@ -15981,6 +15984,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       .zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
                         cmd->sync.brl_transition_active,
       .zclear_exposed = false,
+      .zclear_exposed_hidden = false,
       .vdm_cs = vdm_cs,
    };
    if (from_gfx && gfx_dep)
@@ -16039,6 +16043,7 @@ hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
       e->zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
                           cmd->sync.brl_transition_active;
       e->zclear_exposed = false;
+      e->zclear_exposed_hidden = false;
       if (!cs) {
          memmove(e, e + 1,
                  (--cmd->state.deferred_clear_count - i) * sizeof(*e));
@@ -16296,7 +16301,8 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                 e->base_array_layer - b->subresourceRange.baseArrayLayer <
                    b_layers);
             if (mip_overlaps && layer_overlaps) {
-               if (layout_exposed)
+               if (layout_exposed ||
+                   b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
                   e->layout_hidden = false;
                if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex) {
                   e->att_layout_only = false;
@@ -17383,8 +17389,10 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          if (!e->zclear_tainted && e->base_mip_level == 0 &&
              !vk_command_buffer_has_error(&cmd->vk)) {
             if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-               hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
-                                    e->zclear_exposed);
+               hk_cclear_note_clear_ex(cmd, e->image, clear_fmt,
+                                       &e->value.color, e->zclear_exposed,
+                                       e->zclear_exposed_hidden,
+                                       e->layout_hidden);
             } else {
                hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
                                            e->base_array_layer, 1,
@@ -17480,8 +17488,9 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (!e->zclear_tainted && e->base_mip_level == 0 &&
           !vk_command_buffer_has_error(&cmd->vk)) {
          if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-            hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
-                                 e->zclear_exposed);
+            hk_cclear_note_clear_ex(cmd, e->image, clear_fmt, &e->value.color,
+                                    e->zclear_exposed, e->zclear_exposed_hidden,
+                                    e->layout_hidden);
          } else {
             hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
                                         e->base_array_layer, 1,

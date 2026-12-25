@@ -65,6 +65,7 @@ reset(void)
    memset(&dev, 0, sizeof(dev));
    dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
    dev.dev.chip = AGX_CHIP_G17C;
+   simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
 
    memset(&mem, 0, sizeof(mem));
    mem_va.addr = UINT64_C(0x100000000);
@@ -905,6 +906,321 @@ test_program_budget(void)
    assert(starts(1) == 1);
 }
 
+static void
+bind_storage_image(unsigned im)
+{
+   img[im].vk.usage |=
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT;
+   hk_sync_note_image_bind(&dev, &img[im], &mem);
+   assert(img[im].va_bind_tracked);
+   hk_device_memory_note_storage_image_binding(
+      &mem, img[im].planes[0].bo_offset_B,
+      img[im].planes[0].bo_offset_B + img[im].planes[0].layout.size_B);
+}
+
+static VkDependencyInfo
+img_barrier_dep(VkImageMemoryBarrier2 *b, unsigned im, VkImageLayout old_l,
+                VkImageLayout new_l, uint32_t src_q, uint32_t dst_q)
+{
+   *b = (VkImageMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .oldLayout = old_l,
+      .newLayout = new_l,
+      .srcQueueFamilyIndex = src_q,
+      .dstQueueFamilyIndex = dst_q,
+      .image = im < NUM_IMG ? hk_image_to_handle(&img[im]) : VK_NULL_HANDLE,
+      .subresourceRange =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+   };
+   return (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = b,
+   };
+}
+
+static void
+test_layout_hidden_storage_images(void)
+{
+   /* 1. Positive (2-RT BeamNG R[30]/R[32] pattern): two STORAGE_BIT color
+    * targets cleared with layout_hidden=true survive transitions between
+    * storage-hiding layouts and an intervening compute shader in the same CB. */
+   reset();
+   bind_storage_image(0);
+   bind_storage_image(1);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[1], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   VkImageMemoryBarrier2 b;
+   VkDependencyInfo dep =
+      img_barrier_dep(&b, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+   dep = img_barrier_dep(&b, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+   assert(cb[0].cmd.cclear.layers[0].layout_hidden);
+   assert(cb[0].cmd.cclear.layers[1].layout_hidden);
+
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(!cb[0].cmd.cclear.layers[0].exposed &&
+          cb[0].cmd.cclear.layers[0].exposed_hidden);
+   assert(!cb[0].cmd.cclear.layers[1].exposed &&
+          cb[0].cmd.cclear.layers[1].exposed_hidden);
+
+   dep = img_barrier_dep(&b, 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+   dep = img_barrier_dep(&b, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+
+   VkRenderingAttachmentInfo att2[2] = {attachment(0), attachment(1)};
+   const VkRenderingInfo info2 = rendering(att2, 2);
+   assert(pass_with(0, &info2) == 2);
+   submit(1);
+   assert(starts(0) == 0x3 && !cb[0].pass.miss);
+
+   /* 2. Positive (cross-CB): CB0 clears with layout_hidden=true and runs a
+    * compute shader; CB1 renders with no shader in CB1. */
+   reset();
+   bind_storage_image(0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1 && !cb[1].pass.miss);
+
+   /* 3. Positive (slab reuse): an earlier destroyed STORAGE_BIT image at the
+    * same BO offset must NOT create a false-positive live alias. */
+   reset();
+   bind_storage_image(0);
+   hk_sync_note_image_destroy(&dev, &img[0]);
+   img[2].planes[0].bo_offset_B = 0;
+   img[2].planes[0].addr = mem_va.addr;
+   bind_storage_image(2);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[2], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(0, 2) == 1);
+   submit(1);
+   assert(starts(0) == 1 && !cb[0].pass.miss);
+
+   /* 4. Negative fail-closed: transitioning to any non-hiding layout, QFOT,
+    * VK_NULL_HANDLE barrier, or starting with layout_hidden=false rejects. */
+   const VkImageLayout exposing_layouts[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+      VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR,
+      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(exposing_layouts); ++i) {
+      reset();
+      bind_storage_image(0);
+      hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN,
+                              false, false, true);
+      dep = img_barrier_dep(&b, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            exposing_layouts[i], 0, 0);
+      hk_cclear_note_barrier(&cb[0].cmd, &dep);
+      assert(!cb[0].cmd.cclear.layers[0].layout_hidden);
+      hk_zclear_write_shader(&cb[0].cmd);
+      assert(cb[0].cmd.cclear.layers[0].exposed);
+      assert(pass(0, 0) == 1);
+      submit(1);
+      assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+   }
+
+   /* QFOT with a hiding newLayout still exposes. */
+   reset();
+   bind_storage_image(0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   dep = img_barrier_dep(&b, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+   assert(!cb[0].cmd.cclear.layers[0].layout_hidden);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(0, 0) == 1);
+   submit(1);
+   assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+
+   /* VK_NULL_HANDLE image barrier conservatively exposes all tracked layers. */
+   reset();
+   bind_storage_image(0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   dep = img_barrier_dep(&b, NUM_IMG, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0);
+   hk_cclear_note_barrier(&cb[0].cmd, &dep);
+   assert(!cb[0].cmd.cclear.layers[0].layout_hidden);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(0, 0) == 1);
+   submit(1);
+   assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+
+   /* Clear recorded with layout_hidden=false (e.g. GENERAL) rejects. */
+   reset();
+   bind_storage_image(0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, false);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(0, 0) == 1);
+   submit(1);
+   assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+
+   /* 5. Negative fail-closed: live overlapping storage or non-storage image
+    * (bound before or after CB recording) rejects. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      reset();
+      img[1].planes[0].bo_offset_B = 0;
+      img[1].planes[0].addr = mem_va.addr;
+      if (mode == 2) {
+         /* Non-storage bound first, storage bound second. */
+         hk_sync_note_image_bind(&dev, &img[1], &mem);
+         bind_storage_image(0);
+      } else {
+         bind_storage_image(0);
+      }
+      hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN,
+                              false, false, true);
+      hk_zclear_write_shader(&cb[0].cmd);
+      assert(pass(0, 0) == 1);
+      if (mode == 0) {
+         /* Late live storage alias bound right before submit. */
+         bind_storage_image(1);
+      } else if (mode == 1) {
+         /* Late live non-storage alias overlapping live storage image. */
+         hk_sync_note_image_bind(&dev, &img[1], &mem);
+      }
+      submit(1);
+      assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+   }
+
+   /* 6. Negative fail-closed: memory-wide alias poison, ineligible untracked
+    * storage image, and overlapping buffer all reject. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      reset();
+      bind_storage_image(0);
+      if (mode == 0)
+         hk_sync_note_memory_va_alias_all(&dev, &mem);
+      else if (mode == 1)
+         hk_device_memory_note_binding(&mem, 0, SIZE_B, false);
+      else {
+         /* Ineligible image poisons mem->image_va_binds_all_aliased and
+          * mem->shader_reach.non_storage_all. */
+         img[1].vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         hk_sync_note_image_bind(&dev, &img[1], &mem);
+      }
+      hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN,
+                              false, false, true);
+      hk_zclear_write_shader(&cb[0].cmd);
+      assert(pass(0, 0) == 1);
+      submit(1);
+      assert(!starts(0) && !strcmp(cb[0].pass.miss, "reachable"));
+   }
+
+   /* 7. Negative fail-closed (cross-CB): a compute shader in an intervening CB
+    * may have transitioned the image to GENERAL, so cross-CB elision rejects;
+    * an overlapping buffer also rejects cross-CB even with no shader in CB1. */
+   reset();
+   bind_storage_image(0);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   hk_zclear_write_shader(&cb[0].cmd);
+   hk_zclear_write_shader(&cb[1].cmd);
+   assert(pass(2, 0) == 1);
+   submit(3);
+   assert(!starts(2) && !strcmp(cb[2].pass.miss, "reachable"));
+
+   reset();
+   bind_storage_image(0);
+   hk_device_memory_note_binding(&mem, 0, SIZE_B, false);
+   hk_cclear_note_clear_ex(&cb[0].cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN, false,
+                           false, true);
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* 8. Deferred clear shader exposure splits color layout_hidden vs exposed
+    * and always marks depth/stencil clears exposed. */
+   reset();
+   cb[0].cmd.state.deferred_clear_count = 3;
+   cb[0].cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &img[0],
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .layout_hidden = true,
+   };
+   cb[0].cmd.state.deferred_clear[1] = (struct hk_deferred_clear){
+      .image = &img[1],
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .layout_hidden = false,
+   };
+   cb[0].cmd.state.deferred_clear[2] = (struct hk_deferred_clear){
+      .image = &img[2],
+      .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .layout_hidden = true,
+   };
+   hk_zclear_write_shader(&cb[0].cmd);
+   assert(!cb[0].cmd.state.deferred_clear[0].zclear_exposed &&
+          cb[0].cmd.state.deferred_clear[0].zclear_exposed_hidden);
+   assert(cb[0].cmd.state.deferred_clear[1].zclear_exposed &&
+          !cb[0].cmd.state.deferred_clear[1].zclear_exposed_hidden);
+   assert(cb[0].cmd.state.deferred_clear[2].zclear_exposed &&
+          !cb[0].cmd.state.deferred_clear[2].zclear_exposed_hidden);
+}
+
+static void
+test_internal_pre_gfx_preserves_cclear(void)
+{
+   /* Driver-only pre_gfx helpers (such as indirect VDM builders) wrapped in
+    * hk_zclear_internal_begin/end must keep cs->cclear and cross-CB tracking
+    * intact, while unguarded pre_gfx work still invalidates them. */
+   reset();
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+   struct hk_cs pre = {.cmd = &cb[1].cmd, .type = HK_CS_CDM};
+   cb[1].cmd.current_cs.gfx = &cb[1].render;
+   cb[1].cmd.current_cs.pre_gfx = &pre;
+
+   hk_zclear_internal_begin(&cb[1].cmd);
+   assert(hk_cmd_buffer_get_cs_general(&cb[1].cmd,
+                                       &cb[1].cmd.current_cs.pre_gfx,
+                                       true) == &pre);
+   hk_zclear_internal_end(&cb[1].cmd);
+   assert(cb[1].render.cclear == &cb[1].pass);
+   assert(!cb[1].cmd.zclear.wrote_unknown);
+   cb[1].cmd.current_cs.gfx = NULL;
+   cb[1].cmd.current_cs.pre_gfx = NULL;
+   submit(2);
+   assert(starts(1) == 1);
+
+   /* Without hk_zclear_internal_begin/end, pre_gfx cancels cs->cclear. */
+   reset();
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+   pre = (struct hk_cs){.cmd = &cb[1].cmd, .type = HK_CS_CDM};
+   cb[1].cmd.current_cs.gfx = &cb[1].render;
+   cb[1].cmd.current_cs.pre_gfx = &pre;
+   assert(hk_cmd_buffer_get_cs_general(&cb[1].cmd,
+                                       &cb[1].cmd.current_cs.pre_gfx,
+                                       true) == &pre);
+   assert(!cb[1].render.cclear);
+   assert(cb[1].cmd.zclear.wrote_unknown);
+   cb[1].cmd.current_cs.gfx = NULL;
+   cb[1].cmd.current_cs.pre_gfx = NULL;
+   submit(2);
+   assert(!starts(1));
+}
+
 int
 main(void)
 {
@@ -919,6 +1235,8 @@ main(void)
    test_several_attachments();
    test_submissions();
    test_program_budget();
+   test_layout_hidden_storage_images();
+   test_internal_pre_gfx_preserves_cclear();
    puts("ok");
    return 0;
 }

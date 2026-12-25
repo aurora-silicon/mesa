@@ -6557,8 +6557,12 @@ struct hk_cmd_buffer {
           * meta op, or layout transition occurred at or after deferral. */
          bool zclear_tainted;
          /* True if an application compute shader was dispatched after this
-          * deferred clear was recorded. */
+          * deferred clear was recorded while the image was exposed to
+          * storage writes (!layout_hidden), or for depth/stencil clears. */
          bool zclear_exposed;
+         /* True if an application compute shader was dispatched after this
+          * colour deferred clear while layout_hidden remained true. */
+         bool zclear_exposed_hidden;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -7732,11 +7736,20 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    z->wrote_shader = true;
    for (unsigned i = 0; i < z->layer_count; ++i)
       z->layers[i].exposed = true;
-   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i)
-      cmd->cclear.layers[i].exposed = true;
+   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i) {
+      if (cmd->cclear.layers[i].layout_hidden)
+         cmd->cclear.layers[i].exposed_hidden = true;
+      else
+         cmd->cclear.layers[i].exposed = true;
+   }
    if (unlikely(cmd->state.deferred_clear_count)) {
-      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
-         cmd->state.deferred_clear[i].zclear_exposed = true;
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+         struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+         if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT && e->layout_hidden)
+            e->zclear_exposed_hidden = true;
+         else
+            e->zclear_exposed = true;
+      }
    }
 }
 

@@ -594,7 +594,7 @@ static void
 hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          const VkClearValue *value,
                          const VkImageSubresourceRange *range,
-                         bool render_clear)
+                         bool render_clear, bool layout_hidden)
 {
    if (vk_command_buffer_has_error(&cmd->vk) || range->baseMipLevel != 0)
       return;
@@ -603,8 +603,8 @@ hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
       vk_image_subresource_layer_count(&image->vk, range);
    if (range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
       if (range->baseArrayLayer == 0 && layer_count == 1)
-         hk_cclear_note_clear(cmd, image, PIPE_FORMAT_NONE, &value->color,
-                              false);
+         hk_cclear_note_clear_ex(cmd, image, PIPE_FORMAT_NONE, &value->color,
+                                 false, false, layout_hidden);
    } else if (render_clear) {
       hk_zclear_note_clear_aspect(cmd, image, range->aspectMask,
                                   range->baseArrayLayer, layer_count,
@@ -636,7 +636,8 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       if (!agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
          hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                            true /* whole 3D */, layout_hidden);
-         hk_xfer_note_image_clear(cmd, image, value, &range, false);
+         hk_xfer_note_image_clear(cmd, image, value, &range, false,
+                                  layout_hidden);
          continue;
       }
 
@@ -647,11 +648,13 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          if (hk_image_clear_leaves_stale_metadata(dev, image, range.aspectMask,
                                                   range.baseMipLevel)) {
             hk_clear_image_with_render(cmd, image, value, &range);
-            hk_xfer_note_image_clear(cmd, image, value, &range, true);
+            hk_xfer_note_image_clear(cmd, image, value, &range, true,
+                                     layout_hidden);
          } else {
             hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                               true /* whole 3D */, layout_hidden);
-            hk_xfer_note_image_clear(cmd, image, value, &range, false);
+            hk_xfer_note_image_clear(cmd, image, value, &range, false,
+                                     layout_hidden);
          }
       }
    }

@@ -28,6 +28,10 @@ struct hk_image_plane;
  * by this memory object's lock (hk_device_memory_note_binding()). */
 #define HK_MEMORY_SHADER_RANGES 16
 
+struct hk_memory_shader_range {
+   uint64_t lo, hi;
+};
+
 struct hk_memory_shader_reach {
    simple_mtx_t lock;
    /* More ranges than are kept: the whole memory. */
@@ -36,9 +40,15 @@ struct hk_memory_shader_reach {
     * own. */
    bool other_address;
    uint8_t count;
-   struct {
-      uint64_t lo, hi;
-   } ranges[HK_MEMORY_SHADER_RANGES];
+   struct hk_memory_shader_range ranges[HK_MEMORY_SHADER_RANGES];
+
+   /* Shader-writable ranges excluding non-aliased optimal STORAGE_BIT images
+    * (buffers, ineligible storage images, and live image-to-image overlaps
+    * involving a STORAGE_BIT image). Checked when an image's layout hides
+    * storage descriptors on itself (hk_g17p_storage_layout_hides_storage()). */
+   bool non_storage_all;
+   uint8_t non_storage_count;
+   struct hk_memory_shader_range non_storage_ranges[HK_MEMORY_SHADER_RANGES];
 };
 
 enum hk_cover_write_cause {
@@ -374,8 +384,68 @@ void hk_device_memory_note_linear_image_destroy(struct hk_device *dev,
 void hk_device_memory_note_free_linear_alias(struct hk_device *dev,
                                              struct hk_device_memory *mem);
 
+static inline void
+hk_shader_reach_add_range_locked(uint64_t lo, uint64_t hi, bool *all,
+                                 uint8_t *count,
+                                 struct hk_memory_shader_range *ranges)
+{
+   if (*all || lo >= hi)
+      return;
+
+   /* The kept ranges neither overlap nor touch, so the ones the new range
+    * takes in are found in one pass. */
+   unsigned kept = 0;
+   for (unsigned i = 0; i < *count; ++i) {
+      if (ranges[i].lo <= hi && lo <= ranges[i].hi) {
+         lo = MIN2(lo, ranges[i].lo);
+         hi = MAX2(hi, ranges[i].hi);
+      } else {
+         ranges[kept++] = ranges[i];
+      }
+   }
+   if (kept == HK_MEMORY_SHADER_RANGES) {
+      *all = true;
+   } else {
+      ranges[kept].lo = lo;
+      ranges[kept].hi = hi;
+      kept++;
+   }
+   *count = kept;
+}
+
+/* Record bytes [lo, hi) as writable by shaders even when a specific image's
+ * own layout hides storage descriptors (for example, two live overlapping
+ * images where at least one has VK_IMAGE_USAGE_STORAGE_BIT). */
+static inline void
+hk_device_memory_note_non_storage_binding(struct hk_device_memory *mem,
+                                          uint64_t lo, uint64_t hi)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   hk_shader_reach_add_range_locked(lo, hi, &r->non_storage_all,
+                                    &r->non_storage_count,
+                                    r->non_storage_ranges);
+   simple_mtx_unlock(&r->lock);
+}
+
+static inline void
+hk_device_memory_note_non_storage_all(struct hk_device_memory *mem)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   r->non_storage_all = true;
+   simple_mtx_unlock(&r->lock);
+}
+
 void hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
                                    uint64_t hi, bool other_address);
+void hk_device_memory_note_storage_image_binding(struct hk_device_memory *mem,
+                                                 uint64_t lo, uint64_t hi);
+bool hk_device_memory_writes_are_recorded_ex(struct hk_device_memory *mem,
+                                             uint64_t lo, uint64_t hi,
+                                             bool shaders, bool storage_hidden);
 bool hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
                                           uint64_t lo, uint64_t hi,
                                           bool shaders);

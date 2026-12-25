@@ -2749,9 +2749,14 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
             if (p->va) {
                hk_device_memory_note_binding(mem, 0, 0, true);
             } else if (storage_usage) {
-               hk_device_memory_note_binding(
-                  mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
-                  false);
+               if (image->va_bind_tracked) {
+                  hk_device_memory_note_storage_image_binding(
+                     mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B);
+               } else {
+                  hk_device_memory_note_binding(
+                     mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
+                     false);
+               }
             }
          }
       }

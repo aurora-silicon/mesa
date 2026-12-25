@@ -11,12 +11,14 @@
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
 
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_render_pack.h"
 
 static_assert(HK_CCLEAR_ATTACHMENTS <= HK_MAX_RTS,
               "HK_CCLEAR_ATTACHMENTS must fit in HK_MAX_RTS");
@@ -201,9 +203,48 @@ hk_cclear_fills_begin(struct hk_cmd_buffer *cmd)
 }
 
 void
-hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                     enum pipe_format format, const VkClearColorValue *value,
-                     bool exposed)
+hk_cclear_note_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
+{
+   struct hk_cclear_state *c = &cmd->cclear;
+   if (!c->layer_count || !info)
+      return;
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->image == VK_NULL_HANDLE) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+
+      const bool exposes_layout =
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+         !hk_g17p_storage_layout_hides_storage(b->newLayout);
+      if (!exposes_layout)
+         continue;
+
+      VK_FROM_HANDLE(vk_image, b_vk, b->image);
+      const struct hk_image *b_img = container_of(b_vk, struct hk_image, vk);
+      if (hk_image_va_unknown_or_external(b_img)) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+
+      uint64_t blo, bhi;
+      hk_image_va_range(b_img, &blo, &bhi);
+      for (unsigned k = 0; k < c->layer_count; ++k) {
+         if (c->layers[k].layout_hidden &&
+             hk_cclear_overlaps(&c->layers[k], blo, bhi))
+            c->layers[k].layout_hidden = false;
+      }
+   }
+}
+
+void
+hk_cclear_note_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                        enum pipe_format format, const VkClearColorValue *value,
+                        bool exposed, bool exposed_hidden, bool layout_hidden)
 {
    struct hk_cclear_state *c = &cmd->cclear;
    if (!cmd->zclear.enabled)
@@ -235,6 +276,8 @@ hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
        !hk_cclear_texel_value(layer.format, value, &layer.value))
       return;
    layer.exposed = exposed;
+   layer.exposed_hidden = exposed_hidden;
+   layer.layout_hidden = layout_hidden;
 
    if (c->layer_count == HK_CCLEAR_LAYERS) {
       memmove(&c->layers[0], &c->layers[1],
@@ -248,6 +291,14 @@ hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
    for (unsigned i = 0; i < ARRAY_SIZE(image->cclear_value); ++i)
       p_atomic_set(&image->cclear_value[i], layer.value.uint32[i]);
    p_atomic_set(&image->cclear_passes, HK_CCLEAR_PASSES);
+}
+
+void
+hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                     enum pipe_format format, const VkClearColorValue *value,
+                     bool exposed)
+{
+   hk_cclear_note_clear_ex(cmd, image, format, value, exposed, false, false);
 }
 
 void
@@ -394,10 +445,12 @@ hk_cclear_decide(struct hk_cclear_pass *pass,
       const uint64_t base = hk_device_memory_addr(want->mem);
 
       if (want->local) {
+         const bool shaders = want->exposed || want->exposed_hidden;
+         const bool storage_hidden = !want->exposed && want->exposed_hidden;
          if (want->lo < base ||
-             !hk_device_memory_writes_are_recorded(want->mem, want->lo - base,
-                                                   want->hi - base,
-                                                   want->exposed)) {
+             !hk_device_memory_writes_are_recorded_ex(
+                want->mem, want->lo - base, want->hi - base, shaders,
+                storage_hidden)) {
             pass->miss = "reachable";
          } else {
             if (!filled++)
@@ -416,14 +469,20 @@ hk_cclear_decide(struct hk_cclear_pass *pass,
          pass->miss = "not filled";
       } else if (memcmp(&have->value, &want->value, sizeof(want->value))) {
          pass->miss = "other value";
-      } else if (want->lo < base ||
-                 !hk_device_memory_writes_are_recorded(
-                    want->mem, want->lo - base, want->hi - base,
-                    want->exposed || have->exposed)) {
-         pass->miss = "reachable";
       } else {
-         if (!filled++)
-            first = i;
+         const bool shaders =
+            want->exposed || have->exposed || have->exposed_hidden;
+         const bool storage_hidden =
+            !want->exposed && !have->exposed && have->exposed_hidden;
+         if (want->lo < base ||
+             !hk_device_memory_writes_are_recorded_ex(
+                want->mem, want->lo - base, want->hi - base, shaders,
+                storage_hidden)) {
+            pass->miss = "reachable";
+         } else {
+            if (!filled++)
+               first = i;
+         }
       }
    }
 

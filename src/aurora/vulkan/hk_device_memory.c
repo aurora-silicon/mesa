@@ -1569,8 +1569,9 @@ hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
    simple_mtx_unlock(&dev->image_va_binds_lock);
 }
 
-/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
- * a shader can write them from now on (struct hk_memory_shader_reach).
+/* A buffer or an ineligible storage image is bound to bytes [lo, hi) of the
+ * memory's BO: a shader can write them from now on regardless of any other
+ * image's layout (struct hk_memory_shader_reach).
  * other_address: the binding has a GPU address of its own. */
 void
 hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
@@ -1581,39 +1582,42 @@ hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
    simple_mtx_lock(&r->lock);
    if (other_address)
       r->other_address = true;
-   if (!r->all && lo < hi) {
-      /* The kept ranges neither overlap nor touch, so the ones the new range
-       * takes in are found in one pass. */
-      unsigned kept = 0;
-      for (unsigned i = 0; i < r->count; ++i) {
-         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
-            lo = MIN2(lo, r->ranges[i].lo);
-            hi = MAX2(hi, r->ranges[i].hi);
-         } else {
-            r->ranges[kept++] = r->ranges[i];
-         }
-      }
-      if (kept == HK_MEMORY_SHADER_RANGES) {
-         r->all = true;
-      } else {
-         r->ranges[kept].lo = lo;
-         r->ranges[kept].hi = hi;
-         kept++;
-      }
-      r->count = kept;
-   }
+   hk_shader_reach_add_range_locked(lo, hi, &r->all, &r->count, r->ranges);
+   hk_shader_reach_add_range_locked(lo, hi, &r->non_storage_all,
+                                    &r->non_storage_count,
+                                    r->non_storage_ranges);
+   simple_mtx_unlock(&r->lock);
+}
+
+/* A tracked, non-aliased optimal STORAGE_BIT image is bound to bytes [lo, hi)
+ * of the memory's BO: a shader can write them when the image's layout permits
+ * storage access, but not while its layout hides storage descriptors. Live
+ * overlaps with other images are added to non_storage_ranges by
+ * hk_sync_note_image_bind(). */
+void
+hk_device_memory_note_storage_image_binding(struct hk_device_memory *mem,
+                                            uint64_t lo, uint64_t hi)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   hk_shader_reach_add_range_locked(lo, hi, &r->all, &r->count, r->ranges);
    simple_mtx_unlock(&r->lock);
 }
 
 /* Whether the writes command buffers record by GPU address are all the GPU
  * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
  * mapped at a second address or outside this device, and, with `shaders`,
- * when a shader whose bindings are not known could write them. Only what is
- * bound when this is asked counts, so it is asked when the work is
- * submitted. */
+ * when a shader whose bindings are not known could write them. With
+ * `storage_hidden`, the caller guarantees the target image's layout forbade
+ * storage descriptors on that image itself during the shader dispatches, so
+ * only buffers, ineligible storage images, and live image-to-image storage
+ * aliases count. Only what is bound when this is asked counts, so it is asked
+ * when the work is submitted. */
 bool
-hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
-                                     uint64_t lo, uint64_t hi, bool shaders)
+hk_device_memory_writes_are_recorded_ex(struct hk_device_memory *mem,
+                                        uint64_t lo, uint64_t hi, bool shaders,
+                                        bool storage_hidden)
 {
    struct hk_memory_shader_reach *r = &mem->shader_reach;
 
@@ -1628,12 +1632,27 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
    if (r->other_address) {
       recorded = false;
    } else if (shaders) {
-      recorded = !r->all;
-      for (unsigned i = 0; i < r->count && recorded; ++i)
-         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+      if (storage_hidden) {
+         recorded = !r->non_storage_all;
+         for (unsigned i = 0; i < r->non_storage_count && recorded; ++i) {
+            recorded = !(r->non_storage_ranges[i].lo < hi &&
+                         lo < r->non_storage_ranges[i].hi);
+         }
+      } else {
+         recorded = !r->all;
+         for (unsigned i = 0; i < r->count && recorded; ++i)
+            recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+      }
    }
    simple_mtx_unlock(&r->lock);
    return recorded;
+}
+
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   return hk_device_memory_writes_are_recorded_ex(mem, lo, hi, shaders, false);
 }
 
 void
