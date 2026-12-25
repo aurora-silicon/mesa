@@ -2829,10 +2829,6 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       fs2cs_shader_has_late_lazy_source(p->fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
-      if (agx_chip_is_agx3d(dev->dev.chip)) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
-         goto out;
-      }
       vs_ref = hk_api_shader_get_lazy_twin_ref(p->vs_api);
       fs_ref = hk_api_shader_get_lazy_twin_ref(p->fs_api);
       if (!vs_ref || !fs_ref) {
@@ -3063,6 +3059,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    bool overlaps_open_cs = false;
    const bool can_coalesce =
       hk_fs2cs_cs_coalesceable(open_cs) &&
+      (!agx_chip_is_agx3d(dev->dev.chip) ||
+       open_cs->stats.cmds + draw_count <= HK_G18_BATCH_LAUNCHES) &&
       hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm_cs, open_cs, read_bloom,
                                        cdm_ro_stages, &overlaps_open_cs);
 
@@ -3107,6 +3105,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                            : AGX3_CDM_BARRIER_SIZE);
                hk_cdm_visibility_flush(dev, open_cs, alias_scope);
             }
+            open_cs->app_dispatch_end = NULL;
+            open_cs->overlap_precomp_end = NULL;
             if (!agx2 && !alias_scope)
                hk_cdm_note_alias_site(cmd, open_cs);
          }
@@ -3174,6 +3174,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                            : AGX3_CDM_BARRIER_SIZE);
                hk_cdm_visibility_flush(dev, cdm_cs, alias_scope);
             }
+            cdm_cs->app_dispatch_end = NULL;
+            cdm_cs->overlap_precomp_end = NULL;
             if (!agx2 && !alias_scope)
                hk_cdm_note_alias_site(cmd, cdm_cs);
          }

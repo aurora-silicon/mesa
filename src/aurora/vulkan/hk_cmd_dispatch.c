@@ -1789,23 +1789,11 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !host_barrier) {
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
-         if (cs->current == cs->strong_flush_end &&
-             cs->current != cs->memory_flush_end) {
-            if (hk_cmd_alias_scope(cmd) && hk_cdm_memory_scope_form(dev)) {
-               const struct agx3_cdm_barrier_info info = {
-                  .chip = dev->dev.chip,
-                  .flags = 5,
-                  .flush_memory = true,
-               };
-               uint8_t packed[AGX3_CDM_BARRIER_SIZE];
-               if (agx3_cdm_barrier_pack(&info, packed)) {
-                  memcpy((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE, packed,
-                         sizeof(packed));
-                  cs->memory_flush_end = cs->current;
-               }
-            } else {
+         if (cs->current == cs->strong_flush_end) {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            hk_cdm_visibility_flush(dev, cs, alias_scope);
+            if (!alias_scope && cs->current != cs->memory_flush_end)
                hk_cdm_note_alias_site(cmd, cs);
-            }
          }
          return false;
       }
@@ -6661,17 +6649,26 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint64_t texture_pointers = 0;
    if (s->info.agx3_indexed_sampler_valid) {
       /* The sampled-image heap may be a chunked table (no single BO): its
-       * fixed base_va is the heap address, as on the M5 path. */
+       * fixed base_va is the heap address, as on the M5 path. Reuse the
+       * device-global indexed_heap_pointers table when initialized so
+       * sampled-image compute dispatches avoid per-dispatch pool uploads and
+       * can hit g18_fast_hit. */
       if (!dev->sampled_images.base_va ||
           !dev->samplers.table.bo || !dev->samplers.table.bo->va) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t pointers[] = {
-         dev->sampled_images.base_va,
-         dev->samplers.table.bo->va->addr,
-      };
-      texture_pointers = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+      if (dev->rodata.indexed_heap_pointers) {
+         texture_pointers = dev->rodata.indexed_heap_pointers;
+         if (dev->rodata.indexed_heap_pointers_bo)
+            hk_cmd_buffer_retain_bo(cmd, dev->rodata.indexed_heap_pointers_bo);
+      } else {
+         const uint64_t pointers[] = {
+            dev->sampled_images.base_va,
+            dev->samplers.table.bo->va->addr,
+         };
+         texture_pointers = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+      }
       if (dev->sampled_images.bo)
          hk_cmd_buffer_retain_bo(cmd, dev->sampled_images.bo);
       hk_cmd_buffer_retain_bo(cmd, dev->samplers.table.bo);
@@ -6855,11 +6852,17 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool g18_fast_hit = false;
    struct g18_cs_cache *g18_cs_cache = NULL;
    struct hk_rt_stack_replay *rt_replay = NULL;
+   const bool g18_const_tex_ptrs =
+      !texture_pointers ||
+      (s->info.agx3_indexed_sampler_valid &&
+       !s->info.agx3_storage_image_valid &&
+       dev->rodata.indexed_heap_pointers != 0 &&
+       texture_pointers == dev->rodata.indexed_heap_pointers);
 
-   if (g18 && !internal && !texture_pointers && !cmd->rt_stack_replay_size &&
+   if (g18 && !internal && g18_const_tex_ptrs && !cmd->rt_stack_replay_size &&
        cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
        cmd->g17p_cs_cache.linked == linked &&
-       cmd->g17p_cs_cache.texture_pointers == 0 &&
+       cmd->g17p_cs_cache.texture_pointers == texture_pointers &&
        cmd->g17p_cs_cache.non_push_generation ==
           cmd->state.cs.descriptors.non_push_generation &&
        cmd->state.cs.descriptors.push_dirty == 0) {
@@ -7255,7 +7258,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             usc_up->offset -= (alloc_size - (uint32_t)program.length);
          }
       }
-      if (g18 && !internal && !texture_pointers && g18_cache_gen != 0 &&
+      if (g18 && !internal && g18_const_tex_ptrs && g18_cache_gen != 0 &&
           cmd->state.cs.descriptors.push_dirty == 0) {
          struct hk_g17p_compute_launch_cache *fcache = &cmd->g17p_cs_cache;
          fcache->valid = true;
@@ -7268,7 +7271,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          fcache->linked = linked;
          fcache->loader = g18_cs_cache;
          fcache->root_ptr = root;
-         fcache->texture_pointers = 0;
+         fcache->texture_pointers = texture_pointers;
          fcache->non_push_generation =
             cmd->state.cs.descriptors.non_push_generation;
          memcpy(fcache->ranges, ranges, range_count * sizeof(ranges[0]));
@@ -7432,6 +7435,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->m5_max_workgroup_threads =
          MAX2(cs->m5_max_workgroup_threads, agx_workgroup_threads(local_size));
+      if (unlikely(cmd->state.as_build_recording) && cs == cmd->current_cs.cs)
+         cmd->state.cs.cdm_stream_has_as_build = true;
+      if (unlikely(internal || cmd->in_meta || s->info.writes_images) &&
+          (internal || hk_agx3_shader_writes_images_for_cdm(cmd, s))) {
+         hk_cdm_note_image_write(
+            cmd, cs,
+            internal || hk_agx3_shader_writes_texel_buffers_for_cdm(cmd, s));
+      }
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary).
        * Simultaneous-use RT global-stack launches also seal into a dedicated
@@ -11820,14 +11831,12 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool conditional_active = cmd->state.conditional.active;
    cmd->state.conditional.active = false;
 
-   /* On native AGX3 (G15/G16/G17/M5), hk_agx3_prepare_cdm_dispatch_ex() tracks
-    * per-shader image writes and AS-build hazards accurately (and m5_rt_capture
-    * emits nothing into the stream). Keep the conservative pre-launch flags on
-    * AGX2 and AGX3D paths that do not route through prepare_cdm_dispatch_ex. */
+   /* On AGX3-path chips (G15/G16/G17/M5/G18G), hk_agx3_prepare_cdm_dispatch_ex()
+    * and hk_dispatch_g17g_native() track per-shader image writes and AS-build
+    * hazards accurately (and m5_rt_capture emits nothing into the stream).
+    * Keep the conservative pre-launch flags on AGX2 only. */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool native_agx3_cdm =
-      (agx_chip_g17_m5(dev->dev.chip) || agx_chip_native_agx3(dev->dev.chip)) &&
-      !agx_chip_is_agx3d(dev->dev.chip);
+   const bool native_agx3_cdm = agx_chip_agx3_path(dev->dev.chip);
    if (!cmd->m5_rt_capture && !native_agx3_cdm) {
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;

@@ -5812,12 +5812,87 @@ test_agx3_tiled_upload_pending_barrier_keep_chip(enum agx_chip chip,
    fixture_fini(&f);
 }
 
-/* Batch keeping across barriers on G17P and on M5 (G17C). */
+/* Batch keeping across barriers on G17P, M5 (G17C), and G18G. */
 static void
 test_agx3_tiled_upload_pending_barrier_keep(void)
 {
    test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17P, 16);
    test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17C, 17);
+
+   /* On G18G (agx_chip_cdm_pure_ssbo_weak == false), xfer-only transitions
+    * (e.g. UNDEFINED -> TRANSFER_DST and COPY -> COPY) keep
+    * tiled_upload_pending open so consecutive tiled uploads batch into one
+    * dispatch. */
+   struct hk_image plain_img = {0};
+   plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   plain_img.vk.usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cs.current = f.stream + 64;
+   f.cs.stats.cmds = 1;
+   f.cs.strong_flush_end = f.cs.current;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   f.cmd.tiled_upload_pending.count = 1;
+   f.cmd.tiled_upload_pending.groups = 4;
+   f.cmd.tiled_upload_pending.block_B = 16;
+   f.cmd.tiled_upload_pending.single_address_ok = true;
+
+   const VkImageMemoryBarrier2 undef_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo undef_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &undef_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &undef_dep);
+   assert(f.cmd.tiled_upload_pending.count == 1);
+   assert(!f.cmd.tiled_upload_pending.crossed_barrier);
+
+   const VkImageMemoryBarrier2 copy_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo copy_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &copy_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &copy_dep);
+   assert(f.cmd.tiled_upload_pending.count == 1);
+   assert(f.cmd.tiled_upload_pending.crossed_barrier);
+   assert(f.cmd.tiled_upload_pending.crossed_dst_stages ==
+          VK_PIPELINE_STAGE_2_COPY_BIT);
+   assert(f.cmd.tiled_upload_pending.crossed_dst_access ==
+          VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+   f.cmd.tiled_upload_pending.count = 0;
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
 }
 
 /* Pure-SSBO acceleration-structure build/update barriers stay weak on
@@ -8215,15 +8290,22 @@ test_g18g_app_dispatch_barrier_elision_guards(void)
    f.cs.overlap_precomp_end = f.cs.current;
 
    /* 1. Pipeline barrier keeps an unsealed G18G compute stream open while
-    *    preserving the trailing strong flush and preventing the next
-    *    application dispatch from eliding it. */
+    *    preserving the trailing strong flush, preventing the next
+    *    application dispatch from eliding it, and clearing stream image/AS
+    *    write tracking. */
    VkMemoryBarrier2 mb;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   f.cmd.state.cs.cdm_stream_optimal_images_only = true;
+   f.cmd.state.cs.cdm_stream_has_as_build = true;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    assert(f.cmd.current_cs.cs == &f.cs);
    assert(f.cs.strong_flush_end == f.cs.current);
    assert(f.cs.app_dispatch_end == NULL);
    assert(f.cs.overlap_precomp_end == NULL);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+   assert(!f.cmd.state.cs.cdm_stream_optimal_images_only);
+   assert(!f.cmd.state.cs.cdm_stream_has_as_build);
 
    /* 2. hk_cdm_cache_flush() likewise keeps the existing strong flush in place
     *    and clears app_dispatch_end so a following independent dispatch cannot
