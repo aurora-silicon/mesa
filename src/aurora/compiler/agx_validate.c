@@ -38,39 +38,36 @@ enum agx_block_state {
 };
 
 static bool
-agx_validate_block_form(agx_block *block)
+agx_validate_block_instr(agx_block *block, agx_instr *I,
+                         enum agx_block_state *state)
 {
-   enum agx_block_state state = AGX_BLOCK_STATE_CF_ELSE;
+   switch (I->op) {
+   case AGX_OPCODE_PRELOAD:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_ELSE_FCMP:
+      agx_validate_assert(*state == AGX_BLOCK_STATE_CF_ELSE);
+      break;
 
-   agx_foreach_instr_in_block(block, I) {
-      switch (I->op) {
-      case AGX_OPCODE_PRELOAD:
-      case AGX_OPCODE_ELSE_ICMP:
-      case AGX_OPCODE_ELSE_FCMP:
-         agx_validate_assert(state == AGX_BLOCK_STATE_CF_ELSE);
-         break;
+   case AGX_OPCODE_PHI:
+      agx_validate_assert(*state == AGX_BLOCK_STATE_CF_ELSE ||
+                          *state == AGX_BLOCK_STATE_PHI);
 
-      case AGX_OPCODE_PHI:
-         agx_validate_assert(state == AGX_BLOCK_STATE_CF_ELSE ||
-                             state == AGX_BLOCK_STATE_PHI);
+      *state = AGX_BLOCK_STATE_PHI;
+      break;
 
-         state = AGX_BLOCK_STATE_PHI;
-         break;
+   case AGX_OPCODE_EXPORT:
+      agx_validate_assert(agx_num_successors(block) == 0);
+      *state = AGX_BLOCK_STATE_CF;
+      break;
 
-      case AGX_OPCODE_EXPORT:
-         agx_validate_assert(agx_num_successors(block) == 0);
-         state = AGX_BLOCK_STATE_CF;
-         break;
-
-      default:
-         if (instr_after_logical_end(I)) {
-            state = AGX_BLOCK_STATE_CF;
-         } else {
-            agx_validate_assert(state != AGX_BLOCK_STATE_CF);
-            state = AGX_BLOCK_STATE_BODY;
-         }
-         break;
+   default:
+      if (instr_after_logical_end(I)) {
+         *state = AGX_BLOCK_STATE_CF;
+      } else {
+         agx_validate_assert(*state != AGX_BLOCK_STATE_CF);
+         *state = AGX_BLOCK_STATE_BODY;
       }
+      break;
    }
 
    return true;
@@ -120,10 +117,24 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
-         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
-                    ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
-                     I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) {
-            /* AGX3B direct immediate staging (`clr` / `ldimm.ep2`) carries an
+         } else if ((enc == AGX_ISA_ENCODING_AGX3B &&
+                     I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+                    ((enc == AGX_ISA_ENCODING_AGX3B ||
+                      enc == AGX_ISA_ENCODING_AGX3C) &&
+                     (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+                      (I->op == AGX_OPCODE_IMAGE_WRITE &&
+                       ((I->agx3_split_write_data &&
+                         (s == 0 || s == 5 || s == 6 || s == 7)) ||
+                        (I->agx3_split_write_coords &&
+                         (s == 1 || s == 8 ||
+                          (s == 9 && I->dim == AGX_DIM_3D))))) ||
+                      (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                       ((I->agx3_split_coords &&
+                         (s == 0 || s == 6 ||
+                          (s == 7 && I->dim == AGX_DIM_3D &&
+                           src.size == AGX_SIZE_32))) ||
+                        (s == 1 && agx3b_has_level_word(I))))))) {
+            /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
@@ -154,8 +165,11 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
    return true;
 }
 
+/* Keep size zero distinct from an undefined SSA value. */
+#define AGX_DEF_PRESENT (1u << 7)
+
 static bool
-agx_validate_defs(agx_instr *I, BITSET_WORD *defs)
+agx_validate_defs(agx_instr *I, uint8_t *defs)
 {
    agx_foreach_ssa_src(I, s) {
       /* Skip phis, they're special in loop headers */
@@ -163,16 +177,16 @@ agx_validate_defs(agx_instr *I, BITSET_WORD *defs)
          break;
 
       /* Sources must be defined before their use */
-      if (!BITSET_TEST(defs, I->src[s].value))
+      if (!defs[I->src[s].value])
          return false;
    }
 
    agx_foreach_ssa_dest(I, d) {
       /* Static single assignment */
-      if (BITSET_TEST(defs, I->dest[d].value))
+      if (defs[I->dest[d].value])
          return false;
 
-      BITSET_SET(defs, I->dest[d].value);
+      defs[I->dest[d].value] = AGX_DEF_PRESENT | I->dest[d].size;
 
       if (I->dest[d].memory && !is_stack_valid(I))
          return false;
@@ -223,8 +237,7 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
        */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev))) &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
           agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
@@ -370,8 +383,10 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
                 I->dim == AGX_DIM_3D))));
       /* AIR uses a 16-bit literal even for a full-word zero publication. */
-      if (s == 7 && I->src[s].type == AGX_INDEX_IMMEDIATE) {
-         assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if (s == 7 && I->src[s].type == AGX_INDEX_IMMEDIATE &&
+          I->src[s].size == AGX_SIZE_16) {
+         assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                 ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
                 agx3_tex_zero_layer(I));
          return 1;
       }
@@ -495,9 +510,15 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return (I->zs & 1) ? 4 : 2;
 
    case AGX_OPCODE_IMAGE_WRITE:
-      if (s == 0)
+      if (agx3_is_split_image_write(I)) {
+         assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                 ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+                I->nr_srcs == AGX3_SPLIT_WRITE_SRCS);
+      }
+
+      if (s == 0 && !I->agx3_split_write_data)
          return 4 * size /* data */;
-      else if (s == 1)
+      else if (s == 1 && !I->agx3_split_write_coords)
          return agx_coordinate_registers(I, I->src[1].size);
       else
          return size;
@@ -510,7 +531,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       } else if (s == 1) {
          /* LOD */
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->memory_is_packed &&
-             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) {
             assert(I->src[s].size == AGX_SIZE_32 &&
                    agx_channels(I->src[s]) == 1);
             return 2;
@@ -595,12 +617,37 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
    }
 }
 
+/* Undefined sources retain the old zero-initialized size table's default. */
+static enum agx_size
+agx_def_size(uint8_t def)
+{
+   return (enum agx_size)(def & ~AGX_DEF_PRESENT);
+}
+
+/* Element-size diagnostics follow all register-width diagnostics. */
+static void
+agx_report_element_sizes(agx_context *ctx, const uint8_t *defs)
+{
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s) {
+         enum agx_size size = agx_def_size(defs[I->src[s].value]);
+         if (size != I->src[s].size) {
+            fprintf(stderr, "source %u, expected el size %u, got el size %u\n",
+                    s, agx_size_align_16(size),
+                    agx_size_align_16(I->src[s].size));
+            agx_print_instr(I, stderr);
+            fprintf(stderr, "\n");
+         }
+      }
+   }
+}
+
 /* Type check the dimensionality of sources and destinations. */
 static bool
-agx_validate_width(agx_context *ctx)
+agx_validate_width(agx_context *ctx, const uint8_t *defs)
 {
    bool succ = true;
-   enum agx_size *sizes = calloc(ctx->alloc, sizeof(*sizes));
+   bool bad_size = false;
 
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_dest(I, d) {
@@ -615,9 +662,6 @@ agx_validate_width(agx_context *ctx)
             agx_print_instr(I, stderr);
             fprintf(stderr, "\n");
          }
-
-         if (I->dest[d].type == AGX_INDEX_NORMAL)
-            sizes[I->dest[d].value] = I->dest[d].size;
       }
 
       agx_foreach_src(I, s) {
@@ -635,25 +679,18 @@ agx_validate_width(agx_context *ctx)
             agx_print_instr(I, stderr);
             fprintf(stderr, "\n");
          }
+
+         /* All definitions are available here, including backedges. */
+         if (I->src[s].type == AGX_INDEX_NORMAL &&
+             agx_def_size(defs[I->src[s].value]) != I->src[s].size)
+            bad_size = true;
       }
    }
 
-   /* Check sources after all defs processed for proper backedge handling */
-   agx_foreach_instr_global(ctx, I) {
-      agx_foreach_ssa_src(I, s) {
-         if (sizes[I->src[s].value] != I->src[s].size) {
-            succ = false;
-            fprintf(stderr, "source %u, expected el size %u, got el size %u\n",
-                    s, agx_size_align_16(sizes[I->src[s].value]),
-                    agx_size_align_16(I->src[s].size));
-            agx_print_instr(I, stderr);
-            fprintf(stderr, "\n");
-         }
-      }
-   }
+   if (bad_size)
+      agx_report_element_sizes(ctx, defs);
 
-   free(sizes);
-   return succ;
+   return succ && !bad_size;
 }
 
 static bool
@@ -743,6 +780,39 @@ agx_validate_agx3_ballot(const agx_context *ctx, const agx_instr *I)
    }
 }
 
+static bool
+agx_validate_operands(agx_context *ctx, agx_instr *I, const char *after,
+                      bool report)
+{
+   bool valid = true;
+
+   if (!agx_validate_sources(I, ctx->key->dev.encoding)) {
+      valid = false;
+      if (report) {
+         fprintf(stderr, "Invalid sources form after %s\n", after);
+         agx_print_instr(I, stderr);
+      }
+   }
+
+   if (!agx_validate_agx3_ballot(ctx, I)) {
+      valid = false;
+      if (report) {
+         fprintf(stderr, "Invalid AGX3 ballot source after %s\n", after);
+         agx_print_instr(I, stderr);
+      }
+   }
+
+   if (!agx_validate_sr(I)) {
+      valid = false;
+      if (report) {
+         fprintf(stderr, "Invalid SR after %s\n", after);
+         agx_print_instr(I, stdout);
+      }
+   }
+
+   return valid;
+}
+
 void
 agx_validate(agx_context *ctx, const char *after)
 {
@@ -752,7 +822,12 @@ agx_validate(agx_context *ctx, const char *after)
       return;
 
    int last_index = -1;
+   uint8_t *defs = calloc(ctx->alloc, sizeof(*defs));
+   bool bad_defs = false, bad_operands = false;
 
+   /* Check definitions and operands while walking each block. Defer their
+    * diagnostics until all block diagnostics have been emitted.
+    */
    agx_foreach_block(ctx, block) {
       if ((int)block->index < last_index) {
          fprintf(stderr, "Out-of-order block index %d vs %d after %s\n",
@@ -763,7 +838,20 @@ agx_validate(agx_context *ctx, const char *after)
 
       last_index = block->index;
 
-      if (!agx_validate_block_form(block)) {
+      enum agx_block_state state = AGX_BLOCK_STATE_CF_ELSE;
+      bool form = true;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (form)
+            form = agx_validate_block_instr(block, I, &state);
+
+         if (!agx_validate_defs(I, defs))
+            bad_defs = true;
+         if (!agx_validate_operands(ctx, I, after, false))
+            bad_operands = true;
+      }
+
+      if (!form) {
          fprintf(stderr, "Invalid block form after %s\n", after);
          agx_print_block(block, stderr);
          fail = true;
@@ -776,8 +864,12 @@ agx_validate(agx_context *ctx, const char *after)
       }
    }
 
-   {
-      BITSET_WORD *defs = BITSET_CALLOC(ctx->alloc);
+   /* Replay failed phases in diagnostic order. Start with a fresh table
+    * so partial updates from invalid multi-destination instructions match.
+    */
+   if (bad_defs) {
+      free(defs);
+      defs = calloc(ctx->alloc, sizeof(*defs));
 
       agx_foreach_instr_global(ctx, I) {
          if (!agx_validate_defs(I, defs)) {
@@ -786,48 +878,45 @@ agx_validate(agx_context *ctx, const char *after)
             fail = true;
          }
       }
+   }
 
-      /* agx_validate_defs skips phi sources, so validate them now */
-      agx_foreach_block(ctx, block) {
-         agx_foreach_phi_in_block(block, phi) {
-            agx_foreach_ssa_src(phi, s) {
-               if (!BITSET_TEST(defs, phi->src[s].value)) {
-                  fprintf(stderr, "Undefined phi source %u after %s\n",
-                          phi->src[s].value, after);
-                  agx_print_instr(phi, stderr);
-                  fail = true;
-               }
+   /* agx_validate_defs skips phi sources, so validate them now */
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, phi) {
+         agx_foreach_ssa_src(phi, s) {
+            if (!defs[phi->src[s].value]) {
+               fprintf(stderr, "Undefined phi source %u after %s\n",
+                       phi->src[s].value, after);
+               agx_print_instr(phi, stderr);
+               fail = true;
             }
          }
       }
-
-      free(defs);
    }
 
-   agx_foreach_instr_global(ctx, I) {
-      if (!agx_validate_sources(I, ctx->key->dev.encoding)) {
-         fprintf(stderr, "Invalid sources form after %s\n", after);
-         agx_print_instr(I, stderr);
-         fail = true;
-      }
-
-      if (!agx_validate_agx3_ballot(ctx, I)) {
-         fprintf(stderr, "Invalid AGX3 ballot source after %s\n", after);
-         agx_print_instr(I, stderr);
-         fail = true;
-      }
-
-      if (!agx_validate_sr(I)) {
-         fprintf(stderr, "Invalid SR after %s\n", after);
-         agx_print_instr(I, stdout);
-         fail = true;
+   if (bad_operands) {
+      agx_foreach_instr_global(ctx, I) {
+         if (!agx_validate_operands(ctx, I, after, true))
+            fail = true;
       }
    }
 
-   if (!agx_validate_width(ctx)) {
+   /* Width checks use the last size written to each SSA value, even if
+    * definition validation stopped early. Rebuild only after checking phis.
+    */
+   if (bad_defs) {
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_dest(I, d) {
+            defs[I->dest[d].value] = AGX_DEF_PRESENT | I->dest[d].size;
+         }
+      }
+   }
+
+   if (!agx_validate_width(ctx, defs)) {
       fprintf(stderr, "Invalid vectors after %s\n", after);
       fail = true;
    }
+   free(defs);
 
    if (fail) {
       agx_print_shader(ctx, stderr);

@@ -96,6 +96,8 @@ struct vk_shader_compile_info {
    VkPipelineCreateFlags2KHR rt_flags;
    VkShaderCreateFlagsMESA internal_flags;
    VkShaderStageFlags next_stage_mask;
+   /* Per-stage subset of vk_shader_hash_state_flag_bits, or zero if unknown. */
+   uint32_t hash_hints;
    struct nir_shader *nir;
 
    const struct vk_pipeline_robustness_state *robustness;
@@ -118,6 +120,11 @@ struct vk_shader {
    const struct vk_shader_ops *ops;
 
    mesa_shader_stage stage;
+
+   /* Set before returning from compile if the driver may publish a
+    * different binary for this shader in the background.
+    */
+   bool variable_binary_size;
 
    /* Stack size for RT shaders */
    VkDeviceSize stack_size;
@@ -227,6 +234,25 @@ enum vk_shader_hash_state_flag_bits {
     * SampleMask (proven from SPIR-V or precompiled NIR).
     */
    VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT = BITFIELD_BIT(0),
+
+   /** No module in this partition declares the corresponding SPIR-V type. */
+   VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT = BITFIELD_BIT(1),
+   VK_SHADER_HASH_STATE_NO_IMAGE_BIT = BITFIELD_BIT(2),
+
+   /** The fragment stage in this partition does not write FragDepth. */
+   VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT = BITFIELD_BIT(3),
+
+   /** The fragment stage in this partition does not request signed-zero
+    * preservation (no SignedZeroInfNanPreserve / FPFastMathDefault /
+    * FPFastMathMode in SPIR-V or nir_fp_preserve_signed_zero in NIR).
+    */
+   VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT = BITFIELD_BIT(4),
+
+   /** Per-location bitmask (bits 8..15) of FRAG_RESULT_DATA0..7 locations
+    * that the fragment stage does not write as floating-point outputs.
+    */
+   VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT = 8,
+   VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK = 0xffu << 8,
 };
 
 struct vk_device_shader_ops {

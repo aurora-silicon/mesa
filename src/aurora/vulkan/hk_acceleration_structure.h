@@ -20,11 +20,6 @@ bool hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
 uint64_t hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd);
 uint64_t hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
                                   struct vk_acceleration_structure *as);
-/* Only disabled vertex tables yield a successful zero address. On failure
- * the command buffer has an error and the caller must stop recording.
- */
-bool hk_vertex_table_entry(struct hk_cmd_buffer *cmd,
-                           struct vk_acceleration_structure *as, uint64_t *address);
 struct hk_agx3_plan_args;
 
 void hk_gen1_rq_finish(struct hk_device *dev);
@@ -40,6 +35,12 @@ VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                                  VkDeviceAddress node_status,
                                  VkDeviceAddress envelope_status,
                                  uint32_t slot_bias);
+void hk_cmd_build_acceleration_structures(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides);
 
 /* The SPIR-V that the node encoding and refit pipelines of each native AS
  * format are created from; hk_agx3_as_format_for_chip() selects the format.
@@ -54,13 +55,62 @@ struct hk_gen1_program {
    const uint32_t *code;
    size_t size_B;
 };
+/* Specialized direct triangle refit vertex-fetch modes for GEN1 BLASes. */
+enum hk_agx3_direct_refit_mode {
+   HK_AGX3_DIRECT_REFIT_GENERIC,
+   HK_AGX3_DIRECT_REFIT_F32,
+   HK_AGX3_DIRECT_REFIT_F16,
+   HK_AGX3_DIRECT_REFIT_MODE_COUNT,
+};
+/* The direct updates of one build call launch in a batch per mode and size:
+ * for each mode one of fused updates, then for each mode one of larger ones.
+ * The larger ones encode beside prepare with a size taken from their triangle
+ * count, which must not become the size of the others as well (see
+ * hk_agx3_refit_uses_direct_grid()). */
+enum { HK_AGX3_DIRECT_REFIT_BATCH_COUNT = 2 * HK_AGX3_DIRECT_REFIT_MODE_COUNT };
+static inline unsigned
+hk_agx3_direct_refit_batch(enum hk_agx3_direct_refit_mode mode, bool fused_all)
+{
+   const unsigned modes = HK_AGX3_DIRECT_REFIT_MODE_COUNT;
+   return (unsigned)mode + (fused_all ? 0u : modes);
+}
+static inline enum hk_agx3_direct_refit_mode
+hk_agx3_direct_refit_batch_mode(unsigned batch)
+{
+   return (enum hk_agx3_direct_refit_mode)(batch % HK_AGX3_DIRECT_REFIT_MODE_COUNT);
+}
+static inline bool
+hk_agx3_direct_refit_batch_fused_all(unsigned batch)
+{
+   return batch < HK_AGX3_DIRECT_REFIT_MODE_COUNT;
+}
+
 /* The GEN1 encoders that place triangle leaf records: quantized blocks first
  * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
 struct hk_gen1_leaf_programs {
    struct hk_gen1_program node, node_pairs, refit_encode,
       refit_encode_triangles, refit_encode_triangles_batched,
-      refit_encode_direct, refit_encode_direct_batched;
+      refit_encode_direct, refit_encode_direct_f32, refit_encode_direct_f16,
+      refit_encode_direct_batched, refit_encode_direct_batched_f32,
+      refit_encode_direct_batched_f16;
 };
+static inline const struct hk_gen1_program *
+hk_gen1_direct_refit_program(const struct hk_gen1_leaf_programs *leaf,
+                             enum hk_agx3_direct_refit_mode mode,
+                             bool batched)
+{
+   switch (mode) {
+   case HK_AGX3_DIRECT_REFIT_F32:
+      return batched ? &leaf->refit_encode_direct_batched_f32
+                     : &leaf->refit_encode_direct_f32;
+   case HK_AGX3_DIRECT_REFIT_F16:
+      return batched ? &leaf->refit_encode_direct_batched_f16
+                     : &leaf->refit_encode_direct_f16;
+   default:
+      return batched ? &leaf->refit_encode_direct_batched
+                     : &leaf->refit_encode_direct;
+   }
+}
 const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
 const uint32_t *hk_gen1_agx3_refit_spirv(size_t *size_B);
 const uint32_t *hk_gen1_agx3_refit_top_spirv(size_t *size_B);
@@ -70,8 +120,8 @@ const uint32_t *hk_m5_agx3_refit_spirv(size_t *size_B);
 
 void hk_agx3b_native_build_config(VkDevice device,
                                   struct vk_acceleration_structure_build_state *state);
-uint64_t hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates);
-uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
+uint64_t hk_gen1_ray_query_scs_layout_for(bool candidates);
+uint64_t hk_gen1_ray_query_scs_layout(void);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
 

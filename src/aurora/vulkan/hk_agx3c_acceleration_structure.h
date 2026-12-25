@@ -59,9 +59,11 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
 
-/* The generated grid and refit data are private to CDM. The shader-write
- * dependency requests a CDM visibility flush, which also makes the
- * indirect grid visible before the next dispatch reads it.
+/* The generated grid and refit data are private to CDM. Keep dstStageMask
+ * compute-only so hk_sync_dependency_kinds() does not pull graphics tiling
+ * behind refit grid setup, while naming INDIRECT_COMMAND_READ_BIT so
+ * pending_indirect_arg_flush tracks indirect refit visibility on chips
+ * without agx_chip_cdm_indirect_arg_weak().
  */
 static inline const VkDependencyInfo *
 hk_m5_update_barrier_info(void)
@@ -71,7 +73,9 @@ hk_m5_update_barrier_info(void)
       .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
    };
    static const VkDependencyInfo dependency = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -81,64 +85,75 @@ hk_m5_update_barrier_info(void)
    return &dependency;
 }
 
-/* Match the phase numbers in agx3c_legacy_plan.comp. */
+bool hk_m5_can_batch_static_envelopes(
+   const struct vk_acceleration_structure_build_state *states, uint32_t count);
+
+bool hk_m5_as_build_pending_try_queue(
+   struct hk_cmd_buffer *cmd, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   bool *flushed_prior_out);
+
+/* Match the phase numbers in agx3c_legacy_plan.comp / hk_build_interface.h. */
 enum hk_m5_plan_phase {
    HK_M5_PLAN_INIT,
    HK_M5_PLAN_LINK,
    HK_M5_PLAN_CLASSIFY,
    HK_M5_PLAN_EMIT,
    HK_M5_PLAN_FINISH,
-   HK_M5_PLAN_EXPAND = 6,
-   HK_M5_PLAN_ADVANCE,
-   HK_M5_PLAN_DRAIN,
-   HK_M5_PLAN_PREFIX,
+   HK_M5_PLAN_COLLAPSE,
 };
-
-#define HK_M5_MAX_PARALLEL_WAVES 5
 
 struct hk_m5_plan_schedule {
    uint8_t count;
-   uint8_t phase[3 + 2 * HK_M5_MAX_PARALLEL_WAVES];
+   uint8_t phase[6];
 };
 
-/* Updatable builds retain binary-collapse topology for refit; fast builds
- * select the same fixed-round binary-collapse planner without saving refit
- * metadata. Matches agx3c_legacy_plan.comp. */
+/* Pair adjacent triangles in static BLASes. Fast builds skip pairing to
+ * minimize build latency, and updatable builds keep one record per triangle
+ * because shared coordinates at build time can diverge on refit. */
 static inline bool
-hk_m5_plan_use_binary_collapse(VkBuildAccelerationStructureFlagsKHR build_flags)
-{
-   return (build_flags &
-           (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) != 0;
-}
-
-/* Pair adjacent triangles only on multi-dispatch static trace-oriented BLASes.
- * Small static builds stay on the single-workgroup fused planner, fast builds
- * skip pairing to minimize build latency, and updatable builds keep one record
- * per triangle because shared coordinates at build time can diverge on refit. */
-static inline bool
-hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type, uint32_t node_bound,
-                     uint32_t fused_max_nodes,
+hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type,
                      VkBuildAccelerationStructureFlagsKHR build_flags)
 {
-   return node_bound > fused_max_nodes &&
-          geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-          !hk_m5_plan_use_binary_collapse(build_flags);
+   return geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+          !(build_flags &
+            (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+             VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR));
 }
 
+/* Small builds are planned in a single workgroup. */
 static inline bool
-hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes, bool pairs)
+hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes)
 {
-   return !pairs && node_bound <= fused_max_nodes;
+   return node_bound <= fused_max_nodes;
+}
+
+/* Whether every geometry of a build has the same opacity, so that no triangle
+ * leaf can mix opaque and non-opaque records and the planner need not look. */
+static inline bool
+hk_m5_plan_homogeneous_opacity(
+   const VkAccelerationStructureBuildGeometryInfoKHR *info)
+{
+   VkGeometryFlagsKHR first = 0;
+   for (uint32_t i = 0; i < info->geometryCount; ++i) {
+      const VkGeometryFlagsKHR flags =
+         info->pGeometries ? info->pGeometries[i].flags
+                           : info->ppGeometries[i]->flags;
+      if (i == 0)
+         first = flags;
+      else if ((flags ^ first) & VK_GEOMETRY_OPAQUE_BIT_KHR)
+         return false;
+   }
+   return true;
 }
 
 /* Schedule each build independently. Round i of all schedules shares one
- * barrier. Updatable and PREFER_FAST_BUILD plans use the fixed parallel
- * binary-collapse schedule; larger static trace-oriented plans run greedy
- * BVH8 expansion in parallel waves and drain any remaining skewed subtrees.
- */
+ * barrier. Fused builds finish in one workgroup; binary-collapse plans run
+ * five fixed direct phases; area-collapse plans insert HK_M5_PLAN_COLLAPSE
+ * between LINK and CLASSIFY for six fixed direct phases. */
 static inline struct hk_m5_plan_schedule
-hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
+hk_m5_schedule_plan(bool fused, bool by_area)
 {
    struct hk_m5_plan_schedule s = {0};
    s.phase[s.count++] = HK_M5_PLAN_INIT;
@@ -146,31 +161,16 @@ hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
       return s;
 
    s.phase[s.count++] = HK_M5_PLAN_LINK;
-   if (use_binary_collapse) {
-      s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
-      s.phase[s.count++] = HK_M5_PLAN_EMIT;
-      s.phase[s.count++] = HK_M5_PLAN_FINISH;
-      return s;
-   }
-
-   /* One workgroup can process the first three frontiers (1, 8, 64). */
-   uint32_t capacity = 8 * 8 * 8;
-   if (leaves <= capacity) {
-      s.phase[s.count++] = HK_M5_PLAN_DRAIN;
-      return s;
-   }
-
-   s.phase[s.count++] = HK_M5_PLAN_PREFIX;
-   for (unsigned w = 0; w < HK_M5_MAX_PARALLEL_WAVES; w++) {
-      s.phase[s.count++] = HK_M5_PLAN_EXPAND;
-      capacity *= 8;
-      if (capacity >= leaves || w + 1 == HK_M5_MAX_PARALLEL_WAVES)
-         break;
-      s.phase[s.count++] = HK_M5_PLAN_ADVANCE;
-   }
-   s.phase[s.count++] = HK_M5_PLAN_DRAIN;
+   if (by_area)
+      s.phase[s.count++] = HK_M5_PLAN_COLLAPSE;
+   s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
+   s.phase[s.count++] = HK_M5_PLAN_EMIT;
+   s.phase[s.count++] = HK_M5_PLAN_FINISH;
    return s;
 }
+
+const uint32_t *hk_m5_agx3_plan_spirv(bool fused, bool pairs, bool area_or_collapse,
+                                      size_t *size_B);
 
 enum hk_m5_direct_refit_mode {
    HK_M5_DIRECT_REFIT_GENERIC,
@@ -200,6 +200,9 @@ hk_m5_encode_scratch_size(VkDevice _device,
 VkDeviceSize
 hk_m5_update_scratch_size(VkDevice device,
                           const struct vk_acceleration_structure_build_state *state);
+
+/* Whether the direct refit shader selects its sparse read path itself. */
+bool hk_m5_direct_refit_versions_reads(const struct hk_device *dev);
 
 struct nir_shader;
 VkResult

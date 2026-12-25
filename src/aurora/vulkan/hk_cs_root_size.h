@@ -17,16 +17,31 @@
 #define HK_G17P_VDM_UPLOAD_CHUNK_SIZE 0x1000u
 #define HK_GFX_DRAW_RESERVATION  0x2000u
 #define HK_CS_SPACE_PADDING      0x800u
+/* Every chunk a control stream links on to when it outgrows its root. */
+#define HK_CS_CHUNK_SIZE         65536u
 
 /* M5 roots hold linear multi-dispatch CDM streams (up to ~510 dispatches per
  * 32 KiB root without stream links). */
 #define HK_M5_CDM_ROOT_SIZE   32768u
+
+/* G18G has no grounded CDM stream link (AGX_RECORD_CDM_STREAM_LINK is unset),
+ * so a single CDM root must fit a full HK_G18_BATCH_LAUNCHES (256) batch of
+ * 44-48 B launches plus the 0x2000 dispatch reservation, link margin, and
+ * HK_CS_SPACE_PADDING (~22.5 KiB total) without attempting a chunk link.
+ * 32 KiB halves G18G CDM root allocation from 64 KiB (packing two roots per
+ * 64 KiB stream BO) while keeping >22.5 KiB of payload headroom before the
+ * final 0x2000 reservation. G18G VDM streams have verified 8-byte HAL300
+ * links (AGX_RECORD_VDM_STREAM_LINK) and use HK_G17P_VDM_ROOT_SIZE (32 KiB). */
+#define HK_G18_CDM_ROOT_SIZE  32768u
 
 /* AGX2 control streams link via agx_cs_jump() when a pass outgrows its root.
  * Keeping roots at 16 KiB lets up to four small render or compute passes share
  * one 64 KiB stream span (and eight share a 128 KiB BO) while leaving room for
  * HK_GFX_DRAW_RESERVATION + stream link + HK_CS_SPACE_PADDING. */
 #define HK_AGX2_CS_ROOT_SIZE  16384u
+
+/* The flush in front of a compute stream (hk_cs::host_write_flush). */
+#define HK_HOST_WRITE_FLUSH_SIZE 4u
 
 static inline size_t
 hk_cs_root_size(enum agx_chip chip, bool compute)
@@ -37,8 +52,13 @@ hk_cs_root_size(enum agx_chip chip, bool compute)
    if (agx_chip_g17_m5(chip))
       return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
 
-   return agx_chip_native_agx3(chip) && !compute ? HK_G17P_VDM_ROOT_SIZE
-                                                 : HK_CS_ROOT_SIZE;
+   if (agx_chip_hal300_path(chip))
+      return compute ? HK_G18_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
+
+   if (agx_chip_native_agx3(chip))
+      return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
+
+   return HK_CS_ROOT_SIZE;
 }
 
 static inline bool

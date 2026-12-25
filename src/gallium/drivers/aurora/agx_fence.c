@@ -20,6 +20,7 @@
 #include "drm-uapi/drm.h"
 #endif
 #include <string.h>
+#include <unistd.h>
 
 #include "agx_fence.h"
 #include "agx_state.h"
@@ -337,7 +338,7 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
       return NULL;
 
    if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
-      ret = agx_syncobj_create(screen, 0, &f->syncobj);
+      ret = agx_acquire_submit_syncobj(screen, &f->syncobj);
       if (ret) {
          agx_msg("create syncobj failed\n");
          goto err_free_fence;
@@ -346,8 +347,9 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
       ret = agx_syncobj_import_sync_file(screen, f->syncobj, fd);
       if (ret) {
          agx_msg("import syncfile failed\n");
-         goto err_destroy_syncobj;
+         goto err_recycle_syncobj;
       }
+      f->owns_private_handle = true;
    } else {
       ret = agx_syncobj_fd_to_handle(screen, fd, &f->syncobj);
       if (ret) {
@@ -361,8 +363,8 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
 
    return f;
 
-err_destroy_syncobj:
-   agx_syncobj_destroy(screen, f->syncobj);
+err_recycle_syncobj:
+   agx_recycle_submit_syncobj(screen, f->syncobj);
 err_free_fence:
    free(f);
    return NULL;
@@ -424,7 +426,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 
       uint32_t syncobj = 0;
 
-      ret = agx_syncobj_create(screen, 0, &syncobj);
+      ret = agx_acquire_submit_syncobj(screen, &syncobj);
       if (ret) {
          agx_msg("create syncobj failed\n");
          return false;
@@ -437,7 +439,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
       }
 
       int err = ret == -1 ? errno : -ret;
-      agx_syncobj_destroy(screen, syncobj);
+      agx_recycle_submit_syncobj(screen, syncobj);
 
       if (err != EOPNOTSUPP && err != ENOSYS) {
          agx_msg("syncobj transfer failed: %s\n", strerror(err));
@@ -445,72 +447,80 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
       }
    }
 
-   /* Fallback path (or pending deferred server-wait): export a sync_file. */
-   ret = agx_syncobj_export_sync_file(screen, ctx->syncobj, &fd);
-   if (ret || fd < 0) {
-      if (fd >= 0)
-         close(fd);
-      agx_msg("export failed\n");
-      return false;
-   }
+   int import_fd = -1;
+   bool close_import_fd = false;
 
    /* A fence-only flush can have a server wait that has yet to reach a GPU
     * submission. The newly exported fence must still follow that wait. In
     * particular, Wayland explicit-sync clients use exactly this sequence when
     * forwarding an acquire fence to a release fence without drawing.
     *
-    * Snapshot both the last rendering fence and the pending server waits.  A
-    * completed rendering fence can be discarded, avoiding a sync-file merge
-    * for the common no-work handoff.  Leave ctx->in_sync_fd intact: a later
-    * real submission must wait on it too.
+    * Poll the last rendering fence before exporting it: when it has already
+    * signaled, import ctx->in_sync_fd directly without exporting ctx->syncobj,
+    * duping, or merging sync_files. Leave ctx->in_sync_fd intact: a later real
+    * submission must wait on it too.
     */
    if (ctx->in_sync_fd >= 0) {
       ret = agx_syncobj_wait_eintr(screen, &ctx->syncobj, 1, 0,
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
       if (ret == 0) {
-         int pending = os_dupfd_cloexec(ctx->in_sync_fd);
-         if (pending >= 0) {
-            close(fd);
-            fd = pending;
-         } else if (agx_fallback_wait(ctx->in_sync_fd, "fence dup failed")) {
-            close(fd);
-            fd = -1;
-         }
+         import_fd = ctx->in_sync_fd;
       } else if (agx_drm_error(ret) == ETIME) {
+         ret = agx_syncobj_export_sync_file(screen, ctx->syncobj, &fd);
+         if (ret || fd < 0) {
+            if (fd >= 0)
+               close(fd);
+            agx_msg("export failed\n");
+            return false;
+         }
+
          int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
          if (merged >= 0) {
             close(fd);
-            fd = merged;
+            import_fd = merged;
+            close_import_fd = true;
          } else if (agx_fallback_wait(fd, "fence merge failed") ||
                     agx_fallback_wait(ctx->in_sync_fd, "fence merge failed")) {
             close(fd);
-            fd = -1;
+            agx_msg("failed to snapshot pending server wait\n");
+            return false;
+         } else {
+            import_fd = fd;
+            close_import_fd = true;
          }
       } else {
-         close(fd);
-         fd = -1;
-      }
-
-      if (fd < 0) {
          agx_msg("failed to snapshot pending server wait\n");
          return false;
       }
+   } else {
+      /* Fallback path when drmSyncobjTransfer is unsupported. */
+      ret = agx_syncobj_export_sync_file(screen, ctx->syncobj, &fd);
+      if (ret || fd < 0) {
+         if (fd >= 0)
+            close(fd);
+         agx_msg("export failed\n");
+         return false;
+      }
+      import_fd = fd;
+      close_import_fd = true;
    }
 
    uint32_t syncobj = 0;
-   ret = agx_syncobj_create(screen, 0, &syncobj);
+   ret = agx_acquire_submit_syncobj(screen, &syncobj);
    if (ret) {
       agx_msg("create syncobj failed\n");
-      close(fd);
+      if (close_import_fd)
+         close(import_fd);
       return false;
    }
 
-   ret = agx_syncobj_import_sync_file(screen, syncobj, fd);
-   close(fd);
+   ret = agx_syncobj_import_sync_file(screen, syncobj, import_fd);
+   if (close_import_fd)
+      close(import_fd);
    if (ret) {
       agx_msg("import syncfile failed\n");
-      agx_syncobj_destroy(screen, syncobj);
+      agx_recycle_submit_syncobj(screen, syncobj);
       return false;
    }
 
@@ -610,6 +620,8 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    struct agx_screen *screen = agx_screen(pctx->screen);
    struct agx_context *ctx = agx_context(pctx);
    int fd = -1, ret;
+
+   agx_finish_late_resolve(ctx);
 
    if (value) {
       agx_msg("unsupported non-zero server-wait fence value %" PRIu64 "\n",

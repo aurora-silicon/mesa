@@ -7,7 +7,9 @@
  * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
  * and where the members' timestamps land: a stamp that overflows the
  * packet's stamp slots is carried only on chips that complete a barrier-only
- * compute command, and a lone stamp always takes the packet's slot.
+ * compute command, and a lone stamp always takes the packet's slot. A barrier
+ * that chains to one of an earlier member ends a run only if the packed render
+ * could lose a wait.
  */
 
 #undef NDEBUG
@@ -30,7 +32,7 @@ void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
 void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
-void __wrap_util_flush_range_no_fence(const void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(const void *start, size_t size);
 void __wrap_util_post_flush_fence(void);
 
 static struct hk_queue *active_queue;
@@ -53,7 +55,7 @@ __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
 }
 
 void
-__wrap_util_flush_range_no_fence(const void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(const void *start, size_t size)
 {
    (void)start;
    (void)size;
@@ -130,12 +132,21 @@ add_vdm(struct hk_cmd_buffer *cb, enum agx_chip chip, unsigned draws,
    cs->area_y1 = 1964;
    cs->tile_resources.stage = 1;
 
-   struct agx_vdm_stream_terminate_core t;
-   assert(agx_vdm_stream_terminate_core_pack(chip, &t));
    uint8_t *bytes = talloc(64 + HK_CS_SPACE_PADDING);
-   memcpy(bytes + 60, t.bytes, t.length);
+   size_t t_len = 0;
+   if (agx_chip_is_agx2(chip)) {
+      uint32_t term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+      agx_vdm_terminate(term);
+      memcpy(bytes + 60, term, sizeof(term));
+      t_len = sizeof(term);
+   } else {
+      struct agx_vdm_stream_terminate_core t;
+      assert(agx_vdm_stream_terminate_core_pack(chip, &t));
+      memcpy(bytes + 60, t.bytes, t.length);
+      t_len = t.length;
+   }
    cs->start = bytes;
-   cs->current = bytes + 60 + t.length;
+   cs->current = bytes + 60 + t_len;
    cs->end = bytes + 64 + HK_CS_SPACE_PADDING;
    cs->addr = next_addr;
    next_addr += 0x10000;
@@ -194,14 +205,26 @@ add_pass_record(struct hk_cmd_buffer *cb, struct hk_cs *cs)
 }
 
 static void
-cleanup_queue_rpack(struct hk_queue *q)
+cleanup_queue_rpack_dev(struct hk_device *dev, struct hk_queue *q)
 {
+   if (dev && q->rpack.table_bo) {
+      agx_bo_unreference(&dev->dev, q->rpack.table_bo);
+      q->rpack.table_bo = NULL;
+   }
    hk_queue_rpack_free_packets(q);
    util_dynarray_fini(&q->rpack.commands);
    util_dynarray_fini(&q->rpack.runs);
    util_dynarray_fini(&q->rpack.targets);
    util_dynarray_fini(&q->rpack.slice_cs);
+   util_dynarray_fini(&q->rpack.aux_cs);
+   util_dynarray_fini(&q->rpack.table_rebases);
    memset(&q->rpack, 0, sizeof(q->rpack));
+}
+
+static void
+cleanup_queue_rpack(struct hk_queue *q)
+{
+   cleanup_queue_rpack_dev(NULL, q);
 }
 
 static void
@@ -490,7 +513,7 @@ pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
 /* Both command buffers end their render with a fragment-end stamp. The
  * packet has one fragment-end slot, so the second stamp overflows onto
  * queue->ts_carrier_bo (barrier-only on AGX_RECORD_CDM_BARRIER_ONLY_COMMAND
- * chips, 1-thread dummy launch on G16G). Elsewhere (G15S, G18G) the run stops
+ * chips, 1-thread dummy launch on G16G). Elsewhere (G15S) the run stops
  * at the second command buffer, which keeps its own render and stamp. */
 static void
 test_overflow_stamp_carrier(struct hk_device *dev)
@@ -540,7 +563,8 @@ check_cond(bool cond, const char *expr, int line)
 
 /* End-to-end submit-time lead_ts detachment across hk_render_pack_runs() and
  * hk_lead_ts_detach_submit(), including preserve_pack_load, pre_gfx ordering,
- * SIMULTANEOUS_USE immutability, and HK_LEAD_TS_DETACH=0 escape hatch. */
+ * SIMULTANEOUS_USE immutability, and kernels without
+ * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS. */
 static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
@@ -558,9 +582,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    };
 
    const uint64_t saved_features = dev->dev.params.features;
-   const bool saved_detach = dev->lead_ts_detach_enabled;
    dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
 
    const uint16_t lead_mask = HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
    const struct agx_timestamp_req lead_req = {
@@ -665,8 +687,8 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       CHECK(v0->timestamp.vtx_end.handle == lead_req.handle &&
             v0->sync.lead_ts_defer);
 
-      /* Escape hatch (HK_LEAD_TS_DETACH=0): packs without detaching lead_ts. */
-      dev->lead_ts_detach_enabled = false;
+      /* Without COMPUTE_NO_QUERY_ACCESS: packs without detaching lead_ts. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct vk_queue_submit eff_off = {0};
       CHECK(hk_render_pack_runs(dev, &q, &submit, &eff_off));
       CHECK(eff_off.command_buffer_count == 2);
@@ -677,7 +699,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
          list_first_entry(&pkt_off->control_streams, struct hk_cs, node);
       CHECK(pcs_off->timestamp.vtx_end.handle == lead_req.handle &&
             (pcs_off->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
       cleanup_queue_rpack(&q);
       hk_queue_lead_ts_detach_free(&q);
@@ -791,8 +813,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    /* 2. Unpacked standalone / SIMULTANEOUS_USE heavy CBs via
-    *    hk_lead_ts_detach_submit(), submitted twice in one submit +
-    *    HK_LEAD_TS_DETACH=0 escape hatch. */
+    *    hk_lead_ts_detach_submit(), submitted twice in one submit. */
    {
       struct hk_cmd_buffer *cb_sim = new_cb(dev);
       cb_sim->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
@@ -826,12 +847,12 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       q.sync.exact_prior = true;
       q.ts_carrier_bo = &carrier;
 
-      /* Escape hatch: HK_LEAD_TS_DETACH=0 refuses detach. */
-      dev->lead_ts_detach_enabled = false;
+      /* A kernel without COMPUTE_NO_QUERY_ACCESS refuses detach. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       CHECK(!hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
-      /* Enabled: both occurrences of SIMULTANEOUS_USE CB detach independently
+      /* Supported: both occurrences of SIMULTANEOUS_USE CB detach independently
        * without mutating cb_sim. */
       CHECK(hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
       CHECK(eff.command_buffer_count == 2);
@@ -944,7 +965,6 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    dev->dev.params.features = saved_features;
-   dev->lead_ts_detach_enabled = saved_detach;
 }
 
 static struct hk_cmd_buffer *
@@ -1222,6 +1242,352 @@ test_timestamp_only_cb_intervening_pack(struct hk_device *dev)
    dev->ts_alias_pack_enabled = saved_alias_pack;
 }
 
+static struct {
+   uint32_t next_handle;
+   uint64_t next_va;
+   bool fail_alloc;
+   enum agx_bo_flags last_flags;
+} tbl_mock;
+
+static struct agx_bo *
+tbl_mock_bo_alloc(struct agx_device *adev, size_t size, size_t align,
+                  enum agx_bo_flags flags, struct agx_va *va)
+{
+   (void)align;
+   tbl_mock.last_flags = flags;
+   if (tbl_mock.fail_alloc)
+      return NULL;
+
+   uint32_t handle = ++tbl_mock.next_handle;
+   simple_mtx_lock(&adev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(adev, handle);
+   memset(bo, 0, sizeof(*bo));
+   bo->dev = adev;
+   bo->handle = handle;
+   bo->size = size;
+   bo->align = AIL_PAGESIZE;
+   bo->flags = flags | AGX_BO_NO_CACHE;
+   const enum agx_va_flags va_flags = (flags & AGX_BO_LOW_VA) ? AGX_VA_USC : 0;
+   bo->va = va ? va : agx_va_alloc(adev, size, AIL_PAGESIZE, va_flags, 0);
+   assert(bo->va != NULL);
+   simple_mtx_unlock(&adev->bo_map_lock);
+   return bo;
+}
+
+static void
+tbl_mock_bo_mmap(struct agx_device *adev, struct agx_bo *bo, void *fixed_addr,
+                 size_t length)
+{
+   (void)adev;
+   (void)fixed_addr;
+   bo->_map_size = length ? length : bo->size;
+   bo->_map = calloc(1, bo->_map_size);
+   assert(bo->_map != NULL);
+}
+
+static void
+tbl_mock_bo_munmap(struct agx_device *adev, struct agx_bo *bo)
+{
+   (void)adev;
+   free(bo->_map);
+   bo->_map = NULL;
+   bo->_map_size = 0;
+}
+
+static void
+tbl_mock_bo_free(struct agx_device *adev, uint32_t handle)
+{
+   (void)adev;
+   (void)handle;
+}
+
+static void
+init_mock_bo_dev(struct hk_device *dev, enum agx_chip chip)
+{
+   init_dev(dev, chip);
+   memset(&tbl_mock, 0, sizeof(tbl_mock));
+   tbl_mock.next_va = UINT64_C(0x1004000000);
+   util_sparse_array_init(&dev->dev.bo_map, sizeof(struct agx_bo), 64);
+   simple_mtx_init(&dev->dev.bo_map_lock, mtx_plain);
+   simple_mtx_init(&dev->dev.bo_mmap_lock, mtx_plain);
+   simple_mtx_init(&dev->dev.bo_cache.lock, mtx_plain);
+   simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
+   simple_mtx_init(&dev->dev.usc_vma_lock, mtx_plain);
+   util_vma_heap_init(&dev->dev.main_heap, UINT64_C(0x2000000000), UINT64_C(0x100000000));
+   util_vma_heap_init(&dev->dev.usc_heap, UINT64_C(0x1004000000), UINT64_C(0x10000000));
+   list_inithead(&dev->dev.bo_cache.lru);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->dev.bo_cache.buckets); ++i)
+      list_inithead(&dev->dev.bo_cache.buckets[i]);
+   dev->dev.ops.bo_alloc = tbl_mock_bo_alloc;
+   dev->dev.ops.bo_mmap = tbl_mock_bo_mmap;
+   dev->dev.ops.bo_munmap = tbl_mock_bo_munmap;
+   dev->dev.ops.bo_mmap_independent = true;
+   dev->dev.ops.bo_free = tbl_mock_bo_free;
+}
+
+static void
+fini_mock_bo_dev(struct hk_device *dev)
+{
+   util_vma_heap_finish(&dev->dev.main_heap);
+   util_vma_heap_finish(&dev->dev.usc_heap);
+   util_sparse_array_finish(&dev->dev.bo_map);
+   simple_mtx_destroy(&dev->dev.vma_lock);
+   simple_mtx_destroy(&dev->dev.usc_vma_lock);
+   simple_mtx_destroy(&dev->dev.bo_map_lock);
+   simple_mtx_destroy(&dev->dev.bo_mmap_lock);
+   simple_mtx_destroy(&dev->dev.bo_cache.lock);
+}
+
+static void
+fill_table_entries(struct hk_cs *cs, unsigned n_sc, uint8_t sc_tag,
+                   unsigned n_db, uint8_t db_tag)
+{
+   util_dynarray_init(&cs->scissor, test_ctx);
+   util_dynarray_init(&cs->depth_bias, test_ctx);
+   util_dynarray_init(&cs->dbias_scissor_sites, test_ctx);
+   if (n_sc) {
+      uint8_t *p = util_dynarray_grow_bytes(&cs->scissor, n_sc,
+                                            AGX_SCISSOR_LENGTH);
+      for (unsigned i = 0; i < n_sc; ++i)
+         memset(p + i * AGX_SCISSOR_LENGTH, (uint8_t)(sc_tag + i),
+                AGX_SCISSOR_LENGTH);
+   }
+   if (n_db) {
+      uint8_t *p = util_dynarray_grow_bytes(&cs->depth_bias, n_db,
+                                            AGX_DEPTH_BIAS_LENGTH);
+      for (unsigned i = 0; i < n_db; ++i)
+         memset(p + i * AGX_DEPTH_BIAS_LENGTH, (uint8_t)(db_tag + i),
+                AGX_DEPTH_BIAS_LENGTH);
+   }
+   cs->uploaded_scissor = UINT64_C(0x1002000000) + sc_tag * 0x100u;
+   cs->uploaded_zbias = UINT64_C(0x1002100000) + db_tag * 0x100u;
+}
+
+static uint32_t
+pack_dbs(uint16_t sc, uint16_t db)
+{
+   return (uint32_t)sc | ((uint32_t)db << 16);
+}
+
+static void
+test_scissor_dbias_table_merge(enum agx_chip chip)
+{
+   struct hk_device dev;
+   init_mock_bo_dev(&dev, chip);
+
+   const bool inline_tables = hk_render_pack_inline_scissor_dbias(chip);
+   struct hk_queue q = {0};
+
+   /* 1. Differing scissor & depth-bias tables merge into one packet. */
+   struct hk_cmd_buffer *cb0 = make_single_split(&dev, 4, NULL);
+   struct hk_cmd_buffer *cb1 = make_single_split(&dev, 6, NULL);
+   struct hk_cs *cs0 = list_first_entry(&cb0->control_streams, struct hk_cs, node);
+   struct hk_cs *cs1 = list_first_entry(&cb1->control_streams, struct hk_cs, node);
+   fill_table_entries(cs0, 2, 0x10, 1, 0x20);
+   fill_table_entries(cs1, 1, 0x30, 2, 0x40);
+
+   uint32_t w0 = pack_dbs(1, 0);
+   uint32_t w1_a = pack_dbs(0, 0);
+   uint32_t w1_b = pack_dbs(0, 1);
+   hk_cs_record_dbias_scissor_site(cs0, &w0, 1, 0);
+   hk_cs_record_dbias_scissor_site(cs1, &w1_a, 0, 0);
+   hk_cs_record_dbias_scissor_site(cs1, &w1_b, 0, 1);
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+
+   assert(hk_render_pack_runs(&dev, &q, &submit, &eff));
+   assert(eff.command_buffer_count == 1);
+   struct hk_cmd_buffer *pkt =
+      container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+   struct hk_cs *pcs =
+      list_first_entry(&pkt->control_streams, struct hk_cs, node);
+
+   if (inline_tables) {
+      assert(q.rpack.table_bo == NULL);
+      assert(w0 == pack_dbs(1, 0));
+      assert(w1_a == pack_dbs(0, 0) && w1_b == pack_dbs(0, 1));
+      assert(!cb1->render_pack.has_rebased_tables);
+   } else {
+      assert(q.rpack.table_bo != NULL);
+      assert(((tbl_mock.last_flags & AGX_BO_LOW_VA) != 0) ==
+             agx_chip_native_agx3(chip));
+      const uint8_t *map = agx_bo_map(q.rpack.table_bo);
+      assert(map != NULL);
+      assert(pcs->uploaded_scissor == q.rpack.table_bo->va->addr);
+      assert(pcs->uploaded_zbias == q.rpack.table_bo->va->addr + 64u);
+      /* Scissor table: [0x10, 0x11, 0x30] */
+      assert(map[0] == 0x10 && map[16] == 0x11 && map[32] == 0x30);
+      /* Depth-bias table at +64: [0x20, 0x40, 0x41] */
+      assert(map[64] == 0x20 && map[64 + 12] == 0x40 && map[64 + 24] == 0x41);
+      /* CB0 stays at offset (0, 0); CB1 rebased by (+2, +1). */
+      assert(w0 == pack_dbs(1, 0));
+      assert(w1_a == pack_dbs(2, 1));
+      assert(w1_b == pack_dbs(2, 2));
+      assert(!cb0->render_pack.has_rebased_tables);
+      assert(cb1->render_pack.has_rebased_tables);
+
+      /* 2. Re-submitting CB1 behind a larger CB0' rebases from original
+       *    indices (+3, +2), never double-adding. */
+      struct hk_cmd_buffer *cb0b = make_single_split(&dev, 3, NULL);
+      struct hk_cs *cs0b =
+         list_first_entry(&cb0b->control_streams, struct hk_cs, node);
+      fill_table_entries(cs0b, 3, 0x50, 2, 0x60);
+      struct vk_command_buffer *cbs2[] = {&cb0b->vk, &cb1->vk};
+      struct vk_queue_submit submit2 = {
+         .command_buffers = cbs2,
+         .command_buffer_count = 2,
+      };
+      assert(hk_render_pack_runs(&dev, &q, &submit2, &eff));
+      assert(w1_a == pack_dbs(3, 2));
+      assert(w1_b == pack_dbs(3, 3));
+      assert(cb1->render_pack.has_rebased_tables);
+
+      /* 3. Re-submitting CB1 alone restores original (0, 0) / (0, 1) words. */
+      struct vk_command_buffer *single[] = {&cb1->vk};
+      struct vk_queue_submit submit_single = {
+         .command_buffers = single,
+         .command_buffer_count = 1,
+      };
+      assert(!hk_render_pack_runs(&dev, &q, &submit_single, &eff));
+      assert(w1_a == pack_dbs(0, 0));
+      assert(w1_b == pack_dbs(0, 1));
+      assert(!cb1->render_pack.has_rebased_tables);
+      assert(cs1->rpack_scissor_off == 0 && cs1->rpack_dbias_off == 0);
+
+      /* 4. Simultaneous-use CB1 refuses table merge without mutating words. */
+      cb1->usage_flags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      assert(!hk_render_pack_runs(&dev, &q, &submit, &eff));
+      assert(q.rpack.table_bo == NULL);
+      assert(w1_a == pack_dbs(0, 0) && w1_b == pack_dbs(0, 1));
+      cb1->usage_flags &= ~VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+
+      /* 5. Site-array OOM latch refuses table merge safely. */
+      cs1->dbias_scissor_sites_oom = true;
+      assert(!hk_render_pack_runs(&dev, &q, &submit, &eff));
+      assert(q.rpack.table_bo == NULL);
+      assert(w1_a == pack_dbs(0, 0) && w1_b == pack_dbs(0, 1));
+      cs1->dbias_scissor_sites_oom = false;
+
+      /* 6. BO-alloc OOM falls back cleanly without mutating tails or words. */
+      tbl_mock.fail_alloc = true;
+      assert(!hk_render_pack_runs(&dev, &q, &submit, &eff));
+      tbl_mock.fail_alloc = false;
+      assert(q.rpack.table_bo == NULL);
+      assert(cb0->render_pack.linked == 0);
+      assert(w1_a == pack_dbs(0, 0) && w1_b == pack_dbs(0, 1));
+   }
+
+   cleanup_queue_rpack_dev(&dev, &q);
+   fini_mock_bo_dev(&dev);
+}
+
+/* A render in each of two command buffers. The first command buffer makes later
+ * transfer work wait for `carried` on subqueue `sq`, and the second render
+ * waits for `prior` there. */
+struct chain {
+   unsigned sq;
+   uint16_t carried, prior;
+   /* The first command buffer has another render, which transfer work waits
+    * for, before the one that is packed, or post-graphics work after it. */
+   bool prefix, post;
+};
+
+/* Whether the renders form one, and what that one waits for on `sq`. */
+static bool
+packs_after_barriers(struct hk_device *dev, const struct chain *c,
+                     uint16_t *waits)
+{
+   struct hk_cmd_buffer *cb0, *cb1 = make_single_split(dev, 5, NULL);
+   struct hk_sync_dep carried = {.prior = c->carried};
+   if (c->prefix) {
+      cb0 = new_cb(dev);
+      struct hk_cs *prefix = add_vdm(cb0, dev->dev.chip, 2, NULL, false);
+      add_vdm(cb0, dev->dev.chip, 3, NULL, true);
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+      if (c->carried && c->sq == HK_SYNC_VDM)
+         carried.cut = prefix;
+   } else {
+      cb0 = make_single_split(dev, 3, NULL);
+   }
+   if (c->post) {
+      struct hk_cs *render =
+         list_last_entry(&cb0->control_streams, struct hk_cs, node);
+      struct hk_cs *post = talloc(sizeof(*post));
+      post->cmd = cb0;
+      post->type = HK_CS_CDM;
+      post->stats.cmds = 1;
+      post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      post->sync.seq = render->sync.seq + 1;
+      post->sync.heap_slot = render->sync.heap_slot = 1;
+      list_addtail(&post->node, &cb0->control_streams);
+   }
+   cb0->sync.req[util_logbase2(HK_SYNC_XFER)][c->sq] = carried;
+   struct hk_cs *render =
+      list_first_entry(&cb1->control_streams, struct hk_cs, node);
+   render->sync.dep[c->sq].prior = c->prior;
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+   struct hk_queue q = {0};
+   const bool packs = hk_render_pack_runs(dev, &q, &submit, &eff);
+   *waits = 0;
+   if (packs) {
+      const struct hk_cmd_buffer *packet =
+         container_of(eff.command_buffers[eff.command_buffer_count - 1],
+                      struct hk_cmd_buffer, vk);
+      const struct hk_cs *packed = hk_render_pack_find_vdm(packet, NULL, NULL);
+      assert(packed && packed->render_pack_members == 2);
+      *waits = packed->sync.dep[c->sq].prior;
+   }
+   cleanup_queue_rpack(&q);
+   return packs;
+}
+
+/* FRAGMENT -> COPY in one command buffer, COPY -> COLOR_ATTACHMENT in the next.
+ * The packed render waits for what the second barrier chains to, so the chain
+ * does not split it. It does if it can lead to work that the packed render
+ * cannot wait for. */
+static void
+test_barrier_chain(struct hk_device *dev)
+{
+   const uint16_t from_gfx = HK_SYNC_GFX, from_copy = HK_SYNC_XFER;
+   uint16_t waits;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      struct chain c = {.sq = sq};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .carried = from_gfx};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .prior = from_copy};
+      assert(packs_after_barriers(dev, &c, &waits) && waits == from_copy);
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) &&
+             waits == (from_gfx | from_copy));
+
+      /* An earlier render of the first command buffer is not in the packet. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .prefix = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(!packs_after_barriers(dev, &c, &waits));
+
+      /* Post-graphics work is compute work behind the packed render. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .post = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) == (sq == HK_SYNC_VDM));
+   }
+}
+
 int
 main(void)
 {
@@ -1245,7 +1611,10 @@ main(void)
       test_last_member_stamp_has_slot(&dev);
       test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
+      test_barrier_chain(&dev);
+      test_scissor_dbias_table_merge(chips[i]);
    }
+   test_scissor_dbias_table_merge(AGX_CHIP_G13G);
 
    ralloc_free(test_ctx);
    puts("PASS hk_render_pack_slice_oom");

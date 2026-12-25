@@ -164,6 +164,106 @@ count_swaps(agx_context *ctx)
 
 } // namespace
 
+/* An undef source means that nothing reads the phi after that edge (see
+ * agx_nir_mark_unobserved_phi_srcs), so the edge must stay empty. */
+TEST(RAUniformPhi, UndefSourceNeedsNoMove)
+{
+   for (enum agx_size size : {AGX_SIZE_16, AGX_SIZE_32}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_context *ctx = diamond(mem, &key, size, 4);
+      agx_instr *phi = NULL;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            phi = I;
+      }
+      ASSERT_NE(phi, nullptr);
+      phi->src[0] = agx_undef(size);
+      agx_validate(ctx, "phi with an undef source");
+
+      agx_block *then = *util_dynarray_element(
+         &agx_exit_block(ctx)->predecessors, agx_block *, 0);
+      agx_ra(ctx);
+      EXPECT_FALSE(ctx->ra_failed);
+      agx_foreach_instr_in_block(then, I)
+         ADD_FAILURE() << "unexpected " << agx_opcodes_info[I->op].name;
+      ralloc_free(mem);
+   }
+}
+
+/* The one value such a phi can have stays where it is, although the phi web was
+ * first given another register, which is free again at the phi. */
+TEST(RAUniformPhi, UndefSourceAgreesWithTheOther)
+{
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B}) {
+      SCOPED_TRACE(encoding);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = encoding;
+      key.dev.chip =
+         encoding == AGX_ISA_ENCODING_AGX2 ? AGX_CHIP_G13G : AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      /* entry -> {outer, skip}, outer -> {then, els} -> merge, and then
+       * {merge, skip} -> exit */
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer = agx_test_block(b->shader);
+      agx_block *then = agx_test_block(b->shader);
+      agx_block *els = agx_test_block(b->shader);
+      agx_block *merge = agx_test_block(b->shader);
+      agx_block *skip = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, outer);
+      agx_block_add_successor(entry, skip);
+      agx_block_add_successor(outer, then);
+      agx_block_add_successor(outer, els);
+      agx_block_add_successor(then, merge);
+      agx_block_add_successor(els, merge);
+      agx_block_add_successor(merge, exit);
+      agx_block_add_successor(skip, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index first = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      /* first is still live here, so other cannot have its register */
+      b->cursor = agx_after_block(els);
+      agx_index other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+      agx_unit_test(b, first);
+
+      b->cursor = agx_after_block(merge);
+      agx_index value = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *phi = agx_phi_to(b, value, 2);
+      phi->src[0] = agx_undef(AGX_SIZE_32);
+      phi->src[1] = other;
+      agx_unit_test(b, value);
+
+      b->cursor = agx_after_block(exit);
+      agx_index last = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *web = agx_phi_to(b, last, 2);
+      web->src[0] = value;
+      web->src[1] = first;
+      agx_unit_test(b, last);
+      agx_validate(b->shader, "phi with an undef source");
+
+      agx_ra(b->shader);
+      EXPECT_FALSE(b->shader->ra_failed);
+      agx_foreach_instr_in_block(then, I)
+         ADD_FAILURE() << "unexpected " << agx_opcodes_info[I->op].name;
+      agx_foreach_instr_in_block(els, I) {
+         EXPECT_TRUE(I->op == AGX_OPCODE_GET_SR ||
+                     I->op == AGX_OPCODE_UNIT_TEST)
+            << "unexpected " << agx_opcodes_info[I->op].name;
+      }
+      ralloc_free(mem);
+   }
+}
+
 /* G17P's 16-bit uniform copy reaches the upper file via copy.ep1 (10 B),
  * so a 16-bit uniform phi may allocate above half 128 without spilling. */
 TEST(RAUniformPhi, HalfPhiFromUniformMayUseTheUpperFile)
@@ -188,9 +288,7 @@ TEST(RAUniformPhi, G18GUniformPhiStaysLow)
       void *mem = ralloc_context(NULL);
       agx_shader_key key;
       agx_context *ctx = diamond(mem, &key, size, 60);
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       agx_ra(ctx);
       ASSERT_FALSE(ctx->ra_failed);
@@ -434,9 +532,7 @@ TEST(RAUniformPhi, G18GImageLoadCoordsUse128HalfBank)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
    b->shader->nir = rzalloc(mem, nir_shader);
@@ -487,9 +583,7 @@ TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
    b->shader->nir = rzalloc(mem, nir_shader);
@@ -639,5 +733,81 @@ TEST(RAUniformPhi, Agx3bHighPressureCopiesAllocateAbove128AndPack)
       off += ins_len;
    }
    EXPECT_GE(decoded_ep1_high_copies, 4u);
+   ralloc_free(mem);
+}
+
+/* On AGX2 (M1), pick_phi_source_agreement(), pick_phi_edge_affinity(), and
+ * pick_phi_unclaimed() keep agreeing and edge-affine phis in their incoming
+ * registers instead of letting an earlier immediate-only phi steal the lowest
+ * free register. */
+TEST(RAUniformPhi, Agx2PhiCoalescingAvoidsRedundantEdgeCopies)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+   agx_block_add_successor(then_blk, merge);
+   agx_block_add_successor(else_blk, merge);
+
+   b->cursor = agx_after_block(entry);
+   agx_index v_same = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index v_other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_index t_val = agx_iadd(b, v_other, agx_immediate(1), 0);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_index e_val = agx_iadd(b, v_other, agx_immediate(2), 0);
+
+   b->cursor = agx_after_block(merge);
+   /* Place an affinity-free immediate phi FIRST in merge so that without
+    * pick_phi_source_agreement()/pick_phi_unclaimed() it would steal v_same's
+    * register and force register moves on both arms. */
+   agx_index p_imm = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi0 = agx_phi_to(b, p_imm, 2);
+   phi0->src[0] = agx_immediate(1);
+   phi0->src[1] = agx_immediate(2);
+
+   agx_index p_agree = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi1 = agx_phi_to(b, p_agree, 2);
+   phi1->src[0] = v_same;
+   phi1->src[1] = v_same;
+
+   agx_index p_arm = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi2 = agx_phi_to(b, p_arm, 2);
+   phi2->src[0] = t_val;
+   phi2->src[1] = e_val;
+
+   agx_unit_test(b, p_imm);
+   agx_unit_test(b, p_agree);
+   agx_unit_test(b, p_arm);
+   agx_stop(b);
+
+   agx_validate(b->shader, "agx2 phi coalescing setup");
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   /* Only MOV_IMM for p_imm is needed on each edge; p_agree and p_arm must
+    * coalesce without any GPR->GPR MOV or SWAP on either arm. */
+   unsigned gpr_edge_copies = 0;
+   for (agx_block *arm : {then_blk, else_blk}) {
+      agx_foreach_instr_in_block(arm, I) {
+         if (I->op == AGX_OPCODE_MOV || I->op == AGX_OPCODE_SWAP)
+            gpr_edge_copies++;
+      }
+   }
+   EXPECT_EQ(gpr_edge_copies, 0u);
    ralloc_free(mem);
 }

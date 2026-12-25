@@ -219,9 +219,7 @@ lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *
 {
    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
 
-   unsigned array_length = 1;
-   if (glsl_type_is_array(ray_query->type))
-      array_length = glsl_get_length(ray_query->type);
+   unsigned array_length = hk_rq_array_size(ray_query);
 
    init_ray_query_vars(shader, array_length, vars, ray_query->name == NULL ? "" : ray_query->name);
 
@@ -371,9 +369,11 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       return nir_iand_imm(b,
                           nir_load_global(b, 1, 32,
-                                                nir_iadd_imm(b, instance_node_addr,
-                                                             offsetof(struct hk_bvh_instance_node,
-                                                                      custom_instance_and_mask))),
+                                          nir_iadd_imm(b, instance_node_addr,
+                                                       offsetof(struct hk_bvh_instance_node,
+                                                                custom_instance_and_mask)),
+                                          .align_mul = 4,
+                                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                           0xFFFFFF);
    }
    case nir_ray_query_value_intersection_instance_address:
@@ -382,7 +382,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       return nir_load_global(
          b, 1, 32,
-         nir_iadd_imm(b, instance_node_addr, offsetof(struct hk_bvh_instance_node, instance_id)));
+         nir_iadd_imm(b, instance_node_addr, offsetof(struct hk_bvh_instance_node, instance_id)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
    case nir_ray_query_value_intersection_instance_sbt_index:
       return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
@@ -405,7 +406,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
          rows[r] = nir_load_global(
             b, 4, 32,
             nir_iadd_imm(b, instance_node_addr,
-                         offsetof(struct hk_bvh_instance_node, otw_matrix) + r * 16));
+                         offsetof(struct hk_bvh_instance_node, otw_matrix) + r * 16),
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
       return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
                       nir_channel(b, rows[2], column));
@@ -605,22 +607,17 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
             if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
                continue;
 
+            builder.cursor = nir_before_instr(instr);
+
             nir_deref_instr *ray_query_deref =
                nir_def_as_deref(intrinsic->src[0].ssa);
             nir_def *index = NULL;
-
-            if (ray_query_deref->deref_type == nir_deref_type_array) {
-               index = ray_query_deref->arr.index.ssa;
-               ray_query_deref = nir_def_as_deref(ray_query_deref->parent.ssa);
-            }
-
-            assert(ray_query_deref->deref_type == nir_deref_type_var);
+            nir_variable *ray_query_var =
+               hk_rq_flatten_deref(&builder, ray_query_deref, &index);
 
             struct ray_query_vars *vars =
-               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)
+               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_var)
                   ->data;
-
-            builder.cursor = nir_before_instr(instr);
 
             nir_def *new_dest = NULL;
 

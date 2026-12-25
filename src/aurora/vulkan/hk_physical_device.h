@@ -49,7 +49,9 @@ struct hk_heap_usage {
 };
 
 struct hk_memory_heap {
-   uint64_t size, allocation_limit;
+   uint64_t size;             /* VkMemoryHeap and single-allocation ceiling */
+   uint64_t allocation_limit; /* Cumulative application allocations */
+   uint64_t capacity;         /* Shared by applications and live driver BOs */
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
    p_atomic_uint64_t *internal;
@@ -69,7 +71,8 @@ hk_heap_internal(const struct hk_memory_heap *heap)
 static inline uint64_t
 hk_heap_app_limit(const struct hk_memory_heap *heap, uint64_t internal)
 {
-   return MIN2(heap->allocation_limit, heap->size - MIN2(heap->size, internal));
+   const uint64_t remaining = heap->capacity - MIN2(heap->capacity, internal);
+   return MIN2(heap->allocation_limit, remaining);
 }
 
 struct hk_physical_device {
@@ -116,7 +119,6 @@ struct hk_physical_device {
    VkMemoryType mem_types[3];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
-   uint64_t sysmem;
 
    struct {
       simple_mtx_t lock;
@@ -148,15 +150,27 @@ struct hk_physical_device {
    bool scaled_sampling;
    bool scaled_storage;
 
-   /* Set once a device of this GPU creates a sampler whose border colour G17P
-    * shaders must emulate (hk_CreateSampler). Shaders compiled before then
-    * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
-    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
-    * demotions while shaders without border-eligible sampling stay cached. */
+   /* Set once a device of this GPU creates a sampler whose border colour
+    * shaders must emulate (hk_CreateSampler), or an RGBA4 image view pairs
+    * with a deferred FLOAT_OPAQUE_BLACK sampler. Acts as a fast-path guard:
+    * when zero, no draw or dispatch can bind an emulated border sampler; once
+    * set, draws and dispatches promote to hk_border_twin() only when a bound
+    * descriptor set intersecting the shader's border_set_mask carries an
+    * active emulated border sampler (or assume_border_emulation is enabled). */
    uint32_t border_emulation;
 
-   /* Set once a device of this GPU creates an RGBA4 UNORM image view
+   /* Atomic bitmask (HK_BORDER_SAMPLER_*) of emulated border sampler classes
+    * serialized into a VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a
+    * non-embedded descriptor-buffer set layout's immutable sampler. */
+   uint32_t border_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set gains a new
+    * border_sampler_flags bit, border_desc_buffer_used gains a bit, or
+    * has_rgba4_image transitions from 0 to 1, so repeated submits can skip
+    * rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t border_desc_update_gen;
+
+   /* Set once a device of this GPU creates an image view with is_rgba4 set
     * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
     * sampler (hk_CreateSampler). Native AGX3 only enables custom-border
     * emulation for FLOAT_OPAQUE_BLACK when both exist. */
@@ -180,20 +194,60 @@ struct hk_physical_device {
 
    /* Set once a device of this GPU creates a non-point MIN/MAX sampler on a
     * Gen4/Gen4_HAL200 chip without native hardware sampler reduction
-    * (hk_CreateSampler). Shaders compiled before then leave minmax lowering
-    * out and switch to emulating twins when bound or drawn/dispatched
-    * (hk_minmax_twin). Gen5 chips (M5/M6) keep native hardware minmax and
-    * never set this flag. */
+    * (hk_CreateSampler). Acts as a fast-path guard: when zero, no draw or
+    * dispatch can bind an emulated MIN/MAX sampler; once set, draws and
+    * dispatches promote to hk_minmax_twin() only when a bound descriptor set
+    * intersecting the shader's minmax_set_mask carries a MIN/MAX sampler.
+    * Gen5 chips (M5/M6) keep native hardware minmax and never set this flag. */
    uint32_t minmax_emulation;
 
-   /* Set once a device of this GPU with Gen4 samplers creates a sampler with
-    * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
-    * leave software LOD-bias lowering out and switch to a biased twin when
-    * bound or drawn/dispatched with (hk_lod_bias_twin);
-    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
-    * (reusing promoted twins from disk_cache) and refuses demotions while
-    * shaders without eligible sampling stay cached. */
+   /* Set atomically once an emulated MIN/MAX sampler is serialized into a
+    * VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a non-embedded
+    * descriptor-buffer set layout's immutable sampler. Draws/dispatches with
+    * non-embedded descriptor-buffer sets overlapping minmax_set_mask then
+    * promote to hk_minmax_twin(). */
+   uint32_t minmax_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set first gains
+    * a MIN/MAX sampler or minmax_desc_buffer_used flips to 1, so repeated
+    * submits can skip rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t minmax_desc_update_gen;
+
+   /* Bitmask of active lazy LOD-bias emulation classes (hk_CreateSampler):
+    * - HK_LOD_BIAS_EMU_ALL: any non-zero sampler bias that is not a
+    *   d3d_nearest_mip no-op at explicit level 0.
+    * - HK_LOD_BIAS_EMU_NONZERO_ONLY: a d3d_nearest_mip sampler whose +1/64
+    *   adjustment is a no-op at explicit level 0; shaders whose only eligible
+    *   ops are txl(0.0) stay bias-free until HK_LOD_BIAS_EMU_ALL is set.
+    * Shaders compiled before their trigger bit is set switch to a biased twin
+    * when bound or drawn/dispatched (hk_lod_bias_twin). */
+#define HK_LOD_BIAS_EMU_ALL          (1u << 0)
+#define HK_LOD_BIAS_EMU_NONZERO_ONLY (1u << 1)
+#define HK_LOD_BIAS_EMU_MASK    (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY)
    uint32_t lod_bias_emulation;
+
+   /* Bitmask of the descriptor types a device of this GPU has written for a
+    * texel buffer view past 2^28 elements (hk_note_long_texel_descriptor).
+    * AGX3 shaders compiled before then omit the raw-memory fallback for texel
+    * buffers and switch to a long-texel twin when bound or drawn/dispatched
+    * (hk_long_texel_twin), but only once a bit for an access they make is set:
+    * a long storage view leaves shaders that just fetch from uniform texel
+    * buffers alone. hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and refuses
+    * demotions while shaders without such accesses stay cached. */
+#define HK_LONG_TEXEL_SAMPLED (1u << 0)
+#define HK_LONG_TEXEL_STORAGE (1u << 1)
+#define HK_LONG_TEXEL_MASK    (HK_LONG_TEXEL_SAMPLED | HK_LONG_TEXEL_STORAGE)
+/* Never set here, only in hk_api_shader::long_texel_trigger_mask: one of the
+ * shader's accesses is an integer one. */
+#define HK_LONG_TEXEL_INTEGER (1u << 2)
+   uint32_t long_texel_buffer;
+
+   /* Which of min_lod_emulation_mask, sparse_bda_residency,
+    * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
+    * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
+    * a disk cache. */
+   struct disk_cache *hints_disk_cache;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -237,9 +291,9 @@ void hk_layout_identity(const struct agx_device *dev,
                         uint8_t uuid[VK_UUID_SIZE]);
 
 /* pipelineCacheUUID (and shaderBinaryUUID) and the disk cache's driver flags:
- * the build, the generation contract, the compiler flags, the codegen
+ * the compiler ABI, the generation contract, the compiler flags, the codegen
  * environment and the kernel's feature bits. */
-void hk_cache_identity(const uint8_t build_sha[32],
+void hk_cache_identity(const uint8_t compiler_id[32],
                        const struct agx_device *dev, uint64_t compiler_flags,
                        uint64_t env_hash, uint8_t uuid[VK_UUID_SIZE],
                        uint64_t *disk_cache_id);
@@ -250,8 +304,6 @@ hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
    return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
 }
 
-void hk_border_emulation_recall(struct hk_physical_device *pdev);
-void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 struct hk_instance;
 bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
@@ -259,10 +311,10 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
-void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
-void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
+void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
+void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
 
 void hk_get_device_properties(const struct agx_device *dev,
                               const struct hk_instance *instance,
@@ -272,26 +324,13 @@ void hk_get_device_properties(const struct agx_device *dev,
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
 
-uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
+void hk_init_sysmem_heap(struct hk_physical_device *pdev,
+                         struct hk_memory_heap *heap, bool swapless,
+                         uint64_t sysmem_override);
 
-/* Size Borealis's UMA system-memory heap from the kernel's exported memacct
- * admission capacities (drm_asahi_params_global::memory_limit and
- * client_memory_limit, where 0 means no driver limit when has_memory_limits is
- * true) so VkMemoryHeap::size matches what GEM_CREATE will admit:
- *
- * - When has_memory_limits is true, kernel_limit_B is the smaller non-zero
- *   limit of client_memory_limit_B and memory_limit_B, or 0 if both driver
- *   limits are disabled.
- * - An explicit driconf heap_memory_percent (> 0) scales total_ram_B up to
- *   total_aligned_B, clamped to kernel_limit_B when non-zero so the advertised
- *   heap never exceeds kernel admission (and able to raise the heap above 50%
- *   when driver limits are disabled).
- * - With OS_GPU_HEAP_SIZE_HEURISTIC (0.0f), use kernel_limit_B when non-zero,
- *   else all of total_ram_B (both driver limits disabled, legacy 600-byte
- *   kernels, and virtio). The heap is the memory a device can address, not
- *   what it can get: VK_EXT_memory_budget's heapBudget follows free memory,
- *   and the kernel refuses what the system or the client's memory cgroup
- *   cannot back.
+/* Resolve the shared capacity before applying any reporting policy. A zero
+ * kernel limit means unlimited. Explicit driconf shares cannot exceed either
+ * kernel limit or physical RAM.
  */
 static inline uint64_t
 hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,

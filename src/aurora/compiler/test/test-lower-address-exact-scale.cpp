@@ -355,4 +355,245 @@ TEST(LowerAddressExactScale, RangesStayWithinTheirImplementation)
    ralloc_free(b.shader);
 }
 
+/* On targets without unscaled byte indices (AGX2, and atomics), algebraic
+ * simplification turns `(off >> k) << k` into `off & ~((1<<k)-1)`. Peeling
+ * aligned 32-bit masks into `ushr`/`ishr` + scaled hardware index avoids a
+ * 64-bit add and stays bit-exact for every 32-bit input. */
+TEST(LowerAddressExactScale, MaskedAlignedOffsetPeelsToScaledShift)
+{
+   const uint64_t p_value = 0x0000123400000000ull;
+   const uint32_t xs[] = {0u,          1u,          3u,          4u,
+                          0x7ffffffcu, 0x7fffffffu, 0x80000000u, 0x80000003u,
+                          0xfffffffcu, 0xffffffffu};
+   struct case_spec {
+      uint32_t mask;
+      unsigned bit_size;
+      bool signed_lea;
+      bool atomic;
+      bool byte_indices;
+   };
+   const struct case_spec cases[] = {
+      {0xfffffffcu, 32, false, false, false},
+      {0xfffffffeu, 16, false, false, false},
+      {0x00fffffcu, 32, false, false, false},
+      {0xfffffffcu, 32, true, false, false},
+      {0xfffffffcu, 32, false, true, true},
+      {0xfffffffcu, 32, false, false, true},
+   };
+
+   for (const struct case_spec &c : cases) {
+      for (uint32_t x_val : xs) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "masked_scale");
+         nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *masked = nir_iand_imm(&b, x, c.mask);
+         nir_def *addr = c.signed_lea
+                            ? nir_ilea_agx(&b, p, masked, nir_imm_int(&b, 0))
+                            : nir_iadd(&b, p, nir_u2u64(&b, masked));
+         const unsigned align = c.bit_size / 8;
+         nir_def *v =
+            c.atomic ? nir_global_atomic(&b, c.bit_size, addr,
+                                         nir_imm_intN_t(&b, 1, c.bit_size),
+                                         .atomic_op = nir_atomic_op_iadd)
+                     : nir_load_global(&b, 1, c.bit_size, addr,
+                                       .align_mul = align);
+         nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                          .align_mul = align);
+
+         agx_nir_lower_address(b.shader, c.byte_indices, c.byte_indices, false);
+         nir_validate_shader(b.shader, "after masked scale lower_address");
+
+         nir_intrinsic_instr *intr = NULL;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+               if ((c.atomic && i->intrinsic == nir_intrinsic_global_atomic_agx) ||
+                   (!c.atomic && i->intrinsic == nir_intrinsic_load_agx))
+                  intr = i;
+            }
+         }
+         ASSERT_NE(intr, nullptr);
+         /* Base must remain `p` directly (no 64-bit add). */
+         EXPECT_EQ(intr->src[0].ssa, p);
+         if (!c.atomic) {
+            if (c.byte_indices && !c.signed_lea) {
+               EXPECT_NE(nir_intrinsic_base(intr) & AGX_NIR_MEMORY_INDEX_BYTES,
+                         0u);
+            } else {
+               EXPECT_EQ(nir_intrinsic_base(intr) & AGX_NIR_MEMORY_INDEX_BYTES,
+                         0u);
+            }
+         }
+
+         b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+         nir_def_rewrite_uses(p, nir_imm_int64(&b, p_value));
+         nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
+         nir_opt_constant_folding(b.shader);
+
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]) &&
+                     nir_src_is_const(intr->src[1]));
+         const unsigned fmt_shift = util_logbase2(c.bit_size / 8);
+         unsigned scale = fmt_shift;
+         if (!c.atomic) {
+            const unsigned mem_base = nir_intrinsic_base(intr);
+            scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                       ? 0
+                       : fmt_shift + (mem_base & 7);
+         }
+         const uint32_t raw_idx = nir_src_as_uint(intr->src[1]);
+         const uint64_t ext_idx = nir_intrinsic_sign_extend(intr)
+                                     ? (uint64_t)(int64_t)(int32_t)raw_idx
+                                     : (uint64_t)raw_idx;
+         const uint64_t actual = nir_src_as_uint(intr->src[0]) +
+                                 (ext_idx << scale);
+         const uint32_t expected_off = x_val & c.mask;
+         const uint64_t expected =
+            p_value + (c.signed_lea ? (uint64_t)(int64_t)(int32_t)expected_off
+                                    : (uint64_t)expected_off);
+         EXPECT_EQ(actual, expected) << std::hex << "mask=0x" << c.mask
+                                     << " x=0x" << x_val;
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* On targets/ops without unscaled byte indices (AGX2 loads, M5 loads, signed
+ * LEAs, and global atomics on all GPUs), aligned non-power-of-two strides
+ * (e.g. vec3 stride 12) and aligned composite expressions ((x << 4) | 4)
+ * peel into hardware-scaled indices without a 64-bit add, preserving exact
+ * addresses across all wrapping 32-bit inputs. */
+TEST(LowerAddressExactScale, AlignedStrideAndCompositeOffsetPeel)
+{
+   const uint64_t p_value = 0x0000123400000000ull;
+   const uint32_t test_xs[] = {0u,          1u,          7u,
+                               0x0000ffffu, 0x55555555u, 0x55555556u,
+                               0x7fffffffu, 0x80000000u, 0xaaaaaaabu,
+                               0xffffffffu};
+   enum expr_kind {
+      MUL12_BOUNDED,
+      MUL12_UNBOUNDED,
+      SHL4_OR4,
+      SHL4_ADD8,
+      MUL6_UNALIGNED,
+   };
+   struct case_spec {
+      enum expr_kind expr;
+      bool signed_lea;
+      bool atomic;
+      bool byte_indices;
+      bool byte_offsets;
+      bool expect_no_add64;
+   };
+   const struct case_spec cases[] = {
+      {MUL12_BOUNDED, false, false, false, false, true},
+      {MUL12_UNBOUNDED, false, false, false, false, true},
+      {MUL12_UNBOUNDED, false, false, false, true, true},
+      {MUL12_BOUNDED, false, true, true, true, true},
+      {MUL12_UNBOUNDED, false, true, true, true, true},
+      {MUL12_UNBOUNDED, true, false, false, false, true},
+      {SHL4_OR4, false, false, false, false, true},
+      {SHL4_OR4, false, true, true, true, true},
+      {SHL4_ADD8, false, false, false, true, true},
+      {MUL6_UNALIGNED, false, false, false, false, false},
+   };
+
+   for (const struct case_spec &c : cases) {
+      for (uint32_t x_val : test_xs) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "aligned_peel");
+         nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *off = NULL;
+         uint32_t expected_off = 0;
+
+         switch (c.expr) {
+         case MUL12_BOUNDED: {
+            nir_def *mx = nir_iand_imm(&b, x, 0xffffu);
+            off = nir_imul_imm(&b, mx, 12);
+            expected_off = (x_val & 0xffffu) * 12u;
+            break;
+         }
+         case MUL12_UNBOUNDED:
+            off = nir_imul_imm(&b, x, 12);
+            expected_off = x_val * 12u;
+            break;
+         case SHL4_OR4:
+            off = nir_ior_imm(&b, nir_ishl_imm(&b, x, 4), 4);
+            expected_off = (x_val << 4) | 4u;
+            break;
+         case SHL4_ADD8:
+            off = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 4), 8);
+            expected_off = (x_val << 4) + 8u;
+            break;
+         case MUL6_UNALIGNED:
+            off = nir_imul_imm(&b, x, 6);
+            expected_off = x_val * 6u;
+            break;
+         }
+
+         nir_def *addr = c.signed_lea
+                            ? nir_ilea_agx(&b, p, off, nir_imm_int(&b, 0))
+                            : nir_iadd(&b, p, nir_u2u64(&b, off));
+         nir_def *v =
+            c.atomic ? nir_global_atomic(&b, 32, addr, nir_imm_int(&b, 1),
+                                         .atomic_op = nir_atomic_op_iadd)
+                     : nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                          .align_mul = 4);
+
+         agx_nir_lower_address(b.shader, c.byte_indices, c.byte_offsets, true);
+         nir_validate_shader(b.shader, "aligned_peel");
+
+         nir_intrinsic_instr *intr = NULL;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+               if ((c.atomic && i->intrinsic == nir_intrinsic_global_atomic_agx) ||
+                   (!c.atomic && i->intrinsic == nir_intrinsic_load_agx))
+                  intr = i;
+            }
+         }
+         ASSERT_NE(intr, nullptr);
+         if (c.expect_no_add64) {
+            EXPECT_EQ(intr->src[0].ssa, p)
+               << "expr=" << c.expr << " atomic=" << c.atomic;
+         }
+
+         b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+         nir_def_rewrite_uses(p, nir_imm_int64(&b, p_value));
+         nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
+         nir_opt_constant_folding(b.shader);
+
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]) &&
+                     nir_src_is_const(intr->src[1]));
+         unsigned scale = 2;
+         int64_t boff = 0;
+         if (!c.atomic) {
+            const unsigned mem_base = nir_intrinsic_base(intr);
+            scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                       ? 0
+                       : 2 + (mem_base & 7);
+            boff = (int16_t)(mem_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         }
+         const uint32_t raw_idx = nir_src_as_uint(intr->src[1]);
+         const uint64_t ext_idx = nir_intrinsic_sign_extend(intr)
+                                     ? (uint64_t)(int64_t)(int32_t)raw_idx
+                                     : (uint64_t)raw_idx;
+         const uint64_t actual =
+            nir_src_as_uint(intr->src[0]) + (ext_idx << scale) + (uint64_t)boff;
+         const uint64_t expected =
+            p_value + (c.signed_lea ? (uint64_t)(int64_t)(int32_t)expected_off
+                                    : (uint64_t)expected_off);
+         EXPECT_EQ(actual, expected)
+            << std::hex << "expr=" << c.expr << " x=0x" << x_val;
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace

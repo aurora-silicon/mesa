@@ -207,7 +207,8 @@ correctness(struct fixture *f)
    cmd->state.gfx.draw_params = 0x600000;
    cmd->state.gfx.g17p_draw_params_host_valid = false;
    hk_cmd_upload_draw_params(cmd, (uint32_t)-7, 3);
-   CHECK(cmd->state.gfx.draw_params != 0x600000);
+   CHECK(cmd->state.gfx.draw_params == params);
+   CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
    hk_cmd_upload_draw_params(cmd, 9, 4);
    CHECK(data[0] == (uint32_t)-7 && data[1] == 3);
    hk_cmd_upload_draw_id(cmd, 65535);
@@ -962,8 +963,10 @@ reuse_correctness(struct fixture *f)
    const uint64_t compute = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(compute != root);
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == compute);
-   /* A shader switch must not reuse a shorter root allocation. Test the
-    * copied prefix, omitted footer, reuse, expansion and contraction. */
+   /* A shader switch must not reuse a shorter root allocation, while a
+    * narrower shader may reuse an already-uploaded wider root preserving its
+    * uploaded size. Test contraction reuse, fresh prefix upload, reuse, and
+    * expansion. */
    struct hk_api_shader *cs = calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, false));
    CHECK(cs);
    cs->vk.stage = MESA_SHADER_COMPUTE;
@@ -972,20 +975,30 @@ reuse_correctness(struct fixture *f)
    const size_t small_B = 64;
    cs->variants[0].root_descriptor_size = small_B;
    cd->root.push[0] = 0x78;
+   /* Contraction from full compute root reuses the wider upload. */
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == compute);
+   CHECK(cd->uploaded_root_size == sizeof(cd->root));
+   /* Mutating the prefix forces a fresh small_B upload. */
+   cd->root.sets[0] ^= 1;
    uint64_t small = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(small != compute && cd->uploaded_root_size == small_B);
    CHECK(memcmp(cd->uploaded_root.cpu, &cd->root, small_B) == 0);
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == small);
+   /* Expansion must not reuse the shorter root allocation. */
    cs->variants[0].root_descriptor_size = sizeof(cd->root);
    uint64_t full = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(full != small && cd->uploaded_root_size == sizeof(cd->root));
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == full);
+   /* Contraction back to small_B reuses full and keeps its uploaded size. */
    cs->variants[0].root_descriptor_size = small_B;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) != full);
-   CHECK(cd->uploaded_root_size == small_B);
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == full);
+   CHECK(cd->uploaded_root_size == sizeof(cd->root));
    /* Alternate compute variants (identity_copy4, im2col_vec4, depthwise_vec4,
     * byte_stencil) upload their own measured prefix rather than the bound API
     * shader's. */
+   cd->generation++;
+   small = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(cd->uploaded_root_size == small_B);
    struct hk_shader alt_cs = {.root_descriptor_size = small_B * 2};
    cs->depthwise_vec4 = &alt_cs;
    const uint64_t alt_large = hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4);
@@ -993,7 +1006,7 @@ reuse_correctness(struct fixture *f)
    CHECK(hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4) == alt_large);
    alt_cs.root_descriptor_size = small_B / 2;
    const uint64_t alt_small = hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4);
-   CHECK(alt_small != alt_large && cd->uploaded_root_size == small_B / 2);
+   CHECK(alt_small == alt_large && cd->uploaded_root_size == small_B * 2);
    alt_cs.root_descriptor_size = 0;
    CHECK(hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4) != alt_small);
    CHECK(cd->uploaded_root_size == sizeof(cd->root));
@@ -1037,6 +1050,7 @@ reuse_correctness(struct fixture *f)
     * and native-encoding M3 paths, and an unmeasured shader the whole table. */
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
       f->dev.dev.chip = chip;
+      cd->generation++;
       cs->variants[0].root_descriptor_size = small_B;
       CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
       CHECK(cd->uploaded_root_size == small_B);
@@ -1055,10 +1069,12 @@ reuse_correctness(struct fixture *f)
       ALIGN_POT(hk_root_descriptor_offset(push) + 64, 16);
    for (unsigned i = 0; i < ARRAY_SIZE(trimmed_chips); ++i) {
       f->dev.dev.chip = trimmed_chips[i];
+      cd->generation++;
       CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
       CHECK(cd->uploaded_root_size == small_B);
 
       /* Graphics root trimming + growth detection on HAL200 and M5. */
+      desc->generation++;
       f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
       f->fs_api->variants[0].root_descriptor_size =
          ALIGN_POT(hk_root_descriptor_offset(push), 16);
@@ -1089,21 +1105,15 @@ reuse_correctness(struct fixture *f)
     * trim graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
-   f->dev.dev.chip = AGX_CHIP_G15G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G15S;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G13G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G14G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G18G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
+   const enum agx_chip extra_trim_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_trim_chips); ++i) {
+      f->dev.dev.chip = extra_trim_chips[i];
+      desc->generation++;
+      CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+      CHECK(desc->uploaded_root_size == gfx_small_B);
+   }
 
    f->dev.dev.chip = AGX_CHIP_G17P;
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = 0;
@@ -1164,8 +1174,8 @@ reuse_correctness(struct fixture *f)
    f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
 
    const enum agx_chip upload_reuse_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1177,10 +1187,22 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_params == params);
       CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_param_reuses == 1);
-      /* Indirect draw invalidation forces a fresh direct upload. */
+      /* An indirect draw leaves stale matching host values. Restore the
+       * direct address without reading or reusing the indirect pointer. */
+      const uint32_t params_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_params = 0x600000;
       cmd->state.gfx.g17p_draw_params_host_valid = false;
       hk_cmd_upload_draw_params(cmd, 7, 3);
+      CHECK(cmd->state.gfx.draw_params == params);
+      CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
+      CHECK(cmd->uploader.main.offset == params_off);
+      CHECK(cmd->state.upload_stats.draw_param_reuses == 2);
+
+      /* (7, 5) hashes to the same slot as (7, 3). */
+      cmd->state.gfx.g17p_draw_params_host_valid = false;
+      hk_cmd_upload_draw_params(cmd, 7, 5);
       CHECK(cmd->state.gfx.draw_params != params);
+      CHECK(cmd->state.upload_stats.draw_param_uploads == 2);
       const uint64_t params2 = cmd->state.gfx.draw_params;
       hk_cmd_upload_draw_params(cmd, 7, 4);
       CHECK(cmd->state.gfx.draw_params != params2);
@@ -1192,8 +1214,23 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_id_ptr == id);
       CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_id_reuses == 1);
-      hk_cmd_upload_draw_id(cmd, 1235);
+      /* A shader without DrawID drops the current binding. */
+      const uint32_t id_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_id_ptr = 0;
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234);
+      CHECK(cmd->state.gfx.draw_id_ptr == id);
+      CHECK(cmd->state.gfx.g17p_draw_id_host_valid);
+      CHECK(cmd->uploader.main.offset == id_off);
+      CHECK(cmd->state.upload_stats.draw_id_reuses == 2);
+
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234 + ARRAY_SIZE(cmd->draw_id_cache));
       CHECK(cmd->state.gfx.draw_id_ptr != id);
+      CHECK(cmd->state.upload_stats.draw_id_uploads == 2);
+      const uint64_t id2 = cmd->state.gfx.draw_id_ptr;
+      hk_cmd_upload_draw_id(cmd, 1235);
+      CHECK(cmd->state.gfx.draw_id_ptr != id2);
 
       const uint64_t data = hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
       CHECK(data != 0);
@@ -1218,9 +1255,13 @@ reuse_correctness(struct fixture *f)
    reset(f);
    CHECK(cmd->state.gfx.descriptors.uploaded_root.gpu == 0);
    CHECK(cmd->state.constant_data[MESA_SHADER_VERTEX].id == 0);
+   /* A new recording must upload even the last keys of the previous one. */
    CHECK(!cmd->state.gfx.g17p_draw_params_host_valid);
-   hk_cmd_upload_draw_params(cmd, 7, 3);
+   CHECK(!cmd->state.gfx.g17p_draw_id_host_valid);
+   hk_cmd_upload_draw_id(cmd, 1235);
+   hk_cmd_upload_draw_params(cmd, 7, 4);
    hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
+   CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
    CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
    CHECK(cmd->state.upload_stats.constant_uploads == 1);
 
@@ -2083,6 +2124,139 @@ measure_relaunch(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
    }
 }
 
+/* This thread's CPU time: a recording thread's cost, without the time a
+ * loaded host spends running other work. */
+static uint64_t
+thread_cpu_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* A combined-sampler fragment shader sampling one of two 72-byte sampled
+ * descriptors in set 0: the first (texture word at byte 0, aligned) or the
+ * second (byte 72, misaligned, so the driver publishes a 32-byte-aligned
+ * copy of its record). Recollect the fragment ranges on every draw, either
+ * with a write to the other descriptor of a static set 0 (its update_seq
+ * moves) or with set 0 pushed. Each draw should reuse one copy, one pointer
+ * pair and one Ioto program. The control mode changes a software field of
+ * the copied record on every draw, which must make a new copy each time.
+ * The arena and the pool are rewound every 64 draws so that a driver
+ * copying on every draw can be timed too; programs and pool bytes are
+ * counted over the first 64 draws. Time is the thread's CPU time. All modes
+ * are printed before anything is checked. */
+static void
+misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                          struct hk_linked_shader *linked,
+                          struct hk_descriptor_set_layout *layout,
+                          unsigned batches)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   const unsigned tex_B = sizeof(struct hk_sampled_image_descriptor);
+   const uint16_t sampler_index = 1;
+   uint8_t data[2 * sizeof(struct hk_sampled_image_descriptor)];
+   for (unsigned i = 0; i < sizeof(data); ++i)
+      data[i] = i;
+   memcpy(data + 40, &sampler_index, sizeof(sampler_index));
+   memcpy(data + tex_B + 40, &sampler_index, sizeof(sampler_index));
+   struct hk_descriptor_set set = {
+      .layout = layout, .mapped_ptr = data, .addr = 0x380000,
+      .size = sizeof(data),
+   };
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   CHECK(push && sizeof(push->data) >= sizeof(data));
+   memcpy(push->data, data, sizeof(data));
+   struct hk_descriptor_set *const saved_set = desc->sets[0];
+   const uint64_t saved_root_set = desc->root.sets[0];
+   const struct agx_g17p_combined_sampler_binding saved_binding =
+      fs->info.agx3_combined_sampler;
+
+   enum { SET_WRITE, PUSH_SET, PUSH_FIELD_WRITE };
+   static const struct {
+      const char *name;
+      bool misaligned;
+      unsigned kind;
+   } modes[] = {
+      {"aligned_set_write", false, SET_WRITE},
+      {"aligned_push_set", false, PUSH_SET},
+      {"misaligned_set_write", true, SET_WRITE},
+      {"misaligned_push_set", true, PUSH_SET},
+      {"misaligned_push_field_write", true, PUSH_FIELD_WRITE},
+   };
+   unsigned programs_64[ARRAY_SIZE(modes)], bytes_64[ARRAY_SIZE(modes)];
+   const unsigned draws = batches * 16;
+   for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+      const unsigned bound_B = modes[m].misaligned ? tex_B : 0;
+      /* A byte of the descriptor the shader does not sample, or a software
+       * field (past the texture word) of the one it does. */
+      const unsigned write_B = modes[m].kind == PUSH_FIELD_WRITE
+                                  ? bound_B + 60
+                                  : (bound_B ? 4 : tex_B + 4);
+      fs->info.agx3_combined_sampler.texture_offset_B = bound_B;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = bound_B + 40;
+      if (modes[m].kind == SET_WRITE) {
+         desc->sets[0] = &set;
+         desc->root.sets[0] = set.addr;
+      } else {
+         desc->sets[0] = NULL;
+         desc->push[0] = push;
+         desc->push_active = 1;
+         desc->root.sets[0] = 0x390000;
+      }
+      uint8_t *const written =
+         modes[m].kind == SET_WRITE ? data : push->data;
+      hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+      CHECK(hk_upload_usc_words(cmd, fs, linked));
+      const uint32_t cursor = cmd->ioto.cursor;
+      const uint32_t offset = cmd->uploader.main.offset;
+      const uint32_t programs = cmd->ioto.programs;
+      programs_64[m] = bytes_64[m] = 0;
+      const uint64_t start = thread_cpu_ns();
+      for (unsigned d = 0; d < draws; ++d) {
+         if (d && d % 64 == 0) {
+            cmd->ioto.cursor = cursor;
+            cmd->uploader.main.offset = offset;
+         }
+         if (modes[m].kind != PUSH_SET) {
+            written[write_B]++;
+            set.update_seq++;
+         }
+         hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+         CHECK(hk_upload_usc_words(cmd, fs, linked));
+         if (d == MIN2(draws, 64) - 1) {
+            programs_64[m] = cmd->ioto.programs - programs;
+            bytes_64[m] = cmd->uploader.main.offset - offset;
+         }
+      }
+      const uint64_t elapsed = thread_cpu_ns() - start;
+      cmd->ioto.cursor = cursor;
+      cmd->uploader.main.offset = offset;
+      printf("relaunch_%s draws=%u cpu_ns_per_draw=%.2f "
+             "draws_per_cpu_s=%.0f programs_per_64=%u "
+             "pool_bytes_per_64=%u\n",
+             modes[m].name, draws, (double)elapsed / draws,
+             draws * 1e9 / (double)elapsed, programs_64[m], bytes_64[m]);
+      desc->push_active = 0;
+      desc->push[0] = NULL;
+   }
+
+   desc->sets[0] = saved_set;
+   desc->root.sets[0] = saved_root_set;
+   fs->info.agx3_combined_sampler = saved_binding;
+   free(push);
+   hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+      if (modes[m].kind == PUSH_FIELD_WRITE) {
+         CHECK(programs_64[m] == MIN2(draws, 64) && bytes_64[m]);
+      } else {
+         CHECK(programs_64[m] == 0 && bytes_64[m] == 0);
+      }
+   }
+}
+
 static void
 range_relaunch_bench(struct fixture *f, struct hk_linked_shader *linked,
                      unsigned batches)
@@ -2104,6 +2278,7 @@ range_relaunch_bench(struct fixture *f, struct hk_linked_shader *linked,
    fs.info.agx3_combined_sampler_valid = true;
    fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
    measure_relaunch(cmd, &fs, linked, "combined_sampler", batches);
+   misaligned_relaunch_bench(cmd, &fs, linked, &layout, batches);
 
    fs.info.agx3_combined_sampler_valid = false;
    linked->g17p_emrt_heap_base = 8;
@@ -2266,6 +2441,20 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
       CHECK(vs_prog3 != 0 && vs_prog3 != vs_prog1);
       CHECK(cmd->ioto.programs == 2);
       CHECK(cmd->state.gfx.g17p_ioto[0].loader == vs_loader);
+
+      const unsigned slot = hk_g17p_launch_slot_index(&linked_vs, NULL);
+      CHECK(hk_g17p_launch_slot_valid(&cmd->state.gfx, 0, slot));
+      const struct hk_g17p_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
+      CHECK(launch->simple_sources);
+      bool found_params = false;
+      for (unsigned j = 0; j < launch->count; ++j) {
+         if (launch->source[j] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+            CHECK(cmd->state.gfx.g17p_ioto[0].loader_ranges[j].address ==
+                  cmd->state.gfx.draw_params);
+            found_params = true;
+         }
+      }
+      CHECK(found_params);
 
       /* Adding identical draw ID reuses draw_id_ptr and keeps loader_program
        * stable across consecutive draws. */
@@ -2501,37 +2690,6 @@ cached_root_snapshot_elision_correctness(struct fixture *f)
    reset(f);
 }
 
-static const uint8_t test_bind_tail[] = {
-   0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
-   0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
-   0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
-};
-
-static void
-seed_g15_bind_tail(struct hk_graphics_state *gfx)
-{
-   struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
-   prepared->valid = true;
-   prepared->fs_record_in_tail_valid = true;
-   prepared->tail.length = sizeof(test_bind_tail);
-   memcpy(prepared->tail.bytes, test_bind_tail, sizeof(test_bind_tail));
-   gfx->direct_draw_fast.draw_state_offset = 0x104;
-}
-
-static const uint8_t *
-check_g15_vdm_prefix(const uint8_t *start, uint32_t draw_state_offset)
-{
-   uint32_t header;
-   memcpy(&header, start, sizeof(header));
-   CHECK(header == AGX_VDM_STATE_UPDATE_HEADER);
-   const uint8_t *tail = start + AGX_VDM_STATE_UPDATE_LENGTH;
-   CHECK(memcmp(tail, test_bind_tail, sizeof(test_bind_tail)) == 0);
-   uint32_t selector;
-   memcpy(&selector, tail + sizeof(test_bind_tail), sizeof(selector));
-   CHECK(selector == draw_state_offset);
-   return tail + sizeof(test_bind_tail) + sizeof(selector);
-}
-
 static void
 check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
                            struct hk_linked_shader *linked_vs)
@@ -2571,24 +2729,23 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
       gfx->index.size, true);
 
    /* Must not arm before the stream holds the active restart index. */
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
 
    cs->restart_index_set = true;
    cs->restart_index = 0x1234;
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
 
    cs->restart_index = UINT16_MAX;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
    vk_dynamic_graphics_state_clear_dirty(dyn);
 
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
-   CHECK(fast->valid && fast->indexed && !fast->emit_restart_record &&
-         !fast->needs_bind_tail_on_vdm_update);
-   CHECK(fast->push_bypass_ready);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
+   CHECK(fast->valid && fast->indexed && !fast->emit_restart_record);
+   CHECK(fast->vs_template_pending);
    const uint32_t push[5] = {1, 2, 3, 4, 5};
    hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f->layout),
                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), push);
@@ -2596,6 +2753,7 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    const unsigned calls = cs->stats.calls;
    hk_CmdDrawIndexed(cb, 6, 1, 2, -3, 0);
    CHECK(cs->stats.calls == calls + 1 && fast->valid);
+   CHECK(!fast->vs_template_pending && fast->push_bypass_ready);
    CHECK(gfx->descriptors.root_change.bypass_launched);
    uint32_t header;
    memcpy(&header, start, sizeof(header));
@@ -2919,10 +3077,6 @@ direct_draw_fast_path_correctness(struct fixture *f)
       fast->sync_epoch = cmd->sync.epoch;
       fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
       fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
-      fast->needs_bind_tail_on_vdm_update =
-         fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
-      if (fast->needs_bind_tail_on_vdm_update)
-         seed_g15_bind_tail(&cmd->state.gfx);
       fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
       fast->draw_header_word =
          (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -2932,8 +3086,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
       CHECK(fast->push_bypass_ready);
       fast->valid = true;
 
-      /* Push-dirty direct draw: emits 28B VDM state update (+ cached bind
-       * tail + 4B draw-state selector on G15) + direct draw. */
+      /* Push-dirty direct draw: emits 28B VDM state update + direct draw. */
       hk_CmdDraw(cb, 6, 1, 0, 0);
       CHECK(cs.stats.calls == 1 && cs.stats.cmds == 1);
       CHECK(desc->root_change.bypass_launched);
@@ -2944,9 +3097,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
                    20) == 0);
       const size_t after_push_draw = (uint8_t *)cs.current - vdm_buf;
       if (fast->is_native_agx3) {
-         const uint8_t *draw = fast->needs_bind_tail_on_vdm_update
-            ? check_g15_vdm_prefix(vdm_buf, fast->draw_state_offset)
-            : vdm_buf + AGX_VDM_STATE_UPDATE_LENGTH;
+         const uint8_t *draw = vdm_buf + AGX_VDM_STATE_UPDATE_LENGTH;
          uint32_t w[4];
          CHECK(vdm_buf + after_push_draw == draw + sizeof(w));
          memcpy(w, draw, sizeof(w));
@@ -2956,8 +3107,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          CHECK(after_push_draw > AGX_VDM_STATE_UPDATE_LENGTH);
       }
 
-      /* Clean repeat draw (no push change): skips VDM state update, bind tail
-       * & Ioto on both HAL200 and G15! */
+      /* Clean repeat draw (no push change): skips VDM state update & Ioto. */
       const uint32_t ioto_before_clean = cmd->ioto.programs;
       const uint32_t main_before_clean = cmd->uploader.main.offset;
       hk_CmdDraw(cb, 12, 2, 3, 0);
@@ -3358,10 +3508,6 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->sync_epoch = cmd->sync.epoch;
          fast->bind_tail_compact = dcs.g17p_bind_tail.state_compact;
          fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
-         fast->needs_bind_tail_on_vdm_update =
-            fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
-         if (fast->needs_bind_tail_on_vdm_update)
-            seed_g15_bind_tail(&cmd->state.gfx);
          fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
          fast->draw_header_word =
             (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -3408,9 +3554,8 @@ direct_draw_fast_path_correctness(struct fixture *f)
             hk_CmdDraw(cb, 6, 1, 0, 0);
             CHECK(dcs.stats.calls == calls_before + 1);
             CHECK(fast->valid);
-            if (fast->needs_bind_tail_on_vdm_update) {
-               const uint8_t *record =
-                  check_g15_vdm_prefix(start, fast->draw_state_offset);
+            if (fast->is_native_agx3) {
+               const uint8_t *record = start + AGX_VDM_STATE_UPDATE_LENGTH;
                uint32_t words[4];
                CHECK((const uint8_t *)dcs.current == record + sizeof(words));
                memcpy(words, record, sizeof(words));
@@ -3630,10 +3775,6 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->sync_epoch = cmd->sync.epoch;
          fast->bind_tail_compact = ccs.g17p_bind_tail.state_compact;
          fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
-         fast->needs_bind_tail_on_vdm_update =
-            fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
-         if (fast->needs_bind_tail_on_vdm_update)
-            seed_g15_bind_tail(&cmd->state.gfx);
          fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
          fast->draw_header_word =
             (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -4152,6 +4293,9 @@ g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
    dyn->ds.stencil.front.reference = 0x12;
    dyn->ds.stencil.back.reference = 0x34;
    dyn->cb.attachment_count = 1;
+   dyn->cb.color_write_enables = 0x1;
+   dyn->cb.attachments[0].blend_enable = true;
+   dyn->cb.attachments[0].write_mask = 0xf;
    dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR;
    const float blend_a[4] = {0.2f, 0.4f, 0.6f, 0.8f};
    const float blend_b[4] = {0.9f, 0.1f, 0.3f, 0.5f};

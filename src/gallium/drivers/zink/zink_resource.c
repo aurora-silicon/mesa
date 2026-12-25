@@ -2483,9 +2483,11 @@ resource_create(struct pipe_screen *pscreen,
       templ2.bind |= PIPE_BIND_SHADER_IMAGE;
 
 #ifdef HAVE_LIBDRM
-   if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
-      struct winsys_handle handle;
+   /* whandle points at this for the rest of the function */
+   struct winsys_handle scanout_handle;
+   int scanout_fd = -1;
 
+   if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
       assert(screen->info.have_EXT_image_drm_format_modifier);
 
       /* Only LINEAR is considered the appropriate modifier for scaning out
@@ -2504,17 +2506,25 @@ resource_create(struct pipe_screen *pscreen,
          goto fail;
 
       res->ro_scanout =
-         renderonly_scanout_for_resource(&templ2, screen->ro, &handle);
+         renderonly_scanout_for_resource(&templ2, screen->ro, &scanout_handle);
 
       if (!res->ro_scanout)
          goto fail;
-      assert(handle.type == WINSYS_HANDLE_TYPE_FD);
-      assert(handle.modifier == DRM_FORMAT_MOD_LINEAR);
-      whandle = &handle;
+      assert(scanout_handle.type == WINSYS_HANDLE_TYPE_FD);
+      assert(scanout_handle.modifier == DRM_FORMAT_MOD_LINEAR);
+      scanout_fd = scanout_handle.handle;
+      whandle = &scanout_handle;
    }
 #endif
 
    res->obj = resource_object_create(screen, &templ2, whandle, &linear, res->modifiers, res->modifiers_count, loader_private, user_mem);
+#ifdef HAVE_LIBDRM
+   /* The import has its own duplicate. Left open, this one would keep the
+    * scanout buffer allocated after the resource is destroyed.
+    */
+   if (scanout_fd >= 0)
+      close(scanout_fd);
+#endif
    if (!res->obj)
       goto fail;
 
@@ -3929,7 +3939,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -3967,7 +3977,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -4051,8 +4061,10 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height &&
-                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth)
+                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth) {
+               b[i] = *box;
                goto out;
+            }
 
             break;
          }

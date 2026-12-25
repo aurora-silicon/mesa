@@ -9,10 +9,12 @@
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_agx3b_storage_decomp.h"
+#include "hk_buffer.h"
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 
@@ -25,6 +27,7 @@
 #include "util/cache_ops.h"
 #include "util/log.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 
 #ifdef _WIN32
 #include <stdlib.h>
@@ -229,19 +232,29 @@ hk_device_memory_finish_write_watch(struct hk_device *dev,
  * (tens of MiB per call) are covered. Smaller allocations always pass:
  * below the reserve every vkAllocateMemory would fail, including ones the
  * compositor needs. heapBudget leaves out the same reserve.
+ *
+ * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
+ * anonymous pages that kswapd has not yet reclaimed under default
+ * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
+ * with conservative SwapFree credit (capped for ~2:1 zram compression and
+ * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * rejected prematurely while swap remains unused.
  */
-#define HK_MEMORY_RESERVE_MIN   (1ull << 30)
-#define HK_MEMORY_CHECK_MIN     (1ull << 20)
+#define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
+
+static simple_mtx_t hk_meminfo_cache_lock = SIMPLE_MTX_INITIALIZER;
+static int64_t hk_meminfo_cache_ns;
+static uint64_t hk_meminfo_cache_available;
+static bool hk_meminfo_cache_valid;
 
 uint64_t
 hk_memory_reserve(void)
 {
    uint64_t total;
-   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
-   if (os_get_total_physical_memory(&total))
-      reserve = MAX2(reserve, total / 50);
+   if (!os_get_total_physical_memory(&total))
+      total = 0;
 
-   return reserve;
+   return hk_memory_reserve_for_total(total);
 }
 
 static bool
@@ -252,12 +265,56 @@ hk_system_memory_fits(uint64_t size)
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
 
-   /* If the kernel does not tell us, only the heap limit applies. */
-   if (!os_get_available_system_memory(&available))
-      return true;
+   uint64_t total_ram;
+   if (!os_get_total_physical_memory(&total_ram))
+      total_ram = 0;
 
-   const uint64_t reserve = hk_memory_reserve();
-   return available >= reserve && size <= available - reserve;
+   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (hk_meminfo_cache_valid && now >= hk_meminfo_cache_ns &&
+       now - hk_meminfo_cache_ns < HK_MEMINFO_CACHE_TTL_NS &&
+       hk_meminfo_cache_available >= reserve &&
+       size <= hk_meminfo_cache_available - reserve &&
+       size <= hk_meminfo_cache_available / 2) {
+      hk_meminfo_cache_available -= size;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+
+   /* If the kernel does not tell us, only the heap limit applies. */
+   if (!os_get_available_system_memory(&available)) {
+      simple_mtx_lock(&hk_meminfo_cache_lock);
+      hk_meminfo_cache_valid = false;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+
+   const bool ram_fits =
+      hk_system_memory_budget_allows(size, available, 0, total_ram);
+   bool fits = ram_fits;
+   if (!ram_fits) {
+      uint64_t swap_free;
+      if (hk_get_free_swap_memory(&swap_free) && swap_free > 0)
+         fits = hk_system_memory_budget_allows(size, available, swap_free,
+                                               total_ram);
+   }
+
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (ram_fits) {
+      hk_meminfo_cache_available = available - size;
+      hk_meminfo_cache_ns = now;
+      hk_meminfo_cache_valid = true;
+   } else {
+      /* Never cache swap-backed or refused admissions: re-check live
+       * MemAvailable and SwapFree on the next allocation so drops below the
+       * physical RAM floor and BO-cache eviction retries stay accurate. */
+      hk_meminfo_cache_valid = false;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+   return fits;
 }
 
 static bool
@@ -432,6 +489,63 @@ hk_remove_ext_bo(struct hk_device *dev, struct agx_bo *bo)
 }
 #endif /* HAVE_VDRM */
 
+struct hk_alias_range_key {
+   uint64_t start, end;
+};
+
+static int
+hk_alias_range_compare(const struct rb_node *node, const void *data)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, node, node);
+   const struct hk_alias_range_key *key = data;
+   return key->end <= range->start ? -1 : key->start >= range->end;
+}
+
+static int
+hk_alias_range_order(const struct rb_node *a, const struct rb_node *b)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, b, node);
+   const struct hk_alias_range_key key = {range->start, range->end};
+   return hk_alias_range_compare(a, &key);
+}
+
+/* Two ranges are disjoint, or equal if two imports gave the same BO. */
+void
+hk_alias_range_add(struct hk_device *dev, struct hk_alias_range *range,
+                   uint64_t start, uint64_t size)
+{
+   assert(size && !range->end);
+   range->start = start;
+   range->end = start + size;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_insert(&dev->alias_ranges.tree, &range->node, hk_alias_range_order);
+   p_atomic_inc(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+}
+
+void
+hk_alias_range_remove(struct hk_device *dev, struct hk_alias_range *range)
+{
+   if (!range->end)
+      return;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_remove(&dev->alias_ranges.tree, &range->node);
+   p_atomic_dec(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+   range->end = 0;
+}
+
+bool
+hk_alias_ranges_overlap_locked(struct hk_device *dev, uint64_t start,
+                               uint64_t end)
+{
+   const struct hk_alias_range_key key = {start, end};
+   return rb_tree_search(&dev->alias_ranges.tree, &key,
+                         hk_alias_range_compare) != NULL;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetMemoryFdPropertiesKHR(VkDevice device,
                             VkExternalMemoryHandleTypeFlagBits handleType,
@@ -455,7 +569,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
-      if (pdev->dev.aurora_v2 &&
+      if (agx_has_gpu_cached_binds(&pdev->dev) &&
           !(pdev->mem_types[t].propertyFlags &
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          continue;
@@ -851,19 +965,15 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (pAllocateInfo->allocationSize > UINT64_MAX - (alignment - 1))
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   /* No size beyond the heap can be satisfied. Refuse it before creating a
-    * BO: a request whose page rounding below wraps to 0 would otherwise
-    * reach agx_bo_create() as a 0-byte BO and fail in the kernel. */
-   if (!(fd_info && fd_info->handleType) &&
-#ifdef _WIN32
-       win32_info == NULL &&
-#endif
-       pAllocateInfo->allocationSize > heap->allocation_limit) {
+   /* VUID-vkAllocateMemory-pAllocateInfo-01713 applies to each request.
+    * Cumulative allocations are checked separately against UMA capacity.
+    */
+   if (pAllocateInfo->allocationSize > heap->size) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "allocationSize %" PRIu64 " exceeds heap %u allocation limit "
+                       "allocationSize %" PRIu64 " exceeds heap %u size "
                        "(%" PRIu64 " bytes)",
-                       (uint64_t)pAllocateInfo->allocationSize,
-                       type->heapIndex, (uint64_t)heap->allocation_limit);
+                       (uint64_t)pAllocateInfo->allocationSize, type->heapIndex,
+                       (uint64_t)heap->size);
    }
 
    /* The spec requires allocationSize > 0 when nothing is imported
@@ -874,6 +984,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * VK_ERROR_OUT_OF_DEVICE_MEMORY. */
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
+   if (aligned_size != (size_t)aligned_size) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "aligned allocationSize %" PRIu64 " exceeds %u-bit "
+                       "address space",
+                       aligned_size, (unsigned)(sizeof(size_t) * 8));
+   }
    uint64_t used = p_atomic_read(heap->used);
    uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
    if (used > limit || aligned_size > limit - used)
@@ -884,6 +1000,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   mem->cover_notes = dev->cover_notes;
    mem->map = NULL;
 #ifdef _WIN32
    if (win32_info != NULL) {
@@ -989,7 +1106,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
                                    &host_maps_before_pin);
       /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
-       * opened over host memory, and this costs only virtual address space. */
+       * opened over host memory, and this costs only virtual address space.
+       * agx_va_alloc() promotes >= 2 MiB allocations to 2 MiB with fallback. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
                                        pAllocateInfo->allocationSize,
                                        64 * 1024, access);
@@ -1047,10 +1165,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             flags |= AGX_BO_NO_CPU_MAP;
 #endif
       }
-      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
-       * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
-       * and WSI scanout allocations always stay uncached. */
-      if (dev->dev.aurora_v2 && !handle_types && !wsi_alloc &&
+      const bool capture_replay =
+         mem->vk.alloc_flags &
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+
+      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations are never
+       * CPU-mapped and use GPU L2 + SLC write-back caching where the kernel
+       * can map them so. External and WSI scanout allocations always stay
+       * uncached, and so does capture/replay memory, which only capture
+       * tools ask for. */
+      if (agx_has_gpu_cached_binds(&dev->dev) && !handle_types && !wsi_alloc &&
+          !capture_replay &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;
@@ -1063,21 +1188,19 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * BOs without double-counting or self-import subtraction races. */
       flags |= AGX_BO_UNCOUNTED;
 
-      /* Capture/replay memory is never cached (agx_bo_create_at()). */
-      const bool capture_replay =
-         mem->vk.alloc_flags &
-         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
-
       /* A BO from the cache allocates nothing new. Fetch from the cache once
        * and run hk_system_memory_fits() only on a real miss (including after
        * discarding purged entries), avoiding both a duplicate cache-lock walk
-       * and per-allocation /proc/meminfo reads. Capture/replay memory always
-       * allocates. */
+       * and per-allocation /proc/meminfo reads. Capture/replay memory never
+       * comes from the cache (agx_bo_create_at()) and always allocates. */
       const bool kernel_reclaims = !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
-       * only virtual address space. */
+       * only virtual address space. Align large allocations to 2 MiB so UAT
+       * can emit ARM64 PTE_CONT descriptors. */
+      const uint32_t va_align =
+         aligned_size >= AGX_VA_HUGE_ALIGN ? AGX_VA_HUGE_ALIGN : 64 * 1024;
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
@@ -1108,29 +1231,46 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          } else
 #endif
          {
+            errno = 0;
             mem->bo = agx_bo_create_checked(
-               &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+               &dev->dev, aligned_size, va_align, flags, "App memory",
                kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+                errno == ENOSPC) {
+               mem->bo = agx_bo_create_checked(
+                  &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            }
          }
       }
 
       if (capture_replay && !mem_rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
-          * to it take it plus their offset, so they replay with it. */
+          * to it take it plus their offset, so they replay with it. Keep
+          * 64 KiB alignment for fixed replay addresses (which only promise
+          * 64 KiB) and for replay_heap (only 16 GiB, where 2 MiB guard
+          * padding would fragment/exhaust it). */
          const uint64_t fixed_addr =
             capture_info ? capture_info->opaqueCaptureAddress : 0;
          enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
          if (dev->dev.replay_heap_initialized)
             va_flags |= AGX_VA_CAPTURE_REPLAY;
+         const uint32_t cr_va_align =
+            (fixed_addr || (va_flags & AGX_VA_CAPTURE_REPLAY))
+               ? 64 * 1024
+               : va_align;
          /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
           * cached BOs and tries once more; with bit 49 this is the only
           * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt)
                agx_bo_cache_evict_all(&dev->dev);
-            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
-                                             va_flags, fixed_addr);
+            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
+                                             cr_va_align, va_flags, fixed_addr);
+            if (!va && !fixed_addr && cr_va_align > 64 * 1024)
+               va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024, va_flags,
+                                 0);
             if (!va) {
                /* A replay address that is already taken is the application's
                 * error to handle, not an out-of-memory condition. */
@@ -1232,11 +1372,23 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 #endif
 
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+      hk_alias_range_add(dev, &mem->alias_range, hk_device_memory_addr(mem),
+                         mem->bo->size);
+
    if (mem->alias_import)
       p_atomic_inc(&dev->va_alias_resources);
 
    if (priority_info)
       hk_set_memory_priority(dev, mem, priority_info->priority);
+
+   rb_tree_init(&mem->image_va_binds);
+   rb_tree_init(&mem->buffer_va_binds);
+   hk_device_memory_init_linear_alias(mem);
+   if (dedicated_info)
+      mem->dedicated_buffer = dedicated_info->buffer;
+
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
    if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
@@ -1260,13 +1412,6 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 #endif
-
-   list_inithead(&mem->image_va_binds);
-   list_inithead(&mem->buffer_va_binds);
-   if (dedicated_info)
-      mem->dedicated_buffer = dedicated_info->buffer;
-
-   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -1343,7 +1488,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (!mem)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_memory_submissions(dev, _mem);
 
    const VkMemoryType *type = &pdev->mem_types[mem->vk.memory_type_index];
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
@@ -1351,6 +1496,15 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
+   hk_alias_range_remove(dev, &mem->alias_range);
+
+   if (mem->cover_size) {
+      simple_mtx_lock(&dev->image_va_binds_lock);
+      rb_tree_remove(&dev->cover_inputs, &mem->cover_node);
+      simple_mtx_unlock(&dev->image_va_binds_lock);
+   }
+   if (dev->host_qcopy_enabled && p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+      hk_device_memory_unwatch_qcopy_dst(dev, mem);
 
 #ifdef _WIN32
    hk_device_memory_finish_write_watch(dev, mem);
@@ -1401,9 +1555,16 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       hk_sparse_alias_memory_free(dev, mem);
    hk_g17p_storage_dev_forget_memory(dev, mem);
    hk_sync_note_memory_free(dev, mem);
+   hk_device_memory_note_free_linear_alias(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   while (mem->cover_shadows) {
+      struct hk_cover_shadow *shadow = mem->cover_shadows;
+      mem->cover_shadows = shadow->next;
+      hk_cover_shadow_unref(shadow);
+   }
+   util_dynarray_fini(&mem->cover_writes);
    simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
@@ -1565,6 +1726,7 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    assert(!fixed_addr || mem->map == fixed_addr);
    mem->map_offset = offset;
    mem->map_range = size;
+   p_atomic_set(&mem->cover_mapped, true);
    *ppData = mem->map + offset;
 
    return VK_SUCCESS;
@@ -1610,6 +1772,7 @@ hk_UnmapMemory2KHR(VkDevice device,
          mem->map_range = 0;
       }
       simple_mtx_unlock(&win_dev->ww_memories.lock);
+      p_atomic_set(&mem->cover_mapped, false);
       return VK_SUCCESS;
    }
 
@@ -1633,6 +1796,7 @@ hk_UnmapMemory2KHR(VkDevice device,
    mem->map_range = 0;
 #endif
 
+   p_atomic_set(&mem->cover_mapped, false);
    if (mem->map_owned) {
       if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
          VK_FROM_HANDLE(hk_device, dev, device);
@@ -1740,6 +1904,47 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
    }
    if (had_wc)
       util_post_flush_fence();
+#else
+   if (!util_has_cache_ops() || !memoryRangeCount || !pMemoryRanges)
+      return VK_SUCCESS;
+
+   bool flushed = false;
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      const VkMappedMemoryRange *range = &pMemoryRanges[i];
+      VK_FROM_HANDLE(hk_device_memory, mem, range->memory);
+      if (!mem || !mem->bo || !mem->map)
+         continue;
+
+      /* Evict CPU-cached (AGX_BO_WRITEBACK or writable userptr) lines from
+       * CPU L2 (dc civac) so subsequent GPU reads do not stall snooping CPU L2.
+       * Never issue dc civac on read-only host mappings (requires write perm). */
+      const bool cpu_cached =
+         (mem->bo->flags & AGX_BO_WRITEBACK) ||
+         ((mem->bo->flags & AGX_BO_HOST_PTR) &&
+          !(mem->bo->flags & AGX_BO_READONLY));
+      if (!cpu_cached)
+         continue;
+
+      const uint64_t map_limit =
+         MIN2((uint64_t)mem->vk.size,
+              (uint64_t)(mem->map_owned ? mem->map_size
+                                        : agx_bo_map_size(mem->bo)));
+      if (range->offset >= map_limit)
+         continue;
+
+      const uint64_t avail = map_limit - range->offset;
+      const uint64_t size =
+         range->size == VK_WHOLE_SIZE ? avail : MIN2(range->size, avail);
+      if (!size || size > SIZE_MAX)
+         continue;
+
+      util_flush_inval_range_no_fence((uint8_t *)mem->map + range->offset,
+                                      (size_t)size);
+      flushed = true;
+   }
+
+   if (flushed)
+      util_post_flush_fence();
 #endif
    return VK_SUCCESS;
 }
@@ -1835,6 +2040,220 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    return hk_device_memory_addr(memory);
 }
 
+/* A write recorded before an input alias is created, or through an alias
+ * destroyed before submission, still matters. Keep the union on the backing
+ * allocation. Half-open intervals may touch without aliasing. */
+struct hk_cover_write {
+   uint64_t lo, hi;
+   enum hk_cover_write_cause cause;
+   struct hk_cover_copy_note copy;
+};
+
+/* First interval ending at or after lo. */
+static unsigned
+hk_cover_lower_bound(const struct hk_cover_write *ranges, unsigned count,
+                     uint64_t lo)
+{
+   unsigned first = 0;
+   while (first < count) {
+      unsigned mid = first + (count - first) / 2;
+      if (ranges[mid].hi < lo)
+         first = mid + 1;
+      else
+         count = mid;
+   }
+   return first;
+}
+
+/* Notes need the first cause for each byte. Keep existing intervals and
+ * insert only uncovered gaps, even when one write bridges several causes.
+ * The normal path below still coalesces the entire union. */
+static void
+hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
+                   enum hk_cover_write_cause cause, struct hk_cover_copy_note copy)
+{
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, lo + 1);
+   while (lo < hi) {
+      if (i < count && ranges[i].lo <= lo) {
+         lo = ranges[i++].hi;
+         continue;
+      }
+      const uint64_t end = i < count ? MIN2(hi, ranges[i].lo) : hi;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, count + 1)) {
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
+      ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
+      count++;
+      lo = end;
+   }
+}
+
+static const char *
+hk_cover_write_miss(const struct hk_device_memory *mem,
+                    enum hk_cover_write_cause cause)
+{
+   if (cause == HK_COVER_WRITE_USAGE)
+      return "usage";
+   if (cause == HK_COVER_WRITE_IMAGE)
+      return "image_alias";
+   if (likely(!mem->cover_notes))
+      return "gpu_written";
+
+   switch (cause) {
+   case HK_COVER_WRITE_BIND: return "gpu_written(bind)";
+   case HK_COVER_WRITE_SPARSE: return "gpu_written(sparse)";
+   case HK_COVER_WRITE_COPY: return "gpu_written(copy)";
+   case HK_COVER_WRITE_FILL: return "gpu_written(fill)";
+   case HK_COVER_WRITE_UPDATE: return "gpu_written(update)";
+   case HK_COVER_WRITE_MARKER: return "gpu_written(marker)";
+   case HK_COVER_WRITE_QUERY: return "gpu_written(query)";
+   case HK_COVER_WRITE_STORAGE: return "gpu_written(storage)";
+   case HK_COVER_WRITE_XFB: return "gpu_written(xfb)";
+   case HK_COVER_WRITE_BDA: return "gpu_written(bda)";
+   case HK_COVER_WRITE_OOM: return "gpu_written(oom)";
+   default: return "gpu_written";
+   }
+}
+
+/* Once the device has physical writes, hk_cover_input_miss() rejects all memory
+ * that an application can have an address of (cover_bda), and neither is ever
+ * cleared. Notes for such memory then change no proof, only what the frame
+ * anatomy says. Many threads write descriptors, so spare them the locks. */
+static inline bool
+hk_cover_addressable_rejected(const struct hk_device *dev)
+{
+   return p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes;
+}
+
+void
+hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
+                    uint64_t size, enum hk_cover_write_cause cause)
+{
+   hk_cover_note_range_ex(mem, offset, size, cause, (struct hk_cover_copy_note){0});
+}
+
+void
+hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
+                       uint64_t size, enum hk_cover_write_cause cause,
+                       struct hk_cover_copy_note copy)
+{
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return;
+   if (p_atomic_read(&mem->cover_bda) && !mem->cover_notes) {
+      const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
+      if (dev && hk_cover_addressable_rejected(dev))
+         return;
+   }
+   if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
+      hk_cover_note_write(mem, cause);
+      return;
+   }
+
+   simple_mtx_lock(&mem->shader_reach.lock);
+   /* The proof belongs to one upload, even if a later draw binds only a
+    * subrange. A conflicting write may race publication of a pending copy. */
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+      if (s->offset < offset + size && offset < s->offset + s->size)
+         s->invalid = true;
+   }
+   if (unlikely(mem->cover_notes)) {
+      hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return;
+   }
+   struct util_dynarray *writes = &mem->cover_writes;
+   struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned first = hk_cover_lower_bound(ranges, count, offset);
+   unsigned end = first;
+   uint64_t hi = offset + size;
+   while (end < count && ranges[end].lo <= hi) {
+      offset = MIN2(offset, ranges[end].lo);
+      hi = MAX2(hi, ranges[end].hi);
+      if (ranges[end].cause == HK_COVER_WRITE_USAGE)
+         cause = HK_COVER_WRITE_USAGE;
+      end++;
+   }
+   if (end != first + 1) {
+      unsigned n = count - (end - first) + 1;
+      if (!util_dynarray_resize(writes, struct hk_cover_write, n)) {
+         hk_cover_note_write(mem, HK_COVER_WRITE_OOM);
+         simple_mtx_unlock(&mem->shader_reach.lock);
+         return;
+      }
+      ranges = writes->data;
+      memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
+   }
+   ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
+   simple_mtx_unlock(&mem->shader_reach.lock);
+}
+
+struct hk_cover_copy_note
+hk_cover_copy_detail(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   struct hk_cover_copy_note note = {0};
+   if (!mem || !mem->cover_notes)
+      return note;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      note = ranges[i].copy;
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return note;
+}
+
+const char *
+hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size)
+{
+   const uint8_t cause = p_atomic_read(&mem->cover_gpu_written);
+   if (cause)
+      return hk_cover_write_miss(mem, cause);
+   const char *miss = NULL;
+   simple_mtx_lock(&mem->shader_reach.lock);
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   unsigned count = util_dynarray_num_elements(writes, struct hk_cover_write);
+   unsigned i = hk_cover_lower_bound(ranges, count, offset + 1);
+   if (i < count && ranges[i].lo < offset + size)
+      miss = hk_cover_write_miss(mem, ranges[i].cause);
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   return miss;
+}
+
+/* Resolve descriptor addresses while the allocation is pinned by the tree
+ * lock. Unresolved or alternate addresses require the physical-write veto. */
+void
+hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
+{
+   if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   if (hk_cover_addressable_rejected(dev))
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct rb_node *node =
+      rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
+   if (node) {
+      struct hk_device_memory *mem =
+         rb_node_data(struct hk_device_memory, node, cover_node);
+      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size,
+                          HK_COVER_WRITE_BDA);
+   } else {
+      p_atomic_set(&dev->cover_physical_writes, true);
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
 /* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
  * a shader can write them from now on (struct hk_memory_shader_reach).
  * other_address: the binding has a GPU address of its own. */
@@ -1900,4 +2319,528 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
    }
    simple_mtx_unlock(&r->lock);
    return recorded;
+}
+
+void
+hk_device_memory_init_linear_alias(struct hk_device_memory *mem)
+{
+   list_inithead(&mem->linear_alias_buffers);
+   list_inithead(&mem->linear_alias_images);
+}
+
+static bool
+hk_device_memory_is_external_for_linear_alias(const struct hk_device_memory *mem)
+{
+   if (!mem)
+      return true;
+   if (mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_fd || mem->alias_import ||
+       mem->host_alias_tracked)
+      return true;
+   if (mem->bo &&
+       (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)))
+      return true;
+   return false;
+}
+
+void
+hk_device_memory_note_buffer_bind(struct hk_device *dev,
+                                  struct hk_device_memory *mem,
+                                  struct hk_buffer *buffer)
+{
+   if (!dev || !mem || !buffer)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (buffer->linear_alias_mem != mem) {
+      if (buffer->linear_alias_mem) {
+         struct hk_device_memory *old = buffer->linear_alias_mem;
+         list_del(&buffer->linear_alias_link);
+         buffer->linear_alias_mem = NULL;
+         if (p_atomic_dec_return(&old->bound_buffers) == 0 &&
+             old->linear_image_buffer_aliased) {
+            old->linear_image_buffer_aliased = false;
+            p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+         }
+      }
+      buffer->linear_alias_mem = mem;
+      if (!mem->linear_alias_buffers.next)
+         list_inithead(&mem->linear_alias_buffers);
+      list_addtail(&buffer->linear_alias_link, &mem->linear_alias_buffers);
+      p_atomic_inc(&mem->bound_buffers);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_buffer_destroy(struct hk_device *dev,
+                                     struct hk_buffer *buffer)
+{
+   if (!dev || !buffer || !p_atomic_read(&buffer->linear_alias_mem))
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   struct hk_device_memory *mem = buffer->linear_alias_mem;
+   if (mem) {
+      list_del(&buffer->linear_alias_link);
+      buffer->linear_alias_mem = NULL;
+      if (p_atomic_dec_return(&mem->bound_buffers) == 0 &&
+          mem->linear_image_buffer_aliased) {
+         mem->linear_image_buffer_aliased = false;
+         p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+void
+hk_device_memory_note_sparse_buffer_bind(struct hk_device *dev,
+                                         struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (!mem->sparse_buffer_bound) {
+      mem->sparse_buffer_bound = true;
+      p_atomic_inc(&mem->bound_buffers);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_linear_image_create(struct hk_device *dev,
+                                          struct hk_image *image,
+                                          bool conservative_untracked)
+{
+   if (!dev || !image)
+      return;
+   image->is_linear_shader_image = true;
+   p_atomic_set(&dev->had_linear_shader_image, 1);
+   if (!conservative_untracked)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (!image->linear_alias_untracked) {
+      image->linear_alias_untracked = true;
+      if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+         should_patch = true;
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+static void
+hk_linear_image_detach_slot_locked(struct hk_device *dev,
+                                   struct hk_image *image, uint8_t slot)
+{
+   struct hk_device_memory *mem = image->linear_alias_mems[slot];
+   if (!mem)
+      return;
+   list_del(&image->linear_alias_nodes[slot].link);
+   image->linear_alias_mems[slot] = NULL;
+   if (p_atomic_dec_return(&mem->bound_linear_shader_images) == 0 &&
+       mem->linear_image_buffer_aliased) {
+      mem->linear_image_buffer_aliased = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+}
+
+void
+hk_device_memory_note_linear_image_bind(struct hk_device *dev,
+                                        struct hk_device_memory *mem,
+                                        struct hk_image *image, uint8_t slot)
+{
+   if (!dev || !image || !image->is_linear_shader_image ||
+       slot >= ARRAY_SIZE(image->linear_alias_mems))
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (image->linear_alias_untracked) {
+      simple_mtx_unlock(&dev->linear_alias_lock);
+      return;
+   }
+
+   if (hk_device_memory_is_external_for_linear_alias(mem)) {
+      /* External, imported, exportable, host-ptr, or untracked memory could be
+       * aliased by a buffer in another import/process: promote conservatively. */
+      for (uint8_t s = 0; s < ARRAY_SIZE(image->linear_alias_mems); ++s)
+         hk_linear_image_detach_slot_locked(dev, image, s);
+      image->linear_alias_untracked = true;
+      if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+         should_patch = true;
+   } else if (image->linear_alias_mems[slot] != mem) {
+      hk_linear_image_detach_slot_locked(dev, image, slot);
+      image->linear_alias_mems[slot] = mem;
+      image->linear_alias_nodes[slot].image = image;
+      image->linear_alias_nodes[slot].slot = slot;
+      if (!mem->linear_alias_images.next)
+         list_inithead(&mem->linear_alias_images);
+      list_addtail(&image->linear_alias_nodes[slot].link,
+                   &mem->linear_alias_images);
+      p_atomic_inc(&mem->bound_linear_shader_images);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_buffers) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_linear_image_destroy(struct hk_device *dev,
+                                           struct hk_image *image)
+{
+   if (!dev || !image || !image->is_linear_shader_image)
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (image->linear_alias_untracked) {
+      image->linear_alias_untracked = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+   for (uint8_t s = 0; s < ARRAY_SIZE(image->linear_alias_mems); ++s)
+      hk_linear_image_detach_slot_locked(dev, image, s);
+   image->is_linear_shader_image = false;
+   simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+void
+hk_device_memory_note_free_linear_alias(struct hk_device *dev,
+                                        struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return;
+   if (p_atomic_read(&mem->bound_buffers) == 0 &&
+       p_atomic_read(&mem->bound_linear_shader_images) == 0 &&
+       !mem->linear_image_buffer_aliased)
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (mem->linear_alias_buffers.next) {
+      list_for_each_entry_safe(struct hk_buffer, buf,
+                               &mem->linear_alias_buffers, linear_alias_link) {
+         list_del(&buf->linear_alias_link);
+         buf->linear_alias_mem = NULL;
+      }
+   }
+   if (mem->linear_alias_images.next) {
+      list_for_each_entry_safe(struct hk_linear_alias_image_node, node,
+                               &mem->linear_alias_images, link) {
+         list_del(&node->link);
+         node->image->linear_alias_mems[node->slot] = NULL;
+      }
+   }
+   p_atomic_set(&mem->bound_buffers, 0);
+   p_atomic_set(&mem->bound_linear_shader_images, 0);
+   mem->sparse_buffer_bound = false;
+   if (mem->linear_image_buffer_aliased) {
+      mem->linear_image_buffer_aliased = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+static inline uint32_t
+hk_qcopy_raw_addr_bloom_bit(uint64_t chunk)
+{
+   /* 64 KB granule splitmix64 mix -> 16-bit index into 64 Kbit bloom filter. */
+   uint64_t x = chunk * UINT64_C(0x9e3779b97f4a7c15);
+   x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+   x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+   return (uint32_t)((x ^ (x >> 31)) &
+                     (HK_QCOPY_RAW_ADDR_BLOOM_WORDS * 64u - 1u));
+}
+
+static bool
+hk_qcopy_raw_addr_bloom_range_hit(const struct hk_device *dev, uint64_t lo,
+                                  uint64_t hi)
+{
+   if (hi <= lo)
+      return false;
+   const uint64_t first = lo >> 16;
+   const uint64_t last = (hi - 1u) >> 16;
+   /* Cap huge slabs cleanly so a multi-GB allocation never loops endlessly. */
+   if (last - first >= HK_QCOPY_RAW_ADDR_BLOOM_WORDS * 64u)
+      return true;
+   for (uint64_t chunk = first; chunk <= last; ++chunk) {
+      const uint32_t bit = hk_qcopy_raw_addr_bloom_bit(chunk);
+      const uint64_t word = __atomic_load_n(
+         &dev->qcopy_raw_addr_bloom[bit >> 6], __ATOMIC_ACQUIRE);
+      if (word & (UINT64_C(1) << (bit & 63u)))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_qcopy_dst_watch_remove_locked(struct hk_device *dev, uint64_t lo,
+                                 uint64_t hi)
+{
+   uint32_t count = dev->qcopy_dst_watch_count;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (dev->qcopy_dst_watch[i].lo == lo &&
+          dev->qcopy_dst_watch[i].hi == hi) {
+         const uint32_t seq = dev->qcopy_dst_watch_seq;
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 1u,
+                          __ATOMIC_RELEASE);
+         dev->qcopy_dst_watch[i] = dev->qcopy_dst_watch[count - 1u];
+         __atomic_store_n(&dev->qcopy_dst_watch_count, count - 1u,
+                          __ATOMIC_RELEASE);
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 2u,
+                          __ATOMIC_RELEASE);
+         return;
+      }
+   }
+}
+
+void
+hk_device_memory_unwatch_qcopy_dst(struct hk_device *dev,
+                                   struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+      return;
+
+   simple_mtx_lock(&dev->qcopy_dst_bind_lock);
+   if (mem->qcopy_dst_watched) {
+      if (mem->cover_size > 0 && mem->bo) {
+         const uint64_t lo = hk_device_memory_addr(mem);
+         const uint64_t hi = lo + mem->cover_size;
+         hk_qcopy_dst_watch_remove_locked(dev, lo, hi);
+      }
+      __atomic_store_n(&mem->qcopy_dst_watched, false, __ATOMIC_RELEASE);
+   }
+   simple_mtx_unlock(&dev->qcopy_dst_bind_lock);
+}
+
+uint64_t
+hk_device_memory_note_qcopy_dst_use(struct hk_device *dev,
+                                    struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return 0;
+
+   uint64_t gen = __atomic_load_n(&mem->qcopy_dst_bind_gen, __ATOMIC_ACQUIRE);
+   if (likely(gen != 0))
+      return gen;
+
+   simple_mtx_lock(&dev->qcopy_dst_bind_lock);
+   gen = __atomic_load_n(&mem->qcopy_dst_bind_gen, __ATOMIC_RELAXED);
+   if (!gen) {
+      __atomic_store_n(&mem->has_qcopy_dst_binding, true, __ATOMIC_SEQ_CST);
+      gen = __atomic_add_fetch(&dev->qcopy_dst_bind_gen, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&mem->qcopy_dst_bind_gen, gen, __ATOMIC_RELEASE);
+
+      if (!p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+          mem->cover_size > 0 && mem->bo) {
+         const uint64_t lo = hk_device_memory_addr(mem);
+         const uint64_t hi = lo + mem->cover_size;
+         const uint32_t seq = dev->qcopy_dst_watch_seq;
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 1u,
+                          __ATOMIC_RELEASE);
+         if (dev->qcopy_dst_watch_count < HK_QCOPY_DST_WATCH_MAX) {
+            dev->qcopy_dst_watch[dev->qcopy_dst_watch_count].lo = lo;
+            dev->qcopy_dst_watch[dev->qcopy_dst_watch_count].hi = hi;
+            __atomic_store_n(&dev->qcopy_dst_watch_count,
+                             dev->qcopy_dst_watch_count + 1u,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&mem->qcopy_dst_watched, true, __ATOMIC_RELEASE);
+         } else {
+            __atomic_store_n(&dev->qcopy_dst_watch_overflow, true,
+                             __ATOMIC_RELEASE);
+         }
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 2u,
+                          __ATOMIC_RELEASE);
+
+         /* Dekker pair with hk_device_memory_note_qcopy_gpu_bound_addr():
+          * publish the watch entry before checking whether a raw-address API
+          * already touched this VA window prior to qcopy_dst registration. */
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (hk_qcopy_raw_addr_bloom_range_hit(dev, lo, hi)) {
+            if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true))
+               p_atomic_inc(&dev->qcopy_alias_gen);
+            if (mem->qcopy_dst_watched) {
+               hk_qcopy_dst_watch_remove_locked(dev, lo, hi);
+               __atomic_store_n(&mem->qcopy_dst_watched, false,
+                                __ATOMIC_RELEASE);
+            }
+         }
+      }
+
+      /* Dekker pair with hk_device_memory_note_qcopy_bda_queried(): only arm
+       * BDA stream-end memory flushes once a BDA-queried slab is actually
+       * registered as a host_qcopy destination. */
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->qcopy_bda_queried) &&
+          !p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+          !p_atomic_read_relaxed(&dev->has_qcopy_dst_bda))
+         p_atomic_set(&dev->has_qcopy_dst_bda, true);
+   }
+   simple_mtx_unlock(&dev->qcopy_dst_bind_lock);
+   return gen;
+}
+
+void
+hk_device_memory_note_qcopy_gpu_bound(struct hk_device *dev,
+                                      struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !dev->host_qcopy_enabled ||
+       p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted))
+      return;
+
+   if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+         p_atomic_inc(&dev->qcopy_alias_gen);
+         if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) && mem->bo)
+            hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      }
+      if (p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+         hk_device_memory_unwatch_qcopy_dst(dev, mem);
+   }
+}
+
+static bool
+hk_qcopy_dst_watch_may_contain(const struct hk_device *dev, uint64_t addr)
+{
+   if (unlikely(__atomic_load_n(&dev->qcopy_dst_watch_overflow,
+                                __ATOMIC_ACQUIRE)))
+      return true;
+   if (likely(__atomic_load_n(&dev->qcopy_dst_watch_count,
+                              __ATOMIC_ACQUIRE) == 0))
+      return false;
+
+   for (;;) {
+      const uint32_t seq0 =
+         __atomic_load_n(&dev->qcopy_dst_watch_seq, __ATOMIC_ACQUIRE);
+      if (unlikely(seq0 & 1u))
+         continue;
+      if (unlikely(__atomic_load_n(&dev->qcopy_dst_watch_overflow,
+                                   __ATOMIC_ACQUIRE)))
+         return true;
+      const uint32_t count =
+         __atomic_load_n(&dev->qcopy_dst_watch_count, __ATOMIC_ACQUIRE);
+      bool hit = false;
+      for (uint32_t i = 0; i < count && i < HK_QCOPY_DST_WATCH_MAX; ++i) {
+         const uint64_t lo = dev->qcopy_dst_watch[i].lo;
+         const uint64_t hi = dev->qcopy_dst_watch[i].hi;
+         if (addr >= lo && addr < hi) {
+            hit = true;
+            break;
+         }
+      }
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const uint32_t seq1 =
+         __atomic_load_n(&dev->qcopy_dst_watch_seq, __ATOMIC_RELAXED);
+      if (likely(seq0 == seq1))
+         return hit;
+   }
+}
+
+void
+hk_device_memory_note_qcopy_gpu_bound_addr(struct hk_device *dev, uint64_t addr)
+{
+   if (!dev || !addr || !dev->host_qcopy_enabled)
+      return;
+
+   /* Mark the 64 KB VA window in the pre-registration bloom filter first so any
+    * future host_qcopy destination registered in this window sees it (Dekker
+    * pair with hk_device_memory_note_qcopy_dst_use()). Steady-state calls hit
+    * an already-set bit with one ACQUIRE load and zero atomic RMWs. */
+   const uint32_t bit = hk_qcopy_raw_addr_bloom_bit(addr >> 16);
+   const uint64_t mask = UINT64_C(1) << (bit & 63u);
+   uint64_t *slot = &dev->qcopy_raw_addr_bloom[bit >> 6];
+   if (unlikely((__atomic_load_n(slot, __ATOMIC_ACQUIRE) & mask) == 0))
+      __atomic_fetch_or(slot, mask, __ATOMIC_SEQ_CST);
+
+   if (likely(!hk_qcopy_dst_watch_may_contain(dev, addr)))
+      return;
+
+   struct agx_bo *wait_bo = NULL;
+   struct hk_device_memory *unwatch_mem = NULL;
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct rb_node *node =
+      rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
+   if (node) {
+      struct hk_device_memory *mem =
+         rb_node_data(struct hk_device_memory, node, cover_node);
+      if (!p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted) &&
+          !p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+            p_atomic_inc(&dev->qcopy_alias_gen);
+            if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) &&
+                mem->bo) {
+               wait_bo = mem->bo;
+               agx_bo_reference(wait_bo);
+            }
+         }
+      }
+      if (p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted) &&
+          p_atomic_read_relaxed(&mem->qcopy_dst_watched)) {
+         /* Keep BO alive only if needed; remove watch entry under
+          * qcopy_dst_bind_lock (leaf lock, never acquires image_va_binds_lock). */
+         unwatch_mem = mem;
+         hk_device_memory_unwatch_qcopy_dst(dev, unwatch_mem);
+      }
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+
+   if (wait_bo) {
+      hk_device_wait_host_qcopy_dst_bo(dev, wait_bo);
+      agx_bo_unreference(&dev->dev, wait_bo);
+   }
+}
+
+void
+hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
+                                        struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !dev->host_qcopy_enabled ||
+       p_atomic_read_relaxed(&mem->qcopy_bda_queried))
+      return;
+
+   if (!p_atomic_xchg(&mem->qcopy_bda_queried, true)) {
+      const uint64_t seq =
+         __atomic_add_fetch(&dev->qcopy_bda_seq, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&mem->qcopy_bda_query_seq, seq, __ATOMIC_RELEASE);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+         if (!p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+             !p_atomic_read_relaxed(&dev->has_qcopy_dst_bda))
+            p_atomic_set(&dev->has_qcopy_dst_bda, true);
+         p_atomic_inc(&dev->qcopy_alias_gen);
+         if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) && mem->bo)
+            hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      }
+   }
 }

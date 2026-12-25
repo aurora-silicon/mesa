@@ -16,6 +16,7 @@
 
 #include "util/list.h"
 #include "util/u_atomic.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 struct hk_descriptor_set_layout;
@@ -36,10 +37,11 @@ struct hk_sampled_image_descriptor_sw {
 
    /* Negative if there is no border colour, else the clamp=0 sampler index used
     * for custom border colour emulation. Bit 14 marks an integer-typed
-    * border (VkBorderColor INT variants); bit 13 marks a deferred G17P
+    * border (VkBorderColor INT variants); bit 13 marks a deferred AGX3/Gen10
     * FLOAT_OPAQUE_BLACK standalone sampler whose clamp=1 (OPAQUE_WHITE) heap
-    * index is stored in lod_bias_fp16 (and unbiased in min_lod_fp16); indices
-    * stay below bit 12.
+    * index is stored in lod_bias_fp16 (and unbiased in min_lod_fp16) when the
+    * hardware sampler carries LOD bias, or in min_lod_fp16 on Gen4 native AGX3
+    * where lod_bias_fp16 holds software LOD bias; indices stay below bit 12.
     */
    int16_t clamp_0_sampler_index_or_negative;
 #define HK_BORDER_IS_INT_BIT      (1 << 14)
@@ -129,7 +131,8 @@ struct hk_descriptor_pool {
    struct vk_object_base base;
 
    struct list_head sets;
-   /* Recycled zero-dynamic-descriptor set objects, returned on free/reset. */
+   /* Set objects without dynamic descriptors that can be used again, returned
+    * on free/reset. They still own what hk_descriptor_set_release() frees. */
    struct list_head free_sets;
 
    struct agx_bo *bo;
@@ -141,13 +144,21 @@ struct hk_descriptor_pool {
    bool linear;
    uint64_t linear_offset;
 
+   /* Only for linear pools, whose sets all end together: a reference on each
+    * layout the sets use, instead of one for each set. The last ones added are
+    * in held_layouts[], by a hash of the pointer. One that was replaced there
+    * is added again when it is next used. */
+   struct util_dynarray layouts;
+   struct hk_descriptor_set_layout *held_layouts[16];
+
+   /* A set allocated since the last reset has dynamic descriptors, so its
+    * object cannot be used again. */
+   bool has_dynamic_sets;
+
    /* True on pools created by hk_CreateDescriptorPool() whose free_sets list is
     * initialized and drained on destruction. */
    bool recycle_sets;
 
-   /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
-    * coherency as it is made, and queue submission fences those cleans. */
-   bool cpu_cached;
    /* The pool BO uses AGX_BO_EXPLICIT_CPU_SYNC (Windows D3DKMT v6): writes
     * record dirty GPU VA ranges for one-shot UMA shadow sync. */
    bool explicit_cpu_sync;
@@ -195,8 +206,6 @@ struct hk_descriptor_set {
     * copy into this set, so command-buffer root retention detects in-place
     * descriptor updates. */
    uint32_t update_seq;
-   /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
-   bool cpu_cached;
    /* mapped_ptr is in an AGX_BO_EXPLICIT_CPU_SYNC pool BO. */
    bool explicit_cpu_sync;
 
@@ -213,11 +222,31 @@ struct hk_descriptor_set {
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   /* Allocated element capacity of storage_backings for reuse across pool resets. */
+   uint32_t storage_backing_cap;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
+   const struct vk_image *gfx_att_imgs[8];
+   uint8_t gfx_att_img_count;
+   bool gfx_img_view_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
+   /* Atomic monotonic flag: true if any sampler requiring software MIN/MAX
+    * emulation (sampler->minmax_flags != 0) has been written, initialized, or
+    * copied into this set. */
+   bool has_minmax_sampler;
+   /* Atomic monotonic HK_BORDER_SAMPLER_* bitmask of emulated border samplers
+    * written, initialized, or copied into this set. */
+   uint8_t border_sampler_flags;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -261,7 +290,16 @@ struct hk_push_descriptor_set {
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
+   const struct vk_image *gfx_att_imgs[8];
+   uint8_t gfx_att_img_count;
+   bool gfx_img_view_unsafe;
    bool has_alias_fd;
+   bool has_minmax_sampler;
+   uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -283,3 +321,8 @@ bool hk_push_descriptor_set_update_template(
    struct hk_push_descriptor_set *push_set,
    struct hk_descriptor_set_layout *layout,
    const struct vk_descriptor_update_template *template, const void *data);
+
+void hk_get_descriptor(struct hk_device *dev,
+                       const VkDescriptorGetInfoEXT *pDescriptorInfo,
+                       size_t dataSize, void *pDescriptor,
+                       bool track_desc_buffer_samplers);

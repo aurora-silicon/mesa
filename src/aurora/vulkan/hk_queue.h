@@ -19,6 +19,7 @@
 #include "vk_queue.h"
 
 struct hk_device;
+struct vk_command_pool;
 struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
@@ -57,6 +58,13 @@ hk_queue_apply_absorbed_timestamps(const struct hk_sync_absorbed_ts *abs,
  */
 #define HK_ADVERTISED_QUEUES 8u
 
+/* How many submissions may stall on the GPU waiting for a queue's host worker
+ * to copy timestamp aliases (within HK_HOST_TS_ALIAS_WAIT_WINDOW worker jobs of
+ * each other) before the queue permanently writes them with commands of its
+ * own. */
+#define HK_HOST_TS_ALIAS_MAX_WAITS   4
+#define HK_HOST_TS_ALIAS_WAIT_WINDOW 64
+
 struct hk_host_qcopy_worker {
    mtx_t lock;
    cnd_t work_cond;
@@ -78,6 +86,16 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
+    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * submissions on this queue to FIFO-defer their signals behind the worker.
+    * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
+   int32_t signal_barrier_inflight;
+   /* Submissions that stalled on the GPU waiting for timestamp aliases this
+    * worker had yet to copy, and the last counted job's host_point; see
+    * HK_HOST_TS_ALIAS_MAX_WAITS. */
+   uint32_t ts_alias_waits;
+   uint64_t ts_alias_wait_point;
 
    /* Active struct hk_host_qcopy_job nodes in FIFO order. */
    struct list_head jobs;
@@ -99,6 +117,26 @@ struct hk_host_qcopy_worker {
    uint64_t stats_conflict_waw_imm;
    uint64_t stats_conflict_alias;
    uint64_t stats_conflict_events;
+   uint64_t stats_conflict_bda;
+   uint64_t stats_demoted_mems;
+   /* Highest CDM ordinal on this queue that wrote to a potential host_qcopy
+    * destination without a memory-scoped visibility flush (relevant only on
+    * hk_cdm_host_flush_needed() chips without COMPUTE_VISIBLE_COMPLETION),
+    * plus the timeline point of the host flush that published it (for
+    * cross-queue readers). */
+   uint64_t unpublished_dst_write_cdm;
+   uint64_t unpublished_flush_point;
+   /* Per-queue tracking of unflushed BDA-writing CDM streams (and the
+    * qcopy_bda_seq at submit time) so a subsequent host flush clears them
+    * without permanently disqualifying host_qcopy. */
+   uint64_t unpublished_bda_cdm;
+   uint64_t unpublished_bda_seq;
+   uint64_t unpublished_bda_flush_point;
+   uint64_t unpublished_bda_flush_seq;
+   /* True after a submission on this queue waited on any semaphore without
+    * emitting a memory-scoped CDM host flush; prevents host_flush elision from
+    * dropping a flush required for another queue's writes. */
+   bool foreign_wait_unflushed;
 };
 
 /* Kernel queues one hk_queue may spread its independent work over. */
@@ -153,6 +191,14 @@ struct hk_queue {
        * syncobj's value equals timeline_value, then all work is complete.
        */
       uint64_t timeline_value;
+
+      /* Highest timeline point already submitted to the kernel on this queue
+       * (published under dev->pack_atomics_lock after DRM_IOCTL_ASAHI_SUBMIT),
+       * plus the latest submitted point carrying packed global atomics and
+       * whether the latest submitted point carried an external/unproven wait. */
+      uint64_t submitted_timeline_value;
+      uint64_t packed_atomic_point;
+      bool has_pending_ext_wait;
 
       /* The highest timeline value a host wait or syncobj query has seen
        * signalled, updated monotonically via hk_queue_note_signalled(). Every
@@ -214,6 +260,15 @@ struct hk_queue {
        * carrier whenever the other subqueue still has incomplete work. */
       uint64_t last_sq_point[HK_SYNC_NUM_SQ];
 
+      /* The point that completes the renders ahead of the latest same-queue
+       * semaphore wait that became a prior floor (hk_gpu_waits.h). */
+      uint64_t wait_floor_render_point;
+
+      /* Latest timeline point of a submission with a compute command that does
+       * not publish its writes to the CPU by its end
+       * (hk_cmd_buffer::state.unpublished_cdm). */
+      uint64_t unpublished_cdm_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its
@@ -243,15 +298,22 @@ struct hk_queue {
        * image view before calling vkSetEvent(). */
       uint64_t pending_host_wait_point;
 
-      /* Latest timeline / empty-wait points of a submission carrying an
-       * unsignalled timeline/external wait (not proven pure device-internal
-       * GPU work), cleared atomically to 0 once observed complete. While live,
-       * subsequent CBs submitted on any device queue eagerly patch their
-       * late-descriptor lazy-twin sites to full emulation because the host may
-       * create a custom-border sampler or minLod > base image view and update
-       * late descriptors before signalling the semaphore. */
+      /* Latest timeline / empty-wait points of a submission carrying a wait
+       * the kernel had no fence for, cleared atomically to 0 once observed
+       * complete. While live, subsequent CBs submitted on any device queue
+       * eagerly patch their late-descriptor lazy-twin sites to full emulation
+       * because the host may create a custom-border sampler or minLod > base
+       * image view and update late descriptors before signalling the
+       * semaphore. This point and pending_host_wait_point are UINT64_MAX while
+       * such a submission is being made. */
       uint64_t pending_external_wait_point;
       uint64_t pending_empty_external_wait_point;
+
+      /* The same for any unsignalled wait not proven pure device-internal GPU
+       * work, whether or not the kernel had its fence. While live,
+       * cover_inputs_ready stays off on every device queue. */
+      uint64_t unsignalled_wait_point;
+      uint64_t unsignalled_empty_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -349,8 +411,16 @@ struct hk_queue {
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
     * host-qreset, and submit-body wait checks for the same submit wait list. */
    bool waits_known_internal_active;
+   bool waits_classified_active;
+   struct hk_cover_shadow *cover_pending;
+   const struct vk_queue_submit *cover_submit;
+   bool cover_inputs_ready; /* No pending host or external dependencies. */
+   /* AGX2: unresolved host/external wait with may_alias_memory; force full
+    * CDM barrier words on any submit-time fused AGX2 dispatch too. */
+   bool force_full_agx2_barriers;
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
+   uint64_t waits_internal_mask;
 
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
@@ -360,6 +430,11 @@ struct hk_queue {
    /* Scratch for submit-time bare CDM timestamp carrier coalescing/absorption. */
    struct util_dynarray absorb_mask;
    struct util_dynarray absorb_ts;
+   /* Scratch for submit-time producer-EOT dual-store copy fusion. */
+   struct util_dynarray fused_vdm_mask;
+   struct util_dynarray fused_prod_mask;
+   struct util_dynarray fused_skip_mask;
+   struct util_dynarray fused_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it
@@ -403,11 +478,14 @@ struct hk_queue {
       struct util_dynarray runs;
       struct util_dynarray targets;
       struct util_dynarray slice_cs;
+      struct util_dynarray aux_cs;
+      struct util_dynarray table_rebases;
       struct hk_render_packet *packets;
       unsigned packets_cap;
       struct hk_cmd_buffer *slices;
       unsigned slices_cap;
       struct agx_bo *pre_bo;
+      struct agx_bo *table_bo;
    } rpack;
 
    /* Reusable scratch for submit-time deferred leading timestamp detachment
@@ -427,6 +505,10 @@ struct hk_queue {
       struct util_dynarray cbs;
       struct util_dynarray cs_buf;
       struct util_dynarray pass_recs;
+      /* Aliases left to the host worker, struct hk_host_ts_alias_op. */
+      struct util_dynarray host_ops;
+      /* Redirect table entries to set, struct hk_ts_alias_patch. */
+      struct util_dynarray patches;
    } ts_mat;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
@@ -645,10 +727,33 @@ hk_placement_cost(uint64_t threads, unsigned dispatches, bool indirect,
    return 0;
 }
 
+/* Whether a G18G (AGX3D) CDM stream should avoid concurrent multi-channel
+ * fan-out on single-cluster hardware: any stream containing a single dispatch
+ * with >= 32K threads (> 3x G18G's single-cluster resident thread capacity,
+ * e.g. tiled_lighting, volumetric_fog, deferred_light) already saturates the
+ * cluster, and fanning out 3 concurrent submits across firmware channels at
+ * depth>=3 causes ~3x throughput collapse on shared-memory/cache-heavy shaders
+ * (tiled_lighting: 6,757 -> 2,212 us; volumetric_fog: 1,174 -> 375 us) while
+ * single-dispatch ALU shaders (deferred_light: 6,579 us) stay 1.00x. Streams
+ * of only small under-occupied dispatches (< 32K threads each, e.g.
+ * small_dispatches) keep multi-channel overlap even when many small dispatches
+ * sum to >= 64K total threads. */
+static inline bool
+hk_g18_cdm_avoid_multi_channel(const struct agx_device *dev,
+                               uint64_t max_dispatch_threads)
+{
+   return agx_chip_is_agx3d(dev->chip) && max_dispatch_threads >= 32768u;
+}
+
 /* Whether a VkQueue should open sibling compute kernel queues to overlap
  * independent compute kicks within the same context. Not where the kernel
  * already spreads each queue's independent compute over several firmware
- * queues (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL): both would fan out. */
+ * queues (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL): both would fan out.
+ * Also disabled on G18G (AGX3D): single-cluster G18G hardware already
+ * achieves sub-microsecond sequential kick gaps on one queue, while
+ * round-robining multi-dispatch flags=5 streams across 3 sibling kernel
+ * queues causes ~3x throughput collapse at depth=4 from concurrent cache
+ * flush/drain contention (and disables progress-anchor fast paths). */
 static inline bool
 hk_queue_sibling_compute_supported(const struct agx_device *dev,
                                    bool exact_prior)
@@ -656,6 +761,7 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
    const uint64_t required = DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                              DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
    return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) && exact_prior &&
+          !agx_chip_is_agx3d(dev->chip) &&
           hk_queue_uses_cumulative_signals(dev) &&
           (dev->params.features & required) == required &&
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
@@ -665,35 +771,49 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
  * vkCmdCopyQueryPoolResults streams asynchronously on a per-queue host-CPU
  * worker thread instead of stalling the GPU compute queue. */
 static inline bool
-hk_queue_host_qcopy_supported(const struct agx_device *dev,
-                              bool host_qcopy_enabled)
+hk_queue_host_qcopy_supported(const struct agx_device *dev)
 {
-   return host_qcopy_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_SYNC) && agx_chip_native_agx3(dev->chip);
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_SYNC) &&
+          agx_chip_is_admitted(dev->chip);
 }
 
 /* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
- * command buffers and control streams on the host (controlled by
- * HK_HOST_QRESET, default enabled on NO_QUERY_ACCESS devices). */
+ * command buffers and control streams on the host (enabled on
+ * NO_QUERY_ACCESS devices). */
 static inline bool
-hk_queue_host_qreset_supported(const struct agx_device *dev,
-                               bool host_qreset_enabled)
+hk_queue_host_qreset_supported(const struct agx_device *dev)
 {
-   return host_qreset_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_TRACE) &&
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_TRACE) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
+}
+
+/* Whether a compute command without a launch must describe its resources too
+ * (hk_queue_no_launch_g18_resources). On drm/asahi a smaller pool retained
+ * after a resource-described launch can reject a command without them. The
+ * Aurora ring handles packets without resources independently. */
+static inline bool
+hk_queue_g18_describes_no_launch(const struct agx_device *dev)
+{
+   return agx_g18_compute_resources(dev) && !dev->aurora_v2;
+}
+
+/* The fixed timestamp packet has no resource suffix. Keep this check out of
+ * stamp ordering and host visibility decisions. */
+static inline bool
+hk_queue_ts_carrier_allowed(const struct agx_device *dev)
+{
+   return hk_ts_carrier_supported(dev->chip) &&
+          !hk_queue_g18_describes_no_launch(dev);
 }
 
 /* Whether a device may pack aliased end-timestamps onto a producing stream and
  * fall back to queue->ts_carrier_bo carriers when host qcopy cannot satisfy a
- * consumer (controlled by HK_TS_ALIAS_PACK, default enabled). */
+ * consumer. */
 static inline bool
 hk_queue_ts_alias_pack_supported(const struct agx_device *dev,
-                                 bool host_qcopy_enabled,
-                                 bool ts_alias_pack_env)
+                                 bool host_qcopy_enabled)
 {
-   return ts_alias_pack_env && host_qcopy_enabled &&
-          hk_ts_carrier_supported(dev->chip) &&
+   return host_qcopy_enabled && hk_queue_ts_carrier_allowed(dev) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
@@ -706,6 +826,11 @@ void hk_host_qcopy_execute_ops(struct hk_device *dev,
                                unsigned op_count, const int32_t *stop_flag);
 void hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
                               unsigned op_count);
+void hk_host_qcopy_wait_conflicts(struct hk_device *dev,
+                                  struct hk_queue *self_queue,
+                                  struct hk_cmd_buffer *const *cmds,
+                                  unsigned count, const bool *self_strip_mask,
+                                  unsigned stream_count);
 enum hk_host_qcopy_fb_reason {
    HK_HOST_QCOPY_FB_NONE     = 0,
    HK_HOST_QCOPY_FB_SAME_WAR = 1,
@@ -737,6 +862,7 @@ enum hk_host_qcopy_conflict_bits {
       HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM,
    HK_HOST_QCOPY_CONFLICT_ALIAS             = 1u << 5,
    HK_HOST_QCOPY_CONFLICT_EVENTS            = 1u << 6,
+   HK_HOST_QCOPY_CONFLICT_BDA               = 1u << 7,
 };
 
 uint32_t hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,
@@ -760,6 +886,9 @@ void hk_device_wait_host_qcopy_idle(struct hk_device *dev);
 void hk_device_wait_host_qcopy_range(struct hk_device *dev,
                                      uint32_t pool_handle, uint64_t start_B,
                                      uint64_t end_B);
+void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
+                                           uint32_t pool_handle,
+                                           uint64_t start_B, uint64_t end_B);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(
@@ -771,6 +900,11 @@ VkResult hk_host_qcopy_enqueue_direct(
    struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
    uint64_t empty_wait_point, const struct hk_host_qcopy_op *ops,
    unsigned op_count, uint32_t alias_gen, uint32_t signal_count,
+   const struct vk_sync_signal *signals);
+VkResult hk_host_qcopy_enqueue_ts_alias_direct(
+   struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
+   uint64_t empty_wait_point, const struct hk_host_ts_alias_op *ops,
+   unsigned op_count, uint32_t signal_count,
    const struct vk_sync_signal *signals);
 
 VkResult hk_queue_init(struct hk_device *dev,
@@ -784,6 +918,18 @@ VkResult hk_queue_init_kick(struct hk_device *dev,
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_device_quiesce_lost_submissions(struct hk_device *dev);
+void hk_device_quiesce_sync_submissions(struct hk_device *dev,
+                                        const struct vk_sync *permanent,
+                                        const struct vk_sync *temporary);
+void hk_device_quiesce_cmd_pool_submissions(struct hk_device *dev,
+                                            const struct vk_command_pool *pool);
+void hk_device_quiesce_cmd_buffer_submissions(
+   struct hk_device *dev, const struct vk_command_buffer *cmd);
+void hk_device_quiesce_buffer_submissions(struct hk_device *dev,
+                                          VkBuffer buffer);
+void hk_device_quiesce_image_submissions(struct hk_device *dev, VkImage image);
+void hk_device_quiesce_memory_submissions(struct hk_device *dev,
+                                          VkDeviceMemory memory);
 void hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue);
 void hk_queue_host_seq_finish(struct hk_device *dev, struct hk_queue *queue);
 enum vk_host_seq_status hk_queue_host_seq_status(struct vk_device *vk_dev,
@@ -857,8 +1003,17 @@ VkResult hk_queue_ensure_ts_carrier(struct hk_device *dev,
                                     struct hk_queue *queue);
 bool hk_render_pack_overflow_stamps_ok(const struct hk_device *dev);
 
+#define HK_QUEUE_PACK_PACKETS_MAX_RETAIN    4u
+#define HK_QUEUE_RPACK_PACKETS_MAX_RETAIN   4u
+#define HK_QUEUE_RPACK_SLICES_MAX_RETAIN    4u
+#define HK_QUEUE_TS_MAT_CBS_MAX_RETAIN      2u
+#define HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN 2u
+#define HK_QUEUE_CS_SCRATCH_MAX_RETAIN      (256u * 1024u)
+#define HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN    (64u * 1024u)
+
 void hk_queue_rpack_free_packets(struct hk_queue *queue);
 void hk_queue_lead_ts_detach_free(struct hk_queue *queue);
+void hk_queue_trim_scratch(struct hk_queue *queue);
 
 bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,
@@ -867,6 +1022,17 @@ bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 bool hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
                               struct vk_queue_submit *effective);
+
+struct hk_ts_alias_patch {
+   uint64_t *entry;
+   uint64_t addr;
+};
+
+bool hk_queue_route_ts_aliases(struct hk_queue *queue,
+                               struct hk_cs *const *streams,
+                               unsigned stream_count, const bool *strip_mask,
+                               bool host_ok, bool *mat_mask,
+                               unsigned *copy_count);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

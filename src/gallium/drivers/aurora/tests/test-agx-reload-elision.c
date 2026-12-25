@@ -22,6 +22,50 @@
 #include "agx_public.h"
 #include "agx_state.h"
 
+static int (*orig_submit_fn)(struct agx_device *, struct drm_asahi_submit *,
+                             struct agx_submit_virt *);
+static struct drm_asahi_cmd_render captured_renders[16];
+static unsigned captured_render_count;
+
+static void
+reset_captured_renders(void)
+{
+   captured_render_count = 0;
+}
+
+/* Whether the background program does what the one for a split render does,
+ * which loads every colour that the batch doesn't clear. HAL300 has the same
+ * resource words for both kinds of program, so it can't tell them apart. */
+static bool
+bg_like_partial(const struct drm_asahi_cmd_render *c)
+{
+   return c->bg.rsrc_spec == c->partial_bg.rsrc_spec &&
+          c->bg_rsrc_spec_hi == c->bg_partial_rsrc_spec_hi;
+}
+
+static int
+capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+               struct agx_submit_virt *virt)
+{
+   const uint8_t *data = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   size_t cursor = 0;
+   while (cursor + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + cursor);
+      if (h->size > submit->cmdbuf_size - cursor - sizeof(*h))
+         break;
+      if (h->cmd_type == DRM_ASAHI_CMD_RENDER &&
+          captured_render_count < ARRAY_SIZE(captured_renders)) {
+         struct drm_asahi_cmd_render *dst =
+            &captured_renders[captured_render_count++];
+         memset(dst, 0, sizeof(*dst));
+         memcpy(dst, data + cursor + sizeof(*h),
+                MIN2((size_t)h->size, sizeof(*dst)));
+      }
+      cursor += sizeof(*h) + h->size;
+   }
+   return orig_submit_fn ? orig_submit_fn(dev, submit, virt) : 0;
+}
+
 #define CHECK(expr)                                                            \
    do {                                                                        \
       if (!(expr)) {                                                           \
@@ -1204,6 +1248,604 @@ check_draw_elision(void)
       pipe_resource_reference(&vbo_strip, NULL);
       pipe_resource_reference(&vbo_quad, NULL);
       pipe_resource_reference(&ibo_quad, NULL);
+   }
+
+   /* Tile-aligned (32x32) scissored BG reload elision + multi-draw safety
+    * guard + discarded/invalidated colour attachment EOT store suppression. */
+   {
+      struct agx_context *ctx = agx_context(pctx);
+      struct agx_device *dev = agx_device(screen);
+      orig_submit_fn = dev->ops.submit;
+      dev->ops.submit = capture_submit;
+      struct pipe_resource *rt256 = create_rt(screen, 256, 256, 1);
+      struct pipe_resource *rt256_b = create_rt(screen, 256, 256, 1);
+      struct pipe_resource *rt_ms256 = create_rt(screen, 256, 256, 4);
+      struct pipe_resource *rt_edge = create_rt(screen, 200, 150, 1);
+      struct pipe_resource *zs256 =
+         create_rt_format(screen, PIPE_FORMAT_Z32_FLOAT, 256, 256, 1);
+
+      struct pipe_rasterizer_state sc_on = base_rs;
+      sc_on.scissor = true;
+      struct pipe_rasterizer_state sc_off = base_rs;
+      sc_off.scissor = false;
+      void *rs_sc_on = pctx->create_rasterizer_state(pctx, &sc_on);
+      void *rs_sc_off = pctx->create_rasterizer_state(pctx, &sc_off);
+
+      struct pipe_blend_state bl_opaque = base_bl;
+      bl_opaque.rt[1].colormask = PIPE_MASK_RGBA;
+      struct pipe_blend_state bl_mask_rt1 = base_bl;
+      bl_mask_rt1.independent_blend_enable = true;
+      bl_mask_rt1.rt[0].colormask = PIPE_MASK_RGBA;
+      bl_mask_rt1.rt[1].colormask = 0;
+      struct pipe_blend_state bl_alpha = base_bl;
+      bl_alpha.rt[0].blend_enable = true;
+      bl_alpha.rt[0].rgb_func = PIPE_BLEND_ADD;
+      bl_alpha.rt[0].rgb_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
+      bl_alpha.rt[0].rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA;
+      bl_alpha.rt[0].alpha_func = PIPE_BLEND_ADD;
+      bl_alpha.rt[0].alpha_src_factor = PIPE_BLENDFACTOR_ONE;
+      bl_alpha.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_ZERO;
+      void *bl_op_cso = pctx->create_blend_state(pctx, &bl_opaque);
+      void *bl_mask_rt1_cso = pctx->create_blend_state(pctx, &bl_mask_rt1);
+      void *bl_al_cso = pctx->create_blend_state(pctx, &bl_alpha);
+      void *zs_cso = pctx->create_depth_stencil_alpha_state(pctx, &base_zs);
+
+      const struct pipe_viewport_state vp256 = {
+         .scale = {128.0f, 128.0f, 0.5f},
+         .translate = {128.0f, 128.0f, 0.5f},
+      };
+      const struct pipe_viewport_state vp_edge = {
+         .scale = {100.0f, 75.0f, 0.5f},
+         .translate = {100.0f, 75.0f, 0.5f},
+      };
+      const struct pipe_draw_info dinfo = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .instance_count = 1,
+      };
+      const struct pipe_draw_start_count_bias draw3 = {.start = 0, .count = 3};
+
+      /* Seed rt256, rt256_b, rt_edge as valid so batch->load starts set. */
+      agx_resource_set_valid(agx_resource(rt256), 0);
+      agx_resource_set_valid(agx_resource(rt256_b), 0);
+      agx_resource_set_valid(agx_resource(rt_edge), 0);
+
+      struct pipe_framebuffer_state fb256 = {
+         .width = 256,
+         .height = 256,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = rt256, .format = rt256->format},
+      };
+
+      /* 1. Positive: 32x32 tile-aligned scissor (32, 32, 128, 128) elides
+       *    COLOR0 reload while partial_bg still reloads. */
+      pctx->set_framebuffer_state(pctx, &fb256);
+      pctx->bind_rasterizer_state(pctx, rs_sc_on);
+      pctx->bind_blend_state(pctx, bl_op_cso);
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->bind_vs_state(pctx, vs);
+      pctx->bind_fs_state(pctx, fs0);
+      pctx->set_viewport_states(pctx, 0, 1, &vp256);
+      pctx->set_sample_mask(pctx, 0xf);
+
+      const struct pipe_scissor_state aligned_ss = {32, 32, 128, 128};
+      pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      struct agx_batch *b = agx_get_batch(ctx);
+      CHECK((b->load & PIPE_CLEAR_COLOR0) == 0);
+      {
+         /* Verify BG skips load while partial_bg still reloads. */
+         struct asahi_bg_eot bg = agx_build_bg_eot(b, false, false);
+         struct asahi_bg_eot partial_bg = agx_build_bg_eot(b, false, true);
+         if (!agx_chip_hal300_path(dev->chip))
+            CHECK(bg.rsrc_spec != partial_bg.rsrc_spec);
+         CHECK(!b->native_rejected);
+      }
+      pctx->flush(pctx, NULL, 0);
+
+      /* 2. Positive: tile-aligned to non-multiple-of-32 FB edge (32,32,200,150). */
+      struct pipe_framebuffer_state fb_edge = {
+         .width = 200,
+         .height = 150,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = rt_edge, .format = rt_edge->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_edge);
+      pctx->set_viewport_states(pctx, 0, 1, &vp_edge);
+      const struct pipe_scissor_state edge_ss = {32, 32, 200, 150};
+      pctx->set_scissor_states(pctx, 0, 1, &edge_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->flush(pctx, NULL, 0);
+
+      /* 3. Negative: every non-32x32-aligned scissor edge keeps COLOR0 reload. */
+      pctx->set_framebuffer_state(pctx, &fb256);
+      pctx->set_viewport_states(pctx, 0, 1, &vp256);
+      const struct pipe_scissor_state unaligned[] = {
+         {31, 32, 128, 128},
+         {32, 31, 128, 128},
+         {32, 32, 127, 128},
+         {32, 32, 128, 127},
+         {32, 32, 32, 128}, /* empty scissor */
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(unaligned); ++i) {
+         pctx->set_scissor_states(pctx, 0, 1, &unaligned[i]);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      /* 4. Multi-draw safety guard:
+       *    (a) Draw 1 tile-aligned (32,32,128,128) opaque + Draw 2 blended
+       *        INSIDE (40,40,120,120) -> load stays elided.
+       *    (b) Draw 1 tile-aligned (32,32,128,128) opaque + Draw 2 blended
+       *        OUTSIDE (16,16,64,64) -> load MUST be restored before flush!
+       *    (c) Draw 1 tile-aligned (32,32,128,128) opaque + Draw 2 with
+       *        scissor disabled -> load MUST be restored before flush!
+       *    (d) Draw 1 tile-aligned (32,32,128,128) opaque + subsequent depth
+       *        clear (which enables PROCESS_EMPTY_TILES) -> load restored! */
+      const struct pipe_scissor_state inside_ss = {40, 40, 120, 120};
+      const struct pipe_scissor_state outside_ss = {16, 16, 64, 64};
+
+      /* (a) Draw 2 inside box */
+      pctx->bind_rasterizer_state(pctx, rs_sc_on);
+      pctx->bind_blend_state(pctx, bl_op_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->bind_blend_state(pctx, bl_al_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &inside_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->flush(pctx, NULL, 0);
+
+      /* (b) Draw 2 outside box -> restored! */
+      pctx->bind_rasterizer_state(pctx, rs_sc_on);
+      pctx->bind_blend_state(pctx, bl_op_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->bind_blend_state(pctx, bl_al_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &outside_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->flush(pctx, NULL, 0);
+
+      /* (c) Draw 2 disables scissor -> restored! */
+      pctx->bind_rasterizer_state(pctx, rs_sc_on);
+      pctx->bind_blend_state(pctx, bl_op_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->bind_rasterizer_state(pctx, rs_sc_off);
+      pctx->bind_blend_state(pctx, bl_al_cso);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->flush(pctx, NULL, 0);
+
+      /* (d) Clear depth in same batch -> PROCESS_EMPTY_TILES -> restored! */
+      struct pipe_framebuffer_state fb256_z = fb256;
+      fb256_z.zsbuf.texture = zs256;
+      fb256_z.zsbuf.format = zs256->format;
+      pctx->set_framebuffer_state(pctx, &fb256_z);
+      pctx->bind_rasterizer_state(pctx, rs_sc_on);
+      pctx->bind_blend_state(pctx, bl_op_cso);
+      pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      const union pipe_color_union zero_col = {0};
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->flush(pctx, NULL, 0);
+
+      /* The same, but the clear isn't stored. The batch then asks for empty
+       * tiles only if the hardware splits the render. */
+      const uint64_t features = dev->params.features;
+      dev->params.features |= DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES;
+      pctx->set_framebuffer_state(pctx, &fb256_z);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
+      pctx->invalidate_resource(pctx, zs256);
+      reset_captured_renders();
+      pctx->flush(pctx, NULL, 0);
+      CHECK(captured_render_count == 1);
+      CHECK(captured_renders[0].flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES);
+      CHECK(!(captured_renders[0].flags &
+              DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES));
+      dev->params.features = features;
+
+      /* A depth plane without any clear: if the tiler heap runs out, tiles
+       * outside the box can be stored too, so the submitted background program
+       * MUST load the colour like the partial one does. Without a depth plane
+       * it stays elided. */
+      {
+         struct pipe_depth_stencil_alpha_state z_test = base_zs;
+         z_test.depth_enabled = true;
+         z_test.depth_func = PIPE_FUNC_LEQUAL;
+         void *z_test_cso = pctx->create_depth_stencil_alpha_state(pctx, &z_test);
+         agx_resource_set_valid(agx_resource(zs256), 0);
+         for (unsigned depth = 0; depth < 2; ++depth) {
+            pctx->set_framebuffer_state(pctx, depth ? &fb256_z : &fb256);
+            pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+            CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+            if (depth)
+               pctx->bind_depth_stencil_alpha_state(pctx, z_test_cso);
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+            reset_captured_renders();
+            pctx->flush(pctx, NULL, 0);
+            CHECK(captured_render_count == 1);
+            CHECK((captured_renders[0].depth.base != 0) == depth);
+            if (!agx_chip_hal300_path(dev->chip))
+               CHECK(bg_like_partial(&captured_renders[0]) == depth);
+         }
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->delete_depth_stencil_alpha_state(pctx, z_test_cso);
+      }
+
+      /* (e) 4x MSAA direct and staged resolve after sub-rect reload elision:
+       *     attaching key.resolve to a batch with elided_load_mask MUST
+       *     restore batch->load and set DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
+       *     so resolve-destination tiles outside the scissor box still receive
+       *     the prior MSAA samples instead of stale/uninitialized pixels. */
+      if (agx_chip_native_agx3(dev->chip)) {
+         struct pipe_framebuffer_state fb_ms256 = {
+            .width = 256,
+            .height = 256,
+            .nr_cbufs = 1,
+            .cbufs[0] = {.texture = rt_ms256, .format = rt_ms256->format},
+         };
+
+         /* Direct full-size MSAA resolve */
+         agx_resource_set_valid(agx_resource(rt_ms256), 0);
+         pctx->set_framebuffer_state(pctx, &fb_ms256);
+         pctx->bind_rasterizer_state(pctx, rs_sc_on);
+         pctx->bind_blend_state(pctx, bl_op_cso);
+         pctx->bind_fs_state(pctx, fs0);
+         pctx->set_viewport_states(pctx, 0, 1, &vp256);
+         pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->load & PIPE_CLEAR_COLOR0) == 0);
+         CHECK((b->elided_load_mask & PIPE_CLEAR_COLOR0) != 0);
+
+         struct pipe_blit_info direct_res = {
+            .src = {
+               .resource = rt_ms256,
+               .level = 0,
+               .format = rt_ms256->format,
+               .box = {.x = 0, .y = 0, .z = 0, .width = 256, .height = 256, .depth = 1},
+            },
+            .dst = {
+               .resource = rt256,
+               .level = 0,
+               .format = rt256->format,
+               .box = {.x = 0, .y = 0, .z = 0, .width = 256, .height = 256, .depth = 1},
+            },
+            .mask = PIPE_MASK_RGBA,
+            .filter = PIPE_TEX_FILTER_NEAREST,
+         };
+         reset_captured_renders();
+         pctx->blit(pctx, &direct_res);
+         CHECK(b->key.resolve == rt256);
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK((captured_renders[0].flags &
+                DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) != 0);
+         CHECK(captured_renders[0].bg.rsrc_spec ==
+               captured_renders[0].partial_bg.rsrc_spec);
+         CHECK(captured_renders[0].bg_rsrc_spec_hi ==
+               captured_renders[0].bg_partial_rsrc_spec_hi);
+
+         /* Staged (partial-rect) MSAA resolve */
+         agx_resource_set_valid(agx_resource(rt_ms256), 0);
+         pctx->set_framebuffer_state(pctx, &fb_ms256);
+         pctx->bind_rasterizer_state(pctx, rs_sc_on);
+         pctx->bind_blend_state(pctx, bl_op_cso);
+         pctx->bind_fs_state(pctx, fs0);
+         pctx->set_viewport_states(pctx, 0, 1, &vp256);
+         pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->load & PIPE_CLEAR_COLOR0) == 0);
+         CHECK((b->elided_load_mask & PIPE_CLEAR_COLOR0) != 0);
+
+         struct pipe_blit_info staged_res = direct_res;
+         staged_res.src.box.width = 128;
+         staged_res.src.box.height = 128;
+         staged_res.dst.box.width = 128;
+         staged_res.dst.box.height = 128;
+         reset_captured_renders();
+         pctx->blit(pctx, &staged_res);
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count >= 2);
+         CHECK((captured_renders[0].flags &
+                DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) != 0);
+         CHECK(captured_renders[0].bg.rsrc_spec ==
+               captured_renders[0].partial_bg.rsrc_spec);
+         CHECK(captured_renders[0].bg_rsrc_spec_hi ==
+               captured_renders[0].bg_partial_rsrc_spec_hi);
+      }
+
+      /* (f) Only the depth and stencil planes that a draw uses are attached: the
+       *     kernel stores every attached plane if the hardware splits the
+       *     render, and an unused one isn't loaded before. The colour outside
+       *     the scissor box is loaded exactly if one of them is attached. */
+      struct pipe_resource *zss256 = create_rt_format(
+         screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 256, 256, 1);
+      agx_resource_set_valid(agx_resource(zss256), 0);
+      struct pipe_depth_stencil_alpha_state z_test = base_zs, s_test = base_zs;
+      z_test.depth_enabled = true;
+      z_test.depth_func = PIPE_FUNC_LEQUAL;
+      s_test.stencil[0].enabled = true;
+      s_test.stencil[0].func = PIPE_FUNC_EQUAL;
+      s_test.stencil[0].valuemask = 0xff;
+      void *const uses[] = {
+         zs_cso,
+         pctx->create_depth_stencil_alpha_state(pctx, &z_test),
+         pctx->create_depth_stencil_alpha_state(pctx, &s_test),
+      };
+      struct pipe_framebuffer_state fb256_zs = fb256;
+      fb256_zs.zsbuf.texture = zss256;
+      fb256_zs.zsbuf.format = zss256->format;
+      for (unsigned use = 0; use < ARRAY_SIZE(uses); ++use) {
+         pctx->set_framebuffer_state(pctx, &fb256_zs);
+         pctx->bind_rasterizer_state(pctx, rs_sc_on);
+         pctx->bind_blend_state(pctx, bl_op_cso);
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+         pctx->bind_depth_stencil_alpha_state(pctx, uses[use]);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         /* The submitted batch still has its masks. HAL300 can only be checked
+          * like this. */
+         CHECK(((b->load & PIPE_CLEAR_COLOR0) != 0) == (use != 0));
+         CHECK((captured_renders[0].depth.base != 0) == (use == 1));
+         CHECK((captured_renders[0].stencil.base != 0) == (use == 2));
+         if (!agx_chip_hal300_path(dev->chip))
+            CHECK(bg_like_partial(&captured_renders[0]) == (use != 0));
+      }
+
+      /* The tests can be on without an image. Nothing is attached then, so the
+       * load stays skipped. */
+      pctx->set_framebuffer_state(pctx, &fb256);
+      for (unsigned use = 1; use < ARRAY_SIZE(uses); ++use) {
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         pctx->bind_depth_stencil_alpha_state(pctx, uses[use]);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->elided_load_mask & PIPE_CLEAR_COLOR0) != 0);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK(captured_renders[0].depth.base == 0);
+         CHECK(captured_renders[0].stencil.base == 0);
+         CHECK((b->load & PIPE_CLEAR_COLOR0) == 0);
+      }
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+
+      /* A plane also stays attached if the batch only clears it, if it clears
+       * or writes it and then drops the contents (a split render still needs
+       * them between its parts), or if it writes it after its load was dropped,
+       * as agx_blit_elide_reload() does. */
+      struct pipe_depth_stencil_alpha_state z_write = z_test;
+      z_write.depth_writemask = 1;
+      void *z_write_cso = pctx->create_depth_stencil_alpha_state(pctx, &z_write);
+      const struct {
+         void *zs;
+         bool clear, drop_load, invalidate;
+      } keeps[] = {
+         {zs_cso, true, false, false},
+         {uses[1], true, false, true},
+         {z_write_cso, false, true, false},
+         {z_write_cso, false, true, true},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(keeps); ++i) {
+         pctx->set_framebuffer_state(pctx, &fb256_zs);
+         if (keeps[i].clear)
+            pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+         pctx->bind_depth_stencil_alpha_state(pctx, keeps[i].zs);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         if (keeps[i].drop_load)
+            agx_get_batch(ctx)->load &= ~PIPE_CLEAR_DEPTH;
+         if (keeps[i].invalidate)
+            pctx->invalidate_resource(pctx, zss256);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK(captured_renders[0].depth.base != 0);
+         CHECK(captured_renders[0].stencil.base == 0);
+         agx_unpack(NULL, &captured_renders[0].zls_ctrl, ZLS_CONTROL, zls);
+         CHECK(zls.z_store == !keeps[i].invalidate);
+         CHECK(!zls.z_load && !zls.s_load && !zls.s_store && !zls.unknown_0);
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         agx_resource_set_valid(agx_resource(zss256), 0);
+      }
+
+      /* A pass without colour that only uses the depth of a depth and stencil
+       * image is a depth-only pass. */
+      struct pipe_framebuffer_state fb256_only_zs = fb256_zs;
+      fb256_only_zs.nr_cbufs = 0;
+      memset(fb256_only_zs.cbufs, 0, sizeof(fb256_only_zs.cbufs));
+      pctx->set_framebuffer_state(pctx, &fb256_only_zs);
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      pctx->bind_depth_stencil_alpha_state(pctx, z_write_cso);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      reset_captured_renders();
+      pctx->flush(pctx, NULL, 0);
+      CHECK(captured_render_count == 1);
+      CHECK(captured_renders[0].depth.base != 0);
+      CHECK(captured_renders[0].stencil.base == 0);
+      {
+         agx_unpack(NULL, &captured_renders[0].zls_ctrl, ZLS_CONTROL, zls);
+         CHECK(zls.unknown_0 == agx_has_zls_depth_only(dev));
+      }
+
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, z_write_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, uses[1]);
+      pctx->delete_depth_stencil_alpha_state(pctx, uses[2]);
+      pctx->set_framebuffer_state(pctx, &fb256);
+      pipe_resource_reference(&zss256, NULL);
+
+      /* 5. Discarded/invalidated colour attachment final EOT store suppression:
+       *    (a) Draw -> invalidate_resource(rt256) -> final EOT skips store
+       *        (rsrc_spec differs from partial_eot), while partial_eot STILL
+       *        stores!
+       *    (b) Draw -> invalidate_resource(rt256) -> second draw in same batch
+       *        (AGX_DIRTY_BLEND re-sets batch->resolve) -> final EOT DOES store
+       *        (same rsrc_spec as partial_eot)!
+       *    (c) MRT (RT0 + RT1): Draw both -> invalidate RT1 only -> final EOT
+       *        stores only RT0 (distinct from partial_eot), no batch rejection.
+       *    (d) MRT (RT0 + RT1): Draw both -> invalidate RT0 & RT1 -> final EOT
+       *        skips both stores while partial_eot still stores both. */
+      if (!agx_chip_hal300_path(dev->chip)) {
+         pctx->set_framebuffer_state(pctx, &fb256);
+         pctx->bind_rasterizer_state(pctx, rs_sc_off);
+         pctx->bind_blend_state(pctx, bl_op_cso);
+         pctx->bind_fs_state(pctx, fs0);
+
+         /* (a) Draw -> invalidate -> final EOT skips store (0 PBE uploads),
+          *     while partial_eot STILL stores (uploads PBE descriptor). */
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->resolve & PIPE_CLEAR_COLOR0) != 0);
+         pctx->invalidate_resource(pctx, rt256);
+         CHECK((b->resolve & PIPE_CLEAR_COLOR0) == 0);
+         {
+            const size_t pool_before = b->pool.transient_offset;
+            struct asahi_bg_eot eot_final = agx_build_bg_eot(b, true, false);
+            const size_t pool_after_final = b->pool.transient_offset;
+            struct asahi_bg_eot eot_partial = agx_build_bg_eot(b, true, true);
+            const size_t pool_after_partial = b->pool.transient_offset;
+            CHECK(!b->native_rejected);
+            CHECK(pool_after_final == pool_before);
+            CHECK(pool_after_partial > pool_after_final);
+            CHECK(eot_final.usc != eot_partial.usc);
+            if (agx_chip_native_agx3(dev->chip))
+               CHECK(eot_final.rsrc_spec != eot_partial.rsrc_spec);
+         }
+         pctx->flush(pctx, NULL, 0);
+
+         /* (b) Draw -> invalidate -> second draw in same batch -> final EOT stores. */
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         pctx->invalidate_resource(pctx, rt256);
+         CHECK((b->resolve & PIPE_CLEAR_COLOR0) == 0);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         CHECK((b->resolve & PIPE_CLEAR_COLOR0) != 0);
+         {
+            const size_t pool_before = b->pool.transient_offset;
+            struct asahi_bg_eot eot_final = agx_build_bg_eot(b, true, false);
+            const size_t pool_after_final = b->pool.transient_offset;
+            struct asahi_bg_eot eot_partial = agx_build_bg_eot(b, true, true);
+            const size_t pool_after_partial = b->pool.transient_offset;
+            CHECK(!b->native_rejected);
+            CHECK(pool_after_final > pool_before);
+            CHECK(pool_after_partial > pool_after_final);
+            CHECK(eot_final.rsrc_spec == eot_partial.rsrc_spec);
+         }
+         pctx->flush(pctx, NULL, 0);
+
+         /* (c) MRT: invalidate RT1 only -> final EOT stores only RT0 (1 PBE)
+          *     while partial_eot stores both RT0 and RT1 (2 PBEs). */
+         struct pipe_framebuffer_state fb_mrt = {
+            .width = 256,
+            .height = 256,
+            .nr_cbufs = 2,
+            .cbufs[0] = {.texture = rt256, .format = rt256->format},
+            .cbufs[1] = {.texture = rt256_b, .format = rt256_b->format},
+         };
+         pctx->set_framebuffer_state(pctx, &fb_mrt);
+         pctx->bind_fs_state(pctx, fs01);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->resolve & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1)) ==
+               (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1));
+         pctx->invalidate_resource(pctx, rt256_b);
+         CHECK((b->resolve & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1)) ==
+               PIPE_CLEAR_COLOR0);
+         {
+            const size_t pool_before = b->pool.transient_offset;
+            struct asahi_bg_eot eot_final = agx_build_bg_eot(b, true, false);
+            const size_t final_bytes = b->pool.transient_offset - pool_before;
+            const size_t pool_mid = b->pool.transient_offset;
+            struct asahi_bg_eot eot_partial = agx_build_bg_eot(b, true, true);
+            const size_t partial_bytes = b->pool.transient_offset - pool_mid;
+            CHECK(!b->native_rejected);
+            CHECK(final_bytes > 0 && partial_bytes > final_bytes);
+            CHECK(eot_final.usc != eot_partial.usc);
+         }
+         pctx->flush(pctx, NULL, 0);
+
+         /* (d) MRT: invalidate both RT0 and RT1 -> final EOT skips all stores. */
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         pctx->invalidate_resource(pctx, rt256);
+         pctx->invalidate_resource(pctx, rt256_b);
+         CHECK((b->resolve & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1)) == 0);
+         {
+            const size_t pool_before = b->pool.transient_offset;
+            struct asahi_bg_eot eot_final = agx_build_bg_eot(b, true, false);
+            const size_t pool_after_final = b->pool.transient_offset;
+            struct asahi_bg_eot eot_partial = agx_build_bg_eot(b, true, true);
+            const size_t pool_after_partial = b->pool.transient_offset;
+            CHECK(!b->native_rejected);
+            CHECK(pool_after_final == pool_before);
+            CHECK(pool_after_partial > pool_after_final);
+            if (agx_chip_native_agx3(dev->chip))
+               CHECK(eot_final.rsrc_spec != eot_partial.rsrc_spec);
+         }
+         pctx->flush(pctx, NULL, 0);
+
+         /* (e) Contrasting: MRT with RT1 colour-masked (never written in this
+          *     batch) -> final and partial EOT both skip storing untouched RT1
+          *     so agx_flush_render() reuses pipeline_store (zero second EOT
+          *     program build). */
+         agx_resource_set_valid(agx_resource(rt256), 0);
+         agx_resource_set_valid(agx_resource(rt256_b), 0);
+         pctx->set_framebuffer_state(pctx, &fb_mrt);
+         pctx->bind_blend_state(pctx, bl_mask_rt1_cso);
+         pctx->bind_fs_state(pctx, fs01);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         b = agx_get_batch(ctx);
+         CHECK((b->draw & PIPE_CLEAR_COLOR1) == 0);
+         CHECK((b->resolve & PIPE_CLEAR_COLOR1) == 0);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK(captured_renders[0].eot.usc ==
+               captured_renders[0].partial_eot.usc);
+         CHECK(captured_renders[0].eot.rsrc_spec ==
+               captured_renders[0].partial_eot.rsrc_spec);
+         CHECK(captured_renders[0].bg_eot_rsrc_spec_hi ==
+               captured_renders[0].bg_eot_partial_rsrc_spec_hi);
+      }
+
+      dev->ops.submit = orig_submit_fn;
+      struct pipe_framebuffer_state empty_fb = {0};
+      pctx->set_framebuffer_state(pctx, &empty_fb);
+      pctx->bind_rasterizer_state(pctx, NULL);
+      pctx->bind_blend_state(pctx, NULL);
+      pctx->bind_depth_stencil_alpha_state(pctx, NULL);
+      pctx->delete_rasterizer_state(pctx, rs_sc_on);
+      pctx->delete_rasterizer_state(pctx, rs_sc_off);
+      pctx->delete_blend_state(pctx, bl_op_cso);
+      pctx->delete_blend_state(pctx, bl_mask_rt1_cso);
+      pctx->delete_blend_state(pctx, bl_al_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, zs_cso);
+      pipe_resource_reference(&rt256, NULL);
+      pipe_resource_reference(&rt256_b, NULL);
+      pipe_resource_reference(&rt_ms256, NULL);
+      pipe_resource_reference(&rt_edge, NULL);
+      pipe_resource_reference(&zs256, NULL);
    }
 
    pctx->bind_vertex_elements_state(pctx, NULL);

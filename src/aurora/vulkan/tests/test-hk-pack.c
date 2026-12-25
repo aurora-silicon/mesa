@@ -169,6 +169,34 @@ member(const struct hk_cmd_buffer *c, bool atomics)
    return hk_pack_run_member(device(), c, terminate, atomics);
 }
 
+/* Records, as the driver encodes them on G16G: a launch's ordering barrier, the
+ * strong flush, and the strong flush with memory scope. */
+#define ORDER_WORD  0x60000160u
+#define STRONG_WORD 0x60001560u
+#define SCOPED_WORD 0x600215feu
+
+static uint32_t
+word_at(const void *stream, size_t offset)
+{
+   return agx3_cmdstream_load_le32((const uint8_t *)stream + offset);
+}
+
+/* Lists the record at `offset` of the stream as a patch site of `owner`, as
+ * hk_cdm_note_alias_site() does. */
+static void
+note_site(struct hk_cmd_buffer *owner, struct hk_cs *s, size_t offset,
+          uint32_t word)
+{
+   uint8_t *at = (uint8_t *)s->start + offset;
+   agx3_cmdstream_store_le32(at, word);
+   const struct hk_alias_site site = {(uint32_t *)at, SCOPED_WORD};
+   util_dynarray_append(&owner->alias_sites, site);
+   s->alias_sites++;
+}
+
+/* A stream with patch sites may be copied when all of them can be found, since
+ * the copy is written as if an alias existed. Whether one does, and whether the
+ * recording was patched already, no longer matters. */
 static void
 test_alias_stream_copy(void)
 {
@@ -176,18 +204,153 @@ test_alias_stream_copy(void)
    struct hk_cmd_buffer *packet = plain(2);
    struct hk_cs *pre = first_cs(packet);
    pre->cmd = packet;
+   T("a stream without patch sites is copied",
+     hk_pack_stream_copy_eligible(pre));
+
    pre->stream_owner = owner;
    pre->alias_sites = 1;
+   T("a counted site that no recording lists refuses the copy",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->alias_sites = 0;
 
-   T("a render packet's borrowed CDM stream cannot be copied without alias scope",
-     !hk_pack_stream_copy_eligible(pre, false) && !member(packet, false));
-   T("alias scope alone does not make unpatched recorded words safe to copy",
-     !hk_pack_stream_copy_eligible(pre, true));
+   note_site(owner, pre, 24, ORDER_WORD);
+   note_site(owner, pre, 60, ORDER_WORD);
+   T("a borrowed stream's sites are found in the original recording",
+     hk_pack_stream_copy_eligible(pre) && member(packet, false) == pre);
+   pre->stream_owner = NULL;
+   T("not in the borrower's",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->stream_owner = owner;
+
    p_atomic_set(&owner->alias_patched, 1);
-   T("alias-scoped copies use the original recording's patch status",
-     hk_pack_stream_copy_eligible(pre, true));
-   T("a patchable stream still needs alias scope after patching",
-     !hk_pack_stream_copy_eligible(pre, false));
+   T("a patched recording is copied too", member(packet, false) == pre);
+   p_atomic_set(&owner->alias_patched, 0);
+
+   /* Another stream of the same recording has sites of its own. */
+   struct hk_cs *other = first_cs(plain(1));
+   note_site(owner, other, 60, ORDER_WORD);
+   T("sites of other streams do not count",
+     hk_pack_stream_copy_eligible(pre) && member(packet, false) == pre);
+   pre->alias_sites++;
+   T("nor do they stand in for a missing one",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->alias_sites--;
+
+   pre->stream_linked = true;
+   T("a linked stream's sites may be in another chunk",
+     !hk_pack_stream_copy_eligible(pre));
+   pre->stream_linked = false;
+
+   /* Unpatched streams past HK_PACK_MAX_UNPATCHED_ALIAS_SITES stay unpacked;
+    * once patched, the cap is skipped. */
+   struct hk_cmd_buffer *cap_owner = new_cmd();
+   struct hk_cmd_buffer *cap_cb = plain(HK_PACK_MAX_UNPATCHED_ALIAS_SITES + 2);
+   struct hk_cs *cap_cs = first_cs(cap_cb);
+   cap_cs->cmd = cap_cb;
+   cap_cs->stream_owner = cap_owner;
+   for (unsigned i = 0; i < HK_PACK_MAX_UNPATCHED_ALIAS_SITES; ++i)
+      note_site(cap_owner, cap_cs, i * 4, ORDER_WORD);
+   T("unpatched stream at the alias-site cap still packs",
+     member(cap_cb, false) == cap_cs);
+   note_site(cap_owner, cap_cs, HK_PACK_MAX_UNPATCHED_ALIAS_SITES * 4,
+             ORDER_WORD);
+   T("unpatched stream above the alias-site cap stays unpacked",
+     hk_pack_stream_copy_eligible(cap_cs) && !member(cap_cb, false));
+   p_atomic_set(&cap_owner->alias_patched, 1);
+   T("patched stream above the alias-site cap packs again",
+     member(cap_cb, false) == cap_cs);
+   util_dynarray_fini(&cap_owner->alias_sites);
+
+   util_dynarray_fini(&owner->alias_sites);
+}
+
+/* Copies a stream behind 32 bytes of packet, as hk_cs_merge_cdm_until() does:
+ * without its first `skip` bytes, which replaced the packet's last record. */
+static uint8_t *
+copy_stream(struct hk_cs *packet, uint8_t *bytes, const struct hk_cs *s,
+            size_t size, size_t skip)
+{
+   memset(bytes, 0x77, 32);
+   *packet = (struct hk_cs){
+      .type = HK_CS_CDM,
+      .start = bytes,
+      .current = bytes + 32 + size - skip,
+      .alias_sites = 3 + s->alias_sites,
+   };
+   memcpy(bytes + 32, (const uint8_t *)s->start + skip, size - skip);
+   if (skip)
+      memcpy(bytes + 32 - skip, s->start, skip);
+   return bytes + 32;
+}
+
+/* The copies of patch sites get memory scope; the recording, every other byte
+ * and the copy's last record, which the member boundary decides, stay. */
+static void
+test_alias_site_copy(void)
+{
+   const size_t size = 64;
+   struct hk_cmd_buffer *cmd = plain(3);
+   struct hk_cs *s = first_cs(cmd);
+   s->cmd = cmd;
+   memset(s->start, 0x11, size);
+   note_site(cmd, s, 20, ORDER_WORD);
+   note_site(cmd, s, 40, STRONG_WORD);
+   note_site(cmd, s, size - 4, ORDER_WORD);
+   struct hk_cs *other = first_cs(plain(1));
+   note_site(cmd, other, 8, ORDER_WORD);
+
+   uint8_t source[64], bytes[128], want[128];
+   memcpy(source, s->start, size);
+   const void *end = (const uint8_t *)s->start + size;
+
+   struct hk_cs packet;
+   uint8_t *copy = copy_stream(&packet, bytes, s, size, 0);
+   memcpy(want, bytes, 32 + size);
+   agx3_cmdstream_store_le32(want + 32 + 20, SCOPED_WORD);
+   agx3_cmdstream_store_le32(want + 32 + 40, SCOPED_WORD);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   T("weak and strong sites get memory scope in the copy, nothing else changes",
+     !memcmp(bytes, want, 32 + size));
+   T("the copy's last record is left to the boundary",
+     word_at(copy, size - 4) == ORDER_WORD);
+   T("the recording keeps its records and its sites",
+     !memcmp(source, s->start, size) && s->alias_sites == 3 &&
+        cmd->alias_sites.size == 4 * sizeof(struct hk_alias_site));
+   T("the packet counts no copied site", packet.alias_sites == 3);
+
+   /* An alias that appears now patches the recording; its copy is the same. */
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site)
+      agx3_cmdstream_store_le32((uint8_t *)site->word, site->value);
+   copy = copy_stream(&packet, bytes, s, size, 0);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   agx3_cmdstream_store_le32(want + 32 + size - 4, SCOPED_WORD);
+   T("a patched recording gives the same copy, but for its patched end",
+     !memcmp(bytes, want, 32 + size));
+
+   /* A folded opening barrier moves what follows it, and is a site itself
+    * here. */
+   memcpy(s->start, source, size);
+   note_site(cmd, s, 0, STRONG_WORD);
+   copy = copy_stream(&packet, bytes, s, size, AGX3_CDM_BARRIER_SIZE);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   T("a folded site is written in the record that absorbed it",
+     word_at(copy - AGX3_CDM_BARRIER_SIZE, 0) == SCOPED_WORD);
+   T("sites behind it are found where they moved",
+     word_at(copy, 16) == SCOPED_WORD && word_at(copy, 36) == SCOPED_WORD &&
+        word_at(copy, 20) == 0x11111111u && word_at(copy, 40) == 0x11111111u &&
+        word_at(copy, size - 8) == ORDER_WORD);
+
+   /* No sites: the bytes are the recording's. */
+   struct hk_cs *none = first_cs(plain(1));
+   memset(none->start, 0x22, size);
+   copy = copy_stream(&packet, bytes, none, size, 0);
+   memcpy(want, bytes, 32 + size);
+   hk_pack_scope_alias_sites(&packet, copy, none,
+                             (const uint8_t *)none->start + size);
+   T("a stream without sites is copied as recorded",
+     !memcmp(bytes, want, 32 + size) && packet.alias_sites == 3);
+
+   util_dynarray_fini(&cmd->alias_sites);
 }
 
 static void
@@ -624,9 +787,6 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G15S;
    T("G15S: strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
-   dev->dev.chip = AGX_CHIP_G17A;
-   T("G17A: HAL200, caches pending, no boundary",
-     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_NONE);
    dev->dev.chip = AGX_CHIP_G13X;
    T("G13X: AGX2 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
@@ -636,6 +796,13 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G18G;
    T("G18G: non-M5 HAL300 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   T("G18G without visible completion: hk_cdm_visible_completion is false",
+     !hk_cdm_visible_completion(dev));
+   dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   T("G18G with visible completion: visible completion boundary",
+     hk_cdm_visible_completion(dev) &&
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION);
+   dev->dev.params.features = 0;
 
    uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t g18_term_size =
@@ -675,8 +842,8 @@ test_boundary(void)
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
                          false));
 
-   /* G18G planner cap: 100 single-launch CBs split at HK_G18_BATCH_LAUNCHES
-    * (64) into a 64-member run and a 36-member run. */
+   /* G18G planner cap: HK_G18_BATCH_LAUNCHES + 36 single-launch CBs split
+    * at HK_G18_BATCH_LAUNCHES into a cap-member run and a 36-member run. */
    {
       const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
       struct hk_pack_member *g18_members =
@@ -716,7 +883,7 @@ test_boundary(void)
       const unsigned g18_run_count = hk_pack_plan(
          g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
          &g18_total_bytes);
-      T("G18G packs 100 CBs into 64 + 36 under HK_G18_BATCH_LAUNCHES",
+      T("G18G packs cap + 36 CBs into cap + 36 under HK_G18_BATCH_LAUNCHES",
         g18_elig == total_cbs && g18_run_count == 2 &&
            g18_packed == total_cbs &&
            g18_runs[0].first == 0 &&
@@ -793,32 +960,6 @@ test_boundary(void)
    T("G17P: a strong-flush tail, and the trace says so",
      hk_pack_run_member(dev_with(AGX_CHIP_G17P, 0), p, terminate, false) &&
         hk_pack_admits_strong_tail(HK_PACK_BOUNDARY_STRONG_FLUSH));
-}
-
-/* HK_PACK_ATOMICS: on by default where the kernel runs a VM's compute
- * commands one after another (G16G), opt-in elsewhere with one kernel queue;
- * an unparsable value keeps the default. */
-static void
-test_atomics_choice(void)
-{
-   T("G16G: atomics packed by default", hk_pack_atomics_choice(true, NULL, 1));
-   T("G16G: HK_PACK_ATOMICS=0 keeps them apart",
-     !hk_pack_atomics_choice(true, "0", 1));
-   T("G16G: HK_PACK_ATOMICS=1", hk_pack_atomics_choice(true, "1", 1));
-   T("G16G: an unparsable value keeps the default",
-     hk_pack_atomics_choice(true, "maybe", 1));
-   T("G16G: HK_PACK_ATOMICS=off keeps them apart",
-     !hk_pack_atomics_choice(true, "off", 1) &&
-        !hk_pack_atomics_choice(true, "OFF", 1));
-   T("M5: atomics apart by default", !hk_pack_atomics_choice(false, NULL, 1));
-   T("M5: HK_PACK_ATOMICS=1 with one kernel queue",
-     hk_pack_atomics_choice(false, "1", 1));
-   T("M5: HK_PACK_ATOMICS=1 with two kernel queues",
-     !hk_pack_atomics_choice(false, "1", 2));
-   T("M5: an unparsable value keeps the default",
-     !hk_pack_atomics_choice(false, "maybe", 1));
-   T("M5: HK_PACK_ATOMICS=on with one kernel queue",
-     hk_pack_atomics_choice(false, "on", 1));
 }
 
 /* hk_sync_forget_stream() leaves a command buffer's latest render of a kind
@@ -906,6 +1047,44 @@ test_full_classes(void)
    pack(all, 2, &cs);
    T("the fold applies a fragment-class tail to the members after it",
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
+}
+
+/* A member's COMPUTE -> graphics tail chains through the packet as it does
+ * through separate command buffers: the fragment half of a later render waits
+ * for the render behind the member before it, the vertex half only if that
+ * render wrote memory. */
+static void
+test_vertex_half_tail(bool exact)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool writes = i & 1, packed = i & 2;
+      struct hk_cmd_buffer *c[4];
+      for (unsigned m = 0; m < ARRAY_SIZE(c); ++m) {
+         c[m] = new_cmd();
+         c[m]->vk.base.device = &dev_with(AGX_CHIP_G16G, 0)->vk;
+      }
+      struct hk_cs *render = add(c[0], false);
+      if (writes)
+         hk_sync_note_memory_write(c[0], render);
+      add_plain(c[1], 1);
+      hk_sync_barrier(c[1], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      add_plain(c[2], 1);
+      hk_sync_barrier(c[2], HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      struct hk_cs *draw = add(c[3], false);
+
+      struct hk_cs *cs;
+      struct hk_cmd_buffer *folded[] = {c[0], pack(c + 1, 2, &cs), c[3]};
+      T(packed ? "a render after a packet resolves"
+               : "a render after separate members resolves",
+        packed ? resolve(new_queue(exact), folded, 3)
+               : resolve(new_queue(exact), c, 4));
+      T("a chain through members orders the fragment half",
+        draw->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("a chain through members orders the vertex half after memory writes",
+        draw->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              (writes ? 1 : DRM_ASAHI_BARRIER_NONE) &&
+           draw->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+   }
 }
 
 /* M5: where memory has no second address, a command buffer recorded as
@@ -1074,6 +1253,152 @@ test_folds(void)
    pack(tails, 2, &cs);
    T("a member's tail holds the members after it",
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
+}
+
+/* A barrier for all memory between two sets of stages. */
+static void
+stage_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+              VkPipelineStageFlags2 dst)
+{
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &info, false);
+}
+
+/* A dependency chain between members, or from before the packet, as between
+ * separate command buffers (hk_sync_chain_kinds()). */
+static void
+test_chains(void)
+{
+   const unsigned gfx = __builtin_ctz(HK_SYNC_GFX);
+   struct hk_cs *cs;
+
+   /* COMPUTE -> COPY, then COPY -> COMPUTE and COPY -> graphics in the next
+    * member, with no copy: the dispatches before the packet come first, and
+    * later graphics follows the packet. */
+   struct hk_cmd_buffer *members[2] = {plain(1), new_cmd()};
+   hk_sync_barrier(members[0], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+   hk_sync_barrier(members[1], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+   add_plain(members[1], 1);
+   hk_sync_barrier(members[1], HK_SYNC_XFER, HK_SYNC_GFX);
+   struct hk_cmd_buffer *packet =
+      pack_planned("chained members form one packet", members, 2, &cs);
+   T("a member's chain reaches the work before the packet",
+     cs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE);
+   T("a chain that leads to a member makes later work wait for the packet",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* The second link in a command buffer without streams. */
+   struct hk_cmd_buffer *bridge = new_cmd();
+   hk_sync_barrier(bridge, HK_SYNC_XFER, HK_SYNC_GFX);
+   struct hk_cmd_buffer *first[1] = {plain(1)};
+   hk_sync_barrier(first[0], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+   packet = pack(first, 1, &cs);
+   const uint16_t preceding = cs->sync.kind;
+   T("nothing but the chain makes graphics wait",
+     !packet->sync.req[gfx][HK_SYNC_CDM].cut);
+   hk_pack_fold_empty_member(packet, cs, bridge, &preceding);
+   T("a chain through a barrier-only member keeps the wait for the packet",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* Copy work, then COPY -> first at the end of its member and second -> COPY
+    * in the next: later copies follow the packet if the two form a chain. */
+   const VkPipelineStageFlags2 shaders =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first, second;
+      bool chain;
+   } links[] = {
+      {"members chain through draw indirect",
+       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true},
+      {"members chain from vertex input to the vertex shader",
+       VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, true},
+      {"members do not chain from the shaders to index input", shaders,
+       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(links); ++i) {
+      struct hk_cmd_buffer *run[2] = {new_cmd(), new_cmd()};
+      run[0]->sync.kind_override = HK_SYNC_XFER;
+      add_plain(run[0], 1);
+      run[0]->sync.kind_override = 0;
+      stage_barrier(run[0], VK_PIPELINE_STAGE_2_COPY_BIT, links[i].first);
+      stage_barrier(run[1], links[i].second, VK_PIPELINE_STAGE_2_COPY_BIT);
+      add_plain(run[1], 1);
+      packet = pack(run, 2, &cs);
+      T(links[i].name, (packet->sync.req[__builtin_ctz(HK_SYNC_XFER)]
+                                        [HK_SYNC_CDM].cut == cs) ==
+                          links[i].chain);
+   }
+
+   /* On AGX3 the vertex half of later graphics follows only the renders of a
+    * chain that wrote memory. */
+   struct hk_cmd_buffer *narrowed[2] = {plain(1), plain(1)};
+   hk_sync_barrier(narrowed[0], HK_SYNC_GFX, HK_SYNC_XFER);
+   hk_cmd_buffer_device(narrowed[1])->dev.chip = AGX_CHIP_G17C;
+   hk_sync_barrier(narrowed[1], HK_SYNC_XFER, HK_SYNC_GFX);
+   packet = pack_planned("members with a narrowed chain form one packet",
+                         narrowed, 2, &cs);
+   T("a packet keeps the chain of the vertex half to the memory writers",
+     packet->sync.req[gfx][HK_SYNC_VDM].prior & HK_SYNC_GFX_MEM);
+
+   /* A chain inside the run that leads to a render the first member already
+    * waits for adds nothing; one to a render it does not wait for does. */
+   for (unsigned waits = 0; waits < 2; ++waits) {
+      struct hk_cmd_buffer *run[3] = {
+         waits ? after_render() : plain(1), plain(1), new_cmd()};
+      hk_sync_barrier(run[0], HK_SYNC_GFX, HK_SYNC_XFER);
+      hk_sync_barrier(run[2], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+      add_plain(run[2], 1);
+      struct hk_pack_run runs[3];
+      unsigned count;
+      plan_on(run, 3, HK_SYNC_GFX, false, runs, &count);
+      T("a chain joins a packet only if its first member has the render wait",
+        runs_are(runs, count, 1, (unsigned[]){0},
+                 (unsigned[]){waits ? 3 : 2}));
+   }
+
+   /* After a render, a chain can add a render wait the first member does not
+    * have. That member starts a packet of its own; without such a wait the
+    * chain costs no packing. */
+   for (unsigned every = 0; every < 2; ++every) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *render[1] = {new_cmd()};
+      add(render[0], false);
+      hk_sync_barrier(render[0], HK_SYNC_GFX,
+                      every ? HK_SYNC_ALL : HK_SYNC_XFER);
+      T("render before the chain resolves", resolve(q, render, 1));
+
+      struct hk_cmd_buffer *chain[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         chain[i] = plain(1);
+         hk_sync_barrier(chain[i], HK_SYNC_COMPUTE | HK_SYNC_XFER,
+                         HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      }
+      struct hk_pack_run runs[4];
+      unsigned count;
+      plan_queue(q, chain, 4, false, runs, &count);
+      if (every)
+         T("a chain every stream waits for anyway forms one packet",
+           runs_are(runs, count, 1, (unsigned[]){0}, (unsigned[]){4}));
+      else
+         T("a chain that adds a render wait starts a packet after it",
+           runs_are(runs, count, 1, (unsigned[]){1}, (unsigned[]){3}));
+   }
 }
 
 /* Randomized: packed and unpacked submissions resolve with no wait dropped,
@@ -1425,6 +1750,13 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
@@ -1440,6 +1772,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;
@@ -1592,6 +1940,15 @@ test_packet_reuse(bool negctl)
         cs->root_size == 128 && cs->sync.seq == 1 && cs->visible_completion &&
         list_is_singular(&cmd->control_streams) &&
         first_cs(cmd) == cs && cmd->vk.base.device == &dev->vk);
+   T("packet without a flush for host writes",
+     !cs->host_write_flush && *(uint32_t *)buf2 == 0);
+   dev->cdm_host_write_flush = 0x600215fe;
+   hk_pack_init_packet(cmd, cs, dev, buf2, 0x20000, 128, true);
+   T("packet stands behind the flush for host writes",
+     cs->host_write_flush && *(uint32_t *)buf2 == 0x600215fe &&
+        cs->start == buf2 + 4 && cs->current == buf2 + 4 &&
+        cs->addr == 0x20004 && cs->end == buf2 + 128 && cs->root_size == 124);
+   dev->cdm_host_write_flush = 0;
    T("packet reuse clears command sync state",
      cmd->sync.req[0][HK_SYNC_CDM].prior == 0 &&
         cmd->sync.req[0][HK_SYNC_CDM].cut == NULL &&
@@ -1964,6 +2321,90 @@ test_fused_packet_reuse(bool negctl)
    T("fused packet reuse clears resource profiles",
      cs->compute_resources.size == 0);
    T("reused packet holds no compute-pair record", cs->compute_pair == NULL);
+}
+
+static void
+test_compute_pair_arena(void)
+{
+   struct hk_cmd_buffer *cmd = test_alloc(sizeof(*cmd));
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->cmd = cmd;
+
+   T("compute-pair arena starts empty (lazy allocation)",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Multi-chunk allocation must keep earlier pointers stable and preserve
+    * written payloads across chunk boundaries. */
+   enum { COUNT = HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS * 3u + 5u };
+   struct hk_compute_pair_dispatch *ptrs[COUNT];
+   for (unsigned i = 0; i < COUNT; ++i) {
+      ptrs[i] = hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+      T("compute-pair arena alloc returns non-null", ptrs[i] != NULL);
+      memset(ptrs[i], 0, sizeof(*ptrs[i]));
+      ptrs[i]->groups[0] = 0x1000u + i;
+      ptrs[i]->root_va = UINT64_C(0xabc0000) + i * 64u;
+   }
+
+   struct hk_compute_pair_arena_chunk *first_chunk = cmd->compute_pair_arena.head;
+   unsigned chunk_count = 0;
+   for (struct hk_compute_pair_arena_chunk *c = first_chunk; c; c = c->next)
+      chunk_count++;
+   T("compute-pair arena grew to 4 chunks", chunk_count == 4u);
+
+   bool stable = true;
+   for (unsigned i = 0; i < COUNT; ++i) {
+      if (ptrs[i]->groups[0] != 0x1000u + i ||
+          ptrs[i]->root_va != UINT64_C(0xabc0000) + i * 64u) {
+         stable = false;
+         break;
+      }
+   }
+   T("compute-pair arena pointers and payloads stay stable across chunk growth",
+     stable);
+
+   /* Tail-slot invalidation reclaims the last slot in place without growing. */
+   cs->compute_pair = ptrs[COUNT - 1];
+   const uint32_t used_before = cmd->compute_pair_arena.current->used;
+   hk_cs_invalidate_compute_pair(cs);
+   T("tail invalidation clears cs->compute_pair and decrements chunk used",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before - 1u);
+   struct hk_compute_pair_dispatch *reused =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("next allocation reuses reclaimed tail slot", reused == ptrs[COUNT - 1]);
+
+   /* Non-tail invalidation leaves current->used intact and clears cs->compute_pair. */
+   cs->compute_pair = ptrs[0];
+   hk_cs_invalidate_compute_pair(cs);
+   T("non-tail invalidation leaves arena tail untouched",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before);
+
+   /* Normal reset retains chunk 0 warm and releases overflow chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
+   T("normal reset retains first chunk warm and frees overflow chunks",
+     cmd->compute_pair_arena.head == first_chunk &&
+     cmd->compute_pair_arena.current == first_chunk &&
+     first_chunk->next == NULL && first_chunk->used == 0);
+
+   struct hk_compute_pair_dispatch *warm =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("post-reset alloc reuses warm slot 0 without malloc",
+     warm == &first_chunk->entries[0]);
+
+   /* Full release (RELEASE_RESOURCES_BIT / destroy) frees all chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+   T("full reset frees all chunks",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Fresh allocation after full release succeeds cleanly. */
+   struct hk_compute_pair_dispatch *fresh =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("alloc after full release allocates a fresh chunk",
+     fresh != NULL && cmd->compute_pair_arena.head != NULL);
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
 }
 
 /* The buffers a packed submission pins: each once, none for NULL. */
@@ -2987,6 +3428,19 @@ test_placement(void)
    T("memory", hk_placement_ops(50, 3, 2, false, 0) == 55);
    T("loop", hk_placement_ops(68, 1, 0, true, 1536) == 1537);
    T("unknown loop", hk_placement_ops(68, 1, 0, true, 0) == 0);
+
+   struct agx_device g18_dev = {.chip = AGX_CHIP_G18G};
+   struct agx_device m5_dev = {.chip = AGX_CHIP_G17S};
+   T("G18G saturating dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 32768));
+   T("G18G fullscreen dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 2073600));
+   T("G18G small dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 16384));
+   T("G18G zero/indirect-only keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 0));
+   T("M5 large dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&m5_dev, 2073600));
 }
 
 int
@@ -3028,8 +3482,8 @@ main(int argc, char **argv)
       return failures ? EXIT_FAILURE : EXIT_SUCCESS;
    }
    test_boundary();
-   test_atomics_choice();
    test_alias_stream_copy();
+   test_alias_site_copy();
    test_rejections();
    test_m5_tails();
    test_m5_window();
@@ -3038,10 +3492,13 @@ main(int argc, char **argv)
    test_dependencies(false);
    test_dependencies(true);
    test_folds();
+   test_chains();
    test_forget(false);
    test_forget(true);
    test_forget_history();
    test_full_classes();
+   test_vertex_half_tail(true);
+   test_vertex_half_tail(false);
    test_random();
    test_history();
    test_compute_pair_stream_safety();
@@ -3422,6 +3879,7 @@ main(int argc, char **argv)
    test_run_member_invalid_stream_ptrs();
    test_pack_null_guards();
    test_empty_cb_bridging();
+   test_compute_pair_arena();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

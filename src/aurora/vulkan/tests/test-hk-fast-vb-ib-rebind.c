@@ -15,6 +15,10 @@
  *   5. Vertex-pulling VS (attribs_read == 0) zero-upload no-op.
  *   6. Declines (FS / general-root VS HK_ROOT_READS_VERTEX_INPUT, legacy
  *      unaligned VB transition) and atomic rollback on main-uploader exhaustion.
+ *   7. vkCmdDrawMulti[Indexed]EXT emits the stream of one vkCmdDraw[Indexed]
+ *      per element.
+ *   8. Cached draws count in the stream's primitive bound until it is above
+ *      HK_G17P_NO_OVERFLOW_PRIMITIVES.
  */
 
 #undef NDEBUG
@@ -25,6 +29,8 @@
 
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
+#include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
@@ -160,9 +166,7 @@ fixture_init(struct test_fixture *f)
    f->cs.restart_index = 0xffffu;
    f->cmd.current_cs.gfx = &f->cs;
 
-   f->vs_api =
-      calloc(1, sizeof(*f->vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(f->vs_api->variants[0]));
+   f->vs_api = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(f->vs_api != NULL);
    f->vs_api->vk.stage = MESA_SHADER_VERTEX;
 
@@ -357,11 +361,54 @@ test_ib_rebinds(void)
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
 
-   /* 5. Index type switch (U16 -> U32) declines. */
-   gfx->index.buffer = ib1;
+   /* 5. Index type switch (U16 -> U32): misaligned 2B IB still declines,
+    *    aligned 4B IB with restart disabled stays on fast path (emits 8B
+    *    restart State Update + 28B draw), subsequent U32 draw omits restart
+    *    record, and restart-enabled size switch declines. */
+   gfx->index.buffer = ib1; /* 0x20000002: misaligned for U32 */
    gfx->index.size = AGX_INDEX_SIZE_U32;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
+
+   struct hk_addr_range ib32 = {.addr = UINT64_C(0x28000000), .range = 256};
+   gfx->index.buffer = ib32;
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT32);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 2, 3, 0));
+   CHECK((uint8_t *)f.cs.current - before == 36);
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U32);
+   CHECK(fast->restart_index == UINT32_MAX);
+   CHECK(f.cs.restart_index_set && f.cs.restart_index == UINT32_MAX);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   uint32_t w9[9];
+   memcpy(w9, before, sizeof(w9));
+   CHECK(w9[0] == UINT32_C(0x40000001) && w9[1] == UINT32_MAX);
+   CHECK(w9[2] == (fast->draw_header_word | (uint32_t)(((ib32.addr + 8u) >> 32) & 0xff)));
+   CHECK(w9[3] == (uint32_t)(ib32.addr + 8u));
+   CHECK(w9[4] == 6u && w9[5] == 1u && w9[6] == 3u);
+
+   /* Subsequent U32 draw needs no restart State Update (28B). */
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 4, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == 28);
+
+   /* Size switch back to U16 with primitive restart enabled declines cleanly. */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable = true;
+   gfx->index.buffer = ib0;
+   gfx->index.size = AGX_INDEX_SIZE_U16;
+   before = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current == before);
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable = false;
+
+   /* Size switch back to U16 with restart disabled stays on fast path (36B). */
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT16);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == 36);
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U16);
+   CHECK(f.cs.restart_index == UINT16_MAX);
 
    /* 6. Valid UINT32 IB rebind (4-byte aligned succeeds, 2-byte aligned declines). */
    arm_fast_for_test(&f, AGX_INDEX_SIZE_U32,
@@ -387,14 +434,79 @@ test_ib_rebinds(void)
    CHECK(f.cs.current == before);
    cmd->sync.xfer_write_count = 0;
 
-   /* 8. Non-native M5 declines IB rebind while unchanged IB still works. */
+   /* 8. M5 (G17S) IB rebind + U16->U32 index-type switch stay on fast path
+    *    and match agx_vdm_draw() byte-for-byte; misaligned/restart-on decline. */
+   f.pdev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.chip = AGX_CHIP_G17S;
+   f.cs.m5_ppp_emitted_valid = true;
    struct hk_addr_range m5_ib = {.addr = UINT64_C(0x40000000), .range = 256};
    arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, m5_ib, false);
+
+   struct hk_addr_range m5_ib2 = {.addr = UINT64_C(0x40000100), .range = 256};
+   gfx->index.buffer = m5_ib2;
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 6, 2, 4, 5, 0));
+   uint32_t m5_ref[12] = {0};
+   struct agx_draw m5_exp_draw = agx_draw_indexed(
+      6, 2, 4, 5, 0, m5_ib2.addr, m5_ib2.range, AGX_INDEX_SIZE_U16, false);
+   uint32_t *m5_ref_end = agx_vdm_draw(
+      m5_ref, agx_vdm_index_list_record_chip(AGX_CHIP_G17S), m5_exp_draw,
+      AGX_PRIMITIVE_TRIANGLES, UINT16_MAX);
+   const size_t m5_exp_bytes = (size_t)((uint8_t *)m5_ref_end - (uint8_t *)m5_ref);
+   CHECK((size_t)((uint8_t *)f.cs.current - before) == m5_exp_bytes);
+   CHECK(memcmp(before, m5_ref, m5_exp_bytes) == 0);
+   CHECK(fast->index_buffer.addr == m5_ib2.addr &&
+         fast->index_buffer.range == m5_ib2.range);
+
+   /* M5 U16 -> U32 index-type switch via vk_cmd_set_index_buffer_type(). */
+   struct hk_addr_range m5_ib32 = {.addr = UINT64_C(0x40000400), .range = 512};
+   gfx->index.buffer = m5_ib32;
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   vk_cmd_set_index_buffer_type(&cmd->vk, VK_INDEX_TYPE_UINT32);
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 9, 1, 2, -3, 0));
+   CHECK(fast->index_size == AGX_INDEX_SIZE_U32);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   struct agx_draw m5_exp_draw32 = agx_draw_indexed(
+      9, 1, 2, -3, 0, m5_ib32.addr, m5_ib32.range, AGX_INDEX_SIZE_U32, false);
+   uint32_t *m5_ref32_end = agx_vdm_draw(
+      m5_ref, agx_vdm_index_list_record_chip(AGX_CHIP_G17S), m5_exp_draw32,
+      AGX_PRIMITIVE_TRIANGLES, UINT32_MAX);
+   const size_t m5_exp32_bytes =
+      (size_t)((uint8_t *)m5_ref32_end - (uint8_t *)m5_ref);
+   CHECK((size_t)((uint8_t *)f.cs.current - before) == m5_exp32_bytes);
+   CHECK(memcmp(before, m5_ref, m5_exp32_bytes) == 0);
+
+   /* M5 misaligned U32 IB declines cleanly. */
    gfx->index.buffer =
-      (struct hk_addr_range){.addr = UINT64_C(0x40000100), .range = 256};
+      (struct hk_addr_range){.addr = UINT64_C(0x40000402), .range = 512};
    before = f.cs.current;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    CHECK(f.cs.current == before);
+
+   /* 9. Identical hk_CmdBindIndexBuffer2KHR rebind is a no-op (does not bump
+    *    dyn->generation or dirty IA_PRIMITIVE_RESTART_INDEX). */
+   struct hk_buffer dummy_ib = {0};
+   vk_object_base_init(&f.dev.vk, &dummy_ib.vk.base, VK_OBJECT_TYPE_BUFFER);
+   dummy_ib.vk.size = 512;
+   dummy_ib.vk.device_address = UINT64_C(0x50000000);
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   const uint32_t gen_before = cmd->vk.dynamic_graphics_state.generation;
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == gen_before);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+   /* Custom restart index must still be invalidated on same-buffer rebind. */
+   cmd->vk.dynamic_graphics_state.ia.primitive_restart_index = 0x1234u;
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&dummy_ib), 0, 512,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(cmd->vk.dynamic_graphics_state.ia.primitive_restart_index == UINT16_MAX);
+   vk_object_base_finish(&dummy_ib.vk.base);
 
    fixture_fini(&f);
    printf("PASS test_ib_rebinds\n");
@@ -623,10 +735,431 @@ test_vb_rebinds_and_rollback(void)
    printf("PASS test_vb_rebinds_and_rollback\n");
 }
 
+static void
+test_multi_draw(enum agx_chip chip, bool indexed, bool shared_offset,
+                bool restart_record)
+{
+   /* VkMultiDrawInfoEXT is a prefix of VkMultiDrawIndexedInfoEXT. The padding
+    * makes the stride differ from either; one element is empty. */
+   static const struct {
+      VkMultiDrawIndexedInfoEXT info;
+      uint32_t pad;
+   } el[] = {
+      {{0, 9, 0}, ~0u},  {{6, 0, 9}, ~0u},     {{3, 6, -4}, ~0u},
+      {{0, 3, 0}, ~0u},  {{12, 9, 1000}, ~0u}, {{509, 3, 7}, ~0u},
+   };
+   const int32_t offset = -11;
+   const struct hk_addr_range ib = {.addr = UINT64_C(0x5110000002),
+                                    .range = 1024};
+   static struct test_fixture f[2];
+
+   for (unsigned multi = 0; multi < 2; ++multi) {
+      fixture_init(&f[multi]);
+      f[multi].pdev.dev.chip = chip;
+      f[multi].dev.dev.chip = chip;
+      struct hk_cs *cs = &f[multi].cs;
+      /* An empty stream could defer the draw to FS2CS. */
+      cs->stats.cmds = 1;
+      cs->g17p_primitive_bound = 0;
+      arm_fast_for_test(&f[multi], AGX_INDEX_SIZE_U16, ib,
+                        agx_chip_native_agx3(chip));
+
+      struct hk_agx3_direct_draw_fast *fast =
+         &f[multi].cmd.state.gfx.direct_draw_fast;
+      fast->indexed = indexed;
+      fast->emit_restart_record = restart_record;
+      if (!indexed)
+         fast->draw_header_word = (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+                                  (AGX_PRIMITIVE_TRIANGLES << 8);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f[multi].cmd);
+      if (multi && indexed) {
+         hk_CmdDrawMultiIndexedEXT(cb, ARRAY_SIZE(el), &el[0].info, 2, 5,
+                                   sizeof(el[0]),
+                                   shared_offset ? &offset : NULL);
+      } else if (multi) {
+         hk_CmdDrawMultiEXT(cb, ARRAY_SIZE(el),
+                            (const VkMultiDrawInfoEXT *)&el[0].info, 2, 5,
+                            sizeof(el[0]));
+      } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(el); ++i) {
+            const VkMultiDrawIndexedInfoEXT d = el[i].info;
+            if (indexed)
+               hk_CmdDrawIndexed(cb, d.indexCount, 2, d.firstIndex,
+                                 shared_offset ? offset : d.vertexOffset, 5);
+            else
+               hk_CmdDraw(cb, d.indexCount, 2, d.firstIndex, 5);
+         }
+      }
+
+      CHECK(fast->valid && fast->arm_state == HK_AGX3_ARM_USED);
+      CHECK(cs->stats.calls == ARRAY_SIZE(el) - 1);
+      CHECK(cs->stats.cmds == ARRAY_SIZE(el));
+   }
+
+   const size_t size_B = (uint8_t *)f[0].cs.current - f[0].vdm_buf;
+   CHECK(size_B > 0);
+   CHECK((size_t)((uint8_t *)f[1].cs.current - f[1].vdm_buf) == size_B);
+   CHECK(memcmp(f[0].vdm_buf, f[1].vdm_buf, size_B) == 0);
+   CHECK(f[0].cs.g17p_primitive_bound == f[1].cs.g17p_primitive_bound);
+
+   fixture_fini(&f[0]);
+   fixture_fini(&f[1]);
+}
+
+/* A pass that starts with few primitives is not a small one when a cached draw
+ * adds many. */
+static void
+test_primitive_bound(enum agx_chip chip, bool indexed)
+{
+   const uint32_t limit = HK_G17P_NO_OVERFLOW_PRIMITIVES;
+   const struct {
+      uint32_t before, count;
+      bool small;
+   } cases[] = {
+      {0, 3, true},
+      {4, 3000000, false},
+      {10, 3000000, false},
+      {10, limit - 10, true},
+      {10, limit - 9, false},
+      {limit, 1, false},
+      {limit, 3000000, false},
+   };
+   const struct hk_addr_range ib = {.addr = UINT64_C(0x5110000000),
+                                    .range = 16 * 1024 * 1024};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.pdev.dev.chip = chip;
+      f.dev.dev.chip = chip;
+      /* One primitive per vertex. */
+      f.cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+         VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      /* An empty stream could defer the draw to FS2CS. */
+      f.cs.stats.cmds = 1;
+      f.cs.g17p_primitive_bound = cases[i].before;
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib, agx_chip_native_agx3(chip));
+
+      struct hk_agx3_direct_draw_fast *fast =
+         &f.cmd.state.gfx.direct_draw_fast;
+      fast->indexed = indexed;
+      if (!indexed)
+         fast->draw_header_word = (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+                                  (AGX_PRIMITIVE_TRIANGLES << 8);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      if (indexed)
+         hk_CmdDrawIndexed(cb, cases[i].count, 1, 0, 0, 0);
+      else
+         hk_CmdDraw(cb, cases[i].count, 1, 0, 0);
+
+      /* The cached path recorded it. */
+      CHECK(fast->valid && fast->arm_state == HK_AGX3_ARM_USED);
+      CHECK(f.cs.stats.calls == 1);
+      CHECK(f.cs.g17p_primitive_bound ==
+            (uint64_t)cases[i].before + cases[i].count);
+      CHECK((f.cs.g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES) ==
+            cases[i].small);
+
+      fixture_fini(&f);
+   }
+}
+
+static void
+test_fast_draw_def_buf_range_cache(void)
+{
+   /* Helper: attach a preceding CDM stream + deferred placed-buffer barrier
+    * covering [barrier_lo, barrier_lo + barrier_sz) onto the fixture. */
+   struct hk_buffer vb_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = UINT64_C(0x60000000),
+         .size = 0x10000,
+      },
+   };
+   struct hk_buffer ib_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = UINT64_C(0x10000000),
+         .size = 0x10000,
+      },
+   };
+
+   /* 1. Unchanged non-overlapping VB/IB on the fast direct draw path:
+    * Draw 1 scans once and caches; Draw 2..N stay O(1) and skip re-entry;
+    * rebinding VB to same buffer at larger size or different offset re-checks
+    * and stalls TA. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      struct hk_cs c0;
+      memset(&c0, 0, sizeof(c0));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_2_INDEX_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&vb_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      CHECK(cmd->sync.def_buf_barrier_count == 1 &&
+            cmd->sync.def_buf_barrier_vb_mask == BITFIELD_BIT(0));
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      /* Bind disjoint VB0 [0x60000000, +0x400) and IB0 [0x10000000, +0x400). */
+      const struct hk_addr_range vb0 = {vb_buf.vk.device_address, 0x400};
+      const struct hk_addr_range ib0 = {ib_buf.vk.device_address, 0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb0);
+      gfx->descriptors.root.draw.attrib_base[0] = vb0.addr;
+      gfx->descriptors.root.draw.attrib_base[1] = vb0.addr + 16;
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      memset(fast, 0, sizeof(*fast));
+      CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &f.linked_vs, fast));
+      fast->hw_vs = hw_vs;
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib0, true);
+      fast->hw_vs = hw_vs;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+
+      /* Draw 1 checks VB+IB, finds no overlap, and caches checked state. */
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_checked && f.cs.sync.vtx_ib_checked);
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      /* Draw 2 with unchanged bindings must NOT re-enter the range scan.
+       * Probe by shifting the deferred range without bumping gen. */
+      const uint64_t orig_lo = cmd->sync.def_buf_barriers[0].lo;
+      const uint64_t orig_hi = cmd->sync.def_buf_barriers[0].hi;
+      cmd->sync.def_buf_barriers[0].lo = vb0.addr;
+      cmd->sync.def_buf_barriers[0].hi = vb0.addr + vb0.range;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_def_mask == 0);
+      cmd->sync.def_buf_barriers[0].lo = orig_lo;
+      cmd->sync.def_buf_barriers[0].hi = orig_hi;
+
+      /* Rebind VB0 to SAME buffer: mode 0 = same offset + larger size;
+       * mode 1 = different offset overlapping [0x60001000, 0x60003000). */
+      const struct hk_addr_range vb_ov =
+         mode == 0 ? (struct hk_addr_range){vb_buf.vk.device_address, 0x1800}
+                   : (struct hk_addr_range){vb_buf.vk.device_address + 0x1800,
+                                            0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb_ov);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+      CHECK(f.cs.sync.vtx_vb_def_mask == BITFIELD_BIT(0));
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      fixture_fini(&f);
+   }
+
+   /* 2. IB rebind via hk_CmdBindIndexBuffer2KHR to same buffer at different
+    * offset or larger size re-checks on fast direct draw and stalls TA. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      struct hk_cs c0;
+      memset(&c0, 0, sizeof(c0));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_INDEX_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&ib_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      const struct hk_addr_range vb0 = {vb_buf.vk.device_address, 0x400};
+      const struct hk_addr_range ib0 = {ib_buf.vk.device_address, 0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb0);
+      hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                                hk_buffer_to_handle(&ib_buf), 0, 0x400,
+                                VK_INDEX_TYPE_UINT16);
+      vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib0, true);
+      fast->hw_vs = hw_vs;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                                hk_buffer_to_handle(&ib_buf),
+                                mode == 0 ? 0 : 0x1800,
+                                mode == 0 ? 0x1800 : 0x400,
+                                VK_INDEX_TYPE_UINT16);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+      CHECK(f.cs.sync.vtx_vb_def_mask == BITFIELD_BIT(0));
+
+      fixture_fini(&f);
+   }
+
+   /* 3. Secondary-CB invalidation (hk_cmd_invalidate_graphics_state) resets
+    * vertex_buffer_generation to 0 and MUST clear checked state on open,
+    * pass-merge, and suspended streams so a post-secondary VB bind reaching
+    * the same generation number cannot collide and skip checking. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+      struct hk_cs c0, pm_cs, susp_cs;
+      memset(&c0, 0, sizeof(c0));
+      memset(&pm_cs, 0, sizeof(pm_cs));
+      memset(&susp_cs, 0, sizeof(susp_cs));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&vb_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      /* Pre-secondary: bind disjoint VB0 -> vertex_buffer_generation == 1. */
+      hk_cmd_bind_vertex_buffer(
+         cmd, 0, (struct hk_addr_range){vb_buf.vk.device_address, 0x400});
+      CHECK(gfx->vertex_buffer_generation == 1);
+      hk_note_pre_raster_images_ex(cmd, &f.cs, false);
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_checked && f.cs.sync.vtx_vb_checked_gen == 1);
+
+      pm_cs.sync.vtx_vb_checked = true;
+      pm_cs.sync.vtx_ib_checked = true;
+      pm_cs.sync.vtx_ind_checked = true;
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = &pm_cs;
+      susp_cs.sync.vtx_vb_checked = true;
+      susp_cs.sync.vtx_ib_checked = true;
+      susp_cs.sync.vtx_ind_checked = true;
+      cmd->suspended_pass.valid = true;
+      cmd->suspended_pass.cs = &susp_cs;
+
+      hk_cmd_invalidate_graphics_state(cmd);
+      CHECK(gfx->vertex_buffer_generation == 0);
+      CHECK(!f.cs.sync.vtx_vb_checked && !f.cs.sync.vtx_ib_checked &&
+            !f.cs.sync.vtx_ind_checked);
+      CHECK(!pm_cs.sync.vtx_vb_checked && !pm_cs.sync.vtx_ib_checked &&
+            !pm_cs.sync.vtx_ind_checked);
+      CHECK(!susp_cs.sync.vtx_vb_checked && !susp_cs.sync.vtx_ib_checked &&
+            !susp_cs.sync.vtx_ind_checked);
+
+      /* Post-secondary: bind OVERLAPPING VB0 -> vertex_buffer_generation == 1
+       * again! Must NOT collide with pre-secondary vtx_vb_checked_gen == 1. */
+      gfx->shaders[MESA_SHADER_VERTEX] = f.vs_api;
+      hk_cmd_bind_vertex_buffer(
+         cmd, 0,
+         (struct hk_addr_range){vb_buf.vk.device_address + 0x1800, 0x400});
+      CHECK(gfx->vertex_buffer_generation == 1);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, false));
+      hk_note_pre_raster_images_ex(cmd, &f.cs, false);
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_fast_draw_def_buf_range_cache\n");
+}
+
 int
 main(void)
 {
    test_ib_rebinds();
    test_vb_rebinds_and_rollback();
+   test_fast_draw_def_buf_range_cache();
+
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      test_multi_draw(chips[c], false, false, false);
+      test_multi_draw(chips[c], true, false, false);
+      test_multi_draw(chips[c], true, true, false);
+      if (agx_chip_native_agx3(chips[c]))
+         test_multi_draw(chips[c], true, false, true);
+      test_primitive_bound(chips[c], false);
+      test_primitive_bound(chips[c], true);
+   }
    return 0;
 }

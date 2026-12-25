@@ -302,6 +302,97 @@ hk_compressed_mip_level_through_pbe(enum agx_chip chip, uint32_t src_width,
    return hk_mip_level_through_pbe(chip, width, height);
 }
 
+/* Whether a format is eligible for the HAL200/AGX3B (or AGX2 compressed)
+ * compute mip blit path. UNORM8x4 is shared with AGX2; R16G16B16A16_SFLOAT
+ * is native AGX3B/Gen9 only (8 B/texel raw GPU-tiled write + 16x16
+ * uncompressed metadata mark). */
+static inline bool
+hk_g17p_mip_blit_format_supported(enum agx_chip chip, VkFormat format)
+{
+   if (format == VK_FORMAT_R8G8B8A8_UNORM ||
+       format == VK_FORMAT_B8G8R8A8_UNORM)
+      return true;
+   return agx_chip_native_agx3(chip) &&
+          format == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+/* Format-aware PBE crossover for compressed compute mip blits.
+ * R16G16B16A16_SFLOAT does not use the 4 B/texel compute block-mip PBE path,
+ * so levels at or above the raw-compute crossover stay on a render pass while
+ * smaller levels (such as 1x1..256x256 cubemap mips) run in compute. */
+static inline bool
+hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
+                                                VkFormat format,
+                                                uint32_t src_width,
+                                                uint32_t src_height,
+                                                uint32_t width,
+                                                uint32_t height)
+{
+   if (format == VK_FORMAT_R16G16B16A16_SFLOAT)
+      return hk_mip_level_through_pbe(chip, width, height);
+   return hk_compressed_mip_level_through_pbe(chip, src_width, src_height,
+                                              width, height);
+}
+
+/* Whether a chip supports the AGX3 compute copy from a losslessly compressed
+ * colour source into an uncompressed destination. The shader reads through
+ * the hardware texture unit (nir_txf) and writes raw AIL tiles/rows
+ * (nir_store_global), so it applies across every AGX3 family (Gen9/HAL200 and
+ * Gen10/HAL300, including AGX3D). AGX2 already uses compute imageblock copies
+ * in vk_meta_copy_image(). */
+static inline bool
+hk_agx3_comp_src_copy_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Four-channel 8-bit UNORM formats that libagx_resolve_unorm8x4 averages
+ * directly byte-by-byte without channel conversion when src and dst have the
+ * same format. sRGB formats are excluded because resolve averages in linear
+ * space. */
+static inline bool
+hk_raw_resolve_unorm8x4_format_supported(VkFormat format)
+{
+   return format == VK_FORMAT_R8G8B8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+}
+
+/* Bitwise-exact channel packing modes for AGX3 compute copies from a
+ * losslessly compressed colour source into an uncompressed destination. Every
+ * admitted mode uses the canonical UINT view of the source's AIL compression
+ * channel class (ail_is_view_compatible()), preserving all bit patterns
+ * including non-canonical NaNs, subnormals, and negative SNORM encodings. */
+enum hk_g17p_comp_src_copy_mode {
+   HK_G17P_COMP_SRC_COPY_UNSUPPORTED = 0,
+   HK_G17P_COMP_SRC_COPY_R8,
+   HK_G17P_COMP_SRC_COPY_R8G8,
+   HK_G17P_COMP_SRC_COPY_R16,
+   HK_G17P_COMP_SRC_COPY_R8G8B8A8,
+   HK_G17P_COMP_SRC_COPY_R16G16,
+   HK_G17P_COMP_SRC_COPY_R32,
+   HK_G17P_COMP_SRC_COPY_R10G10B10A2,
+   HK_G17P_COMP_SRC_COPY_R16G16B16A16,
+   HK_G17P_COMP_SRC_COPY_R32G32,
+   HK_G17P_COMP_SRC_COPY_R32G32B32A32,
+};
+
+/* Map a compressed colour source format to its bitwise-exact integer view
+ * format, packing mode, and element byte size for HAL200/AGX3B compute
+ * compressed-src -> uncompressed-dst copies. Returns false for formats
+ * without an integer canonical compression view (e.g. R5G6B5, B10G11R11,
+ * E5B9G9R9) or non-colour formats. */
+bool hk_g17p_comp_src_copy_format(VkFormat src_format,
+                                  enum hk_g17p_comp_src_copy_mode *mode_out,
+                                  VkFormat *view_format_out,
+                                  uint32_t *blocksize_B_out);
+
+/* Return true when two GPU virtual address ranges [a_addr, a_addr + a_size)
+ * and [b_addr, b_addr + b_size) overlap, or when either range is unbound,
+ * empty, or overflows 64-bit addressing. */
+bool hk_g17p_va_ranges_overlap(uint64_t a_addr, uint64_t a_size,
+                               uint64_t b_addr, uint64_t b_size);
+
 /* The 16x16 metadata tiles of one compressed level, as libagx_fast_clear
  * indexes them: the low bits of both tile coordinates interleave (X in the
  * even bits) up to the smaller grid dimension rounded to a power of two, and
@@ -330,9 +421,39 @@ struct hk_agx3_compressed_buf2img_grid {
    uint32_t groups_y;
 };
 
+/* Whether a chip supports the AGX3 Gen10 compressed buffer-to-image compute
+ * upload. Admission follows the HAL300 / Gen10 compressed storage PBE path so
+ * AGX3D (G18G) is admitted alongside AGX3C (M5). */
+static inline bool
+hk_agx3_compressed_buf2img_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip) &&
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
 /* Whether a canonical integer storage-PBE view format is supported by the
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
 bool hk_agx3_compressed_buf2img_view_format_supported(VkFormat view_format);
+
+/* Dispatch grid for the AGX3 Gen10 compressed-destination image-to-image
+ * compute copy. Each 16x16 workgroup aligns to 16x16 (and 16x8 for 16B)
+ * compression blocks with each 32-lane warp writing one contiguous 8x4
+ * Morton subtile inside a single block. */
+struct hk_agx3_gen10_copy_grid {
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t groups_x;
+   uint32_t groups_y;
+};
+
+/* Whether a canonical integer storage-PBE view format is supported by the
+ * AGX3 Gen10 compressed-destination compute image copy. */
+bool hk_agx3_gen10_copy_view_format_supported(VkFormat view_format);
+
+bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
+                                  uint32_t height, uint32_t max_groups_x,
+                                  uint32_t max_groups_y,
+                                  struct hk_agx3_gen10_copy_grid *grid);
 
 /* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
  * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
@@ -411,3 +532,37 @@ bool hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
                                             uint64_t src_addr, uint64_t src_off,
                                             uint64_t src_layout_size_B,
                                             uint64_t slice_B);
+
+struct hk_1to1_rgba8_blit_plan {
+   uint32_t src_x0;
+   uint32_t src_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   bool flip_x;
+   bool flip_y;
+   bool exact_tile;
+};
+
+/* Whether a 1:1 blit between two 8-bit 4-channel UNORM or sRGB color formats
+ * is a pure channel copy or R<->B swizzle without colorspace conversion.
+ * Sets *swap_rb_out when red and blue must be exchanged. */
+bool hk_1to1_rgba8_blit_formats(VkFormat src_format, VkFormat dst_format,
+                                bool *swap_rb_out);
+
+/* Validate and normalize one 2D 1:1 (unscaled, optionally X/Y-flipped) blit
+ * region against source and destination mip extents. src_x0/src_y0 name the
+ * source texel corresponding to destination (dst_x0, dst_y0): the minimum
+ * source coordinate when unflipped, or the maximum inclusive coordinate when
+ * flipped along that axis. */
+bool hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
+                                    uint32_t src_mip_w, uint32_t src_mip_h,
+                                    uint32_t dst_mip_w, uint32_t dst_mip_h,
+                                    struct hk_1to1_rgba8_blit_plan *plan);
+
+/* Whether a 1:1 blit into a linear 4-byte-per-texel destination slice can use
+ * 128-bit coalesced uvec4 stores with a 32-bit uvec4 element index. */
+bool hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
+                                        uint32_t dst_pitch_B, uint32_t width,
+                                        uint32_t height);

@@ -11,6 +11,14 @@
 
 #include <errno.h>
 #include "drm-uapi/drm.h"
+#ifndef _WIN32
+#include <poll.h>
+#include <unistd.h>
+#include <sys/eventfd.h>
+#endif
+#ifdef HAVE_LIBDRM
+#include <xf86drm.h>
+#endif
 
 #include "agx_compile.h"
 #include "agx_pack.h"
@@ -224,6 +232,295 @@ hk_query_report_map(struct hk_device *dev, struct hk_query_pool *pool,
    }
 }
 
+static bool
+hk_as_property_kind(VkQueryType queryType, uint32_t *kind_out)
+{
+   switch (queryType) {
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+      *kind_out = 0;
+      return true;
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+      *kind_out = 1;
+      return true;
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+      *kind_out = 2;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Explicit weak tail for pure-buffer precompiled query helpers when the
+ * caller (or stream close) supplies the visibility flush explicitly. */
+static inline enum agx_barrier
+hk_query_explicit_barrier(const struct hk_device *dev)
+{
+   return hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
+/* Flush a standalone or closing query stream with memory/wide-visibility scope
+ * only where aliasing, visible-completion, or G15 cross-engine visibility
+ * requires it, keeping single-die AGX3B/C device-scoped otherwise. */
+static inline void
+hk_query_flush_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!cs)
+      return;
+   const bool need_mem =
+      hk_cmd_alias_scope(cmd) || hk_cdm_visible_completion(dev) ||
+      agx_chip_indirect_geometry_flush(dev->dev.chip);
+   if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_cdm_visibility_flush(dev, cs, need_mem);
+   }
+   if (!need_mem)
+      hk_cdm_note_alias_site(cmd, cs);
+}
+
+/* Publish @count 32-bit availability stores (value = 1) after an explicit
+ * hk_cdm_publish_flush() without emitting per-store flushes or poisoning
+ * cdm_stream_has_images. */
+static void
+hk_query_publish_avail_addrs(struct hk_cmd_buffer *cmd, const uint64_t *addrs,
+                             uint32_t count)
+{
+   if (!count)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const enum agx_barrier barrier = hk_query_explicit_barrier(dev);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+
+   if (count == 1) {
+      libagx_write_u32(cmd, agx_1d(1), barrier, addrs[0], 1);
+   } else {
+      struct libagx_imm_write stack_writes[64];
+      struct libagx_imm_write *writes =
+         count <= ARRAY_SIZE(stack_writes)
+            ? stack_writes
+            : malloc(count * sizeof(*writes));
+      if (!writes) {
+         cmd->state.xfer_global_store_recording = was_global_store;
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+         writes[i] = (struct libagx_imm_write){
+            .address = addrs[i],
+            .value = 1,
+            .kind = LIBAGX_IMM_WRITE_STORE,
+         };
+      }
+      const uint64_t params =
+         hk_pool_upload(cmd, writes, count * sizeof(*writes), 16);
+      if (writes != stack_writes)
+         free(writes);
+      if (!vk_command_buffer_has_error(&cmd->vk))
+         libagx_write_u32s(cmd, agx_1d(count), barrier, params);
+   }
+
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.cs &&
+       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end)
+      cmd->current_cs.cs->has_unflushed_xfer_write = true;
+}
+
+void
+hk_cmd_write_as_properties_batch(
+   struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
+   uint32_t count)
+{
+   if (!count)
+      return;
+
+   VkCommandBuffer commandBuffer = hk_cmd_buffer_to_handle(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool soft_as = !dev->g17p_native_as && !dev->m5_native_as &&
+                        dev->vk.as_build_ops != NULL;
+   hk_cmd_split_compute_before_query_access(cmd, writes[0].pool->handle);
+   struct hk_cs *cs = hk_query_command_cs(cmd);
+   if (!cs)
+      return;
+
+   if (soft_as) {
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_as_pending_prop_write *w = &writes[i];
+         VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
+         const uint64_t report_addr =
+            hk_query_report_addr(dev, w->pool, w->query);
+         hk_primary_private_begin(
+            cmd, hk_primary_private_proof(w->pool->bo, report_addr,
+                                          sizeof(uint64_t)));
+         hk_soft_as_write_property(commandBuffer, as, w->query_type,
+                                   report_addr);
+         hk_primary_private_end(cmd);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+   } else {
+      /* Each launch only reads its structure and writes one report, and no
+       * report is written twice without a reset in between: let them overlap
+       * across every GPU generation. Emit the single pre-batch visibility flush
+       * lazily right before the first launch so OOM in metadata/vertex-table
+       * setup stops before touching the control stream. */
+      const bool need_mem = hk_cmd_alias_scope(cmd);
+      bool pre_flushed = false;
+      const enum agx_barrier barrier =
+         hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
+            ? AGX_BARRIER_OVERLAP
+            : AGX_BARRIER_ALL;
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_as_pending_prop_write *w = &writes[i];
+         VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
+         const uint64_t report_addr =
+            hk_query_report_addr(dev, w->pool, w->query);
+         if (dev->g17p_native_as) {
+            uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
+            if (!metadata) {
+               cmd->state.xfer_global_store_recording = was_global_store;
+               return;
+            }
+            if (!pre_flushed) {
+               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               if (vk_command_buffer_has_error(&cmd->vk)) {
+                  cmd->state.xfer_global_store_recording = was_global_store;
+                  return;
+               }
+               hk_cdm_visibility_flush(dev, cs, need_mem);
+               if (!need_mem)
+                  hk_cdm_note_alias_site(cmd, cs);
+               cs->overlap_precomp_end = NULL;
+               pre_flushed = true;
+            }
+            hk_primary_private_begin(
+               cmd, hk_primary_private_proof(w->pool->bo, report_addr,
+                                             sizeof(uint64_t)));
+            libagx_gen1_as_property(
+               cmd, agx_1d(1), barrier,
+               vk_acceleration_structure_get_va(as), metadata,
+               report_addr,
+               w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                  ? 0
+               : w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR
+                  ? 1
+               : w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+                  ? 2
+                  : 3,
+               0, as->size);
+            hk_primary_private_end(cmd);
+         } else {
+            uint32_t kind = 0;
+            hk_as_property_kind(w->query_type, &kind);
+            if (!pre_flushed) {
+               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               if (vk_command_buffer_has_error(&cmd->vk)) {
+                  cmd->state.xfer_global_store_recording = was_global_store;
+                  return;
+               }
+               hk_cdm_visibility_flush(dev, cs, need_mem);
+               if (!need_mem)
+                  hk_cdm_note_alias_site(cmd, cs);
+               cs->overlap_precomp_end = NULL;
+               pre_flushed = true;
+            }
+            hk_primary_private_begin(
+               cmd, hk_primary_private_proof(w->pool->bo, report_addr,
+                                             sizeof(uint64_t)));
+            libagx_agx3_as_property(
+               cmd, agx_1d(1), barrier,
+               ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
+               report_addr, kind);
+            hk_primary_private_end(cmd);
+         }
+         if (vk_command_buffer_has_error(&cmd->vk)) {
+            cmd->state.xfer_global_store_recording = was_global_store;
+            return;
+         }
+      }
+      cmd->state.xfer_global_store_recording = was_global_store;
+   }
+
+   cs = hk_cmd_buffer_get_cs(cmd, true);
+   if (!cs)
+      return;
+   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_publish_flush(dev, cs);
+
+   /* Acceleration-structure property pools have no kernel timestamp binding
+    * (pool->handle), so publishing availability touches nothing the kernel
+    * publishes. Coalesce contiguous 32-bit availability slots into one meta
+    * fill per run where supported, and otherwise pack all remaining
+    * availability stores into a single libagx_write_u32[s] launch behind the
+    * one publish flush above. */
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   uint32_t i = 0;
+   while (i < count) {
+      struct hk_query_pool *pool = writes[i].pool;
+      uint32_t first = writes[i].query;
+      if (hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift)) {
+         uint32_t run = 1;
+         while (i + run < count && writes[i + run].pool == pool &&
+                writes[i + run].query == first + run)
+            run++;
+         const uint64_t avail_addr = hk_query_available_addr(pool, first);
+         const uint64_t avail_size = (uint64_t)run * sizeof(uint32_t);
+         cmd->state.xfer_global_store_recording = true;
+         hk_primary_private_begin(
+            cmd, hk_primary_private_proof(pool->bo, avail_addr, avail_size));
+         hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, avail_addr,
+                                avail_size, 1);
+         hk_primary_private_end(cmd);
+         cmd->state.xfer_global_store_recording = was_global_store;
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         i += run;
+         continue;
+      }
+
+      uint32_t run = 1;
+      while (i + run < count &&
+             !hk_query_reset_publish_meta_fill(dev->dev.chip,
+                                               writes[i + run].pool->avail_shift))
+         run++;
+
+      uint64_t stack_addrs[64];
+      uint64_t *addrs =
+         run <= ARRAY_SIZE(stack_addrs) ? stack_addrs : malloc(run * sizeof(*addrs));
+      if (!addrs) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      bool proven = true;
+      for (uint32_t j = 0; j < run; ++j) {
+         addrs[j] =
+            hk_query_available_addr(writes[i + j].pool, writes[i + j].query);
+         if (!hk_primary_private_proof(writes[i + j].pool->bo, addrs[j],
+                                       sizeof(uint32_t)))
+            proven = false;
+      }
+      hk_primary_private_begin(cmd, proven);
+      hk_query_publish_avail_addrs(cmd, addrs, run);
+      hk_primary_private_end(cmd);
+      if (addrs != stack_addrs)
+         free(addrs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      i += run;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWriteAccelerationStructuresPropertiesKHR(
    VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount,
@@ -231,22 +528,11 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
    VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    uint32_t kind;
-   switch (queryType) {
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
-      kind = 0;
-      break;
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
-      kind = 1;
-      break;
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
-      kind = 2;
-      break;
-   default:
+   if (!hk_as_property_kind(queryType, &kind)) {
+      hk_copy_pending_drain(cmd);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -256,53 +542,43 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
        pool->vk.query_type != queryType ||
        firstQuery > pool->vk.query_count ||
        accelerationStructureCount > pool->vk.query_count - firstQuery) {
+      hk_copy_pending_drain(cmd);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
    if (!accelerationStructureCount)
       return;
-   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
-   if (!hk_query_command_cs(cmd))
-      return;
-   for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
-      VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
-      if (soft_as) {
-         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
-         hk_primary_private_begin(
-            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
-         hk_soft_as_write_property(commandBuffer, as, queryType, report_addr);
-      } else if (dev->g17p_native_as) {
-         uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
-         uint64_t entry;
-         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
-            return;
-         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
-         hk_primary_private_begin(
-            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
-         libagx_gen1_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
-            vk_acceleration_structure_get_va(as),
-            metadata, report_addr,
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3,
-            entry, as->size);
-      } else {
-         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
-         hk_primary_private_begin(
-            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
-         libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
-            ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
-            report_addr, kind);
-      }
-      hk_primary_private_end(cmd);
-      if (vk_command_buffer_has_error(&cmd->vk))
+   if (unlikely(cmd->as_build_pending.infos.size) && !soft_as) {
+      hk_copy_pending_drain_buffers(cmd);
+      hk_tiled_upload_pending_drain(cmd);
+      if (hk_as_build_pending_try_queue_prop_writes(
+             cmd, accelerationStructureCount, pAccelerationStructures,
+             queryType, pool, firstQuery))
          return;
-      /* Acceleration-structure property pools have no kernel timestamp
-       * binding (pool->handle), so this store touches nothing the kernel
-       * publishes. */
-      hk_queue_write_bo(cmd, pool->bo, hk_query_available_addr(pool, firstQuery + i),
-                        1, false);
    }
+
+   hk_copy_pending_drain(cmd);
+
+   struct hk_as_pending_prop_write stack_writes[64];
+   struct hk_as_pending_prop_write *writes =
+      accelerationStructureCount <= ARRAY_SIZE(stack_writes)
+         ? stack_writes
+         : malloc(accelerationStructureCount * sizeof(*writes));
+   if (!writes) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
+      writes[i] = (struct hk_as_pending_prop_write){
+         .as = pAccelerationStructures[i],
+         .query_type = queryType,
+         .pool = pool,
+         .query = firstQuery + i,
+      };
+   }
+   hk_cmd_write_as_properties_batch(cmd, writes, accelerationStructureCount);
+   if (writes != stack_writes)
+      free(writes);
 }
 
 static void
@@ -405,7 +681,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    if (need_flush)
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued writes");
 
@@ -444,6 +720,9 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       heaps_only &= w->kind == LIBAGX_IMM_WRITE_HEAP_RESET;
    if (heaps_only)
       hk_zclear_internal_begin(cmd);
+   const enum agx_barrier base_barrier = hk_query_explicit_barrier(dev);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    if (pin) {
       /* End-of-stream writes belong to this exact stream. Pin it while the
        * common helper obtains its CDM stream so writes stay ordered in place. */
@@ -453,15 +732,31 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cmd->sync.pin_cs = true;
       hk_primary_private_begin(cmd, !unproven);
       if (ordered && count > 1) {
-         libagx_write_u32s_ordered(cmd, agx_1d(1), AGX_BARRIER_ALL, params,
-                                   count);
+         libagx_write_u32s_ordered(cmd, agx_1d(1), base_barrier, params, count);
       } else {
-         libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL, params);
+         libagx_write_u32s(cmd, agx_1d(count), base_barrier, params);
       }
       hk_primary_private_end(cmd);
+      cmd->state.xfer_global_store_recording = was_global_store;
       if (heaps_only)
          hk_zclear_internal_end(cmd);
       struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+      if (!vk_command_buffer_has_error(&cmd->vk)) {
+         if (heaps_only && !need_flush) {
+            const bool need_mem =
+               hk_cdm_visible_completion(dev) ||
+               agx_chip_indirect_geometry_flush(dev->dev.chip);
+            if (hk_cdm_visibility_flush_needed(dev, dst, need_mem)) {
+               hk_ensure_cs_has_space(cmd, dst, AGX3_CDM_BARRIER_SIZE);
+               if (!vk_command_buffer_has_error(&cmd->vk))
+                  hk_cdm_visibility_flush(dev, dst, need_mem);
+            }
+         } else if (need_flush) {
+            hk_query_flush_stream(cmd, dst);
+         } else if (dst && dst->current == dst->weak_barrier_end) {
+            dst->has_unflushed_xfer_write = true;
+         }
+      }
       cmd->current_cs.cs = (saved == cs) ? dst : saved;
       if (dst != cs && cmd->current_cs.post_gfx == cs)
          cmd->current_cs.post_gfx = dst;
@@ -483,17 +778,33 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* Private only if every queued word was proven when it was queued. */
    hk_primary_private_begin(cmd, !unproven);
    if (ordered && count > 1) {
-      libagx_write_u32s_ordered(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
+      libagx_write_u32s_ordered(cmd, agx_1d(1), base_barrier | AGX_POSTGFX,
                                 params, count);
    } else {
-      libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_POSTGFX,
-                        params);
+      libagx_write_u32s(cmd, agx_1d(count), base_barrier | AGX_POSTGFX, params);
    }
+   cmd->state.xfer_global_store_recording = was_global_store;
    if (heaps_only)
       hk_zclear_internal_end(cmd);
    cmd->sync.heap_reset_recording = saved_heap_rec;
    hk_primary_private_end(cmd);
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      if (heaps_only && !need_flush) {
+         const bool need_mem =
+            hk_cdm_visible_completion(dev) ||
+            agx_chip_indirect_geometry_flush(dev->dev.chip);
+         if (hk_cdm_visibility_flush_needed(dev, dst, need_mem)) {
+            hk_ensure_cs_has_space(cmd, dst, AGX3_CDM_BARRIER_SIZE);
+            if (!vk_command_buffer_has_error(&cmd->vk))
+               hk_cdm_visibility_flush(dev, dst, need_mem);
+         }
+      } else if (need_flush) {
+         hk_query_flush_stream(cmd, dst);
+      } else if (dst && dst->current == dst->weak_barrier_end) {
+         dst->has_unflushed_xfer_write = true;
+      }
+   }
    cmd->state.imm_write_recording = saved_imm_rec;
    cmd->state.deferred_clear_hold = saved_hold;
    if (!vk_command_buffer_has_error(&cmd->vk))
@@ -531,15 +842,23 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          proven = false;
    }
 
-   /* One launch, then one flush for all of them. */
+   /* One launch, then one explicit flush for all of them. */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    hk_primary_private_begin(cmd, proven);
-   libagx_copy_timestamps(cmd, agx_1d(count), AGX_BARRIER_ALL, params.gpu);
+   libagx_copy_timestamps(cmd, agx_1d(count), hk_query_explicit_barrier(dev),
+                          params.gpu);
    hk_primary_private_end(cmd);
+   cmd->state.xfer_global_store_recording = was_global_store;
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
    /* Both words are query memory the launch accesses. */
    struct hk_cs *launch = cmd->current_cs.cs;
+   hk_query_flush_stream(cmd, launch);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
    for (unsigned i = 0; i < count; ++i) {
       hk_cmd_note_query_range(cmd, launch, copies[i].src.handle,
                               copies[i].src.offset_B, sizeof(uint64_t));
@@ -620,16 +939,22 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
     * dEQP-VK.query_pool.occlusion_query.get_results_conservative_size_64_wait_query_without_availability_draw_triangles_discard
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   hk_cdm_cache_flush(dev, cs);
+   hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued write");
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    if (agx_chip_native_agx3(dev->dev.chip)) {
       hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, address,
                              sizeof(value), value);
-      return;
+   } else {
+      libagx_write_u32(cmd, agx_1d(1), hk_query_explicit_barrier(dev), address,
+                       value);
    }
-
-   libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, value);
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.cs &&
+       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end)
+      cmd->current_cs.cs->has_unflushed_xfer_write = true;
 }
 
 /* Version-6 contract: the same write, inside a helper-write scope whose proof
@@ -657,9 +982,17 @@ hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
 
    /* Make the producers' counters visible before the availability word, as
     * hk_queue_write() does. */
-   hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
-   libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, address,
-                    value);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_cdm_publish_flush(dev, cs);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_write_u32(cmd, agx_1d(1), hk_query_explicit_barrier(dev) | AGX_PREGFX,
+                    address, value);
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.pre_gfx &&
+       cmd->current_cs.pre_gfx->current ==
+          cmd->current_cs.pre_gfx->weak_barrier_end)
+      cmd->current_cs.pre_gfx->has_unflushed_xfer_write = true;
 }
 
 static void
@@ -672,8 +1005,16 @@ hk_queue_query_available_write(struct hk_cmd_buffer *cmd,
     * graphics or compute work behind it, while query commands, timestamps,
     * and events still order after it (hk_sync.h). */
    const uint16_t saved_kind = cmd->sync.kind_override;
-   if (after_gfx)
+   if (after_gfx) {
+      /* An open post-graphics stream may be older than a reset of this query,
+       * which would then erase the write. End it if anything was recorded
+       * after it: the write goes to a new stream, after that work. */
+      if (cmd->current_cs.post_gfx &&
+          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                        HK_SYNC_QUERY_SCOPE))
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
       cmd->sync.kind_override = HK_SYNC_STAMP;
+   }
    hk_queue_write_bo(cmd, pool->bo, hk_query_available_addr(pool, query), value,
                      after_gfx);
    cmd->sync.kind_override = saved_kind;
@@ -869,6 +1210,9 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
    const uint32_t kind_override = cmd->sync.kind_override;
 
    /* The counters arrive when the render finishes. */
+   if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                cmd->state.gfx.render.deferred_color_mask))
+      hk_m5_materialize_deferred_colors(cmd, NULL);
    cmd->sync.kind_override = HK_SYNC_ALL;
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
@@ -888,10 +1232,14 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
          .merges = merges,
          .count = count,
       };
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
       hk_primary_private_begin(cmd,
          hk_primary_private_bo(dev->occlusion_queries.bo));
-      libagx_merge_occlusion_struct(cmd, agx_1d(1), AGX_BARRIER_ALL, info);
+      libagx_merge_occlusion_struct(cmd, agx_1d(1),
+                                    hk_query_explicit_barrier(dev), info);
       hk_primary_private_end(cmd);
+      cmd->state.xfer_global_store_recording = was_global_store;
    }
    /* The merged counters and availability words are not recorded as ranges */
    if (cmd->current_cs.cs) {
@@ -899,8 +1247,28 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
       cmd->current_cs.cs->query_access_untracked = true;
    }
 
-   util_dynarray_foreach(&cmd->oq_merged_available, uint64_t, address)
-      hk_queue_write(cmd, *address, 1, false);
+   const uint32_t avail_count =
+      util_dynarray_num_elements(&cmd->oq_merged_available, uint64_t);
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      struct hk_cs *dst_cs = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+      if (avail_count > 0) {
+         hk_ensure_cs_has_space(cmd, dst_cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_publish_flush(dev, dst_cs);
+         const uint64_t *addrs = cmd->oq_merged_available.data;
+         if (avail_count == 1 && agx_chip_native_agx3(dev->dev.chip)) {
+            const bool was_global_store =
+               cmd->state.xfer_global_store_recording;
+            cmd->state.xfer_global_store_recording = true;
+            hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, addrs[0],
+                                   sizeof(uint32_t), 1);
+            cmd->state.xfer_global_store_recording = was_global_store;
+         } else {
+            hk_query_publish_avail_addrs(cmd, addrs, avail_count);
+         }
+      } else if (count > 0) {
+         hk_query_flush_stream(cmd, dst_cs);
+      }
+   }
 
    /* Draws into a query that is still active must not race the addition. */
    hk_sync_after_stream(cmd, cmd->current_cs.cs ? cmd->current_cs.cs : cs,
@@ -971,8 +1339,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* Use the same indexed batch as AGX2. The hardware counter heap is not
     * necessarily contiguous, so the kernel follows the pool's u16 remap.
     * Publishing availability is a separate operation when synthesizing
-    * multiview results: the helper's strong barrier makes every zero report
-    * visible before the following availability store. */
+    * multiview results: the helper's strong barrier, given memory scope
+    * below, makes every zero report visible before the following
+    * availability store. */
    const bool publish_available =
       set_available && hk_has_available(pool) &&
       hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift);
@@ -1016,17 +1385,29 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    if (!set_available && !cs->query_reset_pending && cs->stats.cmds) {
       /* Earlier copies may still be reading this pool. Only consecutive
        * resets can omit this dependency. */
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_cache_flush(dev, cs);
+      const bool need_mem = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
+      if (!need_mem)
+         hk_cdm_note_alias_site(cmd, cs);
+      cs->overlap_precomp_end = NULL;
    }
 
    const bool proven = hk_primary_private_bo(pool->bo) &&
       (!pool->oq_queries || hk_primary_private_bo(dev->occlusion_queries.bo));
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    hk_primary_private_begin(cmd, proven);
    hk_dispatch_query_reset(
       cmd, num_queries,
-      set_available ? AGX_BARRIER_ALL : AGX_BARRIER_OVERLAP, info);
+      set_available ? hk_query_explicit_barrier(dev) : AGX_BARRIER_OVERLAP,
+      info);
    hk_primary_private_end(cmd);
+   cmd->state.xfer_global_store_recording = was_global_store;
    hk_note_query_access(cmd, pool, first_index, num_queries);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -1058,16 +1439,22 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       const uint64_t avail_addr = hk_query_available_addr(pool, first_index);
       const uint64_t avail_size =
          (uint64_t)num_queries * hk_query_available_size(pool);
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_publish_flush(dev, cs);
+      cmd->state.xfer_global_store_recording = true;
       hk_primary_private_begin(
          cmd, hk_primary_private_proof(pool->bo, avail_addr, avail_size));
       hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, avail_addr, avail_size, 1);
       hk_primary_private_end(cmd);
+      cmd->state.xfer_global_store_recording = was_global_store;
       if (pool->handle && !vk_command_buffer_has_error(&cmd->vk)) {
          hk_cmd_note_query_range(
             cmd, cmd->current_cs.cs, pool->handle,
             hk_query_available_offset(pool, first_index),
             (uint64_t)num_queries * hk_query_available_size(pool));
       }
+   } else if (set_available) {
+      hk_query_flush_stream(cmd, cs);
    }
 }
 
@@ -1113,14 +1500,21 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 
    const bool proven = hk_primary_private_bo(pool->bo) &&
       (!pool->oq_queries || hk_primary_private_bo(dev->occlusion_queries.bo));
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    hk_primary_private_begin(cmd, proven);
-   hk_dispatch_query_reset(cmd, num_queries, AGX_BARRIER_ALL, info);
+   hk_dispatch_query_reset(cmd, num_queries, hk_query_explicit_barrier(dev),
+                           info);
    hk_primary_private_end(cmd);
+   cmd->state.xfer_global_store_recording = was_global_store;
    hk_note_query_access(cmd, pool, first_index, num_queries);
-   if (!set_available && !vk_command_buffer_has_error(&cmd->vk) &&
-       cmd->current_cs.cs) {
-      cmd->current_cs.cs->stats.query_reset_dispatches++;
-      cmd->current_cs.cs->stats.query_reset_queries += num_queries;
+   if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.cs) {
+      if (set_available) {
+         hk_query_flush_stream(cmd, cmd->current_cs.cs);
+      } else {
+         cmd->current_cs.cs->stats.query_reset_dispatches++;
+         cmd->current_cs.cs->stats.query_reset_queries += num_queries;
+      }
    }
 }
 
@@ -1201,6 +1595,26 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
        report_bytes > 0)
       agx_bo_sync_for_device(pool->bo, report_off, report_bytes);
 #endif
+}
+
+/* Whether renders count the pool's queries themselves, in their visibility
+ * counters or in their fragment and mesh shaders. Everything else is counted
+ * by compute work, whose results a flush in front of the availability store
+ * writes back. */
+static bool
+hk_query_counted_by_render(const struct hk_query_pool *pool)
+{
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+      return true;
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return pool->vk.pipeline_statistics &
+             (VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+              VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
+   default:
+      return false;
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1343,12 +1757,13 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    uint16_t *oq_index = hk_pool_oq_index_ptr(pool);
    assert(oq_index || !occlusion_queries);
 
-   /* See hk_oq_submission_done(): only the native AGX3 path needs the
-    * submission point. */
-   if (occlusion_queries && agx_chip_native_agx3(dev->dev.chip)) {
+   /* See hk_oq_submission_done(): only the AGX3 paths need the submission
+    * point. */
+   if (pool->vk.query_count > 0 && hk_query_counted_by_render(pool) &&
+       agx_chip_agx3_path(dev->dev.chip)) {
       pool->oq_submit =
          vk_zalloc2(&dev->vk.alloc, pAllocator,
-                    sizeof(*pool->oq_submit) * occlusion_queries, 8,
+                    sizeof(*pool->oq_submit) * pool->vk.query_count, 8,
                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!pool->oq_submit) {
          hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool), pAllocator);
@@ -1371,6 +1786,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
 
    if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
       host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
+
+   if (timestamp && dev->host_qcopy_enabled)
+      p_atomic_set(&dev->has_timestamp_query_pool, true);
 
    *pQueryPool = hk_query_pool_to_handle(pool);
 
@@ -1442,6 +1860,7 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                      uint32_t firstQuery, uint32_t queryCount)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
@@ -1536,6 +1955,8 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                       uint32_t query)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "timestamp");
    hk_flush_deferred_clears(cmd);
@@ -1774,10 +2195,6 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       }
 
       cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
-      if (end && pool->oq_submit) {
-         const struct hk_oq_end oq_end = {.pool = pool, .query = query};
-         util_dynarray_append(&cmd->oq_ends, oq_end);
-      }
       graphics = true;
       break;
    }
@@ -1793,17 +2210,17 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 
       /* The counters are written by the geometry helpers in the
        * pre-graphics stream of the render that draws. The general compute
-       * stream is not ordered after that stream: it stays open across
-       * render begins and need not wait on later pre-graphics work. On M5,
-       * publish availability after the helpers in the same pre-graphics
-       * stream, or after the graphics work when the current render has no
-       * such stream (or there is no current render). */
-      if (agx_chip_g17_m5(dev->dev.chip)) {
-         if (cmd->current_cs.gfx && cmd->current_cs.pre_gfx)
-            pre_gfx = true;
-         else
-            graphics = true;
-      }
+       * stream is not ordered after that stream: opened by work recorded
+       * before the render, it stays open across the render and runs ahead of
+       * the helpers. Publish availability after the helpers in the same
+       * pre-graphics stream. Publish it after the graphics work when there is
+       * no such stream, or when the render pass was split: the helpers of
+       * its earlier renders are in streams of their own. */
+      if (cmd->current_cs.pre_gfx && cmd->current_cs.gfx &&
+          cmd->current_cs.gfx == cmd->sync.pass_vdm)
+         pre_gfx = true;
+      else
+         graphics = true;
       break;
    }
 
@@ -1863,10 +2280,14 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* We need to set available=1 after the graphics work finishes. */
    if (end) {
       perf_debug(cmd, "Query ending, type %u", pool->vk.query_type);
+      if (pool->oq_submit) {
+         const struct hk_oq_end oq_end = {.pool = pool, .query = query};
+         util_dynarray_append(&cmd->oq_ends, oq_end);
+      }
       /* Renders of one queue may finish out of order: a query that spans
        * renders keeps the store, which waits on every render before it.
        * Only native AGX3 occlusion pools have a bound availability buffer
-       * (pool->handle, see hk_CreateQueryPool()); M5 transform feedback
+       * (pool->handle, see hk_CreateQueryPool()); transform feedback
        * queries publish after their pre-graphics helpers. */
       if (overlapped) {
          const uint64_t address = hk_query_available_addr(pool, query);
@@ -1914,11 +2335,17 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
-   hk_m5_pass_merge_end_ordered(cmd, "query");
+   /* Occlusion queries only toggle VDM visibility-counter state and publish
+    * query-pool availability after the render; they do not access attachment
+    * memory or break an ordered render continuation. */
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
+      hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
    hk_sync_note_pass_query(cmd);
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, flags, false);
 }
@@ -1928,11 +2355,14 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                          uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
-   hk_m5_pass_merge_end_ordered(cmd, "query");
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
+      hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
    hk_sync_note_pass_query(cmd);
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, 0, true);
    if (vk_command_buffer_has_error(&cmd->vk))
@@ -1982,17 +2412,33 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
 
 #define HK_QUERY_TIMEOUT 2000000000ull
 
+/* Change the latest submission of a query. Readers must not pair the queue of
+ * one submission with the point of another, and going back to an earlier
+ * submission brings an old point back: a point that did not change does not
+ * tell them that nothing did, but the sequence number does. */
+static void
+hk_oq_set_latest_submit(struct hk_oq_submit *s, struct hk_queue *queue,
+                        uint64_t point)
+{
+   p_atomic_inc(&s->seq);
+   p_atomic_set(&s->queue, queue);
+   p_atomic_set(&s->point, point);
+   p_atomic_inc(&s->seq);
+}
+
 void
 hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                      uint64_t point)
 {
    util_dynarray_foreach(&cmd->oq_ends, struct hk_oq_end, e) {
       struct hk_oq_submit *s = &e->pool->oq_submit[e->query];
-      /* Readers check the point again after the queue: clear it first so
-       * they never pair this queue with the previous point. */
-      p_atomic_set(&s->point, 0);
-      p_atomic_set(&s->queue, queue);
-      p_atomic_set(&s->point, point);
+      /* A submission can end a query more than once, with resets in between.
+       * The one before it is still the one before it. */
+      if (s->queue == queue && s->point == point)
+         continue;
+      s->prev_queue = s->queue;
+      s->prev_point = s->point;
+      hk_oq_set_latest_submit(s, queue, point);
    }
 
    /* Values for this submission's timestamps (hk_CmdWriteTimestamp2()), one
@@ -2020,17 +2466,77 @@ hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
    }
 }
 
-/* The submission at point was refused before the kernel took it: its
- * occlusion queries are pending in no submission again. */
+/* The kernel did not get the submission at point: it was refused, or the
+ * driver submits it again in another way. The submission before it is the
+ * latest one again. That one may still run, with its mark set and its counts on
+ * their way, so its queries are not without a submission. */
 void
 hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                        uint64_t point)
 {
    util_dynarray_foreach(&cmd->oq_ends, struct hk_oq_end, e) {
       struct hk_oq_submit *s = &e->pool->oq_submit[e->query];
-      if (p_atomic_read(&s->queue) == queue && p_atomic_read(&s->point) == point)
-         p_atomic_set(&s->point, 0);
+      if (s->queue != queue || s->point != point)
+         continue;
+      hk_oq_set_latest_submit(s, s->prev_queue, s->prev_point);
+      /* Last, so that whoever sees this count finds the change as well, but
+       * before the queue uses the point again (hk_oq_latest_signalled()). */
+      p_atomic_inc(&s->forgotten);
    }
+}
+
+/* The latest submission that ended query, point 0 if there is none.
+ *
+ * To trust a mark, read the mark first and then this. A submission is noted
+ * before the kernel gets it, so a reader that sees the mark it wrote also
+ * finds the submission here. In the other order, point 0 only says that
+ * nothing was submitted yet: the submission and its mark may both come before
+ * the reader gets to the mark. */
+static struct hk_oq_submit
+hk_oq_latest_submit(struct hk_query_pool *pool, uint32_t query)
+{
+   struct hk_oq_submit *s = &pool->oq_submit[query];
+   struct hk_oq_submit latest = {0};
+   uint32_t seq;
+   do {
+      seq = p_atomic_read(&s->seq);
+      latest.point = p_atomic_read(&s->point);
+      latest.queue = p_atomic_read(&s->queue);
+   } while ((seq & 1) || seq != p_atomic_read(&s->seq));
+   return latest;
+}
+
+/* Whether a submission is known to be complete, without asking the kernel.
+ * Timeline values only grow, so a point at or below one this queue has been
+ * seen to reach is complete: one syncobj wait per submission, not one per
+ * query read. */
+static bool
+hk_oq_submit_signalled(struct hk_oq_submit s)
+{
+   return !s.point || s.point <= p_atomic_read(&s.queue->drm.signalled_value);
+}
+
+/* Look up the latest submission that ended query, and return whether it is
+ * known to be complete. *forgotten is how many were forgotten before that.
+ *
+ * Once a submission is forgotten, its queue uses the point again for other
+ * work. That may complete while the submission before the forgotten one still
+ * runs, so a point that was reached only counts if nothing was forgotten since
+ * the lookup. The count changes before the queue can use the point again:
+ * whoever sees that work complete also sees the new count, if it reads the
+ * count afterwards. */
+static bool
+hk_oq_latest_signalled(struct hk_query_pool *pool, uint32_t query,
+                       struct hk_oq_submit *latest, uint32_t *forgotten)
+{
+   struct hk_oq_submit *s = &pool->oq_submit[query];
+   do {
+      *forgotten = p_atomic_read(&s->forgotten);
+      *latest = hk_oq_latest_submit(pool, query);
+      if (!hk_oq_submit_signalled(*latest))
+         return false;
+   } while (p_atomic_read(&s->forgotten) != *forgotten);
+   return true;
 }
 
 struct hk_pending_query_stamp {
@@ -2076,6 +2582,7 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.prune_threshold = 64;
    dev->query_stamps.updates_since_prune = 0;
    dev->query_stamps.pending_count = 0;
+   dev->query_stamps.pending_handle_mask = 0;
    dev->query_stamps.oom = false;
    dev->query_stamps.has_unaligned_stamp = false;
    dev->query_stamps.stamp_queues_overflow = false;
@@ -2085,6 +2592,8 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
    dev->query_stamps.gpu_access_count = 0;
    dev->query_stamps.gpu_access_oom = false;
+   memset(dev->query_stamps.gpu_access_hint, 0,
+          sizeof(dev->query_stamps.gpu_access_hint));
    dev->query_stamps.ready = true;
 }
 
@@ -2148,6 +2657,7 @@ hk_query_stamps_rebuild_index_locked(struct hk_device *dev, size_t min_entries)
    dev->query_stamps.stamp_queue_count = 0;
    dev->query_stamps.stamp_queues_overflow = false;
    dev->query_stamps.has_unaligned_stamp = false;
+   dev->query_stamps.pending_handle_mask = 0;
 
    if (target == 0) {
       if (dev->query_stamps.slot_index) {
@@ -2210,6 +2720,8 @@ hk_query_stamps_rebuild_index_locked(struct hk_device *dev, size_t min_entries)
    uint32_t *index = dev->query_stamps.slot_index;
    for (size_t i = 0; i < count; ++i) {
       hk_query_stamps_note_queue_locked(dev, entries[i].queue);
+      dev->query_stamps.pending_handle_mask |=
+         BITFIELD64_BIT(entries[i].handle & 63u);
       if ((entries[i].offset_B & (sizeof(uint64_t) - 1u)) != 0)
          dev->query_stamps.has_unaligned_stamp = true;
       size_t pos = (size_t)hk_query_stamp_hash(
@@ -2475,14 +2987,31 @@ hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
    const size_t range_count = util_dynarray_num_elements(
       &cs->query_access_ranges, struct hk_query_access_range);
 
-   /* Build a 64-bit bloom mask of the pool handles this stream touches outside
-    * the lock so pending stamps from unrelated pools reject in O(1) without
-    * scanning cs->query_access_ranges or consuming conflict budget. */
+   /* Build a 64-bit bloom mask of the pool handles this stream touches and
+    * count the 8-byte-aligned query words covered outside the lock so disjoint
+    * pools reject in O(1) and small ranges probe slot_index in O(words * queues)
+    * instead of linearly scanning thousands of in-flight timestamps. */
    uint64_t handle_mask = 0;
+   uint64_t total_words = 0;
    util_dynarray_foreach(&cs->query_access_ranges, struct hk_query_access_range,
                          r) {
+      if (r->start_B >= r->end_B)
+         continue;
       handle_mask |= BITFIELD64_BIT(r->handle & 63u);
+      const uint64_t first_off =
+         r->start_B & ~(uint64_t)(sizeof(uint64_t) - 1u);
+      const uint64_t last_off =
+         (r->end_B - 1u) & ~(uint64_t)(sizeof(uint64_t) - 1u);
+      const uint64_t n_words =
+         ((last_off - first_off) / sizeof(uint64_t)) + 1u;
+      if (total_words <= HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+         total_words = n_words > HK_QUERY_STAMPS_CONFLICT_BUDGET - total_words
+                          ? HK_QUERY_STAMPS_CONFLICT_BUDGET + 1u
+                          : total_words + n_words;
+      }
    }
+   if (!total_words)
+      return false;
 
    simple_mtx_lock(&dev->query_stamps.lock);
    if (dev->query_stamps.oom) {
@@ -2493,42 +3022,94 @@ hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
    struct hk_pending_query_stamp *entries = dev->query_stamps.pending.data;
    const size_t count = util_dynarray_num_elements(
       &dev->query_stamps.pending, struct hk_pending_query_stamp);
+   if (!count || !(handle_mask & dev->query_stamps.pending_handle_mask)) {
+      simple_mtx_unlock(&dev->query_stamps.lock);
+      return false;
+   }
 
    /* Keep conflict checks read-only on pending[] and slot_index[]: entry
     * retirement and O(N) hash-table rebuilds belong in the amortized prune
-    * path so a budgeted conflict check stays strictly O(1) under the lock. */
+    * path so conflict checks stay bounded under the lock. */
    struct hk_query_queue_set queried;
    hk_query_queue_set_init(&queried);
    bool conflict = false;
-   size_t work = 0;
-   for (size_t i = 0; i < count; ++i) {
-      const bool same_submit =
-         entries[i].queue == queue && entries[i].point == current_point;
-      if (!(handle_mask & BITFIELD64_BIT(entries[i].handle & 63u)) ||
-          (!same_submit &&
-           entries[i].point <=
-              p_atomic_read(&entries[i].queue->drm.signalled_value))) {
-         if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+
+   const uint32_t n_queues = dev->query_stamps.stamp_queue_count;
+   const bool use_hash_lookup =
+      !dev->query_stamps.has_unaligned_stamp &&
+      !dev->query_stamps.stamp_queues_overflow &&
+      dev->query_stamps.slot_cap > 0 && n_queues > 0 &&
+      total_words <= 256u &&
+      total_words * (uint64_t)n_queues <= HK_QUERY_STAMPS_CONFLICT_BUDGET &&
+      (count > 16u || total_words * (uint64_t)n_queues < count);
+
+   if (use_hash_lookup) {
+      util_dynarray_foreach(&cs->query_access_ranges,
+                            struct hk_query_access_range, r) {
+         if (r->start_B >= r->end_B)
+            continue;
+         const uint64_t first_off =
+            r->start_B & ~(uint64_t)(sizeof(uint64_t) - 1u);
+         const uint64_t last_off =
+            (r->end_B - 1u) & ~(uint64_t)(sizeof(uint64_t) - 1u);
+         for (uint64_t off = first_off;; off += sizeof(uint64_t)) {
+            for (uint32_t qi = 0; qi < n_queues; ++qi) {
+               struct hk_queue *sq = dev->query_stamps.stamp_queues[qi];
+               struct hk_pending_query_stamp *e =
+                  hk_query_stamps_find_locked(dev, sq, r->handle, off);
+               if (!e)
+                  continue;
+               const bool same_submit =
+                  e->queue == queue && e->point == current_point;
+               if (same_submit) {
+                  conflict = true;
+                  break;
+               }
+               if (e->point <= p_atomic_read(&e->queue->drm.signalled_value))
+                  continue;
+               bool allow_query = hk_query_queue_set_take(&queried, e->queue);
+               if (!hk_query_stamp_done_locked(dev, e, allow_query)) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (conflict || off == last_off)
+               break;
+         }
+         if (conflict)
+            break;
+      }
+   } else {
+      size_t work = 0;
+      for (size_t i = 0; i < count; ++i) {
+         const bool same_submit =
+            entries[i].queue == queue && entries[i].point == current_point;
+         if (!(handle_mask & BITFIELD64_BIT(entries[i].handle & 63u)) ||
+             (!same_submit &&
+              entries[i].point <=
+                 p_atomic_read(&entries[i].queue->drm.signalled_value))) {
+            if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+               conflict = true;
+               break;
+            }
+            continue;
+         }
+         if (work + range_count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
             conflict = true;
             break;
          }
-         continue;
-      }
-      if (work + range_count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
-         conflict = true;
-         break;
-      }
-      work += range_count;
-      if (!hk_query_stamp_overlaps_cs(&entries[i], cs))
-         continue;
-      if (same_submit) {
-         conflict = true;
-         break;
-      }
-      bool allow_query = hk_query_queue_set_take(&queried, entries[i].queue);
-      if (!hk_query_stamp_done_locked(dev, &entries[i], allow_query)) {
-         conflict = true;
-         break;
+         work += range_count;
+         if (!hk_query_stamp_overlaps_cs(&entries[i], cs))
+            continue;
+         if (same_submit) {
+            conflict = true;
+            break;
+         }
+         bool allow_query = hk_query_queue_set_take(&queried, entries[i].queue);
+         if (!hk_query_stamp_done_locked(dev, &entries[i], allow_query)) {
+            conflict = true;
+            break;
+         }
       }
    }
    hk_query_queue_set_fini(&queried);
@@ -2596,6 +3177,7 @@ hk_query_stamps_note_one_locked(struct hk_device *dev, struct hk_queue *queue,
       .point = point,
    };
    hk_query_stamps_note_queue_locked(dev, queue);
+   dev->query_stamps.pending_handle_mask |= BITFIELD64_BIT(handle & 63u);
    if ((offset_B & (sizeof(uint64_t) - 1u)) != 0)
       dev->query_stamps.has_unaligned_stamp = true;
 
@@ -2713,6 +3295,21 @@ hk_query_gpu_access_collapse_locked(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
 }
 
+static inline uint32_t
+hk_query_gpu_access_hint_bucket(uint32_t handle, const struct hk_queue *queue,
+                                uint64_t start_B, uint64_t end_B)
+{
+   uint64_t h = (uint64_t)handle * UINT64_C(0x9e3779b97f4a7c15);
+   h ^= start_B + UINT64_C(0xbf58476d1ce4e5b9) + (h << 6) + (h >> 2);
+   h ^= end_B + UINT64_C(0x94d049bb133111eb) + (h << 6) + (h >> 2);
+   h ^= (uint64_t)(uintptr_t)queue + (h << 6) + (h >> 2);
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   /* 2-way bucket index in [0, 510], even-aligned. */
+   return (uint32_t)(h & (ARRAY_SIZE(((struct hk_device *)0)->query_stamps.gpu_access_hint) - 2u));
+}
+
 static void
 hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                        struct hk_queue *queue, uint64_t point,
@@ -2729,20 +3326,43 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                              struct hk_pending_query_access);
 
    /* Deduplicate exact (handle, queue, range) or untracked (0, queue) entries
-    * in place to keep steady-state fixed-pool reuse O(1) without growth. */
-   const size_t scan_start = handle && count > 64 ? count - 64 : 0;
-   for (size_t i = count; i > scan_start; --i) {
-      struct hk_pending_query_access *e = &entries[i - 1];
-      if (e->handle == handle && e->queue == queue &&
-          (!handle || (e->start_B == start_B && e->end_B == end_B))) {
-         if (point > e->point)
-            e->point = point;
-         if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
-             ++dev->query_stamps.gpu_access_updates_since_prune >=
-                MAX2(128u, count / 16)) {
-            hk_query_gpu_access_prune_locked(dev, true, queue, point);
+    * in place to keep steady-state fixed-pool reuse O(1) without growth.
+    * Tracked entries probe the 2-way hint table in O(1) instead of linearly
+    * scanning 64 entries on every submit. */
+   uint32_t hint_bucket = 0;
+   if (likely(handle != 0)) {
+      hint_bucket =
+         hk_query_gpu_access_hint_bucket(handle, queue, start_B, end_B);
+      for (unsigned w = 0; w < 2; ++w) {
+         const uint32_t raw = dev->query_stamps.gpu_access_hint[hint_bucket + w];
+         if (raw && (size_t)(raw - 1u) < count) {
+            struct hk_pending_query_access *e = &entries[raw - 1u];
+            if (e->handle == handle && e->queue == queue &&
+                e->start_B == start_B && e->end_B == end_B) {
+               if (point > e->point)
+                  e->point = point;
+               if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                   ++dev->query_stamps.gpu_access_updates_since_prune >=
+                      MAX2(128u, count / 16)) {
+                  hk_query_gpu_access_prune_locked(dev, true, queue, point);
+               }
+               return;
+            }
          }
-         return;
+      }
+   } else {
+      for (size_t i = count; i > 0; --i) {
+         struct hk_pending_query_access *e = &entries[i - 1];
+         if (e->handle == 0 && e->queue == queue) {
+            if (point > e->point)
+               e->point = point;
+            if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                ++dev->query_stamps.gpu_access_updates_since_prune >=
+                   MAX2(128u, count / 16)) {
+               hk_query_gpu_access_prune_locked(dev, true, queue, point);
+            }
+            return;
+         }
       }
    }
 
@@ -2779,6 +3399,11 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
       .queue = queue,
       .point = point,
    };
+   if (likely(handle != 0)) {
+      dev->query_stamps.gpu_access_hint[hint_bucket + 1] =
+         dev->query_stamps.gpu_access_hint[hint_bucket];
+      dev->query_stamps.gpu_access_hint[hint_bucket] = (uint32_t)(count + 1);
+   }
    __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)(count + 1),
                     __ATOMIC_RELEASE);
 }
@@ -3037,8 +3662,7 @@ hk_cs_is_pure_ts_qreset_common(const struct hk_cs *cs, unsigned expected_count)
        cs->pending_indirect.size != 0 || cs->as_build ||
        cs->gen1_native_rq || cs->m5_native_rq || cs->uses_global_atomics ||
        cs->cdm_barrier_split || cs->calls_stream || cs->stream_linked ||
-       cs->sync.heap_reset_only || cs->g18_dispatch_sealed ||
-       cs->compute_resources.size != 0)
+       cs->sync.heap_reset_only || cs->g18_dispatch_sealed)
       return false;
 
    return true;
@@ -3089,6 +3713,7 @@ hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd)
        cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
        cmd->sync.has_unordered_start_ts || cmd->sync.stamp_copy_count ||
        cmd->sync.host_flush_kinds || cmd->sync.att_barrier_vdm ||
+       cmd->sync.cdm_ro_img_barrier_count ||
        cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
        cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
        cmd->render_pack.empty_suspend ||
@@ -3124,6 +3749,10 @@ void
 hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
                                 unsigned count)
 {
+   /* Bracket relaxed atomic 64-bit stores with release fences instead of
+    * emitting a per-slot stlr barrier on ARM64 while preserving full release
+    * ordering for concurrent host readers and subsequent submits. */
+   __atomic_thread_fence(__ATOMIC_RELEASE);
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_ts_query_reset *r = &resets[i];
       if (!r->pool || !r->query_count ||
@@ -3138,7 +3767,8 @@ hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
       uint64_t *slots =
          (uint64_t *)(pool_map + hk_query_offset(r->pool, r->first_query));
       for (uint32_t q = 0; q < r->query_count; ++q)
-         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE, __ATOMIC_RELEASE);
+         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE,
+                          __ATOMIC_RELAXED);
    }
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
@@ -3231,67 +3861,157 @@ hk_query_stamps_note_untracked_access(struct hk_device *dev,
 }
 
 /*
- * A render's occlusion counts reach memory with its end-of-render cache
- * maintenance. The availability word is written by a compute stream that
- * the firmware starts once the render's fragment work is done, which can be
- * before that maintenance: the CPU then reads availability 1 and a count of
- * 0 that is right shortly after. The kernel signals a submission only
- * after the maintenance of all its renders, so a CPU read of an occlusion
- * result also requires the submission that ended the query.
+ * What a render counts (hk_query_counted_by_render()) reaches memory with its
+ * end-of-render cache maintenance. The availability word is written by a
+ * compute stream that the firmware starts once the render's fragment work is
+ * done, which can be before that maintenance: the CPU then reads availability
+ * 1 and a count of 0 that is right shortly after. The flush in that compute
+ * stream (hk_cdm_publish_flush()) cannot be relied on for this: on the M5 Max,
+ * about half of the fragment shader invocation counts still came too late.
+ * The kernel signals a submission only after the maintenance of all its
+ * renders, so a CPU read of such a result also requires the submission that
+ * ended the query.
  *
- * This is the native AGX3 firmware path: A18 Pro and M4 Pro both return
- * early zero counts. G13 and G14 read correct counts as soon as the
+ * This is the AGX3 firmware path: A18 Pro and M4 Pro both return early zero
+ * occlusion counts. G13 and G14 read correct counts as soon as the
  * availability word is set (0 of 51,200 reads wrong, where the A18 Pro
  * got 31), so they keep that cheaper and earlier check alone.
+ *
+ * A wait also ends once the kernel marks the query for its retired render
+ * (hk_cmd_end_query_stamped()): the result is final then, however long the
+ * rest of the submission runs.
+ *
+ * A query that nothing submitted has ended is done at once, also for a wait.
+ * That says nothing about a mark that is read afterwards
+ * (hk_oq_latest_submit()).
+ *
+ * A submission is noted before the kernel gets it, and forgotten again if the
+ * kernel does not (hk_query_forget_submit()). Nothing signals its point then,
+ * until the queue happens to use it for other work, and that says nothing about
+ * the query (hk_oq_latest_signalled()). Whether its point was reached or not, a
+ * wait that finds a submission forgotten looks the latest one up again. It does
+ * not do so for one that was only replaced: that one completes, and a query
+ * that is submitted over and over could keep the wait going forever.
+ *
+ * pending is what a read of several queries found incomplete so far, zero at
+ * first: queries of one submission share one syncobj query.
  */
 static VkResult
 hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
-                      uint32_t query, bool wait, bool *done)
+                      uint32_t query, bool wait, struct hk_oq_submit *pending,
+                      bool *done)
 {
    *done = true;
    if (!pool->oq_submit)
       return VK_SUCCESS;
 
-   struct hk_oq_submit *s = &pool->oq_submit[query];
-   uint64_t point;
-   struct hk_queue *queue;
-   do {
-      point = p_atomic_read(&s->point);
-      queue = p_atomic_read(&s->queue);
-   } while (point != p_atomic_read(&s->point));
-   /* Timeline values only grow, so a point at or below one this queue has
-    * been seen to reach is complete: one syncobj wait per submission, not
-    * one per query read. */
-   if (!point || point <= p_atomic_read(&queue->drm.signalled_value))
+   uint32_t forgotten;
+   struct hk_oq_submit latest;
+   if (hk_oq_latest_signalled(pool, query, &latest, &forgotten))
       return VK_SUCCESS;
 
+   struct hk_queue *queue = latest.queue;
+   uint64_t point = latest.point;
+
+   /* A timeline reaches its points in order. */
+   if (!wait && queue == pending->queue && point >= pending->point) {
+      *done = false;
+      return VK_SUCCESS;
+   }
+
    uint32_t syncobj = queue->drm.syncobj;
+   long sleep_ns = 10000;
+   int done_fd = -1;
+   VkResult result = VK_SUCCESS;
 
    /* Bounded waits so a lost device is noticed; a hung submission ends in
     * the kernel's own timeout. */
    for (;;) {
-      int64_t timeout = wait ? (int64_t)os_time_get_absolute_timeout(100000000)
-                             : 0;
+      /* Nothing signals the mark of a retired render. While it may still
+       * come, sleep between looks at it and at the syncobj, as
+       * hk_query_wait_for_available() does. A short syncobj wait would not
+       * do: the kernel rounds it up to timer ticks, 1 to 2 ms at 1000 Hz.
+       * Once the queued store has written its 1, only the submission is
+       * left. */
+      const uint64_t mark =
+         wait && pool->avail_shift ? hk_query_available_value(pool, query) : 1;
+      if (mark > 1)
+         break;
+
+      int64_t timeout =
+         wait && mark ? (int64_t)os_time_get_absolute_timeout(100000000) : 0;
       /* WAIT_FOR_SUBMIT: the point is noted just before the submit ioctl. */
       int ret = hk_syncobj_timeline_wait(
          dev, &syncobj, &point, 1, timeout,
          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
       if (ret == 0) {
          hk_queue_note_signalled(queue, point);
-         return VK_SUCCESS;
-      }
-      if (ret != -ETIME && errno != ETIME)
-         return vk_device_set_lost(&dev->vk,
-                                   "occlusion query submission wait: %d", ret);
-      if (!wait) {
+      } else if (ret != -ETIME && errno != ETIME) {
+         result =
+            vk_device_set_lost(&dev->vk, "query submission wait: %d", ret);
+         break;
+      } else if (!wait) {
+         *pending = (struct hk_oq_submit){.queue = queue, .point = point};
          *done = false;
-         return VK_SUCCESS;
+         break;
+      } else {
+         result = vk_device_check_status(&dev->vk);
+         if (result != VK_SUCCESS)
+            break;
       }
 
-      VkResult status = vk_device_check_status(&dev->vk);
-      if (status != VK_SUCCESS)
-         return status;
+      /* Also if the point was reached: other work may have reached it. */
+      if (p_atomic_read(&pool->oq_submit[query].forgotten) != forgotten) {
+         if (hk_oq_latest_signalled(pool, query, &latest, &forgotten))
+            break;
+
+#if defined(HAVE_LIBDRM) && !defined(_WIN32)
+         /* The eventfd waits for the submission before. */
+         if (done_fd >= 0)
+            close(done_fd);
+         done_fd = -1;
+#endif
+         queue = latest.queue;
+         point = latest.point;
+         syncobj = queue->drm.syncobj;
+         continue;
+      }
+      if (ret == 0)
+         break;
+
+      if (!mark) {
+#if defined(HAVE_LIBDRM) && !defined(_WIN32)
+         /* The submission ends the sleep when it completes, also if the
+          * kernel does not have it yet. No flags: WAIT_AVAILABLE would end
+          * every sleep once the kernel has it. */
+         if (done_fd == -1) {
+            done_fd = eventfd(0, EFD_CLOEXEC);
+            if (done_fd < 0 ||
+                drmSyncobjEventfd(dev->dev.fd, syncobj, point, done_fd, 0)) {
+               if (done_fd >= 0)
+                  close(done_fd);
+               done_fd = -2;
+            }
+         }
+
+         /* ppoll() ignores a negative fd and just sleeps. A signal handler
+          * may end the sleep early, which only means another look. */
+         struct pollfd pfd = {.fd = done_fd, .events = POLLIN};
+         ppoll(&pfd, 1, &(struct timespec){.tv_nsec = sleep_ns}, NULL);
+#else
+         (void)done_fd;
+         struct timespec ts = {.tv_nsec = sleep_ns};
+         thrd_sleep(&ts, NULL);
+#endif
+         sleep_ns = MIN2(sleep_ns * 2, 250000);
+      }
    }
+
+#if defined(HAVE_LIBDRM) && !defined(_WIN32)
+   if (done_fd >= 0)
+      close(done_fd);
+#endif
+   return result;
 }
 
 /* Whether every queue has completed all the work submitted to it: nothing
@@ -3342,9 +4062,10 @@ static VkResult
 hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
                             uint32_t query, bool *never)
 {
-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
-   const bool victims = agx_chip_g17_m5(dev->dev.chip);
-   uint32_t spins = 0;
+   const uint64_t start_ns = os_time_get_nano();
+   const uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
+   const uint64_t spin_deadline_ns = MIN2(start_ns + 20000ull, abs_timeout_ns);
+   const bool victims = agx_chip_hal300_path(dev->dev.chip);
    uint64_t sleep_ns = 10000; /* 10 us initial backoff, capped at 250 us */
    uint64_t next_idle_check_ns = 0;
    VkResult res = VK_SUCCESS;
@@ -3353,6 +4074,28 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
 #endif
 
    *never = false;
+
+   /* Short time-bounded CPU pause loop before checking device status or
+    * sleeping so queries retiring within ~20 us avoid back-to-back
+    * thrd_yield() / clock_gettime() / status-check overhead. */
+   for (uint32_t spin = 0;; spin++) {
+      if (hk_query_is_available(dev, pool, query))
+         return VK_SUCCESS;
+
+      if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)
+         break;
+      /* Cap iterations so mock monotonic clocks advancing by 1 ns/call do not
+       * spin excessively before checking device status. */
+      if (spin >= 16384u)
+         break;
+
+#if defined(__aarch64__)
+      __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+   }
+
    for (;;) {
       if (hk_query_is_available(dev, pool, query))
          goto out;
@@ -3369,7 +4112,7 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
 
       /* Rate-limit M5 recovery-victim idle probes so waiting does not hammer
        * vk_queue->submit.mutex and drmSyncobjQuery in a tight loop. */
-      if (victims && spins >= 32 && now_ns >= next_idle_check_ns) {
+      if (victims && now_ns >= next_idle_check_ns) {
          if (hk_queues_idle(dev)) {
             /* The last producer may have retired after the check above. */
             if (hk_query_is_available(dev, pool, query))
@@ -3389,38 +4132,33 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
          next_idle_check_ns = now_ns + 500000; /* 500 us */
       }
 
-      if (spins < 32) {
-         spins++;
-         thrd_yield();
-      } else {
-         const uint64_t rem_ns = abs_timeout_ns - now_ns;
-         const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
+      const uint64_t rem_ns = abs_timeout_ns - now_ns;
+      const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
 #ifdef _WIN32
-         if (hr_timer == NULL) {
-            hr_timer = CreateWaitableTimerExW(
-               NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-               TIMER_ALL_ACCESS);
-         }
-         if (hr_timer != NULL) {
-            LARGE_INTEGER due;
-            due.QuadPart = -(LONGLONG)MAX2(delay_ns / 100ull, 100ull);
-            if (SetWaitableTimer(hr_timer, &due, 0, NULL, NULL, FALSE)) {
-               WaitForSingleObject(hr_timer, 5);
-            } else {
-               SwitchToThread();
-            }
+      if (hr_timer == NULL) {
+         hr_timer = CreateWaitableTimerExW(
+            NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS);
+      }
+      if (hr_timer != NULL) {
+         LARGE_INTEGER due;
+         due.QuadPart = -(LONGLONG)MAX2(delay_ns / 100ull, 100ull);
+         if (SetWaitableTimer(hr_timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(hr_timer, 5);
          } else {
             SwitchToThread();
          }
-#else
-         struct timespec ts = {
-            .tv_sec = (time_t)(delay_ns / 1000000000ull),
-            .tv_nsec = (long)(delay_ns % 1000000000ull),
-         };
-         thrd_sleep(&ts, NULL);
-#endif
-         sleep_ns = MIN2(sleep_ns * 2, (uint64_t)250000);
+      } else {
+         SwitchToThread();
       }
+#else
+      struct timespec ts = {
+         .tv_sec = (time_t)(delay_ns / 1000000000ull),
+         .tv_nsec = (long)(delay_ns % 1000000000ull),
+      };
+      thrd_sleep(&ts, NULL);
+#endif
+      sleep_ns = MIN2(sleep_ns * 2, (uint64_t)250000);
    }
 
    if (hk_query_is_available(dev, pool, query))
@@ -3434,6 +4172,42 @@ out:
       CloseHandle(hr_timer);
 #endif
    return res;
+}
+
+/* Brief bounded userspace poll for occlusion query retirement before sleeping
+ * in hk_oq_submission_done(). Only returns true once the result is guaranteed
+ * visible after end-of-render cache maintenance: either the kernel wrote a
+ * retirement timestamp (> 1 in a 64-bit availability slot) or the query is
+ * available and the submission recorded for it by then has already
+ * signalled. */
+static bool
+hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
+                         uint32_t query)
+{
+   const uint64_t spin_deadline_ns = os_time_get_nano() + 20000ull;
+   struct hk_oq_submit latest;
+   uint32_t forgotten;
+
+   for (uint32_t spin = 0; spin < 16384u; spin++) {
+      if (pool->avail_shift && hk_query_available_value(pool, query) > 1)
+         return true;
+
+      /* The mark before the submission, see hk_oq_latest_submit(). */
+      if (hk_query_is_available(dev, pool, query) &&
+          hk_oq_latest_signalled(pool, query, &latest, &forgotten))
+         return true;
+
+      if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)
+         break;
+
+#if defined(__aarch64__)
+      __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+   }
+
+   return false;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -3471,7 +4245,31 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
 #ifdef _WIN32
    bool flushed_deferred = false;
 #endif
+
+   /* If a pure host ts_alias job writing into this timestamp range already has
+    * its GPU prerequisite signalled, wait for the host worker to finish
+    * copying the aliased slots before polling availability without WAIT_BIT.
+    * Never blocks while the GPU submission is still in flight. */
+   if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP &&
+       dev->host_qcopy_enabled && dev->ts_alias_pack_enabled && !wait &&
+       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+      bool any_unavail = false;
+      for (uint32_t i = 0; i < queryCount; i++) {
+         if (!hk_query_is_available(dev, pool, firstQuery + i)) {
+            any_unavail = true;
+            break;
+         }
+      }
+      if (any_unavail) {
+         const uint64_t start_B = hk_query_offset(pool, firstQuery);
+         const uint64_t end_B =
+            start_B + (uint64_t)queryCount * pool->query_stride;
+         hk_device_flush_ready_host_ts_aliases(dev, pool->handle, start_B,
+                                               end_B);
+      }
+   }
    VkResult status = VK_SUCCESS;
+   struct hk_oq_submit pending = {0};
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
 
@@ -3484,18 +4282,21 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       }
 #endif
       bool never = false;
-      bool sub_waited = false;
       if (!available && wait) {
-         /* Sleep in the kernel timeline wait for an in-flight occlusion
-          * submission instead of spinning on availability in userspace. */
+         /* Briefly spin for queries microseconds from retiring when kernel
+          * retirement timestamps are bound, then sleep until the query's
+          * render retires or its submission completes. */
          if (pool->oq_submit) {
-            bool sub_done = false;
-            VkResult wait_res =
-               hk_oq_submission_done(dev, pool, query, true, &sub_done);
-            if (wait_res != VK_SUCCESS)
-               return wait_res;
-            available = hk_query_is_available(dev, pool, query);
-            sub_waited = available;
+            if (pool->avail_shift)
+               available = hk_oq_spin_until_retired(dev, pool, query);
+            if (!available) {
+               bool sub_done = false;
+               VkResult wait_res = hk_oq_submission_done(
+                  dev, pool, query, true, &pending, &sub_done);
+               if (wait_res != VK_SUCCESS)
+                  return wait_res;
+               available = hk_query_is_available(dev, pool, query);
+            }
          }
          if (!available) {
             VkResult wait_res =
@@ -3507,11 +4308,17 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
          }
       }
 
-      /* A retirement timestamp (any value but the queued store's 1) was
+      /* The query is marked: only now look up the submission that has to be
+       * complete, also after a wait above. That one may have found none, or
+       * an earlier one, if another thread submitted in the meantime. If it
+       * did wait for the right one, this costs a few reads of memory.
+       *
+       * A retirement timestamp (any value but the queued store's 1) was
        * written after the end-of-render maintenance: no submission wait. */
-      if (available && !sub_waited &&
+      if (available &&
           !(pool->avail_shift && hk_query_available_value(pool, query) > 1)) {
-         VkResult done = hk_oq_submission_done(dev, pool, query, wait, &available);
+         VkResult done = hk_oq_submission_done(dev, pool, query, wait, &pending,
+                                               &available);
          if (done != VK_SUCCESS)
             return done;
       }
@@ -3549,6 +4356,40 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    return device_status == VK_SUCCESS ? status : device_status;
 }
 
+/* Allocate the table through which submission may redirect the queries of a
+ * timestamp copy (struct hk_stamp_redirect). The table belongs to the
+ * recording, so only a command buffer with one pending execution gets one;
+ * others, and copies that fail to allocate it, always read their queries. */
+static bool
+hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
+                        uint32_t first_query, uint32_t count, bool wait,
+                        struct hk_stamp_redirect *out, uint64_t *addr_out)
+{
+   if (pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP || !pool->handle ||
+       hk_has_available(pool) || count > HK_STAMP_REDIRECT_MAX_QUERIES ||
+       !hk_cmd_uses_no_query_access(cmd) ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return false;
+
+   const uint32_t size = count * sizeof(uint64_t);
+   struct agx_ptr table = hk_pool_alloc(cmd, size, sizeof(uint64_t));
+   if (!table.cpu)
+      return false;
+
+   memset(table.cpu, 0, size);
+   *out = (struct hk_stamp_redirect){
+      .table = table.cpu,
+      .handle = pool->handle,
+      .count = count,
+      .offset_B = hk_query_offset(pool, first_query),
+      .stride_B = pool->query_stride,
+      .wait = wait,
+   };
+   *addr_out = table.gpu;
+   return true;
+}
+
 static void
 hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                struct hk_query_pool *pool, uint32_t firstQuery,
@@ -3584,15 +4425,13 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
 
-   const bool dst_mem_safe =
-      dev->host_qcopy_enabled && hk_buffer_qcopy_dst_mem_is_safe(dst_buffer);
+   const bool dst_mem_eligible =
+      dev->host_qcopy_enabled && hk_buffer_qcopy_dst_mem_is_eligible(dst_buffer);
    const bool host_qcopy_candidate =
-      dev->host_qcopy_enabled &&
+      dst_mem_eligible &&
       pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && pool->handle != 0 &&
       pool->bo != NULL && hk_query_pool_map(pool) != NULL &&
-      (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0 &&
-      dst_buffer->va == NULL && dst_buffer->storage_backing_handle != 0 &&
-      dst_mem_safe && dst_buffer->qcopy_dst_mem->bo != NULL &&
+      dst_buffer->qcopy_dst_mem->bo != NULL &&
       dst_buffer->qcopy_dst_mem->bo->dev->ops.bo_mmap_independent &&
       ((dstOffset | stride) & (word_size - 1)) == 0;
 
@@ -3600,8 +4439,15 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
     * Finish the producing streams before creating a waiting consumer so it
     * cannot spin ahead of its own availability write. Do this before
     * hk_query_command_cs attaches dependencies to the consumer stream. */
-   if (agx_chip_native_agx3(dev->dev.chip) &&
-       (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+   /* Acceleration-structure property queries are always written inline in
+    * current_cs.cs (never deferred to post_gfx), so WAIT_BIT does not need to
+    * split the active stream. */
+   if (agx_chip_is_admitted(dev->dev.chip) &&
+       (flags & VK_QUERY_RESULT_WAIT_BIT) &&
+       !hk_is_acceleration_structure_query(pool->vk.query_type)) {
+      if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                   cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
       hk_cmd_buffer_end_graphics(cmd);
       hk_cmd_buffer_end_compute(cmd);
    } else if (host_qcopy_candidate && !cmd->sync.pin_cs &&
@@ -3630,6 +4476,19 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
 
    perf_debug(cmd, "Query pool copy");
 
+   const uint64_t dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset);
+   const uint64_t dst_span_size =
+      (uint64_t)(queryCount - 1) * stride + tuple_size;
+
+   /* A redirected copy also writes the queries it reads. */
+   struct hk_stamp_redirect redirect;
+   uint64_t redirect_addr = 0;
+   const bool redirectable = hk_alloc_stamp_redirect(
+      cmd, pool, firstQuery, queryCount,
+      (flags & VK_QUERY_RESULT_WAIT_BIT) != 0, &redirect, &redirect_addr);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       /* The copy reads each counter through the pool's index table. Assign
        * the counters now even if their producers have not been recorded. */
@@ -3647,141 +4506,204 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                     : pool->bo->va->addr + pool->query_start,
          .oq_index = pool->oq_queries ? pool->bo->va->addr + pool->query_start : 0,
          .first_query = firstQuery,
-         .dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset),
+         .dst_addr = dst_addr,
          .dst_stride = stride,
          .reports_per_query = reports,
          .flags = flags,
          .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
       };
 
-      const uint64_t dst_span_size =
-         (uint64_t)(queryCount - 1) * stride + tuple_size;
-      hk_cmd_reserve_compute_attachment(cmd, info.dst_addr, dst_span_size);
+      const struct drm_asahi_attachment spans[2] = {
+         {.pointer = info.dst_addr, .size = dst_span_size},
+         {.pointer = hk_query_report_addr(dev, pool, firstQuery),
+          .size = (uint64_t)queryCount * pool->query_stride},
+      };
+      const uint32_t span_count = redirectable ? 2 : 1;
+      hk_cmd_reserve_compute_attachments(cmd, spans, span_count);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
       struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
       if (!cs)
          return;
+      const bool need_mem = hk_cmd_alias_scope(cmd);
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_visibility_flush(dev, cs, need_mem);
+      if (!need_mem)
+         hk_cdm_note_alias_site(cmd, cs);
       const unsigned variant = libagx_query_layout_variant(
          reports, info.availability != 0, info.oq_index != 0,
          info.availability_shift);
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
       libagx_copy_query_g17p_struct(cmd, agx_1d(queryCount), AGX_BARRIER_NONE,
                                    info, variant);
+      cmd->state.xfer_global_store_recording = was_global_store;
       hk_note_query_access(cmd, pool, firstQuery, queryCount);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
       cs = cmd->current_cs.cs;
-      hk_drm_attachment_set_add(&cs->compute_attachments, info.dst_addr,
-         dst_span_size);
-      cs->stats.query_copy_dispatches++;
-      cs->stats.query_copy_queries += queryCount;
-      cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
+      if (cs && cs->current == cs->weak_barrier_end)
+         cs->has_unflushed_xfer_write = true;
+      for (uint32_t i = 0; i < span_count; ++i) {
+         hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
+                                   spans[i].size);
+      }
+   } else {
+      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs)
+         return;
+      const bool need_mem = hk_cmd_alias_scope(cmd);
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, need_mem);
+      if (!need_mem)
+         hk_cdm_note_alias_site(cmd, cs);
 
-      if (dev->host_qcopy_enabled) {
-         if (hk_buffer_may_alias_qcopy_dst(dst_buffer))
-            hk_cs_note_qcopy_dst_write(cs, info.dst_addr, dst_span_size);
-         const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-         const bool dst_gpu_readable =
-            (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 ||
-            dst_buffer->va != NULL ||
-            dst_buffer->storage_backing_handle == 0 || !dst_mem_safe;
-         cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
-         if (!dst_gpu_readable) {
-            if (!cs->query_copy_alias_gen_valid) {
-               cs->query_copy_alias_gen_valid = true;
-               cs->query_copy_alias_gen = alias_gen;
-            } else if (cs->query_copy_alias_gen != alias_gen) {
-               cs->query_copy_dst_gpu_readable = true;
-            }
+      struct libagx_copy_query_args info = {
+         .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
+         .results = pool->oq_queries ? dev->occlusion_queries.bo->va->addr
+                                     : pool->bo->va->addr + pool->query_start,
+         .oq_index = pool->oq_queries ? pool->bo->va->addr + pool->query_start : 0,
+
+         .first_query = firstQuery,
+         .dst_addr = dst_addr,
+         .dst_stride = stride,
+         .reports_per_query = reports,
+         .flags = flags,
+         .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
+      };
+
+      const unsigned variant = libagx_query_layout_variant(
+         info.reports_per_query, info.availability != 0, info.oq_index != 0,
+         info.availability_shift);
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      libagx_copy_query_struct(cmd, agx_1d(queryCount),
+                               hk_query_explicit_barrier(dev), info, variant);
+      cmd->state.xfer_global_store_recording = was_global_store;
+      hk_note_query_access(cmd, pool, firstQuery, queryCount);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      cs = cmd->current_cs.cs;
+      if (cs && cs->current == cs->weak_barrier_end)
+         cs->has_unflushed_xfer_write = true;
+   }
+
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (!cs)
+      return;
+   cs->stats.query_copy_dispatches++;
+   cs->stats.query_copy_queries += queryCount;
+   cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
+   if (redirectable) {
+      if (!cs->stamp_redirects.data)
+         cs->stamp_redirects = UTIL_DYNARRAY_INIT;
+      /* On failure, the stream has a copy without a descriptor and
+       * submission leaves all of its queries alone. */
+      util_dynarray_append(&cs->stamp_redirects, redirect);
+      cmd->has_stamp_redirects = true;
+   }
+
+   if (dev->host_qcopy_enabled) {
+      bool dst_eligible_after = dst_mem_eligible;
+      uint64_t dst_bind_gen = 0;
+      if (host_qcopy_candidate) {
+         dst_bind_gen = hk_device_memory_note_qcopy_dst_use(
+            dev, dst_buffer->qcopy_dst_mem);
+         dst_eligible_after = hk_buffer_qcopy_dst_mem_is_eligible(dst_buffer);
+      }
+      if (hk_cmd_track_qcopy_dst_buf(cmd, dst_buffer))
+         hk_cs_note_qcopy_dst_write(cs, dst_addr, dst_span_size);
+      if (dst_buffer->qcopy_dst_mem != NULL || dst_buffer->raw_addr_wrapper) {
+         if (p_atomic_read_relaxed(&dev->has_timestamp_query_pool)) {
+            cs->qcopy_dst_has_write = true;
+         } else if (hk_cdm_host_flush_needed(dev) &&
+                    dst_buffer->qcopy_dst_mem &&
+                    !p_atomic_read_relaxed(
+                       &dst_buffer->qcopy_dst_mem->qcopy_unflushed_gpu_write)) {
+            p_atomic_set(&dst_buffer->qcopy_dst_mem->qcopy_unflushed_gpu_write,
+                         true);
          }
+      }
+      const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+      const bool dst_gpu_readable = !dst_eligible_after;
+      cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
+      if (!dst_gpu_readable) {
+         if (!cs->query_copy_alias_gen_valid) {
+            cs->query_copy_alias_gen_valid = true;
+            cs->query_copy_alias_gen = alias_gen;
+         } else if (cs->query_copy_alias_gen != alias_gen) {
+            cs->query_copy_dst_gpu_readable = true;
+         }
+      }
 
-         if (host_qcopy_candidate && !cs->query_copy_dst_gpu_readable) {
-            struct hk_device_memory *dst_mem = dst_buffer->qcopy_dst_mem;
-            const uint64_t pool_off = hk_query_offset(pool, firstQuery);
-            const uint64_t pool_span =
-               (uint64_t)queryCount * pool->query_stride;
-            const bool pool_fits =
-               pool_off <= pool->bo->size &&
-               pool_span <= pool->bo->size - pool_off;
-            const bool dst_fits =
-               dst_buffer->storage_backing_offset <= dst_mem->bo->size &&
-               dstOffset <=
-                  dst_mem->bo->size - dst_buffer->storage_backing_offset &&
-               dst_span_size <=
-                  dst_mem->bo->size -
-                     (dst_buffer->storage_backing_offset + dstOffset);
-            if (pool_fits && dst_fits) {
-               void *dst_base = hk_device_memory_copy_map(dst_mem);
-               if (dst_base) {
-                  const struct hk_host_qcopy_op op = {
-                     .pool_bo = pool->bo,
-                     .pool_map = hk_query_pool_map(pool),
-                     .pool_offset = pool_off,
-                     .pool_stride = pool->query_stride,
-                     .pool_handle = pool->handle,
-                     .first_query = firstQuery,
-                     .query_count = queryCount,
-                     .flags = flags,
-                     .dst_bo = dst_mem->bo,
-                     .dst_map = (uint8_t *)dst_base +
-                                dst_buffer->storage_backing_offset + dstOffset,
-                     .dst_stride = stride,
-                     .dst_va = info.dst_addr,
-                     .dst_size = dst_span_size,
-                  };
-                  if (!cs->host_qcopies.data)
-                     cs->host_qcopies = UTIL_DYNARRAY_INIT;
-                  struct hk_host_qcopy_op *slot = util_dynarray_grow(
-                     &cs->host_qcopies, struct hk_host_qcopy_op, 1);
-                  if (slot)
-                     *slot = op;
-                  if (!cmd->sync.pin_cs && hk_cs_has_only_host_qcopies(cs))
-                     hk_cmd_buffer_end_compute(cmd);
+      if (host_qcopy_candidate && !cs->query_copy_dst_gpu_readable) {
+         struct hk_device_memory *dst_mem = dst_buffer->qcopy_dst_mem;
+         const uint64_t pool_off = hk_query_offset(pool, firstQuery);
+         const uint64_t pool_span =
+            (uint64_t)queryCount * pool->query_stride;
+         const bool pool_fits =
+            pool_off <= pool->bo->size &&
+            pool_span <= pool->bo->size - pool_off;
+         const bool dst_fits =
+            dst_buffer->storage_backing_offset <= dst_mem->bo->size &&
+            dstOffset <=
+               dst_mem->bo->size - dst_buffer->storage_backing_offset &&
+            dst_span_size <=
+               dst_mem->bo->size -
+                  (dst_buffer->storage_backing_offset + dstOffset);
+         if (pool_fits && dst_fits) {
+            void *dst_base = hk_device_memory_copy_map(dst_mem);
+            if (dst_base) {
+               const struct hk_host_qcopy_op op = {
+                  .pool_bo = pool->bo,
+                  .pool_map = hk_query_pool_map(pool),
+                  .pool_offset = pool_off,
+                  .pool_stride = pool->query_stride,
+                  .pool_handle = pool->handle,
+                  .first_query = firstQuery,
+                  .query_count = queryCount,
+                  .flags = flags,
+                  .dst_bo = dst_mem->bo,
+                  .dst_map = (uint8_t *)dst_base +
+                             dst_buffer->storage_backing_offset + dstOffset,
+                  .dst_stride = stride,
+                  .dst_va = dst_addr,
+                  .dst_size = dst_span_size,
+                  .dst_mem = dst_mem,
+                  .dst_bind_gen = dst_bind_gen,
+                  .dst_multi_usage = !hk_buffer_qcopy_dst_mem_is_safe(dst_buffer),
+               };
+               if (cs->host_qcopies.size == 0) {
+                  cs->qcopy_mem_barrier_gen = cmd->qcopy_xfer_mem_barrier_gen;
+                  cs->qcopy_exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
                }
+               if (!cs->host_qcopies.data)
+                  cs->host_qcopies = UTIL_DYNARRAY_INIT;
+               struct hk_host_qcopy_op *slot = util_dynarray_grow(
+                  &cs->host_qcopies, struct hk_host_qcopy_op, 1);
+               if (slot)
+                  *slot = op;
+               if (!cmd->sync.pin_cs && hk_cs_has_only_host_qcopies(cs))
+                  hk_cmd_buffer_end_compute(cmd);
             }
          }
       }
-      return;
    }
-
-   struct libagx_copy_query_args info = {
-      .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
-      .results = pool->oq_queries ? dev->occlusion_queries.bo->va->addr
-                                  : pool->bo->va->addr + pool->query_start,
-      .oq_index = pool->oq_queries ? pool->bo->va->addr + pool->query_start : 0,
-
-      .first_query = firstQuery,
-      .dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset),
-      .dst_stride = stride,
-      .reports_per_query = hk_reports_per_query(pool),
-      .flags = flags,
-      .availability_shift = pool->avail_shift,
-   };
-
-   const unsigned variant = libagx_query_layout_variant(
-      info.reports_per_query, info.availability != 0, info.oq_index != 0,
-      info.availability_shift);
-   libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info,
-                            variant);
-   hk_note_query_access(cmd, pool, firstQuery, queryCount);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                           uint32_t firstQuery, uint32_t queryCount,
-                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
-                           VkDeviceSize stride, VkQueryResultFlags flags)
+void
+hk_cmd_copy_query_pool_results_immediate(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
-   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+   hk_cover_buffer_write(dst_buffer, HK_COVER_WRITE_QUERY);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buffer);
 
    if (dst_buffer) {
@@ -3825,6 +4747,284 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       hk_sync_xfer_end(cmd);
 }
 
+void
+hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
+                                     const struct hk_as_pending_qcopy *qcopies,
+                                     uint32_t count)
+{
+   if (!count)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (count == 1 || !hk_cdm_flush_recorded(dev)) {
+      for (uint32_t i = 0; i < count; ++i) {
+         hk_cmd_copy_query_pool_results_immediate(
+            cmd, qcopies[i].pool, qcopies[i].first_query,
+            qcopies[i].query_count, qcopies[i].dst_buffer,
+            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+      return;
+   }
+
+   struct drm_asahi_attachment stack_spans[64];
+   unsigned stack_reports[64];
+   struct drm_asahi_attachment *spans =
+      count <= ARRAY_SIZE(stack_spans)
+         ? stack_spans
+         : malloc(count * sizeof(*spans));
+   unsigned *reports =
+      count <= ARRAY_SIZE(stack_reports)
+         ? stack_reports
+         : malloc(count * sizeof(*reports));
+   if (!spans || !reports) {
+      if (spans != stack_spans)
+         free(spans);
+      if (reports != stack_reports)
+         free(reports);
+      for (uint32_t i = 0; i < count; ++i) {
+         hk_cmd_copy_query_pool_results_immediate(
+            cmd, qcopies[i].pool, qcopies[i].first_query,
+            qcopies[i].query_count, qcopies[i].dst_buffer,
+            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+      return;
+   }
+
+   bool can_batch = true;
+   for (uint32_t i = 0; i < count; ++i) {
+      const struct hk_as_pending_qcopy *q = &qcopies[i];
+      struct hk_query_pool *pool = q->pool;
+      if (!pool || !q->query_count || !q->dst_buffer ||
+          !hk_is_acceleration_structure_query(pool->vk.query_type) ||
+          !hk_query_type_supported(pool->vk.query_type) ||
+          !hk_query_range_valid(pool, q->first_query, q->query_count) ||
+          pool->oq_queries || pool->handle != 0) {
+         can_batch = false;
+         break;
+      }
+      const unsigned r = hk_reports_per_query(pool);
+      const unsigned word_size = (q->flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+      const uint64_t tuple_size =
+         word_size *
+         ((uint64_t)r + !!(q->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+      if (!r || q->dst_offset > q->dst_buffer->vk.size ||
+          tuple_size > q->dst_buffer->vk.size - q->dst_offset ||
+          (q->query_count > 1 &&
+           q->stride > (q->dst_buffer->vk.size - q->dst_offset - tuple_size) /
+                          (q->query_count - 1))) {
+         can_batch = false;
+         break;
+      }
+      reports[i] = r;
+      spans[i] = (struct drm_asahi_attachment){
+         .pointer = hk_buffer_address_rw(q->dst_buffer, q->dst_offset),
+         .size = (uint64_t)(q->query_count - 1) * q->stride + tuple_size,
+      };
+   }
+
+   if (!can_batch) {
+      if (spans != stack_spans)
+         free(spans);
+      if (reports != stack_reports)
+         free(reports);
+      for (uint32_t i = 0; i < count; ++i) {
+         hk_cmd_copy_query_pool_results_immediate(
+            cmd, qcopies[i].pool, qcopies[i].first_query,
+            qcopies[i].query_count, qcopies[i].dst_buffer,
+            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+      return;
+   }
+
+   if (dev->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
+   for (uint32_t i = 0; i < count; ++i) {
+      hk_cover_buffer_write(qcopies[i].dst_buffer, HK_COVER_WRITE_QUERY);
+      hk_cmd_note_alias_fd_buffer(cmd, qcopies[i].dst_buffer);
+   }
+
+   cmd->sync.kind_override = HK_SYNC_ALL;
+   hk_cmd_split_compute_before_query_access(cmd, 0);
+   if (!hk_query_command_cs(cmd)) {
+      cmd->sync.kind_override = 0;
+      goto out;
+   }
+
+   perf_debug(cmd, "Query pool copy batch");
+   const uint32_t att_limit = hk_compute_attachment_limit(dev);
+   uint32_t i = 0;
+   while (i < count) {
+      const uint32_t chunk_start = i;
+      hk_cmd_reserve_compute_attachments(cmd, &spans[chunk_start], 1);
+      if (vk_command_buffer_has_error(&cmd->vk)) {
+         cmd->sync.kind_override = 0;
+         goto out;
+      }
+
+      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs) {
+         cmd->sync.kind_override = 0;
+         goto out;
+      }
+
+      const bool need_mem = hk_cmd_alias_scope(cmd);
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, need_mem);
+      if (!need_mem)
+         hk_cdm_note_alias_site(cmd, cs);
+      cs->overlap_precomp_end = NULL;
+
+      /* Disjoint AS query copies only read report/availability slots and write
+       * distinct buffer spans using global stores (never PBE image stores), so
+       * one pre-batch visibility flush covers each chunk and its launches can
+       * overlap without poisoning cdm_stream_has_images across all GPUs. */
+      const enum agx_barrier barrier =
+         !HK_PERF(dev, FULLCDMBARRIER) ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL;
+      const bool can_split_att =
+         att_limit != 0 && !cmd->sync.pin_cs && !cs->g18_dispatch_sealed;
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      while (i < count) {
+         if (i > chunk_start && cs && can_split_att &&
+             !hk_drm_attachment_set_can_add(&cs->compute_attachments, &spans[i],
+                                            1, att_limit))
+            break;
+
+         const struct hk_as_pending_qcopy *q = &qcopies[i];
+         struct hk_query_pool *pool = q->pool;
+         const bool has_avail = hk_has_available(pool);
+         const unsigned variant = libagx_query_layout_variant(
+            reports[i], has_avail, false, pool->avail_shift);
+         const bool dst_device_address =
+            (q->dst_buffer->vk.usage &
+             VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
+            q->dst_buffer->va != NULL;
+         const bool dst_primary_ambiguous =
+            hk_primary_buffer_ambiguous(q->dst_buffer);
+         hk_sync_xfer_begin_dst_primary(
+            cmd, spans[i].pointer, spans[i].pointer + spans[i].size,
+            dst_device_address, 0, true, dst_primary_ambiguous,
+            !dst_primary_ambiguous && q->dst_buffer->primary_private);
+         if (agx_chip_native_agx3(dev->dev.chip)) {
+            struct libagx_copy_query_g17p_args info = {
+               .availability = has_avail ? pool->bo->va->addr : 0,
+               .results = pool->bo->va->addr + pool->query_start,
+               .oq_index = 0,
+               .first_query = q->first_query,
+               .dst_addr = spans[i].pointer,
+               .dst_stride = q->stride,
+               .reports_per_query = reports[i],
+               .flags = q->flags,
+               .availability_shift = pool->avail_shift,
+               .redirect = 0,
+            };
+            libagx_copy_query_g17p_struct(cmd, agx_1d(q->query_count), barrier,
+                                          info, variant);
+         } else {
+            struct libagx_copy_query_args info = {
+               .availability = has_avail ? pool->bo->va->addr : 0,
+               .results = pool->bo->va->addr + pool->query_start,
+               .oq_index = 0,
+               .first_query = q->first_query,
+               .dst_addr = spans[i].pointer,
+               .dst_stride = q->stride,
+               .reports_per_query = reports[i],
+               .flags = q->flags,
+               .availability_shift = pool->avail_shift,
+               .redirect = 0,
+            };
+            libagx_copy_query_struct(cmd, agx_1d(q->query_count), barrier, info,
+                                     variant);
+         }
+         hk_sync_xfer_end(cmd);
+         hk_note_query_access(cmd, pool, q->first_query, q->query_count);
+         if (vk_command_buffer_has_error(&cmd->vk)) {
+            cmd->state.xfer_global_store_recording = was_global_store;
+            cmd->sync.kind_override = 0;
+            goto out;
+         }
+
+         cs = cmd->current_cs.cs;
+         if (cs) {
+            hk_drm_attachment_set_add(&cs->compute_attachments,
+                                      spans[i].pointer, spans[i].size);
+            cs->stats.query_copy_dispatches++;
+            cs->stats.query_copy_queries += q->query_count;
+            cs->stats.query_copy_counters +=
+               (uint64_t)q->query_count * reports[i];
+            if (dev->host_qcopy_enabled) {
+               if (hk_cmd_track_qcopy_dst_buf(cmd, q->dst_buffer))
+                  hk_cs_note_qcopy_dst_write(cs, spans[i].pointer,
+                                             spans[i].size);
+               if (q->dst_buffer->qcopy_dst_mem != NULL ||
+                   q->dst_buffer->raw_addr_wrapper)
+                  cs->qcopy_dst_has_write = true;
+               const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+               const bool dst_gpu_readable =
+                  !hk_buffer_qcopy_dst_mem_is_eligible(q->dst_buffer);
+               cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
+               if (!dst_gpu_readable) {
+                  if (!cs->query_copy_alias_gen_valid) {
+                     cs->query_copy_alias_gen_valid = true;
+                     cs->query_copy_alias_gen = alias_gen;
+                  } else if (cs->query_copy_alias_gen != alias_gen) {
+                     cs->query_copy_dst_gpu_readable = true;
+                  }
+               }
+            }
+         }
+         i++;
+      }
+      cmd->state.xfer_global_store_recording = was_global_store;
+      if (cmd->current_cs.cs) {
+         cmd->current_cs.cs->overlap_precomp_end = NULL;
+         if (cmd->current_cs.cs->current ==
+             cmd->current_cs.cs->weak_barrier_end)
+            cmd->current_cs.cs->has_unflushed_xfer_write = true;
+      }
+   }
+   cmd->sync.kind_override = 0;
+
+out:
+   if (spans != stack_spans)
+      free(spans);
+   if (reports != stack_reports)
+      free(reports);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                           uint32_t firstQuery, uint32_t queryCount,
+                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
+                           VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+
+   if (unlikely(cmd->as_build_pending.infos.size) &&
+       hk_is_acceleration_structure_query(pool->vk.query_type)) {
+      hk_copy_pending_drain_buffers(cmd);
+      hk_tiled_upload_pending_drain(cmd);
+      if (hk_as_build_pending_try_queue_qcopy(cmd, pool, firstQuery, queryCount,
+                                              dst_buffer, dstOffset, stride,
+                                              flags))
+         return;
+   }
+
+   hk_copy_pending_drain(cmd);
+   hk_cmd_copy_query_pool_results_immediate(cmd, pool, firstQuery, queryCount,
+                                            dst_buffer, dstOffset, stride,
+                                            flags);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdCopyQueryPoolResultsToMemoryKHR(
    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
@@ -3832,6 +5032,7 @@ hk_CmdCopyQueryPoolResultsToMemoryKHR(
    VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags queryResultFlags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_copy_pending_drain(cmd);
 
    uint64_t offset_B;
