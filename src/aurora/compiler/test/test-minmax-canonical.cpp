@@ -231,13 +231,30 @@ TEST(MinmaxCanonical, FmulzAbsMinRewriteIsBitExactAcrossSpecialValues)
 
 TEST(MinmaxCanonical, FmulzAbsMinEdgeCasesAndGuards)
 {
-   /* Negative non-zero constant must NOT be rewritten: min(|a|, -1.0) == 0.0
-    * is always false, whereas a == 0.0 would be true when a == 0. */
+   /* Negative non-zero constant must NOT be rewritten to a == 0.0 ? 0.0 : a:
+    * min(|a|, -1.0) == 0.0 is always false, so the guard folds directly to a. */
    {
       nir_builder nb = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz neg const guard");
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz neg const fold");
       nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
       nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), nir_imm_float(&nb, -1.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), a);
+      nir_def *keep = nir_mov(&nb, sel);
+      EXPECT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_scalar out = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+      EXPECT_EQ(out.def, a);
+      ralloc_free(nb.shader);
+   }
+
+   /* Unknown possibly-negative operand must NOT be rewritten: when a == 0.0
+    * and b == -1.0, min(|a|, b) == -1.0 != 0.0 whereas a == 0.0 is true. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz signed var guard");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 2);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), b);
       nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
                                nir_imm_float(&nb, 0.0f), a);
       nir_mov(&nb, sel);
