@@ -529,6 +529,20 @@ fs2cs_load_desc_snap(struct hk_descriptor_state *d,
    }
 }
 
+static void
+fs2cs_restore_gfx_desc_snap(struct hk_graphics_state *gfx,
+                            const struct hk_fs2cs_desc_snap *s)
+{
+   fs2cs_load_desc_snap(&gfx->descriptors, s, true);
+   /* Snapshots taken while draws are deferred predate hk_flush_shaders(), so
+    * root.draw.{vs,fs}_constant_data_addr and root.draw.uvs_index[] can hold
+    * stale values from an earlier pipeline. Force hk_flush_shaders() to
+    * repopulate them even when the same VS/FS remain bound. */
+   gfx->shaders_dirty |=
+      BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   gfx->linked_varyings_vs = NULL;
+}
+
 static bool
 fs2cs_draw_shape_ok(VkPrimitiveTopology vk_topo, uint32_t count,
                     uint32_t instance_count, uint8_t *topo_out,
@@ -1402,7 +1416,7 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       if (snap->state_captured) {
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, snap->vs_api);
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, snap->fs_api);
-         fs2cs_load_desc_snap(&gfx->descriptors, &snap->desc, true);
+         fs2cs_restore_gfx_desc_snap(gfx, &snap->desc);
          memcpy(gfx->vb, snap->vb, sizeof(gfx->vb));
          gfx->bound_vb_mask = snap->bound_vb_mask;
          gfx->dirty |= HK_DIRTY_VB;
@@ -1411,7 +1425,7 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       } else {
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, live_vs);
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, live_fs);
-         fs2cs_load_desc_snap(&gfx->descriptors, &live_desc, true);
+         fs2cs_restore_gfx_desc_snap(gfx, &live_desc);
          memcpy(gfx->vb, live_vb, sizeof(gfx->vb));
          gfx->bound_vb_mask = live_bound_vb_mask;
          gfx->dirty |= HK_DIRTY_VB;
@@ -1440,7 +1454,7 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, live_vs);
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, live_fs);
-   fs2cs_load_desc_snap(&gfx->descriptors, &live_desc, true);
+   fs2cs_restore_gfx_desc_snap(gfx, &live_desc);
    memcpy(gfx->vb, live_vb, sizeof(gfx->vb));
    gfx->bound_vb_mask = live_bound_vb_mask;
    gfx->dirty |= HK_DIRTY_VB;
