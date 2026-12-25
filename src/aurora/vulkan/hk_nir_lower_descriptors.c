@@ -831,6 +831,22 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
                           offset_B, false, ctx);
 }
 
+/* Read a 16-bit descriptor field via a 4-byte aligned 32-bit load so native
+ * AGX3 (G15S/G17P) keeps the folded uniform-base load_constant_agx form
+ * (see lower_scaled_sample in hk_shader.c and load_min_lod_post_desc). */
+static nir_def *
+load_resource_deref_desc_u16(nir_builder *b, nir_deref_instr *deref,
+                             unsigned offset_B,
+                             const struct lower_descriptors_ctx *ctx)
+{
+   assert((offset_B & 1u) == 0u);
+   nir_def *word =
+      load_resource_deref_desc(b, 1, 32, deref, offset_B & ~3u, ctx);
+   if (offset_B & 2u)
+      word = nir_ushr_imm(b, word, 16);
+   return nir_u2u16(b, word);
+}
+
 static nir_def *
 load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
                   nir_src src, unsigned offset_B)
@@ -2210,8 +2226,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
                          ? native.min_lod
                          : native.min_lod_uint;
 
-      nir_def *min = load_resource_deref_desc(
-         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+      nir_def *min = load_resource_deref_desc_u16(
+         b, nir_src_as_deref(nir_src_for_ssa(texture)),
          plane_offset_B + offs, ctx);
 
       nir_def_replace(&tex->def, min);
@@ -2259,8 +2275,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
 
          /* Only a scaled view has a nonzero scaled_conversion kind. Look up the
           * image independently: separate samplers have no format. */
-         kind = load_resource_deref_desc(
-            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+         kind = load_resource_deref_desc_u16(
+            b, nir_src_as_deref(nir_src_for_ssa(texture)),
             plane_offset_B + native.texture + 32 +
                offsetof(struct hk_sampled_image_descriptor_sw, scaled_conversion), ctx);
          as_int = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1),

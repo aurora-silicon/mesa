@@ -47,7 +47,7 @@ hk_partial_mrt_classify_clear_value(enum pipe_format fmt,
 }
 
 /*
- * On AGX3C a single-sample MRT punch-through draw without depth writes
+ * On AGX3 a single-sample MRT punch-through draw without depth writes
  * can lose earlier colours where the fragment shader discards. Keep those
  * draws ordered even if every attachment has a colour export. The export
  * mask describes attachments, not which samples survive the discard.
@@ -56,7 +56,7 @@ static inline bool
 hk_mrt_needs_ordered_punch_through(enum agx_chip chip, unsigned samples,
                                    unsigned color_count, bool depth_write)
 {
-   return agx_chip_g17_m5(chip) && samples == 1 && color_count > 1 &&
+   return agx_chip_agx3_path(chip) && samples == 1 && color_count > 1 &&
           !depth_write;
 }
 

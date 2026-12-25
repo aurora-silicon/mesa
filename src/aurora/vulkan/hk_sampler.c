@@ -366,8 +366,12 @@ hk_CreateSampler(VkDevice device,
     * UINT/SINT formats, so int_border_custom is only needed when scaled image
     * formats are sampleable. */
    const bool is_native_agx3 = agx_chip_native_agx3(dev->dev.chip);
-   bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
-                           is_native_agx3;
+   /* Shadow comparison samplers never sample RGBA4 UNORM color textures; avoid
+    * promoting FLOAT_OPAQUE_BLACK shadow borders to OPAQUE_WHITE (1.0) on
+    * Gen4 native AGX3 (G15S), where hk_tex_needs_custom_border skips shadows. */
+   bool workaround_rgba4 = !info->compareEnable &&
+                           (dev->vk.enabled_features.customBorderColors ||
+                            is_native_agx3);
    bool int_border_custom = pdev->scaled_sampling;
    const bool is_minmax_reduction =
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
