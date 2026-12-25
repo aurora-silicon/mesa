@@ -2077,9 +2077,9 @@ agx_nir_lower_subgroups_g17p(nir_shader *s)
  *  - Divergent ifs whose bodies cannot alter the active mask give each arm an
  *    independent child epoch while keeping the parent epoch alive across
  *    reconvergence.
- *  - Loops, jumps, calls, barriers, demote/terminate, ray-query/RT mask
- *    changes, and sample_mask_agx updates conservatively flush the active
- *    epoch and isolate nested CF.
+ *  - Loops, jumps, calls, barriers, demote/terminate, demote_samples,
+ *    ray-query/RT mask changes, and sample_mask_agx updates conservatively
+ *    flush the active epoch and isolate nested CF.
  *
  * Within each epoch, duplicate mask-only queries are merged at the dominance
  * LCA of their blocks (reusing an existing query in the LCA when present, or
@@ -2123,6 +2123,7 @@ instr_clobbers_active_mask(nir_instr *instr)
 
    switch (nir_instr_as_intrinsic(instr)->intrinsic) {
    case nir_intrinsic_barrier:
+   case nir_intrinsic_demote_samples:
    case nir_intrinsic_sample_mask_agx:
    case nir_intrinsic_fence_helper_exit_agx:
    case nir_intrinsic_rt_scs_barrier_agx:
@@ -2519,7 +2520,7 @@ walk_convergent_cf_list(struct agx_conv_state *st, struct exec_list *cf_list,
          nir_if *nif = nir_cf_node_as_if(node);
          const bool clobbers = cf_list_clobbers_parent_mask(&nif->then_list) ||
                                cf_list_clobbers_parent_mask(&nif->else_list);
-         if (!clobbers && !nif->condition.ssa->divergent) {
+         if (!clobbers && !nir_src_is_divergent(&nif->condition)) {
             /* Uniform branch with no active-mask clobbers: both arms observe
              * the exact same execution mask as the enclosing epoch. */
             walk_convergent_cf_list(st, &nif->then_list, epoch);
@@ -2555,6 +2556,43 @@ walk_convergent_cf_list(struct agx_conv_state *st, struct exec_list *cf_list,
    }
 }
 
+static bool
+cf_list_supports_divergence_analysis(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(block)) {
+            nir_jump_type jt =
+               nir_instr_as_jump(nir_block_last_instr(block))->type;
+            if (jt == nir_jump_return || jt == nir_jump_goto ||
+                jt == nir_jump_goto_if)
+               return false;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_supports_divergence_analysis(&nif->then_list) ||
+             !cf_list_supports_divergence_analysis(&nif->else_list))
+            return false;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_continue_construct(loop) ||
+             !cf_list_supports_divergence_analysis(&loop->body))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
 bool
 agx_nir_opt_convergent_ballot(nir_shader *s)
 {
@@ -2583,6 +2621,15 @@ agx_nir_opt_convergent_ballot(nir_shader *s)
       }
 
       if (!has_candidate) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      /* nir_divergence_analysis() asserts on nir_jump_return, goto/goto_if,
+       * and loop continue constructs (for example, standalone SPIR-V callers
+       * running agx_preprocess_nir() before nir_lower_returns /
+       * nir_opt_dead_cf). Bail out cleanly until those are lowered. */
+      if (!cf_list_supports_divergence_analysis(&impl->body)) {
          nir_no_progress(impl);
          continue;
       }
