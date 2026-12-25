@@ -2422,10 +2422,13 @@ count_top_level_ifs(nir_shader *s)
 }
 
 /* Sequential empty-else ifs testing disjoint constant sets of the same scalar
- * fold right-to-left into a nested if/else tree, unwrap the final guaranteed-
- * true arm inside an enclosing OR-set guard, handle all 3 mid-block buckets
- * (sink to else_a, sink after chain, hoist before chain), and unlock shared
- * load hoisting across all reconstructed switch arms. */
+ * fold right-to-left into a nested if/else tree when either >= 3 arms or
+ * covered by an enclosing guard, unwrap the final guaranteed-true arm inside
+ * an enclosing OR-set guard, handle all 3 mid-block buckets (sink to else_a,
+ * sink after chain, hoist before chain), and unlock shared load hoisting
+ * across all reconstructed switch arms. Also verify agx_nir_opt_tail_merge_if_ex
+ * with normalize_switches=false leaves switch CF untouched until
+ * agx_nir_opt_normalize_switch_cf runs. */
 static void
 test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap(void)
 {
@@ -2438,6 +2441,21 @@ test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap(void)
    nir_def *mat = nir_iand_imm(&b, lid, 0x1f);
    nir_def *idx = nir_ishl_imm(&b, lid, 2);
    nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   /* Outer case 0: if (mat == 0) */
+   nir_def *c0 = nir_ieq_imm(&b, mat, 0);
+   nir_def *v0;
+   nir_push_if(&b, c0);
+   {
+      nir_def *ld = nir_load_agx(
+         &b, 1, 32, buf, idx, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      v0 = nir_fadd_imm(&b, nir_u2f32(&b, ld), 0.5f);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *acc0 = nir_if_phi(&b, v0, zero);
 
    /* Outer case 1: if (mat == 1) */
    nir_def *c1 = nir_ieq_imm(&b, mat, 1);
@@ -2452,7 +2470,7 @@ test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap(void)
    }
    nir_push_else(&b, NULL);
    nir_pop_if(&b, NULL);
-   nir_def *acc = nir_if_phi(&b, v1, zero);
+   nir_def *acc = nir_if_phi(&b, v1, acc0);
 
    /* Mid block between outer ifs:
     * - mid_else_only (Bucket A): used only inside outer group 2
@@ -2521,35 +2539,44 @@ test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap(void)
    nir_store_global(&b, res, base, .write_mask = 0x1, .align_mul = 4);
 
    nir_validate_shader(b.shader, "before nest disjoint ifs");
-   CHECK(count_top_level_ifs(b.shader) == 2);
-   CHECK(count_ifs_in_cf_list(&b.impl->body) == 5);
-   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_agx) == 4);
+   CHECK(count_top_level_ifs(b.shader) == 3);
+   CHECK(count_ifs_in_cf_list(&b.impl->body) == 6);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_agx) == 5);
 
-   CHECK(agx_nir_opt_tail_merge_if(b.shader));
+   /* With normalize_switches=false, sequential switches remain untouched. */
+   CHECK(!agx_nir_opt_tail_merge_if_ex(b.shader, false));
+   CHECK(count_top_level_ifs(b.shader) == 3);
+   CHECK(count_ifs_in_cf_list(&b.impl->body) == 6);
+
+   CHECK(agx_nir_opt_normalize_switch_cf(b.shader));
    nir_validate_shader(b.shader, "after nest disjoint ifs");
 
-   /* Outer 2 sequential ifs fold into 1 top-level if; inner 3rd if (mat == 9)
-    * is unwrapped because {2, 3, 9} covers the enclosing guard -> 4 ifs total. */
+   /* Outer 3 sequential ifs fold into 1 top-level if; inner 3rd if (mat == 9)
+    * is unwrapped because {2, 3, 9} covers the enclosing guard -> 5 ifs total. */
    CHECK(count_top_level_ifs(b.shader) == 1);
-   CHECK(count_ifs_in_cf_list(&b.impl->body) == 4);
+   CHECK(count_ifs_in_cf_list(&b.impl->body) == 5);
 
    /* With the 3 inner arms now a real if/else tree, load hoisting collapses
-    * all 3 duplicate inner loads into 1 (total 4 -> 2 loads). */
+    * all 3 duplicate inner loads into 1 (total 5 -> 3 loads). */
    nir_divergence_analysis(b.shader);
    CHECK(agx_nir_opt_hoist_if_loads(b.shader));
    nir_validate_shader(b.shader, "after hoist_if_loads on nested switch");
-   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_agx) == 2);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_agx) == 3);
 
    ralloc_free(b.shader);
 }
 
-/* Negative tests for mutually-exclusive if nesting: overlapping constant sets,
- * differing switch variables, execution barrier in arm, and side-effecting
- * store in mid block must all leave the sequential ifs untouched. */
+/* Negative tests for mutually-exclusive if nesting:
+ *  - mode 0: overlapping constant sets inside covering guard
+ *  - mode 1: differing switch variables inside covering guard
+ *  - mode 2: execution barrier in arm inside covering guard
+ *  - mode 3: side-effecting store in mid block inside covering guard
+ *  - mode 4: uncovered 2-if disjoint pair (saves 0 branches, unlocks no hoist)
+ *  - mode 5 (positive control): covered 2-if disjoint pair folds and unwraps */
 static void
 test_nest_mutually_exclusive_ifs_negatives(void)
 {
-   for (unsigned mode = 0; mode < 4; mode++) {
+   for (unsigned mode = 0; mode < 6; mode++) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, NULL, "nest_disjoint_neg");
 
@@ -2559,20 +2586,28 @@ test_nest_mutually_exclusive_ifs_negatives(void)
       nir_def *mat2 = nir_ishr_imm(&b, lid, 4);
       nir_def *zero = nir_imm_float(&b, 0.0f);
 
-      nir_def *ca = (mode == 0)
-                       ? nir_ior(&b, nir_ieq_imm(&b, mat1, 1),
-                                 nir_ieq_imm(&b, mat1, 2))
-                       : nir_ieq_imm(&b, mat1, 1);
+      nir_def *c1 = nir_ieq_imm(&b, mat1, 1);
+      nir_def *c2 = nir_ieq_imm(&b, mat1, 2);
+      nir_def *c3 = nir_ieq_imm(&b, mat1, 3);
+      nir_def *ca = (mode == 0) ? nir_ior(&b, c1, c2) : c1;
       nir_def *cb;
       if (mode == 0) {
          /* Overlapping set {2, 3} with {1, 2}. */
-         cb = nir_ior(&b, nir_ieq_imm(&b, mat1, 2), nir_ieq_imm(&b, mat1, 3));
+         cb = nir_ior(&b, c2, c3);
       } else if (mode == 1) {
          /* Differing switch variable mat2 != mat1. */
          cb = nir_ieq_imm(&b, mat2, 2);
       } else {
-         cb = nir_ieq_imm(&b, mat1, 2);
+         cb = c2;
       }
+
+      bool wrap_guard = (mode != 4);
+      nir_def *guard = (mode == 0) ? nir_ior(&b, nir_ior(&b, c1, c2), c3)
+                                   : nir_ior(&b, c1, c2);
+
+      nir_def *inner_out = NULL;
+      if (wrap_guard)
+         nir_push_if(&b, guard);
 
       nir_def *t1;
       nir_push_if(&b, ca);
@@ -2599,11 +2634,26 @@ test_nest_mutually_exclusive_ifs_negatives(void)
       nir_pop_if(&b, NULL);
       nir_def *p2 = nir_if_phi(&b, t2, p1);
 
-      nir_store_global(&b, p2, base, .write_mask = 0x1, .align_mul = 4);
+      if (wrap_guard) {
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         inner_out = nir_if_phi(&b, p2, zero);
+      } else {
+         inner_out = p2;
+      }
+
+      nir_store_global(&b, inner_out, base, .write_mask = 0x1, .align_mul = 4);
 
       nir_validate_shader(b.shader, "before nest negative");
-      CHECK(!agx_nir_opt_tail_merge_if(b.shader));
-      CHECK(count_top_level_ifs(b.shader) == 2);
+      if (mode == 5) {
+         CHECK(count_ifs_in_cf_list(&b.impl->body) == 3);
+         CHECK(agx_nir_opt_tail_merge_if(b.shader));
+         CHECK(count_ifs_in_cf_list(&b.impl->body) == 2);
+      } else {
+         unsigned ifs_before = count_ifs_in_cf_list(&b.impl->body);
+         CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+         CHECK(count_ifs_in_cf_list(&b.impl->body) == ifs_before);
+      }
       nir_validate_shader(b.shader, "after nest negative");
       ralloc_free(b.shader);
    }
@@ -3131,6 +3181,48 @@ test_tail_merge_alu_dag_negatives(void)
       CHECK(count_alu_op(b.shader, nir_op_imul) == imul_before);
       ralloc_free(b.shader);
    }
+
+   /* Case 3: uniform if saves zero dynamic ALU from pure-ALU DAG sinking while
+    * risking extra boundary wait carriers and CF drains, so it is rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "tail_merge_alu_dag_uniform_if");
+      nir_def *inv = nir_load_local_invocation_index(&b);
+      nir_def *ucond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_imm_int(&b, 0x10000),
+                                             nir_imm_int(&b, 0));
+
+      nir_def *t0, *t1, *e0, *e1;
+      nir_push_if(&b, ucond);
+      {
+         nir_def *x0 = nir_u2f32(&b, nir_iadd_imm(&b, inv, 1));
+         nir_def *x1 = nir_u2f32(&b, nir_iadd_imm(&b, inv, 2));
+         t0 = emit_oct_pack_half(&b, x0);
+         t1 = emit_oct_pack_half(&b, x1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *x0 = nir_u2f32(&b, nir_iadd_imm(&b, inv, 10));
+         nir_def *x1 = nir_u2f32(&b, nir_iadd_imm(&b, inv, 20));
+         /* Reversed order so straight-line suffix match stops and only
+          * try_tail_merge_alu_dags could sink the cones. */
+         e1 = emit_oct_pack_half(&b, x1);
+         e0 = emit_oct_pack_half(&b, x0);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, t0, e0);
+      nir_def *p1 = nir_if_phi(&b, t1, e1);
+      nir_store_global(&b, nir_iadd(&b, p0, p1), base, .write_mask = 0x1,
+                       .align_mul = 4);
+
+      unsigned f2u_before = count_alu_op(b.shader, nir_op_f2u32);
+      CHECK(f2u_before == 4);
+      CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after tail_merge_alu_dag_uniform_if");
+      CHECK(count_alu_op(b.shader, nir_op_f2u32) == f2u_before);
+      ralloc_free(b.shader);
+   }
 }
 
 static unsigned
@@ -3498,6 +3590,271 @@ test_tail_merge_alu_dag_failed_cone_rollback_and_idempotency(void)
    ralloc_free(b.shader);
 }
 
+/* Regression test: small sequential material checks (like CP2077 deferred
+ * lighting FS `if (mat == 1); if (mat == 5); if (mat == 0)` with preamble
+ * loads + frcp, individually <= AGX_EXPENSIVE_FLATTEN_LIMIT=24 but combined
+ * > 24, as well as uniform switches with <= 4 loads per arm) must flatten
+ * cleanly via peephole_select / flatten_loads before
+ * agx_nir_opt_normalize_switch_cf runs. */
+static void
+test_e2e_agx3b_g15s_small_switch_flattens_before_nesting(void)
+{
+   /* Subcase 1: divergent 3-arm switch with 30 ops per arm (individually
+    * <= peephole_select limit=64, combined > 90 > 64). Premature switch
+    * nesting would block peephole_select from flattening the outer arms. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "e2e_g15s_small_switch_peephole");
+      b.shader->info.internal = false;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *mat = nir_iand_imm(&b, gid, 0x7);
+      nir_def *x = nir_u2f32(&b, gid);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *p = zero;
+      const unsigned cases[3] = {1, 5, 0};
+      for (unsigned i = 0; i < 3; i++) {
+         nir_def *arm_v;
+         nir_push_if(&b, nir_ieq_imm(&b, mat, cases[i]));
+         {
+            nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 4 + i * 4);
+            nir_def *u1 = nir_load_preamble(&b, 1, 32, .base = 6 + i * 4);
+            nir_def *r = nir_fmul(&b, nir_fadd(&b, x, u0), nir_frcp(&b, u1));
+            arm_v = emit_alu_chain(&b, r, 30, nir_fp_fast_math);
+         }
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         p = nir_if_phi(&b, arm_v, p);
+      }
+
+      nir_store_global(&b, p, base, .write_mask = 0x1, .align_mul = 4);
+
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G15S);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G15S;
+      key.dev.soft_fault = true;
+      key.reserved_preamble = 24;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      CHECK(ok);
+      CHECK(part.binary != NULL);
+      CHECK(count_ifs_in_cf_list(&nir_shader_get_entrypoint(b.shader)->body) ==
+            0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 2: uniform 3-arm switch with 3 loads per arm (individually <= 4
+    * loads for agx_nir_opt_flatten_loads, combined 9 > 4). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "e2e_g15s_small_uniform_switch_flatten");
+      b.shader->info.internal = false;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *ubo = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *umode = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *x = nir_u2f32(&b, gid);
+      nir_def *p = nir_imm_float(&b, 0.0f);
+
+      for (unsigned i = 0; i < 3; i++) {
+         nir_def *arm_v;
+         nir_push_if(&b, nir_ieq_imm(&b, umode, i));
+         {
+            /* Non-contiguous offsets (stride 16) so loads do not vectorize. */
+            nir_def *l0 = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, ubo, i * 64 + 0),
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                         ACCESS_CAN_SPECULATE);
+            nir_def *l1 = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, ubo, i * 64 + 16),
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                         ACCESS_CAN_SPECULATE);
+            nir_def *l2 = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, ubo, i * 64 + 32),
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                         ACCESS_CAN_SPECULATE);
+            arm_v = nir_fadd(&b, nir_fmul(&b, x, l0), nir_fadd(&b, l1, l2));
+         }
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         p = nir_if_phi(&b, arm_v, p);
+      }
+
+      nir_store_global(&b, p, base, .write_mask = 0x1, .align_mul = 4);
+
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G15S);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G15S;
+      key.dev.soft_fault = true;
+      key.reserved_preamble = 24;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      CHECK(ok);
+      CHECK(part.binary != NULL);
+      CHECK(count_ifs_in_cf_list(&nir_shader_get_entrypoint(b.shader)->body) ==
+            0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: deferring agx_nir_opt_normalize_switch_cf until after
+ * agx_nir_opt_guard_chains preserves guard_chains's combined fast-path OR
+ * guard (`if (mat in {4, 3, 1})`) AND lets switch normalization unwrap the
+ * final guaranteed-true arm inside that guard. */
+static void
+test_e2e_agx3b_g15s_switch_norm_preserves_guard_chains(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "e2e_g15s_switch_guard_chains");
+   b.shader->info.internal = false;
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 2);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *mat = nir_iand_imm(&b, gid, 0xf);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, gid, 2));
+   nir_def *x = nir_u2f32(&b, gid);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   /* 3 sequential expensive divergent empty-else material checks (2 divergent
+    * loads + ALU per arm so peephole_select and flatten_loads keep them,
+    * <= 64 ops each so guard_chains coalesces them under a combined fast-path
+    * guard and hoists the trailing independent load). */
+   nir_def *v4;
+   nir_push_if(&b, nir_ieq_imm(&b, mat, 4));
+   {
+      nir_def *l0 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 16),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      nir_def *l1 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 48),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      v4 = emit_alu_chain(
+         &b, nir_fadd(&b, x, nir_u2f32(&b, nir_iadd(&b, l0, l1))), 14,
+         nir_fp_fast_math);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p4 = nir_if_phi(&b, v4, zero);
+
+   nir_def *v3;
+   nir_push_if(&b, nir_ieq_imm(&b, mat, 3));
+   {
+      nir_def *l0 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 80),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      nir_def *l1 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 112),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      v3 = emit_alu_chain(
+         &b, nir_fmul(&b, x, nir_u2f32(&b, nir_iadd(&b, l0, l1))), 14,
+         nir_fp_fast_math);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p3 = nir_if_phi(&b, v3, p4);
+
+   nir_def *v1;
+   nir_push_if(&b, nir_ieq_imm(&b, mat, 1));
+   {
+      nir_def *l0 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 144),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      nir_def *l1 = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, buf, off), 176),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_CAN_SPECULATE);
+      v1 = emit_alu_chain(
+         &b, nir_fadd(&b, nir_fadd_imm(&b, x, 2.5f),
+                      nir_u2f32(&b, nir_iadd(&b, l0, l1))),
+         14, nir_fp_fast_math);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p1 = nir_if_phi(&b, v1, p3);
+
+   /* Independent post-dominating load after the material switch. */
+   nir_def *post_ld = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, buf, off),
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE);
+   nir_def *out = nir_fadd(&b, p1, nir_u2f32(&b, post_ld));
+   nir_store_global(&b, out, base, .write_mask = 0x1, .align_mul = 4);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G15S);
+
+   struct agx_shader_key key = {0};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.dev.soft_fault = true;
+   key.reserved_preamble = 24;
+
+   struct agx_shader_part part = {0};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   CHECK(ok);
+   CHECK(part.binary != NULL);
+
+   /* Deferring switch normalization until after guard_chains lets guard_chains
+    * coalesce {mat == 3, mat == 1} under an empty-else fast-path OR guard,
+    * lets post-guard_chains switch normalization unwrap mat == 1 inside that
+    * guard into a non-empty else arm, and leaves the outer uncovered 2-if pair
+    * (`if (mat == 4); if (mat in {3, 1})`) flat (2 top-level ifs, 3 total ifs,
+    * zero nested else ifs on either top-level if). Before the fix, premature
+    * switch nesting folded all 3 into 1 top-level if with 2 ifs in else_list
+    * and blocked guard_chains entirely. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *top_ifs[4] = {NULL};
+   unsigned n_top = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if && n_top < ARRAY_SIZE(top_ifs))
+         top_ifs[n_top++] = nir_cf_node_as_if(node);
+   }
+   CHECK(n_top == 2);
+   CHECK(count_top_level_ifs(b.shader) == 2);
+   CHECK(count_ifs_in_cf_list(&impl->body) == 3);
+   if (n_top == 2) {
+      CHECK(count_ifs_in_cf_list(&top_ifs[0]->then_list) == 0);
+      CHECK(count_ifs_in_cf_list(&top_ifs[0]->else_list) == 0);
+      CHECK(count_ifs_in_cf_list(&top_ifs[1]->else_list) == 0);
+      CHECK(count_ifs_in_cf_list(&top_ifs[1]->then_list) == 1);
+      /* Inner if inside guard_chains's OR guard must have a non-empty
+       * unwrapped else arm (mat == 1). */
+      nir_if *inner_if = NULL;
+      foreach_list_typed(nir_cf_node, node, node, &top_ifs[1]->then_list) {
+         if (node->type == nir_cf_node_if) {
+            inner_if = nir_cf_node_as_if(node);
+            break;
+         }
+      }
+      CHECK(inner_if != NULL);
+      if (inner_if) {
+         nir_block *e_first = nir_if_first_else_block(inner_if);
+         CHECK(!exec_list_is_empty(&e_first->instr_list));
+      }
+   }
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3555,6 +3912,8 @@ main(int argc, char **argv)
    test_tail_merge_alu_dag_multi_merge_resume_block();
    test_switch_transforms_preserve_first_block_one_src_phi();
    test_tail_merge_alu_dag_failed_cone_rollback_and_idempotency();
+   test_e2e_agx3b_g15s_small_switch_flattens_before_nesting();
+   test_e2e_agx3b_g15s_switch_norm_preserves_guard_chains();
 
    glsl_type_singleton_decref();
 

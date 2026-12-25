@@ -3304,6 +3304,14 @@ try_tail_merge_alu_dags(nir_shader *shader, nir_function_impl *impl,
                         nir_if *nif, bool *divergence_valid,
                         nir_block **resume_block_out)
 {
+   /* Pure-ALU DAG tail sinking accepts extra boundary phis/wait carriers to
+    * avoid executing the same ALU in both arms of a divergent branch. On a
+    * uniform branch only one arm executes per subgroup, so sinking saves zero
+    * dynamic ALU while risking extra wait carriers and control-flow drains. */
+   ensure_divergence(impl, divergence_valid);
+   if (!nif->condition.ssa->divergent)
+      return false;
+
    bool merged_any = false;
 
    for (unsigned iter = 0; iter < 8; iter++) {
@@ -4086,10 +4094,8 @@ cf_list_first_block_has_phi(struct exec_list *list)
    return instr && instr->type == nir_instr_type_phi;
 }
 
-/* Unwrap an empty-else if whose condition is guaranteed true by an enclosing
- * guard plus prior mutually-exclusive else branches. */
 static bool
-unwrap_always_true_empty_else_if(nir_function_impl *impl, nir_if *nif)
+can_unwrap_always_true_empty_else_if(nir_function_impl *impl, nir_if *nif)
 {
    if (!cf_list_is_single_empty_block(&nif->else_list))
       return false;
@@ -4110,6 +4116,20 @@ unwrap_always_true_empty_else_if(nir_function_impl *impl, nir_if *nif)
       if (!phi_src_for_pred(phi, last_then))
          return false;
    }
+
+   return true;
+}
+
+/* Unwrap an empty-else if whose condition is guaranteed true by an enclosing
+ * guard plus prior mutually-exclusive else branches. */
+static bool
+unwrap_always_true_empty_else_if(nir_function_impl *impl, nir_if *nif)
+{
+   if (!can_unwrap_always_true_empty_else_if(impl, nif))
+      return false;
+
+   nir_block *last_then = nir_if_last_then_block(nif);
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
 
    nir_foreach_phi_safe(phi, after) {
       nir_def *tval = phi_src_for_pred(phi, last_then);
@@ -4228,6 +4248,22 @@ nest_mutually_exclusive_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          continue;
       }
 
+      /* An uncovered 2-if pair `if (A) { T1 }; if (B) { T2 }` saves zero
+       * branches when nested into `if (A) { T1 } else { if (B) { T2 } }` and
+       * unlocks no cross-arm load/ALU hoisting or tail-merging (the else arm
+       * remains a conditional empty-else if), while keeping fallthrough values
+       * live across both arms and adding an extra layer of merge phis / CF
+       * drains. Require either full enclosing-guard coverage (so the innermost
+       * if unwraps into a true balanced else arm) or a genuine >= 3-arm switch. */
+      bool is_covered = enclosing_guard &&
+                        switch_const_set_is_subset(enclosing_guard, &union_set);
+      if (run_len == 2 &&
+          (!is_covered ||
+           !can_unwrap_always_true_empty_else_if(impl, run[run_len - 1]))) {
+         node = nir_cf_node_next(node);
+         continue;
+      }
+
       /* Fold right-to-left so run[i+1..run_len-1] nest cleanly inside
        * run[i]->else_list. */
       unsigned folded_from = run_len - 1;
@@ -4242,8 +4278,7 @@ nest_mutually_exclusive_in_cf_list(nir_shader *shader, nir_function_impl *impl,
 
       /* If the full run folded and covers the enclosing guard's constant set,
        * the innermost case is unconditionally taken and its if can be unwrapped. */
-      if (folded_from == 0 && enclosing_guard &&
-          switch_const_set_is_subset(enclosing_guard, &union_set)) {
+      if (folded_from == 0 && is_covered) {
          if (unwrap_always_true_empty_else_if(impl, run[run_len - 1]))
             progress = true;
       }
@@ -4895,13 +4930,35 @@ normalize_switch_cf_impl(nir_shader *shader, nir_function_impl *impl)
 }
 
 bool
-agx_nir_opt_tail_merge_if(nir_shader *shader)
+agx_nir_opt_normalize_switch_cf(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      if (normalize_switch_cf_impl(shader, impl)) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
+}
+
+bool
+agx_nir_opt_tail_merge_if_ex(nir_shader *shader, bool normalize_switches)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
-      if (!impl->function->is_preamble)
+      if (normalize_switches && !impl->function->is_preamble)
          impl_progress |= normalize_switch_cf_impl(shader, impl);
 
       bool divergence_valid = false;
@@ -4917,6 +4974,12 @@ agx_nir_opt_tail_merge_if(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_tail_merge_if(nir_shader *shader)
+{
+   return agx_nir_opt_tail_merge_if_ex(shader, true);
 }
 
 /* Only retry the enclosing branch of an isolated loop pair. Merging a tail
