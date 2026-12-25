@@ -392,7 +392,7 @@ main(void)
       }
       nir_pop_loop(&cb, loop);
       NIR_PASS(_, cb.shader, nir_lower_vars_to_ssa);
-      NIR_PASS(_, cb.shader, nir_copy_prop);
+      NIR_PASS(_, cb.shader, nir_opt_copy_prop);
       nir_validate_shader(cb.shader, "phi_cyc");
 
       nir_def *loop_phi = NULL;
