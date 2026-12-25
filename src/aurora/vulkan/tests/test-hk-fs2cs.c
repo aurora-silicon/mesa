@@ -3981,6 +3981,48 @@ check_agx3b_block_store_rmw_draw_shape(void)
       CHECK(cmd->state.fs2cs.pending == sizes[i].draws);
    }
 
+   /* AGX3B (HAL200) compressed single-RT block-store keeps 1024x640 when
+    * standalone and admits 1280x720 (rejecting 1280x721) when coalescing into
+    * an open compute stream. */
+   const enum agx_chip blk_cap_chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   imgs[0]->planes[0].layout.compressed = true;
+   imgs[0]->planes[0].layout.tiling = AIL_TILING_GPU;
+   imgs[0]->planes[0].layout.policy = AIL_LAYOUT_POLICY_LEGACY;
+   iviews[0]->planes[0].eot_pbe_valid = true;
+   iviews[0]->vk.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   for (unsigned c = 0; c < ARRAY_SIZE(blk_cap_chips); ++c) {
+      dev->dev.chip = blk_cap_chips[c];
+      /* Standalone 1280x720 is refused (no open compute stream). */
+      imgs[0]->vk.extent = (VkExtent3D){1280, 720, 1};
+      render->area = (VkRect2D){{0, 0}, {1280, 720}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+      cmd->state.fs2cs.pending = false;
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+      CHECK(!cmd->state.fs2cs.pending);
+      /* Coalescing into an open compute stream admits 1280x720, rejects 1280x721. */
+      struct hk_cs open_cs = { .type = HK_CS_CDM, .sync.kind = HK_SYNC_GFX };
+      cmd->current_cs.cs = &open_cs;
+      for (uint32_t h = 720; h <= 721; ++h) {
+         imgs[0]->vk.extent = (VkExtent3D){1280, h, 1};
+         render->area = (VkRect2D){{0, 0}, {1280, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] =
+            (VkViewport){0.0f, 0.0f, 1280.0f, (float)h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               (h == 720));
+         CHECK(cmd->state.fs2cs.pending == (h == 720));
+      }
+      cmd->current_cs.cs = NULL;
+   }
+   imgs[0]->planes[0].layout.compressed = false;
+   iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
    /* AGX2 (M1/M2) compressed color targets cannot merge LOAD or partial
     * renderArea via per-pixel PBE; verify try_defer_draw() refuses them
     * up front instead of deferring and replaying at EndRendering. */

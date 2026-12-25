@@ -1346,7 +1346,11 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return true;
    }
 
-   if (pixels > hk_fs2cs_max_pixels(dev->dev.chip)) {
+   const bool joining_open_stream =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs);
+   if (pixels >
+       hk_fs2cs_max_pixels_for_pass(dev->dev.chip, true, joining_open_stream,
+                                    any_block_store)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -2365,11 +2369,12 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    /* Quick upper-bound check before compiling/uploading shaders; the exact
     * stream-sharing limit (incorporating can_coalesce across all draws) is
     * enforced in hk_fs2cs_execute_pending(). */
+   const bool joining_open_stream =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs);
    const bool may_share_stream =
-      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) ||
-      cmd->state.fs2cs.stream_follows;
-   const uint64_t chip_max_px =
-      hk_fs2cs_max_pixels_for_stream(dev->dev.chip, may_share_stream);
+      joining_open_stream || cmd->state.fs2cs.stream_follows;
+   const uint64_t chip_max_px = hk_fs2cs_max_pixels_for_pass(
+      dev->dev.chip, may_share_stream, joining_open_stream, use_block_store);
    const uint64_t max_px = draw_count > 1
                               ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
                               : chip_max_px;
@@ -2855,12 +2860,15 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    /* The dispatch saves more time in a stream with other work, so it may cover
     * more pixels there. */
    const bool shares_stream = can_coalesce || cmd->state.fs2cs.stream_follows;
-   const uint64_t chip_stream_max_px =
-      hk_fs2cs_max_pixels_for_stream(dev->dev.chip, shares_stream);
-   const uint64_t stream_max_px =
-      draw_count > 1 ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
-                     : chip_stream_max_px;
    for (uint32_t d = 0; d < draw_count; ++d) {
+      const bool draw_block_store =
+         prep[d].key.block_fmt != HK_FS2CS_BLOCK_NONE;
+      const uint64_t chip_stream_max_px = hk_fs2cs_max_pixels_for_pass(
+         dev->dev.chip, shares_stream, can_coalesce, draw_block_store);
+      const uint64_t stream_max_px =
+         draw_count > 1
+            ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
+            : chip_stream_max_px;
       if (prep[d].disp_px > stream_max_px) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
          return false;
