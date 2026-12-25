@@ -1756,6 +1756,19 @@ check_gen10_upload(struct pipe_screen *screen)
    const struct pipe_box box = {.width = 16, .height = 16, .depth = 1};
    uint8_t data[16 * 16 * 4] = {123};
 
+   /* A new atlas can take direct writes before B even exists. */
+   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, data, 64, 0);
+   CHECK(!rsrc->layout.compressed && rsrc->upload_uncompressed);
+   CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
+   pipe_resource_reference(&res, NULL);
+
+   /* Larger textures keep compression and single-context batching. */
+   struct pipe_resource large = templ;
+   large.width0 = 1024;
+   res = screen->resource_create(screen, &large);
+   CHECK(res != NULL);
+   rsrc = agx_resource(res);
+   CHECK(rsrc->layout.compressed);
    a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, data, 64, 0);
    CHECK(agx_any_batch_uses_resource(ctx, rsrc));
    a->flush(a, NULL, 0);

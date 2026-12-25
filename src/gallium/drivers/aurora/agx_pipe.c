@@ -2353,6 +2353,27 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
 
+   /* A small partial first upload is typical of an atlas. Start it
+    * uncompressed on Gen10 so later patches can be tiled directly, even
+    * if a sibling context is created after this upload. There is no data
+    * to copy and no previous writer to orphan on a fresh single level.
+    */
+   if (level == 0 && prsrc->target == PIPE_TEXTURE_2D && !prsrc->last_level &&
+       prsrc->nr_samples <= 1 && rsrc->layout.compressed &&
+       agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
+       !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       !util_format_is_depth_or_stencil(prsrc->format) &&
+       (box->width < prsrc->width0 || box->height < prsrc->height0) &&
+       (uint64_t)prsrc->width0 * prsrc->height0 *
+             util_format_get_blocksize(prsrc->format) <= 1024 * 1024 &&
+       !rsrc->rendered_to && !agx_resource_is_shared(rsrc) &&
+       !agx_resource_valid(rsrc, 0) && !BITSET_TEST(rsrc->invalidated_levels, 0) &&
+       !agx_any_batch_uses_resource(ctx, rsrc)) {
+      agx_decompress(ctx, rsrc, "Initial partial Gen10 texture upload");
+      if (!rsrc->layout.compressed)
+         rsrc->upload_uncompressed = true;
+   }
+
    if (prsrc->target != PIPE_BUFFER && level < rsrc->layout.levels)
       agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
 
