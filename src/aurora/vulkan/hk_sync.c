@@ -358,16 +358,14 @@ footprints_overlap_att(const struct hk_sync_footprint *a,
 }
 
 void
-hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd, const void *image,
-                                uint32_t level, uint32_t layer0,
-                                uint32_t layer1, uint32_t level_width,
-                                uint32_t level_height, VkRect2D area,
-                                bool preserve_layers, bool preserve_load,
-                                bool va_exact, bool war_eligible,
-                                bool shader_read_layout, uint64_t va_start,
-                                uint64_t va_end, uint64_t sub_va_start,
-                                uint64_t sub_va_end, uint64_t meta_va_start,
-                                uint64_t meta_va_end)
+hk_sync_pass_footprint_va_spans_ex(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
+   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
+   uint64_t meta_va_end)
 {
    struct hk_sync_state *st = &cmd->sync;
    const int64_t w = level_width, h = level_height;
@@ -408,6 +406,7 @@ hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd, const void *image,
       .va_exact = exact,
       .war_eligible = war_eligible,
       .shader_read_layout = shader_read_layout,
+      .is_zs = is_zs,
       .image = image,
       .level = level,
       .layer0 = layer0,
@@ -423,6 +422,25 @@ hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd, const void *image,
       .meta_va_start = has_meta ? meta_va_start : 0,
       .meta_va_end = has_meta ? meta_va_end : 0,
    };
+}
+
+void
+hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd, const void *image,
+                                uint32_t level, uint32_t layer0,
+                                uint32_t layer1, uint32_t level_width,
+                                uint32_t level_height, VkRect2D area,
+                                bool preserve_layers, bool preserve_load,
+                                bool va_exact, bool war_eligible,
+                                bool shader_read_layout, uint64_t va_start,
+                                uint64_t va_end, uint64_t sub_va_start,
+                                uint64_t sub_va_end, uint64_t meta_va_start,
+                                uint64_t meta_va_end)
+{
+   hk_sync_pass_footprint_va_spans_ex(
+      cmd, image, level, layer0, layer1, level_width, level_height, area,
+      preserve_layers, preserve_load, va_exact, war_eligible,
+      shader_read_layout, false, va_start, va_end, sub_va_start, sub_va_end,
+      meta_va_start, meta_va_end);
 }
 
 void
@@ -495,6 +513,18 @@ hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
           layer0 < fp->layer1)
          fp->preserve = true;
    }
+}
+
+void
+hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   unsigned kept = 0;
+   for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+      if (!st->pass_fp[i].is_zs)
+         st->pass_fp[kept++] = st->pass_fp[i];
+   }
+   st->pass_fp_count = kept;
 }
 
 bool
@@ -1222,7 +1252,8 @@ void
 hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
 {
    if (!cs ||
-       !(cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush))
+       !(cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush ||
+         cs->pending_gfx_visibility_flush))
       return;
 
    /* The barriers of one dependency do not continue each other. Image barriers
@@ -1317,6 +1348,60 @@ hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
    }
 
    return false;
+}
+
+static bool
+barrier_chains_cdm(enum hk_sync_gfx_stage chain,
+                   VkPipelineStageFlags2 src_stages,
+                   VkPipelineStageFlags2 dst_stages,
+                   VkAccessFlags2 dst_access, bool *chains_host)
+{
+   if (!barrier_continues_gfx_chain(chain, src_stages))
+      return false;
+
+   const bool host = (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 ||
+                     hk_sync_barrier_has_host_access(dst_stages, dst_access);
+   const bool cdm = (hk_sync_kinds_dst(dst_stages) &
+                     (HK_SYNC_COMPUTE | HK_SYNC_XFER | HK_SYNC_GFX_INDIRECT)) !=
+                    0;
+   if (host && chains_host)
+      *chains_host = true;
+   return cdm || host;
+}
+
+bool
+hk_sync_dependency_chains_cdm(const struct hk_cs *cs,
+                              const VkDependencyInfo *info, bool *chains_host)
+{
+   if (chains_host)
+      *chains_host = false;
+   if (!cs || !cs->pending_gfx_visibility_flush ||
+       cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_NONE)
+      return false;
+
+   bool chained = false;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   return chained;
 }
 
 /* Vulkan 1.4, 7.1 "Execution and Memory Dependencies": a destination access
@@ -6885,6 +6970,8 @@ hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
             continue;
          bool overlaps = false;
          for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+            if (st->pass_fp[i].is_zs)
+               continue;
             if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
                overlaps = true;
                break;
@@ -6892,6 +6979,8 @@ hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
          }
          if (rec->last == cs && !overlaps_cs) {
             for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+               if (st->pass_fp[i].is_zs)
+                  continue;
                if (footprints_overlap_att(&rec->fp, &st->pass_fp[i])) {
                   overlaps_cs = true;
                   break;

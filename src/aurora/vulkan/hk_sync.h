@@ -562,6 +562,8 @@ struct hk_sync_footprint {
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
     * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
+   /* True for depth/stencil attachment footprints (untouched by FS2CS). */
+   bool is_zs;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -1675,6 +1677,15 @@ bool hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info);
 bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
                                          const VkDependencyInfo *info);
 
+/* Whether any barrier (memory, buffer, or image) of the dependency continues a
+ * deferred compute -> graphics-only chain (hk_cs::pending_gfx_visibility_flush
+ * + hk_cs::pending_gfx_chain) back to compute, transfer, or host work. When
+ * non-NULL, *chains_host is set if any chaining barrier reaches host. Ask
+ * before hk_sync_note_gfx_chain() for the same dependency. */
+bool hk_sync_dependency_chains_cdm(const struct hk_cs *cs,
+                                   const VkDependencyInfo *info,
+                                   bool *chains_host);
+
 /* Record the graphics stages that the dependency makes wait for writes which
  * cs, an open compute stream or NULL, has yet to flush. */
 void hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info);
@@ -1939,6 +1950,14 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_spans_ex(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
+   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
+   uint64_t meta_va_end);
 void hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd,
                                      const void *image, uint32_t level,
                                      uint32_t layer0, uint32_t layer1,
@@ -1987,6 +2006,11 @@ void hk_sync_pass_transition(struct hk_cmd_buffer *cmd,
  * hk_sync_replace_render(). */
 void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
                        uint32_t level, uint32_t layer0, uint32_t layer1);
+
+/* Drop untouched depth/stencil footprints from the open pass instance before
+ * FS2CS commits its compute stream, so later passes do not see the CDM stream
+ * as a depth/stencil producer. */
+void hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);
