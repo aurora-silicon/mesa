@@ -2145,6 +2145,8 @@ struct hk_agx3_direct_draw_fast {
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint8_t long_texel_trigger_mask;
+   uint32_t store_window_free_stages;
+   uint8_t store_window_unemulated_mask;
    uint32_t bind_tail_compact;
    const struct hk_ioto_gfx_loader *loader;
    const struct hk_ioto_gfx_loader *arm_loader;
@@ -2412,6 +2414,12 @@ struct hk_graphics_state {
     * those trigger bits across bound stages. */
    uint32_t long_texel_free_stages;
    uint8_t long_texel_trigger_mask;
+
+   /* Stages bound to an M5 (!agx_chip_m5_layer_operand) layered storage-image
+    * shader with un-emulated store-window modes that has a twin to switch to
+    * once a matching view is packed, and the union of un-emulated mode bits. */
+   uint32_t store_window_free_stages;
+   uint8_t store_window_unemulated_mask;
 
    /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
    bool viewport_misfit;
@@ -7014,6 +7022,7 @@ struct hk_cmd_buffer {
    bool lazy_twin_needs_minmax;
    uint8_t lazy_twin_lod_bias_mask;
    uint8_t lazy_twin_long_texel_mask;
+   uint8_t lazy_twin_store_window_mask;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_border_checked_gen;
@@ -7021,6 +7030,7 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias_mask;
    uint32_t lazy_twin_patched_long_texel_mask;
+   uint32_t lazy_twin_patched_store_window_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -7409,6 +7419,7 @@ struct hk_lazy_twin_site {
    bool needs_minmax;
    uint8_t lod_bias_trigger_mask;
    uint8_t long_texel_trigger_mask;
+   uint8_t store_window_unemulated_mask;
    bool border_scoped;
    bool border_desc_buf;
    bool border_deferred_rgba4;

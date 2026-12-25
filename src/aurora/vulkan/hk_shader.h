@@ -1181,6 +1181,30 @@ struct hk_api_shader {
     * sparse_bda twin applies long-texel lowering too. */
    bool sparse_bda_deferred_long_texel;
 
+   /* Non-NULL for an M5 (!agx_chip_m5_layer_operand) layered storage-image
+    * shader that still
+    * has at least one unlowered store-window mode in
+    * store_window_candidate_mask & ~store_window_emulated_mask: what its
+    * store-window twin compiles from, and the twin once built
+    * (hk_store_window_twin). */
+   struct hk_border_source *store_window_source;
+
+   /* Bitmask of HK_STORE_WINDOW_* modes applicable to this shader (0x3 if
+    * it performs ordinary layered storage-image stores, 0x2 if it only
+    * performs layered storage-image atomics, 0 otherwise or on chips with
+    * native layer operands / non-M5). */
+   uint8_t store_window_candidate_mask;
+
+   /* Subset of store_window_candidate_mask already lowered into this binary
+    * (serialized; refused on a device whose store_window does not justify
+    * the lowered mode). */
+   uint8_t store_window_emulated_mask;
+
+   /* In-memory only: set on a store-window twin cloned from a shader whose
+    * sparse_bda_source was captured before store-window lowering, so a later
+    * sparse_bda twin applies store-window lowering too. */
+   bool sparse_bda_deferred_store_window;
+
    /* Serialized compatibility with depthClipControl for position exporters.
     * True for a remapped shader or a pipeline fixed to zero-to-one. */
    bool clip_m1_1;
@@ -1269,6 +1293,7 @@ hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
       !obj->sparse_bda_source &&
       !obj->lod_bias_source &&
       !obj->long_texel_source &&
+      !obj->store_window_source &&
       !obj->min_lod_source &&
       !obj->minmax_source &&
       !obj->border_source;
@@ -1539,6 +1564,54 @@ hk_api_shader_needs_long_texel_twin_for_mask(const struct hk_api_shader *obj,
    hk_api_shader_needs_long_texel_twin_for_mask(               \
       (obj), hk_physical_device_long_texel_mask_relaxed(pdev))
 
+static inline uint8_t
+hk_store_window_effective_mask(uint8_t dev_mask)
+{
+   return (dev_mask & HK_STORE_WINDOW_TILED) ? HK_STORE_WINDOW_MASK
+                                                : dev_mask;
+}
+
+static inline uint8_t
+hk_store_window_target_mask(uint8_t dev_mask, uint8_t cand_mask)
+{
+   return cand_mask & hk_store_window_effective_mask(dev_mask);
+}
+
+static inline uint8_t
+hk_api_shader_store_window_unemulated_mask(const struct hk_api_shader *obj)
+{
+   return (obj && obj->store_window_source)
+             ? (obj->store_window_candidate_mask &
+                ~obj->store_window_emulated_mask)
+             : 0;
+}
+
+static inline bool
+hk_api_shader_needs_store_window_twin_for_mask(
+   const struct hk_api_shader *obj, uint8_t dev_mask)
+{
+   if (!obj || !obj->store_window_source)
+      return false;
+   const uint8_t target =
+      hk_store_window_target_mask(dev_mask,
+                                     obj->store_window_candidate_mask);
+   return (target & ~obj->store_window_emulated_mask) != 0;
+}
+
+#define hk_physical_device_store_window_mask(pdev) \
+   ((uint8_t)p_atomic_read(&(pdev)->store_window))
+
+#define hk_physical_device_store_window_mask_relaxed(pdev) \
+   ((uint8_t)p_atomic_read_relaxed(&(pdev)->store_window))
+
+#define hk_api_shader_needs_store_window_twin(pdev, obj) \
+   hk_api_shader_needs_store_window_twin_for_mask(       \
+      (obj), hk_physical_device_store_window_mask(pdev))
+
+#define hk_api_shader_needs_store_window_twin_relaxed(pdev, obj) \
+   hk_api_shader_needs_store_window_twin_for_mask(               \
+      (obj), hk_physical_device_store_window_mask_relaxed(pdev))
+
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
  * built on first use (and refreshed if new active classes appear).
  * Thread-safe; NULL if it cannot be built. */
@@ -1597,6 +1670,14 @@ void hk_twin_prebuild_start(struct hk_device *dev);
  * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_long_texel_twin(struct hk_device *dev,
                                          struct hk_api_shader *obj);
+
+/* The M5 store-window twin of an M5 (!agx_chip_m5_layer_operand) layered
+ * storage-image shader with a
+ * store_window source, built on first use and escalated from 2D-only to
+ * full tiled-window lowering if a >HK_M5_STORE_MAX_SLICES view arrives later.
+ * Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_store_window_twin(struct hk_device *dev,
+                                              struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
@@ -1781,7 +1862,8 @@ hk_api_shader_is_late_lazy(const struct hk_api_shader *api)
 {
    return api && api->late_desc_lazy_twin &&
           (api->border_source || api->minmax_source || api->min_lod_source ||
-           api->lod_bias_source || api->long_texel_source);
+           api->lod_bias_source || api->long_texel_source ||
+           api->store_window_source);
 }
 
 static struct hk_shader *
@@ -2441,7 +2523,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             uint64_t sparse_ro_offset, bool scaled_sampling,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
-                            bool m5_store_window,
+                            bool store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
                             bool soft_fault, bool gen10_alt_border,
@@ -2462,7 +2544,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint64_t sparse_ro_offset, bool scaled_sampling,
                          bool sampler_has_lod_bias, bool d3d_nearest_mip,
                          bool coherent_images_in_memory,
-                         bool m5_store_window,
+                         bool store_window,
                          bool lower_array_cube_lod_query,
                          bool gen5_shadow_gather_border);
 
@@ -2476,6 +2558,9 @@ hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
                                 nir_address_format ssbo_addr_format,
                                 bool sparse_soft_unmapped,
                                 uint64_t sparse_ro_offset);
+
+bool
+hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask);
 
 VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,

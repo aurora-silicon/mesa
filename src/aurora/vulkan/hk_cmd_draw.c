@@ -17251,6 +17251,15 @@ hk_bind_graphics_shader_promote_late_emulation_slow(
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   if (shader->store_window_source &&
+       hk_api_shader_needs_store_window_twin(phys, shader)) {
+      struct hk_api_shader *twin = hk_store_window_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* A shader with un-emulated image-view minLod candidate classes is
     * replaced by its emulating twin once the device creates a matching view
     * with minLod > base. */
@@ -17323,6 +17332,8 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                  hk_api_shader_needs_lod_bias_twin_relaxed(phys, shader)) ||
                 (shader->long_texel_source &&
                  hk_api_shader_needs_long_texel_twin_relaxed(phys, shader)) ||
+                (shader->store_window_source &&
+                 hk_api_shader_needs_store_window_twin_relaxed(phys, shader)) ||
                 (shader->min_lod_source &&
                  hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)))) {
             shader =
@@ -17372,6 +17383,7 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
       cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
       cmd->state.gfx.long_texel_free_stages &= ~stage_bit;
+      cmd->state.gfx.store_window_free_stages &= ~stage_bit;
    } else {
       if (src_shader->border_source)
          cmd->state.gfx.border_free_stages |= stage_bit;
@@ -17402,6 +17414,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          cmd->state.gfx.long_texel_free_stages |= stage_bit;
       else
          cmd->state.gfx.long_texel_free_stages &= ~stage_bit;
+
+      if (src_shader->store_window_source)
+         cmd->state.gfx.store_window_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.store_window_free_stages &= ~stage_bit;
    }
 
    /* Any direct stage replacement (shader objects, meta restore, or an
@@ -17496,6 +17513,15 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       }
    }
    cmd->state.gfx.long_texel_trigger_mask = long_texel_trigger;
+   uint8_t store_window_unemulated = 0;
+   if (unlikely(cmd->state.gfx.store_window_free_stages)) {
+      u_foreach_bit(s, cmd->state.gfx.store_window_free_stages) {
+         struct hk_api_shader *api = cmd->state.gfx.shaders[s];
+         store_window_unemulated |=
+            hk_api_shader_store_window_unemulated_mask(api);
+      }
+   }
+   cmd->state.gfx.store_window_unemulated_mask = store_window_unemulated;
    cmd->state.gfx.shaders_dirty |= stage_bit;
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
@@ -22248,7 +22274,8 @@ hk_cmd_late_lazy_fs_api(const struct hk_cmd_buffer *cmd)
    struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
    if (api && api->late_desc_lazy_twin &&
        (api->border_source || api->minmax_source || api->min_lod_source ||
-        api->lod_bias_source || api->long_texel_source))
+        api->lod_bias_source || api->long_texel_source ||
+        api->store_window_source))
       return api;
    return NULL;
 }
@@ -22263,7 +22290,8 @@ hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
    struct hk_api_shader *api = gfx->shaders[MESA_SHADER_VERTEX];
    if (api && api->late_desc_lazy_twin &&
        (api->border_source || api->minmax_source || api->min_lod_source ||
-        api->lod_bias_source || api->long_texel_source))
+        api->lod_bias_source || api->long_texel_source ||
+        api->store_window_source))
       return api;
    return NULL;
 }
@@ -22296,6 +22324,8 @@ hk_cmd_note_fs_lazy_twin_site(
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
       .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .store_window_unemulated_mask =
+         hk_api_shader_store_window_unemulated_mask(api),
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -26673,6 +26703,8 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
       .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .store_window_unemulated_mask =
+         hk_api_shader_store_window_unemulated_mask(api),
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -26735,6 +26767,8 @@ hk_gfx_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
       .long_texel_trigger_mask =
          api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .store_window_unemulated_mask =
+         hk_api_shader_store_window_unemulated_mask(api),
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -31558,7 +31592,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if ((line_stipple || conservative || per_vertex) && last &&
        last->late_desc_lazy_twin &&
        (last->border_source || last->minmax_source || last->min_lod_source ||
-        last->lod_bias_source || last->long_texel_source)) {
+        last->lod_bias_source || last->long_texel_source ||
+        last->store_window_source)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
       if (promoted) {
@@ -31888,6 +31923,10 @@ hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
       (gfx->long_texel_free_stages &&
        (hk_physical_device_long_texel_mask_relaxed(phys) &
         gfx->long_texel_trigger_mask)) ||
+      (gfx->store_window_free_stages &&
+       (hk_store_window_effective_mask(
+           hk_physical_device_store_window_mask_relaxed(phys)) &
+        gfx->store_window_unemulated_mask)) ||
       (gfx->min_lod_free_stages &&
        (hk_physical_device_min_lod_mask_relaxed(phys) &
         gfx->min_lod_unemulated_mask)) ||
@@ -31922,6 +31961,17 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
       u_foreach_bit(stage, free_stages) {
          struct hk_api_shader *s = gfx->shaders[stage];
          if (s && hk_api_shader_needs_long_texel_twin(phys, s))
+            hk_cmd_bind_graphics_shader(cmd, stage, s);
+      }
+   }
+   if (gfx->store_window_free_stages &&
+       (hk_store_window_effective_mask(
+           hk_physical_device_store_window_mask(phys)) &
+        gfx->store_window_unemulated_mask)) {
+      const uint32_t free_stages = gfx->store_window_free_stages;
+      u_foreach_bit(stage, free_stages) {
+         struct hk_api_shader *s = gfx->shaders[stage];
+         if (s && hk_api_shader_needs_store_window_twin(phys, s))
             hk_cmd_bind_graphics_shader(cmd, stage, s);
       }
    }
@@ -33961,6 +34011,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->lod_bias_trigger_mask = gfx->lod_bias_trigger_mask;
    fast->long_texel_free_stages = gfx->long_texel_free_stages;
    fast->long_texel_trigger_mask = gfx->long_texel_trigger_mask;
+   fast->store_window_free_stages = gfx->store_window_free_stages;
+   fast->store_window_unemulated_mask = gfx->store_window_unemulated_mask;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
    fast->draw_header_word = draw_header_word;
@@ -34980,6 +35032,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
           (fast->long_texel_free_stages &&
            (hk_physical_device_long_texel_mask_relaxed(phys) &
             fast->long_texel_trigger_mask)) ||
+          (fast->store_window_free_stages &&
+           (hk_store_window_effective_mask(
+               hk_physical_device_store_window_mask_relaxed(phys)) &
+            fast->store_window_unemulated_mask)) ||
           (fast->min_lod_free_stages &&
            (hk_physical_device_min_lod_mask_relaxed(phys) &
             fast->min_lod_unemulated_mask)) ||
@@ -42509,6 +42565,8 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
                api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask =
                api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)

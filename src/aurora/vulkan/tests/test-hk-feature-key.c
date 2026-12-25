@@ -287,31 +287,31 @@ main(void)
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk0));
+                                        false, 0, tk0));
       b->vk.enabled_features = lva_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk1));
+                                        false, 0, tk1));
       CHECK(memcmp(tk0, tk1, sizeof(tk0)));
       /* FS twin key is unaffected by legacyVertexAttributes. */
       b->vk.enabled_features = base_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk2));
+                                        false, 0, tk2));
       b->vk.enabled_features = lva_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk3));
+                                        false, 0, tk3));
       CHECK(!memcmp(tk2, tk3, sizeof(tk2)));
       /* rayTracingPositionFetch separates twin keys. */
       b->vk.enabled_features = rq_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk2));
+                                        false, 0, tk2));
       b->vk.enabled_features = pf_f;
       CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
                                         HK_TWIN_BORDER, true, false, 0, false,
-                                        false, tk3));
+                                        false, 0, tk3));
       CHECK(memcmp(tk2, tk3, sizeof(tk2)));
       b->vk.enabled_features = base_f;
    }

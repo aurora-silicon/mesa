@@ -174,13 +174,95 @@ check_lowering(enum glsl_sampler_dim dim, bool array, bool window)
    const bool layered = dim == GLSL_SAMPLER_DIM_CUBE || array;
    const bool lowered = window && layered;
    struct counts c = count(b.shader);
-   CHECK(c.image_stores == (lowered ? 2 : 1));
+   /* Lowered layered stores split on HK_M5_STORE_2D before tiled Morton
+    * twiddling: 1 native layered store + 2 2D stores (fast 2D + tiled). */
+   CHECK(c.image_stores == (lowered ? 3 : 1));
    CHECK(c.image_stores_2d ==
-         (lowered ? 1 : (dim == GLSL_SAMPLER_DIM_2D && !array)));
+         (lowered ? 2 : (dim == GLSL_SAMPLER_DIM_2D && !array)));
    CHECK(c.image_atomics == 1);
    CHECK(c.global_atomics == (lowered ? 1 : 0));
-   /* Per lowered op: the record check and the bounds check. */
-   CHECK(c.ifs == (lowered ? 4 : 0));
+   /* Store: outer window check, HK_M5_STORE_2D split, z==0 guard, tiled bounds
+    * (4 ifs). Atomic: outer window check, bounds check (2 ifs). */
+   CHECK(c.ifs == (lowered ? 6 : 0));
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* Verify post-descriptor store-window lowering across active_mask = 0 (no-op),
+ * HK_STORE_WINDOW_2D (2D redirect on 1D/2D array stores only; zero Morton,
+ * zero atomic or cube lowering), and HK_STORE_WINDOW_MASK (full). */
+static void
+check_post_desc_lowering(enum glsl_sampler_dim dim, bool array,
+                         uint8_t active_mask)
+{
+   struct hk_descriptor_set_layout *layout = storage_layout();
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+      &agx_nir_options, "post-desc store window");
+   const struct glsl_type *type =
+      glsl_image_type(dim, array, GLSL_TYPE_UINT);
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_image, glsl_array_type(type, 4, 0), "img");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+   var->data.image.format = PIPE_FORMAT_R32_UINT;
+
+   nir_deref_instr *arr = nir_build_deref_var(&b, var);
+   nir_def *img = &nir_build_deref_array(&b, arr,
+      nir_load_local_invocation_index(&b))->def;
+   nir_def *coord = nir_load_global_invocation_id(&b, 32);
+   coord = nir_pad_vector(&b, coord, 4);
+   nir_def *sample = nir_undef(&b, 1, 32);
+   nir_def *lod = nir_imm_int(&b, 0);
+
+   nir_image_deref_store(&b, img, coord, sample, nir_imm_ivec4(&b, 1, 0, 0, 1),
+      lod, .image_dim = dim, .image_array = array,
+      .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32);
+   nir_def *old = nir_image_deref_atomic(&b, 32, img, coord, sample,
+      nir_imm_int(&b, 1), .image_dim = dim, .image_array = array,
+      .format = PIPE_FORMAT_R32_UINT, .atomic_op = nir_atomic_op_iadd);
+   nir_store_global(&b, old, nir_imm_int64(&b, 0x10004000000ull),
+      .align_mul = 4, .write_mask = 1);
+
+   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1,
+      layouts, false, false, 0, false, false, false, false, false, false, false));
+   const bool progressed =
+      hk_nir_lower_store_window_post_desc(b.shader, active_mask);
+   nir_validate_shader(b.shader, "after hk_nir_lower_store_window_post_desc");
+
+   const bool is_array_1d_2d =
+      array && (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D);
+   const bool layered = dim == GLSL_SAMPLER_DIM_CUBE || is_array_1d_2d;
+   const bool tiled = (active_mask & HK_STORE_WINDOW_TILED) != 0;
+   const bool only_2d = (active_mask == HK_STORE_WINDOW_2D);
+   const bool expect_progress =
+      (tiled && layered) || (only_2d && is_array_1d_2d);
+   CHECK(progressed == expect_progress);
+
+   struct counts c = count(b.shader);
+   if (tiled && layered) {
+      CHECK(c.image_stores == 3);
+      CHECK(c.image_stores_2d == 2);
+      CHECK(c.image_atomics == 1);
+      CHECK(c.global_atomics == 1);
+      CHECK(c.ifs == 6);
+   } else if (only_2d && is_array_1d_2d) {
+      /* 2D-only mode: 1 native layered store + 1 2D redirect (2 ifs),
+       * zero tiled store, zero atomic lowering, zero Morton math. */
+      CHECK(c.image_stores == 2);
+      CHECK(c.image_stores_2d == 1);
+      CHECK(c.image_atomics == 1);
+      CHECK(c.global_atomics == 0);
+      CHECK(c.ifs == 2);
+   } else {
+      CHECK(c.image_stores == 1);
+      CHECK(c.image_stores_2d == (dim == GLSL_SAMPLER_DIM_2D && !array));
+      CHECK(c.image_atomics == 1);
+      CHECK(c.global_atomics == 0);
+      CHECK(c.ifs == 0);
+   }
 
    ralloc_free(b.shader);
    free(layout);
@@ -299,6 +381,20 @@ main(void)
       check_lowering(GLSL_SAMPLER_DIM_1D, true, w);
       check_lowering(GLSL_SAMPLER_DIM_2D, false, w);
       check_lowering(GLSL_SAMPLER_DIM_3D, false, w);
+   }
+   const uint8_t masks[] = {
+      0,
+      HK_STORE_WINDOW_2D,
+      HK_STORE_WINDOW_TILED,
+      HK_STORE_WINDOW_MASK,
+   };
+   for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_2D, true, masks[m]);
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_CUBE, false, masks[m]);
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_CUBE, true, masks[m]);
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_1D, true, masks[m]);
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_2D, false, masks[m]);
+      check_post_desc_lowering(GLSL_SAMPLER_DIM_3D, false, masks[m]);
    }
    const uint32_t linear = AGX_LAYOUT_LINEAR << 4;
    const uint32_t r32 = AGX_CHANNELS_R32 << 6;
