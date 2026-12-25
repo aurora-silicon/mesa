@@ -60,12 +60,12 @@ struct hk_ray_tracing_pipeline {
    struct hk_rt_stage_nir **stages;
    struct hk_ray_tracing_group *groups;
 
-   /* The compiled megakernel.  NULL on G17P and M5, which compile per-raygen
+   /* The compiled megakernel.  NULL on G15+, which compile per-raygen
     * kernels instead, and for a pipeline library, which is never executable. */
    struct hk_api_shader *shader;
 
    /*
-    * On G17P and M5, one compute kernel per ray-generation group.  Each kernel
+    * On G15+, one compute kernel per ray-generation group.  Each kernel
     * inlines only its own raygen plus every hit/miss/intersection/callable
     * stage reachable through the shader binding table; vkCmdTraceRays selects
     * the kernel on the GPU from the raygen record's group handle
@@ -78,6 +78,9 @@ struct hk_ray_tracing_pipeline {
       struct hk_api_shader *shader;
       /* The hk_ray_tracing_group_handle::index this kernel's raygen answers to. */
       uint32_t raygen_handle_index;
+      /* Non-zero on G18G when this kernel was compiled with the bounded
+       * grid-stride global RT stack path. */
+      uint32_t global_stack_stride;
    } *kernels;
 
    /* What the kernels reserve above their own frame (maximum over kernels),

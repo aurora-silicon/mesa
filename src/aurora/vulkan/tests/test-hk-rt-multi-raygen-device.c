@@ -10,7 +10,7 @@
  * (0x3000xxxx). drm/asahi reads the compute streams of M3 and M4 at submit and
  * refuses that link, so there every launch has to be in the stream itself.
  *
- * usage: hk_rt_multi_raygen_device_test calls|inline
+ * usage: hk_rt_multi_raygen_device_test calls|inline|patched
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -193,7 +193,8 @@ main(int argc, char **argv)
    setvbuf(stdout, NULL, _IOLBF, 0);
    CHECK(argc == 2);
    const bool calls = !strcmp(argv[1], "calls");
-   CHECK(calls || !strcmp(argv[1], "inline"));
+   const bool patched = !strcmp(argv[1], "patched");
+   CHECK(calls || patched || !strcmp(argv[1], "inline"));
 
    PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
    PFN_vkCreateInstance create_instance =
@@ -409,17 +410,21 @@ main(int argc, char **argv)
       /* Called: the launch that selects, then the link. Inline: the launch that
        * writes the group counts, then one Mode-1 indirect launch per group on
        * chips with native indirect groups (or a grid helper + Mode-2 indirect
-       * launch per group on legacy G15). */
+       * launch per group on legacy G15). Patched (G18G): the launch that writes
+       * the group counts, then a grid helper and a patched direct launch for
+       * every group. */
       const bool native_groups =
          agx_dev_native_indirect_groups(&hk_device_from_handle(device)->dev);
       const unsigned min_inline_launches =
          native_groups ? 1 + RAYGENS : 1 + 2 * RAYGENS;
       const struct walk walk = walk_command_buffer(cb);
-      const bool ok = calls ? walk.calls == 1 && walk.indirect_launches == 0 &&
-                                 walk.launches >= 1
-                            : walk.calls == 0 &&
-                                 walk.indirect_launches == RAYGENS &&
-                                 walk.launches >= min_inline_launches;
+      const bool ok =
+         calls     ? walk.calls == 1 && walk.indirect_launches == 0 &&
+                        walk.launches >= 1
+         : patched ? walk.calls == 0 && walk.indirect_launches == 0 &&
+                        walk.launches >= 1 + 2 * RAYGENS
+                   : walk.calls == 0 && walk.indirect_launches == RAYGENS &&
+                        walk.launches >= min_inline_launches;
       printf("%s %-10s %u launches (%u indirect), %u links with return\n",
              ok ? "ok  " : "FAIL", form_names[form], walk.launches,
              walk.indirect_launches, walk.calls);

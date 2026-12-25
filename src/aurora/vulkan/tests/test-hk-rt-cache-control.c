@@ -1764,7 +1764,9 @@ test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
    VkPipeline p = VK_NULL_HANDLE;
    CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
    CHECK(rt(p)->stack_sizes.closest_hit >= HK_RAY_HIT_ATTRIBS_SIZE);
-   CHECK(rt(p)->global_stack_stride == 0);
+   CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1);
+   CHECK(rt(p)->global_stack_stride == 0 &&
+         rt(p)->kernels[0].global_stack_stride == 0);
    destroy(p);
 
    /* Deep continuation/callable stack above HK_G18G_RT_TPS_STACK_LIMIT moves
@@ -1777,8 +1779,26 @@ test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
    inspect_nir = inspect_g18g_global_stack;
    CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
    inspect_nir = NULL;
+   CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1);
    CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
    CHECK((rt(p)->global_stack_stride & 15u) == 0);
+   CHECK(rt(p)->kernels[0].global_stack_stride == rt(p)->global_stack_stride);
+   destroy(p);
+
+   /* Multi-raygen G18G pipeline compiles one kernel per raygen group and
+    * records global_stack_stride per kernel. */
+   VkRayTracingShaderGroupCreateInfoKHR multi_groups[group_count + 1];
+   memcpy(multi_groups, groups, group_count * sizeof(groups[0]));
+   multi_groups[group_count] = groups[0];
+   ci.groupCount = group_count + 1;
+   ci.pGroups = multi_groups;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+   CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
+   CHECK(rt(p)->kernels[0].global_stack_stride == rt(p)->global_stack_stride);
+   CHECK(rt(p)->kernels[1].global_stack_stride == rt(p)->global_stack_stride);
+   CHECK(rt(p)->kernels[0].raygen_handle_index !=
+         rt(p)->kernels[1].raygen_handle_index);
    destroy(p);
 
    dev.dev.chip = saved_chip;
@@ -3156,34 +3176,43 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
 
    test_rt_library_load_order();
 
-   /* 5. G18G (M5 AS format, single megakernel + global_stack_stride) caches
-    * and restores global_stack_stride across a warm cache hit. */
+   /* 5. G18G (M5 AS format, per-raygen kernels + global_stack_stride) caches
+    * and restores per-kernel global_stack_stride across a warm cache hit. */
    {
       dev.dev.chip = AGX_CHIP_G18G;
       dev.m5_native_as = true;
       dev.m5_rt.enabled = false;
+      VkRayTracingShaderGroupCreateInfoKHR multi_rec_groups[rec_group_count + 1];
+      memcpy(multi_rec_groups, rec_groups,
+             rec_group_count * sizeof(rec_groups[0]));
+      multi_rec_groups[rec_group_count] = rec_groups[0];
       VkRayTracingPipelineCreateInfoKHR gci = info(0);
       gci.stageCount = rec_stage_count;
       gci.pStages = rec_stages;
-      gci.groupCount = rec_group_count;
-      gci.pGroups = rec_groups;
+      gci.groupCount = rec_group_count + 1;
+      gci.pGroups = multi_rec_groups;
       gci.maxPipelineRayRecursionDepth = 31;
 
       VkPipeline p = VK_NULL_HANDLE;
       unsigned b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
-      CHECK(backends == b + 1 && rt(p)->shader != NULL &&
-            rt(p)->kernel_count == 0);
+      CHECK(backends == b + 2 && rt(p)->shader == NULL &&
+            rt(p)->kernel_count == 2);
       const uint32_t stride = rt(p)->global_stack_stride;
       CHECK(stride > HK_G18G_RT_TPS_STACK_LIMIT);
+      CHECK(rt(p)->kernels[0].global_stack_stride == stride &&
+            rt(p)->kernels[1].global_stack_stride == stride);
       destroy(p);
 
       gci.flags = FAIL;
       unsigned t = translations, r = restored;
       b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
-      CHECK(translations == t && backends == b && restored == r + 1);
-      CHECK(rt(p)->shader != NULL && rt(p)->global_stack_stride == stride);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2 &&
+            rt(p)->global_stack_stride == stride &&
+            rt(p)->kernels[0].global_stack_stride == stride &&
+            rt(p)->kernels[1].global_stack_stride == stride);
       destroy(p);
    }
 

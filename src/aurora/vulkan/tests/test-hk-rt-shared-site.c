@@ -1454,8 +1454,17 @@ main(void)
       });
    CHECK(layout);
 
-   for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
-      dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;
+   const struct {
+      enum agx_chip chip;
+      bool gen1;
+   } chips[] = {
+      {AGX_CHIP_G17C, false},
+      {AGX_CHIP_G17P, true},
+      {AGX_CHIP_G18G, false},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const bool gen1 = chips[c].gen1;
+      dev.dev.chip = chips[c].chip;
       dev.m5_native_as = !gen1;
       dev.gen1_native_rq = gen1;
 

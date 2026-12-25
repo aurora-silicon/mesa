@@ -1028,6 +1028,12 @@ main(int argc, char **argv)
    check_rt_group_handle_bounds_and_stack_size();
    check_rt_library_overflow_and_nulls();
    check_parallel_raygen();
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+   off_thread = 0;
+   check_parallel_raygen();
+   dev.dev.chip = AGX_CHIP_G17P;
+   dev.m5_native_as = false;
    check_rt_expansion_retry();
    check_rt_binary_load_and_api_null_guards();
    serialized = 0;

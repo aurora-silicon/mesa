@@ -424,41 +424,107 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
 {
    const uint32_t count = pipeline->kernel_count;
 
+   uint32_t non_gs_count = 0;
    uint32_t handles[count];
-   for (uint32_t k = 0; k < count; ++k)
-      handles[k] = pipeline->kernels[k].raygen_handle_index;
-
-   const uint64_t handles_addr =
-      hk_pool_upload(cmd, handles, sizeof(handles), 4);
-   if (!handles_addr)
-      return;
-
-   if (hk_trace_rays_single_kick_supported(&hk_cmd_buffer_device(cmd)->dev) &&
-       hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
-                                 dims_addr, handles_addr))
-      return;
-
-   const uint64_t groups_addr =
-      hk_pool_alloc(cmd, count * sizeof(VkDispatchIndirectCommand), 8).gpu;
-   if (!groups_addr)
-      return;
-
-   const bool was_xfer = cmd->state.xfer_global_store_recording;
-   cmd->state.xfer_global_store_recording = true;
-   libagx_trace_rays_select_setup(cmd, agx_1d(1),
-                                  hk_trace_rays_setup_barrier(cmd, true),
-                                  record_addr, record_dims_addr, groups_addr,
-                                  dims_addr, handles_addr, count);
-   cmd->state.xfer_global_store_recording = was_xfer;
-
-   /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
-      const uint64_t group_count_addr =
-         groups_addr + k * sizeof(VkDispatchIndirectCommand);
+      if (pipeline->kernels[k].global_stack_stride) {
+         /* Global-stack kernels are launched directly below with a bounded
+          * grid and check their own raygen handle at entry; never select them
+          * for an unbounded indirect dispatch. */
+         handles[k] = 0u;
+      } else {
+         handles[k] = pipeline->kernels[k].raygen_handle_index;
+         non_gs_count++;
+      }
+   }
 
-      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
-                           group_count_addr,
-                           agx_grid_indirect(group_count_addr));
+   bool emitted_setup = false;
+   if (non_gs_count > 0) {
+      const uint64_t handles_addr =
+         hk_pool_upload(cmd, handles, sizeof(handles), 4);
+      if (!handles_addr)
+         return;
+
+      if (!pipeline->global_stack_stride &&
+          hk_trace_rays_single_kick_supported(&hk_cmd_buffer_device(cmd)->dev) &&
+          hk_trace_rays_single_kick(cmd, pipeline, record_addr,
+                                    record_dims_addr, dims_addr, handles_addr))
+         return;
+
+      const uint64_t groups_addr =
+         hk_pool_alloc(cmd, count * sizeof(VkDispatchIndirectCommand), 8).gpu;
+      if (!groups_addr)
+         return;
+
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      libagx_trace_rays_select_setup(cmd, agx_1d(1),
+                                     hk_trace_rays_setup_barrier(cmd, true),
+                                     record_addr, record_dims_addr, groups_addr,
+                                     dims_addr, handles_addr, count);
+      cmd->state.xfer_global_store_recording = was_xfer;
+      emitted_setup = true;
+
+      /* Exactly one non-global-stack kernel gets threadgroups when selected;
+       * the others are empty dispatches. */
+      for (uint32_t k = 0; k < count; ++k) {
+         if (pipeline->kernels[k].global_stack_stride)
+            continue;
+         const uint64_t group_count_addr =
+            groups_addr + k * sizeof(VkDispatchIndirectCommand);
+
+         hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
+                              group_count_addr,
+                              agx_grid_indirect(group_count_addr));
+      }
+   } else if (record_dims_addr) {
+      const uint64_t group_count_addr =
+         hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
+      if (!group_count_addr)
+         return;
+
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      libagx_trace_rays_indirect_setup(cmd, agx_1d(1),
+                                       hk_trace_rays_setup_barrier(cmd, false),
+                                       record_dims_addr, group_count_addr, 0,
+                                       dims_addr);
+      cmd->state.xfer_global_store_recording = was_xfer;
+      emitted_setup = true;
+   }
+
+   if (!pipeline->global_stack_stride)
+      return;
+
+   if (emitted_setup &&
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+
+   const VkDispatchIndirectCommand fixed_groups = {
+      .x = HK_G18G_RT_GLOBAL_STACK_GROUPS,
+      .y = 1,
+      .z = 1,
+   };
+   const uint64_t fixed_group_count_addr =
+      hk_pool_upload(cmd, &fixed_groups, sizeof(fixed_groups), 8);
+   if (!fixed_group_count_addr)
+      return;
+
+   for (uint32_t k = 0; k < count; ++k) {
+      if (!pipeline->kernels[k].global_stack_stride)
+         continue;
+
+      uint64_t rt_stack_addr = 0;
+      uint32_t replay_bytes = 0;
+      if (!hk_rt_prepare_global_stack(cmd, pipeline, &rt_stack_addr,
+                                      &replay_bytes))
+         return;
+
+      cmd->rt_stack_replay_size = replay_bytes;
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr,
+                           rt_stack_addr, fixed_group_count_addr,
+                           agx_3d(HK_G18G_RT_GLOBAL_STACK_GROUPS, 1, 1));
+      cmd->rt_stack_replay_size = 0;
    }
 }
 
