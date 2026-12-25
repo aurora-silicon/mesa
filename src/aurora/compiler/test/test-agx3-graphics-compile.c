@@ -6762,6 +6762,12 @@ build_image_load_layer_case(enum glsl_sampler_dim dim, bool array, bool sparse,
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "image load layer bounds");
+   /* Default simple compute shaders use workgroup_size={1,1,1}, which makes
+    * Y/Z global_invocation_id provably <= 65534 under agx_nir_options. Use a
+    * multi-thread workgroup so runtime Y/Z layers genuinely exceed UINT16_MAX. */
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 8;
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *handle =
