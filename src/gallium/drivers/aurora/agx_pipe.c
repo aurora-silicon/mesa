@@ -2407,6 +2407,21 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
    } else if (trans->staging.rsrc && (usage & PIPE_MAP_WRITE)) {
       assert(prsrc->target != PIPE_BUFFER);
       agx_blit_from_staging(pctx, trans);
+
+      /* Gen10 cannot decompress in place. A sibling context binding a
+       * writable image may copy the texture into a new BO, but it can't
+       * see this context's pending writer on the old one. Submit the
+       * staging blit before the copy can be scheduled, without waiting
+       * for the GPU or flushing unrelated active batches.
+       */
+      if (rsrc->layout.compressed &&
+          agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
+          p_atomic_read(&pctx->screen->num_contexts) > 1 &&
+          !util_format_is_depth_or_stencil(prsrc->format)) {
+         struct agx_context *ctx = agx_context(pctx);
+         agx_flush_writer(ctx, rsrc, "Gen10 cross-context texture upload");
+         agx_submit_pending(ctx);
+      }
    } else if (trans->map && (usage & PIPE_MAP_WRITE)) {
       assert(
          ail_is_level_twiddled_uncompressed(&rsrc->layout, transfer->level));

@@ -1733,6 +1733,52 @@ check_upload_compression_gate(struct pipe_screen *screen,
    }
 }
 
+/* On Gen10 a writable image bind can replace the compressed BO. The
+ * sibling context doing the copy cannot submit the uploader's batch.
+ */
+static void
+check_gen10_upload(struct pipe_screen *screen)
+{
+   struct pipe_context *a = screen->context_create(screen, NULL, 0);
+   CHECK(a != NULL);
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 512, .height0 = 512, .depth0 = 1, .array_size = 1,
+      .nr_samples = 1, .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *res = screen->resource_create(screen, &templ);
+   CHECK(res != NULL);
+   struct agx_resource *rsrc = agx_resource(res);
+   CHECK(rsrc->layout.compressed);
+   struct agx_context *ctx = agx_context(a);
+   const struct pipe_box box = {.width = 16, .height = 16, .depth = 1};
+   uint8_t data[16 * 16 * 4] = {123};
+
+   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, data, 64, 0);
+   CHECK(agx_any_batch_uses_resource(ctx, rsrc));
+   a->flush(a, NULL, 0);
+
+   struct pipe_context *b = screen->context_create(screen, NULL, 0);
+   CHECK(b != NULL);
+   a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, data, 64, 0);
+   CHECK(!agx_any_batch_uses_resource(ctx, rsrc));
+
+   const struct pipe_image_view image = {
+      .resource = res,
+      .format = templ.format,
+      .access = PIPE_IMAGE_ACCESS_WRITE,
+      .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+   };
+   b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+   CHECK(!rsrc->layout.compressed);
+   b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+   b->destroy(b);
+   pipe_resource_reference(&res, NULL);
+   a->destroy(a);
+}
+
 int
 main(void)
 {
@@ -1757,6 +1803,8 @@ main(void)
       agx_chip_descriptor_generation(dev->chip) == AGX_DESCRIPTOR_GENERATION_9;
 
    check_fresh_shapes(screen, dev, is_gen9);
+   if (agx_chip_hal300_path(dev->chip))
+      check_gen10_upload(screen);
 
    if (is_gen9) {
       check_recycled_bo_metadata(screen, dev);
