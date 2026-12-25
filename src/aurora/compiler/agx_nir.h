@@ -252,11 +252,25 @@ bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
 bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
                                       uint32_t overflow_root_offset);
 #define AGX_GLOBAL_ATOMIC64_LOCKS 65536u
+/* The dword after the locks: nonzero once 64-bit min/max must take the lock. */
+#define AGX_GLOBAL_ATOMIC64_SWITCH AGX_GLOBAL_ATOMIC64_LOCKS
+
+/* How a shader does 64-bit min/max atomics whose result it doesn't use. */
+enum agx_minmax64_mode {
+   /* Under the lock, like every other 64-bit atomic. */
+   AGX_MINMAX64_LOCK,
+   /* One hardware operation. It ignores the lock, so it's only safe while no
+    * shader changes the same memory under the lock. */
+   AGX_MINMAX64_NATIVE,
+   /* Both, chosen by the switch dword right before each atomic. */
+   AGX_MINMAX64_SWITCHED,
+};
 bool agx_nir_lower_global_atomic64(struct nir_shader *s,
                                    uint32_t lock_table_root_offset);
 bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
                                       uint32_t lock_table_root_offset,
-                                      bool native_minmax64);
+                                      enum agx_minmax64_mode minmax64);
+bool agx_nir_has_atomic64_lock_rmw(const struct nir_shader *s);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);

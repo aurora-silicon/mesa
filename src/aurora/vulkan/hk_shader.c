@@ -14446,6 +14446,19 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
    return progress;
 }
 
+/* How this device's shaders do 64-bit min/max without a used result. The switch
+ * lives behind the lock table, which only exists with a 64-bit atomics feature
+ * enabled. */
+static enum agx_minmax64_mode
+hk_minmax64_mode(const struct hk_device *dev)
+{
+   if (!agx_chip_agx3_path(dev->dev.chip))
+      return AGX_MINMAX64_LOCK;
+
+   return dev->shared_atomic64_locks ? AGX_MINMAX64_SWITCHED
+                                     : AGX_MINMAX64_NATIVE;
+}
+
 static bool
 hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       const struct vk_pipeline_robustness_state *rs,
@@ -14575,11 +14588,10 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
     * shaders get agx_nir_lower_frag_sidefx() and nir_lower_is_helper_invocation()
     * while demote intrinsics are still intact. Geometry shaders wait until
     * after poly_nir_lower_gs() splits count/rast variants in hk_compile_nir(). */
-   const bool native_minmax64 = agx_chip_agx3_path(dev->dev.chip);
    if (nir->info.stage != MESA_SHADER_GEOMETRY) {
       NIR_PASS(lowered_complex, nir, agx_nir_lower_global_atomic64_ex,
                hk_root_descriptor_offset(shared_atomic64_locks),
-               native_minmax64);
+               hk_minmax64_mode(dev));
    }
 
    /* Mesh adds its native UVB shared arena after this frontend lowering.
@@ -15503,6 +15515,11 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
        hk_vertex_scratch_needs_compute(&dev->dev, shader))
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "scheduled render queue cannot provide vertex scratch");
+
+   /* Compiled or from a cache, every shader comes through here before it can
+    * run. */
+   if (shader->info.atomic64_lock_rmw && !hk_device_lock_minmax64(dev))
+      return vk_error(dev, VK_ERROR_DEVICE_LOST);
 
    /* Allocator addresses can be recycled after a shader is destroyed while
     * earlier commands still own an upload of its constants. Do not key those
@@ -19562,7 +19579,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             hk_root_descriptor_offset(shared_atomic64_locks));
    NIR_PASS(_, nir, agx_nir_lower_global_atomic64_ex,
             hk_root_descriptor_offset(shared_atomic64_locks),
-            agx_chip_agx3_path(dev->dev.chip));
+            hk_minmax64_mode(dev));
+   shader->info.atomic64_lock_rmw = agx_nir_has_atomic64_lock_rmw(nir);
 
    /* Stage lowering can introduce driver sysvals (for example discard's
     * no_epilog_discard mask), and shared-atomic64 overflow lowering can add a

@@ -1492,8 +1492,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        dev->vk.enabled_features.shaderSharedFloat64Atomics ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
+      /* The switch gets a page of its own: the host writes it while shaders
+       * use the locks. */
       const size_t lock_table_size =
-         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t) +
+         (agx_chip_agx3_path(dev->dev.chip) ? AIL_PAGESIZE : 0);
       static_assert(
          (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
          "Atomic64 spinlock table must be a whole number of pages");
@@ -1513,6 +1516,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                                  lock_table_size)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
+      }
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         u_rwlock_init(&dev->minmax64_submit_lock);
+         simple_mtx_init(&dev->minmax64_switch_mtx, mtx_plain);
+         dev->minmax64_locks_init = true;
       }
    }
 
@@ -1806,6 +1814,10 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
+   if (dev->minmax64_locks_init) {
+      u_rwlock_destroy(&dev->minmax64_submit_lock);
+      simple_mtx_destroy(&dev->minmax64_switch_mtx);
+   }
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    dev->code_heap.chunk = NULL;
    agx_close_device(&dev->dev);
@@ -2029,6 +2041,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->linear_alias_lock);
    if (dev->pack_atomics_lock_init)
       u_rwlock_destroy(&dev->pack_atomics_lock);
+   if (dev->minmax64_locks_init) {
+      u_rwlock_destroy(&dev->minmax64_submit_lock);
+      simple_mtx_destroy(&dev->minmax64_switch_mtx);
+   }
    u_rwlock_destroy(&dev->host_alias.patch_lock);
    simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);

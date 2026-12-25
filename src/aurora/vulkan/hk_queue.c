@@ -10522,6 +10522,10 @@ check_ts_aliases:
 
    VkResult result;
    bool refused = false;
+   const bool minmax64_rdlock =
+      dev->minmax64_locks_init && !p_atomic_read(&dev->minmax64_locked);
+   if (minmax64_rdlock)
+      u_rwlock_rdlock(&dev->minmax64_submit_lock);
    const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
                                         : queue->drm.async_submit;
    if (post_strip_command_count <= max_commands_per_submit(dev)) {
@@ -10572,10 +10576,18 @@ check_ts_aliases:
                                    pending, target_async,
                                    may_refuse ? &refused : NULL);
    }
+   if (result == VK_SUCCESS) {
+      p_atomic_set(&queue->drm.submitted_timeline_value,
+                   queue->drm.timeline_value);
+      if (waits_gpu_internal && !any_uses_events &&
+          !hk_queue_has_pending_external_wait(dev, queue))
+         p_atomic_set(&queue->drm.minmax64_ready_point,
+                      queue->drm.timeline_value);
+   }
+   if (minmax64_rdlock)
+      u_rwlock_rdunlock(&dev->minmax64_submit_lock);
    if (multi_queue_atomic_guard) {
       if (result == VK_SUCCESS) {
-         p_atomic_set(&queue->drm.submitted_timeline_value,
-                      queue->drm.timeline_value);
          p_atomic_set(&queue->drm.has_pending_ext_wait, !waits_gpu_internal);
          if (packed_atomics) {
             queue->drm.packed_atomic_point = queue->drm.timeline_value;
@@ -18734,6 +18746,108 @@ hk_queue_has_pending_host_wait(struct hk_device *dev, struct hk_queue *queue)
       }
    }
    return false;
+}
+
+/* Send native 64-bit min/max to the locks for the rest of the device's life,
+ * draining any already-running GPU work whose preamble could have read 0
+ * before returning. Queues blocked on an unsignalled external or host wait
+ * have not started those kicks yet and will read 1 once released, so waiting
+ * only on ready timeline points cannot deadlock. */
+bool
+hk_device_lock_minmax64(struct hk_device *dev)
+{
+   if (!agx_chip_agx3_path(dev->dev.chip) || !dev->shared_atomic64_locks ||
+       p_atomic_read(&dev->minmax64_locked))
+      return true;
+
+   const bool use_locks = dev->minmax64_locks_init;
+   if (use_locks) {
+      simple_mtx_lock(&dev->minmax64_switch_mtx);
+      if (p_atomic_read(&dev->minmax64_locked)) {
+         simple_mtx_unlock(&dev->minmax64_switch_mtx);
+         return true;
+      }
+   }
+
+   uint32_t *map = agx_bo_map(dev->shared_atomic64_locks);
+   if (!map) {
+      if (use_locks)
+         simple_mtx_unlock(&dev->minmax64_switch_mtx);
+      return false;
+   }
+
+   if (use_locks)
+      u_rwlock_wrlock(&dev->minmax64_submit_lock);
+
+   p_atomic_set(&map[AGX_GLOBAL_ATOMIC64_SWITCH], 1);
+   if (agx_bo_sync_for_device(dev->shared_atomic64_locks,
+                              AGX_GLOBAL_ATOMIC64_SWITCH * sizeof(uint32_t),
+                              sizeof(uint32_t))) {
+      if (use_locks) {
+         u_rwlock_wrunlock(&dev->minmax64_submit_lock);
+         simple_mtx_unlock(&dev->minmax64_switch_mtx);
+      }
+      return false;
+   }
+
+   struct hk_minmax64_wait {
+      uint32_t syncobj;
+      uint64_t point;
+   } waits_stack[16], *waits = waits_stack;
+   unsigned wait_cap = ARRAY_SIZE(waits_stack), wait_count = 0;
+   bool ok = true;
+
+   if (dev->vk.queues.next && !dev->dev.is_virtio) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         if (vk_queue_is_emulated(vk_q))
+            continue;
+         struct hk_queue *q = container_of(vk_q, struct hk_queue, vk);
+         if (p_atomic_read(&q->drm.id) == UINT32_MAX || !q->drm.syncobj)
+            continue;
+         const uint64_t pt =
+            !hk_single_queue_has_pending_external_wait_atomic(dev, q) &&
+            !hk_single_queue_has_pending_host_wait(dev, q)
+               ? p_atomic_read(&q->drm.submitted_timeline_value)
+               : p_atomic_read(&q->drm.minmax64_ready_point);
+         if (pt == 0 || pt <= p_atomic_read(&q->drm.signalled_value))
+            continue;
+         if (wait_count == wait_cap) {
+            unsigned new_cap = wait_cap * 2;
+            struct hk_minmax64_wait *grown = malloc(new_cap * sizeof(*grown));
+            if (!grown) {
+               ok = false;
+               break;
+            }
+            memcpy(grown, waits, wait_count * sizeof(*grown));
+            if (waits != waits_stack)
+               free(waits);
+            waits = grown;
+            wait_cap = new_cap;
+         }
+         waits[wait_count++] = (struct hk_minmax64_wait){
+            .syncobj = q->drm.syncobj,
+            .point = pt,
+         };
+      }
+   }
+
+   if (use_locks)
+      u_rwlock_wrunlock(&dev->minmax64_submit_lock);
+
+   for (unsigned i = 0; ok && i < wait_count; ++i) {
+      if (drmSyncobjTimelineWait(dev->dev.fd, &waits[i].syncobj,
+                                 &waits[i].point, 1, INT64_MAX,
+                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) != 0)
+         ok = false;
+   }
+   if (waits != waits_stack)
+      free(waits);
+
+   if (ok)
+      p_atomic_set(&dev->minmax64_locked, true);
+   if (use_locks)
+      simple_mtx_unlock(&dev->minmax64_switch_mtx);
+   return ok;
 }
 
 bool

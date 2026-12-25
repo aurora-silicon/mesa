@@ -321,6 +321,10 @@ struct hk_shader_info {
     */
    bool default_layer_zero;
 
+   /* Does 64-bit read-modify-writes under the lock, which native min/max
+    * ignores (hk_device_lock_minmax64()). */
+   bool atomic64_lock_rmw;
+
    /* The varying components that this vertex shader writes as zero in a draw of
     * one instance (hk_nir_single_instance_zero_outputs()). Always 0 in other
     * stages, so also in the hardware vertex programs made from them. */

@@ -197,6 +197,7 @@ struct hk_queue {
        * plus the latest submitted point carrying packed global atomics and
        * whether the latest submitted point carried an external/unproven wait. */
       uint64_t submitted_timeline_value;
+      uint64_t minmax64_ready_point;
       uint64_t packed_atomic_point;
       bool has_pending_ext_wait;
 
@@ -919,6 +920,7 @@ bool hk_queue_has_pending_external_wait(struct hk_device *dev,
                                         struct hk_queue *queue);
 bool hk_queue_has_pending_host_wait(struct hk_device *dev,
                                     struct hk_queue *queue);
+bool hk_device_lock_minmax64(struct hk_device *dev);
 bool hk_device_has_pending_external_wait(struct hk_device *dev,
                                          struct hk_queue *queue);
 bool hk_submit_has_external_wait(struct hk_device *dev,
