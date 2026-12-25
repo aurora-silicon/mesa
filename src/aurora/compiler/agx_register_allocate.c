@@ -27,6 +27,9 @@
 #include "agx_opcodes.h"
 #include "shader_enums.h"
 
+static unsigned agx_ra_occupancy_tier_cap(const struct agx_device_key *dev,
+                                          unsigned regs, unsigned max_regs);
+
 /* The scalars collected into an operand of an AGX3 matrix multiply-accumulate
  * (8 for matmad16, 2 for matmad8), as the phi webs they belong to. The
  * instruction takes each operand from an aligned run of registers, so the webs
@@ -2309,10 +2312,21 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
 
    /* Still conflicted in a hot loop or cooling late-read: allow at most 2
     * extra aligned steps (up to 4 halves for scalars) strictly inside the
-    * active occupancy tier ceiling so detours can never cross a cliff. */
+    * active occupancy tier ceiling (preserving Dynamic Caching cliffs on
+    * 192-half AGX3B when the shader's overall demand is sub-104, the 96-half
+    * floor otherwise, then exact agx_occupancy_for_register_count() ceilings
+    * plus AGX3C's 192h/224h steps) so detours can never cross a cliff. */
    const unsigned cur_hwm = MAX2(*rctx->count[RA_GPR], first_reg + count);
-   const unsigned dyn_tier_cap = agx3_occupancy_tier_cap(
-      rctx->shader->key->dev.encoding, cur_hwm, rctx->g17p_tier_cap);
+   /* Only enforce sub-104 Dynamic Caching cliffs during bank tie-breaking when
+    * the shader's overall demand is itself sub-104; higher-register shaders
+    * will cross 104h regardless and should keep their early bank-free picks. */
+   const unsigned dyn_tier_cap =
+      rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? agx_ra_occupancy_tier_cap(
+              rctx->g17p_tier_cap <= 104u ? &rctx->shader->key->dev : NULL,
+              cur_hwm, rctx->g17p_tier_cap)
+         : agx3_occupancy_tier_cap(rctx->shader->key->dev.encoding, cur_hwm,
+                                   rctx->g17p_tier_cap);
    const unsigned step_room = 2u * MAX2(align, 2u);
    const unsigned tier_limit =
       MIN2(limit, MIN2(dyn_tier_cap, cur_hwm + step_room));
@@ -5319,14 +5333,21 @@ agx_ra_mem_bound(agx_context *ctx)
  * miscompiled programs near the top of the AGX3C file.
  */
 /* Exact AGX3B occupancy-step ceiling for register demand or high-water mark
- * `regs` halves: preserve the 96-half Dynamic Caching tier below 104h, then
- * match every AGX3B occupancy boundary in agx_occupancy_for_register_count()
- * (104/112/128/136/144/160/184) clamped to `max_regs`. */
+ * `regs` halves: preserve the Dynamic Caching cliffs below 104h
+ * (24/40/72/96h), then match every AGX3B occupancy boundary in
+ * agx_occupancy_for_register_count() (104/112/128/136/144/160/184) clamped to
+ * `max_regs`. */
 unsigned
 agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs)
 {
    unsigned step_ceil;
-   if (regs <= 96u) {
+   if (regs <= 24u) {
+      step_ceil = 24u;
+   } else if (regs <= 40u) {
+      step_ceil = 40u;
+   } else if (regs <= 72u) {
+      step_ceil = 72u;
+   } else if (regs <= 96u) {
       step_ceil = 96u;
    } else {
       step_ceil =
@@ -5337,14 +5358,31 @@ agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs)
 }
 
 static unsigned
+agx_ra_occupancy_tier_cap(const struct agx_device_key *dev, unsigned regs,
+                          unsigned max_regs)
+{
+   if (agx_has_dynamic_caching_cliffs(dev))
+      return agx3b_occupancy_tier_cap(regs, max_regs);
+
+   unsigned step_ceil =
+      regs <= 96u
+         ? 96u
+         : agx_occupancy_for_register_count(
+              MIN2(regs, (unsigned)AGX3B_NUM_REGS))
+              .max_registers;
+   return MIN2(step_ceil, max_regs);
+}
+
+static unsigned
 post_spill_licm_demand(const agx_context *ctx, unsigned effective_demand,
                        unsigned max_possible_regs, unsigned licm_file)
 {
    unsigned cap = MIN2(max_possible_regs, licm_file);
-   /* Preserve every AGX3B occupancy tier boundary (96/104/112/128/136/144/
-    * 160/184 halves) just like the scheduler and g17p_tier_cap below. */
+   /* Preserve every AGX3B occupancy tier boundary (Dynamic Caching cliffs on
+    * 192-half AGX3B, 96-half floor otherwise, then 104/112/128/136/144/160/184
+    * halves) just like the scheduler and g17p_tier_cap below. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
-      cap = agx3b_occupancy_tier_cap(effective_demand, cap);
+      cap = agx_ra_occupancy_tier_cap(&ctx->key->dev, effective_demand, cap);
    return cap;
 }
 
@@ -5613,11 +5651,21 @@ agx_ra(agx_context *ctx)
     * the registers assignment will use keep room for each loop's values
     * (agx_licm_demand_bound()). */
    if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      const unsigned licm_align = ra_file_alignment(ctx);
       const unsigned licm_demand =
          agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
-      const unsigned licm_file = assignment_file(
-         ctx, licm_demand, ra_file_alignment(ctx), max_possible_regs,
-         force_spilling);
+      unsigned licm_file = assignment_file(
+         ctx, licm_demand, licm_align, max_possible_regs, force_spilling);
+      if (agx_has_dynamic_caching_cliffs(&ctx->key->dev) &&
+          !ctx->key->is_helper && !force_spilling) {
+         const unsigned dc_file = ROUND_DOWN_TO(
+            MIN2(agx_dc_occupancy_tier_top(
+                    &ctx->key->dev, ALIGN_POT(licm_demand, licm_align)),
+                 max_possible_regs),
+            licm_align);
+         if (dc_file >= licm_demand)
+            licm_file = MIN2(licm_file, dc_file);
+      }
       if (agx_opt_licm(ctx, licm_demand, licm_file))
          effective_demand = agx_calc_register_demand(ctx, false);
       if (agx_opt_cse_uniform_dom(ctx, effective_demand, licm_file))
@@ -5670,7 +5718,12 @@ agx_ra(agx_context *ctx)
       spilling = false;
       max_possible_regs = target;
    } else if (try_remat_occupancy &&
-              effective_demand > agx_round_registers(1) && !spilling) {
+              effective_demand >
+                 ((agx_has_dynamic_caching_cliffs(&ctx->key->dev) &&
+                   ctx->stage != MESA_SHADER_VERTEX)
+                     ? 24u
+                     : agx_round_registers(1)) &&
+              !spilling) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -5689,14 +5742,17 @@ agx_ra(agx_context *ctx)
           * reached the 104-half (1024-thread) or 136-half occupancy steps.
           */
          unsigned alignment = ra_file_alignment(ctx);
+         unsigned cur_tier = agx_dc_occupancy_tier_top(
+            &ctx->key->dev, ALIGN_POT(effective_demand, alignment));
          unsigned l = ROUND_DOWN_TO(
-            agx_round_registers(
+            agx_dc_occupancy_tier_top(
+               &ctx->key->dev,
                ALIGN_POT(effective_demand_remat + remat_slack, alignment)),
             alignment);
 
-         /* Only rematerialize if it actually lets us save a wave */
-         if (agx_round_registers(l) <
-             agx_round_registers(ALIGN_POT(effective_demand, alignment))) {
+         /* Only rematerialize if it actually lets us save a wave / DC cliff */
+         if (l >= (6 * 2) &&
+             agx_dc_occupancy_tier_top(&ctx->key->dev, l) < cur_tier) {
             remat = true;
             max_possible_regs = MIN2(l, max_possible_regs);
          }
@@ -6769,7 +6825,8 @@ agx_ra(agx_context *ctx)
       g17p_tier_cap = agx3_occupancy_tier_cap(ctx->key->dev.encoding, demand,
                                               max_regs);
    else if (g17p_coread)
-      g17p_tier_cap = agx3b_occupancy_tier_cap(demand, max_regs);
+      g17p_tier_cap =
+         agx_ra_occupancy_tier_cap(&ctx->key->dev, demand, max_regs);
 
    /* Assign registers in dominance-order. This coincides with source-order due
     * to a NIR invariant, so we do not need special handling for this.
@@ -6818,6 +6875,8 @@ agx_ra(agx_context *ctx)
    struct util_dynarray *touched_ssa = touched_ra ? &touched_ra[0] : NULL;
    struct util_dynarray *touched_async = touched_ra ? &touched_ra[1] : NULL;
 
+   const unsigned mem_bound = any_mem ? agx_ra_mem_bound(ctx) : 0;
+
    /* Everything assign_local reads below was allocated above, and nothing the
     * cleanup reads is changed after this point, so it survives a longjmp. */
    jmp_buf ra_abort;
@@ -6827,8 +6886,6 @@ agx_ra(agx_context *ctx)
       goto cleanup;
    }
    ctx->ra_abort = &ra_abort;
-
-   const unsigned mem_bound = any_mem ? agx_ra_mem_bound(ctx) : 0;
 
    agx_foreach_block(ctx, block) {
       BITSET_DECLARE(enclosing_phi_targets, AGX_NUM_REGS) = {0};
@@ -6892,6 +6949,7 @@ agx_ra(agx_context *ctx)
    }
 
    ctx->ra_abort = NULL;
+
    free(dest_read);
 
    ctx->max_reg = reg_count ? (reg_count - 1) : 0;

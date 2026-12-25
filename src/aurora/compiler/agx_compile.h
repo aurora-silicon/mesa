@@ -1120,6 +1120,28 @@ unsigned agx_max_registers_for_occupancy(unsigned occupancy);
  * the encoding's register file is not known. */
 unsigned agx_register_file_halves(const struct agx_device_key *dev);
 
+/* Whether this device allocates its register file dynamically with sub-104
+ * occupancy cliffs at {24, 40, 72, 104} half-registers (AGX3B 192-half file).
+ */
+bool agx_has_dynamic_caching_cliffs(const struct agx_device_key *dev);
+
+/* Top half-register count of the occupancy tier containing `halfregs` on `dev`
+ * (respecting {24, 40, 72, 104} on Dynamic Caching 192-half GPUs). */
+unsigned agx_dc_occupancy_tier_top(const struct agx_device_key *dev,
+                                   unsigned halfregs);
+
+/* Highest half-register count in the next higher-occupancy tier strictly below
+ * `halfregs` on `dev`, or 0 when `halfregs` is already in the top tier. */
+unsigned agx_dc_prev_occupancy_tier_max(const struct agx_device_key *dev,
+                                        unsigned halfregs);
+
+/* Monotonic occupancy rank on `dev` (larger is strictly higher occupancy).
+ * Matches max_threads above 104h and everywhere on targets without sub-104
+ * Dynamic Caching cliffs. */
+unsigned agx_dc_occupancy_rank(const struct agx_device_key *dev,
+                               unsigned halfregs);
+unsigned agx_dc_max_occupancy_rank(const struct agx_device_key *dev);
+
 /* Register budget for compute programs with several texture reads, derived
  * from the register file and the occupancy steps; 0 means no cap. */
 unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);

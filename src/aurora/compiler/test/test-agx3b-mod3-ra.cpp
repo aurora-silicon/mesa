@@ -925,10 +925,16 @@ TEST(G17PMod3RA, AdjacentFmaAccumulatorsAvoidSameBankRuns)
 
 TEST(G17PMod3RA, MultiTierOccupancyCapHelperAndHigherTierGuard)
 {
-   /* Exact AGX3B occupancy-tier ceilings across all tiers (96h Dynamic Caching
-    * floor, then 104/112/128/136/144/160/184/192 halves). */
-   EXPECT_EQ(agx3b_occupancy_tier_cap(0, 192), 96u);
-   EXPECT_EQ(agx3b_occupancy_tier_cap(64, 192), 96u);
+   /* Exact AGX3B occupancy-tier ceilings across all tiers (Dynamic Caching
+    * cliffs at 24/40/72/96h, then 104/112/128/136/144/160/184/192 halves). */
+   EXPECT_EQ(agx3b_occupancy_tier_cap(0, 192), 24u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(24, 192), 24u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(25, 192), 40u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(40, 192), 40u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(41, 192), 72u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(64, 192), 72u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(72, 192), 72u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(73, 192), 96u);
    EXPECT_EQ(agx3b_occupancy_tier_cap(96, 192), 96u);
    EXPECT_EQ(agx3b_occupancy_tier_cap(97, 192), 104u);
    EXPECT_EQ(agx3b_occupancy_tier_cap(104, 192), 104u);

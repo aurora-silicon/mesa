@@ -660,7 +660,6 @@ static signed ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
                                        BITSET_WORD *live);
 static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
                                   const uint8_t *ra_size16, void *memctx);
-static signed agx_prev_occupancy_tier_max(signed peak);
 
 static uint64_t
 shader_ra_demand_upper_bound(const agx_context *ctx)
@@ -1269,6 +1268,28 @@ hoist_sample_lod(agx_block *header)
    }
 }
 
+/* Compare two candidate block orders for a Dynamic Caching remat trial:
+ * fitting inside `budget` always beats exceeding it; when both exceed `budget`
+ * (so remat-only spilling will have to evict values), prefer lower integrated
+ * excess above `budget` to keep rematerialization instruction count bounded. */
+static bool
+dc_remat_order_better(signed cand_remat, int64_t cand_excess, signed cand_ra,
+                      signed best_remat, int64_t best_excess, signed best_ra,
+                      signed budget)
+{
+   const bool cand_fits = cand_remat <= budget;
+   const bool best_fits = best_remat <= budget;
+   if (cand_fits != best_fits)
+      return cand_fits;
+   if (!cand_fits && cand_excess != best_excess)
+      return cand_excess < best_excess;
+   if (cand_remat != best_remat)
+      return cand_remat < best_remat;
+   if (cand_excess != best_excess)
+      return cand_excess < best_excess;
+   return cand_ra < best_ra;
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
@@ -1367,10 +1388,19 @@ agx_pressure_schedule(agx_context *ctx)
 
    const bool is_agx3 =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   const bool dc_cliffs =
+      ctx->key && agx_has_dynamic_caching_cliffs(&ctx->key->dev);
+   const bool remat_trial = ctx->occupancy_remat_cap > 0;
+   const bool dc_remat_trial =
+      dc_cliffs && remat_trial && ctx->occupancy_remat_cap < 104u;
    const bool has_spill_budget = ctx->key && !ctx->is_preamble;
    const signed spill_budget =
       is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx)
               : (has_spill_budget ? (signed)agx_remat_register_budget(ctx) : 0);
+   const signed excess_budget =
+      (has_spill_budget && dc_remat_trial)
+         ? MIN2(spill_budget, (signed)ctx->occupancy_remat_cap)
+         : spill_budget;
 
    const unsigned nr_blocks = ctx->num_blocks;
    bool stack_block_has_matmad[128];
@@ -1412,6 +1442,10 @@ agx_pressure_schedule(agx_context *ctx)
        * built (invalid range or workspace allocation failure). */
       if (!sctx.dag)
          continue;
+
+      unsigned pre_nr = 0;
+      agx_instr **pre_order =
+         dc_remat_trial ? save_block_order(block, &pre_nr) : NULL;
 
       signed block_peak = 0;
       const bool break_peak_ties = is_agx3;
@@ -1466,7 +1500,7 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      if (has_spill_budget && block_peak > spill_budget &&
+      if (has_spill_budget && block_peak > excess_budget &&
           (!ra_size16 || !remat_size16)) {
          free(ra_size16);
          free(remat_size16);
@@ -1488,7 +1522,7 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      if (has_spill_budget && block_peak > spill_budget &&
+      if (has_spill_budget && block_peak > excess_budget &&
           ra_size16 && remat_size16) {
          unsigned nr_orig = 0;
          agx_instr **orig_order = save_block_order(block, &nr_orig);
@@ -1496,12 +1530,30 @@ agx_pressure_schedule(agx_context *ctx)
             signed best_remat =
                ilp_block_ra_demand_live(ctx, block, remat_size16, live);
             int64_t best_excess =
-               block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+               block_remat_excess(ctx, block, remat_size16, excess_budget, live);
             signed best_ra =
                ilp_block_ra_demand_live(ctx, block, ra_size16, live);
             signed best_peak = block_peak;
             agx_instr **best_order = NULL;
             unsigned best_nr = 0;
+
+            if (pre_order) {
+               restore_block_order(block, pre_order, pre_nr);
+               const signed cand_remat =
+                  ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+               const int64_t cand_excess = block_remat_excess(
+                  ctx, block, remat_size16, excess_budget, live);
+               const signed cand_ra =
+                  ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+               if (dc_remat_order_better(cand_remat, cand_excess, cand_ra,
+                                         best_remat, best_excess, best_ra,
+                                         excess_budget)) {
+                  best_order = save_block_order(block, &best_nr);
+                  best_remat = cand_remat;
+                  best_excess = cand_excess;
+                  best_ra = cand_ra;
+               }
+            }
 
             for (unsigned pass = 0; pass < (has_matmad ? 1u : 2u); ++pass) {
                const bool reorder = pass == 1 || has_matmad;
@@ -1513,18 +1565,24 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                const enum pressure_result remat =
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                          spill_budget, false, true, false,
+                                          excess_budget, false, true, false,
                                           false, &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                const int64_t cand_excess =
-                  block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+                  block_remat_excess(ctx, block, remat_size16, excess_budget, live);
                const signed cand_ra =
                   ilp_block_ra_demand_live(ctx, block, ra_size16, live);
-               if (cand_remat < best_remat ||
-                   (cand_remat == best_remat &&
-                    (cand_excess < best_excess ||
-                     (cand_excess == best_excess && cand_ra < best_ra)))) {
+               const bool better =
+                  dc_remat_trial
+                     ? dc_remat_order_better(cand_remat, cand_excess, cand_ra,
+                                             best_remat, best_excess, best_ra,
+                                             excess_budget)
+                     : (cand_remat < best_remat ||
+                        (cand_remat == best_remat &&
+                         (cand_excess < best_excess ||
+                          (cand_excess == best_excess && cand_ra < best_ra))));
+               if (better) {
                   free(best_order);
                   best_order = save_block_order(block, &best_nr);
                   best_remat = cand_remat;
@@ -1542,7 +1600,10 @@ agx_pressure_schedule(agx_context *ctx)
                   break;
             }
 
-            if (best_remat > spill_budget) {
+            if (best_remat > excess_budget &&
+                (!dc_remat_trial || ctx->stage != MESA_SHADER_COMPUTE ||
+                 ctx->sample_sched_mode ==
+                    AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES)) {
                unsigned nr_tex = 0;
                agx_foreach_instr_in_block(block, I) {
                   if (instr_after_logical_end(I))
@@ -1557,18 +1618,26 @@ agx_pressure_schedule(agx_context *ctx)
                   if (sctx.dag) {
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
-                                             true, spill_budget, true, false,
+                                             true, excess_budget, true, false,
                                              true, false, &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
-                        ctx, block, remat_size16, spill_budget, live);
+                        ctx, block, remat_size16, excess_budget, live);
                      const signed cand_ra =
                         ilp_block_ra_demand_live(ctx, block, ra_size16, live);
-                     if (cand_remat < best_remat ||
-                         (cand_remat == best_remat &&
-                          (cand_excess < best_excess ||
-                           (cand_excess == best_excess && cand_ra < best_ra)))) {
+                     const bool better =
+                        dc_remat_trial
+                           ? dc_remat_order_better(cand_remat, cand_excess,
+                                                   cand_ra, best_remat,
+                                                   best_excess, best_ra,
+                                                   excess_budget)
+                           : (cand_remat < best_remat ||
+                              (cand_remat == best_remat &&
+                               (cand_excess < best_excess ||
+                                (cand_excess == best_excess &&
+                                 cand_ra < best_ra))));
+                     if (better) {
                         free(best_order);
                         best_order = save_block_order(block, &best_nr);
                         best_remat = cand_remat;
@@ -1629,6 +1698,7 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
+      free(pre_order);
       program_peak = MAX2(program_peak, block_peak);
    }
 
@@ -1636,11 +1706,12 @@ agx_pressure_schedule(agx_context *ctx)
     * (including vector power-of-two rounding and rematerializable constants).
     * When the whole shader fits in its active budget but sits above a higher
     * occupancy tier, retry every bottleneck block above that tier. Commit
-    * all-or-nothing only when EVERY bottleneck block drops to <= target_tier
+    * all-or-nothing only when EVERY bottleneck block drops to <= accept_tier
     * in exact RA demand without raising non-rematerializable demand. */
-   const bool remat_trial = ctx->occupancy_remat_cap > 0;
+   const signed min_cliff = (dc_cliffs && remat_trial) ? 24 : 104;
    const signed cliff_thresh =
-      remat_trial ? MIN2((signed)ctx->occupancy_remat_cap, 104) : 104;
+      remat_trial ? MIN2((signed)ctx->occupancy_remat_cap, min_cliff)
+                  : min_cliff;
    const uint64_t max_ra_bound =
       MAX2((uint64_t)ilp_ra_reserved_halves(ctx) + total_ra_halves, max_floor);
    if (block_has_matmad && program_peak <= spill_budget &&
@@ -1682,20 +1753,27 @@ agx_pressure_schedule(agx_context *ctx)
                ? (signed)ctx->occupancy_remat_cap
                : (ra_spill_rescue
                      ? spill_budget
-                     : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
-                           ? agx_prev_occupancy_tier_max(prog_ra_peak)
+                     : ((prog_ra_peak > min_cliff &&
+                         prog_ra_peak <= spill_budget)
+                           ? (signed)agx_dc_prev_occupancy_tier_max(
+                                (dc_cliffs && remat_trial) ? &ctx->key->dev
+                                                           : NULL,
+                                (unsigned)prog_ra_peak)
                            : 0));
-         /* Leave 4 halves of RA/ILP headroom below the tier top so
-          * agx_ilp_schedule keeps its strict step clamp armed instead of
-          * falling back to uncapped dynamic growth. */
-         const signed target_tier =
+         /* Aim 4 halves below the tier ceiling on baseline compute so
+          * agx_ilp_schedule keeps its strict step clamp armed; on active
+          * remat trials (including 112 -> 104 and sub-104 Dynamic Caching
+          * cliffs), target and accept exact raw_target_tier. */
+         const signed sched_target =
             (remat_trial || ra_spill_rescue)
                ? raw_target_tier
                : ((ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
                      ? raw_target_tier - 4
                      : raw_target_tier);
+         const signed accept_tier =
+            (remat_trial || ra_spill_rescue) ? raw_target_tier : sched_target;
 
-         if (target_tier > 0) {
+         if (accept_tier > 0) {
             if (!remat_size16) {
                remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
                if (remat_size16) {
@@ -1732,12 +1810,12 @@ agx_pressure_schedule(agx_context *ctx)
                }
 
                /* Skip when RA's own remat-only occupancy pass already reaches
-                * target_tier or better on a loop-free shader. */
+                * accept_tier or better on a loop-free shader. */
                const signed remat_slack =
                   4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
                const bool ra_remat_already_reaches =
                   !remat_trial && !has_loop && !ctx->key->is_helper &&
-                  prog_remat_peak + remat_slack <= target_tier;
+                  prog_remat_peak + remat_slack <= accept_tier;
 
                if (!ra_remat_already_reaches) {
                   struct saved_blk {
@@ -1750,7 +1828,7 @@ agx_pressure_schedule(agx_context *ctx)
 
                   agx_foreach_block(ctx, block) {
                      if (block->index >= nr_blocks ||
-                         ra_peaks[block->index] <= target_tier)
+                         ra_peaks[block->index] <= accept_tier)
                         continue;
 
                      const bool has_matmad = block_has_matmad[block->index];
@@ -1772,7 +1850,8 @@ agx_pressure_schedule(agx_context *ctx)
                          ctx->sample_sched_mode !=
                             AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
                          nr_tex >= 4 && nr_dev == 0) {
-                        ctx->skipped_texture_cliff = true;
+                        if (remat_trial || prog_ra_peak > 104)
+                           ctx->skipped_texture_cliff = true;
                         all_promoted = false;
                         break;
                      }
@@ -1790,6 +1869,11 @@ agx_pressure_schedule(agx_context *ctx)
                      unsigned best_nr = 0;
                      signed best_ra = orig_ra;
                      signed best_remat = orig_remat;
+                     int64_t best_excess =
+                        dc_remat_trial
+                           ? block_remat_excess(ctx, block, remat_size16,
+                                                accept_tier, live)
+                           : 0;
 
                      const struct {
                         bool reorder_loads;
@@ -1816,21 +1900,31 @@ agx_pressure_schedule(agx_context *ctx)
 
                         signed tmp_peak = 0;
                         pressure_schedule_block(
-                           ctx, block, &sctx, &all_nodes, true, target_tier,
+                           ctx, block, &sctx, &all_nodes, true, sched_target,
                            modes[m].lifo_collect, modes[m].defer_live_in, false,
                            false, &tmp_peak);
                         const signed cand_ra = ilp_block_ra_demand_live(
                            ctx, block, ra_size16, live);
                         const signed cand_remat = ilp_block_ra_demand_live(
                            ctx, block, remat_size16, live);
+                        const int64_t cand_excess =
+                           dc_remat_trial
+                              ? block_remat_excess(ctx, block, remat_size16,
+                                                   accept_tier, live)
+                              : 0;
 
                         const bool better =
                            remat_trial
                               ? (cand_ra <= orig_ra &&
-                                 (cand_remat < best_remat ||
-                                  (cand_remat == best_remat &&
-                                   cand_ra < best_ra)))
-                              : (cand_ra <= target_tier &&
+                                 (dc_remat_trial
+                                     ? dc_remat_order_better(
+                                          cand_remat, cand_excess, cand_ra,
+                                          best_remat, best_excess, best_ra,
+                                          accept_tier)
+                                     : (cand_remat < best_remat ||
+                                        (cand_remat == best_remat &&
+                                         cand_ra < best_ra))))
+                              : (cand_ra <= accept_tier &&
                                  cand_remat <= orig_remat &&
                                  (cand_ra < best_ra ||
                                   (cand_ra == best_ra &&
@@ -1840,6 +1934,7 @@ agx_pressure_schedule(agx_context *ctx)
                            best_order = save_block_order(block, &best_nr);
                            best_ra = cand_ra;
                            best_remat = cand_remat;
+                           best_excess = cand_excess;
                         }
                      }
 
@@ -1847,17 +1942,18 @@ agx_pressure_schedule(agx_context *ctx)
                         nr_tex >= 4 &&
                         (!best_order ||
                          (remat_trial
-                             ? (best_remat > target_tier ||
+                             ? (best_remat > accept_tier ||
                                 (ctx->sample_sched_mode ==
                                     AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
-                                 best_ra > target_tier))
-                             : best_ra > target_tier));
+                                 best_ra > accept_tier))
+                             : best_ra > accept_tier));
                      const bool allow_tex_slice =
                         ra_spill_rescue || ctx->stage != MESA_SHADER_COMPUTE ||
                         ctx->sample_sched_mode ==
                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
                      if (need_tex_slice && !allow_tex_slice) {
-                        ctx->skipped_texture_cliff = true;
+                        if (remat_trial || prog_ra_peak > 104)
+                           ctx->skipped_texture_cliff = true;
                      } else if (need_tex_slice) {
                         restore_block_order(block, orig_order, nr_orig);
                         sctx.dag = create_dag(ctx, block, memctx,
@@ -1867,7 +1963,7 @@ agx_pressure_schedule(agx_context *ctx)
                            signed tmp_peak = 0;
                            pressure_schedule_block(ctx, block, &sctx,
                                                    &all_nodes, true,
-                                                   target_tier, true, false,
+                                                   sched_target, true, false,
                                                    true, false, &tmp_peak);
                            const signed cand_ra = ilp_block_ra_demand_live(
                               ctx, block, ra_size16, live);
@@ -1875,21 +1971,21 @@ agx_pressure_schedule(agx_context *ctx)
                               ctx, block, remat_size16, live);
 
                            /* Accept texture-slice rescheduling only when it
-                            * reaches target_tier (avoiding gratuitous
+                            * reaches accept_tier (avoiding gratuitous
                             * latency-hiding loss when unavoidable live
                             * accumulators prevent crossing up a tier). */
                            const bool better =
                               remat_trial
-                                 ? (cand_remat <= target_tier &&
+                                 ? (cand_remat <= accept_tier &&
                                     cand_ra <= orig_ra &&
                                     ((ctx->sample_sched_mode ==
                                          AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
-                                      cand_ra <= target_tier &&
-                                      best_ra > target_tier) ||
+                                      cand_ra <= accept_tier &&
+                                      best_ra > accept_tier) ||
                                      cand_remat < best_remat ||
                                      (cand_remat == best_remat &&
                                       cand_ra < best_ra)))
-                                 : (cand_ra <= target_tier &&
+                                 : (cand_ra <= accept_tier &&
                                     cand_remat <= orig_remat &&
                                     (cand_ra < best_ra ||
                                      (cand_ra == best_ra &&
@@ -4871,14 +4967,15 @@ ilp_agx3b_tile_read_sfu_block(const agx_context *ctx, const agx_block *block)
  * below max_halves preserves resident thread count without pushing either
  * file into spilling. */
 static int
-agx_ilp_device_load_cap(int program_peak, int max_halves)
+agx_ilp_device_load_cap(const struct agx_device_key *dev, int program_peak,
+                        int max_halves)
 {
    if (program_peak < 0 ||
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
       return 0;
 
    const int step_top =
-      agx_occupancy_for_register_count(program_peak).max_registers;
+      (int)agx_dc_occupancy_tier_top(dev, (unsigned)program_peak);
    if (program_peak + AGX_ILP_M5_LOAD_HEADROOM > step_top ||
        step_top >= max_halves)
       return 0;
@@ -4889,7 +4986,7 @@ agx_ilp_device_load_cap(int program_peak, int max_halves)
 int
 agx_occupancy_growth_cap(int program_peak)
 {
-   return agx_ilp_device_load_cap(program_peak, AGX_ILP_M5_MAX_HALVES);
+   return agx_ilp_device_load_cap(NULL, program_peak, AGX_ILP_M5_MAX_HALVES);
 }
 
 /* Register count up to which an M5 compute block may grow to keep device
@@ -5030,7 +5127,8 @@ agx_ilp_agx3b_compute_granule_cap(signed peak)
  * occupancy step (eliminating the 41..48 and 89..96 dead zones) and never
  * cross an occupancy boundary. */
 static signed
-agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
+agx_ilp_agx3b_vertex_cap(const struct agx_device_key *dev, signed program_peak,
+                         unsigned budget)
 {
    const signed max_halves =
       MIN2((signed)budget, AGX_ILP_AGX3B_MAX_HALVES);
@@ -5039,7 +5137,7 @@ agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
       return 0;
 
    const signed step_top =
-      agx_occupancy_for_register_count(program_peak).max_registers;
+      (signed)agx_dc_occupancy_tier_top(dev, (unsigned)program_peak);
    signed bound = MIN2(step_top, max_halves);
    if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
        AGX_ILP_AGX3B_GRANULE_HALVES)
@@ -5051,7 +5149,8 @@ agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
 }
 
 static signed
-agx_ilp_agx3b_vertex_ra_cap(signed program_peak, signed program_ra_peak,
+agx_ilp_agx3b_vertex_ra_cap(const struct agx_device_key *dev,
+                            signed program_peak, signed program_ra_peak,
                             unsigned budget)
 {
    const signed max_halves =
@@ -5060,7 +5159,7 @@ agx_ilp_agx3b_vertex_ra_cap(signed program_peak, signed program_ra_peak,
       return 0;
 
    const signed step_top =
-      agx_occupancy_for_register_count(program_ra_peak).max_registers;
+      (signed)agx_dc_occupancy_tier_top(dev, (unsigned)program_ra_peak);
    signed bound = MIN2(step_top, max_halves);
    if (program_peak >= 0 &&
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
@@ -5147,15 +5246,22 @@ agx_ilp_agx3b_fragment_cap(agx_context *ctx, uint8_t **size16_out, void *memctx,
 
    /* AGX2 fragments may issue independent samples together while the
     * enlarged live range still fits the full-occupancy register budget. */
-   const int max_halves = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2
-                             ? agx_max_registers_for_occupancy(1024)
-                             : agx_ilp_agx3b_fragment_max_halves(ctx);
+   const struct agx_device_key *dc_dev =
+      (ctx->occupancy_remat_cap > 0 && ctx->occupancy_remat_cap < 104u &&
+       ctx->key && agx_has_dynamic_caching_cliffs(&ctx->key->dev))
+         ? &ctx->key->dev
+         : NULL;
+   int max_halves = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2
+                       ? agx_max_registers_for_occupancy(1024)
+                       : agx_ilp_agx3b_fragment_max_halves(ctx);
+   if (dc_dev)
+      max_halves = MIN2(max_halves, (int)ctx->occupancy_remat_cap);
    if (program_peak < 0 ||
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
       return 0;
 
    const int step_top =
-      agx_occupancy_for_register_count(program_peak).max_registers;
+      (int)agx_dc_occupancy_tier_top(dc_dev, (unsigned)program_peak);
    const int bound = MIN2(step_top, max_halves);
    if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > bound)
       return 0;
@@ -5556,13 +5662,25 @@ agx_ilp_schedule(agx_context *ctx)
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
       } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
                  (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES)) {
-         const int max_halves =
+         const struct agx_device_key *dc_ilp_dev0 =
+            (ctx->occupancy_remat_cap > 0 &&
+             ctx->occupancy_remat_cap < 104u &&
+             ctx->key && agx_has_dynamic_caching_cliffs(&ctx->key->dev))
+               ? &ctx->key->dev
+               : NULL;
+         int max_halves =
             agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
-         occupancy_cap = MIN2((int)agx_occupancy_for_register_count(
-            program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
-            max_halves) -
-            AGX_ILP_M5_OCCUPANCY_MARGIN;
-         load_cap = agx_ilp_device_load_cap(program_peak, max_halves);
+         if (dc_ilp_dev0)
+            max_halves = MIN2(max_halves, (int)ctx->occupancy_remat_cap);
+         if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= max_halves) {
+            occupancy_cap = MIN2((int)agx_dc_occupancy_tier_top(
+               dc_ilp_dev0,
+               (unsigned)(program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN)),
+               max_halves) -
+               AGX_ILP_M5_OCCUPANCY_MARGIN;
+            load_cap = agx_ilp_device_load_cap(dc_ilp_dev0, program_peak,
+                                               max_halves);
+         }
          if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
              mesa_shader_stage_is_compute(ctx->stage)) {
             signed static_cap = ilp_static_compute_cap(ctx);
@@ -5647,13 +5765,27 @@ agx_ilp_schedule(agx_context *ctx)
             MIN2(min_step_top - AGX_ILP_M5_LOAD_HEADROOM, max_ra_ceil);
    }
 
+   const bool dc_cliffs =
+      ctx->key && agx_has_dynamic_caching_cliffs(&ctx->key->dev);
+   /* Enforce sub-104 Dynamic Caching cliffs inside agx_ilp_schedule() only
+    * during active sub-104 DC cliff trials (0 < occupancy_remat_cap < 104), so
+    * baseline ILP scheduling and >=104 trials keep their proven latency-hiding
+    * headroom while sub-104 DC cliff trials strictly pack inside {24, 40, 72}. */
+   const struct agx_device_key *dc_ilp_dev =
+      (dc_cliffs && ctx->occupancy_remat_cap > 0 &&
+       ctx->occupancy_remat_cap < 104u)
+         ? &ctx->key->dev
+         : NULL;
    signed agx3b_ra_cap = 0;
    signed agx3b_frag_subpeak_cap = 0;
    if (agx3b_fragment_ilp && program_ra_peak >= 0) {
-      const int max_halves = agx3b_frag_max;
+      int max_halves = agx3b_frag_max;
+      if (dc_ilp_dev)
+         max_halves = MIN2(max_halves, (int)ctx->occupancy_remat_cap);
       if (program_ra_peak + 4 <= max_halves) {
          const int ra_step_top =
-            agx_occupancy_for_register_count(program_ra_peak).max_registers;
+            (int)agx_dc_occupancy_tier_top(dc_ilp_dev,
+                                           (unsigned)program_ra_peak);
          const int bound = MIN2(ra_step_top, max_halves);
          if (program_ra_peak + 4 <= bound)
             agx3b_ra_cap = bound - 4;
@@ -5672,11 +5804,11 @@ agx_ilp_schedule(agx_context *ctx)
                  max_halves - AGX_ILP_M5_OCCUPANCY_MARGIN);
          signed occ_step_top = 0;
          if (program_peak >= 0) {
-            occ_step_top =
-               agx_occupancy_for_register_count(program_peak).max_registers;
+            occ_step_top = (signed)agx_dc_occupancy_tier_top(
+               dc_ilp_dev, (unsigned)program_peak);
          }
-         const signed ra_step_top =
-            agx_occupancy_for_register_count(program_ra_peak).max_registers;
+         const signed ra_step_top = (signed)agx_dc_occupancy_tier_top(
+            dc_ilp_dev, (unsigned)program_ra_peak);
          const signed min_step_top =
             (occ_step_top > 0 && ra_step_top > 0)
                ? MIN2(occ_step_top, ra_step_top)
@@ -5687,9 +5819,16 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
 
-   const unsigned budget = dynamic ? file_budget : 0;
+   const unsigned budget =
+      dynamic ? (dc_ilp_dev ? MIN2((unsigned)file_budget,
+                                   ctx->occupancy_remat_cap)
+                            : (unsigned)file_budget)
+              : 0;
+   const unsigned eff_load_budget = agx_ilp_effective_register_budget(ctx);
    const unsigned load_budget =
-      dynamic ? agx_ilp_effective_register_budget(ctx) : 0;
+      dynamic ? (dc_ilp_dev ? MIN2(eff_load_budget, ctx->occupancy_remat_cap)
+                            : eff_load_budget)
+              : 0;
    signed compute_file_budget = file_budget;
    bool sampled_cap_ready = false;
    unsigned sampled_cap_cached = 0;
@@ -5702,11 +5841,12 @@ agx_ilp_schedule(agx_context *ctx)
       !ctx->key->dev.emit_agx3d ||
       program_peak + AGX_ILP_M5_LOAD_HEADROOM <=
          g18_static_compute_cap + AGX_ILP_M5_OCCUPANCY_MARGIN;
+   const int load_cap_max =
+      dc_ilp_dev ? MIN2((int)ctx->occupancy_remat_cap, AGX3B_NUM_REGS)
+                 : (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES);
    const signed device_load_cap =
       shared_compute_loads && g18_static_headroom
-         ? MIN2(agx_ilp_device_load_cap(program_peak,
-                                        agx3b_compute ? AGX3B_NUM_REGS
-                                                      : AGX_ILP_M5_MAX_HALVES),
+         ? MIN2(agx_ilp_device_load_cap(dc_ilp_dev, program_peak, load_cap_max),
                 g18_static_compute_cap)
          : 0;
    /* Wider windows for two-level indirect load chains stay inside the
@@ -5718,24 +5858,32 @@ agx_ilp_schedule(agx_context *ctx)
    signed m5_cs_ra_cap = 0;
    signed agx3_cs_step_ra_cap = 0;
    if (shared_compute_loads) {
-      const signed file_halves =
+      signed file_halves =
          is_agx3
             ? (signed)(dynamic ? load_budget
                                : agx_ilp_effective_register_budget(ctx))
             : AGX_ILP_M5_MAX_HALVES;
+      if (dc_ilp_dev)
+         file_halves = MIN2(file_halves, (signed)ctx->occupancy_remat_cap);
       if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= file_halves) {
-         chained_step_cap =
-            MIN2((signed)agx_occupancy_for_register_count(
-                    program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
-                 file_halves) -
-            AGX_ILP_M5_OCCUPANCY_MARGIN;
-         chained_step_cap = MIN2(chained_step_cap, g18_static_compute_cap);
+         const signed step_top =
+            dc_ilp_dev
+               ? (signed)agx_dc_occupancy_tier_top(dc_ilp_dev,
+                                                   (unsigned)program_peak)
+               : (signed)agx_occupancy_for_register_count(
+                    program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers;
+         if (!dc_ilp_dev ||
+             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= step_top) {
+            chained_step_cap =
+               MIN2(step_top, file_halves) - AGX_ILP_M5_OCCUPANCY_MARGIN;
+            chained_step_cap = MIN2(chained_step_cap, g18_static_compute_cap);
+         }
       }
       if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
           program_ra_peak >= 0 && program_ra_peak + 4 <= file_halves) {
          const signed ra_step_top =
-            MIN2((signed)agx_occupancy_for_register_count(program_ra_peak)
-                    .max_registers,
+            MIN2((signed)agx_dc_occupancy_tier_top(dc_ilp_dev,
+                                                   (unsigned)program_ra_peak),
                  file_halves);
          if (program_ra_peak + 4 <= ra_step_top)
             m5_cs_ra_cap = ra_step_top - 4;
@@ -5745,12 +5893,13 @@ agx_ilp_schedule(agx_context *ctx)
           program_ra_peak >= 0 && file_halves > AGX_ILP_M5_OCCUPANCY_MARGIN) {
          const signed eff_ra_peak = MIN2(program_ra_peak, file_halves);
          const signed ra_step_top =
-            MIN2((signed)agx_occupancy_for_register_count(eff_ra_peak)
-                    .max_registers,
+            MIN2((signed)agx_dc_occupancy_tier_top(dc_ilp_dev,
+                                                   (unsigned)eff_ra_peak),
                  file_halves);
          const signed margin =
-            (program_ra_peak > file_halves || ra_step_top >= file_halves ||
-             ra_step_top >= (signed)budget)
+            (program_ra_peak > file_halves ||
+             (!dc_ilp_dev && (ra_step_top >= file_halves ||
+                              ra_step_top >= (signed)budget)))
                ? AGX_ILP_M5_OCCUPANCY_MARGIN
                : 4;
          if (agx3_cs_step_ra_cap <= 0 && ra_step_top > margin)
@@ -5767,7 +5916,7 @@ agx_ilp_schedule(agx_context *ctx)
    signed next_step_cap = 0;
    const signed next_step_max_halves =
       agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
-   if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && ctx->nir &&
+   if (!dc_ilp_dev && (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && ctx->nir &&
        !ctx->nir->info.workgroup_size_variable &&
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN < next_step_max_halves) {
       const unsigned tpw = ctx->nir->info.workgroup_size[0] *
@@ -6109,10 +6258,14 @@ agx_ilp_schedule(agx_context *ctx)
                } else if (agx3b_local_only && ra_size16) {
                   /* A program that will spill peaks past the file */
                   const signed step_top = MIN2(
-                     (signed)agx_occupancy_for_register_count(
-                        MIN2(MAX2(program_ra_peak, cs_ra_peak), AGX_NUM_REGS))
-                        .max_registers,
-                     (signed)load_budget);
+                     (signed)agx_dc_occupancy_tier_top(
+                        dc_ilp_dev,
+                        (unsigned)MIN2(MAX2(program_ra_peak, cs_ra_peak),
+                                       AGX_NUM_REGS)),
+                     dc_ilp_dev
+                        ? MIN2((signed)load_budget,
+                               (signed)ctx->occupancy_remat_cap)
+                        : (signed)load_budget);
                   cs_hard_cap = MAX2(step_top - 4, cs_ra_peak);
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
@@ -6527,14 +6680,27 @@ agx_ilp_schedule(agx_context *ctx)
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
                bool scheduled = false;
                if (!agx3_small_compute_samples && (!dynamic || growth > 0)) {
+                  signed sample_hard_cap = 0;
+                  const uint8_t *sample_cap_sizes = NULL;
+                  bool sample_strict = false;
+                  if (dc_ilp_dev && agx3b_compute && !copy &&
+                      !ctx->ra_budget_cut && ra_size16) {
+                     const signed ra_top = (signed)ctx->occupancy_remat_cap;
+                     sample_hard_cap =
+                        agx3_cs_step_ra_cap > 0
+                           ? MIN2(agx3_cs_step_ra_cap, ra_top)
+                           : (ra_top > 4 ? ra_top - 4 : ra_top);
+                     sample_cap_sizes = ra_size16;
+                     sample_strict = true;
+                  }
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
-                     16 * alu_latency, growth, 0, NULL, false, true,
-                     AGX_ILP_FS_SAMPLE_HALVES,
+                     16 * alu_latency, growth, sample_hard_cap,
+                     sample_cap_sizes, false, true, AGX_ILP_FS_SAMPLE_HALVES,
                      copy ? AGX_ILP_M5_COPY_SAMPLES : AGX_ILP_FS_HOIST_SAMPLES,
                      copy, !ctx->key->dev.emit_agx3d && loads > 0, false, false,
                      false, false, false, false,
-                     false, false, false, &dag_state);
+                     false, sample_strict, false, &dag_state);
                }
                if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&
@@ -6742,10 +6908,14 @@ agx_ilp_schedule(agx_context *ctx)
                agx3b_occ_ceil = agx3b_granule_cap;
                if (agx3b_occ_ceil <= 0 && program_peak >= 0 &&
                    program_peak <= agx3b_frag_max) {
+                  const signed eff_max =
+                     dc_ilp_dev
+                        ? MIN2(agx3b_frag_max, (signed)ctx->occupancy_remat_cap)
+                        : agx3b_frag_max;
                   const signed st = MIN2(
-                     (signed)agx_occupancy_for_register_count(program_peak)
-                        .max_registers,
-                     agx3b_frag_max);
+                     (signed)agx_dc_occupancy_tier_top(dc_ilp_dev,
+                                                       (unsigned)program_peak),
+                     eff_max);
                   if (st > AGX_ILP_M5_OCCUPANCY_MARGIN)
                      agx3b_occ_ceil = MIN2(st - AGX_ILP_M5_OCCUPANCY_MARGIN,
                                            agx3b_max_ra_ceil);
@@ -6755,10 +6925,14 @@ agx_ilp_schedule(agx_context *ctx)
                agx3b_ra_ceil = agx3b_ra_granule_cap;
                if (agx3b_ra_ceil <= 0 && program_ra_peak >= 0 &&
                    program_ra_peak <= agx3b_frag_max) {
+                  const signed eff_max =
+                     dc_ilp_dev
+                        ? MIN2(agx3b_frag_max, (signed)ctx->occupancy_remat_cap)
+                        : agx3b_frag_max;
                   const signed rst = MIN2(
-                     (signed)agx_occupancy_for_register_count(program_ra_peak)
-                        .max_registers,
-                     agx3b_frag_max);
+                     (signed)agx_dc_occupancy_tier_top(
+                        dc_ilp_dev, (unsigned)program_ra_peak),
+                     eff_max);
                   if (rst > 4)
                      agx3b_ra_ceil = MIN2(rst - 4, agx3b_max_ra_ceil);
                } else if (agx3b_ra_ceil > agx3b_max_ra_ceil) {
@@ -6922,12 +7096,15 @@ agx_ilp_schedule(agx_context *ctx)
                    */
                   const signed limit =
                      MIN2((signed)budget,
-                          agx3b_vertex_ilp ? AGX_ILP_AGX3B_MAX_HALVES
-                                           : AGX_ILP_M5_MAX_HALVES);
+                          dc_ilp_dev
+                             ? MIN2((signed)ctx->occupancy_remat_cap,
+                                    AGX_ILP_AGX3B_MAX_HALVES)
+                             : (agx3b_vertex_ilp ? AGX_ILP_AGX3B_MAX_HALVES
+                                                 : AGX_ILP_M5_MAX_HALVES));
                   if (ra_size16 && program_ra_peak > 0 &&
                       program_ra_peak + 4 <= limit) {
-                     signed top = agx_occupancy_for_register_count(
-                        program_ra_peak).max_registers;
+                     signed top = (signed)agx_dc_occupancy_tier_top(
+                        dc_ilp_dev, (unsigned)program_ra_peak);
                      if (agx3b_vertex_ilp &&
                          program_ra_peak + 4 <= AGX_ILP_AGX3B_GRANULE_HALVES)
                         top = MIN2(top, AGX_ILP_AGX3B_GRANULE_HALVES);
@@ -6940,10 +7117,14 @@ agx_ilp_schedule(agx_context *ctx)
                                         AGX_ILP_FS_SAMPLE_HALVES);
                   }
                } else if (agx3b_vertex_ilp) {
+                  const unsigned vtx_budget =
+                     dc_ilp_dev ? MIN2(budget, ctx->occupancy_remat_cap)
+                                : budget;
                   const signed vtx_cap =
-                     agx_ilp_agx3b_vertex_cap(program_peak, budget);
+                     agx_ilp_agx3b_vertex_cap(dc_ilp_dev, program_peak,
+                                              vtx_budget);
                   const signed vtx_ra_cap = agx_ilp_agx3b_vertex_ra_cap(
-                     program_peak, program_ra_peak, budget);
+                     dc_ilp_dev, program_peak, program_ra_peak, vtx_budget);
                   if (vtx_cap > peak && ra_size16 && vtx_ra_cap > 0) {
                      const signed ra_peak =
                         ilp_block_ra_demand(ctx, block, ra_size16, memctx);
@@ -7128,7 +7309,14 @@ agx_ilp_schedule(agx_context *ctx)
              * (power-of-two vector widths, reserved low registers, and
              * late-kill sources) so bounded ALU lookahead never crosses a
              * 48-half, 96-half, or occupancy boundary. */
-            const signed tier_cap = agx_ilp_agx3b_compute_granule_cap(ra_peak);
+            signed tier_cap = agx_ilp_agx3b_compute_granule_cap(ra_peak);
+            if (dc_ilp_dev) {
+               const signed dc_alu_cap =
+                  (signed)ctx->occupancy_remat_cap > 4
+                     ? (signed)ctx->occupancy_remat_cap - 4
+                     : 0;
+               tier_cap = MIN2(tier_cap, dc_alu_cap);
+            }
             const signed max_cap =
                MIN2(MIN2((signed)budget - AGX_ILP_M5_OCCUPANCY_MARGIN,
                          program_ra_peak),
@@ -8024,8 +8212,8 @@ agx_hoist_loads(agx_context *ctx)
             }
             const signed budget = (signed)agx3_register_budget(ctx);
             const signed step_top =
-               (signed)agx_occupancy_for_register_count(
-                  MIN2(prog_ra_peak, 256)).max_registers;
+               (signed)agx_dc_occupancy_tier_top(
+                  &ctx->key->dev, (unsigned)MIN2(MAX2(prog_ra_peak, 0), 256));
             const signed raw_cap = MIN2(step_top, budget);
             const signed margin =
                eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE ? 4 : 0;
@@ -8216,24 +8404,6 @@ agx_hoist_loads(agx_context *ctx)
    return moved;
 }
 
-static signed
-agx_prev_occupancy_tier_max(signed peak)
-{
-   if (peak <= 104)
-      return 0;
-
-   const unsigned capped = (unsigned)MIN2(peak, 256);
-   const unsigned cur_threads =
-      agx_occupancy_for_register_count(capped).max_threads;
-   for (unsigned r = capped; r > 104;) {
-      r = r > 8 ? r - 8 : 104;
-      const struct agx_occupancy occ = agx_occupancy_for_register_count(r);
-      if (occ.max_threads > cur_threads)
-         return (signed)occ.max_registers;
-   }
-   return 104;
-}
-
 static bool
 remat_chain_is_pure_alu(const agx_instr *I, bool uniforms_written)
 {
@@ -8308,10 +8478,51 @@ remat_is_imm_or_uniform(const agx_context *ctx, const agx_instr *I,
 }
 
 static bool
+remat_is_immutable_sr(const agx_instr *I)
+{
+   if (!I || I->op != AGX_OPCODE_GET_SR)
+      return false;
+
+   switch (I->sr) {
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
+   case AGX_SR_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
+   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
+   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_POSITION_IN_GRID_X:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
+   case AGX_SR_SCS_THREAD_INDEX:
+   case AGX_SR_SCS_BATCH_INDEX:
+   case AGX_SR_SCS_RAY_INDEX:
+   case AGX_SR_BACKFACING:
+   case AGX_SR_BACKGROUND_LAYER_ID:
+   case AGX_SR_INSTANCE_ID:
+   case AGX_SR_TESS_PATCH_ID:
+   case AGX_SR_TESS_COORD_U:
+   case AGX_SR_TESS_COORD_V:
+   case AGX_SR_VERTEX_ID:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 remat_chain_is_const_def(const agx_context *ctx, const agx_instr *I,
                          bool uniforms_written)
 {
-   return (I && I->op == AGX_OPCODE_GET_SR) ||
+   return remat_is_immutable_sr(I) ||
           remat_is_imm_or_uniform(ctx, I, uniforms_written);
 }
 
@@ -8485,12 +8696,15 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
    /* Fast O(N) early-exit for small shaders whose total SSA destination halves
-    * cannot exceed either the intra-block spill budget or the 104-half minimum
+    * cannot exceed either the intra-block spill budget or the minimum
     * occupancy-cliff threshold, avoiding liveness and 23 heap allocations. */
+   const bool dc_cliffs = agx_has_dynamic_caching_cliffs(&ctx->key->dev);
+   const signed min_cliff =
+      (dc_cliffs && (compute_trial || ctx->occupancy_remat_cap > 0)) ? 24 : 104;
    bool uniforms_written = false;
    if (!compute_trial && !ctx->occupancy_remat_cap) {
       const signed min_threshold =
-         ctx->num_blocks > 1 ? MIN2(local_budget, 104) : local_budget;
+         ctx->num_blocks > 1 ? MIN2(local_budget, min_cliff) : local_budget;
       signed total_halves = ilp_ra_reserved_halves(ctx);
       bool may_exceed = total_halves > min_threshold;
       agx_foreach_instr_global(ctx, I) {
@@ -8982,7 +9196,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    const unsigned nr_blocks = ctx->num_blocks;
    const bool check_occ_cap =
       trial_extended_remat && ctx->occupancy_remat_cap > 0;
-   signed cb_min_thresh = MIN2(spill_budget, 104);
+   signed cb_min_thresh = MIN2(spill_budget, min_cliff);
    if (check_occ_cap)
       cb_min_thresh = MIN2(cb_min_thresh, (signed)ctx->occupancy_remat_cap);
    if (nr_blocks > 1 &&
@@ -9044,8 +9258,9 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                 prog_ra_peak <= spill_budget + 32) {
                targets[nr_targets++] = spill_budget;
             }
-         } else if (prog_ra_peak > 104) {
-            const signed raw_target = agx_prev_occupancy_tier_max(prog_ra_peak);
+         } else if (prog_ra_peak > min_cliff) {
+            const signed raw_target = (signed)agx_dc_prev_occupancy_tier_max(
+               &ctx->key->dev, (unsigned)prog_ra_peak);
             if (raw_target > 0 && prog_ra_peak - raw_target <= 24) {
                bool ra_remat_already_reaches = false;
                if (!has_loop && !ctx->key->is_helper) {
@@ -9092,9 +9307,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                    * actual RA coloring may already be <= raw_target; try the
                    * next deeper occupancy tier first, falling back to
                    * raw_target. */
-                  if (prog_ra_peak - raw_target <= 6 && raw_target > 104) {
+                  if (prog_ra_peak - raw_target <= 6 && raw_target > min_cliff) {
                      const signed deeper =
-                        agx_prev_occupancy_tier_max(raw_target);
+                        (signed)agx_dc_prev_occupancy_tier_max(
+                           &ctx->key->dev, (unsigned)raw_target);
                      if (deeper > 0 && prog_ra_peak - deeper <= 24)
                         targets[nr_targets++] = deeper;
                   }
@@ -9170,6 +9386,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
 
          for (unsigned ti = 0; ti < nr_targets; ++ti) {
             const signed target = targets[ti];
+            const bool dc_sub104_sr_remat =
+               dc_cliffs && compute_split_trial && target < 104;
             memset(cb_locked, 0, orig_alloc * sizeof(*cb_locked));
             memset(cb_split, 0, orig_alloc * sizeof(*cb_split));
 
@@ -9256,7 +9474,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                      agx_block *def_b = def_block[v];
                      if (!I || !def_b || def_b->index >= nr_blocks)
                         continue;
-                     if (!remat_chain_is_pure_alu(I, uniforms_written))
+                     if (!remat_chain_is_pure_alu(I, uniforms_written) &&
+                         !(dc_sub104_sr_remat && remat_is_immutable_sr(I)))
                         continue;
 
                      unsigned ssa_srcs[3];
@@ -9268,11 +9487,14 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                            src_ok = false;
                            break;
                         }
-                        /* An immutable operand can be recreated at the use
-                         * without carrying it across the bottleneck. */
+                        /* An immutable operand (immediate, uniform, or
+                         * read-only invocation/workgroup SR) can be recreated
+                         * at the use without carrying it across the bottleneck. */
                         if (extended_remat &&
-                            remat_is_imm_or_uniform(ctx, def_instr[sv],
-                                                    uniforms_written))
+                            (remat_is_imm_or_uniform(ctx, def_instr[sv],
+                                                     uniforms_written) ||
+                             (dc_sub104_sr_remat &&
+                              remat_is_immutable_sr(def_instr[sv]))))
                            continue;
                         bool duplicate = false;
                         for (unsigned k = 0; k < nr_ssa_srcs; ++k)
@@ -9537,8 +9759,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                               if (sv >= orig_alloc)
                                  continue;
                               agx_instr *def = def_instr[sv];
-                              if (!remat_is_imm_or_uniform(ctx, def,
-                                                          uniforms_written))
+                              if (!(remat_is_imm_or_uniform(ctx, def,
+                                                            uniforms_written) ||
+                                    (dc_sub104_sr_remat &&
+                                     remat_is_immutable_sr(def))))
                                  continue;
                               agx_builder cb =
                                  agx_init_builder(ctx, agx_before_instr(clone));

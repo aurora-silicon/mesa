@@ -73,6 +73,86 @@ agx_register_file_halves(const struct agx_device_key *dev)
    }
 }
 
+/* Dynamic Caching GPUs with the 192-half register file allocate on-chip
+ * register memory dynamically across resident SIMD groups rather than
+ * statically partitioning at a 104-half ceiling. Measured silicon occupancy
+ * cliffs sit at 24, 40, 72, and 104 half-registers, then continue through
+ * occupancies[] above 104 halves. Static-split architectures (AGX2, AGX3D) and
+ * the 252-half AGX3C file keep the static table alone.
+ */
+static const unsigned agx_dc_sub104_cliffs[] = {24, 40, 72, 104};
+
+bool
+agx_has_dynamic_caching_cliffs(const struct agx_device_key *dev)
+{
+   return dev && agx_isa_is_agx3(dev->encoding) && !dev->emit_agx3d &&
+          agx_register_file_halves(dev) == AGX3B_NUM_REGS;
+}
+
+unsigned
+agx_dc_occupancy_tier_top(const struct agx_device_key *dev, unsigned halfregs)
+{
+   if (agx_has_dynamic_caching_cliffs(dev)) {
+      for (unsigned i = 0; i < ARRAY_SIZE(agx_dc_sub104_cliffs); ++i) {
+         if (halfregs <= agx_dc_sub104_cliffs[i])
+            return agx_dc_sub104_cliffs[i];
+      }
+   }
+
+   return agx_occupancy_for_register_count(MIN2(halfregs, 256u)).max_registers;
+}
+
+unsigned
+agx_dc_prev_occupancy_tier_max(const struct agx_device_key *dev,
+                               unsigned halfregs)
+{
+   if (agx_has_dynamic_caching_cliffs(dev)) {
+      if (halfregs <= agx_dc_sub104_cliffs[0])
+         return 0;
+
+      if (halfregs <= occupancies[0].max_registers) {
+         unsigned prev = 0;
+         for (unsigned i = 0; i < ARRAY_SIZE(agx_dc_sub104_cliffs); ++i) {
+            if (halfregs <= agx_dc_sub104_cliffs[i])
+               return prev;
+            prev = agx_dc_sub104_cliffs[i];
+         }
+      }
+   }
+
+   if (halfregs <= occupancies[0].max_registers)
+      return 0;
+
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(MIN2(halfregs, 256u)).max_threads;
+   if (cur_threads >= occupancies[0].max_threads)
+      return 0;
+
+   return agx_max_registers_for_occupancy(cur_threads + 1);
+}
+
+unsigned
+agx_dc_occupancy_rank(const struct agx_device_key *dev, unsigned halfregs)
+{
+   if (agx_has_dynamic_caching_cliffs(dev) &&
+       halfregs <= occupancies[0].max_registers) {
+      if (halfregs <= 24)
+         return occupancies[0].max_threads + 3u;
+      if (halfregs <= 40)
+         return occupancies[0].max_threads + 2u;
+      if (halfregs <= 72)
+         return occupancies[0].max_threads + 1u;
+   }
+
+   return agx_occupancy_for_register_count(MIN2(halfregs, 256u)).max_threads;
+}
+
+unsigned
+agx_dc_max_occupancy_rank(const struct agx_device_key *dev)
+{
+   return agx_dc_occupancy_rank(dev, 0);
+}
+
 /* Encodings whose register spills lower to launch-allocated static
  * thread-private storage (copy/rld with hardware scoreboarding) rather than
  * AGX2's helper-backed device-memory stack with explicit 2-slot scoreboard

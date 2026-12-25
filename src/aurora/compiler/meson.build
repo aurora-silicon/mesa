@@ -1023,6 +1023,7 @@ if with_tests
          'test/test-ra-split-phi.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
+         'test/test-agx3b-dc-occupancy-cliffs.cpp',
          'test/test-nir-integer-licm.cpp',
          'test/test-opt-phi-loads.cpp',
          'test/test-uniform-affine-bcsel.cpp',
