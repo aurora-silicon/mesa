@@ -2268,6 +2268,16 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
               (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2u);
    }
 
+   uint32_t tg_mem_B = hk_shared_bytes(s);
+   if (s->b.info.uses_sw_atomic64 && s->b.info.nr_gprs > 24 &&
+       agx_chip_native_agx3(dev->dev.chip) && !s->b.info.imageblock_stride) {
+      /* Fallback occupancy limiter if a compute shader with software 64-bit
+       * spinlock atomics could not spill to <= 24 half-GPRs (e.g. wide
+       * texture/image operands or no scratch). Reserving 32 KiB of threadgroup
+       * memory caps active workgroups per core under Dynamic Caching. */
+      tg_mem_B = MAX2(tg_mem_B, 32768u);
+   }
+
    *desc = (struct agx3_g17p_compute_program_desc){
       .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
       .uniform_ranges = ranges,
@@ -2279,8 +2289,7 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
       .compiler_d_valid = s->b.info.agx3_staging_known,
       .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
                          (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
-      .threadgroup_memory_size_B =
-         hk_shared_bytes(s),
+      .threadgroup_memory_size_B = tg_mem_B,
       .imageblock_stride_B = s->b.info.imageblock_stride,
       .launch_sources = launch_sources,
       .ldshdr_f1 = kind,

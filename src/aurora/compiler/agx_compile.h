@@ -260,6 +260,9 @@ struct agx_shader_info {
     * device-address atomics). Submit packing keeps such programs apart where
     * another kernel queue could run beside them (hk_queue.c). */
    bool uses_global_atomics;
+   /* The program contains software striped-spinlock 64-bit atomics
+    * (agx_nir_lower_global_atomic64 / agx_nir_lower_shared_atomic64). */
+   bool uses_sw_atomic64;
    /* The program (main or preamble) contains a loop, so its run time is not
     * bounded by its static instruction count. Submit packing keeps at most
     * one such stream per packed command (hk_pack.c). */
@@ -804,6 +807,11 @@ struct agx_shader_key {
     * `stop` instructions, which the linker must insert instead.
     */
    bool no_stop;
+
+   /* Set if software striped-spinlock 64-bit atomics were lowered before
+    * backend compilation. On AGX3B this caps the register file to avoid
+    * Dynamic Caching oldest-wavefront-first drain deadlocks. */
+   bool uses_sw_atomic64;
 
    /* Exact number of 32-bit imageblock words in the G17P RT0 EOT store.
     * U16NORM is shared by RG16 and RGBA16, while I32 is shared by scalar R32

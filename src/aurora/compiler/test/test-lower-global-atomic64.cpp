@@ -678,4 +678,210 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
    }
 }
 
+TEST(GlobalAtomic64, Agx3bSwAtomic64CapsRegisters)
+{
+   /* Build a compute shader keeping 20 distinct 32-bit values (~40+ half-GPRs)
+    * live across a 64-bit atomic operation. */
+   auto build_high_gpr_cs = [&](const char *name, bool shared_atomic,
+                                bool native_umax_only) {
+      nir_builder b = make_cs(name);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_imm_int64(&b, 0x2000000);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
+
+      nir_def *vals[20];
+      for (unsigned i = 0; i < 20; ++i) {
+         nir_def *p = nir_iadd_imm(&b, base, 0x1000 + i * 4);
+         vals[i] = nir_load_global(&b, 1, 32,
+                                   nir_iadd(&b, p, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2))),
+                                   .align_mul = 4);
+      }
+
+      nir_def *ret64 = nir_imm_int64(&b, 0);
+      if (shared_atomic) {
+         b.shader->info.shared_size = 64;
+         ret64 = nir_shared_atomic(&b, 64, nir_ishl_imm(&b, nir_iand_imm(&b, idx, 7), 3),
+                                   nir_imm_int64(&b, 1),
+                                   .atomic_op = nir_atomic_op_iadd);
+      } else if (native_umax_only) {
+         nir_global_atomic(&b, 64, addr, nir_u2u64(&b, vals[0]),
+                           .atomic_op = nir_atomic_op_umax);
+      } else {
+         ret64 = nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 1),
+                                   .atomic_op = nir_atomic_op_iadd);
+      }
+
+      nir_def *acc = nir_unpack_64_2x32_split_x(&b, ret64);
+      for (unsigned i = 0; i < 20; ++i)
+         acc = nir_ixor(&b, acc, vals[i]);
+      nir_store_global(&b, acc, nir_iadd_imm(&b, addr, 0x8000), .write_mask = 1,
+                       .align_mul = 4);
+      b.shader->info.writes_memory = true;
+      return b.shader;
+   };
+
+   /* 1. AGX3B software global atomic64: capped to <= 24 half-GPRs with scratch. */
+   {
+      nir_shader *nir = build_high_gpr_cs("agx3b_sw_cap", false, false);
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(nir, kLockRootOffset, true));
+      agx_preprocess_nir_native(nir, AGX_CHIP_G16G);
+      nir_shader_intrinsics_pass(nir, lower_root_for_compile,
+                                 nir_metadata_control_flow, nullptr);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = 1u << 16;
+      key.uses_sw_atomic64 = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_sw_atomic64);
+      EXPECT_LE(part.info.nr_gprs, 24u);
+      EXPECT_GT(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* 2. AGX3B native unused-result 64-bit umax: NOT capped, 0 scratch. */
+   {
+      nir_shader *nir = build_high_gpr_cs("agx3b_native_uncapped", false, true);
+      EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(nir, kLockRootOffset, true));
+      agx_preprocess_nir_native(nir, AGX_CHIP_G16G);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = 1u << 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_FALSE(part.info.uses_sw_atomic64);
+      EXPECT_GT(part.info.nr_gprs, 24u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* 3. AGX2 (G14G, M2) software global atomic64: static RA, NOT capped. */
+   {
+      nir_shader *nir = build_high_gpr_cs("agx2_sw_uncapped", false, false);
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(nir, kLockRootOffset, false));
+      agx_preprocess_nir_for_encoding(nir, AGX_ISA_ENCODING_AGX2);
+      nir_shader_intrinsics_pass(nir, lower_root_for_compile,
+                                 nir_metadata_control_flow, nullptr);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = 1u << 16;
+      key.uses_sw_atomic64 = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_sw_atomic64);
+      EXPECT_GT(part.info.nr_gprs, 24u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* 4. AGX3B shared atomic64 lowered inside agx_run_nir_prelude(): auto-marked
+    *    and capped to <= 24 half-GPRs without caller setting uses_sw_atomic64. */
+   {
+      nir_shader *nir = build_high_gpr_cs("agx3b_shared_auto_cap", true, false);
+      agx_preprocess_nir_native(nir, AGX_CHIP_G16G);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = 1u << 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_sw_atomic64);
+      EXPECT_LE(part.info.nr_gprs, 24u);
+      EXPECT_GT(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* 5. AGX3B fragment shader with BOTH an image store (IMAGE_WRITE) and a
+    *    software global atomic64 must still stay capped at <= 24 half-GPRs
+    *    (not bumped to 32 by the conservative force-spilling IMAGE_WRITE
+    *    floor, which sits above the Dynamic Caching deadlock cliff). */
+   {
+      nir_builder b = make_fs("agx3b_fs_image_write_sw_atomic64");
+      nir_def *base = nir_imm_int64(&b, 0x2000000);
+      nir_def *vals[16];
+      for (unsigned i = 0; i < 16; ++i)
+         vals[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 0x1000 + i * 4),
+                                   .access = ACCESS_COHERENT, .align_mul = 4);
+
+      nir_def *ret64 = nir_global_atomic(&b, 64, base, nir_imm_int64(&b, 1),
+                                         .atomic_op = nir_atomic_op_iadd);
+      nir_def *ret32 = nir_unpack_64_2x32_split_x(&b, ret64);
+      nir_def *acc = ret32;
+      for (unsigned i = 0; i < 16; ++i) {
+         nir_def *v = nir_ixor(&b, vals[i], ret32);
+         nir_store_global(&b, v, nir_iadd_imm(&b, base, 0x2000 + i * 4),
+                          .write_mask = 1, .align_mul = 4);
+         acc = nir_ixor(&b, acc, v);
+      }
+
+      nir_def *img =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_bindless_image_store(
+         &b, img,
+         nir_vec4(&b, acc, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                  nir_imm_int(&b, 0)),
+         nir_imm_int(&b, 0), nir_vec4(&b, acc, acc, acc, acc),
+         nir_imm_intN_t(&b, 0, 16), .image_dim = GLSL_SAMPLER_DIM_2D,
+         .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32);
+      b.shader->info.writes_memory = true;
+
+      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true));
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+      nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                                 nir_metadata_control_flow, nullptr);
+      agx_nir_lower_discard_zs_emit(b.shader);
+      agx_nir_lower_sample_mask(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      key.has_scratch = true;
+      key.max_scratch_B = 1u << 16;
+      key.uses_sw_atomic64 = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_sw_atomic64);
+      EXPECT_LE(part.info.nr_gprs, 24u);
+      EXPECT_GT(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

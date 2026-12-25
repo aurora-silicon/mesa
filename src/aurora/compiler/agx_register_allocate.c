@@ -5367,6 +5367,46 @@ agx_licm_demand_bound(agx_context *ctx, unsigned demand,
 static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
                                         unsigned *nr_blocks_out);
 
+/* Minimum register file size (in 16-bit halves) that can satisfy every
+ * preloaded/exported operand, wide vector alignment, and spill-swap reserve
+ * while respecting at least `floor_regs`. When `conservative_tex_floor` is
+ * false (used for the AGX3B software atomic64 cap), rely on
+ * agx_spill_min_registers() for exact per-instruction image/texture operand
+ * widths instead of bumping every IMAGE_WRITE past the 24-half Dynamic
+ * Caching safety ceiling. */
+static unsigned
+agx_min_spill_budget(const agx_context *ctx, unsigned floor_regs,
+                     unsigned max_possible_regs, bool conservative_tex_floor)
+{
+   unsigned d = MAX2(floor_regs, agx_spill_min_registers(ctx));
+   unsigned max_ncomps = 8;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_PRELOAD) {
+         unsigned size = agx_size_align_16(I->src[0].size);
+         d = MAX2(d, I->src[0].value + size);
+      } else if (I->op == AGX_OPCODE_EXPORT) {
+         unsigned size = agx_size_align_16(I->src[0].size);
+         d = MAX2(d, I->imm + size);
+      } else if (conservative_tex_floor && I->op == AGX_OPCODE_IMAGE_WRITE) {
+         /* vec4 source + vec4 coordinates + bindless handle + reserved */
+         d = MAX2(d, 26);
+      } else if (conservative_tex_floor && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                 (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+                  I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)) {
+         /* as above but with big gradient */
+         d = MAX2(d, 36);
+      }
+
+      agx_foreach_ssa_dest(I, v) {
+         max_ncomps = MAX2(max_ncomps, agx_index_size_16(I->dest[v]));
+      }
+   }
+
+   return MIN2(ALIGN_POT(d, util_next_power_of_two(max_ncomps)),
+               max_possible_regs);
+}
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -5534,54 +5574,53 @@ agx_ra(agx_context *ctx)
       ctx->sampled_cap_applied_level = sampled_cap_level;
    }
 
+   const unsigned full_file_regs = max_possible_regs;
+   bool sw_atomic64_cap = false;
+
    if (force_spilling) {
       /* Even when testing spilling, we need enough room for preloaded/exported
        * regs and for every instruction's own late-kill sources, destinations,
        * and spill-swap reserve.
        */
-      unsigned d = MAX2(24u, agx_spill_min_registers(ctx));
-      unsigned max_ncomps = 8;
-
-      agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_PRELOAD) {
-            unsigned size = agx_size_align_16(I->src[0].size);
-            d = MAX2(d, I->src[0].value + size);
-         } else if (I->op == AGX_OPCODE_EXPORT) {
-            unsigned size = agx_size_align_16(I->src[0].size);
-            d = MAX2(d, I->imm + size);
-         } else if (I->op == AGX_OPCODE_IMAGE_WRITE) {
-            /* vec4 source + vec4 coordinates + bindless handle + reserved */
-            d = MAX2(d, 26);
-         } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-                    (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
-                     I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)) {
-            /* as above but with big gradient */
-            d = MAX2(d, 36);
-         }
-
-         agx_foreach_ssa_dest(I, v) {
-            max_ncomps = MAX2(max_ncomps, agx_index_size_16(I->dest[v]));
-         }
-      }
-
       max_possible_regs =
-         MIN2(ALIGN_POT(d, util_next_power_of_two(max_ncomps)),
-              max_possible_regs);
+         agx_min_spill_budget(ctx, 24u, max_possible_regs, true);
    } else if (ctx->key->is_helper) {
       /* The helper program is unspillable and has a limited register file */
       max_possible_regs = 32;
+   } else if (ctx->key->uses_sw_atomic64 &&
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+              !ctx->is_preamble && ctx->key->has_scratch) {
+      /* On AGX3B (M4 family), Dynamic Caching overcommits on-core register
+       * SRAM at >= 30 half-GPRs (15 32-bit GPRs) under high concurrency and
+       * enters oldest-wavefront-first drain mode, suspending younger
+       * wavefronts that hold a software 64-bit atomic spinlock stripe while
+       * older wavefronts spin forever (aurora-silicon/mesa#3185, #3812).
+       * Cap software-spinlock atomic64 shaders to 24 half-GPRs (12 32-bit
+       * GPRs) so Dynamic Caching never enters drain deadlock. */
+      max_possible_regs =
+         agx_min_spill_budget(ctx, 24u, max_possible_regs, false);
+      sw_atomic64_cap = true;
    }
 
    /* A retry after a failed allocation spills down to a smaller file, leaving
-    * the rest free for live-range splitting around bank-constrained values. */
-   const unsigned uncut_regs = max_possible_regs;
+    * the rest free for live-range splitting around bank-constrained values.
+    * When sw_atomic64_cap already tightened max_possible_regs to its spill
+    * floor, keep the spill target at that floor and expand uncut_regs only
+    * for splitting headroom rather than cutting below the spill minimum. */
+   unsigned uncut_regs = max_possible_regs;
    const bool budget_cut =
       ctx->ra_budget_cut && ctx->key->has_scratch && !ctx->key->is_helper;
-   if (budget_cut)
-      max_possible_regs =
-         ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
-                                                max_possible_regs / 2),
-                       16);
+   if (budget_cut) {
+      if (sw_atomic64_cap) {
+         uncut_regs = MIN2(max_possible_regs + ctx->ra_budget_cut,
+                           full_file_regs);
+      } else {
+         max_possible_regs =
+            ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
+                                                   max_possible_regs / 2),
+                          16);
+      }
+   }
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.

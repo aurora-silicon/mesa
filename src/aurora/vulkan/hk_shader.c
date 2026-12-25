@@ -15957,6 +15957,43 @@ hk_nir_uses_root(const nir_shader *nir)
    return false;
 }
 
+static bool
+hk_nir_constant_offset(nir_scalar s, unsigned depth, uint64_t *value);
+
+static bool
+hk_nir_uses_sw_atomic64_locks(const nir_shader *nir)
+{
+   const uint64_t locks_off =
+      hk_root_descriptor_offset(shared_atomic64_locks);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_root_agx)
+               continue;
+            nir_foreach_use(use, &intr->def) {
+               if (nir_src_is_if(use) ||
+                   nir_src_use_instr(use)->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *add = nir_instr_as_alu(nir_src_use_instr(use));
+               if (add->op != nir_op_iadd)
+                  continue;
+               const unsigned other = add->src[0].src.ssa == &intr->def ? 1 : 0;
+               uint64_t off = 0;
+               if (hk_nir_constant_offset(
+                      nir_get_scalar(add->src[other].src.ssa, 0), 4, &off) &&
+                   off == locks_off)
+                  return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 /* The value of an integer offset built from immediates: the descriptor
  * lowering adds, scales and widens immediates without folding them. */
 static bool
@@ -19521,11 +19558,16 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * root_descriptor_size are measured so shaders on the 32 KiB overflow path
     * record their root table read (agx3_uses_root, agx3_root_reads, and
     * root_descriptor_size). */
-   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+   bool lowered_sw_a64 = false;
+   NIR_PASS(lowered_sw_a64, nir, agx_nir_lower_shared_atomic64_ex,
             hk_root_descriptor_offset(shared_atomic64_locks));
-   NIR_PASS(_, nir, agx_nir_lower_global_atomic64_ex,
+   NIR_PASS(lowered_sw_a64, nir, agx_nir_lower_global_atomic64_ex,
             hk_root_descriptor_offset(shared_atomic64_locks),
             agx_chip_agx3_path(dev->dev.chip));
+   const bool uses_sw_atomic64 = shader->info.uses_sw_atomic64 ||
+                                 lowered_sw_a64 ||
+                                 hk_nir_uses_sw_atomic64_locks(nir);
+   shader->info.uses_sw_atomic64 = uses_sw_atomic64;
 
    /* Stage lowering can introduce driver sysvals (for example discard's
     * no_epilog_discard mask), and shared-atomic64 overflow lowering can add a
@@ -19677,6 +19719,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                                  !shader->info.agx3_storage_image.write_only,
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
+      .uses_sw_atomic64 = uses_sw_atomic64,
       .has_scratch = allow_scratch,
       .max_scratch_B = max_scratch_B,
       .optional_spills =
@@ -26064,6 +26107,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool lowered_shared_atomic = false;
       NIR_PASS(lowered_shared_atomic, nir, agx_nir_lower_shared_atomic64_ex,
                hk_root_descriptor_offset(shared_atomic64_locks));
+      shader->info.uses_sw_atomic64 |= lowered_shared_atomic;
       if (can_post_lower && !lowered_shared_atomic)
          agx_preprocess_nir_post_lower(nir, dev->dev.chip);
       else if (agx_chip_g17_m5(dev->dev.chip))
@@ -26241,6 +26285,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool lowered_shared_atomic = false;
       NIR_PASS(lowered_shared_atomic, nir, agx_nir_lower_shared_atomic64_ex,
                hk_root_descriptor_offset(shared_atomic64_locks));
+      obj->variants[0].info.uses_sw_atomic64 |= lowered_shared_atomic;
       if (can_post_lower && !lowered_shared_atomic)
          agx_preprocess_nir_post_lower(nir, dev->dev.chip);
       else
@@ -26291,6 +26336,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool lowered_shared_atomic = false;
       NIR_PASS(lowered_shared_atomic, nir, agx_nir_lower_shared_atomic64_ex,
                hk_root_descriptor_offset(shared_atomic64_locks));
+      obj->variants[0].info.uses_sw_atomic64 |= lowered_shared_atomic;
       if (!agx_chip_g17_m5(dev->dev.chip) ||
           !agx_nir_lower_m5_task(nir,
               hk_m5_task_payload_limit(dev->dev.params.features),

@@ -329,6 +329,9 @@ struct hk_shader_info {
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
 
+   /* Shader lowered at least one software striped-spinlock 64-bit atomic. */
+   bool uses_sw_atomic64;
+
    /* The shader may read external memory covered by SHADER_READ /
     * SHADER_STORAGE_READ / SHADER_SAMPLED_READ (SSBOs, BDA/global memory,
     * images, texel buffers, ray queries, or any external write/atomic).
