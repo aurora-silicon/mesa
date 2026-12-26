@@ -4885,6 +4885,196 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    destroy_env(e);
 }
 
+struct dirty_va_rec {
+   uint64_t gpu_va;
+   uint64_t size;
+   uint64_t bo_va;
+   uint64_t bo_end;
+   bool is_explicit_sync;
+   bool is_writeback;
+};
+
+static struct dirty_va_rec dirty_vas[32];
+static unsigned dirty_va_count;
+
+static void
+test_record_va_cpu_written(struct agx_device *dev, uint64_t gpu_va,
+                           uint64_t size, uint64_t bo_va, uint64_t bo_end,
+                           bool is_explicit_sync, bool is_writeback)
+{
+   (void)dev;
+   if (dirty_va_count < ARRAY_SIZE(dirty_vas)) {
+      dirty_vas[dirty_va_count++] = (struct dirty_va_rec){
+         .gpu_va = gpu_va,
+         .size = size,
+         .bo_va = bo_va,
+         .bo_end = bo_end,
+         .is_explicit_sync = is_explicit_sync,
+         .is_writeback = is_writeback,
+      };
+   }
+}
+
+static bool
+dirty_vas_cover(uint64_t va, uint64_t len, uint64_t bo_va, uint64_t bo_end)
+{
+   uint64_t lo = va;
+   const uint64_t hi = va + len;
+   bool advanced = true;
+   while (lo < hi && advanced) {
+      advanced = false;
+      for (unsigned i = 0; i < dirty_va_count && i < ARRAY_SIZE(dirty_vas); ++i) {
+         const struct dirty_va_rec *r = &dirty_vas[i];
+         if (!r->is_explicit_sync || r->bo_va != bo_va || r->bo_end != bo_end)
+            continue;
+         const uint64_t s = r->gpu_va;
+         const uint64_t e = s + r->size;
+         if (s <= lo && lo < e) {
+            lo = e;
+            advanced = true;
+         }
+      }
+   }
+   return lo >= hi;
+}
+
+/* Verify hk_UpdateDescriptorSets() -> hk_desc_flush_bo_write() still flows
+ * into hk_desc_flush_binding_range() when set->cpu_cached is false (e.g.
+ * Windows ARM64 WDDM v6 where util_has_cache_ops() is false) so
+ * explicit_cpu_sync dirty VA notifications and pool->dirty_end tracking are
+ * never skipped, including after transitioning from a cpu_cached set carrying
+ * a full pending uncleaned_span. */
+static void
+test_explicit_cpu_sync_update_without_cpu_cached(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G15G, false);
+   e->dev.dev.is_d3dkmt = true;
+   e->dev.dev.primary_write_contract = true;
+   e->dev.dev.ops.mark_va_cpu_written = test_record_va_cpu_written;
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   const VkDescriptorSetLayoutBinding bs[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4, VK_SHADER_STAGE_ALL, NULL},
+      {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, bs, ARRAY_SIZE(bs), NULL);
+   VkDescriptorSetLayout layout_h = hk_descriptor_set_layout_to_handle(layout);
+
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = 0,
+      .maxSets = 0,
+   };
+   VkDescriptorPool pool_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(dev, &pool_ci, NULL, &pool_h) == VK_SUCCESS);
+   struct hk_descriptor_pool *pool = hk_descriptor_pool_from_handle(pool_h);
+   const size_t pool_size = 4096;
+   uint8_t *pool_mem = calloc(1, pool_size);
+   assert(pool_mem);
+   struct agx_va va = {.addr = UINT64_C(0x76000000), .size_B = pool_size};
+   struct agx_bo bo = {
+      .va = &va,
+      .size = pool_size,
+      .flags = AGX_BO_WRITEBACK | AGX_BO_EXPLICIT_CPU_SYNC | AGX_BO_READONLY,
+   };
+   pool->bo = &bo;
+   pool->mapped_ptr = pool_mem;
+   pool->explicit_cpu_sync = true;
+   pool->bo_fresh_zero = true;
+   pool->dirty_end = 0;
+
+   const VkDescriptorSetAllocateInfo alloc_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool_h,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &layout_h,
+   };
+   VkDescriptorSet ds_cached = VK_NULL_HANDLE;
+   VkDescriptorSet ds_win = VK_NULL_HANDLE;
+   assert(hk_AllocateDescriptorSets(dev, &alloc_ci, &ds_cached) == VK_SUCCESS);
+   assert(hk_AllocateDescriptorSets(dev, &alloc_ci, &ds_win) == VK_SUCCESS);
+   struct hk_descriptor_set *set_cached =
+      hk_descriptor_set_from_handle(ds_cached);
+   struct hk_descriptor_set *set_win = hk_descriptor_set_from_handle(ds_win);
+
+   /* Simulate a Windows ARM64 descriptor set (cpu_cached == false despite
+    * AGX_BO_WRITEBACK because util_has_cache_ops() is false) alongside a
+    * cpu_cached set carrying a full pending uncleaned_span. */
+   set_cached->cpu_cached = true;
+   set_cached->uncleaned_span = hk_desc_uncleaned_pack(0, set_cached->size);
+   set_win->cpu_cached = false;
+   set_win->uncleaned_span = 0;
+   assert(set_win->explicit_cpu_sync);
+
+   struct hk_buffer ubo_buf = {0};
+   vk_object_base_init(&e->dev.vk, &ubo_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   ubo_buf.vk.base.device = &e->dev.vk;
+   ubo_buf.vk.size = 4096;
+   ubo_buf.vk.device_address = UINT64_C(0x89000000);
+   VkDescriptorBufferInfo bi[2] = {
+      {.buffer = hk_buffer_to_handle(&ubo_buf), .offset = 0, .range = 256},
+      {.buffer = hk_buffer_to_handle(&ubo_buf), .offset = 256, .range = 256},
+   };
+
+   dirty_va_count = 0;
+   reset_flushes();
+   hk_desc_clear_unfence_flush();
+   const VkWriteDescriptorSet writes[3] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds_cached, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       .pBufferInfo = &bi[0]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds_win, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       .pBufferInfo = &bi[0]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds_win, .dstBinding = 2, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       .pBufferInfo = &bi[1]},
+   };
+   hk_UpdateDescriptorSets(dev, 3, writes, 0, NULL);
+
+   /* Pending full flush on set_cached flushed on set switch and did not mask
+    * set_win's explicit_cpu_sync dirty notifications or pool->dirty_end. */
+   assert(set_cached->uncleaned_span == 0);
+   assert(flushes_cover(set_cached->mapped_ptr, set_cached->size));
+   assert(dirty_va_count > 0);
+   assert(dirty_vas_cover(set_win->addr + layout->binding[0].offset,
+                          sizeof(struct hk_buffer_address),
+                          va.addr, va.addr + pool_size));
+   assert(dirty_vas_cover(set_win->addr + layout->binding[2].offset,
+                          sizeof(struct hk_buffer_address),
+                          va.addr, va.addr + pool_size));
+   const uint64_t expected_dirty_end =
+      (set_win->addr - va.addr) + layout->binding[2].offset +
+      sizeof(struct hk_buffer_address);
+   assert(__atomic_load_n(&pool->dirty_end, __ATOMIC_ACQUIRE) >=
+          expected_dirty_end);
+   hk_desc_drain_flush_fence();
+
+   /* Also verify fresh-zero WC pool tracking (!cpu_cached && !explicit_cpu_sync
+    * && pool->bo_fresh_zero) advances pool->dirty_end on hk_UpdateDescriptorSets. */
+   set_win->explicit_cpu_sync = false;
+   pool->dirty_end = 0;
+   dirty_va_count = 0;
+   hk_UpdateDescriptorSets(dev, 1, &writes[2], 0, NULL);
+   assert(dirty_va_count == 0);
+   assert(__atomic_load_n(&pool->dirty_end, __ATOMIC_ACQUIRE) >=
+          expected_dirty_end);
+   hk_desc_drain_flush_fence();
+
+   vk_object_base_finish(&ubo_buf.vk.base);
+   pool->bo = NULL;
+   pool->mapped_ptr = NULL;
+   hk_DestroyDescriptorPool(dev, pool_h, NULL);
+   free(pool_mem);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4977,6 +5167,7 @@ main(int argc, char **argv)
    test_cached_descriptor_pool_dc_civac();
    test_fused_array_metadata_and_copy_batch();
    test_lazy_reset_uab_rollback_and_recycle_guards();
+   test_explicit_cpu_sync_update_without_cpu_cached();
    printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

@@ -2072,9 +2072,13 @@ hk_desc_flush_uncleaned_into_batch(struct hk_desc_flush_batch *batch,
 }
 
 /* Track deferred allocation-time uncleaned bytes for a set receiving BO
- * writes. When a non-UAB set's uncleaned_span already covers [0, set->size),
- * skip per-binding desc_ubo_data() / hk_desc_flush_range() work and emit one
- * coalesced whole-set dc civac once consecutive writes to this set finish. */
+ * writes. When a non-UAB CPU-cached set's uncleaned_span already covers
+ * [0, set->size), skip per-binding desc_ubo_data() / hk_desc_flush_range()
+ * work and emit one coalesced whole-set dc civac once consecutive writes to
+ * this set finish. Sets with !cpu_cached (e.g. Windows ARM64 WDDM v6 pools
+ * where util_has_cache_ops() is false but explicit_cpu_sync / bo_fresh_zero /
+ * WC post-write barriers still apply) still flow into
+ * hk_desc_flush_binding_range(). */
 static inline void
 hk_desc_flush_bo_write(struct hk_desc_flush_batch *batch,
                        struct hk_descriptor_set **pending_set,
@@ -2082,7 +2086,7 @@ hk_desc_flush_bo_write(struct hk_desc_flush_batch *batch,
                        struct hk_descriptor_set *set, uint32_t binding,
                        uint32_t first_elem, uint32_t count)
 {
-   if (!batch || !set || !set->cpu_cached)
+   if (!batch || !set)
       return;
 
    if (*pending_set != set) {
@@ -2091,13 +2095,15 @@ hk_desc_flush_bo_write(struct hk_desc_flush_batch *batch,
          *pending_set = NULL;
          *pending_full_flush = false;
       }
-      const uint64_t uspan =
-         __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
-      if (uspan) {
-         *pending_set = set;
-         *pending_full_flush =
-            !set->update_after_bind && set->size > 0 &&
-            uspan == hk_desc_uncleaned_pack(0, set->size);
+      if (set->cpu_cached) {
+         const uint64_t uspan =
+            __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
+         if (uspan) {
+            *pending_set = set;
+            *pending_full_flush =
+               !set->update_after_bind && set->size > 0 &&
+               uspan == hk_desc_uncleaned_pack(0, set->size);
+         }
       }
    }
 
