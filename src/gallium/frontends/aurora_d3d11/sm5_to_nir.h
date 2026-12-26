@@ -10,7 +10,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef AURORA_D3D11_HOST_TEST_SHIM
+#include "compiler/shader_enums.h"
+typedef struct nir_shader nir_shader;
+typedef struct nir_shader_compiler_options nir_shader_compiler_options;
+#else
 #include "compiler/nir/nir.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {

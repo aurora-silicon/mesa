@@ -1501,9 +1501,12 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
       if (pArgs->DataSize >= sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) {
          D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *c =
             (D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *)pArgs->pData;
-         /* Native FP16 legalization and packing are supported across G13-G18. */
-         c->PixelShaderMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
-         c->AllOtherStagesMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+         /* G18G forces AGX_DBG_NO16 (caps->fp16 = false) in agx_pipe.c. */
+         const UINT min_prec = (has_identity && gpu_gen >= 18u)
+                                  ? 0u
+                                  : D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+         c->PixelShaderMinPrecision = min_prec;
+         c->AllOtherStagesMinPrecision = min_prec;
       }
       break;
    }

@@ -2110,14 +2110,24 @@ aurora_CalcPrivateDeferredContextSize(
 
 static HRESULT
 create_deferred_context_common(struct aurora_device *dev,
-                               const D3D11DDIARG_CREATEDEFERREDCONTEXT *pArgs)
+                               const D3D11DDIARG_CREATEDEFERREDCONTEXT *pArgs,
+                               bool recycle)
 {
    if (!dev || !pArgs || !pArgs->hDrvContext.pDrvPrivate)
       return E_INVALIDARG;
 
    struct aurora_deferred_ctx *dc =
       (struct aurora_deferred_ctx *)pArgs->hDrvContext.pDrvPrivate;
+   struct aurora_dc_map_entry *saved_maps = NULL;
+   UINT saved_map_capacity = 0u;
+   if (recycle) {
+      dc_reset_recording(dc, true);
+      saved_maps = dc->maps;
+      saved_map_capacity = dc->map_capacity;
+   }
    memset(dc, 0, sizeof(*dc));
+   dc->maps = saved_maps;
+   dc->map_capacity = saved_map_capacity;
    dc->dev = dev;
    dc->hRTCoreLayer = pArgs->hRTCoreLayer;
    dc->um_callbacks = pArgs->p11UMCallbacks;
@@ -2160,7 +2170,7 @@ aurora_CreateDeferredContext(D3D10DDI_HDEVICE hDevice,
                              const D3D11DDIARG_CREATEDEFERREDCONTEXT *pArgs)
 {
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
-   HRESULT hr = create_deferred_context_common(dev, pArgs);
+   HRESULT hr = create_deferred_context_common(dev, pArgs, false);
    if (FAILED(hr))
       aurora_set_error(dev, hr);
 }
@@ -2170,7 +2180,7 @@ aurora_RecycleCreateDeferredContext(
    D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEDEFERREDCONTEXT *pArgs)
 {
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
-   return create_deferred_context_common(dev, pArgs);
+   return create_deferred_context_common(dev, pArgs, true);
 }
 
 void APIENTRY
@@ -2235,6 +2245,14 @@ aurora_RecycleCreateCommandList(D3D10DDI_HDEVICE hDevice,
                                 D3D11DDI_HRTCOMMANDLIST hRTCL)
 {
    (void)hDevice; (void)hRTCL;
+   struct aurora_command_list *cl =
+      (struct aurora_command_list *)hCL.pDrvPrivate;
+   if (cl) {
+      cl_free_chunks(cl->cmd_head);
+      cl_free_data_blks(cl->data_head);
+      cl->cmd_head = NULL;
+      cl->data_head = NULL;
+   }
    return create_command_list_common(pArgs, hCL);
 }
 
@@ -2377,21 +2395,281 @@ replay_set_shader_ifaces(D3D10DDI_HDEVICE hDev,
    }
 }
 
+/* =========================================================================
+ * Clear-State Transition (Device-Creation Defaults)
+ *
+ * Microsoft D3D11 DDI ("Supporting Command Lists"): during CommandListExecute,
+ * the driver must transition the device state to match device-creation defaults
+ * (ClearState). Called with dev->lock held before replaying a non-empty list
+ * (so immediate-context state never leaks into deferred commands) and at the
+ * end of CommandListExecute (including for an empty list).
+ * ========================================================================= */
+void
+aurora_clear_device_state_locked(struct aurora_device *dev)
+{
+   if (!dev || !dev->pctx)
+      return;
+
+   /* 1. Shaders across all 6 stages (VS, PS, GS, HS, DS, CS). */
+   dev->vs = NULL;
+   aurora_bind_vs_locked(dev, NULL);
+
+   dev->ps = NULL;
+   aurora_bind_fs_locked(dev, NULL);
+
+   dev->gs = NULL;
+   aurora_bind_gs_locked(dev, NULL);
+
+   if (dev->hs) {
+      dev->hs = NULL;
+      if (dev->pctx->bind_tcs_state)
+         dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   }
+
+   if (dev->ds) {
+      dev->ds = NULL;
+      if (dev->pctx->bind_tes_state)
+         dev->pctx->bind_tes_state(dev->pctx, NULL);
+   }
+
+   dev->cs = NULL;
+   aurora_bind_cs_locked(dev, NULL);
+
+   /* 2. Per-stage constant buffers, class interfaces, SRVs, samplers,
+    *    Gallium shader images, and Gallium SSBOs. */
+   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
+      mesa_shader_stage mst = aurora_stage_to_mesa((enum aurora_stage)st);
+
+      for (unsigned i = 0; i < AURORA_MAX_CBS; ++i) {
+         struct pipe_constant_buffer *cb = &dev->cbs[st][i];
+         bool had_gallium = (cb->buffer != NULL || cb->user_buffer != NULL);
+         if (dev->cb_res[st][i] || had_gallium ||
+             dev->cb_off[st][i] || dev->cb_sz[st][i] ||
+             dev->cb_bound_ver[st][i]) {
+            dev->cb_res[st][i] = NULL;
+            dev->cb_off[st][i] = 0u;
+            dev->cb_sz[st][i] = 0u;
+            dev->cb_bound_ver[st][i] = 0u;
+            pipe_resource_reference(&cb->buffer, NULL);
+            cb->buffer_offset = 0u;
+            cb->buffer_size = 0u;
+            cb->user_buffer = NULL;
+            if (had_gallium)
+               dev->pctx->set_constant_buffer(dev->pctx, mst, i, NULL);
+         }
+      }
+      dev->cb_dirty[st] = false;
+
+      if (dev->iface_count[st] > 0u || dev->iface_dirty[st]) {
+         if (dev->iface_count[st] > 0u) {
+            memset(dev->iface_ft[st], 0,
+                   MIN2(dev->iface_count[st], AURORA_MAX_IFACE_SLOTS) *
+                      sizeof(dev->iface_ft[st][0]));
+         }
+         dev->pctx->set_constant_buffer(dev->pctx, mst,
+                                        AURORA_IFACE_CB_SLOT, NULL);
+         dev->iface_count[st] = 0u;
+         dev->iface_dirty[st] = false;
+      }
+
+      if (dev->max_srv_slot[st] > 0u) {
+         UINT clear_n = MIN2(dev->max_srv_slot[st], AURORA_MAX_SRVS);
+         memset(dev->srvs[st], 0, clear_n * sizeof(dev->srvs[st][0]));
+         dev->max_srv_slot[st] = 0u;
+      }
+      if (dev->bound_srv_count[st] > 0u) {
+         dev->pctx->set_sampler_views(dev->pctx, mst, 0, 0,
+                                      dev->bound_srv_count[st], NULL);
+         dev->bound_srv_count[st] = 0u;
+      }
+      dev->srv_dirty[st] = false;
+
+      UINT sam_bound = dev->max_sampler_slot[st];
+      for (unsigned i = 0; i < AURORA_MAX_SAMPLERS; ++i) {
+         dev->samplers[st][i] = NULL;
+         if (dev->bound_sampler_csos[st][i]) {
+            dev->bound_sampler_csos[st][i] = NULL;
+            if (i + 1u > sam_bound)
+               sam_bound = i + 1u;
+         }
+      }
+      if (sam_bound > 0u) {
+         dev->pctx->bind_sampler_states(dev->pctx, mst, 0, sam_bound,
+                                        dev->bound_sampler_csos[st]);
+      }
+      dev->max_sampler_slot[st] = 0u;
+      dev->sampler_dirty[st] = false;
+
+      if (dev->bound_img_count[st] > 0u) {
+         if (dev->pctx->set_shader_images) {
+            dev->pctx->set_shader_images(dev->pctx, mst, 0, 0,
+                                         dev->bound_img_count[st], NULL);
+         }
+         dev->bound_img_count[st] = 0u;
+      }
+      dev->uav_dirty[st] = false;
+
+      if (dev->bound_ssbo_count[st] > 0u) {
+         if (dev->pctx->set_shader_buffers) {
+            dev->pctx->set_shader_buffers(dev->pctx, mst, 0,
+                                          dev->bound_ssbo_count[st], NULL, 0u);
+         }
+         dev->bound_ssbo_count[st] = 0u;
+      }
+      dev->ssbo_dirty[st] = false;
+   }
+
+   /* 3. Render targets, depth-stencil view, and OM / CS UAVs. */
+   bool had_fb = (dev->num_rtvs > 0u || dev->dsv != NULL ||
+                  dev->fb_w != 0u || dev->fb_h != 0u);
+   memset(dev->rtvs, 0, sizeof(dev->rtvs));
+   dev->num_rtvs = 0u;
+   dev->dsv = NULL;
+   dev->fb_w = 0u;
+   dev->fb_h = 0u;
+   if (had_fb) {
+      struct pipe_framebuffer_state empty_fb;
+      memset(&empty_fb, 0, sizeof(empty_fb));
+      dev->pctx->set_framebuffer_state(dev->pctx, &empty_fb);
+   }
+   dev->fb_dirty = false;
+
+   if (dev->has_om_uavs || dev->om_uav_start != 0u || dev->om_uav_count != 0u) {
+      memset(dev->om_uavs, 0, sizeof(dev->om_uavs));
+      dev->om_uav_start = 0u;
+      dev->om_uav_count = 0u;
+      dev->has_om_uavs = false;
+   }
+   memset(dev->cs_uavs, 0, sizeof(dev->cs_uavs));
+
+   /* 4. Stream output targets. */
+   bool had_so = (dev->num_so_targets > 0u);
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+      if (dev->so_targets[i])
+         had_so = true;
+   }
+   if (had_so) {
+      if (dev->pctx->set_stream_output_targets) {
+         dev->pctx->set_stream_output_targets(dev->pctx, 0, NULL, NULL,
+                                              MESA_PRIM_TRIANGLES);
+      }
+      for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i)
+         pipe_so_target_reference(&dev->so_targets[i], NULL);
+      dev->num_so_targets = 0u;
+   }
+
+   /* 5. Vertex buffers, index buffer, input layout, and primitive topology. */
+   bool had_vb = (dev->max_vb_slot > 0u || dev->vb_dirty);
+   for (unsigned i = 0; i < AURORA_MAX_VBS; ++i) {
+      if (dev->vbs[i].buffer.resource || dev->vbs[i].buffer_offset ||
+          dev->vbs[i].is_user_buffer || dev->vb_strides[i]) {
+         pipe_resource_reference(&dev->vbs[i].buffer.resource, NULL);
+         dev->vbs[i].buffer_offset = 0u;
+         dev->vbs[i].is_user_buffer = false;
+         dev->vb_strides[i] = 0u;
+         had_vb = true;
+      }
+   }
+   if (had_vb) {
+      dev->pctx->set_vertex_buffers(dev->pctx, 0, NULL);
+      dev->max_vb_slot = 0u;
+      dev->vb_dirty = false;
+   }
+
+   dev->ib_res = NULL;
+   dev->ib_format = DXGI_FORMAT_UNKNOWN;
+   dev->ib_offset = 0u;
+
+   dev->velems = NULL;
+   dev->velems_dirty = false;
+   aurora_bind_velems_locked(dev, dev->empty_velems_cso);
+
+   dev->topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_UNDEFINED;
+   dev->pipe_prim = MESA_PRIM_TRIANGLES;
+   dev->patch_vertices = 0u;
+
+   /* 6. Viewports and scissor rects. */
+   if (dev->num_viewports > 0u) {
+      UINT clear_n = MIN2(dev->num_viewports, AURORA_MAX_VIEWPORTS);
+      for (UINT i = 0; i < clear_n; ++i) {
+         memset(&dev->viewports[i], 0, sizeof(dev->viewports[i]));
+         dev->viewports[i].swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+         dev->viewports[i].swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+         dev->viewports[i].swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+         dev->viewports[i].swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+      }
+      dev->pctx->set_viewport_states(dev->pctx, 0, clear_n, dev->viewports);
+      dev->num_viewports = 0u;
+   }
+
+   if (dev->num_scissors > 0u || dev->scissor_dirty) {
+      UINT clear_n = MAX2(MIN2(dev->num_scissors, AURORA_MAX_SCISSORS), 1u);
+      memset(dev->scissors, 0, clear_n * sizeof(dev->scissors[0]));
+      dev->pctx->set_scissor_states(dev->pctx, 0, clear_n, dev->scissors);
+      dev->num_scissors = 0u;
+      dev->scissor_dirty = false;
+   }
+
+   /* 7. Blend state (and blend factor / sample mask), depth-stencil state
+    *    (and stencil ref), and rasterizer state. */
+   dev->blend = NULL;
+   aurora_bind_blend_locked(dev, dev->default_blend_cso);
+   static const float default_blend_factor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+   if (dev->blend_color_valid &&
+       memcmp(dev->blend_color.color, default_blend_factor,
+              sizeof(default_blend_factor)) != 0) {
+      memcpy(dev->blend_color.color, default_blend_factor,
+             sizeof(default_blend_factor));
+      dev->pctx->set_blend_color(dev->pctx, &dev->blend_color);
+   }
+   if (dev->sample_mask != 0xffffffffu) {
+      dev->sample_mask = 0xffffffffu;
+      dev->pctx->set_sample_mask(dev->pctx, 0xffffffffu);
+   }
+
+   dev->dsa = NULL;
+   aurora_bind_dsa_locked(dev, dev->no_depth_dsa_cso);
+   if (dev->stencil_ref != 0u) {
+      dev->stencil_ref = 0u;
+      struct pipe_stencil_ref sr = { .ref_value = { 0u, 0u } };
+      dev->pctx->set_stencil_ref(dev->pctx, sr);
+   }
+
+   dev->rast = NULL;
+   aurora_bind_rast_locked(dev, dev->default_rast_cso);
+
+   /* 8. Predication. */
+   if (dev->predication_active) {
+      dev->predication_active = false;
+      if (dev->pctx->render_condition) {
+         dev->pctx->render_condition(dev->pctx, NULL, false,
+                                     PIPE_RENDER_COND_NO_WAIT);
+      }
+   }
+}
+
 void APIENTRY
 aurora_CommandListExecute(D3D10DDI_HDEVICE hDevice, D3D11DDI_HCOMMANDLIST hCL)
 {
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    struct aurora_command_list *cl =
       (struct aurora_command_list *)hCL.pDrvPrivate;
-   if (!dev || !dev->pctx || !cl || !cl->cmd_head)
+   if (!dev || !dev->pctx || !cl)
       return;
 
    /* Hold dev->lock once across the entire command-list replay so playback is
     * atomic and avoids per-command contention, while suppressing
-    * pfnPerformAmortizedProcessingCb until after dev->lock is released. */
+    * pfnPerformAmortizedProcessingCb until after dev->lock is released.
+    *
+    * Per Microsoft D3D11 DDI ("Supporting Command Lists"), a command list
+    * executes starting from device-creation defaults and must transition the
+    * device back to clear-state before returning — including for an empty
+    * command list. */
    aurora_lock(dev);
    bool prev_in_cl = dev->in_cl_execute;
    dev->in_cl_execute = true;
+
+   aurora_clear_device_state_locked(dev);
 
    for (const struct aurora_cl_chunk *ch = cl->cmd_head; ch; ch = ch->next) {
       size_t off = 0u;
@@ -2724,6 +3002,9 @@ aurora_CommandListExecute(D3D10DDI_HDEVICE hDevice, D3D11DDI_HCOMMANDLIST hCL)
          off += hdr->size;
       }
    }
+
+   if (cl->cmd_head)
+      aurora_clear_device_state_locked(dev);
 
    dev->in_cl_execute = prev_in_cl;
    aurora_unlock(dev);

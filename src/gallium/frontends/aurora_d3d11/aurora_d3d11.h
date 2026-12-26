@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#ifndef AURORA_D3D11_HOST_TEST_SHIM
 #include <windows.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
@@ -14,6 +15,7 @@
 #define __D3D10EFFECT_H__
 #include <d3d10umddi.h>
 #include <dxgiddi.h>
+#endif
 
 /* Avoid Win32 macro clashes with Mesa/Gallium headers. */
 #undef min
@@ -1202,6 +1204,7 @@ void APIENTRY aurora_DestroyCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST)
 void APIENTRY aurora_RecycleDestroyCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
 void APIENTRY aurora_RecycleCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
 void APIENTRY aurora_CommandListExecute(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
+void aurora_clear_device_state_locked(struct aurora_device *dev);
 
 #ifdef __cplusplus
 }
