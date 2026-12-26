@@ -454,6 +454,8 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
       }
       gfx->g17p_combined_sampler_valid_mask = 0;
       gfx->g17p_vdm_update_cache_valid_mask = 0;
+      gfx->agx3_sets_slice_count = 0;
+      gfx->agx3_sets_slice_next = 0;
       gfx->g17p_spilled_rt_descs.valid = false;
    }
    memset(&cmd->sync.xfer_clean, 0, sizeof(cmd->sync.xfer_clean));
@@ -33664,41 +33666,9 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
-/* hk_note_pre_raster_images() lives in hk_cmd_buffer.h so both command
- * recording and sync unit tests share the exact pre-raster image sync logic. */
-
-static inline void
-hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
-{
-   uint8_t *dst = dst_v;
-   const uint8_t *src = src_v;
-   uint32_t off = 0;
-
-   while (off + 16 <= size) {
-      uint64_t a, b;
-      memcpy(&a, src + off, 8);
-      memcpy(&b, src + off + 8, 8);
-      memcpy(dst + off, &a, 8);
-      memcpy(dst + off + 8, &b, 8);
-      off += 16;
-   }
-   if (off + 8 <= size) {
-      uint64_t a;
-      memcpy(&a, src + off, 8);
-      memcpy(dst + off, &a, 8);
-      off += 8;
-   }
-   if (off + 4 <= size) {
-      uint32_t a;
-      memcpy(&a, src + off, 4);
-      memcpy(dst + off, &a, 4);
-      off += 4;
-   }
-   while (off < size) {
-      dst[off] = src[off];
-      off++;
-   }
-}
+/* hk_note_pre_raster_images() and hk_copy_small_inline() live in
+ * hk_cmd_buffer.h so command recording, Ioto emission, and sync unit tests
+ * share them. */
 
 /* Whether the bound vertex shaders and their linked program can take the cached
  * direct-draw emitter at all. Depends only on the bound shaders and the linked

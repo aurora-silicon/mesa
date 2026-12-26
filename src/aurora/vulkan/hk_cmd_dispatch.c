@@ -10977,35 +10977,113 @@ hk_agx3_push_relocs_have_short(const struct hk_agx3_push_ioto_reloc *rels,
    return false;
 }
 
-/* Predict the GPU VA that hk_cmd_buffer_upload_compute_root() will allocate
- * when the current uploader BO has space, so short-LDIMM relocation checks
- * can reject before advancing uploader state. Returns false on BO rollover or
- * same-generation reuse, where callers must conservatively reject short relocs. */
+/* Validate short-LDIMM relocations against both the next allocator VA and any
+ * cached compute root VA that hk_cmd_buffer_upload_compute_root() may reuse,
+ * before advancing uploader state. Returns false on BO rollover or any short
+ * relocation constraint failure. */
 static inline bool
-hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
-                                const struct hk_shader *s,
-                                uint64_t *cand_va_out)
+hk_agx3_check_predicted_compute_root_relocs(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_agx3_push_ioto_reloc *rels, uint8_t count,
+   uint64_t base_delta)
 {
+   if (!hk_agx3_push_relocs_have_short(rels, count))
+      return true;
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    const size_t root_size = hk_shader_root_size(s);
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
-       desc->uploaded_root_size >= root_size &&
-       desc->generation == desc->uploaded_root_generation &&
-       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end)
-      return false;
-
    const struct hk_uploader *up =
       agx_chip_agx3_path(dev->dev.chip)
          ? &cmd->uploader.root
          : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);
-   if (up->map != NULL && off <= up->capacity &&
-       root_size <= up->capacity - off) {
-      *cand_va_out = up->base + off;
-      return true;
+   if (unlikely(up->map == NULL || off > up->capacity ||
+                root_size > up->capacity - off))
+      return false;
+
+   if (unlikely(!hk_agx3_check_push_relocs(rels, count,
+                                           up->base + off + base_delta)))
+      return false;
+
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+       hk_descriptor_root_inval_gen(desc) == desc->uploaded_root_inval_gen &&
+       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
+      if (desc->uploaded_root_size >= root_size &&
+          unlikely(!hk_agx3_check_push_relocs(
+                      rels, count, desc->uploaded_root.gpu + base_delta)))
+         return false;
+      for (unsigned h = 0; h < desc->root_history_count; ++h) {
+         const struct hk_root_upload_history_entry *e =
+            &desc->root_history[desc->root_history_order[h]];
+         if (e->size >= root_size &&
+             unlikely(!hk_agx3_check_push_relocs(rels, count,
+                                                 e->ptr.gpu + base_delta)))
+            return false;
+      }
    }
-   return false;
+   return true;
+}
+
+static inline bool
+hk_agx3_check_predicted_compute_root_short_plan(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_ioto_patch_plan *plan,
+   const struct agx3_ioto_uniform_range *ranges, uint64_t root_range_mask,
+   uint64_t prev_root_ptr)
+{
+   if (!plan->short_count)
+      return true;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   const size_t root_size = hk_shader_root_size(s);
+   const struct hk_uploader *up =
+      agx_chip_agx3_path(dev->dev.chip)
+         ? &cmd->uploader.root
+         : &cmd->uploader.main;
+   const uint32_t off = align(up->offset, 8u);
+   const bool have_cand =
+      up->map != NULL && off <= up->capacity && root_size <= up->capacity - off;
+   const uint64_t cand_va = have_cand ? up->base + off : 0;
+
+   uint64_t reuse_vas[1 + HK_ROOT_UPLOAD_HISTORY_SLOTS];
+   unsigned reuse_count = 0;
+   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+       hk_descriptor_root_inval_gen(desc) == desc->uploaded_root_inval_gen &&
+       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
+      if (desc->uploaded_root_size >= root_size)
+         reuse_vas[reuse_count++] = desc->uploaded_root.gpu;
+      for (unsigned h = 0; h < desc->root_history_count; ++h) {
+         const struct hk_root_upload_history_entry *e =
+            &desc->root_history[desc->root_history_order[h]];
+         if (e->size >= root_size)
+            reuse_vas[reuse_count++] = e->ptr.gpu;
+      }
+   }
+
+   for (unsigned k = 0; k < plan->short_count; ++k) {
+      const struct hk_ioto_patch_reloc *rel =
+         &plan->relocs[plan->short_relocs[k]];
+      if (root_range_mask & BITFIELD64_BIT(rel->range)) {
+         if (!have_cand)
+            return false;
+         const uint64_t base_off =
+            ranges[rel->range].address - prev_root_ptr + rel->delta;
+         if (!hk_ioto_patch_reloc_fits(rel->short_mask, cand_va + base_off))
+            return false;
+         for (unsigned r = 0; r < reuse_count; ++r) {
+            if (!hk_ioto_patch_reloc_fits(rel->short_mask,
+                                          reuse_vas[r] + base_off))
+               return false;
+         }
+      } else {
+         const uint64_t base = ranges[rel->range].address + rel->delta;
+         if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
+            return false;
+      }
+   }
+   return true;
 }
 
 static inline void
@@ -11089,19 +11167,13 @@ hk_agx3_fast_direct_dispatch_repatch_root(
                    !hk_agx3_check_set_relocs(fast->set_relocs,
                                              fast->set_reloc_count, desc)))
          return false;
-      /* Validate root short relocations against the predicted upload VA before
+      /* Validate root short relocations against predicted/reusable VAs before
        * uploading a new compute root so a decline never advances the root
        * uploader or uploaded_root_generation state. */
-      uint64_t cand_root_va = 0;
-      if (hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
-         if (unlikely(!hk_agx3_check_push_relocs(fast->ioto_relocs,
-                                                 fast->ioto_reloc_count,
-                                                 cand_root_va)))
-            return false;
-      } else if (unlikely(hk_agx3_push_relocs_have_short(
-                             fast->ioto_relocs, fast->ioto_reloc_count))) {
+      if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
+                      cmd, fast->s, fast->ioto_relocs, fast->ioto_reloc_count,
+                      0)))
          return false;
-      }
 
       const uint64_t root_ptr =
          hk_cmd_buffer_upload_compute_root(cmd, fast->s);
@@ -11192,25 +11264,10 @@ hk_agx3_fast_direct_dispatch_repatch_root(
                       l, cache->root_range_mask, 0,
                       non_push_changed ? cache->set_range_mask : 0)))
          return false;
-      uint64_t cand_root_va = 0;
-      const bool have_cand_root =
-         hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va);
-      const uint64_t cand_delta =
-         have_cand_root ? cand_root_va - cache->root_ptr : 0;
-      for (unsigned k = 0; k < l->plan.short_count; ++k) {
-         const struct hk_ioto_patch_reloc *rel =
-            &l->plan.relocs[l->plan.short_relocs[k]];
-         uint64_t addr = ranges[rel->range].address;
-         if (cache->root_range_mask & BITFIELD64_BIT(rel->range)) {
-            if (!have_cand_root)
-               return false;
-            addr += cand_delta;
-         }
-         const uint64_t base = addr + rel->delta;
-         if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
-             ((rel->short_mask & 2) && (base >> 32) >= 128))
-            return false;
-      }
+      if (unlikely(!hk_agx3_check_predicted_compute_root_short_plan(
+                      cmd, fast->s, &l->plan, ranges, cache->root_range_mask,
+                      cache->root_ptr)))
+         return false;
 
       const uint64_t root_ptr =
          hk_cmd_buffer_upload_compute_root(cmd, fast->s);
@@ -11313,25 +11370,16 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       /* Validate all relocation constraints BEFORE committing any root or pool
        * upload so a decline leaves uploader state completely untouched. */
       if (need_full_root) {
-         uint64_t cand_root_va = 0;
-         if (hk_agx3_predict_compute_root_va(cmd, fast->s, &cand_root_va)) {
-            if (unlikely(!hk_agx3_check_push_relocs(fast->root0_relocs,
-                                                    fast->root0_reloc_count,
-                                                    cand_root_va)))
-               return false;
-            if (unlikely(push_from_full_root &&
-                         !hk_agx3_check_push_relocs(
-                            fast->ioto_relocs, fast->ioto_reloc_count,
-                            cand_root_va + hk_root_descriptor_offset(push) +
-                               fast->push_min_B)))
-               return false;
-         } else if (unlikely(hk_agx3_push_relocs_have_short(
-                                fast->root0_relocs, fast->root0_reloc_count) ||
-                             (push_from_full_root &&
-                              hk_agx3_push_relocs_have_short(
-                                 fast->ioto_relocs, fast->ioto_reloc_count)))) {
+         if (unlikely(!hk_agx3_check_predicted_compute_root_relocs(
+                         cmd, fast->s, fast->root0_relocs,
+                         fast->root0_reloc_count, 0)))
             return false;
-         }
+         if (unlikely(push_from_full_root &&
+                      !hk_agx3_check_predicted_compute_root_relocs(
+                         cmd, fast->s, fast->ioto_relocs,
+                         fast->ioto_reloc_count,
+                         hk_root_descriptor_offset(push) + fast->push_min_B)))
+            return false;
       }
       if (total_bytes > 0) {
          if (likely(up_fast)) {

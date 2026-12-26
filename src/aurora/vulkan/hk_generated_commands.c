@@ -658,8 +658,7 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
 
       /* No later draw may take a table the GPU changed for the one uploaded, or
        * a program linked for unknown vertex buffers and push constants. */
-      gfx->descriptors.uploaded_root = (struct agx_ptr){0};
-      gfx->descriptors.uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(&gfx->descriptors);
       hk_gfx_invalidate_fs_root(gfx);
       hk_cmd_buffer_dirty_all(cmd);
       return;
@@ -668,8 +667,7 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
    /* On the CPU-expanded path, no later draw may take a GPU-patched root table
     * for the CPU state. GPU-built AGX3+ DGC leaves the base root immutable. */
    if (!keep_uploaded_root) {
-      gfx->descriptors.uploaded_root = (struct agx_ptr){0};
-      gfx->descriptors.uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(&gfx->descriptors);
       hk_root_mark_dirty(&gfx->descriptors);
    }
    hk_agx3_direct_draw_fast_drop(gfx);
@@ -833,8 +831,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
             hk_cs_note_bda_access(cmd, cmd->current_cs.pre_gfx, false);
       }
    } else {
-      descriptors->uploaded_root = (struct agx_ptr){0};
-      descriptors->uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(descriptors);
       hk_root_mark_dirty(descriptors);
    }
 }
