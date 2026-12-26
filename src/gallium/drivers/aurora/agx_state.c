@@ -611,6 +611,9 @@ static void
 agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (unlikely(ctx->force_clear_ds_rast) && cso && ctx->clear_ds_rast)
+      cso = ctx->clear_ds_rast;
+
    struct agx_rasterizer *so = cso;
 
    bool base_cso_changed = (cso == NULL) || (ctx->rast == NULL);
@@ -2770,13 +2773,8 @@ agx_surface_renderable(struct agx_context *ctx,
    struct pipe_image_view view = image_view_for_surface(surf);
    view.format = util_format_linear(view.format);
 
-   struct agx_resource *rsrc = agx_resource(surf->texture);
-   const bool no_compress =
-      agx_resource_decompresses_in_place(rsrc) &&
-      !ail_is_view_compatible(&rsrc->layout, view.format);
-
    return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
-                               no_compress);
+                               false);
 }
 
 /* Likewise constant buffers, textures, and samplers are handled in a common

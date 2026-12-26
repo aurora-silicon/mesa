@@ -482,6 +482,29 @@ test_render_cond_and_fb_restore(struct pipe_screen *screen,
    CHECK(ctx->framebuffer.nr_cbufs == 1 &&
          ctx->framebuffer.cbufs[0].texture == app_rt);
 
+   /* Sub-box depth-stencil clear uses clip_halfz = 1 rasterizer internally and
+    * restores the caller's rasterizer state afterwards. */
+   struct pipe_rasterizer_state app_rs_tmpl = {
+      .cull_face = PIPE_FACE_BACK,
+      .clip_halfz = 0,
+   };
+   void *app_rs = pctx->create_rasterizer_state(pctx, &app_rs_tmpl);
+   CHECK(app_rs);
+   CHECK(ctx->clear_ds_rast != NULL);
+   CHECK(((struct agx_rasterizer *)ctx->clear_ds_rast)->base.clip_halfz == 1);
+   pctx->bind_rasterizer_state(pctx, app_rs);
+
+   reset_counters();
+   pctx->clear_depth_stencil(pctx, &zs_surf, PIPE_CLEAR_DEPTHSTENCIL,
+                             (double)0x1c1d1eu / (double)0xffffffu, 0x1f, 8, 8,
+                             16, 16, false);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(num_renders == 1);
+   CHECK(!ctx->force_clear_ds_rast);
+   CHECK(ctx->rast == app_rs);
+   pctx->bind_rasterizer_state(pctx, NULL);
+   pctx->delete_rasterizer_state(pctx, app_rs);
+
    pctx->render_condition(pctx, NULL, false, 0);
    pctx->destroy_query(pctx, q);
    struct pipe_framebuffer_state empty_fb = {0};

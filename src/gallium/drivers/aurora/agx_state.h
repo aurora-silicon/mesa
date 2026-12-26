@@ -1421,6 +1421,8 @@ struct agx_context {
    } tess_split;
 
    struct blitter_context *blitter;
+   void *clear_ds_rast;
+   bool force_clear_ds_rast;
    struct asahi_blitter compute_blitter;
 
    /* Map of GEM handle to (batch index + 1) that (conservatively) writes that
