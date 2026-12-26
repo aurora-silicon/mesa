@@ -2554,9 +2554,18 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
             }
             count = merged;
          } else {
-            for (unsigned m = 1; m < count; ++m)
+            for (unsigned m = 1; m < count; ++m) {
                agx_primary_write_merge(&chunk_writes,
                                        &writes[submitted_cmds + m]);
+               if (chunk_writes.incomplete ||
+                   (!chunk_writes.conservative_primaries &&
+                    hk_primary_write_pages(&chunk_writes) >
+                       HK_V6_MAX_PRIMARY_WRITE_PAGES)) {
+                  chunk_writes.conservative_primaries = true;
+                  chunk_writes.incomplete = false;
+                  chunk_writes.count = 0;
+               }
+            }
          }
          chunk_writes_ptr = &chunk_writes;
       }

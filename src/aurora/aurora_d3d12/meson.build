@@ -33,17 +33,18 @@ aurora_d3d12_link_args = [
   '-luser32',
 ]
 
-if aurora_d3d12_dxil_inc != '' and aurora_d3d12_dxil_libdir != ''
-  aurora_d3d12_c_args += [
-    '-DAURORA_D3D12_HAVE_DXIL_SPIRV=1',
-    '-I' + aurora_d3d12_dxil_inc,
-  ]
-  aurora_d3d12_link_args += [
-    aurora_d3d12_dxil_libdir / 'libdxil-spirv.a',
-    aurora_d3d12_dxil_libdir / 'libdxbc_spv_module.a',
-    aurora_d3d12_dxil_libdir / 'subprojects' / 'dxbc-spirv' / 'libdxbc_spv.a',
-  ]
+if aurora_d3d12_dxil_inc == '' or aurora_d3d12_dxil_libdir == ''
+  error('aurora-d3d12 requires -Daurora-d3d12-dxil-spirv-inc and -Daurora-d3d12-dxil-spirv-libdir')
 endif
+aurora_d3d12_c_args += [
+  '-DAURORA_D3D12_HAVE_DXIL_SPIRV=1',
+  '-I' + aurora_d3d12_dxil_inc,
+]
+aurora_d3d12_link_args += [
+  aurora_d3d12_dxil_libdir / 'libdxil-spirv.a',
+  aurora_d3d12_dxil_libdir / 'libdxbc_spv_module.a',
+  aurora_d3d12_dxil_libdir / 'subprojects' / 'dxbc-spirv' / 'libdxbc_spv.a',
+]
 
 aurora_d3d12_files = files(
   'aurora_d3d12.h',

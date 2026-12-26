@@ -1117,6 +1117,9 @@ wsi_win32_d3d11_is_linear_shared(void)
       }
       if (!native_aurora_d3d11 &&
           GetModuleHandleA("AuroraD3D11Triton.dll") == NULL &&
+          GetModuleHandleA("AuroraD3D11Triton_arm64.dll") == NULL &&
+          GetModuleHandleA("AuroraD3D11Triton_ec.dll") == NULL &&
+          GetModuleHandleA("AuroraD3D11Triton_x86.dll") == NULL &&
           (GetModuleHandleA("AuroraD3D11.dll") != NULL ||
            GetModuleHandleA("AuroraD3D11_arm64.dll") != NULL ||
            GetModuleHandleA("AuroraD3D11_ec.dll") != NULL ||

@@ -4089,7 +4089,7 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
       if (spin >= 16384u)
          break;
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
       __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
       __asm__ volatile("pause" ::: "memory");
@@ -4200,7 +4200,7 @@ hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
       if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)
          break;
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
       __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
       __asm__ volatile("pause" ::: "memory");

@@ -1026,9 +1026,9 @@ hk_get_device_features(
       .legacyVertexAttributes = true,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      .memoryMapPlaced = supported_extensions->EXT_map_memory_placed,
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve = supported_extensions->EXT_map_memory_placed,
 
       /* VK_EXT_memory_priority */
       .memoryPriority = agx_has_residency_control(dev),
@@ -1313,6 +1313,10 @@ hk_get_device_features(
    features->sparseResidency4Samples = false;
    features->sparseResidency8Samples = false;
    features->sparseResidency16Samples = false;
+   features->sparseImageFloat32Atomics = false;
+   features->sparseImageFloat32AtomicAdd = false;
+   features->sparseImageFloat32AtomicMinMax = false;
+   features->sparseImageInt64Atomics = false;
 #endif
 
    /* A multiview promise for a stage this device does not expose is
@@ -2674,13 +2678,15 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
+   if (!pdev->g18) {
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   }
 #else
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 

@@ -540,6 +540,19 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       return false;
    }
    dev->vk_pdev = pds[0];
+   if (dev->adapter && dev->adapter->has_identity &&
+       dev->adapter->identity.chip_id != 0u && pd_count > 1u) {
+      for (uint32_t i = 0; i < pd_count; i++) {
+         struct hk_physical_device *cand = hk_physical_device_from_handle(pds[i]);
+         VkPhysicalDeviceProperties cand_props;
+         memset(&cand_props, 0, sizeof(cand_props));
+         cand->vk.dispatch_table.GetPhysicalDeviceProperties(pds[i], &cand_props);
+         if (cand_props.deviceID == dev->adapter->identity.chip_id) {
+            dev->vk_pdev = pds[i];
+            break;
+         }
+      }
+   }
 
    struct hk_physical_device *hk_pdev = hk_physical_device_from_handle(dev->vk_pdev);
 
@@ -1753,7 +1766,7 @@ static bool
 aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter,
                             uint32_t gpu_gen)
 {
-   if (gpu_gen < 15u)
+   if (gpu_gen < 15u || gpu_gen >= 18u)
       return false;
 
    bool ok = true;
@@ -1829,7 +1842,6 @@ aurora_d3d12_GetCaps(
    uint32_t gpu_gen = (adapter && adapter->has_identity)
                          ? adapter->identity.gpu_generation : 15u;
    bool is_agx3 = (gpu_gen >= 15u);
-   bool is_native_agx3 = (gpu_gen == 15u || gpu_gen == 16u);
 
    if (!pArgs || !pArgs->pData)
       return E_INVALIDARG;
@@ -1959,7 +1971,7 @@ aurora_d3d12_GetCaps(
          D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
          D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
       o.ViewInstancingTier = D3D12DDI_VIEW_INSTANCING_TIER_1;
-      o.BarycentricsSupported = is_native_agx3 ? TRUE : FALSE;
+      o.BarycentricsSupported = TRUE;
       o.ReservedBufferPlacementSupported = FALSE;
       o.Deterministic64KBUndefinedSwizzle = FALSE;
       o.SRVOnlyTiledResourceTier3 = FALSE;

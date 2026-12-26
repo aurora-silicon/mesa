@@ -43,6 +43,7 @@
 #include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_perfstats.h"
+#include "agx_va_runtime_hole.h"
 #include "layout.h"
 
 /* GPU virtual-address reservations are owned by dxgkrnl's process/adapter
@@ -290,19 +291,47 @@ static_assert(
 static_assert(AGX_D3DKMT_PARAMS_GLOBAL_SIZE <=
                  sizeof(struct drm_asahi_params_global),
               "GET_PARAMS escape payload fits in drm_asahi_params_global");
-static_assert(AGX_D3DKMT_SUPPORTED_FEATURES == DRM_ASAHI_FEATURE_SOFT_FAULTS,
-              "features the D3DKMT winsys carries");
+static_assert((AGX_D3DKMT_SUPPORTED_FEATURES & DRM_ASAHI_FEATURE_SOFT_FAULTS) ==
+                 DRM_ASAHI_FEATURE_SOFT_FAULTS,
+              "base D3DKMT features include SOFT_FAULTS");
 static_assert(AGX_D3DKMT_G17_FEATURE_VM_STATUS == DRM_ASAHI_FEATURE_VM_STATUS,
               "G17 VM_STATUS feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_PER_COMMAND_INPUT_SYNCS ==
+                 DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS,
+              "G17 PER_COMMAND_INPUT_SYNCS feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS ==
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS,
               "G17 FRAGMENT_BARRIERS feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES ==
                  DRM_ASAHI_FEATURE_RENDER_RESOURCES,
               "G17 RENDER_RESOURCES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 ==
+                 DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2,
+              "G17 RENDER_RESOURCES_V2 feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX ==
                  DRM_ASAHI_FEATURE_COMPUTE_MATRIX,
               "G17 COMPUTE_MATRIX feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE ==
+                 DRM_ASAHI_FEATURE_TASK_MESH_STORAGE,
+              "G17 TASK_MESH_STORAGE feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_RENDER_SHADER_WRITES ==
+                 DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES,
+              "G17 RENDER_SHADER_WRITES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_M5_DEPTH_MSAA_COMPRESSION ==
+                 DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION,
+              "G17 M5_DEPTH_MSAA_COMPRESSION feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_STAGE_BARRIERS ==
+                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS,
+              "G17 COMPUTE_STAGE_BARRIERS feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES ==
+                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES,
+              "G17 RENDER_STAGE_PREFIXES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_M5_STENCIL_MSAA_COMPRESSION ==
+                 DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION,
+              "G17 M5_STENCIL_MSAA_COMPRESSION feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS ==
+                 DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS,
+              "G17 WHOLE_ATTACHMENT_RENDERS feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES ==
                  DRM_ASAHI_FEATURE_COMPUTE_RESOURCES,
               "G17 COMPUTE_RESOURCES feature bit");
@@ -318,6 +347,30 @@ static_assert(AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS ==
 static_assert(AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K ==
                  DRM_ASAHI_FEATURE_TILE_BUFFER_48K,
               "G17 TILE_BUFFER_48K feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH ==
+                 DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH,
+              "G17 SCHEDULED_VERTEX_SCRATCH feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS ==
+                 DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
+              "G17 G18_SAMPLE_LOCATIONS feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B ==
+                 DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B,
+              "G17 G18_LAYERED_MSAA_48B feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE ==
+                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE,
+              "G17 G18_PARTIAL_DEPTH_STORE feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES ==
+                 DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES,
+              "G17 RAY_QUERY_RESOURCES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_ZLS_DEPTH_ONLY ==
+                 DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY,
+              "G17 ZLS_DEPTH_ONLY feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_SPLIT_EMPTY_TILES ==
+                 DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES,
+              "G17 SPLIT_EMPTY_TILES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE ==
+                 DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE,
+              "G17 G18_GRAPHICS_SCRATCH_WIDE feature bit");
 static_assert(AGX_D3DKMT_PARAM_GROUP_VM_STATUS ==
                  DRM_ASAHI_PARAM_GROUP_VM_STATUS,
               "GET_PARAMS group VM_STATUS");
@@ -4025,7 +4078,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                dropped_wc = ws->cached_ambient_dropped_wc;
                if ((dropped_wb > 0u || dropped_wc > 0u) &&
                    explicit_sync_fallback != NULL &&
-                   dev->params.gpu_generation >= 14u) {
+                   dev->params.gpu_generation >= 13u) {
                   /* Ambient non-primary BOs already exceed the 256-slot cap so
                    * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS will be armed below,
                    * causing unified KMD to sweep all non-primary CPU-visible
@@ -6990,12 +7043,17 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
        agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G) {
       struct agx_d3dkmt_vm_plan plan;
       const bool native_agx3 = agx_chip_native_agx3(dev->chip);
+      const bool is_g15g = (dev->chip == AGX_CHIP_G15G);
+      const uint64_t usc_size = is_g15g
+         ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
+         : AGX_M5_SHADER_SIZE;
       const int plan_rc = native_agx3
-         ? agx_d3dkmt_plan_native_agx3_vm(&ws->policy.layout,
-                                          dev->params.vm_start,
-                                          dev->params.vm_end, dev->shader_base,
-                                          vm->kernel_start, vm->kernel_end,
-                                          &plan)
+         ? agx_d3dkmt_plan_native_agx3_vm_ex(&ws->policy.layout,
+                                             dev->params.vm_start,
+                                             dev->params.vm_end,
+                                             dev->shader_base, usc_size,
+                                             is_g15g, vm->kernel_start,
+                                             vm->kernel_end, &plan)
          : agx_d3dkmt_plan_m5_vm(&ws->policy.layout, dev->params.vm_start,
                                  dev->params.vm_end,
                                  dev->params.vm_kernel_min_size,
@@ -7076,7 +7134,9 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
     * window is knowable.
     */
    ws->policy.usc_base = dev->shader_base;
-   ws->policy.usc_size = AGX_D3DKMT_USC_SIZE;
+   ws->policy.usc_size = (dev->chip == AGX_CHIP_G15G)
+      ? (AGX_T8122_RUNTIME_WINDOW_HIGH - dev->shader_base)
+      : AGX_D3DKMT_USC_SIZE;
 
    /* UpdateGpuVirtualAddress is defined against a real rendering context and
     * its monitored fence. Establish that interlock after the VA reservations
@@ -7842,12 +7902,15 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
     * d3dkmt_simple_ioctl answers its GET_PARAMS group via VM_STATUS escape. */
    params->features = agx_d3dkmt_published_features(
       params->features, is_agx3_42bit);
-   /* Unified 42-bit AGX3+ WDDM adapters support up to AGXW_MAX_CONTEXTS (256)
-    * virtual contexts per VM via D3DKMTCreateContextVirtual; advertise
-    * independent queues so Honeykrisp exposes Graphics, Compute, and Transfer
-    * queue families to vkd3d-proton and native Vulkan apps. */
-   if (is_agx3_42bit) {
+   /* Unified WDDM adapters (42-bit AGX3+ and unified-v6 39-bit G13/G14)
+    * support up to AGXW_MAX_CONTEXTS (256) virtual contexts per VM via
+    * D3DKMTCreateContextVirtual; advertise independent queues so Honeykrisp
+    * exposes Graphics, Compute, and Transfer queue families to vkd3d-proton
+    * and native Vulkan apps. */
+   if (is_agx3_42bit || agx_d3dkmt_identity_is_unified_v6(&identity)) {
       params->features |= DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES;
+   }
+   if (is_agx3_42bit) {
       if (!params->max_mesh_workgroups) {
          const uint32_t cores =
             params->num_clusters_total * params->num_cores_per_cluster;
