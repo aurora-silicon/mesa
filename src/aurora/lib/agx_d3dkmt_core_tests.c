@@ -1722,7 +1722,7 @@ test_vm_status_refused_then_signalled(void)
                       AGX_D3DKMT_G17_SUPPORTED_FEATURES));
    }
    CHECK_EQ(agx_d3dkmt_published_features(UINT64_MAX, true),
-            soft_faults | AGX_D3DKMT_G17_SUPPORTED_FEATURES);
+            AGX_D3DKMT_SUPPORTED_FEATURES | AGX_D3DKMT_G17_SUPPORTED_FEATURES);
    CHECK_EQ(agx_d3dkmt_published_features(soft_faults | mirror, true),
             soft_faults);
 

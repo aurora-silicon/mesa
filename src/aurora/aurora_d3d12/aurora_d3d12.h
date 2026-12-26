@@ -82,7 +82,7 @@ struct aurora_agxw_context_private {
 #define AURORA_AGXW_PRIORITY_MEDIUM            1u
 #define AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK  0x00000001u
 #define AURORA_AGXW_VM_USER_START              UINT64_C(0x0000000100000000)
-#define AURORA_AGXW_42BIT_USC_EXEC_BASE        UINT64_C(0x0000004c00000000)
+#define AURORA_AGXW_42BIT_USC_EXEC_BASE        UINT64_C(0x0000010000000000)
 
 struct aurora_d3d12_alloc_private {
    uint32_t version;

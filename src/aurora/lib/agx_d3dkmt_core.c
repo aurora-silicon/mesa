@@ -1076,21 +1076,38 @@ agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
 }
 
 int
-agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
-                               uint64_t vm_start, uint64_t vm_end,
-                               uint64_t shader_base, uint64_t kernel_start,
-                               uint64_t kernel_end,
-                               struct agx_d3dkmt_vm_plan *plan)
+agx_d3dkmt_plan_native_agx3_vm_ex(const struct agxw_va_layout *layout,
+                                  uint64_t vm_start, uint64_t vm_end,
+                                  uint64_t shader_base, uint64_t shader_size,
+                                  bool reserve_t8122_holes,
+                                  uint64_t kernel_start, uint64_t kernel_end,
+                                  struct agx_d3dkmt_vm_plan *plan)
 {
    if (layout == NULL || plan == NULL || vm_start >= vm_end ||
-       shader_base < vm_start || (shader_base & (AGX_M5_SHADER_SIZE - 1)) ||
-       shader_base > UINT64_MAX - AGX_M5_SHADER_SIZE ||
-       shader_base + AGX_M5_SHADER_SIZE > vm_end ||
+       shader_size == 0 || (shader_size & (shader_size - 1)) != 0 ||
+       shader_base < vm_start || (shader_base & (shader_size - 1)) != 0 ||
+       shader_base > UINT64_MAX - shader_size ||
+       shader_base + shader_size > vm_end ||
        kernel_start >= kernel_end)
       return AGX_D3DKMT_ERR_INVAL;
    memset(plan, 0, sizeof(*plan));
 
-   /* Native AGX3 (G15/G16) windows, avoiding KMD's two 32-MiB-aligned
+   if (reserve_t8122_holes) {
+      /* T8122 (M3 base, G15G) kernel runtime reserves [0x10_0000_0000,
+       * 0x10_0800_0000), [0x70_0000_0000, 0x80_0000_0000), and the top half of
+       * the 2^40 USC window [0x100_8000_0000, 0x101_0000_0000). */
+      const struct agx_d3dkmt_vm_window windows[4] = {
+         {AGX_ZERO_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS + AGX_D3DKMT_PAGE_SIZE,
+          false},
+         {UINT64_C(0x1080000000), UINT64_C(0x1100000000), true},
+         {UINT64_C(0x4000000000), UINT64_C(0x7000000000), true},
+         {shader_base, shader_base + shader_size, true},
+      };
+      return plan_validate_windows(layout, kernel_start, kernel_end, windows, 4u,
+                                   plan);
+   }
+
+   /* Native AGX3 (G15S/G15C/G16/G17P) windows, avoiding KMD's two 32-MiB-aligned
     * driver ranges [0x10_0200_0000, 0x10_8000_0000) (compact slots/PB list)
     * and [0x70_0000_0000, 0x71_0000_0000) (CLIENT_APERTURE). */
    const struct agx_d3dkmt_vm_window windows[6] = {
@@ -1100,11 +1117,23 @@ agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
       {UINT64_C(0x1080000000), UINT64_C(0x1100000000), true},
       {UINT64_C(0x4000000000), UINT64_C(0x7000000000), true},
       {UINT64_C(0x7100000000), UINT64_C(0x8000000000), true},
-      {shader_base, shader_base + AGX_M5_SHADER_SIZE, true},
+      {shader_base, shader_base + shader_size, true},
    };
 
    return plan_validate_windows(layout, kernel_start, kernel_end, windows, 6u,
                                 plan);
+}
+
+int
+agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
+                               uint64_t vm_start, uint64_t vm_end,
+                               uint64_t shader_base, uint64_t kernel_start,
+                               uint64_t kernel_end,
+                               struct agx_d3dkmt_vm_plan *plan)
+{
+   return agx_d3dkmt_plan_native_agx3_vm_ex(
+      layout, vm_start, vm_end, shader_base, AGX_M5_SHADER_SIZE, false,
+      kernel_start, kernel_end, plan);
 }
 
 /* -------------------------------------------------------------------------

@@ -356,19 +356,47 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
          } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
             part_main_size = main_size / 8;
             part_main_start = main_start + part_slot * part_main_size;
-            part_usc_size = usc_size / 8;
-            part_usc_start = usc_start + part_slot * part_usc_size;
+            if (usc_start == UINT64_C(0x10000000000)) {
+               /* T8122 (G15G) 2 GiB USC window at 2^40: keep Gen1 RT rq_hole
+                * [0x100_1000_0000, 0x100_2c00_0000) and vdir_hole
+                * [0x100_4000_0000, 0x100_4400_0000) disjoint across all UMDs:
+                *   D3D11 (slot 0):  [0, 256 MiB)
+                *   D3D12 (slot 1):  [704 MiB, 1280 MiB) minus [1024 MiB, 1088 MiB) (512 MiB)
+                *   Vulkan (rt==NULL): [1280 MiB, 2048 MiB) (768 MiB) */
+               if (part_slot == 0u) {
+                  part_usc_start = usc_start;
+                  part_usc_size = UINT64_C(0x10000000);
+               } else {
+                  part_usc_start = usc_start + UINT64_C(0x2c000000);
+                  part_usc_size = UINT64_C(0x24000000);
+                  a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+                  a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+                  a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+                  a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
+               }
+            } else {
+               part_usc_size = usc_size / 8;
+               part_usc_start = usc_start + part_slot * part_usc_size;
+            }
          }
       } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
          /* Standalone vulkan_asahi.dll (rt == NULL, slot 0) owns the upper 3/4
           * of main_heap and the upper half (on 4 GiB native AGX3 USC windows,
-          * disjoint from D3D12's expanded [704 MiB, 2048 MiB) slice) or upper
-          * 3/4 of usc_heap. */
+          * disjoint from D3D12's expanded [704 MiB, 2048 MiB) slice), the
+          * upper [1280 MiB, 2048 MiB) on G15G's 2 GiB USC window, or upper
+          * 3/4 of usc_heap on other layouts. */
          part_main_start = main_start + main_size / 4;
          part_main_size = main_size - main_size / 4;
          if (usc_start == UINT64_C(0x10000000000) && usc_size >= (UINT64_C(4) << 30)) {
             part_usc_start = usc_start + usc_size / 2;
             part_usc_size = usc_size - usc_size / 2;
+            a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+            a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+            a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+            a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
+         } else if (usc_start == UINT64_C(0x10000000000)) {
+            part_usc_start = usc_start + UINT64_C(0x50000000);
+            part_usc_size = usc_size - UINT64_C(0x50000000);
             a->rq_hole_start = usc_start + UINT64_C(0x10000000);
             a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
             a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
@@ -409,6 +437,7 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       }
       if (layout_ok && (agx_chip_native_agx3(dev->chip) ||
                         agx_chip_g17_m5(dev->chip) ||
+                        dev->chip == AGX_CHIP_G18G ||
                         (rt == NULL && part_slot == 0u))) {
          a->replay_initialized = agx_capture_replay_heap_init(
             &a->main_heap, &a->replay_heap, part_main_size);

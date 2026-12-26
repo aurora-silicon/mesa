@@ -76,7 +76,19 @@ extern "C" {
  * dropped from the params the driver sees. VM_STATUS alone is carried on G17
  * when the KMD advertises it (agx_d3dkmt_published_features, "VM status"
  * below). */
-#define AGX_D3DKMT_SUPPORTED_FEATURES UINT64_C(0x1) /* SOFT_FAULTS */
+#define AGX_D3DKMT_SUPPORTED_FEATURES                                          \
+   (UINT64_C(0x1) /* SOFT_FAULTS */ |                                          \
+    AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
+    AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES |                                    \
+    AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS |                                 \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |                         \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS |                           \
+    AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
+    AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH |                          \
+    AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \
+    AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 
 /* D3DDDI_RESERVEGPUVIRTUALADDRESS is a Windows UMD ABI rather than an AGX
  * page-table ABI: BaseAddress, MinimumAddress, MaximumAddress and Size are
@@ -633,6 +645,15 @@ int agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
                           uint64_t vm_kernel_min_size, uint64_t shader_base,
                           uint64_t kernel_start, uint64_t kernel_end,
                           struct agx_d3dkmt_vm_plan *plan);
+int agx_d3dkmt_plan_native_agx3_vm_ex(const struct agxw_va_layout *layout,
+                                      uint64_t vm_start, uint64_t vm_end,
+                                      uint64_t shader_base,
+                                      uint64_t shader_size,
+                                      bool reserve_t8122_holes,
+                                      uint64_t kernel_start,
+                                      uint64_t kernel_end,
+                                      struct agx_d3dkmt_vm_plan *plan);
+
 int agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
                                    uint64_t vm_start, uint64_t vm_end,
                                    uint64_t shader_base, uint64_t kernel_start,
@@ -729,13 +750,22 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
  * ------------------------------------------------------------------------- */
 #define AGX_D3DKMT_ESC_VM_STATUS            3u
 #define AGX_D3DKMT_G17_FEATURE_VM_STATUS    (UINT64_C(1) << 1)
+#define AGX_D3DKMT_G17_FEATURE_PER_COMMAND_INPUT_SYNCS (UINT64_C(1) << 10)
 #define AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS (UINT64_C(1) << 12)
 #define AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES (UINT64_C(1) << 13)
 #define AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS (UINT64_C(1) << 14)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY (UINT64_C(1) << 15)
 #define AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD (UINT64_C(1) << 16)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES (UINT64_C(1) << 17)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 (UINT64_C(1) << 18)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
+#define AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE (UINT64_C(1) << 21)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_SHADER_WRITES (UINT64_C(1) << 22)
+#define AGX_D3DKMT_G17_FEATURE_M5_DEPTH_MSAA_COMPRESSION (UINT64_C(1) << 23)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_STAGE_BARRIERS (UINT64_C(1) << 24)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES (UINT64_C(1) << 25)
+#define AGX_D3DKMT_G17_FEATURE_M5_STENCIL_MSAA_COMPRESSION (UINT64_C(1) << 26)
+#define AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS (UINT64_C(1) << 27)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS (UINT64_C(1) << 30)
 #define AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH (UINT64_C(1) << 31)
@@ -749,18 +779,35 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
 #define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
 #define AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED (UINT64_C(1) << 48)
+#define AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH (UINT64_C(1) << 51)
 #define AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES (UINT64_C(1) << 52)
 #define AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS (UINT64_C(1) << 53)
+#define AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS (UINT64_C(1) << 54)
+#define AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B (UINT64_C(1) << 55)
+#define AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE (UINT64_C(1) << 56)
+#define AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES (UINT64_C(1) << 57)
+#define AGX_D3DKMT_G17_FEATURE_ZLS_DEPTH_ONLY (UINT64_C(1) << 58)
+#define AGX_D3DKMT_G17_FEATURE_SPLIT_EMPTY_TILES (UINT64_C(1) << 59)
+#define AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE (UINT64_C(1) << 60)
 #define AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_PER_COMMAND_INPUT_SYNCS |                           \
     AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
     AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES |                                    \
     AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS |                                 \
     AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY |                                  \
     AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD |                                  \
     AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
+    AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 |                               \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
+    AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE |                                 \
+    AGX_D3DKMT_G17_FEATURE_RENDER_SHADER_WRITES |                              \
+    AGX_D3DKMT_G17_FEATURE_M5_DEPTH_MSAA_COMPRESSION |                         \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_STAGE_BARRIERS |                            \
+    AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES |                             \
+    AGX_D3DKMT_G17_FEATURE_M5_STENCIL_MSAA_COMPRESSION |                       \
+    AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS |                          \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |                           \
     AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH |                              \
@@ -774,8 +821,16 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
     AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |                           \
     AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH |                          \
     AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |                             \
     AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \
+    AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS |                              \
+    AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B |                              \
+    AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE |                           \
+    AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES |                               \
+    AGX_D3DKMT_G17_FEATURE_ZLS_DEPTH_ONLY |                                    \
+    AGX_D3DKMT_G17_FEATURE_SPLIT_EMPTY_TILES |                                 \
+    AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE |                         \
     AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 /* DRM_ASAHI_PARAM_GROUP_VM_STATUS (agx_device_d3dkmt.c static_asserts it). */
 #define AGX_D3DKMT_PARAM_GROUP_VM_STATUS    1u

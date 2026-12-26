@@ -1924,8 +1924,18 @@ agx_d3dkmt_bridge_install_direct(struct agx_d3dkmt_winsys *ws,
 bool
 agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 {
+   static const char *const kBridgeModules[] = {
+      AURORA_GPU_BRIDGE_MODULE,
+      "AuroraD3D11Triton_arm64.dll",
+      "AuroraD3D11Triton_ec.dll",
+      "AuroraD3D11Triton_x86.dll",
+   };
    HMODULE umd = NULL;
-   if (!GetModuleHandleExA(0, AURORA_GPU_BRIDGE_MODULE, &umd)) {
+   for (unsigned i = 0; i < ARRAY_SIZE(kBridgeModules); ++i) {
+      if (GetModuleHandleExA(0, kBridgeModules[i], &umd))
+         break;
+   }
+   if (umd == NULL) {
       fprintf(stderr, "agx_d3dkmt_bridge: %s not loaded in this process\n",
               AURORA_GPU_BRIDGE_MODULE);
       return false;

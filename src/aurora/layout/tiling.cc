@@ -13,7 +13,7 @@
 #include "util/macros.h"
 #include "layout.h"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
 #include <arm_neon.h>
 #endif
 
@@ -122,7 +122,7 @@ ail_compact_bits(unsigned v)
    return v;
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
 /*
  * The permutation of a 64-byte line that is an 8-element-wide block (8 rows of
  * 8 bytes, 8-bit, or 4 rows of 16 bytes, 16-bit) into Z-order (storing) or back
@@ -190,7 +190,7 @@ ail_line_tables_init(struct ail_line_tables *tab, size_t linear_pitch_B,
    tab->have_tile_offs = false;
 
    if (tab->fast) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
       return;
 #else
       if constexpr (B >= 4)
@@ -233,7 +233,7 @@ template <unsigned B, bool is_store>
 static inline void
 ail_line(uint8_t *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
          bool fast
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
          ,
          UNUSED uint8x16x4_t perm
 #endif
@@ -243,7 +243,7 @@ ail_line(uint8_t *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
       if constexpr (B == 16) {
          /* 2x2 elements = two 32-byte rows in exact linear order. */
          uint8_t *r1 = l + linear_pitch_B;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
          if constexpr (is_store) {
             uint8x16x4_t v = {{
                vld1q_u8(l),
@@ -275,7 +275,7 @@ ail_line(uint8_t *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
       } else if constexpr (B == 8) {
          /* 4x2 elements: row0={0,1,4,5}, row1={2,3,6,7} -> 16-byte halves. */
          uint8_t *r1 = l + linear_pitch_B;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
          if constexpr (is_store) {
             uint8x16x4_t v = {{
                vld1q_u8(l),
@@ -310,7 +310,7 @@ ail_line(uint8_t *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
          return;
       } else if constexpr (B == 4) {
          /* 4x4 elements: 4 rows of 16 bytes, transposed by 64-bit pair zips. */
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
          if constexpr (is_store) {
             uint64x2_t r0 = vreinterpretq_u64_u8(vld1q_u8(l));
             uint64x2_t r1 = vreinterpretq_u64_u8(vld1q_u8(l + linear_pitch_B));
@@ -372,7 +372,7 @@ ail_line(uint8_t *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
          return;
       } else {
          /* B == 1 (8x8) or B == 2 (8x4): NEON 64-byte table lookup on arm64. */
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
          constexpr unsigned rows = 64 / (8 * B);
          uint8x16x4_t q;
 
@@ -438,7 +438,7 @@ ail_lines_tile(uint8_t *tile, uint8_t *linear, size_t linear_pitch_B,
    constexpr unsigned n = 64 / B;
    const size_t *offs = tab->offs;
    bool fast = tab->fast;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
    uint8x16x4_t perm{};
    if constexpr (B <= 2)
       perm = vld1q_u8_x4((ail_line_perms<B, is_store>.p));
@@ -451,7 +451,7 @@ ail_lines_tile(uint8_t *tile, uint8_t *linear, size_t linear_pitch_B,
       for (unsigned k = 0; k < nlines; ++k) {
          ail_line<B, is_store>(tile + (size_t)k * 64, linear + tile_offs[k],
                                linear_pitch_B, offs, fast
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
                                ,
                                perm
 #endif
@@ -467,7 +467,7 @@ ail_lines_tile(uint8_t *tile, uint8_t *linear, size_t linear_pitch_B,
       ail_line<B, is_store>(tile + (size_t)i * B,
                             linear + by * linear_pitch_B + bx * B,
                             linear_pitch_B, offs, fast
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
                             ,
                             perm
 #endif
@@ -493,7 +493,7 @@ ail_lines_interior(uint8_t *tile, uint8_t *linear, size_t linear_pitch_B,
    unsigned step_x = ail_space_bits(line_w);
    unsigned step_y = ail_space_bits(line_h) << 1;
    unsigned x_start = ail_space_bits(dx0), y_offs = ail_space_bits(dy0) << 1;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
    uint8x16x4_t perm{};
    if constexpr (B <= 2)
       perm = vld1q_u8_x4((ail_line_perms<B, is_store>.p));
@@ -506,7 +506,7 @@ ail_lines_interior(uint8_t *tile, uint8_t *linear, size_t linear_pitch_B,
       for (unsigned dx = dx0; dx < dx1; dx += line_w) {
          ail_line<B, is_store>(tile + (size_t)(y_offs + x_offs) * B,
                                l + (dx - dx0) * B, linear_pitch_B, offs, fast
-#if defined(__aarch64__)
+#if defined(__aarch64__) || ((defined(__arm64ec__) || defined(_M_ARM64EC)) && defined(__ARM_NEON))
                                ,
                                perm
 #endif
