@@ -71,7 +71,6 @@
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
 #include "aurora/lib/agx_bridge_vma.h"
-#include "aurora/lib/win/agx_device_g18.h"
 #endif
 
 static uint32_t
@@ -2677,15 +2676,13 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };
-   if (!pdev->g18) {
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   }
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
 #else
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 
@@ -2824,11 +2821,6 @@ hk_physical_device_init_common(struct hk_instance *instance,
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
 
-   /* The G18 render node has no WDDM allocations to share: no Win32
-    * handles. */
-   if (pdev->g18)
-      supported_extensions.KHR_external_memory_win32 = false;
-
    struct vk_features supported_features;
    /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
    if (hk_gen1_mesh_exposed(&pdev->dev))
@@ -2867,12 +2859,6 @@ hk_physical_device_init_common(struct hk_instance *instance,
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, &supported_features,
                             &properties);
-
-   /* G18: the D3D UMD's WDDM allocations are 4 KiB aligned for the CPU; the
-    * render node checks the 16 KiB physical page and imports whole 16 KiB
-    * pages (agx_g18_bo_import_host_ptr()). */
-   if (pdev->g18)
-      properties.minImportedHostPointerAlignment = 4096;
 
    properties.drmHasRender = os->drm_has_render;
    properties.drmRenderMajor = os->drm_render_major;
@@ -3264,68 +3250,6 @@ fail_agx_device:
 fail_winsys:
    agx_d3dkmt_close_device(&pdev->dev);
 fail_pdev_alloc:
-   vk_free(&instance->vk.alloc, pdev);
-   return result;
-}
-
-/*
- * The g18win render node (\\.\G18Win0): one well-known device, a physical
- * device if it opens, speaks the asahi uAPI and is live. Its own open presets
- * the backend's operations (agx_g18_open_device()), as the other Windows
- * backends do.
- */
-VkResult
-hk_create_g18_physical_device(struct vk_instance *_instance,
-                              struct vk_physical_device **pdev_out)
-{
-   struct hk_instance *instance = (struct hk_instance *)_instance;
-   VkResult result;
-
-   struct hk_physical_device *pdev =
-      vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-   if (pdev == NULL)
-      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   pdev->master_fd = -1;
-   pdev->g18 = true;
-
-   if (!agx_g18_open_device(&pdev->dev)) {
-      vk_free(&instance->vk.alloc, pdev);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
-   if (!agx_open_device(NULL, &pdev->dev)) {
-      agx_g18_close_fd(pdev->dev.fd);
-      vk_free(&instance->vk.alloc, pdev);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
-   /* One node per system: a fixed key for the process-wide heap record
-    * that no adapter LUID (a LowPart/HighPart pair) produces. */
-   struct hk_physical_device_os_info os = {
-      .device_key = UINT64_C(0xffffffff47313857),
-   };
-
-   struct util_sync_provider *probe =
-      agx_g18_sync_provider_create(pdev->dev.fd);
-   if (!probe) {
-      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto fail_agx_device;
-   }
-   os.syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(probe);
-   probe->finalize(probe);
-
-   result = hk_physical_device_init_common(instance, pdev, &os);
-   if (result != VK_SUCCESS)
-      goto fail_agx_device;
-
-   *pdev_out = &pdev->vk;
-   return VK_SUCCESS;
-
-fail_agx_device:
-   /* agx_close_device() releases the render node's pseudo-fd. */
-   agx_close_device(&pdev->dev);
    vk_free(&instance->vk.alloc, pdev);
    return result;
 }

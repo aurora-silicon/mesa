@@ -103,40 +103,17 @@ libasahi_lib_files = files(
   'pool.c',
 )
 
-# The Windows backends. Two winsys backends implement agx_device_ops_t on
-# Windows:
+# The Windows winsys backend implements agx_device_ops_t over WDDM D3DKMT
+# (agx_device_d3dkmt.c and friends) for all Apple Silicon generations (M1-M6).
 #
-#  - the G18 render node (win/agx_device_g18.c, \\.\G18Win0): asahi DRM
-#    ioctls framed in DeviceIoControl calls on the g18win driver, user-mode
-#    sync objects. Self-contained, always built on Windows.
-#  - the D3DKMT winsys (agx_device_d3dkmt.c and friends).
-#
-# The D3DKMT backend compiles sources and headers from a separate drivers tree
-# (AppleAgxWddm/core) that the build names through the cross-file property
-# ntagx_wddm_contract_core (or derives from ntagx_kmd_uapi_core for legacy
-# cross files). It is built only when that property resolves, so a cross build
-# without that tree still configures and links the G18 backend.
-# hk_win_c_args (below) tells hk whether D3DKMT is present.
+# It compiles sources and headers from the AppleAgxWddm/core contract tree
+# named through the cross-file property ntagx_wddm_contract_core (or derived
+# from ntagx_kmd_uapi_core for legacy cross files). Windows builds fail closed
+# at configure time if that property is absent.
 asahi_win_d3dkmt = false
 libasahi_lib_inc_win = []
 
-# The G18 render-node transport (DeviceIoControl on the g18win render node,
-# ABI in win/g18_uapi.h) and the in-process stub node with its G18R recorder.
-# The tests below build it on any host.
-asahi_win_kmd_files = files(
-  'win/agx_win_g18r.c',
-  'win/agx_win_g18r.h',
-  'win/agx_win_kmd.c',
-  'win/agx_win_kmd.h',
-  'win/agx_win_kmd_stub.c',
-  'win/g18_uapi.h',
-)
-
 if host_machine.system() == 'windows'
-  libasahi_lib_files += files(
-    'win/agx_device_g18.c',
-    'win/agx_device_g18.h',
-  ) + asahi_win_kmd_files
   wddm_contract_dir = meson.get_external_property('ntagx_wddm_contract_core',
                                                   '')
   if wddm_contract_dir == ''
@@ -145,12 +122,12 @@ if host_machine.system() == 'windows'
       wddm_contract_dir = kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
     endif
   endif
-  asahi_win_d3dkmt = wddm_contract_dir != ''
-  # Without D3DKMT, this gives the entry points hk and agx_device.c name
-  # (enumeration finds nothing; the bridge helpers take the no-bridge path).
-  if not asahi_win_d3dkmt
-    libasahi_lib_files += files('win/agx_win_no_d3dkmt.c')
+  if wddm_contract_dir == ''
+    error('Windows builds of aurora require the cross-file property ' +
+          'ntagx_wddm_contract_core (or ntagx_kmd_uapi_core) pointing to ' +
+          'AppleAgxWddm/core.')
   endif
+  asahi_win_d3dkmt = true
 endif
 
 if asahi_win_d3dkmt
@@ -284,15 +261,6 @@ libasahi_lib = static_library(
 )
 
 if with_tests
-  # G18 transport framing against the stub render node; runs on any host.
-  test('asahi-win-kmd-stub',
-    executable('asahi-win-kmd-stub',
-      ['tests/test-win-kmd-stub.c', asahi_win_kmd_files],
-      include_directories : [inc_include, inc_asahi],
-    ),
-    suite : ['asahi'],
-  )
-
   foreach rt_test : ['rt-bvh', 'scs-layout']
     test('asahi-' + rt_test,
       executable('asahi-' + rt_test,

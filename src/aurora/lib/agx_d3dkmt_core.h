@@ -1049,6 +1049,13 @@ bool agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity,
                                                uint32_t gpu_generation,
                                                uint32_t gpu_variant);
 
+/* Honest D3D12 ProgrammableSamplePositionsTier gating matching Honeykrisp's
+ * hk_dev_has_sample_locations(): pre-G18 adapters (G13..G17) unconditionally
+ * support Tier 1; G18+ requires AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS. */
+bool agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
+                                                 uint32_t gpu_generation,
+                                                 uint64_t kmd_features);
+
 #ifdef __cplusplus
 }
 #endif

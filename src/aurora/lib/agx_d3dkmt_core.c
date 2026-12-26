@@ -1302,3 +1302,15 @@ agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity, bool env_enabled,
       return false;
    return gpu_generation == 15u && d3d12_is_native_g15_variant(gpu_variant);
 }
+
+bool
+agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
+                                            uint32_t gpu_generation,
+                                            uint64_t kmd_features)
+{
+   if (!has_identity || gpu_generation == 0u)
+      return false;
+   if (gpu_generation >= 18u)
+      return (kmd_features & AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS) != 0u;
+   return true;
+}

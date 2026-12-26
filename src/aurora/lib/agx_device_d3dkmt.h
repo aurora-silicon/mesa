@@ -17,14 +17,14 @@
  * D3D<->Vulkan interop work at all. This backend puts Honeykrisp behind the
  * same kernel interface a D3D UMD uses.
  *
- * LAYERING: everything here lives in src/asahi/lib, the layer Honeykrisp and
- * the Gallium `asahi` driver share, and nothing in it is Vulkan-shaped. A
- * D3D-side consumer (a d3d10umd frontend over Gallium asahi) uses the same
- * two entry points below.
+ * LAYERING: everything here lives in src/aurora/lib, the layer Borealis and
+ * the Gallium `aurora` driver share, and nothing in it is Vulkan-shaped. D3D
+ * consumers (AuroraD3D11 over Gallium aurora and AuroraD3D12 over Borealis)
+ * use the same entry points below.
  *
- * OPEN CONTRACT: unlike agx_win_open_device(), which takes a pre-opened NT
- * HANDLE from the caller's CreateFileW, opening is done HERE, keyed by
- * adapter LUID. The reasons are structural, not stylistic:
+ * OPEN CONTRACT: opening is done HERE, keyed by adapter LUID, rather than
+ * taking a pre-opened NT HANDLE from CreateFileW. The reasons are structural,
+ * not stylistic:
  *
  *   - "opening" is now five D3DKMT calls plus a caps parse
  *     (EnumAdapters2 -> QueryAdapterInfo -> OpenAdapterFromLuid ->
@@ -46,36 +46,7 @@
 #include <stdint.h>
 
 #include "agx_d3dkmt.h"
-#ifdef AGX_WIN_D3DKMT
 #include "agx_d3dkmt_core.h"
-#else
-/*
- * A Windows build without the D3DKMT winsys (no ntagx_* cross-file property,
- * src/asahi/lib/meson.build): agx_d3dkmt_core.h needs the miniport contract
- * from the separate drivers tree, so carry the few names hk uses here. The
- * functions below are defined by win/agx_win_no_d3dkmt.c and find no
- * adapter, open nothing and import nothing.
- */
-enum agx_d3dkmt_external_memory_type {
-   AGX_D3DKMT_EXTERNAL_MEMORY_NONE = 0,
-   AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32 = 1,
-   AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT = 2,
-};
-
-static inline bool
-agx_d3dkmt_is_local_allocation_handle(uintptr_t handle)
-{
-   (void)handle;
-   return false;
-}
-
-static inline agx_kmt_handle
-agx_d3dkmt_local_allocation_handle(uintptr_t handle)
-{
-   (void)handle;
-   return 0;
-}
-#endif
 #include "agx_device.h"
 
 struct util_sync_provider;

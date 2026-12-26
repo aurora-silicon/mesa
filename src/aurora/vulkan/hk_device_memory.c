@@ -636,15 +636,12 @@ hk_GetMemoryHostPointerPropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    /* The application's own mapping is cacheable, and the GPU coherent with
-    * it: offer the cached types. The G18 render node has none (its maps are
-    * write-combined); its imports are the D3D UMD's WDDM allocations, so it
-    * offers the host-visible ones. */
+    * it: offer the cached types. */
    const VkMemoryPropertyFlags host_flags =
 #ifdef _WIN32
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
 #else
-      pdev->g18 ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 #endif
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {

@@ -1993,6 +1993,44 @@ test_d3d12_mesh_and_dxr_gating(void)
    CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'G'));
 }
 
+static void
+test_d3d12_sample_positions_gating(void)
+{
+   const uint64_t f_sl = AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS;
+   const uint64_t f_other_g18 =
+      AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH |
+      AGX_D3DKMT_G17_FEATURE_G18_NATIVE_TILE_SAMPLES |
+      AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |
+      AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B |
+      AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE |
+      AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+
+   /* FM16: Missing or zeroed adapter identity fails closed. */
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(false, 15u, f_sl));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(false, 18u, f_sl));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 0u, f_sl));
+
+   /* FM17: Pre-G18 adapters (G13..G17) unconditionally support Tier 1 even
+    * when G18_SAMPLE_LOCATIONS is clear. */
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 13u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 14u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 15u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 16u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 17u, 0u));
+
+   /* FM18: G18+ (M6) without G18_SAMPLE_LOCATIONS stays gated off even if
+    * every other G18 feature bit is advertised. */
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, 0u));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, f_other_g18));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 19u, f_other_g18));
+
+   /* FM19: G18+ with G18_SAMPLE_LOCATIONS advertises Tier 1. */
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, f_sl));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 18u,
+                                                     f_other_g18 | f_sl));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 19u, f_sl));
+}
+
 int
 main(void)
 {
@@ -2027,6 +2065,7 @@ main(void)
    test_adapter_identity_and_pdev_selection();
    test_d3d11_gpuva_bits_per_gen();
    test_d3d12_mesh_and_dxr_gating();
+   test_d3d12_sample_positions_gating();
 
    if (failures) {
       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,

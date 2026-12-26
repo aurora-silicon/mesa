@@ -69,6 +69,7 @@ libaurora_d3d12 = static_library(
     inc_include,
     inc_src,
     inc_asahi,
+    libasahi_lib_inc_win,
     include_directories('../vulkan'),
     include_directories('../libagx'),
     include_directories('../../vulkan/wsi'),

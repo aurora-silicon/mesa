@@ -3505,9 +3505,9 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
 
    /* NULL shader code: stream output straight from the previous stage. The
     * runtime passes this when the app hands VS/DS bytecode to
-    * CreateGeometryShaderWithStreamOutput (Mesa's d3d10umd treats it the
-    * same way). Register indices name that stage's outputs; when the
-    * runtime gives no signature, the bound VS/DS supplies it at draw. */
+    * CreateGeometryShaderWithStreamOutput. Register indices name that stage's
+    * outputs; when the runtime gives no signature, the bound VS/DS supplies
+    * it at draw. */
    if (!pArgs->pShaderCode) {
       sh->is_so_passthrough = true;
       sh->so_num_out_sig = MIN2(num_out, 32u);

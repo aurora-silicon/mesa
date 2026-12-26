@@ -70,7 +70,6 @@
 #include <windows.h>
 #include "aurora/lib/agx_bridge_vma.h"
 #include "aurora/lib/agx_device_d3dkmt.h"
-#include "aurora/lib/win/agx_device_g18.h"
 #endif
 
 static int
@@ -1214,9 +1213,7 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
    return status == VK_SUCCESS ? result : status;
 }
 
-/* The winsys is a run-time property: a Windows build carries the WDDM D3DKMT
- * winsys and the G18 render-node backend, and enumeration picks one per
- * physical device (hk_physical_device.d3dkmt / .g18). */
+/* Windows builds run on the unified WDDM D3DKMT winsys across M1-M6. */
 bool
 hk_own_timestamps(struct hk_device *dev)
 {
@@ -1714,19 +1711,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * Per-logical-device re-open: the physical device already opened the GPU
     * once (for VK_EXT_memory_budget queries); this opens an independent
     * instance for the logical device -- Linux re-derives the DRM render-node
-    * path from pdev->render_dev, while Windows opens either the G18 render
-    * node or a second D3DKMT device on pdev->adapter_luid.
+    * path from pdev->render_dev, while Windows opens a second D3DKMT device on
+    * pdev->adapter_luid.
     */
 #ifdef _WIN32
-   if (pdev->g18) {
-      /* The render node again: the logical device has its own file, VM and
-       * handles, as on Linux. */
-      if (!agx_g18_open_device(&dev->dev)) {
-         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                            "failed to open the render node");
-         goto fail_init;
-      }
-   } else if (!pdev->d3dkmt) {
+   if (!pdev->d3dkmt) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "unknown Windows physical device backend");
       goto fail_init;
@@ -1801,18 +1790,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
    dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
 #ifdef _WIN32
-   if (pdev->g18) {
-      /* agx_g18_open_device() above preset the operations. */
-   } else if (pdev->d3dkmt) {
-      if (!agx_d3dkmt_open_device_rt(&dev->dev, &pdev->adapter_luid,
-                                     hk_take_thread_rt_bridge())) {
-         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                            "Failed to open D3DKMT adapter");
-         goto fail_init;
-      }
-   } else {
+   if (!pdev->d3dkmt) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "unknown Windows physical device backend");
+      goto fail_init;
+   }
+   if (!agx_d3dkmt_open_device_rt(&dev->dev, &pdev->adapter_luid,
+                                  hk_take_thread_rt_bridge())) {
+      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                         "Failed to open D3DKMT adapter");
       goto fail_init;
    }
 
@@ -1857,21 +1843,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     */
 #ifdef _WIN32
    hk_gpu_waits_init(dev);
-   if (pdev->g18) {
-      /* User-mode sync objects, the table the SUBMIT op waits on and
-       * signals. Transfers are its own, so payload copies go through it. */
-      dev->vk.sync = agx_g18_sync_provider_create(dev->dev.fd);
-      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
-   } else {
-      dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
-      /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:
-       * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
-       * payload transfers through a single FIFO ws->xfer_ctx, causing
-       * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
-       * workloads.  Keeping it NULL routes empty submits cleanly through
-       * queue_submit_empty(), which tracks HK_GPU_WAITS_PURE_GPU_INTERNAL
-       * directly on the submitting queue context. */
-   }
+   dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
+   /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:
+    * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
+    * payload transfers through a single FIFO ws->xfer_ctx, causing
+    * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
+    * workloads.  Keeping it NULL routes empty submits cleanly through
+    * queue_submit_empty(), which tracks HK_GPU_WAITS_PURE_GPU_INTERNAL
+    * directly on the submitting queue context. */
    if (!dev->vk.sync) {
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_dev;
@@ -2320,9 +2299,7 @@ fail_fd:
     * agx_close_device) when agx_open_device() itself failed, so the raw
     * winsys state from the open above is still live here. */
 #ifdef _WIN32
-   if (pdev->g18)
-      agx_g18_close_fd(dev->dev.fd);
-   else if (pdev->d3dkmt)
+   if (pdev->d3dkmt)
       agx_d3dkmt_close_device(&dev->dev);
 #else
    close(dev->dev.fd);
