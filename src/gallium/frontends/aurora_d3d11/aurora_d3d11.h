@@ -306,6 +306,13 @@ struct aurora_resource {
    struct pipe_resource *bc7_sample_prsrc;
    bool bc7_has_reserved;
    bool bc7_sample_dirty;
+
+   /* Resource-space minimum LOD clamp set by SetResourceMinLOD (clamped to
+    * [0, mip_levels - 1]). min_lod_gen increments on every change so active
+    * SRVs lazily recreate their Gallium pipe_sampler_view with clamped
+    * first_level / min_lod_clamp. */
+   float min_lod;
+   uint64_t min_lod_gen;
 };
 
 struct aurora_rtv {
@@ -328,6 +335,7 @@ struct aurora_dsv {
 struct aurora_srv {
    struct aurora_resource *res;
    uint64_t res_gen;
+   uint64_t res_min_lod_gen;
    DXGI_FORMAT dxgi_format;
    D3D10DDIRESOURCE_TYPE dim;
    bool is_uv_plane;
@@ -486,6 +494,7 @@ struct aurora_device {
    D3D10DDI_HRTDEVICE hRTDevice;
    D3D10DDI_HRTCORELAYER hRTCoreLayer;
    UINT interface_version;
+   bool has_cl_build2;
    D3DDDI_DEVICECALLBACKS kt_callbacks;
    const D3D11DDI_CORELAYER_DEVICECALLBACKS *um_callbacks;
    const D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS *wddm20_um_callbacks;
@@ -497,9 +506,22 @@ struct aurora_device {
    /* Lazily created VM-only kernel context for PresentCb. */
    HANDLE hKMContext;
 
+   /* Strict total lock ordering (NEVER invert):
+    *   Level 1: dev->lock        (immediate pipe_context, bound state, draws,
+    *                              copies, maps, queries, flush, pending clears)
+    *   Level 2: dev->shader_lock (Gallium shader CSO creation; NEVER acquires
+    *                              dev->lock, allowing free-threaded Create*Shader
+    *                              to run concurrently with immediate-context work)
+    *   Level 3: dev->km_ctx_lock (VM-only Present kernel context dev->hKMContext;
+    *                              NEVER acquires dev->lock or dev->shader_lock)
+    * Pure pipe_screen operations (resource_create, D3DKMT import/alias,
+    * pfnAllocateCb, SM5->NIR translation, pure state-object packing) run
+    * outside dev->lock completely. */
    CRITICAL_SECTION lock;
+   CRITICAL_SECTION shader_lock;
    CRITICAL_SECTION km_ctx_lock;
    bool locks_init;
+   bool in_cl_execute;
    volatile LONG present_in_flight;
 
    /* Direct Gallium Asahi backend (zero DXVK, zero Vulkan). */
@@ -694,10 +716,11 @@ void aurora_perform_amortized_processing(struct aurora_device *dev);
 static inline void
 aurora_maybe_amortized_processing(struct aurora_device *dev)
 {
-   if (dev && (++dev->amortized_ops & 0xFFu) == 0u)
+   if (dev && !dev->in_cl_execute && (++dev->amortized_ops & 0xFFu) == 0u)
       aurora_perform_amortized_processing(dev);
 }
 void aurora_ensure_present_context(struct aurora_device *dev);
+bool aurora_device_has_registered_render_ctx(struct aurora_device *dev);
 void aurora_video_preopen_avd(void);
 HRESULT APIENTRY aurora_RetrieveSubObject(
    D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T ParamSize,
@@ -715,6 +738,20 @@ aurora_unlock(struct aurora_device *dev)
 {
    if (dev && dev->locks_init)
       LeaveCriticalSection(&dev->lock);
+}
+
+static inline void
+aurora_shader_lock(struct aurora_device *dev)
+{
+   if (dev && dev->locks_init)
+      EnterCriticalSection(&dev->shader_lock);
+}
+
+static inline void
+aurora_shader_unlock(struct aurora_device *dev)
+{
+   if (dev && dev->locks_init)
+      LeaveCriticalSection(&dev->shader_lock);
 }
 
 static inline void
@@ -1110,6 +1147,12 @@ void APIENTRY aurora_CsSetShader(D3D10DDI_HDEVICE, D3D10DDI_HSHADER);
 void APIENTRY aurora_GsSetShader(D3D10DDI_HDEVICE, D3D10DDI_HSHADER);
 void APIENTRY aurora_HsSetShader(D3D10DDI_HDEVICE, D3D10DDI_HSHADER);
 void APIENTRY aurora_DsSetShader(D3D10DDI_HDEVICE, D3D10DDI_HSHADER);
+void APIENTRY aurora_PsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
+void APIENTRY aurora_VsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
+void APIENTRY aurora_GsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
+void APIENTRY aurora_HsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
+void APIENTRY aurora_DsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
+void APIENTRY aurora_CsSetShaderWithIfaces(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const UINT *, const D3D11DDIARG_POINTERDATA *);
 HRESULT APIENTRY aurora_RetrieveShaderComment(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, WCHAR *, SIZE_T *);
 void APIENTRY aurora_AssignDebugBinary(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT, const VOID *);
 
@@ -1134,6 +1177,31 @@ void APIENTRY aurora_CheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE
 /* aurora_dxgi.c */
 void aurora_install_dxgi_funcs(struct aurora_device *dev,
                                const D3D10DDIARG_CREATEDEVICE *args);
+
+/* aurora_cmdlist.c (Native D3D11 Deferred Context & Command List Build 2) */
+void APIENTRY aurora_CheckDeferredContextHandleSizes(
+   D3D10DDI_HDEVICE, UINT *, D3D11DDI_HANDLESIZE *);
+SIZE_T APIENTRY aurora_CalcDeferredContextHandleSize(
+   D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, VOID *);
+SIZE_T APIENTRY aurora_CalcPrivateDeferredContextSize(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CALCPRIVATEDEFERREDCONTEXTSIZE *);
+void APIENTRY aurora_CreateDeferredContext(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATEDEFERREDCONTEXT *);
+HRESULT APIENTRY aurora_RecycleCreateDeferredContext(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATEDEFERREDCONTEXT *);
+void APIENTRY aurora_IcAbandonCommandList(D3D10DDI_HDEVICE);
+SIZE_T APIENTRY aurora_CalcPrivateCommandListSize(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATECOMMANDLIST *);
+void APIENTRY aurora_CreateCommandList(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATECOMMANDLIST *,
+   D3D11DDI_HCOMMANDLIST, D3D11DDI_HRTCOMMANDLIST);
+HRESULT APIENTRY aurora_RecycleCreateCommandList(
+   D3D10DDI_HDEVICE, const D3D11DDIARG_CREATECOMMANDLIST *,
+   D3D11DDI_HCOMMANDLIST, D3D11DDI_HRTCOMMANDLIST);
+void APIENTRY aurora_DestroyCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
+void APIENTRY aurora_RecycleDestroyCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
+void APIENTRY aurora_RecycleCommandList(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
+void APIENTRY aurora_CommandListExecute(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST);
 
 #ifdef __cplusplus
 }

@@ -429,6 +429,17 @@ aurora_perform_amortized_processing(struct aurora_device *dev)
 static SRWLOCK g_bridge_pool_lock = SRWLOCK_INIT;
 static struct aurora_bridge_slot g_bridge_pool[AURORA_MAX_BRIDGE_SLOTS];
 
+bool
+aurora_device_has_registered_render_ctx(struct aurora_device *dev)
+{
+   if (!dev || !dev->bridge_slot)
+      return false;
+   AcquireSRWLockShared(&g_bridge_pool_lock);
+   bool has = (dev->bridge_slot->render_hctx != NULL);
+   ReleaseSRWLockShared(&g_bridge_pool_lock);
+   return has;
+}
+
 static HANDLE
 aurora_device_render_hctx(struct aurora_device *dev)
 {
@@ -743,7 +754,7 @@ aurora_ReleaseResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
 }
 
 #define AURORA_DEFINE_SHADER_WITH_IFACES(ST, STAGE, BIND)                 \
-static void APIENTRY aurora_##ST##SetShaderWithIfaces(                    \
+void APIENTRY aurora_##ST##SetShaderWithIfaces(                           \
    D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,                    \
    UINT NumClassInstances, const UINT *pInterfaceIds,                     \
    const D3D11DDIARG_POINTERDATA *pPointerData)                           \
@@ -893,6 +904,7 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
    aurora_unlock(dev);
    if (dev->locks_init) {
       DeleteCriticalSection(&dev->lock);
+      DeleteCriticalSection(&dev->shader_lock);
       DeleteCriticalSection(&dev->km_ctx_lock);
       dev->locks_init = false;
    }
@@ -908,7 +920,7 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
 #pragma GCC diagnostic ignored "-Wcast-function-type"
 
 static void
-fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
+fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
 {
    p->pfnDefaultConstantBufferUpdateSubresourceUP = aurora_ResourceUpdateSubresourceUP;
    p->pfnVsSetConstantBuffers                     = aurora_VsSetConstantBuffers10;
@@ -1019,6 +1031,7 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
 
    p->pfnDrawIndexedInstancedIndirect             = aurora_DrawIndexedInstancedIndirect;
    p->pfnDrawInstancedIndirect                    = aurora_DrawInstancedIndirect;
+   p->pfnCommandListExecute                       = aurora_CommandListExecute;
    p->pfnHsSetShaderResources                     = aurora_HsSetShaderResources;
    p->pfnHsSetShader                              = aurora_HsSetShader;
    p->pfnHsSetSamplers                            = aurora_HsSetSamplers;
@@ -1029,6 +1042,14 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
    p->pfnDsSetConstantBuffers                     = aurora_DsSetConstantBuffers10;
    p->pfnCreateHullShader                         = (PFND3D11DDI_CREATEHULLSHADER)aurora_CreateHullShader;
    p->pfnCreateDomainShader                       = (PFND3D11DDI_CREATEDOMAINSHADER)aurora_CreateDomainShader;
+   p->pfnCheckDeferredContextHandleSizes          = aurora_CheckDeferredContextHandleSizes;
+   p->pfnCalcDeferredContextHandleSize            = aurora_CalcDeferredContextHandleSize;
+   p->pfnCalcPrivateDeferredContextSize           = aurora_CalcPrivateDeferredContextSize;
+   p->pfnCreateDeferredContext                    = aurora_CreateDeferredContext;
+   p->pfnAbandonCommandList                       = aurora_IcAbandonCommandList;
+   p->pfnCalcPrivateCommandListSize               = aurora_CalcPrivateCommandListSize;
+   p->pfnCreateCommandList                        = aurora_CreateCommandList;
+   p->pfnDestroyCommandList                       = aurora_DestroyCommandList;
    p->pfnCalcPrivateTessellationShaderSize        = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)aurora_CalcPrivateTessShaderSize;
    p->pfnPsSetShaderWithIfaces                    = aurora_PsSetShaderWithIfaces;
    p->pfnVsSetShaderWithIfaces                    = aurora_VsSetShaderWithIfaces;
@@ -1051,12 +1072,18 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
    p->pfnDispatchIndirect                         = aurora_DispatchIndirect;
    p->pfnSetResourceMinLOD                        = aurora_SetResourceMinLOD;
    p->pfnCopyStructureCount                       = aurora_CopyStructureCount;
+   if (has_build2) {
+      p->pfnRecycleCommandList                    = aurora_RecycleCommandList;
+      p->pfnRecycleCreateCommandList              = aurora_RecycleCreateCommandList;
+      p->pfnRecycleCreateDeferredContext          = aurora_RecycleCreateDeferredContext;
+      p->pfnRecycleDestroyCommandList             = aurora_RecycleDestroyCommandList;
+   }
 }
 
 static void
 fill_d3d11_1_funcs(D3D11_1DDI_DEVICEFUNCS *p)
 {
-   fill_d3d11_funcs((D3D11DDI_DEVICEFUNCS *)p);
+   fill_d3d11_funcs((D3D11DDI_DEVICEFUNCS *)p, true);
    p->pfnDefaultConstantBufferUpdateSubresourceUP = aurora_ResourceUpdateSubresourceUP_11_1;
    p->pfnVsSetConstantBuffers                     = aurora_VsSetConstantBuffers11_1;
    p->pfnPsSetConstantBuffers                     = aurora_PsSetConstantBuffers11_1;
@@ -1167,9 +1194,12 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    aurora_log("CreateDevice: iface=0x%08x ver=0x%08x flags=0x%08x",
               pArgs->Interface, pArgs->Version, pArgs->Flags);
 
+   bool has_build2 = (pArgs->Interface != D3D11_0_DDI_INTERFACE_VERSION) ||
+                     (((pArgs->Version >> 16) & 0xffffu) >= 2u);
+
    switch (pArgs->Interface) {
    case D3D11_0_DDI_INTERFACE_VERSION:
-      fill_d3d11_funcs(pArgs->p11DeviceFuncs);
+      fill_d3d11_funcs(pArgs->p11DeviceFuncs, has_build2);
       break;
    case D3D11_1_DDI_INTERFACE_VERSION:
       fill_d3d11_1_funcs(pArgs->p11_1DeviceFuncs);
@@ -1195,6 +1225,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    dev->hRTDevice = pArgs->hRTDevice;
    dev->hRTCoreLayer = pArgs->hRTCoreLayer;
    dev->interface_version = pArgs->Interface;
+   dev->has_cl_build2 = has_build2;
    dev->kt_callbacks = *pArgs->pKTCallbacks;
    dev->um_callbacks = pArgs->p11UMCallbacks;
    if (pArgs->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
@@ -1295,6 +1326,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    }
 
    InitializeCriticalSection(&dev->lock);
+   InitializeCriticalSection(&dev->shader_lock);
    InitializeCriticalSection(&dev->km_ctx_lock);
    dev->locks_init = true;
 
@@ -1413,7 +1445,8 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
    case D3D11DDICAPS_THREADING: {
       if (pArgs->DataSize >= sizeof(D3D11DDI_THREADING_CAPS)) {
          D3D11DDI_THREADING_CAPS *c = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-         c->Caps = D3D11DDICAPS_FREETHREADED;
+         c->Caps = D3D11DDICAPS_FREETHREADED |
+                   D3D11DDICAPS_COMMANDLISTS_BUILD_2;
       }
       break;
    }
@@ -1468,12 +1501,9 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
       if (pArgs->DataSize >= sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) {
          D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *c =
             (D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *)pArgs->pData;
-         /* G18G forces AGX_DBG_NO16 (caps->fp16 = false) in agx_pipe.c. */
-         const UINT min_prec = (has_identity && gpu_gen >= 18u)
-                                  ? 0u
-                                  : D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
-         c->PixelShaderMinPrecision = min_prec;
-         c->AllOtherStagesMinPrecision = min_prec;
+         /* Native FP16 legalization and packing are supported across G13-G18. */
+         c->PixelShaderMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+         c->AllOtherStagesMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
       }
       break;
    }

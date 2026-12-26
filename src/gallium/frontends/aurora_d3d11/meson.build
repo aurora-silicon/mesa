@@ -23,6 +23,7 @@ libaurora_d3d11 = static_library(
       'aurora_resource.c',
       'aurora_state.c',
       'aurora_view_shader_query.c',
+      'aurora_cmdlist.c',
       'aurora_dxgi.c',
       'aurora_perfstats.c',
       'aurora_video.c',

@@ -318,6 +318,22 @@ aurora_CalcPrivateSRVSize_WDDM2_0(D3D10DDI_HDEVICE d, const D3DWDDM2_0DDIARG_CRE
 { (void)d; (void)p; return sizeof(struct aurora_srv); }
 
 static void
+aurora_srv_apply_min_lod(const struct pipe_sampler_view *base, float res_min_lod,
+                         struct pipe_sampler_view *out)
+{
+   *out = *base;
+   if (out->target == PIPE_BUFFER || !(res_min_lod > 0.0f))
+      return;
+   unsigned orig_first = out->u.tex.first_level;
+   unsigned orig_last = out->u.tex.last_level;
+   unsigned min_lvl = (unsigned)floorf(res_min_lod);
+   if (min_lvl > orig_first)
+      out->u.tex.first_level = MIN2(min_lvl, orig_last);
+   out->u.tex.min_lod_clamp =
+      CLAMP(res_min_lod, (float)orig_first, (float)orig_last);
+}
+
+static void
 create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
                   struct aurora_resource *res, DXGI_FORMAT fmt,
                   D3D10DDIRESOURCE_TYPE dim,
@@ -330,11 +346,27 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
-   aurora_lock(dev);
+
    bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
-   struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
+   struct pipe_resource *plane_res = NULL;
+   uint64_t snap_gen = 0u;
+   uint64_t snap_min_lod_gen = 0u;
+   float snap_min_lod = 0.0f;
+
+   /* Briefly snapshot plane_res (with a refcount guard against concurrent
+    * RotateResourceIdentities) and SetResourceMinLOD state, then run template
+    * construction and agx_create_sampler_view outside dev->lock. */
+   aurora_lock(dev);
+   struct pipe_resource *cur_plane = aurora_res_plane_prsrc(res, is_uv);
+   if (cur_plane) {
+      pipe_resource_reference(&plane_res, cur_plane);
+      snap_gen = res->gen;
+      snap_min_lod = res->min_lod;
+      snap_min_lod_gen = res->min_lod_gen;
+   }
+   aurora_unlock(dev);
+
    if (!plane_res) {
-      aurora_unlock(dev);
       /* Per D3D11 UMD DDI contract, CreateSRV may only report E_OUTOFMEMORY
        * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
       aurora_set_error(dev, E_OUTOFMEMORY);
@@ -342,7 +374,8 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
    }
 
    srv->res = res;
-   srv->res_gen = res->gen;
+   srv->res_gen = snap_gen;
+   srv->res_min_lod_gen = snap_min_lod_gen;
    srv->dxgi_format = fmt;
    srv->dim = dim;
    srv->is_uv_plane = is_uv;
@@ -353,7 +386,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       srv->is_raw_or_struct = true;
       srv->buf_offset = first_elem * 4u;
       srv->buf_size = num_elems * 4u;
-      aurora_unlock(dev);
+      pipe_resource_reference(&plane_res, NULL);
       return;
    }
    if ((dim == D3D10DDIRESOURCE_BUFFER || dim == D3D11DDIRESOURCE_BUFFEREX) &&
@@ -361,7 +394,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       srv->is_raw_or_struct = true;
       srv->buf_offset = first_elem * res->structure_stride;
       srv->buf_size = num_elems * res->structure_stride;
-      aurora_unlock(dev);
+      pipe_resource_reference(&plane_res, NULL);
       return;
    }
 
@@ -446,8 +479,12 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       }
    }
 
-   srv->view = dev->pctx->create_sampler_view(dev->pctx, plane_res, &srv->templ);
-   aurora_unlock(dev);
+   struct pipe_sampler_view effective;
+   aurora_srv_apply_min_lod(&srv->templ, snap_min_lod, &effective);
+   /* agx_create_sampler_view only allocates a standalone view and increments
+    * the atomic pipe_resource refcount without mutating pctx. */
+   srv->view = dev->pctx->create_sampler_view(dev->pctx, plane_res, &effective);
+   pipe_resource_reference(&plane_res, NULL);
 }
 
 void APIENTRY
@@ -608,10 +645,15 @@ aurora_srv_get_view(struct aurora_device *dev, struct aurora_srv *srv)
       if (srv->res->bc7_sample_prsrc)
          tex = srv->res->bc7_sample_prsrc;
    }
-   if (srv->res_gen != srv->res->gen || !srv->view || srv->view->texture != tex) {
+   if (srv->res_gen != srv->res->gen ||
+       srv->res_min_lod_gen != srv->res->min_lod_gen ||
+       !srv->view || srv->view->texture != tex) {
       pipe_sampler_view_reference(&srv->view, NULL);
-      srv->view = dev->pctx->create_sampler_view(dev->pctx, tex, &srv->templ);
+      struct pipe_sampler_view effective;
+      aurora_srv_apply_min_lod(&srv->templ, srv->res->min_lod, &effective);
+      srv->view = dev->pctx->create_sampler_view(dev->pctx, tex, &effective);
       srv->res_gen = srv->res->gen;
+      srv->res_min_lod_gen = srv->res->min_lod_gen;
    }
    return srv->view;
 }
@@ -657,44 +699,50 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
    if (dim == D3D10DDIRESOURCE_BUFFER) {
       uav->is_buffer = true;
       uav->buf_flags = buf_flags;
-      if ((buf_flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND |
-                        D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) &&
-          dev->pctx) {
-         uint32_t zero = 0u;
-         uav->counter_res = pipe_buffer_create_with_data(
-            dev->pctx, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
-            sizeof(zero), &zero);
-      }
+      bool need_counter =
+         (buf_flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND |
+                       D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) != 0u;
       if (buf_flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW) {
          uav->is_raw_or_struct = true;
          uav->buf_offset = first_elem * 4u;
          uav->buf_size = num_elems * 4u;
-         aurora_unlock(dev);
-         return;
-      }
-      if (res->structure_stride > 0u && fmt == DXGI_FORMAT_UNKNOWN) {
+      } else if (res->structure_stride > 0u && fmt == DXGI_FORMAT_UNKNOWN) {
          uav->is_raw_or_struct = true;
          uav->buf_offset = first_elem * res->structure_stride;
          uav->buf_size = num_elems * res->structure_stride;
-         aurora_unlock(dev);
-         return;
+      } else {
+         enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
+         if (pf == PIPE_FORMAT_NONE) {
+            aurora_log_err("CreateUAV: unsupported typed buffer format %u",
+                           (unsigned)fmt);
+            aurora_unlock(dev);
+            aurora_set_error(dev, E_OUTOFMEMORY);
+            return;
+         }
+         unsigned elem_sz = util_format_get_blocksize(pf);
+         uav->img_templ.resource = plane_res;
+         uav->img_templ.format = pf;
+         uav->img_templ.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         uav->img_templ.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         uav->img_templ.u.buf.offset = first_elem * elem_sz;
+         uav->img_templ.u.buf.size = num_elems * elem_sz;
       }
-      enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
-      if (pf == PIPE_FORMAT_NONE) {
-         aurora_log_err("CreateUAV: unsupported typed buffer format %u",
-                        (unsigned)fmt);
-         aurora_unlock(dev);
-         aurora_set_error(dev, E_OUTOFMEMORY);
-         return;
-      }
-      unsigned elem_sz = util_format_get_blocksize(pf);
-      uav->img_templ.resource = plane_res;
-      uav->img_templ.format = pf;
-      uav->img_templ.access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      uav->img_templ.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      uav->img_templ.u.buf.offset = first_elem * elem_sz;
-      uav->img_templ.u.buf.size = num_elems * elem_sz;
       aurora_unlock(dev);
+      if (need_counter && dev->screen && dev->pctx) {
+         /* Allocate counter BO via thread-safe pipe_screen outside dev->lock,
+          * then briefly acquire dev->lock only to zero-initialize via pctx. */
+         struct pipe_resource *ctr = pipe_buffer_create(
+            dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+            sizeof(uint32_t));
+         if (ctr) {
+            uint32_t zero = 0u;
+            aurora_lock(dev);
+            pipe_buffer_write(dev->pctx, ctr, 0, sizeof(zero), &zero);
+            dev->has_unflushed_work = true;
+            aurora_unlock(dev);
+            uav->counter_res = ctr;
+         }
+      }
       return;
    }
 
@@ -2983,7 +3031,21 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
       return;
    }
 
-   aurora_lock(dev);
+   /* Run pure CPU NIR inspection/cloning completely lock-free, then take only
+    * dev->shader_lock (Level 2) around Gallium shader CSO creation so
+    * free-threaded Create*Shader never contends with dev->lock (Level 1). */
+   if (stage == MESA_SHADER_VERTEX) {
+      sh->is_fullscreen_tri_copy = aurora_vs_is_fullscreen_tri_copy(nir);
+      /* Default precompile hint to HW VS -> FS (skips unused compute-VS
+       * precompile variant; GS/TES/SO still compiles on demand if bound). */
+      if (nir->info.next_stage == MESA_SHADER_NONE)
+         nir->info.next_stage = MESA_SHADER_FRAGMENT;
+   } else if (stage == MESA_SHADER_FRAGMENT) {
+      sh->is_point_copy_t0 = aurora_ps_is_point_copy_t0(nir);
+      sh->ps_nir = nir_shader_clone(NULL, nir);
+   }
+
+   aurora_shader_lock(dev);
    if (stage == MESA_SHADER_COMPUTE) {
       struct pipe_compute_state cso;
       memset(&cso, 0, sizeof(cso));
@@ -2996,19 +3058,11 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
       memset(&cso, 0, sizeof(cso));
       cso.type = PIPE_SHADER_IR_NIR;
       cso.ir.nir = nir;
-      if (stage == MESA_SHADER_VERTEX) {
-         sh->is_fullscreen_tri_copy = aurora_vs_is_fullscreen_tri_copy(nir);
-         /* Default precompile hint to HW VS -> FS (skips unused compute-VS
-          * precompile variant; GS/TES/SO still compiles on demand if bound). */
-         if (nir->info.next_stage == MESA_SHADER_NONE)
-            nir->info.next_stage = MESA_SHADER_FRAGMENT;
+      if (stage == MESA_SHADER_VERTEX)
          sh->cso = dev->pctx->create_vs_state(dev->pctx, &cso);
-      }
-      else if (stage == MESA_SHADER_FRAGMENT) {
-         sh->is_point_copy_t0 = aurora_ps_is_point_copy_t0(nir);
-         sh->ps_nir = nir_shader_clone(NULL, nir);
+      else if (stage == MESA_SHADER_FRAGMENT)
          sh->cso = dev->pctx->create_fs_state(dev->pctx, &cso);
-      } else if (stage == MESA_SHADER_GEOMETRY && dev->pctx->create_gs_state)
+      else if (stage == MESA_SHADER_GEOMETRY && dev->pctx->create_gs_state)
          sh->cso = dev->pctx->create_gs_state(dev->pctx, &cso);
       else if (stage == MESA_SHADER_TESS_CTRL && dev->pctx->create_tcs_state)
          sh->cso = dev->pctx->create_tcs_state(dev->pctx, &cso);
@@ -3017,7 +3071,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
       else
          ralloc_free(nir);
    }
-   aurora_unlock(dev);
+   aurora_shader_unlock(dev);
 
    if (!sh->cso) {
       if (sh->ps_nir) {
@@ -3090,7 +3144,9 @@ aurora_get_ps_a8_cso_locked(struct aurora_device *dev,
    memset(&cso, 0, sizeof(cso));
    cso.type = PIPE_SHADER_IR_NIR;
    cso.ir.nir = nir;
+   aurora_shader_lock(dev);
    sh->a8_cso = dev->pctx->create_fs_state(dev->pctx, &cso);
+   aurora_shader_unlock(dev);
    if (!sh->a8_cso)
       return sh->cso;
    sh->a8_mask = a8_mask;
@@ -3130,7 +3186,9 @@ aurora_get_ps_dual_src_cso_locked(struct aurora_device *dev,
    memset(&cso, 0, sizeof(cso));
    cso.type = PIPE_SHADER_IR_NIR;
    cso.ir.nir = nir;
+   aurora_shader_lock(dev);
    sh->dual_src_cso = dev->pctx->create_fs_state(dev->pctx, &cso);
+   aurora_shader_unlock(dev);
    return sh->dual_src_cso ? sh->dual_src_cso : sh->cso;
 }
 
@@ -3457,7 +3515,9 @@ aurora_get_so_passthrough_gs_cso_locked(struct aurora_device *dev,
                          sh->so_decls, sh->so_num_decls,
                          sh->so_strides, sh->so_num_strides);
 
+   aurora_shader_lock(dev);
    sh->so_pt_cso[cls] = dev->pctx->create_gs_state(dev->pctx, &cso);
+   aurora_shader_unlock(dev);
    sh->so_pt_present[cls] = present_mask;
    memcpy(sh->so_pt_sysval[cls], reg_sysval, sizeof(reg_sysval));
    return sh->so_pt_cso[cls];
@@ -3558,12 +3618,12 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
                          pArgs->pOutputStreamDecl, pArgs->NumEntries,
                          pArgs->BufferStridesInBytes, pArgs->NumStrides);
 
-   aurora_lock(dev);
+   aurora_shader_lock(dev);
    if (dev->pctx->create_gs_state)
       sh->cso = dev->pctx->create_gs_state(dev->pctx, &cso);
    else
       ralloc_free(nir);
-   aurora_unlock(dev);
+   aurora_shader_unlock(dev);
 
    if (!sh->cso) {
       aurora_log_err("CreateGSWithSO: Gallium Asahi create_gs_state FAILED");

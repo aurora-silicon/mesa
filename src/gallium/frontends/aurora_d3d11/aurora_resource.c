@@ -8,6 +8,7 @@
 #include "aurora_d3d11.h"
 #include "aurora_format.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -897,7 +898,8 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
          (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
 
-      aurora_lock(dev);
+      /* Allocate GPU backing via thread-safe pipe_screen / WDDM callbacks
+       * outside dev->lock so background creation never blocks immediate draws. */
       if ((yuv_shared || yuv_presentable) &&
           arr == 1u && mips == 1u && hRTResource.handle != NULL) {
          uint32_t d3d_fmt = aurora_dxgi_to_d3dddi_format(pArgs->Format);
@@ -935,7 +937,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                   memset(&dealloc, 0, sizeof(dealloc));
                   dealloc.hResource = hRTResource.handle;
                   dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
-                  aurora_unlock(dev);
                   aurora_log_err("CreateResource: shared planar YUV import FAILED %ux%u fmt=%u",
                                  (unsigned)w, (unsigned)h, (unsigned)pArgs->Format);
                   aurora_set_error(dev, E_OUTOFMEMORY);
@@ -952,7 +953,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                           (unsigned)km_alloc, (unsigned)shared_pitch,
                           (unsigned long long)alloc_size);
             } else {
-               aurora_unlock(dev);
                aurora_log_err("CreateResource: shared planar YUV AllocateCb FAILED hr=0x%08lx %ux%u fmt=%u",
                               (unsigned long)hr, (unsigned)w, (unsigned)h, (unsigned)pArgs->Format);
                aurora_set_error(dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
@@ -968,7 +968,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          if (!r->prsrc || !r->yuv_uv_prsrc) {
             pipe_resource_reference(&r->yuv_uv_prsrc, NULL);
             pipe_resource_reference(&r->prsrc, NULL);
-            aurora_unlock(dev);
             aurora_log_err("CreateResource: planar YUV GPU alloc FAILED %ux%u arr=%u fmt=%u",
                            (unsigned)w, (unsigned)h, (unsigned)arr, (unsigned)pArgs->Format);
             aurora_set_error(dev, E_OUTOFMEMORY);
@@ -977,6 +976,7 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       }
 
       if (pArgs->pInitialDataUP) {
+         aurora_lock(dev);
          for (UINT s = 0; s < arr; ++s) {
             UINT sub = s * mips;
             if (pArgs->pInitialDataUP[sub].pSysMem) {
@@ -989,8 +989,8 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                r->yuv_gpu_dirty = true;
             }
          }
+         aurora_unlock(dev);
       }
-      aurora_unlock(dev);
       return;
    }
 
@@ -1042,8 +1042,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          direct_scanout ? 0u : DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
    }
 
-   aurora_lock(dev);
-
+   /* Run pure pipe_screen / WDDM allocation & import completely outside
+    * dev->lock; acquire dev->lock below only if immediate-context upload or
+    * deferred RT zero-init is required. */
    if ((is_primary || is_shared || is_presentable) &&
        r->dim == D3D10DDIRESOURCE_TEXTURE2D &&
        r->mip_levels == 1u && r->array_size == 1u && r->sample_count <= 1u &&
@@ -1096,7 +1097,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                memset(&dealloc, 0, sizeof(dealloc));
                dealloc.hResource = hRTResource.handle;
                dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
-               aurora_unlock(dev);
                aurora_log("CreateResource: agx_resource_from_d3dkmt_allocation FAILED alloc=%u %ux%u",
                           (unsigned)km_alloc, (unsigned)r->width, (unsigned)r->height);
                aurora_set_error(dev, E_OUTOFMEMORY);
@@ -1118,7 +1118,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
                        (unsigned)r->dxgi_format, (unsigned)km_alloc,
                        (unsigned)row_bytes, (unsigned long long)alloc_size);
          } else {
-            aurora_unlock(dev);
             aurora_log_err("CreateResource: runtime AllocateCb FAILED hr=0x%08lx %ux%u primary=%u direct=%u pFlags=0x%x flags=0x%x fmt=%u",
                            (unsigned long)hr, (unsigned)r->width, (unsigned)r->height,
                            km_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
@@ -1143,7 +1142,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
    if (!r->prsrc && is_cpu_shadowed_cb(r, is_shared, is_primary)) {
       r->cb_cpu = (uint8_t *)calloc(1, r->width);
       if (!r->cb_cpu) {
-         aurora_unlock(dev);
          aurora_set_error(dev, E_OUTOFMEMORY);
          return;
       }
@@ -1151,7 +1149,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
    } else if (!r->prsrc) {
       r->prsrc = dev->screen->resource_create(dev->screen, &templ);
       if (!r->prsrc) {
-         aurora_unlock(dev);
          aurora_log("CreateResource: screen->resource_create FAILED dim=%u %ux%u fmt=%u",
                     (unsigned)r->dim, (unsigned)r->width, (unsigned)r->height,
                     (unsigned)r->dxgi_format);
@@ -1160,9 +1157,15 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       }
    }
 
-   if (pArgs->pInitialDataUP)
-      upload_initial_data(dev, r, pArgs->pInitialDataUP);
-   else if ((pArgs->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
+   if (pArgs->pInitialDataUP) {
+      if (r->cb_cpu) {
+         upload_initial_data(dev, r, pArgs->pInitialDataUP);
+      } else {
+         aurora_lock(dev);
+         upload_initial_data(dev, r, pArgs->pInitialDataUP);
+         aurora_unlock(dev);
+      }
+   } else if ((pArgs->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
             !(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
             r->usage != D3D10_DDI_USAGE_STAGING &&
             !is_shared && !is_presentable && !is_primary &&
@@ -1172,10 +1175,11 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
              * could land after another device's writes. */
             (pArgs->MiscFlags & ~(UINT)(D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
                                         0x4u /* TEXTURECUBE */ |
-                                        D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP)) == 0u)
+                                        D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP)) == 0u) {
+      aurora_lock(dev);
       aurora_zero_init_render_target_locked(dev, r);
-
-   aurora_unlock(dev);
+      aurora_unlock(dev);
+   }
 }
 
 void APIENTRY
@@ -1244,7 +1248,7 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       uv_templ.width0 = uv_w;
       uv_templ.height0 = uv_h;
 
-      aurora_lock(dev);
+      /* Pipe-screen D3DKMT import is thread-safe; runs outside dev->lock. */
       r->prsrc = agx_resource_from_d3dkmt_allocation_known(
          dev->screen, &y_templ, oi->hAllocation, (size_t)priv->size,
          shared_pitch, true, false, priv->flags);
@@ -1255,14 +1259,12 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       if (!r->prsrc || !r->yuv_uv_prsrc) {
          pipe_resource_reference(&r->yuv_uv_prsrc, NULL);
          pipe_resource_reference(&r->prsrc, NULL);
-         aurora_unlock(dev);
          aurora_log_err("OpenResource: planar YUV import FAILED alloc=%u %ux%u fmt=%u",
                         (unsigned)oi->hAllocation, (unsigned)width, (unsigned)height,
                         (unsigned)dxgi_fmt);
          aurora_set_error(dev, E_OUTOFMEMORY);
          return;
       }
-      aurora_unlock(dev);
 
       r->dim = D3D10DDIRESOURCE_TEXTURE2D;
       r->dxgi_format = dxgi_fmt;
@@ -1323,11 +1325,10 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
    if (is_primary)
       templ.bind |= PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
 
-   aurora_lock(dev);
+   /* Pipe-screen D3DKMT import is thread-safe; runs outside dev->lock. */
    r->prsrc = agx_resource_from_d3dkmt_allocation_known(
       dev->screen, &templ, oi->hAllocation, (size_t)priv->size,
       row_pitch, true /* linear */, is_primary, priv->flags);
-   aurora_unlock(dev);
 
    if (!r->prsrc) {
       aurora_log("OpenResource: import FAILED alloc=%u %ux%u",
@@ -2929,8 +2930,36 @@ aurora_SRVReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
    (void)hSRV;
    aurora_ResourceReadAfterWriteHazard(hDevice, hRes);
 }
-void APIENTRY aurora_SetResourceMinLOD(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, FLOAT lod)
-{ (void)d; (void)r; (void)lod; }
+void APIENTRY
+aurora_SetResourceMinLOD(D3D10DDI_HDEVICE hDevice,
+                         D3D10DDI_HRESOURCE hResource, FLOAT MinLOD)
+{
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+   if (!dev || !r || r->dim == D3D10DDIRESOURCE_BUFFER)
+      return;
+
+   float clamped = (isnan(MinLOD) || MinLOD <= 0.0f) ? 0.0f : MinLOD;
+   float max_lod = (r->mip_levels > 1u) ? (float)(r->mip_levels - 1u) : 0.0f;
+   if (clamped > max_lod)
+      clamped = max_lod;
+
+   aurora_lock(dev);
+   if (r->min_lod != clamped) {
+      r->min_lod = clamped;
+      r->min_lod_gen++;
+      for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
+         UINT lim = MIN2(dev->max_srv_slot[st], AURORA_MAX_SRVS);
+         for (UINT i = 0; i < lim; ++i) {
+            if (dev->srvs[st][i] && dev->srvs[st][i]->res == r) {
+               dev->srv_dirty[st] = true;
+               break;
+            }
+         }
+      }
+   }
+   aurora_unlock(dev);
+}
 void APIENTRY aurora_GetResourceLayout(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT count,
                                        D3DKMT_HANDLE *alloc, D3DWDDM2_0DDI_TEXTURE_LAYOUT *layout,
                                        UINT *trans, D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT *subs)

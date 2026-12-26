@@ -5770,13 +5770,6 @@ agx_screen_init_common(struct agx_screen *agx_screen)
    agx_screen->dev.code_alloc = agx_gallium_code_alloc;
 #endif
 
-   /* G18G's packer has grounded half-precision forms for only part of what
-    * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
-    * sources), and one refused instruction drops the whole shader. mediump
-    * is a precision floor: evaluate it at full precision on G18G. */
-   if (agx_chip_is_agx3d(agx_screen->dev.chip))
-      agx_screen->dev.debug |= AGX_DBG_NO16;
-
 #ifdef _WIN32
    if (!agx_screen->sync)
       return NULL;
