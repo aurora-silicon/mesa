@@ -1314,3 +1314,111 @@ agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
       return (kmd_features & AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS) != 0u;
    return true;
 }
+
+bool
+agx_d3dkmt_bo_wants_write_watch(
+   uint64_t size, uint32_t agx_bo_flags,
+   enum agx_d3dkmt_external_memory_type external_type)
+{
+   if (external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE)
+      return false;
+   const uint32_t forbidden =
+      AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE | AGX_D3DKMT_BO_PRIMARY |
+      AGX_D3DKMT_BO_NO_CPU_MAP | AGX_D3DKMT_BO_READONLY | AGX_D3DKMT_BO_EXEC |
+      AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC | AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ |
+      AGX_D3DKMT_BO_GPU_CACHED;
+   if ((agx_bo_flags & forbidden) != 0u)
+      return false;
+   const uint64_t min_size = (agx_bo_flags & AGX_D3DKMT_BO_WRITEBACK) != 0u
+                                ? AGX_D3DKMT_WW_MIN_WB_BYTES
+                                : AGX_D3DKMT_WW_MIN_WC_BYTES;
+   return size >= min_size;
+}
+
+uint32_t
+agx_d3dkmt_submit_sync_flags(bool granular_supported, bool overflow_explicit,
+                             bool overflow_wb, bool overflow_wc)
+{
+   if (!overflow_explicit && !overflow_wb && !overflow_wc)
+      return 0u;
+   if (!granular_supported)
+      return AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS;
+   uint32_t flags = 0u;
+   if (overflow_explicit)
+      flags |= AGXW_SUBMIT_SYNC_EXPLICIT_ONLY;
+   if (overflow_wb)
+      flags |= AGXW_SUBMIT_SYNC_WB_SHADOWS;
+   if (overflow_wc)
+      flags |= AGXW_SUBMIT_SYNC_WC_SHADOWS;
+   return flags;
+}
+
+static int
+d3dkmt_ww_cmp_ptr(const void *a, const void *b)
+{
+   uintptr_t pa = *(const uintptr_t *)a;
+   uintptr_t pb = *(const uintptr_t *)b;
+   return (pa > pb) - (pa < pb);
+}
+
+size_t
+agx_d3dkmt_coalesce_write_watch_pages(uintptr_t base, uint64_t bo_size,
+                                      uint32_t granularity, void **addrs,
+                                      size_t addr_count,
+                                      struct agx_d3dkmt_ww_span *out_spans,
+                                      size_t out_cap)
+{
+   if (bo_size == 0u || addrs == NULL || addr_count == 0u ||
+       out_spans == NULL || out_cap == 0u)
+      return 0u;
+
+   const uint64_t gran = granularity ? (uint64_t)granularity : UINT64_C(4096);
+   const uint64_t uat_mask = AGX_D3DKMT_PAGE_SIZE - 1u;
+
+   bool sorted = true;
+   for (size_t i = 1u; i < addr_count; ++i) {
+      if ((uintptr_t)addrs[i] < (uintptr_t)addrs[i - 1u]) {
+         sorted = false;
+         break;
+      }
+   }
+   if (!sorted)
+      qsort(addrs, addr_count, sizeof(void *), d3dkmt_ww_cmp_ptr);
+
+   size_t n = 0u;
+   for (size_t i = 0u; i < addr_count; ++i) {
+      uintptr_t pa = (uintptr_t)addrs[i];
+      if (pa < base)
+         continue;
+      uint64_t off = (uint64_t)(pa - base);
+      if (off >= bo_size)
+         continue;
+      uint64_t end = (gran > bo_size - off) ? bo_size : (off + gran);
+      uint64_t uat_start = off & ~uat_mask;
+      uint64_t uat_end =
+         (end > UINT64_MAX - uat_mask) ? bo_size : ((end + uat_mask) & ~uat_mask);
+      if (uat_end > bo_size)
+         uat_end = bo_size;
+      if (uat_end <= uat_start)
+         continue;
+
+      if (n > 0u) {
+         uint64_t prev_end = out_spans[n - 1u].offset + out_spans[n - 1u].length;
+         if (uat_start <= prev_end) {
+            if (uat_end > prev_end)
+               out_spans[n - 1u].length = uat_end - out_spans[n - 1u].offset;
+            continue;
+         }
+      }
+      if (n < out_cap) {
+         out_spans[n].offset = uat_start;
+         out_spans[n].length = uat_end - uat_start;
+         n++;
+      } else {
+         /* Output array full: extend last span conservatively so no dirty page
+          * is ever dropped. */
+         out_spans[n - 1u].length = uat_end - out_spans[n - 1u].offset;
+      }
+   }
+   return n;
+}

@@ -2031,6 +2031,92 @@ test_d3d12_sample_positions_gating(void)
    CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 19u, f_sl));
 }
 
+static void
+test_write_watch_and_granular_sync(void)
+{
+   /* Native WDDM WriteWatch admission rules. */
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      64u * 1024u, AGX_D3DKMT_BO_WRITEBACK, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      256u * 1024u, AGX_D3DKMT_BO_WRITEBACK, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      512u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      1024u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      256u * 1024u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   /* Shared, shareable, primary, non-CPU-map, explicit-sync, readonly, exec,
+    * no-ambient-read, GPU-cached, or external allocations must opt out. */
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_SHARED, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_SHAREABLE,
+      AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_PRIMARY, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_NO_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_READONLY,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXEC, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_GPU_CACHED,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+
+   /* Granular shadow-sync submit flag selection & legacy fallback. */
+   CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, false) == 0u);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, false, false) == 0u);
+   CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, true) ==
+         AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, false, true) ==
+         AGXW_SUBMIT_SYNC_WC_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, true, false) ==
+         AGXW_SUBMIT_SYNC_WB_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, true, false, false) ==
+         AGXW_SUBMIT_SYNC_EXPLICIT_ONLY);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, true, false, true) ==
+         (AGXW_SUBMIT_SYNC_EXPLICIT_ONLY | AGXW_SUBMIT_SYNC_WC_SHADOWS));
+
+   /* 4 KiB -> 16 KiB UAT coalescing (unsorted, same-UAT-page dedup,
+    * adjacent UAT merge, out-of-bounds ignore, capacity fold). */
+   const uintptr_t base = (uintptr_t)0x10000000u;
+   void *addrs[] = {
+      (void *)(base + 0x25000u), /* UAT page 0x24000..0x28000 */
+      (void *)(base + 0x1000u),  /* UAT page 0x00000..0x04000 */
+      (void *)(base + 0x3000u),  /* same UAT page 0x00000..0x04000 */
+      (void *)(base + 0x4000u),  /* adjacent UAT page 0x04000..0x08000 -> merge! */
+      (void *)(base - 0x1000u),  /* below base: ignored */
+      (void *)(base + 0x40000u), /* at bo_size: ignored */
+   };
+   struct agx_d3dkmt_ww_span spans[4];
+   size_t n = agx_d3dkmt_coalesce_write_watch_pages(
+      base, 0x40000u, 4096u, addrs, sizeof(addrs) / sizeof(addrs[0]), spans, 4u);
+   CHECK(n == 2u);
+   CHECK(spans[0].offset == 0x0u && spans[0].length == 0x8000u);
+   CHECK(spans[1].offset == 0x24000u && spans[1].length == 0x4000u);
+
+   /* Capacity fold: 3 disjoint UAT spans into cap=2 folds tail conservatively. */
+   void *addrs2[] = {
+      (void *)(base + 0x00000u),
+      (void *)(base + 0x10000u),
+      (void *)(base + 0x30000u),
+   };
+   n = agx_d3dkmt_coalesce_write_watch_pages(
+      base, 0x40000u, 4096u, addrs2, 3u, spans, 2u);
+   CHECK(n == 2u);
+   CHECK(spans[0].offset == 0x0u && spans[0].length == 0x4000u);
+   CHECK(spans[1].offset == 0x10000u && spans[1].length == 0x24000u);
+}
+
 int
 main(void)
 {
@@ -2066,6 +2152,7 @@ main(void)
    test_d3d11_gpuva_bits_per_gen();
    test_d3d12_mesh_and_dxr_gating();
    test_d3d12_sample_positions_gating();
+   test_write_watch_and_granular_sync();
 
    if (failures) {
       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,

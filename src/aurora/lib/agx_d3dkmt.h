@@ -193,6 +193,7 @@ struct agx_kmt_allocationinfo2 { /* D3DDDI_ALLOCATIONINFO2 */
 #define AGX_KMT_CREATEALLOC_EXISTINGSYSMEM (1u << 5)
 #define AGX_KMT_CREATEALLOC_NTSECURITYSHARING (1u << 6)
 #define AGX_KMT_CREATEALLOC_READONLY       (1u << 7)
+#define AGX_KMT_CREATEALLOC_WRITEWATCH     (1u << 15)
 #define AGX_KMT_CREATEALLOC_ALLOWNOTZEROED (1u << 18)
 
 struct agx_kmt_createallocation { /* D3DKMT_CREATEALLOCATION */

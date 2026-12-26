@@ -212,6 +212,12 @@ struct agx_bo {
    /* True while this BO's size is accounted in dev->live_bo_size_counter. */
    bool live_counted;
 
+   /* Windows D3DKMT only: true while this BO's Lock2 CPU mapping is actively
+    * tracked via native WDDM WriteWatch (excluded from whole-BO ambient
+    * read_ranges; dirty 16 KiB UAT pages are drained via GetWriteWatch before
+    * submit). Stored outside bo->flags so agx_bo_cache matching is unchanged. */
+   bool d3dkmt_ww_tracked;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
