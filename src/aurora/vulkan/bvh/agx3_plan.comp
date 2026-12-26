@@ -255,10 +255,11 @@ instance_pointers(uint next_slot)
  * between them. The best share for each budget is kept in the node's
  * hk_agx3_plan_forest.
  *
- * Only the nodes above the leaf clusters are solved, as splitting a cluster of
- * triangles spends more on vertex blocks than it saves. Instance records have
- * none, so there every internal node is solved and a cluster is split whenever
- * the node above it has children to spare.
+ * For triangles and instances, every record in a hit leaf triggers a native
+ * triangle or instance program invocation, so leaf cost scales with record
+ * count and internal nodes inside clusters are solved as well: a loose cluster
+ * splits into spare parent slots while tight overlapping clusters stay merged.
+ * AABB clusters remain unsplit.
  *
  * A node's budget then follows from those of the nodes above it, from one at
  * the root: collapse_budget() resolves it independently for every node. */
@@ -281,7 +282,8 @@ plan_by_area()
 bool
 split_clusters()
 {
-   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+          args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 }
 
 #ifdef HK_AGX3_PLAN_FUSED
@@ -357,6 +359,18 @@ half_area(uint index)
    return d.x * (d.y + d.z) + d.y * d.z;
 }
 
+float
+leaf_cost(uint index, uint records)
+{
+   float area = half_area(index);
+   if (!split_clusters())
+      return area;
+   /* Weight leaf cost by record count (power-of-two factor for exact float
+    * arithmetic) so SAH splits loose multi-record clusters while keeping tight
+    * overlapping clusters merged. */
+   return area * (1.0 + 0.25 * float(records));
+}
+
 forest
 load_forest(uint index, bool solved)
 {
@@ -369,11 +383,13 @@ load_forest(uint index, bool solved)
          f.height[i] = uint16_t(from.height[i >> 1] >> ((i & 1u) * 16u));
       }
    } else {
-      /* A leaf or a cluster: one native node for any budget. */
-      float area = half_area(index);
+      /* A leaf, a triangle pair, or an unsplit cluster: one native node for
+       * any budget. When split_clusters() is true, only single leaves and
+       * triangle pairs remain unsolved, both of which hold one record. */
+      float cost = leaf_cost(index, 1u);
       [[unroll]]
       for (uint i = 0; i < 8; ++i) {
-         f.cost[i] = area;
+         f.cost[i] = cost;
          f.height[i] = uint16_t(1u);
       }
    }
@@ -433,8 +449,9 @@ solve(uint id, collapse_node node, forest a, forest b)
    /* One native node, or a split where the budget pays for one. Equal costs
     * keep a cluster whole, but go for a wider node above the clusters, which
     * keeps a tree of empty boxes shallow. */
-   bool cluster = (node.leaf_count & HK_AGX3_LEAF_COUNT) <= 8u;
-   float best = half_area(id) + (cluster ? 0.0 : split[8].cost);
+   uint records = node.leaf_count & HK_AGX3_LEAF_COUNT;
+   bool cluster = records <= 8u;
+   float best = cluster ? leaf_cost(id, records) : half_area(id) + split[8].cost;
    uint first = cluster ? 0u : uint(split[8].share);
    uint second = cluster ? 0u : 8u - first;
    uint16_t levels =
@@ -1293,17 +1310,40 @@ classify(uint id)
       bool active_node = (id == root) || (node.parent != 0xffffffffu);
       if (!active_node && inner)
          fail(HK_AGX3_PLAN_INDEX);
-      if (active_node && plan_by_area() && load_collapse_node(id).solve) {
+      if (active_node && plan_by_area()) {
          active_node = false;
-         if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
-            fail(HK_AGX3_PLAN_CYCLE);
+         if (load_collapse_node(id).solve) {
+            if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
+               fail(HK_AGX3_PLAN_CYCLE);
+            } else {
+               /* The root's forest has the depth of the tree. */
+               bool cluster;
+               uint budget = collapse_budget(id, selected, cluster);
+               bool above = budget != 0u && !(selected && cluster);
+               leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+               leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+            }
+         } else if (id == root) {
+            selected = true;
+            levels = 1u;
          } else {
-            /* The root's forest has the depth of the tree. */
-            bool cluster;
-            uint budget = collapse_budget(id, selected, cluster);
-            bool above = budget != 0u && !(selected && cluster);
-            leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
-            leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+            /* A triangle pair or unsplit cluster below the solved nodes
+             * follows its parent. Read only leaf_count: another invocation may
+             * overwrite the parent's depth and job links in this phase. */
+            uint p_lc =
+               DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count;
+            bool p_solved = (p_lc & HK_AGX3_LEAF_COUNT) > 8u || split_clusters();
+            if (p_solved) {
+               if ((p_lc & HK_AGX3_SOLVED) == 0u) {
+                  fail(HK_AGX3_PLAN_CYCLE);
+               } else if (!split_clusters()) {
+                  selected = true;
+               } else {
+                  bool p_native, p_cluster;
+                  uint p_budget = collapse_budget(node.parent, p_native, p_cluster);
+                  selected = p_budget != 0u && !(p_native && p_cluster);
+               }
+            }
          }
       }
       if (active_node && id != root && !inner &&

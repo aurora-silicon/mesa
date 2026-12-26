@@ -773,6 +773,31 @@ check_agx3b_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
         upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+
+      /* H-PLOC bottom-level builds also use 64-bit uniform Morton keys past
+       * the fused threshold, sizing packed vs unpacked by post-presplit leaf
+       * count; LBVH fast-build and updates stay on 32-bit / unsorted paths. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 205, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 206, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 52427, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 52428, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build, 4097, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -803,24 +828,33 @@ check_agx3b_updateable_hploc_config(void)
       /* The envelope refuses infinite bounds in builds and in updates. */
       assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
              VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
-      /* Top-level builds too large for the fused leaf and Morton pass sort by
-       * 64-bit keys, with one Morton cell size for all axes. */
-      const bool sorts_tlas =
-         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
-         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      /* Top-level and H-PLOC bottom-level builds too large for the fused leaf
+       * and Morton pass sort by 64-bit keys, with one Morton cell size for all
+       * axes. Account for extra leaves reserved by triangle pre-splitting. */
+      const uint32_t effective_leaves =
+         cases[i].leaves +
+         (agx3b_build_config_probe.triangle_presplit
+             ? vk_presplit_extra_leaf_count(cases[i].leaves)
+             : 0);
+      const bool sorts_u64 =
+         cases[i].expect_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+         effective_leaves > LEAF_MORTON_WORKGROUP_SIZE &&
+         (cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+          cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
+      const bool expect_uniform =
+         sorts_u64 && cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
       assert(agx3b_build_config_probe.packed_u64_keys ==
-             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+             (sorts_u64 && effective_leaves <= VK_PACKED64_MAX_LEAVES));
       assert(agx3b_build_config_probe.u64_keys ==
-             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
-      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+             (sorts_u64 && effective_leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton == expect_uniform);
       assert(((agx3b_build_config_probe.build_flags &
-               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == expect_uniform);
       assert(agx3b_build_config_probe.hploc_merge_credit ==
              (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
       /* 2048 keys per workgroup, then one pass for each doubling. */
-      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      const uint32_t sort_workgroups = DIV_ROUND_UP(effective_leaves, 2048);
       assert(agx3b_sort_workgroups_probe == sort_workgroups);
       assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
       assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1

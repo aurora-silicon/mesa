@@ -3442,26 +3442,6 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* Sort instances by 64-bit Morton keys: placed across a world-sized box,
-    * they share cells at 8 bits per axis, and the sort leaves those in arbitrary
-    * order. A build small enough for the fused leaf and Morton pass, which has
-    * 32-bit keys only, has few to share. Updates do not sort. */
-   if (dev->g17p_native_as &&
-       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
-       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
-      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
-         state->config.packed_u64_keys = true;
-      else
-         state->config.u64_keys = true;
-      /* A world is much wider than it is tall. Cells squashed to its shape put
-       * instances that are far apart on the ground next to each other in the
-       * sort, out of reach of the few neighbours H-PLOC looks at. */
-      state->config.uniform_morton =
-         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
-   }
-   state->config.hploc_merge_credit =
-      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    /* Pre-split large, loose opaque triangles in static BLASes before sorting
     * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
     * along diagonal geometry. */
@@ -3469,6 +3449,33 @@ hk_agx3b_native_build_config(VkDevice device,
       dev->g17p_native_as &&
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
+   const uint32_t effective_leaves =
+      state->leaf_node_count +
+      (state->config.triangle_presplit
+          ? vk_presplit_extra_leaf_count(state->orig_leaf_node_count)
+          : 0);
+   /* Sort top-level and H-PLOC bottom-level builds by 64-bit Morton keys:
+    * across large meshes or world-sized boxes, 8 bits per axis leaves many
+    * leaves sharing cells in arbitrary order. Builds small enough for the
+    * fused leaf and Morton pass (32-bit keys only) have few to share, and
+    * updates do not sort. */
+   if (dev->g17p_native_as &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+       effective_leaves > LEAF_MORTON_WORKGROUP_SIZE &&
+       (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+        state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC)) {
+      if (effective_leaves <= VK_PACKED64_MAX_LEAVES)
+         state->config.packed_u64_keys = true;
+      else
+         state->config.u64_keys = true;
+      /* World scenes and elongated meshes are often much wider along one or
+       * two axes than the third. Uniform cells avoid squashing the long axes
+       * so H-PLOC's fixed search window finds spatial neighbours. */
+      state->config.uniform_morton =
+         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
+   }
+   state->config.hploc_merge_credit =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3_envelope.comp refuses infinite bounds. */

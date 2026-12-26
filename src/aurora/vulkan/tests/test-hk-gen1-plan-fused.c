@@ -1193,22 +1193,25 @@ reference_area(const struct tree *tree, uint32_t index)
    return x * y + y * z + z * x;
 }
 
-/* The least summed area of the native nodes of any plan. Only instance
- * clusters may be split. */
+/* The least summed SAH cost of any plan. Triangle and instance clusters may be
+ * split and weight leaf cost by record count; AABB clusters stay whole. */
 static double
 reference_cost(const struct tree *tree)
 {
    const uint32_t leaves = tree->info.leaves, nodes = leaves + tree->internal_count;
-   const bool split = tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const bool split =
+      tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+      tree->info.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
    double (*cost)[9] = calloc(nodes, sizeof(*cost)); /* by native nodes */
    assert(cost);
    for (uint32_t n = 0; n < nodes; ++n) {
       uint32_t records[8], count;
       const bool cluster = reference_cluster(tree, n, records, &count);
       const double area = reference_area(tree, n);
-      if (n < leaves || (cluster && !split)) {
+      if (n < leaves || reference_pair(tree, n) || (cluster && !split)) {
+         const double leaf = split ? area * 1.25 : area;
          for (unsigned i = 1; i <= 8; ++i)
-            cost[n][i] = area;
+            cost[n][i] = leaf;
          continue;
       }
       const double *a = cost[tree->child[n - leaves][0]];
@@ -1219,7 +1222,7 @@ reference_cost(const struct tree *tree)
          for (unsigned j = 1; j < i; ++j)
             best[i] = MIN2(best[i], a[j] + b[i - j]);
       }
-      cost[n][1] = cluster ? area : area + best[8];
+      cost[n][1] = cluster ? area * (1.0 + 0.25 * (double)count) : area + best[8];
       for (unsigned i = 2; i <= 8; ++i)
          cost[n][i] = MIN2(cost[n][i - 1], best[i]);
    }
@@ -1240,8 +1243,9 @@ planned_children(const struct tree *tree, const struct hk_agx3_leaf_job *job,
       return;
    }
    uint32_t records[8], n;
-   assert(index >= tree->info.leaves);
+   assert(index >= tree->info.leaves && !reference_pair(tree, index));
    assert(tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+          tree->info.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
           !reference_cluster(tree, index, records, &n));
    for (unsigned c = 0; c < 2; ++c)
       planned_children(tree, job, tree->child[index - tree->info.leaves][c],
@@ -1277,7 +1281,12 @@ check_job(struct reference_walk *walk, uint32_t index, uint32_t slot,
       else
          reference_children(tree, index, 0, children, &count);
    }
-   walk->cost += reference_area(tree, index);
+   const bool split =
+      tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+      tree->info.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   walk->cost += cluster && split
+      ? reference_area(tree, index) * (1.0 + 0.25 * (double)count)
+      : reference_area(tree, index);
 
    assert(job->root_slot == slot);
    assert(job->child_count == count);
@@ -1867,10 +1876,13 @@ struct budget_coverage {
  * one, else the one with the least for the child of the greater index. */
 static void
 check_forests(const struct tree *tree, const struct plan_output *out,
-              struct budget_coverage *coverage)
+              struct budget_coverage *coverage, bool gen1)
 {
    const uint32_t leaves = tree->info.leaves, nodes = leaves + tree->internal_count;
-   const bool split = tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const bool split =
+      tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+      (gen1 && tree->info.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+   const bool weighted = gen1 && split;
    const struct hk_agx3_plan_forest *records =
       (const struct hk_agx3_plan_forest *)out->jobs;
    float (*cost)[9] = calloc(nodes, sizeof(*cost)); /* by budget */
@@ -1880,9 +1892,10 @@ check_forests(const struct tree *tree, const struct plan_output *out,
       uint32_t list[8], count;
       const bool cluster = reference_cluster(tree, n, list, &count);
       const float area = half_area(tree, n);
-      if (n < leaves || (cluster && !split)) {
+      if (n < leaves || reference_pair(tree, n) || (cluster && !split)) {
+         const float leaf = weighted ? area * 1.25f : area;
          for (unsigned i = 1; i <= 8; ++i) {
-            cost[n][i] = area;
+            cost[n][i] = leaf;
             levels[n][i] = 1;
          }
          continue;
@@ -1914,7 +1927,8 @@ check_forests(const struct tree *tree, const struct plan_output *out,
       uint32_t first = cluster ? 0 : share[8], second = cluster ? 0 : 8 - share[8];
       uint32_t first_budgets = first, second_budgets = second;
       bool native = true;
-      cost[n][1] = area + (cluster ? 0.0f : best[8]);
+      cost[n][1] = cluster ? (weighted ? area * (1.0f + 0.25f * (float)count) : area)
+                           : area + best[8];
       levels[n][1] = cluster ? 1 : height[8] + 1;
       for (unsigned i = 2; i <= 8; ++i) {
          cost[n][i] = cost[n][i - 1];
@@ -1987,7 +2001,7 @@ test_forests(struct context *ctx)
                             ctx->plan_collapse, &args, 3);
          }
          submit_commands(ctx);
-         check_forests(&tree, &out, &coverage);
+         check_forests(&tree, &out, &coverage, family == 0);
          free_tree(&tree);
       }
    }
