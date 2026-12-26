@@ -238,6 +238,35 @@ aurora_d3d12_CreateCommandQueue_0050(
    return create_command_queue_common(dev, q, hRTQueue, pArgs->QueueFlags, sg);
 }
 
+static void retire_prep_end(struct aurora_d3d12_device *dev, uint32_t tidx,
+                            uint64_t prep_id, uint64_t submitted_new_seq);
+static void signal_outbound_from_cpu(struct aurora_d3d12_device *dev,
+                                     struct aurora_d3d12_queue *q,
+                                     uint64_t out_val);
+
+static void
+async_submit_free(struct aurora_d3d12_async_submit *item)
+{
+   if (!item)
+      return;
+   if (item->kind == AURORA_ASYNC_SPARSE_BIND) {
+      for (uint32_t i = 0; i < item->sparse.buf_info_count; i++)
+         free(item->sparse.buf_bind_arrays ? item->sparse.buf_bind_arrays[i] : NULL);
+      free(item->sparse.buf_bind_arrays);
+      free(item->sparse.buf_infos);
+      for (uint32_t i = 0; i < item->sparse.opaque_info_count; i++)
+         free(item->sparse.opaque_bind_arrays ? item->sparse.opaque_bind_arrays[i] : NULL);
+      free(item->sparse.opaque_bind_arrays);
+      free(item->sparse.opaque_infos);
+      for (uint32_t i = 0; i < item->sparse.img_info_count; i++)
+         free(item->sparse.img_bind_arrays ? item->sparse.img_bind_arrays[i] : NULL);
+      free(item->sparse.img_bind_arrays);
+      free(item->sparse.img_infos);
+      aurora_d3d12_res_ref_release(item->sparse.res_ref);
+   }
+   free(item);
+}
+
 static VOID APIENTRY
 aurora_d3d12_DestroyCommandQueue(D3D12DDI_HDEVICE hDevice,
                                  D3D12DDI_HCOMMANDQUEUE hQueue)
@@ -260,9 +289,15 @@ aurora_d3d12_DestroyCommandQueue(D3D12DDI_HDEVICE hDevice,
       q->async_thread = NULL;
    }
    while (q->async_head) {
-      struct aurora_d3d12_async_submit *n = q->async_head->next;
-      free(q->async_head);
-      q->async_head = n;
+      struct aurora_d3d12_async_submit *item = q->async_head;
+      q->async_head = item->next;
+      if (item->out_val != 0u)
+         signal_outbound_from_cpu(dev, q, item->out_val);
+      if (item->retire_prep_id != 0u) {
+         retire_prep_end(dev, item->retire_idx, item->retire_prep_id, 0u);
+         item->retire_prep_id = 0u;
+      }
+      async_submit_free(item);
    }
    q->async_tail = NULL;
    if (q->async_fence_event) {
@@ -557,6 +592,119 @@ signal_outbound_from_cpu(struct aurora_d3d12_device *dev,
       dev->rt_device.handle, &sc);
 }
 
+static uint32_t
+sparse_collect_queue_waits(struct aurora_d3d12_device *dev,
+                           struct aurora_d3d12_queue *q,
+                           VkSemaphore *wait_sems,
+                           uint64_t *wait_vals,
+                           bool *need_wait_idle_out)
+{
+   uint32_t wait_cnt = 0;
+   bool need_wait_idle = false;
+   if (q) {
+      need_wait_idle =
+         InterlockedCompareExchange(&q->submitted_without_retire_sem, 0, 0) != 0;
+      uint32_t tl_cnt = dev->retire_timeline_count;
+      if (tl_cnt > ARRAY_SIZE(q->submitted_retire_seq))
+         tl_cnt = ARRAY_SIZE(q->submitted_retire_seq);
+      for (uint32_t t = 0; t < tl_cnt; t++) {
+         uint64_t seq = __atomic_load_n(&q->submitted_retire_seq[t],
+                                        __ATOMIC_ACQUIRE);
+         if (seq == 0u)
+            continue;
+         VkSemaphore sem = dev->retire_timelines[t].sem;
+         if (sem != VK_NULL_HANDLE) {
+            wait_sems[wait_cnt] = sem;
+            wait_vals[wait_cnt] = seq;
+            wait_cnt++;
+         } else {
+            need_wait_idle = true;
+         }
+      }
+   }
+   if (need_wait_idle_out)
+      *need_wait_idle_out = need_wait_idle;
+   return wait_cnt;
+}
+
+static void
+sparse_execute_binds_on_vk(struct aurora_d3d12_device *dev,
+                           struct aurora_d3d12_queue *q,
+                           const VkBindSparseInfo *bind_info,
+                           bool check_shutdown)
+{
+   if (!dev || !dev->hk_ready || !dev->vkt || !dev->vkt->QueueBindSparse)
+      return;
+   VkQueue sq = dev->vk_queues[AURORA_QCLASS_DIRECT][0];
+   SRWLOCK *slock = dev->vk_queue_lock_ptrs[AURORA_QCLASS_DIRECT][0];
+   if (!sq || !slock)
+      return;
+
+   VkSemaphore wait_sems[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint64_t wait_vals[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   bool need_wait_idle = false;
+   uint32_t wait_cnt =
+      sparse_collect_queue_waits(dev, q, wait_sems, wait_vals, &need_wait_idle);
+
+   if (need_wait_idle && q && q->vk_queue && q->vk_queue_lock &&
+       dev->vkt->QueueWaitIdle) {
+      AcquireSRWLockExclusive(q->vk_queue_lock);
+      dev->vkt->QueueWaitIdle(q->vk_queue);
+      ReleaseSRWLockExclusive(q->vk_queue_lock);
+   }
+
+   if (wait_cnt > 0 && dev->vkt->WaitSemaphores) {
+      VkSemaphoreWaitInfo wi = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+         .semaphoreCount = wait_cnt,
+         .pSemaphores = wait_sems,
+         .pValues = wait_vals,
+      };
+      if (check_shutdown && q) {
+         while (!InterlockedCompareExchange(&q->async_shutdown, 0, 0)) {
+            VkResult wr = dev->vkt->WaitSemaphores(dev->vk_device, &wi, 50000000ull);
+            if (wr == VK_SUCCESS)
+               break;
+            if (wr != VK_TIMEOUT) {
+               aurora_d3d12_log("async sparse WaitSemaphores failed vr=%d",
+                                (int)wr);
+               return;
+            }
+         }
+         if (InterlockedCompareExchange(&q->async_shutdown, 0, 0) != 0)
+            return;
+      } else {
+         VkResult wr = dev->vkt->WaitSemaphores(dev->vk_device, &wi, UINT64_MAX);
+         if (wr != VK_SUCCESS) {
+            aurora_d3d12_log("sparse_submit_binds WaitSemaphores failed vr=%d",
+                             (int)wr);
+            if (wr == VK_ERROR_DEVICE_LOST)
+               return;
+         }
+      }
+   }
+
+   VkBindSparseInfo bsi = *bind_info;
+   VkTimelineSemaphoreSubmitInfo tsi;
+   if (wait_cnt > 0) {
+      tsi = (VkTimelineSemaphoreSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+         .pNext = bsi.pNext,
+         .waitSemaphoreValueCount = wait_cnt,
+         .pWaitSemaphoreValues = wait_vals,
+      };
+      bsi.pNext = &tsi;
+      bsi.waitSemaphoreCount = wait_cnt;
+      bsi.pWaitSemaphores = wait_sems;
+   }
+
+   AcquireSRWLockExclusive(slock);
+   VkResult vr = dev->vkt->QueueBindSparse(sq, 1, &bsi, VK_NULL_HANDLE);
+   ReleaseSRWLockExclusive(slock);
+   if (vr != VK_SUCCESS)
+      aurora_d3d12_log("QueueBindSparse failed vr=%d", (int)vr);
+}
+
 static DWORD WINAPI
 async_submit_worker_proc(LPVOID param)
 {
@@ -617,84 +765,101 @@ async_submit_worker_proc(LPVOID param)
       }
 
       if (!InterlockedCompareExchange(&q->async_shutdown, 0, 0)) {
-         AcquireSRWLockExclusive(item->submit_lock);
-         aurora_d3d12_begin_submit_ctx_capture(dev);
-         VkSemaphoreSubmitInfo sig_info = {0};
-         uint64_t next_seq = 0;
-         bool has_sig = false;
-         if (item->retire_idx < dev->retire_timeline_count &&
-             dev->retire_timelines[item->retire_idx].sem) {
-            next_seq = dev->retire_timelines[item->retire_idx].submitted_seq + 1u;
-            sig_info = (VkSemaphoreSubmitInfo){
-               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-               .semaphore = dev->retire_timelines[item->retire_idx].sem,
-               .value = next_seq,
-               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            };
-            has_sig = true;
-         }
-         VkSubmitInfo2 si = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            .commandBufferInfoCount = item->count,
-            .pCommandBufferInfos = item->cbs,
-            .signalSemaphoreInfoCount = has_sig ? 1u : 0u,
-            .pSignalSemaphoreInfos = has_sig ? &sig_info : NULL,
-         };
-         VkResult vr = dev->vkt->QueueSubmit2(item->submit_vkq, 1, &si, VK_NULL_HANDLE);
-         if (vr == VK_SUCCESS)
-            queue_record_submitted_seq(q, item->retire_idx, next_seq, has_sig);
-         retire_prep_end(dev, item->retire_idx, item->retire_prep_id,
-                         (vr == VK_SUCCESS && has_sig) ? next_seq : 0u);
-         item->retire_prep_id = 0u;
-         D3DKMT_HANDLE sync_arr[HK_QUEUE_SIBLINGS_MAX + 1];
-         UINT64 val_arr[HK_QUEUE_SIBLINGS_MAX + 1];
-         uint32_t n_fences = 0;
-         if (vr == VK_SUCCESS) {
-            n_fences = flush_and_collect_vkq_fences(
-               dev, item->submit_vkq, sync_arr, val_arr, ARRAY_SIZE(sync_arr));
-         }
-         HANDLE cap_ctxs[8];
-         uint32_t n_ctxs = aurora_d3d12_end_submit_ctx_capture(cap_ctxs, ARRAY_SIZE(cap_ctxs));
-
-         bool signaled = false;
-         if (vr == VK_SUCCESS && n_ctxs >= 1 &&
-             dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
-            bool wait_ok = true;
-            if (n_fences > 1 &&
-                dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
-               D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wg;
-               memset(&wg, 0, sizeof(wg));
-               wg.hContext = cap_ctxs[0];
-               wg.ObjectCount = n_fences;
-               wg.ObjectHandleArray = sync_arr;
-               wg.MonitoredFenceValueArray = val_arr;
-               if (FAILED(dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
-                      dev->rt_device.handle, &wg)))
-                  wait_ok = false;
-            } else if (n_fences > 1) {
-               wait_ok = false;
+         if (item->kind == AURORA_ASYNC_SPARSE_BIND) {
+            if (!item->sparse.res_ref ||
+                aurora_d3d12_res_ref_live(item->sparse.res_ref)) {
+               VkBindSparseInfo bsi = {
+                  .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+                  .bufferBindCount = item->sparse.buf_info_count,
+                  .pBufferBinds = item->sparse.buf_infos,
+                  .imageOpaqueBindCount = item->sparse.opaque_info_count,
+                  .pImageOpaqueBinds = item->sparse.opaque_infos,
+                  .imageBindCount = item->sparse.img_info_count,
+                  .pImageBinds = item->sparse.img_infos,
+               };
+               sparse_execute_binds_on_vk(dev, q, &bsi, true);
             }
-            if (wait_ok) {
-               D3DKMT_HANDLE osync[1] = { q->outbound_sync };
-               UINT64 oval[1] = { item->out_val };
-               D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
-               memset(&sg, 0, sizeof(sg));
-               sg.hContext = cap_ctxs[0];
-               sg.ObjectCount = 1;
-               sg.ObjectHandleArray = osync;
-               sg.MonitoredFenceValueArray = oval;
-               if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
-                      dev->rt_device.handle, &sg))) {
-                  signaled = true;
+            signal_outbound_from_cpu(dev, q, item->out_val);
+         } else {
+            AcquireSRWLockExclusive(item->submit_lock);
+            aurora_d3d12_begin_submit_ctx_capture(dev);
+            VkSemaphoreSubmitInfo sig_info = {0};
+            uint64_t next_seq = 0;
+            bool has_sig = false;
+            if (item->retire_idx < dev->retire_timeline_count &&
+                dev->retire_timelines[item->retire_idx].sem) {
+               next_seq = dev->retire_timelines[item->retire_idx].submitted_seq + 1u;
+               sig_info = (VkSemaphoreSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = dev->retire_timelines[item->retire_idx].sem,
+                  .value = next_seq,
+                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               };
+               has_sig = true;
+            }
+            VkSubmitInfo2 si = {
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+               .commandBufferInfoCount = item->count,
+               .pCommandBufferInfos = item->cbs,
+               .signalSemaphoreInfoCount = has_sig ? 1u : 0u,
+               .pSignalSemaphoreInfos = has_sig ? &sig_info : NULL,
+            };
+            VkResult vr = dev->vkt->QueueSubmit2(item->submit_vkq, 1, &si, VK_NULL_HANDLE);
+            if (vr == VK_SUCCESS)
+               queue_record_submitted_seq(q, item->retire_idx, next_seq, has_sig);
+            retire_prep_end(dev, item->retire_idx, item->retire_prep_id,
+                            (vr == VK_SUCCESS && has_sig) ? next_seq : 0u);
+            item->retire_prep_id = 0u;
+            D3DKMT_HANDLE sync_arr[HK_QUEUE_SIBLINGS_MAX + 1];
+            UINT64 val_arr[HK_QUEUE_SIBLINGS_MAX + 1];
+            uint32_t n_fences = 0;
+            if (vr == VK_SUCCESS) {
+               n_fences = flush_and_collect_vkq_fences(
+                  dev, item->submit_vkq, sync_arr, val_arr, ARRAY_SIZE(sync_arr));
+            }
+            HANDLE cap_ctxs[8];
+            uint32_t n_ctxs = aurora_d3d12_end_submit_ctx_capture(cap_ctxs, ARRAY_SIZE(cap_ctxs));
+
+            bool signaled = false;
+            if (vr == VK_SUCCESS && n_ctxs >= 1 &&
+                dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+               bool wait_ok = true;
+               if (n_fences > 1 &&
+                   dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+                  D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wg;
+                  memset(&wg, 0, sizeof(wg));
+                  wg.hContext = cap_ctxs[0];
+                  wg.ObjectCount = n_fences;
+                  wg.ObjectHandleArray = sync_arr;
+                  wg.MonitoredFenceValueArray = val_arr;
+                  if (FAILED(dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+                         dev->rt_device.handle, &wg)))
+                     wait_ok = false;
+               } else if (n_fences > 1) {
+                  wait_ok = false;
+               }
+               if (wait_ok) {
+                  D3DKMT_HANDLE osync[1] = { q->outbound_sync };
+                  UINT64 oval[1] = { item->out_val };
+                  D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
+                  memset(&sg, 0, sizeof(sg));
+                  sg.hContext = cap_ctxs[0];
+                  sg.ObjectCount = 1;
+                  sg.ObjectHandleArray = osync;
+                  sg.MonitoredFenceValueArray = oval;
+                  if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+                         dev->rt_device.handle, &sg))) {
+                     signaled = true;
+                  }
                }
             }
+            if (!signaled) {
+               if (vr == VK_SUCCESS && n_fences > 0)
+                  dev->vkt->QueueWaitIdle(item->submit_vkq);
+               signal_outbound_from_cpu(dev, q, item->out_val);
+            }
+            ReleaseSRWLockExclusive(item->submit_lock);
          }
-         if (!signaled) {
-            if (vr == VK_SUCCESS && n_fences > 0)
-               dev->vkt->QueueWaitIdle(item->submit_vkq);
-            signal_outbound_from_cpu(dev, q, item->out_val);
-         }
-         ReleaseSRWLockExclusive(item->submit_lock);
       } else {
          signal_outbound_from_cpu(dev, q, item->out_val);
       }
@@ -703,7 +868,7 @@ async_submit_worker_proc(LPVOID param)
          retire_prep_end(dev, item->retire_idx, item->retire_prep_id, 0u);
          item->retire_prep_id = 0u;
       }
-      free(item);
+      async_submit_free(item);
       InterlockedDecrement(&q->async_pending);
    }
    return 0;
@@ -1357,9 +1522,228 @@ sparse_img_append_bind(VkSparseImageMemoryBind **arr, uint32_t *cnt,
    return true;
 }
 
+static bool
+sparse_queue_has_open_work_locked(struct aurora_d3d12_device *dev,
+                                  struct aurora_d3d12_queue *q)
+{
+   if (!q)
+      return false;
+   if (InterlockedCompareExchange(&q->async_pending, 0, 0) != 0)
+      return true;
+   if (InterlockedCompareExchange(&dev->ddi_fence_ops_observed, 0, 0) == 0)
+      return true;
+   if (InterlockedCompareExchange(&q->has_pending_wddm_wait, 0, 0) != 0)
+      return true;
+   if (q->inbound_cpu_va && *q->inbound_cpu_va < q->inbound_val)
+      return true;
+   if (InterlockedCompareExchange(&q->submitted_without_retire_sem, 0, 0) != 0)
+      return true;
+
+   uint32_t tl_cnt = dev->retire_timeline_count;
+   if (tl_cnt > ARRAY_SIZE(q->submitted_retire_seq))
+      tl_cnt = ARRAY_SIZE(q->submitted_retire_seq);
+   for (uint32_t t = 0; t < tl_cnt; t++) {
+      uint64_t seq = __atomic_load_n(&q->submitted_retire_seq[t],
+                                     __ATOMIC_ACQUIRE);
+      if (seq == 0u)
+         continue;
+      VkSemaphore sem = dev->retire_timelines[t].sem;
+      if (sem == VK_NULL_HANDLE || !dev->vkt->GetSemaphoreCounterValue)
+         return true;
+      uint64_t done = 0;
+      if (dev->vkt->GetSemaphoreCounterValue(dev->vk_device, sem, &done) !=
+             VK_SUCCESS ||
+          done < seq)
+         return true;
+   }
+   return false;
+}
+
+static struct aurora_d3d12_async_submit *
+sparse_clone_async_item(const VkBindSparseInfo *bind_info,
+                        struct aurora_d3d12_resource *res)
+{
+   struct aurora_d3d12_async_submit *item =
+      (struct aurora_d3d12_async_submit *)calloc(1, sizeof(*item));
+   if (!item)
+      return NULL;
+   item->kind = AURORA_ASYNC_SPARSE_BIND;
+
+   if (bind_info->bufferBindCount > 0 && bind_info->pBufferBinds) {
+      uint32_t n = bind_info->bufferBindCount;
+      item->sparse.buf_infos = (VkSparseBufferMemoryBindInfo *)calloc(
+         n, sizeof(*item->sparse.buf_infos));
+      item->sparse.buf_bind_arrays = (VkSparseMemoryBind **)calloc(
+         n, sizeof(*item->sparse.buf_bind_arrays));
+      if (!item->sparse.buf_infos || !item->sparse.buf_bind_arrays)
+         goto fail;
+      item->sparse.buf_info_count = n;
+      for (uint32_t i = 0; i < n; i++) {
+         item->sparse.buf_infos[i] = bind_info->pBufferBinds[i];
+         item->sparse.buf_infos[i].pBinds = NULL;
+         uint32_t bc = bind_info->pBufferBinds[i].bindCount;
+         if (bc > 0 && bind_info->pBufferBinds[i].pBinds) {
+            VkSparseMemoryBind *copy =
+               (VkSparseMemoryBind *)malloc((size_t)bc * sizeof(*copy));
+            if (!copy)
+               goto fail;
+            memcpy(copy, bind_info->pBufferBinds[i].pBinds,
+                   (size_t)bc * sizeof(*copy));
+            item->sparse.buf_bind_arrays[i] = copy;
+            item->sparse.buf_infos[i].pBinds = copy;
+         }
+      }
+   }
+
+   if (bind_info->imageOpaqueBindCount > 0 && bind_info->pImageOpaqueBinds) {
+      uint32_t n = bind_info->imageOpaqueBindCount;
+      item->sparse.opaque_infos = (VkSparseImageOpaqueMemoryBindInfo *)calloc(
+         n, sizeof(*item->sparse.opaque_infos));
+      item->sparse.opaque_bind_arrays = (VkSparseMemoryBind **)calloc(
+         n, sizeof(*item->sparse.opaque_bind_arrays));
+      if (!item->sparse.opaque_infos || !item->sparse.opaque_bind_arrays)
+         goto fail;
+      item->sparse.opaque_info_count = n;
+      for (uint32_t i = 0; i < n; i++) {
+         item->sparse.opaque_infos[i] = bind_info->pImageOpaqueBinds[i];
+         item->sparse.opaque_infos[i].pBinds = NULL;
+         uint32_t bc = bind_info->pImageOpaqueBinds[i].bindCount;
+         if (bc > 0 && bind_info->pImageOpaqueBinds[i].pBinds) {
+            VkSparseMemoryBind *copy =
+               (VkSparseMemoryBind *)malloc((size_t)bc * sizeof(*copy));
+            if (!copy)
+               goto fail;
+            memcpy(copy, bind_info->pImageOpaqueBinds[i].pBinds,
+                   (size_t)bc * sizeof(*copy));
+            item->sparse.opaque_bind_arrays[i] = copy;
+            item->sparse.opaque_infos[i].pBinds = copy;
+         }
+      }
+   }
+
+   if (bind_info->imageBindCount > 0 && bind_info->pImageBinds) {
+      uint32_t n = bind_info->imageBindCount;
+      item->sparse.img_infos = (VkSparseImageMemoryBindInfo *)calloc(
+         n, sizeof(*item->sparse.img_infos));
+      item->sparse.img_bind_arrays = (VkSparseImageMemoryBind **)calloc(
+         n, sizeof(*item->sparse.img_bind_arrays));
+      if (!item->sparse.img_infos || !item->sparse.img_bind_arrays)
+         goto fail;
+      item->sparse.img_info_count = n;
+      for (uint32_t i = 0; i < n; i++) {
+         item->sparse.img_infos[i] = bind_info->pImageBinds[i];
+         item->sparse.img_infos[i].pBinds = NULL;
+         uint32_t bc = bind_info->pImageBinds[i].bindCount;
+         if (bc > 0 && bind_info->pImageBinds[i].pBinds) {
+            VkSparseImageMemoryBind *copy =
+               (VkSparseImageMemoryBind *)malloc((size_t)bc * sizeof(*copy));
+            if (!copy)
+               goto fail;
+            memcpy(copy, bind_info->pImageBinds[i].pBinds,
+                   (size_t)bc * sizeof(*copy));
+            item->sparse.img_bind_arrays[i] = copy;
+            item->sparse.img_infos[i].pBinds = copy;
+         }
+      }
+   }
+
+   if (res && res->ref) {
+      aurora_d3d12_res_ref_add(res->ref);
+      item->sparse.res_ref = res->ref;
+   }
+   return item;
+
+fail:
+   async_submit_free(item);
+   return NULL;
+}
+
+/* Enqueue a sparse bind onto q's async worker list (caller holds q->exec_lock).
+ * Orders the bind on q->wddm_ctx_handle strictly after all prior Wait/ECL/
+ * sparse items via q->inbound_sync and holds subsequent WDDM Signal/ECL/sparse
+ * items behind q->outbound_sync without ever blocking the calling CPU thread. */
+static bool
+sparse_enqueue_async_locked(struct aurora_d3d12_device *dev,
+                            struct aurora_d3d12_queue *q,
+                            struct aurora_d3d12_resource *res,
+                            const VkBindSparseInfo *bind_info)
+{
+   if (!dev->hk_using_rt_bridge || !q->has_wddm_ctx || !q->wddm_ctx_handle ||
+       !q->inbound_sync || !q->outbound_sync || !q->inbound_cpu_va ||
+       !dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb ||
+       !dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb ||
+       !dev->kt_callbacks.pfnWaitForSynchronizationObjectFromCpuCb ||
+       !dev->kt_callbacks.pfnSignalSynchronizationObjectFromCpuCb)
+      return false;
+
+   struct aurora_d3d12_async_submit *item =
+      sparse_clone_async_item(bind_info, res);
+   if (!item)
+      return false;
+
+   if (!ensure_async_worker(q)) {
+      async_submit_free(item);
+      return false;
+   }
+
+   uint64_t sig_val = q->inbound_val + 1u;
+   D3DKMT_HANDLE isync[1] = { q->inbound_sync };
+   UINT64 ival[1] = { sig_val };
+   D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sig;
+   memset(&sig, 0, sizeof(sig));
+   sig.hContext = q->wddm_ctx_handle;
+   sig.ObjectCount = 1;
+   sig.ObjectHandleArray = isync;
+   sig.MonitoredFenceValueArray = ival;
+   HRESULT shr = dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+      dev->rt_device.handle, &sig);
+   if (FAILED(shr)) {
+      aurora_d3d12_log("sparse async inbound SignalFromGpu failed hr=0x%08x",
+                       (unsigned)shr);
+      async_submit_free(item);
+      return false;
+   }
+   q->inbound_val = sig_val;
+
+   uint64_t out_val = q->outbound_val + 1u;
+   D3DKMT_HANDLE osync[1] = { q->outbound_sync };
+   UINT64 oval[1] = { out_val };
+   D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU ow;
+   memset(&ow, 0, sizeof(ow));
+   ow.hContext = q->wddm_ctx_handle;
+   ow.ObjectCount = 1;
+   ow.ObjectHandleArray = osync;
+   ow.MonitoredFenceValueArray = oval;
+   HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+      dev->rt_device.handle, &ow);
+   if (FAILED(whr)) {
+      aurora_d3d12_log("sparse async outbound WaitFromGpu failed hr=0x%08x",
+                       (unsigned)whr);
+      async_submit_free(item);
+      return false;
+   }
+   q->outbound_val = out_val;
+
+   InterlockedExchange(&q->has_pending_wddm_wait, 0);
+   item->in_val = sig_val;
+   item->out_val = out_val;
+
+   AcquireSRWLockExclusive(&q->async_lock);
+   InterlockedIncrement(&q->async_pending);
+   if (q->async_tail)
+      q->async_tail->next = item;
+   else
+      q->async_head = item;
+   q->async_tail = item;
+   WakeConditionVariable(&q->async_cv);
+   ReleaseSRWLockExclusive(&q->async_lock);
+   return true;
+}
+
 static void
 sparse_submit_binds(struct aurora_d3d12_device *dev,
                     struct aurora_d3d12_queue *q,
+                    struct aurora_d3d12_resource *res,
                     const VkBindSparseInfo *bind_info)
 {
    if (!dev || !dev->hk_ready || !dev->vkt || !dev->vkt->QueueBindSparse)
@@ -1370,78 +1754,31 @@ sparse_submit_binds(struct aurora_d3d12_device *dev,
       return;
 
    /* D3D12 orders UpdateTileMappings/CopyTileMappings strictly after earlier
-    * ExecuteCommandLists on the same command queue `q`. Borealis executes
-    * VM_BIND on the CPU (waiting on submission->waits only on AGX3-path chips
-    * and immediately on G13/G14), so wait for `q`'s last submitted timeline
-    * value(s) BEFORE calling QueueBindSparse AND pass them as timeline waits
-    * on VkBindSparseInfo so UAT mappings can never change under in-flight
-    * draws on any chip. */
-   VkSemaphore wait_sems[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
-   uint64_t wait_vals[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
-   uint32_t wait_cnt = 0;
-   bool need_wait_idle = false;
+    * Wait/ExecuteCommandLists/sparse ops on `q` and strictly before later ones,
+    * while forbidding blocking the caller thread on a Wait-Before-Signal fence.
+    * When `q` is completely idle, execute QueueBindSparse inline under exec_lock
+    * with zero copies or waits; otherwise enqueue onto `q`'s async worker list
+    * bridged through inbound_sync / outbound_sync on q->wddm_ctx_handle. */
    if (q) {
       AcquireSRWLockExclusive(&q->exec_lock);
-      need_wait_idle =
-         InterlockedCompareExchange(&q->submitted_without_retire_sem, 0, 0) != 0;
-      uint32_t tl_cnt = dev->retire_timeline_count;
-      if (tl_cnt > ARRAY_SIZE(q->submitted_retire_seq))
-         tl_cnt = ARRAY_SIZE(q->submitted_retire_seq);
-      for (uint32_t t = 0; t < tl_cnt; t++) {
-         uint64_t seq = __atomic_load_n(&q->submitted_retire_seq[t],
-                                        __ATOMIC_ACQUIRE);
-         if (seq == 0u)
-            continue;
-         VkSemaphore sem = dev->retire_timelines[t].sem;
-         if (sem != VK_NULL_HANDLE) {
-            wait_sems[wait_cnt] = sem;
-            wait_vals[wait_cnt] = seq;
-            wait_cnt++;
-         } else {
-            need_wait_idle = true;
-         }
+      sync_pending_vkq_exec_locked(dev, q);
+      if (!sparse_queue_has_open_work_locked(dev, q)) {
+         AcquireSRWLockExclusive(slock);
+         VkResult vr = dev->vkt->QueueBindSparse(sq, 1, bind_info, VK_NULL_HANDLE);
+         ReleaseSRWLockExclusive(slock);
+         ReleaseSRWLockExclusive(&q->exec_lock);
+         if (vr != VK_SUCCESS)
+            aurora_d3d12_log("QueueBindSparse failed vr=%d", (int)vr);
+         return;
+      }
+      if (sparse_enqueue_async_locked(dev, q, res, bind_info)) {
+         ReleaseSRWLockExclusive(&q->exec_lock);
+         return;
       }
       ReleaseSRWLockExclusive(&q->exec_lock);
-
-      if (need_wait_idle && q->vk_queue && q->vk_queue_lock &&
-          dev->vkt->QueueWaitIdle) {
-         AcquireSRWLockExclusive(q->vk_queue_lock);
-         dev->vkt->QueueWaitIdle(q->vk_queue);
-         ReleaseSRWLockExclusive(q->vk_queue_lock);
-      }
-      if (wait_cnt > 0 && dev->vkt->WaitSemaphores) {
-         VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = wait_cnt,
-            .pSemaphores = wait_sems,
-            .pValues = wait_vals,
-         };
-         VkResult wr = dev->vkt->WaitSemaphores(dev->vk_device, &wi, UINT64_MAX);
-         if (wr != VK_SUCCESS)
-            aurora_d3d12_log("sparse_submit_binds WaitSemaphores failed vr=%d",
-                             (int)wr);
-      }
    }
 
-   VkBindSparseInfo bsi = *bind_info;
-   VkTimelineSemaphoreSubmitInfo tsi;
-   if (wait_cnt > 0) {
-      tsi = (VkTimelineSemaphoreSubmitInfo){
-         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-         .pNext = bsi.pNext,
-         .waitSemaphoreValueCount = wait_cnt,
-         .pWaitSemaphoreValues = wait_vals,
-      };
-      bsi.pNext = &tsi;
-      bsi.waitSemaphoreCount = wait_cnt;
-      bsi.pWaitSemaphores = wait_sems;
-   }
-
-   AcquireSRWLockExclusive(slock);
-   VkResult vr = dev->vkt->QueueBindSparse(sq, 1, &bsi, VK_NULL_HANDLE);
-   ReleaseSRWLockExclusive(slock);
-   if (vr != VK_SUCCESS)
-      aurora_d3d12_log("QueueBindSparse failed vr=%d", (int)vr);
+   sparse_execute_binds_on_vk(dev, q, bind_info, false);
 }
 
 static VOID APIENTRY
@@ -1459,12 +1796,11 @@ aurora_d3d12_UpdateTileMappings(
       (struct aurora_d3d12_resource *)hRes.pDrvPrivate;
    struct aurora_d3d12_heap *heap =
       (struct aurora_d3d12_heap *)hHeap.pDrvPrivate;
-   if (q) {
-      aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
-   }
-   if (!q || !q->dev || !res || !res->is_sparse_vk || NumRegions == 0)
+   if (!q || !q->dev || !res || !res->is_sparse_vk || NumRegions == 0) {
+      if (q)
+         aurora_d3d12_queue_sync_pending(q);
       return;
+   }
 
    struct aurora_d3d12_device *dev = q->dev;
    struct aurora_tile_range_iter it;
@@ -1510,7 +1846,7 @@ aurora_d3d12_UpdateTileMappings(
             .bufferBindCount = 1,
             .pBufferBinds = &sbi,
          };
-         sparse_submit_binds(dev, q, &bsi);
+         sparse_submit_binds(dev, q, res, &bsi);
       }
       free(binds);
    } else if (!res->is_buffer && res->vk_image) {
@@ -1673,7 +2009,7 @@ aurora_d3d12_UpdateTileMappings(
             .imageBindCount = img_cnt > 0 ? 1u : 0u,
             .pImageBinds = img_cnt > 0 ? &simbi : NULL,
          };
-         sparse_submit_binds(dev, q, &bsi);
+         sparse_submit_binds(dev, q, res, &bsi);
       }
       free(img_binds);
       free(op_binds);
@@ -1694,13 +2030,12 @@ aurora_d3d12_CopyTileMappings(
       (struct aurora_d3d12_resource *)hDst.pDrvPrivate;
    struct aurora_d3d12_resource *src =
       (struct aurora_d3d12_resource *)hSrc.pDrvPrivate;
-   if (q) {
-      aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
-   }
    if (!q || !q->dev || !dst || !src || !dst->is_sparse_vk || !src->is_sparse_vk ||
-       !dst->tile_bindings || !src->tile_bindings || dst->is_buffer != src->is_buffer)
+       !dst->tile_bindings || !src->tile_bindings || dst->is_buffer != src->is_buffer) {
+      if (q)
+         aurora_d3d12_queue_sync_pending(q);
       return;
+   }
 
    struct aurora_d3d12_device *dev = q->dev;
    if (dst == src) {
@@ -1749,7 +2084,7 @@ aurora_d3d12_CopyTileMappings(
                   .bufferBindCount = 1,
                   .pBufferBinds = &sbi,
                };
-               sparse_submit_binds(dev, q, &bsi);
+               sparse_submit_binds(dev, q, dst, &bsi);
             }
             free(binds);
             free(snap);
@@ -1922,7 +2257,7 @@ aurora_d3d12_CopyTileMappings(
             .imageBindCount = img_cnt > 0 ? 1u : 0u,
             .pImageBinds = img_cnt > 0 ? &simbi : NULL,
          };
-         sparse_submit_binds(dev, q, &bsi);
+         sparse_submit_binds(dev, q, dst, &bsi);
       }
       free(img_binds);
       free(op_binds);

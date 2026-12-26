@@ -937,8 +937,27 @@ struct aurora_d3d12_sched_group {
    D3D12DDI_HRTSCHEDULINGGROUP_0050 rt_group;
 };
 
+enum aurora_d3d12_async_kind {
+   AURORA_ASYNC_CMDLIST = 0,
+   AURORA_ASYNC_SPARSE_BIND = 1,
+};
+
+struct aurora_d3d12_async_sparse_payload {
+   struct aurora_d3d12_res_ref *res_ref;
+   uint32_t buf_info_count;
+   VkSparseBufferMemoryBindInfo *buf_infos;
+   VkSparseMemoryBind **buf_bind_arrays;
+   uint32_t opaque_info_count;
+   VkSparseImageOpaqueMemoryBindInfo *opaque_infos;
+   VkSparseMemoryBind **opaque_bind_arrays;
+   uint32_t img_info_count;
+   VkSparseImageMemoryBindInfo *img_infos;
+   VkSparseImageMemoryBind **img_bind_arrays;
+};
+
 struct aurora_d3d12_async_submit {
    struct aurora_d3d12_async_submit *next;
+   enum aurora_d3d12_async_kind kind;
    VkQueue submit_vkq;
    SRWLOCK *submit_lock;
    uint32_t retire_idx;
@@ -947,6 +966,7 @@ struct aurora_d3d12_async_submit {
    uint64_t out_val;
    uint32_t count;
    VkCommandBufferSubmitInfo cbs[64];
+   struct aurora_d3d12_async_sparse_payload sparse;
 };
 
 struct aurora_d3d12_queue {
