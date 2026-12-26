@@ -2192,6 +2192,129 @@ agx3_cleanup_single_use_texture_publications(agx_context *ctx)
    return cleanup_single_use_texture_publications(ctx, true);
 }
 
+static bool inline_staging_barrier(const agx_instr *I, bool allow_cf_end);
+
+static bool
+ssa_has_same_block_async_producer(agx_instr *const *defs,
+                                  agx_block *const *def_block,
+                                  unsigned alloc, const agx_block *block,
+                                  agx_index idx, unsigned depth)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.value >= alloc || depth > 4 ||
+       def_block[idx.value] != block)
+      return false;
+   const agx_instr *I = defs[idx.value];
+   if (!I)
+      return false;
+   if (agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_LOAD ||
+       agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_ATOMIC ||
+       I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->op == AGX_OPCODE_TEXTURE_LOAD ||
+       I->op == AGX_OPCODE_IMAGE_LOAD ||
+       I->op == AGX_OPCODE_LD_TILE)
+      return true;
+   if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_SPLIT ||
+       I->op == AGX_OPCODE_MOV) {
+      agx_foreach_ssa_src(I, s) {
+         if (ssa_has_same_block_async_producer(defs, def_block, alloc, block,
+                                               I->src[s], depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether a single-use same-block scalar publication whose sole consumer is
+ * `sample` will be reverted by agx3_cleanup_single_use_texture_publications()
+ * into a split-coord sample eligible for agx3_fuse_inline_staging(). When
+ * `sample` also reads an async-loaded texture or sampler descriptor in the
+ * same block and has a remaining staging op (e.g. packed level word, array
+ * layer, shadow ref, gradient, offset, or reg LOD/bias), keeping it as a
+ * published resource forces SMP to wait on both the publication slot and the
+ * descriptor producer slot (emitting a wait carrier because SMP encodes only
+ * one wait slot), whereas inline staging folds the descriptor wait onto the
+ * remaining staging op without burning a publication resource. */
+static bool
+single_use_bindless_pub_for_inline(const agx_context *ctx,
+                                   agx_instr *const *defs,
+                                   agx_block *const *def_block,
+                                   const agx_block *pub_block,
+                                   const agx_instr *pub,
+                                   const agx_instr *sample)
+{
+   if (!agx3_supports_level_word(&ctx->key->dev) || !pub || !sample ||
+       pub->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+       pub->agx3_tex_coords_staged)
+      return false;
+   if (sample->op != AGX_OPCODE_TEXTURE_SAMPLE || sample->nr_srcs != 6 ||
+       sample->agx3_split_coords || sample->sparse || sample->query_lod ||
+       (sample->dim != AGX_DIM_2D && sample->dim != AGX_DIM_2D_ARRAY &&
+        sample->dim != AGX_DIM_3D))
+      return false;
+   if (!ssa_has_same_block_async_producer(defs, def_block, ctx->alloc,
+                                          pub_block, sample->src[3], 0) &&
+       !ssa_has_same_block_async_producer(defs, def_block, ctx->alloc,
+                                          pub_block, sample->src[4], 0))
+      return false;
+
+   const bool pub_level_word = agx3b_has_level_word(pub);
+   if (pub_level_word &&
+       (sample->shadow || !agx_is_null(sample->src[1]) || pub->nr_srcs != 3))
+      return false;
+
+   const bool has_remaining_stage =
+      pub_level_word || sample->dim == AGX_DIM_2D_ARRAY || sample->shadow ||
+      (sample->offset && !sample->offset_xyz) ||
+      sample->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+      sample->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN ||
+      sample->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN ||
+      ((sample->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+        sample->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+       sample->src[1].type != AGX_INDEX_IMMEDIATE);
+   if (!has_remaining_stage)
+      return false;
+
+   const agx_index c0 = pub->src[0];
+   const agx_index c1 = pub->src[1];
+   const agx_index c2 = sample->dim == AGX_DIM_2D_ARRAY
+      ? (pub->nr_srcs == 4 ? pub->src[3] : agx_zero())
+      : (sample->dim == AGX_DIM_3D ? pub->src[2] : agx_null());
+   const agx_index ref = sample->shadow ? pub->src[2] : agx_null();
+   const agx_index level = pub_level_word ? pub->src[2] : sample->src[1];
+
+   if (!agx3b_scalar_publication_source(c0, true) ||
+       !agx3b_scalar_publication_source(c1, true) ||
+       (sample->dim == AGX_DIM_3D &&
+        !agx3b_scalar_publication_source(c2, true)) ||
+       (sample->dim == AGX_DIM_2D_ARRAY && pub->nr_srcs == 4 &&
+        c2.type != AGX_INDEX_NORMAL) ||
+       (sample->shadow && ref.type != AGX_INDEX_NORMAL) ||
+       (pub_level_word && !agx3b_scalar_publication_source(level, true)))
+      return false;
+
+   const agx_index coords[3] = {c0, c1, c2};
+   for (unsigned c = 0; c < 3; ++c) {
+      if (coords[c].type != AGX_INDEX_NORMAL)
+         continue;
+      for (unsigned s = 1; s < 6; ++s) {
+         const agx_index other = (s == 1 && pub_level_word)
+            ? level
+            : (s == 5 && sample->shadow) ? ref : sample->src[s];
+         if (other.type == AGX_INDEX_NORMAL &&
+             other.value == coords[c].value)
+            return false;
+      }
+   }
+
+   for (struct list_head *cur = pub->link.next; cur != &sample->link;
+        cur = cur->next) {
+      const agx_instr *I = list_entry(cur, agx_instr, link);
+      if (inline_staging_barrier(I, false))
+         return false;
+   }
+   return true;
+}
+
 bool
 agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
@@ -2243,12 +2366,15 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    if (uses == stack_uses)
       memset(stack_uses, 0, ctx->alloc * sizeof(*uses));
    bool immutable = true;
+   unsigned max_res = 0;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          immutable &= I->op != AGX_OPCODE_UNIFORM_STORE &&
                       I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
                       I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
                       I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+         max_res = MAX3(max_res, agx_publication_resource(I),
+                        agx_texture_resource(I));
          agx_foreach_ssa_src(I, i)
             uses[I->src[i].value]++;
          agx_foreach_ssa_dest(I, i) {
@@ -2256,6 +2382,55 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
             def_block[I->dest[i].value] = block;
          }
       }
+   }
+   agx_instr **defer_inline_consumer = NULL;
+   if (max_res && agx3_supports_level_word(&ctx->key->dev)) {
+      unsigned *res_uses = calloc(max_res + 1, sizeof(*res_uses));
+      unsigned *res_rem = calloc(max_res + 1, sizeof(*res_rem));
+      agx_block **res_pub_block = calloc(max_res + 1, sizeof(*res_pub_block));
+      defer_inline_consumer = calloc(max_res + 1, sizeof(*defer_inline_consumer));
+      if (res_uses && res_rem && res_pub_block && defer_inline_consumer) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               unsigned id = agx_texture_resource(I);
+               if (id && id <= max_res) {
+                  res_uses[id]++;
+                  res_rem[id]++;
+               }
+               unsigned pid = agx_publication_resource(I);
+               if (pid && pid <= max_res)
+                  res_pub_block[pid] = block;
+            }
+         }
+         agx_foreach_block(ctx, block) {
+            unsigned live_pubs = 0;
+            agx_foreach_instr_in_block(block, I) {
+               unsigned pid = agx_publication_resource(I);
+               if (pid && pid <= max_res && res_uses[pid] > 0)
+                  live_pubs++;
+               unsigned id = agx_texture_resource(I);
+               if (!id || id > max_res)
+                  continue;
+               bool other_live =
+                  live_pubs > (res_pub_block[id] == block ? 1u : 0u);
+               if (res_rem[id] > 0) {
+                  res_rem[id]--;
+                  if (res_rem[id] == 0 && res_pub_block[id] == block &&
+                      live_pubs > 0)
+                     live_pubs--;
+               }
+               if (!other_live && res_uses[id] == 1 &&
+                   res_pub_block[id] == block)
+                  defer_inline_consumer[id] = I;
+            }
+         }
+      } else {
+         free(defer_inline_consumer);
+         defer_inline_consumer = NULL;
+      }
+      free(res_uses);
+      free(res_rem);
+      free(res_pub_block);
    }
    bool measured = false;
    bool progress = false;
@@ -2268,6 +2443,14 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
           (publication->nr_srcs != 3 &&
            !agx_is_reg_layer_array_publication(publication)))
          continue;
+      if (defer_inline_consumer) {
+         const unsigned pid = agx_publication_resource(publication);
+         if (pid && pid <= max_res && defer_inline_consumer[pid] &&
+             single_use_bindless_pub_for_inline(ctx, defs, def_block,
+                                                pub_block, publication,
+                                                defer_inline_consumer[pid]))
+            continue;
+      }
       /* A level word is no float result a producer could stage. */
       const bool xy_only = agx_is_null(publication->src[2]) ||
                            agx3b_has_level_word(publication);
@@ -2456,6 +2639,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    }
    progress |= cleanup_single_use_texture_publications(ctx, false);
 
+   free(defer_inline_consumer);
    if (measured)
       agx_demand_info_fini(&demand_info);
    if (uses != stack_uses)
