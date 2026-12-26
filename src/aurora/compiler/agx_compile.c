@@ -13804,16 +13804,664 @@ agx_trig_cost(const nir_alu_instr *alu)
 }
 
 struct agx_loop_body_stats {
+   const nir_loop *loop;
    unsigned branch_ifs;
    unsigned scalar_cost;
+   unsigned uniform_loop_loads;
+   unsigned iv_bcsels;
    bool has_mem_or_sync;
    bool has_ray_query;
    bool graphics;
 };
 
+static bool
+agx_block_in_loop(const nir_block *block, const nir_loop *loop)
+{
+   for (const nir_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+      if (cf == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_def_is_induction_var(const nir_def *def, const nir_loop *loop)
+{
+   return loop->info && loop->info->induction_vars &&
+          _mesa_hash_table_search(loop->info->induction_vars, def) != NULL;
+}
+
+static bool
+agx_def_is_loop_iv_expr(const nir_def *def, const nir_loop *loop,
+                        unsigned depth, bool *saw_iv)
+{
+   if (depth > 8)
+      return false;
+
+   if (agx_def_is_induction_var(def, loop)) {
+      *saw_iv = true;
+      return true;
+   }
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return true;
+
+   if (!agx_block_in_loop(instr->block, loop))
+      return false;
+
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < nsrcs; ++i) {
+         if (!agx_def_is_loop_iv_expr(alu->src[i].src.ssa, loop, depth + 1,
+                                      saw_iv))
+            return false;
+      }
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+agx_def_is_const_select_tree(const nir_def *def, unsigned depth)
+{
+   if (depth > 8)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return true;
+
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_bcsel) {
+         return agx_def_is_const_select_tree(alu->src[1].src.ssa, depth + 1) &&
+                agx_def_is_const_select_tree(alu->src[2].src.ssa, depth + 1);
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx_def_is_uniform_in_loop(const nir_def *def, const nir_loop *loop,
+                           unsigned depth, bool *saw_iv)
+{
+   if (depth > 12)
+      return false;
+
+   if (agx_def_is_induction_var(def, loop)) {
+      *saw_iv = true;
+      return true;
+   }
+
+   const nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < nsrcs; ++i) {
+         if (!agx_def_is_uniform_in_loop(alu->src[i].src.ssa, loop, depth + 1,
+                                         saw_iv))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_deref: {
+      const nir_deref_instr *d = nir_instr_as_deref(instr);
+      switch (d->deref_type) {
+      case nir_deref_type_var:
+         return nir_deref_mode_is_one_of(d, nir_var_mem_ubo |
+                                               nir_var_mem_push_const |
+                                               nir_var_mem_constant |
+                                               nir_var_mem_ssbo);
+      case nir_deref_type_struct:
+      case nir_deref_type_cast:
+         return agx_def_is_uniform_in_loop(d->parent.ssa, loop, depth + 1,
+                                           saw_iv);
+      case nir_deref_type_array:
+      case nir_deref_type_ptr_as_array:
+         return agx_def_is_uniform_in_loop(d->parent.ssa, loop, depth + 1,
+                                           saw_iv) &&
+                agx_def_is_uniform_in_loop(d->arr.index.ssa, loop, depth + 1,
+                                           saw_iv);
+      default:
+         return false;
+      }
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_constant:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_load_vulkan_descriptor:
+         break;
+      case nir_intrinsic_load_ssbo:
+         if (!nir_intrinsic_has_access(intr) ||
+             !(nir_intrinsic_access(intr) &
+               (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)))
+            return false;
+         break;
+      case nir_intrinsic_load_deref: {
+         const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+         if (!d)
+            return false;
+         const bool ro_ssbo =
+            nir_deref_mode_is(d, nir_var_mem_ssbo) &&
+            nir_intrinsic_has_access(intr) &&
+            (nir_intrinsic_access(intr) &
+             (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+         if (!ro_ssbo &&
+             !nir_deref_mode_is_one_of(d, nir_var_mem_ubo |
+                                             nir_var_mem_push_const |
+                                             nir_var_mem_constant))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+      const unsigned nsrcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+      for (unsigned i = 0; i < nsrcs; ++i) {
+         if (!agx_def_is_uniform_in_loop(intr->src[i].ssa, loop, depth + 1,
+                                         saw_iv))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+agx_intr_is_uniform_loop_load(const nir_intrinsic_instr *intr,
+                              const nir_loop *loop)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_constant:
+   case nir_intrinsic_load_global_constant:
+      break;
+   case nir_intrinsic_load_ssbo:
+      if (!nir_intrinsic_has_access(intr) ||
+          !(nir_intrinsic_access(intr) &
+            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)))
+         return false;
+      break;
+   case nir_intrinsic_load_deref: {
+      const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      if (!d)
+         return false;
+      const bool ro_ssbo =
+         nir_deref_mode_is(d, nir_var_mem_ssbo) &&
+         nir_intrinsic_has_access(intr) &&
+         (nir_intrinsic_access(intr) &
+          (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+      if (!ro_ssbo &&
+          !nir_deref_mode_is_one_of(d, nir_var_mem_ubo | nir_var_mem_constant))
+         return false;
+      break;
+   }
+   default:
+      return false;
+   }
+
+   bool saw_iv = false;
+   const unsigned nsrcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+   for (unsigned i = 0; i < nsrcs; ++i) {
+      if (!agx_def_is_uniform_in_loop(intr->src[i].ssa, loop, 0, &saw_iv))
+         return false;
+   }
+   return saw_iv;
+}
+
+static void
+agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
+                   struct agx_loop_body_stats *st);
+
+static void
+agx_scan_loop_cf_node(const nir_cf_node *cf, const nir_if *terminator_if,
+                      struct agx_loop_body_stats *st)
+{
+   switch (cf->type) {
+   case nir_cf_node_block: {
+      const nir_block *block = nir_cf_node_as_block(cf);
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_alu: {
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            unsigned trig = st->graphics ? agx_trig_cost(alu) : 0;
+            st->scalar_cost += trig ? trig : alu->def.num_components;
+            if (st->loop && alu->op == nir_op_bcsel &&
+                (!agx_def_is_const_select_tree(alu->src[1].src.ssa, 0) ||
+                 !agx_def_is_const_select_tree(alu->src[2].src.ssa, 0))) {
+               bool saw_iv = false;
+               if (agx_def_is_loop_iv_expr(alu->src[0].src.ssa, st->loop, 0,
+                                           &saw_iv) &&
+                   saw_iv)
+                  st->iv_bcsels++;
+            }
+            break;
+         }
+         case nir_instr_type_phi:
+            st->scalar_cost += nir_instr_as_phi(instr)->def.num_components;
+            break;
+         case nir_instr_type_tex:
+            st->has_mem_or_sync = true;
+            st->scalar_cost += 4;
+            break;
+         case nir_instr_type_intrinsic: {
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            /* Ray queries may be indexed before gather_info, or already
+             * lowered to traversal intrinsics afterwards.
+             */
+            st->has_ray_query |=
+               nir_intrinsic_is_ray_query(intr->intrinsic) ||
+               intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
+               intr->intrinsic == nir_intrinsic_intersect_ray_agx ||
+               intr->intrinsic == nir_intrinsic_enter_query_agx;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_global_predicated_agx:
+            case nir_intrinsic_load_shared:
+            case nir_intrinsic_load_constant:
+            case nir_intrinsic_load_agx:
+            case nir_intrinsic_load_constant_agx:
+            case nir_intrinsic_load_scratch:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_store_shared:
+            case nir_intrinsic_store_scratch:
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_barrier:
+               st->has_mem_or_sync = true;
+               break;
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref &&
+                   nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
+                                                   nir_var_mem_ubo |
+                                                   nir_var_mem_global |
+                                                   nir_var_mem_shared))
+                  st->has_mem_or_sync = true;
+               break;
+            }
+            default:
+               break;
+            }
+            if (st->loop && agx_intr_is_uniform_loop_load(intr, st->loop))
+               st->uniform_loop_loads++;
+            st->scalar_cost += 1;
+            break;
+         }
+         case nir_instr_type_load_const:
+         case nir_instr_type_undef:
+         case nir_instr_type_jump:
+         case nir_instr_type_deref:
+            break;
+         default:
+            st->scalar_cost += 1;
+            break;
+         }
+      }
+      break;
+   }
+   case nir_cf_node_if: {
+      const nir_if *nif = nir_cf_node_as_if(cf);
+      if (nif != terminator_if)
+         st->branch_ifs++;
+      agx_scan_loop_body(&nif->then_list, terminator_if, st);
+      agx_scan_loop_body(&nif->else_list, terminator_if, st);
+      break;
+   }
+   case nir_cf_node_loop:
+      st->has_mem_or_sync = true;
+      break;
+   default:
+      break;
+   }
+}
+
 static void
 agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
                    struct agx_loop_body_stats *st)
+{
+   foreach_list_typed(nir_cf_node, cf, node, list)
+      agx_scan_loop_cf_node(cf, terminator_if, st);
+}
+
+/* Bound unrolled loop code size across stages to stay inside L1 I-cache.
+ *
+ * - Per-loop footprint cap (AGX_UNROLL_MAX_OPS): allows short filters and
+ *   compact loops (e.g. 32 iters x 32 scalar ops or 8 vec4 ops) to unroll
+ *   fully while keeping multi-hundred-op bodies (including 2..8-trip loops)
+ *   rolled.
+ * - Complex / early-exit cap (!exact_trip_count_known): complex unrolling
+ *   emits nested if-blocks rather than flattening control flow, so bound it
+ *   more tightly (especially when the body already contains branches).
+ * - Function-wide I-cache cap: when a shader already contains many operations
+ *   (e.g. sequential loops in an uber-shader), avoid unrolling medium loops
+ *   that add > AGX_UNROLL_SHADER_MIN_ADDED_OPS once the function exceeds
+ *   AGX_UNROLL_SHADER_MAX_OPS.
+ * - Local array & register-pressure unroll preservation:
+ *   agx_nir_lower_indexed_temps() lowers function_temp/shader_temp arrays
+ *   <= AGX_SCRATCH_ARRAY_THRESHOLD_B to register selects (zero scratch), and
+ *   nir_opt_large_constants() lowers larger constant-initialized tables (> 32 B
+ *   on compute, > AGX_SCRATCH_ARRAY_THRESHOLD_B on vertex/fragment) to
+ *   load_constant (zero scratch, zero select trees). Only keep a loop rolled
+ *   across dynamic loop-IV local array indexing when all non-constant-table
+ *   accesses are read-only and their combined size is
+ *   <= AGX_UNROLL_SMALL_ARRAY_LOAD_B (32 B, e.g. uint[4] + float[4] or
+ *   float[5]). Always allow unrolling for dynamically indexed local stores,
+ *   indirect shader I/O, samplers, cmat, larger non-constant-table arrays,
+ *   loops with >= AGX_UNROLL_MAX_HEADER_PHI_COMPS loop-carried scalar PHIs
+ *   (e.g. scalarized array-to-SSA register blocks), or loops with
+ *   >= AGX_UNROLL_MAX_IV_BCSELS loop-IV-switched runtime-value select trees.
+ * - Preamble hoisting preservation: unrolling a short exact loop (<= 4 trips)
+ *   with >= 8 loop-indexed uniform buffer loads turns those loads into
+ *   constant offsets that agx_nir_opt_preamble hoists out of per-thread
+ *   execution; keep such loops eligible for unrolling.
+ */
+#define AGX_UNROLL_MAX_OPS                1024
+#define AGX_UNROLL_COMPLEX_MAX_OPS        512
+#define AGX_UNROLL_COMPLEX_BRANCH_MAX_OPS 256
+#define AGX_UNROLL_SHADER_MAX_OPS         2048
+#define AGX_UNROLL_SHADER_MIN_ADDED_OPS   192
+#define AGX_UNROLL_SMALL_ARRAY_LOAD_B     32
+#define AGX_UNROLL_MAX_HEADER_PHI_COMPS   32
+#define AGX_UNROLL_MAX_IV_BCSELS          12
+#define AGX_UNROLL_PREAMBLE_MAX_TRIPS     4
+#define AGX_UNROLL_PREAMBLE_MIN_LOADS     8
+
+static bool
+agx_type_has_natural_size(const struct glsl_type *type)
+{
+   if (!type)
+      return false;
+
+   switch (type->base_type) {
+   case GLSL_TYPE_ARRAY:
+      return agx_type_has_natural_size(glsl_get_array_element(type));
+   case GLSL_TYPE_INTERFACE:
+   case GLSL_TYPE_STRUCT:
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         if (!agx_type_has_natural_size(glsl_get_struct_field(type, i)))
+            return false;
+      }
+      return true;
+   case GLSL_TYPE_SAMPLER:
+   case GLSL_TYPE_TEXTURE:
+   case GLSL_TYPE_IMAGE:
+   case GLSL_TYPE_COOPERATIVE_MATRIX:
+   case GLSL_TYPE_ATOMIC_UINT:
+   case GLSL_TYPE_SUBROUTINE:
+   case GLSL_TYPE_VOID:
+   case GLSL_TYPE_ERROR:
+      return false;
+   default:
+      return true;
+   }
+}
+
+struct agx_deref_unroll_state {
+   const nir_shader *nir;
+   const nir_function_impl *impl;
+   const nir_loop *loop;
+   const nir_variable *ro_vars[8];
+   unsigned nr_ro_vars;
+   unsigned ro_array_bytes;
+};
+
+static bool
+agx_var_is_constant_table(const nir_shader *nir, const nir_function_impl *impl,
+                          const nir_variable *var, unsigned size)
+{
+   if (var->data.mode != nir_var_function_temp)
+      return false;
+
+   unsigned threshold;
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      threshold = 32;
+   else if (nir->info.stage == MESA_SHADER_VERTEX ||
+            nir->info.stage == MESA_SHADER_FRAGMENT)
+      threshold = AGX_SCRATCH_ARRAY_THRESHOLD_B;
+   else
+      return false;
+
+   if (size <= threshold || !impl)
+      return false;
+
+   nir_block *start = nir_start_block((nir_function_impl *)impl);
+   bool saw_store = false;
+   bool saw_read_in_start = false;
+
+   nir_foreach_block(block, (nir_function_impl *)impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type == nir_deref_type_var && d->var == var &&
+                nir_deref_instr_has_complex_use(d, 0))
+               return false;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_copy_deref: {
+            nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (dst && nir_deref_instr_get_variable(dst) == var)
+               return false;
+            break;
+         }
+         case nir_intrinsic_store_deref: {
+            nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (!dst || nir_deref_instr_get_variable(dst) != var)
+               break;
+            if (block != start || saw_read_in_start ||
+                nir_deref_instr_has_indirect(dst))
+               return false;
+            nir_component_mask_t wrmask = nir_intrinsic_write_mask(intr);
+            u_foreach_bit(c, wrmask) {
+               if (!nir_scalar_is_const(
+                      nir_scalar_resolved(intr->src[1].ssa, c)))
+                  return false;
+            }
+            saw_store = true;
+            break;
+         }
+         case nir_intrinsic_load_deref: {
+            if (block == start) {
+               nir_deref_instr *src = nir_src_as_deref(intr->src[0]);
+               if (src && nir_deref_instr_get_variable(src) == var)
+                  saw_read_in_start = true;
+            }
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+
+   return saw_store || var->constant_initializer != NULL;
+}
+
+static bool
+agx_deref_has_unrollable_index(const nir_deref_instr *deref,
+                               const nir_loop *loop)
+{
+   for (const nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if ((d->deref_type == nir_deref_type_array ||
+           d->deref_type == nir_deref_type_ptr_as_array) &&
+          !nir_src_is_const(d->arr.index)) {
+         bool saw_iv = false;
+         if (agx_def_is_loop_iv_expr(d->arr.index.ssa, loop, 0, &saw_iv) &&
+             saw_iv)
+            return true;
+         if (loop->info && loop->info->force_unroll)
+            return true;
+      }
+      if (d->deref_type == nir_deref_type_cast && loop->info &&
+          loop->info->force_unroll)
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_deref_needs_unroll(struct agx_deref_unroll_state *st,
+                       const nir_deref_instr *deref, bool is_store)
+{
+   if (!deref || !agx_deref_has_unrollable_index(deref, st->loop))
+      return false;
+
+   nir_variable_mode must_unroll_modes =
+      nir_var_shader_in | nir_var_shader_out |
+      st->nir->options->force_indirect_unrolling;
+   if (nir_deref_mode_may_be(deref, must_unroll_modes))
+      return true;
+
+   if (nir_deref_mode_may_be(deref, nir_var_function_temp |
+                                       nir_var_shader_temp)) {
+      if (is_store)
+         return true;
+
+      const nir_variable *var =
+         nir_deref_instr_get_variable((nir_deref_instr *)deref);
+      if (!var || !agx_type_has_natural_size(var->type))
+         return true;
+
+      for (unsigned i = 0; i < st->nr_ro_vars; ++i) {
+         if (st->ro_vars[i] == var)
+            return false;
+      }
+
+      unsigned size = 0, align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &size, &align);
+      if (size == 0 || st->nr_ro_vars >= ARRAY_SIZE(st->ro_vars))
+         return true;
+
+      st->ro_vars[st->nr_ro_vars++] = var;
+      if (agx_var_is_constant_table(st->nir, st->impl, var, size))
+         return false;
+
+      st->ro_array_bytes += size;
+      if (st->ro_array_bytes > AGX_UNROLL_SMALL_ARRAY_LOAD_B ||
+          st->ro_array_bytes > AGX_SCRATCH_ARRAY_THRESHOLD_B)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+agx_cf_list_needs_unroll_for_derefs(struct agx_deref_unroll_state *st,
+                                    const struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, cf, node, list) {
+      switch (cf->type) {
+      case nir_cf_node_block: {
+         const nir_block *block = nir_cf_node_as_block(cf);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (!st->nir->options->force_indirect_unrolling_sampler)
+                  continue;
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               int idx =
+                  nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+               if (idx >= 0) {
+                  const nir_deref_instr *deref =
+                     nir_def_as_deref(tex->src[idx].src.ssa);
+                  if (agx_deref_has_unrollable_index(deref, st->loop))
+                     return true;
+               }
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_deref:
+               if (agx_deref_needs_unroll(st, nir_src_as_deref(intr->src[0]),
+                                          false))
+                  return true;
+               break;
+            case nir_intrinsic_store_deref:
+               if (agx_deref_needs_unroll(st, nir_src_as_deref(intr->src[0]),
+                                          true))
+                  return true;
+               break;
+            case nir_intrinsic_copy_deref:
+               if (agx_deref_needs_unroll(st, nir_src_as_deref(intr->src[0]),
+                                          true) ||
+                   agx_deref_needs_unroll(st, nir_src_as_deref(intr->src[1]),
+                                          false))
+                  return true;
+               break;
+            case nir_intrinsic_interp_deref_at_centroid:
+            case nir_intrinsic_interp_deref_at_sample:
+            case nir_intrinsic_interp_deref_at_offset:
+            case nir_intrinsic_interp_deref_at_vertex:
+               if (agx_deref_has_unrollable_index(
+                      nir_src_as_deref(intr->src[0]), st->loop))
+                  return true;
+               break;
+            default: {
+               const unsigned nsrcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+               for (unsigned i = 0; i < nsrcs; ++i) {
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[i]);
+                  if (d && agx_deref_needs_unroll(st, d, true))
+                     return true;
+               }
+               break;
+            }
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         const nir_if *nif = nir_cf_node_as_if(cf);
+         if (agx_cf_list_needs_unroll_for_derefs(st, &nif->then_list) ||
+             agx_cf_list_needs_unroll_for_derefs(st, &nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         const nir_loop *sub = nir_cf_node_as_loop(cf);
+         if (agx_cf_list_needs_unroll_for_derefs(st, &sub->body))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+agx_cf_list_cost_exceeds(const struct exec_list *list, bool graphics,
+                         uint64_t *accum, uint64_t limit)
 {
    foreach_list_typed(nir_cf_node, cf, node, list) {
       switch (cf->type) {
@@ -13823,118 +14471,49 @@ agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
             switch (instr->type) {
             case nir_instr_type_alu: {
                const nir_alu_instr *alu = nir_instr_as_alu(instr);
-               unsigned trig = st->graphics ? agx_trig_cost(alu) : 0;
-               st->scalar_cost += trig ? trig : alu->def.num_components;
+               unsigned trig = graphics ? agx_trig_cost(alu) : 0;
+               *accum += trig ? trig : alu->def.num_components;
                break;
             }
             case nir_instr_type_phi:
-               st->scalar_cost += nir_instr_as_phi(instr)->def.num_components;
+               *accum += nir_instr_as_phi(instr)->def.num_components;
                break;
             case nir_instr_type_tex:
-               st->has_mem_or_sync = true;
-               st->scalar_cost += 4;
+               *accum += 4;
                break;
-            case nir_instr_type_intrinsic: {
-               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (st->graphics) {
-                  /* Ray queries may be indexed before gather_info, or
-                   * already lowered to traversal intrinsics afterwards.
-                   */
-                  st->has_ray_query |=
-                     nir_intrinsic_is_ray_query(intr->intrinsic) ||
-                     intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
-                     intr->intrinsic == nir_intrinsic_intersect_ray_agx ||
-                     intr->intrinsic == nir_intrinsic_enter_query_agx;
-               }
-               switch (intr->intrinsic) {
-               case nir_intrinsic_load_ubo:
-               case nir_intrinsic_load_ssbo:
-               case nir_intrinsic_load_global:
-               case nir_intrinsic_load_global_constant:
-               case nir_intrinsic_load_global_predicated_agx:
-               case nir_intrinsic_load_shared:
-               case nir_intrinsic_load_constant:
-               case nir_intrinsic_load_agx:
-               case nir_intrinsic_load_constant_agx:
-               case nir_intrinsic_load_scratch:
-               case nir_intrinsic_store_ssbo:
-               case nir_intrinsic_store_global:
-               case nir_intrinsic_store_shared:
-               case nir_intrinsic_store_scratch:
-               case nir_intrinsic_image_load:
-               case nir_intrinsic_image_store:
-               case nir_intrinsic_image_deref_load:
-               case nir_intrinsic_image_deref_store:
-               case nir_intrinsic_bindless_image_load:
-               case nir_intrinsic_bindless_image_store:
-               case nir_intrinsic_barrier:
-                  st->has_mem_or_sync = true;
-                  break;
-               case nir_intrinsic_load_deref:
-               case nir_intrinsic_store_deref: {
-                  const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-                  if (deref &&
-                      nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
-                                                      nir_var_mem_ubo |
-                                                      nir_var_mem_global |
-                                                      nir_var_mem_shared))
-                     st->has_mem_or_sync = true;
-                  break;
-               }
-               default:
-                  break;
-               }
-               st->scalar_cost += 1;
-               break;
-            }
             case nir_instr_type_load_const:
             case nir_instr_type_undef:
             case nir_instr_type_jump:
+            case nir_instr_type_deref:
                break;
             default:
-               st->scalar_cost += 1;
+               *accum += 1;
                break;
             }
+            if (*accum > limit)
+               return true;
          }
          break;
       }
       case nir_cf_node_if: {
          const nir_if *nif = nir_cf_node_as_if(cf);
-         if (nif != terminator_if)
-            st->branch_ifs++;
-         agx_scan_loop_body(&nif->then_list, terminator_if, st);
-         agx_scan_loop_body(&nif->else_list, terminator_if, st);
+         if (agx_cf_list_cost_exceeds(&nif->then_list, graphics, accum,
+                                      limit) ||
+             agx_cf_list_cost_exceeds(&nif->else_list, graphics, accum, limit))
+            return true;
          break;
       }
-      case nir_cf_node_loop:
-         st->has_mem_or_sync = true;
+      case nir_cf_node_loop: {
+         const nir_loop *sub = nir_cf_node_as_loop(cf);
+         if (agx_cf_list_cost_exceeds(&sub->body, graphics, accum, limit))
+            return true;
          break;
+      }
       default:
          break;
       }
    }
-}
-
-/* A straight-line counted loop also flattens all control flow. Unlike the
- * branch heuristic, bound its footprint even for texture and buffer reads.
- * Leave short filters alone. At 32 iterations the budget allows 32 scalar
- * operations per tap, or eight vec4 operations before texture overhead.
- */
-#define AGX_GRAPHICS_UNROLL_MAX_OPS 1024
-
-static bool
-agx_keep_graphics_loop(const nir_shader *nir, const nir_loop *loop)
-{
-   const nir_loop_info *info = loop->info;
-   if (nir->info.ray_queries || info->force_unroll ||
-       !info->exact_trip_count_known || info->max_trip_count <= 8)
-      return false;
-
-   struct agx_loop_body_stats st = {.graphics = true};
-   agx_scan_loop_body(&loop->body, NULL, &st);
-   return !st.has_ray_query &&
-          (uint64_t)info->max_trip_count * st.scalar_cost >
-             AGX_GRAPHICS_UNROLL_MAX_OPS;
+   return false;
 }
 
 static bool
@@ -13943,18 +14522,125 @@ agx_graphics_stage(mesa_shader_stage stage)
    return stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT;
 }
 
+static bool
+agx_keep_loop(const nir_shader *nir, const nir_loop *loop)
+{
+   if (nir->info.internal || nir->info.ray_queries)
+      return false;
+
+   const nir_loop_info *info = loop->info;
+   if (!info)
+      return false;
+
+   if (info->limiting_terminator) {
+      if (info->max_trip_count <= 1)
+         return false;
+   } else if (info->guessed_trip_count < 2) {
+      /* Wrapper loops (do { ... } while (false)) add no duplicated code. */
+      return false;
+   }
+
+   unsigned header_phi_comps = 0;
+   nir_foreach_phi(phi, nir_loop_first_block((nir_loop *)loop))
+      header_phi_comps += phi->def.num_components;
+   if (header_phi_comps >= AGX_UNROLL_MAX_HEADER_PHI_COMPS)
+      return false;
+
+   const nir_cf_node *parent = loop->cf_node.parent;
+   while (parent && parent->type != nir_cf_node_function)
+      parent = parent->parent;
+   const nir_function_impl *impl =
+      parent ? nir_cf_node_as_function(parent) : NULL;
+
+   struct agx_deref_unroll_state deref_st = {
+      .nir = nir,
+      .impl = impl,
+      .loop = loop,
+   };
+   if (agx_cf_list_needs_unroll_for_derefs(&deref_st, &loop->body))
+      return false;
+
+   const bool is_gfx = agx_graphics_stage(nir->info.stage);
+   const nir_if *term_if =
+      info->limiting_terminator ? info->limiting_terminator->nif : NULL;
+   struct agx_loop_body_stats hdr_st = {.loop = loop, .graphics = is_gfx};
+   struct agx_loop_body_stats tail_st = {.loop = loop, .graphics = is_gfx};
+   bool past_term = (term_if == NULL);
+   foreach_list_typed(nir_cf_node, cf, node, &loop->body) {
+      if (!past_term && cf == &term_if->cf_node) {
+         past_term = true;
+         agx_scan_loop_cf_node(cf, term_if, &tail_st);
+         continue;
+      }
+      agx_scan_loop_cf_node(cf, term_if, past_term ? &tail_st : &hdr_st);
+   }
+
+   if (hdr_st.has_ray_query || tail_st.has_ray_query)
+      return false;
+
+   if (hdr_st.iv_bcsels + tail_st.iv_bcsels >= AGX_UNROLL_MAX_IV_BCSELS)
+      return false;
+
+   const unsigned uniform_loop_loads =
+      hdr_st.uniform_loop_loads + tail_st.uniform_loop_loads;
+   if (info->exact_trip_count_known && info->limiting_terminator &&
+       info->max_trip_count <= AGX_UNROLL_PREAMBLE_MAX_TRIPS &&
+       uniform_loop_loads >= AGX_UNROLL_PREAMBLE_MIN_LOADS)
+      return false;
+
+   const uint64_t total_cost = hdr_st.scalar_cost + tail_st.scalar_cost;
+   const unsigned branch_ifs = hdr_st.branch_ifs + tail_st.branch_ifs;
+   uint64_t unrolled_ops;
+   uint64_t added_ops;
+   if (info->limiting_terminator) {
+      const uint64_t trips = info->max_trip_count;
+      unrolled_ops = (trips + 1) * hdr_st.scalar_cost +
+                     trips * tail_st.scalar_cost;
+      added_ops = trips * hdr_st.scalar_cost +
+                  (trips - 1) * tail_st.scalar_cost;
+   } else {
+      const uint64_t trips = info->guessed_trip_count;
+      unrolled_ops = (trips + 1) * total_cost;
+      added_ops = trips * total_cost;
+   }
+
+   if (unrolled_ops > AGX_UNROLL_MAX_OPS)
+      return true;
+
+   if (!info->exact_trip_count_known) {
+      const uint64_t complex_limit =
+         branch_ifs > 0 ? AGX_UNROLL_COMPLEX_BRANCH_MAX_OPS
+                        : AGX_UNROLL_COMPLEX_MAX_OPS;
+      if (unrolled_ops > complex_limit)
+         return true;
+   }
+
+   if ((hdr_st.has_mem_or_sync || tail_st.has_mem_or_sync) &&
+       added_ops > AGX_UNROLL_SHADER_MIN_ADDED_OPS && impl) {
+      uint64_t accum = added_ops;
+      if (agx_cf_list_cost_exceeds(&impl->body, is_gfx, &accum,
+                                   AGX_UNROLL_SHADER_MAX_OPS))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 agx_set_graphics_costs(nir_shader_compiler_options *options)
 {
-   options->keep_loop = agx_keep_graphics_loop;
+   options->keep_loop = agx_keep_loop;
    options->expensive_select_cost = agx_trig_cost;
 }
 
+static nir_shader_compiler_options agx_default_options;
 static nir_shader_compiler_options agx3_graphics_options;
 
 static void
-agx_init_graphics_options(void)
+agx_init_nir_options(void)
 {
+   agx_default_options = agx_nir_options;
+   agx_default_options.keep_loop = agx_keep_loop;
    agx3_graphics_options = agx_nir_options;
    agx_set_graphics_costs(&agx3_graphics_options);
 }
@@ -13965,12 +14651,13 @@ agx_init_graphics_options(void)
 const nir_shader_compiler_options *
 agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage)
 {
-   if (!agx_graphics_stage(stage) || !agx_encoding_is_agx3(encoding))
-      return &agx_nir_options;
-
    static once_flag once = ONCE_FLAG_INIT;
-   call_once(&once, agx_init_graphics_options);
-   return &agx3_graphics_options;
+   call_once(&once, agx_init_nir_options);
+
+   if (agx_graphics_stage(stage) && agx_encoding_is_agx3(encoding))
+      return &agx3_graphics_options;
+
+   return &agx_default_options;
 }
 
 static bool
@@ -26689,6 +27376,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
 
    const nir_shader_compiler_options *original_options = nir->options;
    nir_shader_compiler_options preprocess_options = *original_options;
+   preprocess_options.keep_loop = agx_keep_loop;
    if ((preserve_branches || g17p || m5 || g18g) &&
        agx_graphics_stage(nir->info.stage))
       agx_set_graphics_costs(&preprocess_options);
@@ -35545,6 +36233,7 @@ agx_configure_nir_options(const nir_shader *nir,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
 
    *agx3_options = *nir->options;
+   agx3_options->keep_loop = agx_keep_loop;
    if (is_agx3 && !key->is_helper && nir->info.stage == MESA_SHADER_COMPUTE &&
        agx_profile_ray(nir) && agx_ray_unroll_fits(&key->dev))
       agx3_options->max_unroll_iterations_nested = 4;

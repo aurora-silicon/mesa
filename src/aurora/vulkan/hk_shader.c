@@ -353,7 +353,8 @@ static nir_shader_compiler_options hk_nir_options_whole_ssbo_loads[2];
 static void
 hk_init_nir_options_whole_ssbo_loads(void)
 {
-   hk_nir_options_whole_ssbo_loads[0] = agx_nir_options;
+   hk_nir_options_whole_ssbo_loads[0] =
+      *agx_get_nir_options(AGX_ISA_ENCODING_AGX2, MESA_SHADER_COMPUTE);
    hk_nir_options_whole_ssbo_loads[1] =
       *agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX);
    for (unsigned i = 0; i < 2; ++i)
@@ -374,7 +375,7 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT) {
       static util_once_flag once = UTIL_ONCE_FLAG_INIT;
       util_call_once(&once, hk_init_nir_options_whole_ssbo_loads);
-      return &hk_nir_options_whole_ssbo_loads[base == &agx_nir_options ? 0 : 1];
+      return &hk_nir_options_whole_ssbo_loads[base->expensive_select_cost != NULL ? 1 : 0];
    }
 
    return base;
