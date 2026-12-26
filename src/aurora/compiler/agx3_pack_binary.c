@@ -25861,16 +25861,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
-            /* Apple's uniform->GPR copy form has no wait field, but the
-             * witnessed dual-uniform iseli32 form carries the full scoreboard
-             * wait mask on AGX3B and AGX3C (u < 512). Selecting the
-             * same uniform on both arms of (dest == 0) copies all 32 bits
-             * verbatim while retiring `wait` in a single instruction (the wait
-             * retires any in-flight WAW/WAR slots on `dest` first). */
+            /* Native COPY carries scoreboard waits directly on ep0/ep1 across
+             * AGX3B/AGX3C/AGX3D. Keep f11 (dest_cache) clear to preserve the
+             * existing G17P uniform->GPR copy encoding. */
             uint8_t bytes[AGX3_COPY_MAX_LENGTH];
             uint8_t len = 0;
             if (!agx3_copy_encode_uniform_to_reg32_wait(
-                   enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
+                   enc, I->dest[0].value, I->src[0].value, false,
                    wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
