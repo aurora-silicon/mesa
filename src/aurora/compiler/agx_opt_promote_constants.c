@@ -594,10 +594,12 @@ m5_fcmpsel_best_mask(const agx_context *ctx, const agx_instr *I,
 /* Native AGX3 FMA admits R*U+U and R.neg*U+U (agx3_uniform_float_encode).
  * Probing either constant alone fails for R.neg*C1+C2, so probe the pair
  * together just like agx3_constant_mad_pair(). */
+static bool has_late_round(const agx_context *ctx);
+
 static bool
 m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
                      const BITSET_WORD *is_immediate, unsigned uniform,
-                     bool block_in_loop, unsigned *multiplier)
+                     bool block_in_loop, bool late_round, unsigned *multiplier)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
        I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3 || uniform > 508 ||
@@ -611,6 +613,9 @@ m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
    if (a == b)
       return false;
    *multiplier = a ? 0 : 1;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !late_round &&
+       has_late_round(ctx) && I->src[1 - *multiplier].size == AGX_SIZE_16)
+      return false;
    if (agx3b_avoids_half_float_uniform_in_loop(
           ctx, I, I->src[*multiplier].size, block_in_loop) ||
        agx3b_avoids_half_float_uniform_in_loop(ctx, I, I->src[2].size,
@@ -649,7 +654,6 @@ agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
           agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
 }
 
-static bool has_late_round(const agx_context *ctx);
 
 static bool
 constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
@@ -748,14 +752,23 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
       return true;
 
    /* M5 floating-point operations read a uniform where the native
-    * uniform-operand encoder admits it. Leave half-float (HADD/HMUL/HFMA)
-    * constant promotion to the late round so they do not displace <256
-    * uniforms ahead of agx_lower_uniform_sources(). */
+    * uniform-operand encoder admits it. Leave half-float (HADD/HMUL/HFMA) and
+    * mixed-width f16-GPR FADD/FMUL/FFMA constant promotion to the late round
+    * so they do not displace <256 uniforms ahead of
+    * agx_lower_uniform_sources(). */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
         I->op == AGX_OPCODE_FFMA) &&
-       agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
-      return true;
+       agx3c_float_accepts_uniform(ctx, I, s, uniform, size)) {
+      bool has_other_half_gpr = false;
+      agx_foreach_src(I, k) {
+         if (k != s && I->src[k].type == AGX_INDEX_NORMAL &&
+             I->src[k].size == AGX_SIZE_16)
+            has_other_half_gpr = true;
+      }
+      if (!has_other_half_gpr || !has_late_round(ctx))
+         return true;
+   }
 
    /* On AGX3C (M5/M6), leave BITOP and newly enabled 16-bit/shifted/U-R/
     * R*R+U/R*U+#0 integer constant promotion to the late round so they do not
@@ -1677,7 +1690,7 @@ pass(agx_context *ctx, bool late_m5_float)
          } else if (late_m5_float) {
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
-                                     block_in_loop, &multiplier)) {
+                                     block_in_loop, true, &multiplier)) {
                record_ssa_use(&constants, ssa_to_entry, values,
                               I->src[multiplier].value, I->src[multiplier].size,
                               weight);
@@ -1717,7 +1730,7 @@ pass(agx_context *ctx, bool late_m5_float)
                ctx, I, is_immediate, probe_uniform, &multiplier);
             if (mad_pair ||
                 m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
-                                     block_in_loop, &multiplier)) {
+                                     block_in_loop, false, &multiplier)) {
                record_ssa_use(&constants, ssa_to_entry, values,
                               I->src[multiplier].value, I->src[multiplier].size,
                               weight);
@@ -2015,7 +2028,7 @@ pass(agx_context *ctx, bool late_m5_float)
          if (late_m5_float) {
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
-                                     block_in_loop, &multiplier)) {
+                                     block_in_loop, true, &multiplier)) {
                struct constant_info *m = lookup_ssa_const(
                   &constants, ssa_to_entry, values, I->src[multiplier].value);
                struct constant_info *c = lookup_ssa_const(
@@ -2105,7 +2118,7 @@ pass(agx_context *ctx, bool late_m5_float)
                                        ssa_to_entry, &constants))
             continue;
          if (m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
-                                  block_in_loop, &multiplier)) {
+                                  block_in_loop, false, &multiplier)) {
             struct constant_info *m = lookup_ssa_const(
                &constants, ssa_to_entry, values, I->src[multiplier].value);
             struct constant_info *c = lookup_ssa_const(

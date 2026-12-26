@@ -715,13 +715,14 @@ agx3_try_uniform_float(struct util_dynarray *emission,
    struct agx3_uniform_float_src src[3] = {0};
    for (unsigned s = 0; s < count; ++s) {
       const agx_index v = I->src[s];
-      const bool allow_agx3b_half_reg =
-         enc == AGX_ISA_ENCODING_AGX3B && !half && fma && !I->saturate &&
-         agx3_src_is_register(v) && v.size == AGX_SIZE_16 && !v.abs && !v.neg;
+      const bool allow_half_reg =
+         !half && agx3_src_is_register(v) && v.size == AGX_SIZE_16 &&
+         (m5 || (enc == AGX_ISA_ENCODING_AGX3B && fma && !I->saturate &&
+                 !v.abs && !v.neg));
       if (v.memory || v.kill || agx_channels(v) != 1 ||
           (v.type != AGX_INDEX_IMMEDIATE && v.size != size &&
            !(!half && v.type == AGX_INDEX_UNIFORM && v.size == AGX_SIZE_16) &&
-           !allow_agx3b_half_reg))
+           !allow_half_reg))
          return -1;
       src[s] = (struct agx3_uniform_float_src){
          .kind = v.type == AGX_INDEX_UNIFORM     ? AGX3_FLOAT_UNIFORM
@@ -734,7 +735,7 @@ agx3_try_uniform_float(struct util_dynarray *emission,
          .cache = v.cache,
          .discard = v.discard,
          .half = v.size == AGX_SIZE_16 &&
-                 (v.type == AGX_INDEX_UNIFORM || allow_agx3b_half_reg),
+                 (v.type == AGX_INDEX_UNIFORM || allow_half_reg),
       };
    }
    const enum agx3_uniform_float_op op = fma ? AGX3_UNIFORM_FMA :

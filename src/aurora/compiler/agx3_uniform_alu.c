@@ -28,8 +28,10 @@ uniform_float_encode(enum agx_isa_encoding encoding,
          regs += src[i].kind == AGX3_FLOAT_REGISTER;
          immediates += src[i].kind == AGX3_FLOAT_IMMEDIATE;
          if ((src[i].half && !half &&
-              (src[i].kind != AGX3_FLOAT_UNIFORM || op != AGX3_UNIFORM_FMA ||
-               i == 2 || src[i].abs || src[i].neg)) ||
+              ((src[i].kind == AGX3_FLOAT_UNIFORM &&
+                (op != AGX3_UNIFORM_FMA || i == 2 || src[i].abs || src[i].neg)) ||
+               (src[i].kind == AGX3_FLOAT_REGISTER && uniform_dest) ||
+               src[i].kind == AGX3_FLOAT_IMMEDIATE)) ||
              (src[i].kind == AGX3_FLOAT_REGISTER && src[i].value >= 252))
             return false;
       }
@@ -60,19 +62,21 @@ uniform_float_encode(enum agx_isa_encoding encoding,
    unsigned half_regs = 0;
    for (unsigned i = 0; i < count; ++i) {
       const bool source_half = half || src[i].half;
-      const bool allow_agx3b_half_reg =
-         !m5 && !half && !uniform_dest && op == AGX3_UNIFORM_FMA &&
-         !saturate && src[i].kind == AGX3_FLOAT_REGISTER &&
-         !src[i].abs && !src[i].neg;
+      const bool allow_half_reg =
+         !half && !uniform_dest && src[i].kind == AGX3_FLOAT_REGISTER &&
+         (m5 || (op == AGX3_UNIFORM_FMA && !saturate &&
+                 !src[i].abs && !src[i].neg));
       if (src[i].half && !half && src[i].kind != AGX3_FLOAT_UNIFORM &&
-          !allow_agx3b_half_reg)
+          !allow_half_reg)
          return false;
       if (src[i].half && !half) {
          if (src[i].kind == AGX3_FLOAT_UNIFORM) {
             if (++half_uniforms > 1 || saturate)
                return false;
-         } else if (++half_regs > 1) {
-            return false;
+         } else {
+            if (!m5 && half_regs >= 1)
+               return false;
+            half_regs++;
          }
       }
       if (uniform_dest && (src[i].kind == AGX3_FLOAT_UNIFORM ||
@@ -126,6 +130,7 @@ uniform_float_encode(enum agx_isa_encoding encoding,
        * negated/abs operands can use shorter endpoints. */
       if (m5 && op == AGX3_UNIFORM_FMA && !uniform_dest &&
           src[2].kind != AGX3_FLOAT_UNIFORM &&
+          !src[0].half && !src[1].half && !src[2].half &&
           !src[0].abs && !src[0].neg && !src[1].abs && !src[1].neg &&
           src[1 ^ swap].kind != AGX3_FLOAT_UNIFORM)
          continue;

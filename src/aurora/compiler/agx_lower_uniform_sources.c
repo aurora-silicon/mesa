@@ -852,11 +852,13 @@ agx3c_native_float_uniform(const agx_context *ctx, const agx_instr *I)
    agx_foreach_src(I, s) {
       const agx_index v = I->src[s];
       const bool uniform = v.type == AGX_INDEX_UNIFORM;
+      const bool allow_half_reg =
+         !half && v.type == AGX_INDEX_NORMAL && v.size == AGX_SIZE_16;
       if (v.memory || agx_channels(v) != 1 ||
           (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
            : v.type != AGX_INDEX_NORMAL && !uniform) ||
           (v.type != AGX_INDEX_IMMEDIATE && v.size != size &&
-           !(!half && uniform && v.size == AGX_SIZE_16)))
+           !(!half && uniform && v.size == AGX_SIZE_16) && !allow_half_reg))
          return false;
       src[s] = (struct agx3_uniform_float_src){
          .kind = uniform ? AGX3_FLOAT_UNIFORM
@@ -864,7 +866,7 @@ agx3c_native_float_uniform(const agx_context *ctx, const agx_instr *I)
                                                  : AGX3_FLOAT_REGISTER,
          .value = v.type == AGX_INDEX_NORMAL ? 0 : v.value,
          .abs = v.abs, .neg = v.neg,
-         .half = !half && uniform && v.size == AGX_SIZE_16,
+         .half = !half && v.size == AGX_SIZE_16 && (uniform || allow_half_reg),
       };
    }
    const enum agx3_uniform_float_op op =

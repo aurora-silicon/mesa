@@ -467,10 +467,10 @@ TEST(SignedZeroFMA, G18GKeepsItsHalfWidening)
    }
 }
 
-/* A modifier on a 32-bit uniform operand takes the all-F32 form like one on
- * a full register: the half values are widened, not kept, so the modifier
- * stays on the FFMA instead of becoming a move and a bitop. */
-TEST(SignedZeroFMA, AGX3CModifiedUniformWidensHalves)
+/* AGX3C uniform FMA natively encodes mixed-width f16 GPR sources alongside
+ * modified aligned f32 uniform operands, keeping both the half source and the
+ * uniform modifier on the FFMA without widening moves or bitops. */
+TEST(SignedZeroFMA, AGX3CModifiedUniformKeepsHalves)
 {
    for (unsigned mod = 1; mod < 3; ++mod) {
       SCOPED_TRACE(mod);
@@ -498,7 +498,7 @@ TEST(SignedZeroFMA, AGX3CModifiedUniformWidensHalves)
          bitops += K->op == AGX_OPCODE_BITOP;
       EXPECT_EQ(bitops, 0u);
       for (unsigned f = 0; f < 2; ++f) {
-         EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_32) << f;
+         EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_16) << f;
          EXPECT_EQ(F[f]->src[2].type, AGX_INDEX_UNIFORM) << f;
          EXPECT_TRUE(F[f]->src[2].neg || F[f]->src[2].abs) << f;
       }

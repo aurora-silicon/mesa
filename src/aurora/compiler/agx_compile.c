@@ -6872,18 +6872,35 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1) {
          bool all_scalar_regs = true;
+         bool agx3c_uniform_falu =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !ctx->is_preamble;
+         bool has_any_gpr = false;
+         bool has_eligible_u32 = false;
          unsigned half_regs = 0;
          agx_foreach_src(I, s) {
             const bool is_reg = (I->src[s].type == AGX_INDEX_NORMAL ||
                                  I->src[s].type == AGX_INDEX_REGISTER) &&
                                 !I->src[s].memory &&
                                 agx_channels(I->src[s]) == 1;
+            const bool is_u32 = I->src[s].type == AGX_INDEX_UNIFORM &&
+                                I->src[s].size == AGX_SIZE_32 &&
+                                !I->src[s].memory && !(I->src[s].value & 1) &&
+                                I->src[s].value < 512 &&
+                                agx_channels(I->src[s]) == 1;
             if (!is_reg)
                all_scalar_regs = false;
-            else if (I->src[s].size == AGX_SIZE_16)
-               half_regs++;
+            else {
+               has_any_gpr = true;
+               if (I->src[s].size == AGX_SIZE_16)
+                  half_regs++;
+            }
+            has_eligible_u32 |= is_u32;
+            if (!is_reg && !is_u32)
+               agx3c_uniform_falu = false;
          }
-         if (half_regs && !all_scalar_regs) {
+         agx3c_uniform_falu &= has_any_gpr && has_eligible_u32;
+         if (half_regs && !all_scalar_regs && !agx3c_uniform_falu) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_foreach_src(I, s) {
                if ((I->src[s].type == AGX_INDEX_NORMAL ||
@@ -6976,6 +6993,9 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       bool agx3b_uniform_half_gpr =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          !ctx->is_preamble && f32_scalar_dest;
+      bool agx3c_uniform_half_gpr =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         !ctx->is_preamble && f32_scalar_dest;
       bool has_any_gpr = false;
       unsigned half_gprs = 0;
       bool has_eligible_uniform = false;
@@ -7003,12 +7023,16 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                           I->src[s].size == AGX_SIZE_16;
          if (!is_scalar_gpr)
             all_scalar_regs = false;
-         if (!is_scalar_gpr && !is_eligible_u32)
+         if (!is_scalar_gpr && !is_eligible_u32) {
             agx3b_uniform_half_gpr = false;
+            agx3c_uniform_half_gpr = false;
+         }
       }
       agx3b_uniform_half_gpr &=
          has_any_gpr && has_eligible_uniform && !src_modifier &&
          half_uniforms == 0 && half_gprs <= 1;
+      agx3c_uniform_half_gpr &=
+         has_any_gpr && has_eligible_uniform && half_uniforms == 0;
       bool agx3b_two_imm_half_gpr = false;
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           f32_scalar_dest && !src_modifier &&
@@ -7031,7 +7055,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       }
       const bool native_scalar_half_gpr =
          (all_scalar_regs && !src_modifier) || agx3b_uniform_half_gpr ||
-         agx3b_two_imm_half_gpr;
+         agx3c_uniform_half_gpr || agx3b_two_imm_half_gpr;
       /* An AGX3C FFMA reads a half register in its own typed operand slot and
        * widens it exactly, for either destination size. Keep unmodified
        * all-scalar-register F32 FFMA half GPR sources native across all shader
@@ -7073,7 +7097,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
        * single rounding; do not split the fused operation into multiply and
        * add. The modifier workarounds below describe other instruction forms.
        */
-      if (g18g)
+      if (g18g || agx3c_uniform_half_gpr)
          continue;
 
       bool mixed = false, has_modifier = false, unsupported_modifier = false;

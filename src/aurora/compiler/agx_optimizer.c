@@ -347,22 +347,26 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             def->src[0].type == AGX_INDEX_UNIFORM && !def->src[0].memory &&
             !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg &&
             agx_can_fold_half_uniform(ins, defs);
-         const bool plain_half_gpr =
+         const bool half_gpr_base =
             (is_agx3b || is_g18g) &&
-            !ins->saturate && ins->nr_dests == 1 && !ins->dest[0].memory &&
+            ins->nr_dests == 1 && !ins->dest[0].memory &&
             ins->dest[0].size == AGX_SIZE_32 &&
             agx_channels(ins->dest[0]) == 1 &&
             (def->src[0].type == AGX_INDEX_NORMAL ||
              def->src[0].type == AGX_INDEX_REGISTER) &&
-            !def->src[0].memory && agx_channels(def->src[0]) == 1 &&
+            !def->src[0].memory && agx_channels(def->src[0]) == 1;
+         const bool plain_half_gpr =
+            half_gpr_base && !ins->saturate &&
             !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg;
          bool allow_ffma_gpr =
-            plain_half_gpr && ins->op == AGX_OPCODE_FFMA &&
-            ins->nr_srcs == 3;
+            (plain_half_gpr || (is_g18g && !ctx->is_preamble && half_gpr_base)) &&
+            ins->op == AGX_OPCODE_FFMA && ins->nr_srcs == 3;
          if (allow_ffma_gpr) {
             agx_index eff[3];
-            bool all_regs = true;
-            bool all_regs_or_u32 = is_agx3b && !ctx->is_preamble;
+            bool all_regs = plain_half_gpr;
+            bool all_regs_or_u32 =
+               !ctx->is_preamble &&
+               (is_g18g || (is_agx3b && plain_half_gpr));
             bool has_u32 = false;
             unsigned other_half_regs = 0;
             agx_foreach_src(ins, k) {
@@ -375,24 +379,30 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                      opnd = peeked;
                }
                eff[k] = opnd;
-               const bool is_reg =
+               const bool is_reg_plain =
                   (opnd.type == AGX_INDEX_NORMAL ||
                    opnd.type == AGX_INDEX_REGISTER) &&
                   !opnd.memory && agx_channels(opnd) == 1 && !opnd.abs &&
                   !opnd.neg;
+               const bool is_reg_u =
+                  (opnd.type == AGX_INDEX_NORMAL ||
+                   opnd.type == AGX_INDEX_REGISTER) &&
+                  !opnd.memory && agx_channels(opnd) == 1 &&
+                  (is_g18g || (!opnd.abs && !opnd.neg));
                const bool is_u32 =
                   opnd.type == AGX_INDEX_UNIFORM &&
                   opnd.size == AGX_SIZE_32 && !opnd.memory &&
                   !(opnd.value & 1) && opnd.value < 512 &&
-                  agx_channels(opnd) == 1 && !opnd.abs && !opnd.neg;
-               all_regs &= is_reg;
-               all_regs_or_u32 &= is_reg || is_u32;
+                  agx_channels(opnd) == 1 &&
+                  (is_g18g || (!opnd.abs && !opnd.neg));
+               all_regs &= is_reg_plain;
+               all_regs_or_u32 &= is_reg_u || is_u32;
                has_u32 |= is_u32;
-               if (k != s && is_reg && opnd.size == AGX_SIZE_16)
+               if (k != s && is_reg_u && opnd.size == AGX_SIZE_16)
                   other_half_regs++;
             }
             const bool two_imm =
-               is_agx3b && s < 2 &&
+               is_agx3b && plain_half_gpr && s < 2 &&
                eff[2].type == AGX_INDEX_IMMEDIATE && eff[2].value <= 255 &&
                !eff[2].abs && !eff[2].neg && !eff[2].memory &&
                eff[1 - s].type == AGX_INDEX_IMMEDIATE &&
@@ -400,11 +410,13 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                !eff[1 - s].neg && !eff[1 - s].memory;
             allow_ffma_gpr =
                all_regs ||
-               (all_regs_or_u32 && has_u32 && other_half_regs == 0) || two_imm;
+               (all_regs_or_u32 && has_u32 &&
+                (is_g18g || other_half_regs == 0)) ||
+               two_imm;
          }
          bool allow_fmul_gpr =
-            plain_half_gpr && ins->op == AGX_OPCODE_FMUL &&
-            ins->nr_srcs == 2;
+            (plain_half_gpr || (is_g18g && !ctx->is_preamble && half_gpr_base)) &&
+            ins->op == AGX_OPCODE_FMUL && ins->nr_srcs == 2;
          if (allow_fmul_gpr) {
             agx_index other = ins->src[1 - s];
             agx_index peeked = agx_peek_fmov_src(other, defs);
@@ -412,33 +424,43 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                 peeked.type == AGX_INDEX_UNIFORM ||
                 peeked.type == AGX_INDEX_IMMEDIATE)
                other = peeked;
-            /* Native agx3_alu_fmul_mixed / agx3_alu_fmul_abs_mixed on AGX3B
-             * accept a plain f16 GPR alongside an f32 GPR with optional .abs
-             * (never .neg). On G18G, agx3_falu_mul_mod_runtime encodes any
-             * scalar f16/f32 GPR combination with optional .abs/.neg. */
-            allow_fmul_gpr =
+            const bool other_u32 =
+               is_g18g && !ctx->is_preamble &&
+               other.type == AGX_INDEX_UNIFORM &&
+               other.size == AGX_SIZE_32 && !other.memory &&
+               !(other.value & 1) && other.value < 512 &&
+               agx_channels(other) == 1;
+            const bool other_reg =
+               plain_half_gpr &&
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && agx_channels(other) == 1 &&
                (is_g18g ? (other.size == AGX_SIZE_32 || other.size == AGX_SIZE_16)
                         : (other.size == AGX_SIZE_32 && !other.neg));
+            allow_fmul_gpr = other_reg || other_u32;
          }
          bool allow_fadd_gpr = false;
-         if (plain_half_gpr && ins->op == AGX_OPCODE_FADD &&
-             ins->nr_srcs == 2) {
+         if ((plain_half_gpr || (is_g18g && !ctx->is_preamble && half_gpr_base)) &&
+             ins->op == AGX_OPCODE_FADD && ins->nr_srcs == 2) {
             agx_index other = ins->src[1 - s];
             agx_index peeked = agx_peek_fmov_src(other, defs);
             if (peeked.abs || peeked.neg ||
                 peeked.type == AGX_INDEX_UNIFORM ||
                 peeked.type == AGX_INDEX_IMMEDIATE)
                other = peeked;
-            /* Native agx3_falu_add_mod_runtime accepts a plain f16 GPR
-             * alongside an f32 GPR with optional .abs/.neg. */
-            allow_fadd_gpr =
+            const bool other_u32 =
+               is_g18g && !ctx->is_preamble &&
+               other.type == AGX_INDEX_UNIFORM &&
+               other.size == AGX_SIZE_32 && !other.memory &&
+               !(other.value & 1) && other.value < 512 &&
+               agx_channels(other) == 1;
+            const bool other_reg =
+               plain_half_gpr &&
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && other.size == AGX_SIZE_32 &&
                agx_channels(other) == 1;
+            allow_fadd_gpr = other_reg || other_u32;
          }
          if (!allow_half_uniform && !allow_ffma_gpr &&
              !allow_fmul_gpr && !allow_fadd_gpr)
