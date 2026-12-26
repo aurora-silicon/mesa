@@ -1853,6 +1853,146 @@ test_vm_status_refused_then_signalled(void)
          sizeof(struct agx_d3dkmt_allocation_info));
 }
 
+static void
+test_adapter_identity_and_pdev_selection(void)
+{
+   /* FM1: Zeroed/incomplete identities must never falsely match. */
+   struct agx_d3dkmt_adapter_desc zero_desc = {0};
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&zero_desc, 0, 0, 0, 0));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(NULL, 0x6031u, 15u, 'C', 0x10u));
+
+   struct agx_d3dkmt_adapter_desc m3_max = {
+      .luid = {.LowPart = 0x1111u, .HighPart = 0},
+      .chip_id = 0x6031u,
+      .gpu_generation = 15u,
+      .gpu_variant = 'C',
+      .gpu_revision = 0x10u,
+   };
+   CHECK(agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'C', 0x10u));
+   /* FM2: Partial matches (variant/revision/gen/chip mismatch) must reject. */
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'S', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'C', 0x20u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 16u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6030u, 15u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0u, 15u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 0u, 'C', 0x10u));
+
+   /* FM3/FM4/FM5/FM6: D3D12 pds[8] selection prefers d3dkmt, matches full
+    * identity across 8 slots, and fails closed when has_identity matches none. */
+   struct agx_d3dkmt_pdev_candidate cands[8] = {
+      {.is_d3dkmt = false, .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'S', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'C', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'C', .gpu_revision = 0x10u},
+      {.is_d3dkmt = true,  .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6031u, .gpu_generation = 15u, .gpu_variant = 'C', .gpu_revision = 0x10u},
+      {.is_d3dkmt = true,  .chip_id = 0x8132u, .gpu_generation = 16u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+   };
+
+   /* FM3: Same identity in slot 0 (non-d3dkmt) and slot 4 (d3dkmt) -> pick slot 4! */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8152u, 18u, 'G', 0x00u), 4);
+   /* If only non-d3dkmt matches full identity, still select it. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 2, true, 0x8152u, 18u, 'G', 0x00u), 0);
+
+   /* FM2: Same chip_id (0x6050) distinguished by variant and revision. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'S', 0x00u), 1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x00u), 2);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x10u), 3);
+
+   /* FM6: Candidates past old 4-slot cap (slots 5, 6, 7). */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8142u, 17u, 'G', 0x00u), 5);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6031u, 15u, 'C', 0x10u), 6);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8132u, 16u, 'G', 0x00u), 7);
+
+   /* FM4: has_identity == true with no match -> fail closed (-1), never pds[0]! */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6020u, 14u, 'S', 0x10u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x20u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0u, 0u, 0u, 0u), -1);
+
+   /* FM5: has_identity == false -> prefer first d3dkmt (slot 1), else slot 0. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, false, 0u, 0u, 0u, 0u), 1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 1, false, 0u, 0u, 0u, 0u), 0);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 0, false, 0u, 0u, 0u, 0u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(NULL, 4, false, 0u, 0u, 0u, 0u), -1);
+}
+
+static void
+test_d3d11_gpuva_bits_per_gen(void)
+{
+   /* FM7: Unknown/missing identity fails safe to 36 bits. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(false, 17u), 36u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 0u), 36u);
+   /* FM8: 39-bit G13/G14 adapters get 36 bits per resource. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 13u), 36u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 14u), 36u);
+   /* FM9: 42-bit AGX3+ adapters (G15..G18) get 39 bits per resource. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 15u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 16u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 17u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 18u), 39u);
+}
+
+static void
+test_d3d12_mesh_and_dxr_gating(void)
+{
+   const uint64_t f_mesh_out = AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT;
+   const uint64_t f_rres_v2 = AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2;
+   const uint64_t f_task_mesh = AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE;
+   const uint64_t f_all = f_mesh_out | f_rres_v2 | f_task_mesh;
+
+   /* FM10: Missing identity must fail closed regardless of passed gen/features. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(false, 15u, 'C', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(false, 0u, 0u, f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(false, true, 15u, 'C'));
+
+   /* FM11: AGX2 (G13/G14) never supports mesh or DXR. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 13u, 'G', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 14u, 'S', f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 13u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 14u, 'S'));
+
+   /* FM12: Native G15 (G15G/G15S/G15C) supports mesh; DXR only when env is on.
+    * Non-native G15P / G15D are refused. */
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'G', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'S', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'C', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'P', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'D', f_all));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'C'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 15u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'P'));
+
+   /* FM13: G16 requires RENDER_MESH_OUTPUT; DXR off. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_mesh_out));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'S', f_mesh_out));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'C', f_mesh_out));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'G'));
+
+   /* FM14: G17P requires RENDER_MESH_OUTPUT; M5 (G17G/S/C/D) requires BOTH
+    * RENDER_RESOURCES_V2 and TASK_MESH_STORAGE. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', f_mesh_out));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_mesh_out));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_rres_v2));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'S', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'C', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'D', f_rres_v2 | f_task_mesh));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'A', f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'G'));
+
+   /* FM15: G18+ (M6) never advertises mesh or DXR yet. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 18u, 'G', f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'G'));
+}
+
 int
 main(void)
 {
@@ -1884,6 +2024,9 @@ main(void)
    test_contract_blobs_we_emit();
    test_import_size_is_kmd_bounded();
    test_vm_status_refused_then_signalled();
+   test_adapter_identity_and_pdev_selection();
+   test_d3d11_gpuva_bits_per_gen();
+   test_d3d12_mesh_and_dxr_gating();
 
    if (failures) {
       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,

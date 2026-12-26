@@ -566,9 +566,9 @@ create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
    r->half_pixel_center = 1;
    r->bottom_edge_rule = 0;
 
-   /* Honor DepthClipEnable (never set depth_clamp = 1; normal draws keep
-    * depth_clip_near = depth_clip_far = 1 matching G17G requirements). */
-   r->depth_clamp = 0;
+   /* In D3D11, DepthClipEnable = FALSE disables Z clipping and clamps depth
+    * to the viewport [MinDepth, MaxDepth] range. */
+   r->depth_clamp = depth_clip_enable ? 0 : 1;
    r->depth_clip_near = depth_clip_enable ? 1 : 0;
    r->depth_clip_far = depth_clip_enable ? 1 : 0;
 

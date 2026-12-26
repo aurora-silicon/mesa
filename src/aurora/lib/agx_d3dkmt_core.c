@@ -1186,3 +1186,119 @@ agx_d3dkmt_query_vm_status(uint64_t published_features, uint32_t group,
    memcpy(pointer, &esc.status, sizeof(esc.status));
    return AGX_D3DKMT_OK;
 }
+
+/* -------------------------------------------------------------------------
+ * Multi-adapter identity matching & D3D11/D3D12 pre-device capability gating.
+ * ------------------------------------------------------------------------- */
+static bool
+identity_tuple_matches(uint32_t a_chip, uint32_t a_gen, uint32_t a_var,
+                       uint32_t a_rev, uint32_t b_chip, uint32_t b_gen,
+                       uint32_t b_var, uint32_t b_rev)
+{
+   if (a_chip == 0u || a_gen == 0u || b_chip == 0u || b_gen == 0u)
+      return false;
+   return a_chip == b_chip && a_gen == b_gen && a_var == b_var &&
+          a_rev == b_rev;
+}
+
+bool
+agx_d3dkmt_adapter_identity_matches(
+   const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision)
+{
+   if (cand == NULL)
+      return false;
+   return identity_tuple_matches(cand->chip_id, cand->gpu_generation,
+                                 cand->gpu_variant, cand->gpu_revision,
+                                 chip_id, gpu_generation, gpu_variant,
+                                 gpu_revision);
+}
+
+int
+agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
+                       uint32_t count, bool has_identity,
+                       uint32_t chip_id, uint32_t gpu_generation,
+                       uint32_t gpu_variant, uint32_t gpu_revision)
+{
+   if (cands == NULL || count == 0u)
+      return -1;
+
+   if (has_identity) {
+      int fallback_match = -1;
+      for (uint32_t i = 0; i < count; ++i) {
+         if (!identity_tuple_matches(cands[i].chip_id, cands[i].gpu_generation,
+                                     cands[i].gpu_variant,
+                                     cands[i].gpu_revision, chip_id,
+                                     gpu_generation, gpu_variant,
+                                     gpu_revision))
+            continue;
+         if (cands[i].is_d3dkmt)
+            return (int)i;
+         if (fallback_match < 0)
+            fallback_match = (int)i;
+      }
+      return fallback_match;
+   }
+
+   for (uint32_t i = 0; i < count; ++i) {
+      if (cands[i].is_d3dkmt)
+         return (int)i;
+   }
+   return 0;
+}
+
+uint32_t
+agx_d3dkmt_d3d11_gpuva_bits(bool has_identity, uint32_t gpu_generation)
+{
+   if (!has_identity)
+      return 36u;
+   return gpu_generation >= 15u ? 39u : 36u;
+}
+
+static bool
+d3d12_is_native_g15_variant(uint32_t gpu_variant)
+{
+   return gpu_variant == 'G' || gpu_variant == 'S' || gpu_variant == 'C';
+}
+
+bool
+agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
+                                           uint32_t gpu_generation,
+                                           uint32_t gpu_variant,
+                                           uint64_t kmd_features)
+{
+   if (!has_identity)
+      return false;
+
+   if (gpu_generation == 15u)
+      return d3d12_is_native_g15_variant(gpu_variant);
+
+   if (gpu_generation == 16u)
+      return (kmd_features & AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT) != 0u;
+
+   if (gpu_generation == 17u) {
+      if (gpu_variant == 'P') {
+         return (kmd_features & AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT) !=
+                0u;
+      }
+      if (gpu_variant == 'G' || gpu_variant == 'S' || gpu_variant == 'C' ||
+          gpu_variant == 'D') {
+         const uint64_t req = AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 |
+                              AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE;
+         return (kmd_features & req) == req;
+      }
+      return false;
+   }
+
+   return false;
+}
+
+bool
+agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity, bool env_enabled,
+                                          uint32_t gpu_generation,
+                                          uint32_t gpu_variant)
+{
+   if (!env_enabled || !has_identity)
+      return false;
+   return gpu_generation == 15u && d3d12_is_native_g15_variant(gpu_variant);
+}

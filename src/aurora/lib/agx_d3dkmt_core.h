@@ -1006,6 +1006,49 @@ _Static_assert(sizeof(struct agx_d3dkmt_video_complete_escape) == 40,
                "video complete escape total width");
 #endif
 
+/* -------------------------------------------------------------------------
+ * Multi-adapter identity matching & D3D11/D3D12 pre-device capability gating.
+ * ------------------------------------------------------------------------- */
+struct agx_d3dkmt_pdev_candidate {
+   bool is_d3dkmt;
+   uint32_t chip_id;
+   uint32_t gpu_generation;
+   uint32_t gpu_variant;
+   uint32_t gpu_revision;
+};
+
+bool agx_d3dkmt_adapter_identity_matches(
+   const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+
+/* Select matching physical device index in [0, count), or -1 if none matches.
+ * When has_identity is true, requires full (chip_id, gpu_generation,
+ * gpu_variant, gpu_revision) match, preferring is_d3dkmt candidates, and fails
+ * closed (-1) if none matches. When has_identity is false, prefers the first
+ * is_d3dkmt candidate and falls back to index 0. */
+int agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
+                           uint32_t count, bool has_identity,
+                           uint32_t chip_id, uint32_t gpu_generation,
+                           uint32_t gpu_variant, uint32_t gpu_revision);
+
+/* Per-generation D3D11 MaxGPUVirtualAddressBitsPerResource: 39 on 42-bit
+ * AGX3+ (G15..G18), 36 on 39-bit AGX2 (G13/G14) or unknown identity. */
+uint32_t agx_d3dkmt_d3d11_gpuva_bits(bool has_identity,
+                                     uint32_t gpu_generation);
+
+/* Honest pre-device D3D12 MeshShaderTier / RaytracingTier gating from adapter
+ * UMDRIVERPRIVATE identity and KMD feature bits (never defaults unknown
+ * identity to G15). */
+bool agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
+                                                uint32_t gpu_generation,
+                                                uint32_t gpu_variant,
+                                                uint64_t kmd_features);
+
+bool agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity,
+                                               bool env_enabled,
+                                               uint32_t gpu_generation,
+                                               uint32_t gpu_variant);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16690,9 +16690,9 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                       batch->tilebuffer_layout.nr_samples != 2 &&
                       batch->tilebuffer_layout.nr_samples != 4,
                    "multisampled");
-   M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
-   M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
-                   "depth clip disabled");
+   M5_DRAW_OUTSIDE(rast->base.depth_clip_near != rast->base.depth_clip_far ||
+                      rast->base.depth_clamp != !rast->base.depth_clip_near,
+                   "unmatched depth clip/clamp");
 #undef M5_DRAW_OUTSIDE
 
    if (outside_profile) {
@@ -16932,6 +16932,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             ((cf && cf->reads_z) ? 0x200000 : 0) |
             ((UINT32_C(1) << clip_dist_words) - 1),
          .cull_mode = rast->base.cull_face,
+         .depth_clip_disable = !rast->base.depth_clip_near,
          .primitive_msaa = agx_multisample_off(batch),
          .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
          /* The same provoking vertex as the VDM selector above. Honeykrisp
@@ -18083,9 +18084,9 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
    M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
-   M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
-   M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
-                   "depth clip disabled");
+   M5_DRAW_OUTSIDE(rast->base.depth_clip_near != rast->base.depth_clip_far ||
+                      rast->base.depth_clamp != !rast->base.depth_clip_near,
+                   "unmatched depth clip/clamp");
    M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
                       (ctx->zs->base.stencil[0].enabled ||
                        ctx->zs->base.stencil[1].enabled),
@@ -18257,6 +18258,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
+      .depth_clip_disable = !rast->base.depth_clip_near,
       .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,

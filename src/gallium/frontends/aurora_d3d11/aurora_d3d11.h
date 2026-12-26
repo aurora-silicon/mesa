@@ -40,6 +40,13 @@
 
 extern bool agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out,
                                           uint32_t capacity, uint32_t *count);
+extern bool agx_d3dkmt_enumerate_adapters_ex(
+   struct agx_d3dkmt_adapter_desc *out, uint32_t capacity, uint32_t *count);
+extern bool agx_d3dkmt_adapter_identity_matches(
+   const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+extern uint32_t agx_d3dkmt_d3d11_gpuva_bits(bool has_identity,
+                                            uint32_t gpu_generation);
 
 #include "sm5_to_nir.h"
 

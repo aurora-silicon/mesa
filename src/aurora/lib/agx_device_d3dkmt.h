@@ -92,6 +92,22 @@ bool agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
                                    uint32_t *count);
 
 /*
+ * Extended adapter enumeration returning both the adapter LUID and its
+ * validated KMD UMDRIVERPRIVATE identity (chip_id, gpu_generation,
+ * gpu_variant, gpu_revision, features) so multi-adapter UMD callers can match
+ * the exact runtime adapter without assuming index 0.
+ */
+bool agx_d3dkmt_enumerate_adapters_ex(struct agx_d3dkmt_adapter_desc *out,
+                                      uint32_t capacity, uint32_t *count);
+
+bool agx_d3dkmt_adapter_identity_matches(
+   const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+
+uint32_t agx_d3dkmt_d3d11_gpuva_bits(bool has_identity,
+                                     uint32_t gpu_generation);
+
+/*
  * Open `luid` and install the D3DKMT ops on `dev`. Mirrors
  * agx_virtio_open_device()'s contract: on success the caller runs
  * agx_open_device(memctx, dev) next for the backend-agnostic bring-up
@@ -152,11 +168,11 @@ int agx_d3dkmt_bo_export_external(
 /*
  * The Windows util_sync_provider, backed by D3DKMT monitored fences.
  *
- * Built from `dev` rather than from a bare handle (unlike
- * util_sync_provider_ntagx) because it MUST share the syncobj table with the
- * winsys: drm_asahi_submit carries syncobj handles, so submit() has to be
- * able to resolve the same handles this provider mints. The provider does not
- * own `dev` and must be finalized before agx_d3dkmt_close_device().
+ * Built from `dev` rather than from a bare handle because it MUST share the
+ * syncobj table with the winsys: drm_asahi_submit carries syncobj handles, so
+ * submit() has to be able to resolve the same handles this provider mints.
+ * The provider does not own `dev` and must be finalized before
+ * agx_d3dkmt_close_device().
  */
 struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
 
