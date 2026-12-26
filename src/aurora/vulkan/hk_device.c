@@ -1897,9 +1897,19 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_internal_shaders;
 
+   uint32_t max_queue_count = 0;
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
-      for (unsigned q = 0; q < pCreateInfo->pQueueCreateInfos[i].queueCount;
-           q++) {
+      max_queue_count =
+         MAX2(max_queue_count, pCreateInfo->pQueueCreateInfos[i].queueCount);
+   }
+
+   /* Create queues round-robin across requested families so each family claims
+    * an independent kernel queue before any family takes a second one
+    * (hk_queue_share()). */
+   for (unsigned q = 0; q < max_queue_count; q++) {
+      for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+         if (q >= pCreateInfo->pQueueCreateInfos[i].queueCount)
+            continue;
          result = hk_queue_init(dev, &pCreateInfo->pQueueCreateInfos[i], q);
          if (result != VK_SUCCESS)
             goto fail_queues;

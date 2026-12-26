@@ -235,6 +235,14 @@ struct hk_queue {
        * back to drmSyncobjQuery instead of the queue progress page. */
       uint64_t non_kick_timeline_point;
 
+      /* Primary kernel-queue CDM ordinal and queue timeline point of the
+       * latest sparse SSTT-invalidate flush submitted on this queue, cleared
+       * to 0 once observed complete. Preserves FIFO ordering between
+       * back-to-back sparse image binds on the same queue without waiting on
+       * unrelated renders or computes from vkQueueSubmit(). */
+      uint64_t last_sstt_flush_cdm_ord;
+      uint64_t last_sstt_flush_point;
+
       /* Latest empty_wait_syncobj point transferred from an unsignalled wait
        * not proven pure device-internal GPU-submitted; 0 once complete. */
       uint64_t empty_wait_external_point;

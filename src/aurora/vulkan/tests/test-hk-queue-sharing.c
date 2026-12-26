@@ -129,11 +129,17 @@ create(struct hk_queue *queue, uint32_t family, uint8_t ring,
 }
 
 static unsigned
-add(uint8_t ring, VkDeviceQueueCreateFlags flags)
+add_family(uint32_t family, uint8_t ring, VkDeviceQueueCreateFlags flags)
 {
    CHECK(pool_count < ARRAY_SIZE(pool));
-   create(&pool[pool_count], pool_count % 3, ring, flags, idle_submit);
+   create(&pool[pool_count], family, ring, flags, idle_submit);
    return pool_count++;
+}
+
+static unsigned
+add(uint8_t ring, VkDeviceQueueCreateFlags flags)
+{
+   return add_family(pool_count % 3, ring, flags);
 }
 
 /* Index of the queue whose kernel queue pool[i] runs on. */
@@ -229,7 +235,8 @@ test_isolation(void)
 /* Kernels with independent queues report pools of 42 or 58 kernel queues.
  * Every queue of one universal family then keeps a kernel queue of its own,
  * whatever the render credits, as do the first HK_ADVERTISED_QUEUES queues of
- * three families; the rest spread evenly over those. */
+ * three families; the rest stay within their own family and spread evenly over
+ * that family's independent kernel queues. */
 static void
 test_advertised(void)
 {
@@ -247,12 +254,124 @@ test_advertised(void)
    CHECK(independent() == HK_ADVERTISED_QUEUES);
    unsigned sharers[HK_ADVERTISED_QUEUES] = {0};
    for (unsigned i = HK_ADVERTISED_QUEUES; i < pool_count; i++) {
-      CHECK(backing(i) < HK_ADVERTISED_QUEUES);
-      sharers[backing(i)]++;
+      const unsigned b = backing(i);
+      CHECK(b < HK_ADVERTISED_QUEUES);
+      CHECK(pool[b].vk.queue_family_index == pool[i].vk.queue_family_index);
+      sharers[b]++;
    }
-   for (unsigned i = 0; i < HK_ADVERTISED_QUEUES; i++)
-      CHECK(sharers[i] == 2);
+   for (uint32_t fam = 0; fam < 3; fam++) {
+      unsigned min_s = UINT_MAX, max_s = 0, total_s = 0;
+      for (unsigned i = 0; i < HK_ADVERTISED_QUEUES; i++) {
+         if (pool[i].vk.queue_family_index != fam)
+            continue;
+         min_s = MIN2(min_s, sharers[i]);
+         max_s = MAX2(max_s, sharers[i]);
+         total_s += sharers[i];
+      }
+      CHECK(max_s - min_s <= 1);
+      CHECK(total_s > 0);
+   }
    finish_all();
+}
+
+/* Multi-family devices created round-robin (matching hk_CreateDevice()) give
+ * each queue family an independent kernel queue before any family claims a
+ * second one, and keep aliased queues within their own family (or on another
+ * non-graphics family before graphics when budget < active families). */
+static void
+test_multi_family_sharing(void)
+{
+   pdev->queue_family_count = 3;
+   pdev->queue_families[0] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                     VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
+      .queue_count = HK_ADVERTISED_QUEUES,
+   };
+   pdev->queue_families[1] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+                     VK_QUEUE_SPARSE_BINDING_BIT,
+      .queue_count = HK_ADVERTISED_QUEUES,
+   };
+   pdev->queue_families[2] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
+      .queue_count = HK_ADVERTISED_QUEUES,
+   };
+
+   /* 1. drm_aurora max_queues=16 (budget=3), vkd3d-proton 2-family layout
+    *    (4 Graphics + 4 Compute/Copy created round-robin): Graphics and
+    *    Compute/Copy never collide onto the same kernel queue regardless of
+    *    which queue runs sparse binds (mesa#4691 and vkd3d-proton#28). */
+   set_kernel(IQ, false, 16, 2);
+   CHECK(hk_queue_independent_budget(dev) == 3);
+   unsigned g[4], c[4];
+   for (unsigned q = 0; q < 4; q++) {
+      g[q] = add_family(0, MEDIUM, 0);
+      c[q] = add_family(1, MEDIUM, 0);
+   }
+   CHECK(independent() == 3);
+   CHECK(backing(g[0]) == g[0]);
+   CHECK(backing(c[0]) == c[0]);
+   CHECK(backing(g[1]) == g[1]);
+   CHECK(backing(g[2]) == g[0] && backing(g[3]) == g[1]);
+   for (unsigned q = 0; q < 4; q++) {
+      CHECK(backing(c[q]) == c[0]);
+      CHECK(pool[backing(g[q])].vk.queue_family_index == 0);
+      CHECK(pool[backing(c[q])].vk.queue_family_index == 1);
+      for (unsigned k = 0; k < 4; k++)
+         CHECK(backing(g[q]) != backing(c[k]));
+   }
+   finish_all();
+
+   /* 2. drm_aurora max_queues=16 (budget=3), 3-family layout (Graphics,
+    *    Compute, Transfer created round-robin): each family gets its own
+    *    dedicated independent kernel queue with zero cross-family sharing. */
+   set_kernel(IQ, false, 16, 2);
+   unsigned t[4];
+   for (unsigned q = 0; q < 4; q++) {
+      g[q] = add_family(0, MEDIUM, 0);
+      c[q] = add_family(1, MEDIUM, 0);
+      t[q] = add_family(2, MEDIUM, 0);
+   }
+   CHECK(independent() == 3);
+   for (unsigned q = 0; q < 4; q++) {
+      CHECK(backing(g[q]) == g[0]);
+      CHECK(backing(c[q]) == c[0]);
+      CHECK(backing(t[q]) == t[0]);
+   }
+   CHECK(backing(g[0]) != backing(c[0]) && backing(g[0]) != backing(t[0]) &&
+         backing(c[0]) != backing(t[0]));
+   finish_all();
+
+   /* 3. Budget smaller than active families (budget=2, 3 families): Transfer
+    *    shares Compute instead of Graphics so Graphics stays isolated. */
+   set_kernel(IQ, false, 10, 2);
+   CHECK(hk_queue_independent_budget(dev) == 2);
+   for (unsigned q = 0; q < 2; q++) {
+      g[q] = add_family(0, MEDIUM, 0);
+      c[q] = add_family(1, MEDIUM, 0);
+      t[q] = add_family(2, MEDIUM, 0);
+   }
+   CHECK(independent() == 2);
+   CHECK(backing(g[0]) == g[0] && backing(g[1]) == g[0]);
+   CHECK(backing(c[0]) == c[0] && backing(c[1]) == c[0]);
+   CHECK(backing(t[0]) == c[0] && backing(t[1]) == c[0]);
+   finish_all();
+
+   /* 4. Priority class fallback: when a family has no independent queue of a
+    *    given priority class, fall back to another family's matching class
+    *    rather than crossing priority classes. */
+   set_kernel(IQ, false, 10, 2);
+   const unsigned fg_med = add_family(0, MEDIUM, 0);
+   const unsigned fc_med = add_family(1, MEDIUM, 0);
+   const unsigned fg_low = add_family(0, LOW, 0);
+   const unsigned fc_low = add_family(1, LOW, 0);
+   CHECK(backing(fg_med) == fg_med);
+   CHECK(backing(fc_med) == fc_med);
+   CHECK(backing(fg_low) == fg_low);
+   CHECK(backing(fc_low) == fg_low);
+   finish_all();
+
+   pdev->queue_family_count = 0;
 }
 
 /* Without independent kernel queues (or under AGX_DBG_1QUEUE), every queue of
@@ -449,6 +568,7 @@ main(void)
       test_spread();
       test_isolation();
       test_advertised();
+      test_multi_family_sharing();
       test_single();
    }
    test_serialization();

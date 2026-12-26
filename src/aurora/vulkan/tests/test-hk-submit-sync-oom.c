@@ -20,10 +20,13 @@
 #include <sys/ioctl.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_pack.h"
 #include "hk_physical_device.h"
@@ -220,6 +223,8 @@ __wrap_drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
    return 0;
 }
 
+static uint64_t mock_syncobj_query_point;
+
 int
 __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
                        uint32_t handle_count)
@@ -227,7 +232,7 @@ __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
    (void)fd;
    (void)handles;
    for (uint32_t i = 0; i < handle_count; i++)
-      points[i] = 0;
+      points[i] = mock_syncobj_query_point;
    return 0;
 }
 
@@ -239,7 +244,7 @@ __wrap_drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points,
    (void)handles;
    (void)flags;
    for (uint32_t i = 0; i < handle_count; i++)
-      points[i] = 0;
+      points[i] = mock_syncobj_query_point;
    return 0;
 }
 
@@ -299,12 +304,24 @@ struct recorded_submit {
    struct drm_asahi_sync syncs[64];
 };
 
-static struct recorded_submit recorded[8];
+static struct recorded_submit recorded[16];
 static unsigned recorded_count;
+static unsigned bo_bind_calls;
 static unsigned queue_create_calls;
 static unsigned queue_destroy_calls;
 static uint32_t next_queue_id = 50;
 static int mock_submit_err;
+
+static int
+mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+             uint32_t count)
+{
+   (void)dev;
+   (void)ops;
+   (void)count;
+   bo_bind_calls++;
+   return 0;
+}
 
 static int
 mock_ioctl(struct agx_device *dev, unsigned request, void *arg)
@@ -373,7 +390,8 @@ struct test_fixture {
 };
 
 static void
-fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
+fixture_init_opts(struct test_fixture *f, enum agx_chip chip, uint64_t features,
+                  bool sparse_binding, struct agx_aurora_v2_state *aurora_v2)
 {
    memset(f, 0, sizeof(*f));
    num_fake_bos = 0;
@@ -382,7 +400,9 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
    fail_bo_create_hits = 0;
    timeline_wait_calls = 0;
    last_timeline_wait_point = 0;
+   mock_syncobj_query_point = 0;
    recorded_count = 0;
+   bo_bind_calls = 0;
    queue_create_calls = 0;
    queue_destroy_calls = 0;
    next_queue_id = 50;
@@ -410,9 +430,11 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
    vk_object_base_init(&f->dev.vk, &f->dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    f->dev.vk.physical = &f->pdev.vk;
    f->dev.vk.alloc = test_allocator;
+   f->dev.vk.enabled_features.sparseBinding = sparse_binding;
    list_inithead(&f->dev.vk.queues);
    f->dev.dev.chip = chip;
    f->dev.dev.fd = -1;
+   f->dev.dev.aurora_v2 = aurora_v2;
    f->dev.dev.shader_base = UINT64_C(0x10000000);
    f->oq_va = (struct agx_va){.addr = UINT64_C(0x40000000), .size_B = 4096};
    f->oq_bo = (struct agx_bo){.dev = &f->dev.dev, .va = &f->oq_va, .size = 4096, .refcnt = 1};
@@ -425,6 +447,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
    f->dev.dev.params.num_cores_per_cluster = 10;
    f->dev.dev.ops.simple_ioctl = mock_ioctl;
    f->dev.dev.ops.submit = mock_submit;
+   f->dev.dev.ops.bo_bind = mock_bo_bind;
    f->dev.dev.debug = 0;
    simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&f->dev.gpu_waits.lock, mtx_plain);
@@ -448,6 +471,12 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
    f->queue->sync.submitted[HK_SYNC_VDM] = 5;
    f->queue->sync.submitted[HK_SYNC_CDM] = 3;
    f->queue->gpu_wait_generation = 4;
+}
+
+static void
+fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
+{
+   fixture_init_opts(f, chip, features, false, NULL);
 }
 
 static void
@@ -1023,6 +1052,244 @@ test_no_launch_commands_describe_g18_resources(void)
    run_no_launch_case("undescribed launch", UNDESCRIBED_LAUNCH, res, false);
 }
 
+static void
+run_sparse_sstt_flush_case(const char *name, enum agx_chip chip,
+                           uint64_t extra_features, bool with_progress_timeline)
+{
+   struct agx_aurora_v2_state v2;
+   memset(&v2, 0, sizeof(v2));
+   if (with_progress_timeline) {
+      v2.info.feat_compat = DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+      simple_mtx_init(&v2.queues_lock, mtx_plain);
+   }
+
+   struct test_fixture f;
+   fixture_init_opts(
+      &f, chip,
+      DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+         DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+         DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+         DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS | extra_features,
+      true, with_progress_timeline ? &v2 : NULL);
+   f.dev.vk.check_status = fake_check_status;
+   CHECK(f.queue->g17p_sstt_flush_bo != NULL);
+
+   struct agx_bo sparse_fill = {.dev = &f.dev.dev, .uapi_handle = 0xfeed};
+   struct agx_bo zero_bo = {.dev = &f.dev.dev, .uapi_handle = 0xbeef};
+   struct agx_bo backing_bo1 = {.dev = &f.dev.dev, .uapi_handle = 0x101};
+   struct agx_bo backing_bo2 = {.dev = &f.dev.dev, .uapi_handle = 0x102};
+   f.dev.sparse_fill = &sparse_fill;
+   f.dev.dev.zero_bo = &zero_bo;
+
+   struct hk_device_memory mem1 = {.bo = &backing_bo1};
+   struct hk_device_memory mem2 = {.bo = &backing_bo2};
+   simple_mtx_init(&mem1.shader_reach.lock, mtx_plain);
+   simple_mtx_init(&mem2.shader_reach.lock, mtx_plain);
+   vk_object_base_init(&f.dev.vk, &mem1.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   vk_object_base_init(&f.dev.vk, &mem2.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+
+   struct hk_image image;
+   memset(&image, 0, sizeof(image));
+   vk_object_base_init(&f.dev.vk, &image.vk.base, VK_OBJECT_TYPE_IMAGE);
+   image.vk.format = VK_FORMAT_R32_UINT;
+   image.plane_count = 1;
+   struct ail_layout *layout = &image.planes[0].layout;
+   *layout = (struct ail_layout){
+      .width_px = 512,
+      .height_px = 256,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32_UINT,
+   };
+   ail_make_miptree(layout);
+   struct agx_va img_va = {.addr = UINT64_C(0x50000000), .size_B = layout->size_B};
+   image.planes[0].va = &img_va;
+   void *sstt_map = calloc(1, layout->sparse_table_size_B);
+   CHECK(sstt_map != NULL);
+   struct agx_bo map_bo = {
+      .dev = &f.dev.dev,
+      ._map = sstt_map,
+      .size = layout->sparse_table_size_B,
+   };
+   image.planes[0].sparse_map = &map_bo;
+   const struct ail_tile tile = layout->tilesize_el[0];
+
+   struct vk_drm_syncobj sig_syncobj;
+   memset(&sig_syncobj, 0, sizeof(sig_syncobj));
+   sig_syncobj.base.type = &fake_syncobj_type;
+   sig_syncobj.syncobj = 444;
+   struct vk_sync_signal sig = {
+      .sync = &sig_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+
+   /* 0. Unbinding an already-unmapped tile (0 -> 0) and 0-extent binds must
+    *    skip flush_sstt completely (no GPU submit emitted). */
+   VkSparseImageMemoryBind noop_unbind = {
+      .subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT},
+      .extent = {tile.width_el, tile.height_el, 1},
+      .memory = VK_NULL_HANDLE,
+   };
+   VkSparseImageMemoryBindInfo noop_info = {
+      .image = hk_image_to_handle(&image),
+      .bindCount = 1,
+      .pBinds = &noop_unbind,
+   };
+   struct vk_queue_submit noop_submit = {
+      .image_bind_count = 1,
+      .image_binds = &noop_info,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &noop_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 0);
+
+   VkSparseImageMemoryBind empty_bind = {
+      .subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT},
+      .extent = {0, 0, 0},
+      .memory = hk_device_memory_to_handle(&mem1),
+   };
+   noop_info.pBinds = &empty_bind;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &noop_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 0);
+
+   /* Seed an unrelated pending empty-wait from an earlier vkQueueSubmit() to
+    * verify flush_sstt does not wait on it. */
+   f.queue->drm.empty_wait_point = 7;
+
+   /* 1. Map tile (0 -> 1) with an output signal while prior VDM=5 and CDM=3
+    *    are in flight: flush_sstt must use BARRIER_NONE, prior_vdm=0,
+    *    prior_cdm=0, NO_QUERY_ACCESS, non-cumulative out_syncs, and must NOT
+    *    advance ta_cdm_cover or wait on empty_wait_syncobj. */
+   VkSparseImageMemoryBind map_bind = {
+      .subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT},
+      .extent = {tile.width_el, tile.height_el, 1},
+      .memory = hk_device_memory_to_handle(&mem1),
+   };
+   VkSparseImageMemoryBindInfo map_info = {
+      .image = hk_image_to_handle(&image),
+      .bindCount = 1,
+      .pBinds = &map_bind,
+   };
+   struct vk_queue_submit map_submit = {
+      .image_bind_count = 1,
+      .image_binds = &map_info,
+      .signal_count = 1,
+      .signals = &sig,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &map_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 1);
+   CHECK(recorded[0].in_sync_count == 0);
+   CHECK(recorded[0].out_sync_count == 2);
+   /* API signal attached directly; queue timeline stays non-cumulative so
+    * drm_aurora does not join the API signal with prior renders. */
+   CHECK(recorded[0].syncs[0].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
+   CHECK(recorded[0].syncs[0].handle == 444);
+   CHECK(recorded[0].syncs[1].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
+   CHECK(recorded[0].syncs[1].handle == f.queue->drm.syncobj);
+   CHECK(recorded[0].syncs[1].timeline_value == 11);
+
+   const struct drm_asahi_cmd_header *h0 = only_compute_command(&recorded[0]);
+   const struct drm_asahi_cmd_compute_with_prior *c0 = (const void *)(h0 + 1);
+   CHECK(h0->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(h0->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK((c0->legacy.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) != 0);
+   CHECK(c0->legacy.cdm_ctrl_stream_base == f.queue->g17p_sstt_flush_bo->va->addr);
+   CHECK(c0->prior_vdm == 0);
+   CHECK(c0->prior_cdm == 0);
+   if (hk_queue_g18_describes_no_launch(&f.dev.dev)) {
+      CHECK((c0->legacy.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) != 0);
+      CHECK(h0->size == sizeof(struct drm_asahi_cmd_compute_g18));
+   } else {
+      CHECK(h0->size == sizeof(*c0));
+   }
+   CHECK(f.queue->sync.ta_cdm_cover == 0);
+   CHECK(f.queue->sync.ta_cdm_cover_at == 0);
+   CHECK(f.queue->sync.submitted[HK_SYNC_CDM] == 4);
+   CHECK(f.queue->sync.last_absolute[ffs(HK_SYNC_GFX) - 1][HK_SYNC_CDM] == 4);
+   CHECK(f.queue->drm.last_sstt_flush_cdm_ord == 4);
+   CHECK(f.queue->drm.last_sstt_flush_point == 11);
+   if (with_progress_timeline)
+      CHECK(p_atomic_read(&f.queue->drm.non_kick_timeline_point) == 11);
+
+   /* 2. Submit an unrelated compute command (advancing CDM ordinal to 5), then
+    *    remap the same tile to a different backing BO (1 -> 1) while flush #1
+    *    is still in flight: flush #2 must still emit and wait ONLY on flush #1
+    *    (prior_cdm == 4, NOT 5), with prior_vdm == 0. */
+   f.queue->drm.empty_wait_point = 0;
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cdm_cmd;
+   struct hk_cs cdm_cs;
+   uint8_t cdm_buf[4096];
+   init_packable_cdm_cmd(&f.dev, &pool, &cdm_cmd, &cdm_cs, cdm_buf,
+                         sizeof(cdm_buf));
+   struct vk_command_buffer *cmd_ptr = &cdm_cmd.vk;
+   struct vk_queue_submit cdm_submit = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd_ptr,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &cdm_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 2);
+   CHECK(f.queue->sync.submitted[HK_SYNC_CDM] == 5);
+
+   map_bind.memory = hk_device_memory_to_handle(&mem2);
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &map_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 3);
+   const struct drm_asahi_cmd_header *h2 = only_compute_command(&recorded[2]);
+   const struct drm_asahi_cmd_compute_with_prior *c2 = (const void *)(h2 + 1);
+   CHECK(h2->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(h2->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK((c2->legacy.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) != 0);
+   CHECK(c2->prior_vdm == 0);
+   CHECK(c2->prior_cdm == 4);
+   CHECK(f.queue->drm.last_sstt_flush_cdm_ord == 6);
+   CHECK(f.queue->drm.last_sstt_flush_point == 13);
+
+   /* 3. Once the queue completes past last_sstt_flush_point, unbinding the
+    *    mapped tile (1 -> 0) emits flush #3 with prior_cdm == 0 (retired
+    *    prior pruned cleanly), and a subsequent redundant unbind (0 -> 0)
+    *    skips flush_sstt again. */
+   mock_syncobj_query_point = 13;
+   map_bind.memory = VK_NULL_HANDLE;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &map_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 4);
+   const struct drm_asahi_cmd_header *h3 = only_compute_command(&recorded[3]);
+   const struct drm_asahi_cmd_compute_with_prior *c3 = (const void *)(h3 + 1);
+   CHECK(h3->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(h3->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(c3->prior_vdm == 0);
+   CHECK(c3->prior_cdm == 0);
+   CHECK(f.queue->drm.last_sstt_flush_cdm_ord == 7);
+   CHECK(f.queue->drm.last_sstt_flush_point == 14);
+
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &noop_submit) == VK_SUCCESS);
+   CHECK(recorded_count == 4);
+
+   vk_object_base_finish(&cdm_cmd.vk.base);
+   vk_object_base_finish(&image.vk.base);
+   vk_object_base_finish(&mem2.vk.base);
+   vk_object_base_finish(&mem1.vk.base);
+   simple_mtx_destroy(&mem2.shader_reach.lock);
+   simple_mtx_destroy(&mem1.shader_reach.lock);
+   free(sstt_map);
+   if (with_progress_timeline)
+      simple_mtx_destroy(&v2.queues_lock);
+   fixture_finish(&f);
+   printf("sparse SSTT flush (%s): PASS\n", name);
+}
+
+static void
+test_sparse_sstt_flush_non_serializing(void)
+{
+   run_sparse_sstt_flush_case("M5/G17S aurora progress", AGX_CHIP_G17S, 0, true);
+   run_sparse_sstt_flush_case("G17P", AGX_CHIP_G17P, 0, false);
+   run_sparse_sstt_flush_case("G18G described", AGX_CHIP_G18G,
+                              DRM_ASAHI_FEATURE_SOFT_FAULTS |
+                                 DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES,
+                              true);
+}
+
 int
 main(void)
 {
@@ -1031,6 +1298,7 @@ main(void)
    test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
    test_no_launch_commands_describe_g18_resources();
+   test_sparse_sstt_flush_non_serializing();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
     *    chunk 1 (neither in nor out -> pending only),
