@@ -1008,6 +1008,7 @@ if with_tests
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
          'test/test-flrp-contract.cpp',
+         'test/test-shadow-filter-fusion.cpp',
          'test/test-contract-invariant.cpp',
          'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
