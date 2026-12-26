@@ -20,6 +20,7 @@ libasahi_agx_files = files(
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
+  'agx_nir_opt_divergent_atomics.c',
   'agx_nir_lower_shared_atomic64.c',
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
@@ -1799,6 +1800,20 @@ if with_tests
       include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_opt_divergent_atomics',
+    executable(
+      'agx_opt_divergent_atomics_test',
+      files('test/test-opt-divergent-atomics.c', '../lib/agx_chip.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
   )

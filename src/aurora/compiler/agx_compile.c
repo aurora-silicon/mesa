@@ -17601,6 +17601,13 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * or GPRs without breaking vector register affinity. */
    NIR_PASS(_, nir, agx_nir_shrink_memory_loads, byte_indices || m5);
 
+   if (uniform_atomics) {
+      bool datom = false;
+      NIR_PASS(datom, nir, agx_nir_opt_divergent_atomics);
+      sub_progress |= datom;
+      addr_progress |= datom;
+   }
+
    NIR_PASS(sub_progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (g18_scans)
       NIR_PASS(sub_progress, nir, agx_nir_lower_g18_subgroups);

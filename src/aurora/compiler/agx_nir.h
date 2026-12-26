@@ -263,6 +263,7 @@ bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
 bool agx_nir_lower_atomics_ex(struct nir_shader *s, bool native_fadd,
                               bool hw_ftz_fp32);
+bool agx_nir_opt_divergent_atomics(struct nir_shader *shader);
 bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
 bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
                                       uint32_t overflow_root_offset);
