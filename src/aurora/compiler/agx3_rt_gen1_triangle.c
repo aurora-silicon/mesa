@@ -156,70 +156,252 @@ static void finish_second(struct stream *s){
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
  * the instance mask at 1792.
  *
- * Omitting the non-opaque enqueue arm (ops 261..426) also removes the
+ * Omitting the non-opaque enqueue arm (ops 267..444) also removes the
  * scoreboard waits on that path for the asynchronous SCS loads issued at ops
- * 158 (slot 2 -> r18) and 159 (slot 3 -> r74), which are consumed right after
- * the merge at ops 429/434/435. Replace op 427 (clr r19, exclusive to the
- * non-opaque arm; op 260 branches past it to op 428) with a 16-bit
- * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 429
- * without adding instructions to the opaque fast path.
+ * 157 (slot 2 -> r18) and 158 (slot 3 -> r74), which are consumed right after
+ * the merge at ops 447/452/453. Replace op 445 (clr r19, exclusive to the
+ * non-opaque arm; op 266 branches into the out-of-line non-opaque block only
+ * when a non-opaque lane is active) with a 16-bit `r19 = r19 & 0` carrying
+ * wait mask 0x3f so r18/r74 are drained before op 447 without adding
+ * instructions to the opaque fast path.
  *
- * Only the queue full check and its if/else frame (ops 443..451 and 460)
- * are queue handling. Keep ops 452..459: op 440 loads the default leaf
- * action 0x4000, op 453 selects its replacement and ops 454..459
+ * Only the queue full check and its if/else frame (ops 461..471 and 481)
+ * are queue handling. Keep ops 472..480: op 458 loads the default leaf
+ * action 0x4000, op 473 selects its replacement and ops 474..480
  * conditionally update the hit word at query offset 260. Skipping them
  * left every finished leaf at 0x4000, and traversal measurably ended at
  * the first leaf it finished. */
 #define AGX3B_GEN1_COMPACT_SCS_DELTA 6528u
 
+#define TRI_EXACT_A_BRANCH           64u
+#define TRI_EXACT_A_FIRST            65u
+#define TRI_EXACT_A_RES0             70u
+#define TRI_EXACT_A_RES1             77u
+#define TRI_EXACT_A_RES2             80u
+#define TRI_EXACT_A_LAST             100u
+#define TRI_HOT_B_FIRST              101u
+#define TRI_EXACT_B_BRANCH           119u
+#define TRI_EXACT_B_FIRST            120u
+#define TRI_EXACT_B_RES0             129u
+#define TRI_EXACT_B_RES1             132u
+#define TRI_EXACT_B_LAST             155u
+#define TRI_HOT_POST_FIRST           156u
+#define TRI_NONOPQ_BRANCH            266u
+#define TRI_NONOPQ_FIRST             267u
+#define TRI_NONOPQ_LAST              445u
+#define TRI_TAIL_FIRST               446u
+#define TRI_COMPACT_OMIT_QUEUE_FIRST 461u
+#define TRI_COMPACT_OMIT_QUEUE_LAST  471u
+#define TRI_COMPACT_OMIT_END         481u
+#define TRI_END_OP                   489u
+
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return (j >= 261u && j <= 426u) || (j >= 443u && j <= 451u) ||
-          j == 460u;
+   return (j >= TRI_NONOPQ_FIRST && j < TRI_NONOPQ_LAST) ||
+          (j >= TRI_COMPACT_OMIT_QUEUE_FIRST &&
+           j <= TRI_COMPACT_OMIT_QUEUE_LAST) ||
+          j == TRI_COMPACT_OMIT_END;
 }
 
-static void body(struct stream *s,bool corrected,bool compact){
- size_t positions[TRI_COUNT];
- for(unsigned j=0;j<TRI_COUNT;j++){
-  const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
-  if(compact&&agx3b_triangle_compact_skip(j))continue;
-  if(corrected&&op->offset==556)prepare_policy(s,false);
-  if(corrected&&op->offset==984)prepare_second(s);
-  uint8_t bytes[16],n;
-  if(compact&&j==427u){
-   RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B,AGX3_ALU_BAND,true,19,19,0,AGX3_ALU_HINT_NONE,0x3f,bytes,&n));
-   append(s,bytes,n,"compact-drain-scoreboard",op->offset);
-   continue;
-  }
-  if(op->target!=UINT32_MAX)RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B,true,bytes,&n));
-  else if(compact&&(op->name==AGX3_MN_ldscs||op->name==AGX3_MN_stscs)){
-   struct agx3_field_kv fields[48];
-   RT_ENSURE(op->nfields<=48);
-   memcpy(fields,op->fields,op->nfields*sizeof(fields[0]));
-   for(unsigned k=0;k<op->nfields;k++){
-    if(fields[k].field==71&&(fields[k].value==8960||fields[k].value==8964||
-                             fields[k].value==9152||fields[k].value==9156))
-     fields[k].value-=AGX3B_GEN1_COMPACT_SCS_DELTA;
+static bool
+is_cold_split_branch(unsigned j)
+{
+   return j == TRI_EXACT_A_BRANCH || j == TRI_EXACT_B_BRANCH ||
+          j == TRI_NONOPQ_BRANCH;
+}
+
+static void
+emit_table_op(struct stream *s, unsigned j, bool compact, size_t *positions)
+{
+   const struct agx3_rt_gen1_native_op *op = &agx3_rt_gen1_triangle_ops[j];
+   positions[j] = s->size;
+   uint8_t bytes[16], n;
+   if (op->target != UINT32_MAX) {
+      RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, op->name == AGX3_MN_bn,
+                               bytes, &n));
+   } else if (compact && (op->name == AGX3_MN_ldscs || op->name == AGX3_MN_stscs)) {
+      struct agx3_field_kv fields[48];
+      RT_ENSURE(op->nfields <= 48);
+      memcpy(fields, op->fields, op->nfields * sizeof(fields[0]));
+      for (unsigned k = 0; k < op->nfields; k++) {
+         if (fields[k].field == 71 &&
+             (fields[k].value == 8960 || fields[k].value == 8964 ||
+              fields[k].value == 9152 || fields[k].value == 9156))
+            fields[k].value -= AGX3B_GEN1_COMPACT_SCS_DELTA;
+      }
+      RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op->name, op->ep,
+                                  fields, op->nfields, NULL, 0, bytes, &n));
+   } else {
+      RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op->name, op->ep,
+                                  op->fields, op->nfields, NULL, 0, bytes, &n));
    }
-   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,fields,op->nfields,NULL,0,bytes,&n));
-  }
-  else RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));
-  RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
-  if(corrected){switch(op->offset){case 584:residual_zero(s,72,10,76,78,1,512,1024);break;case 636:residual_zero(s,80,82,84,86,2,2048,4096);break;case 658:residual_zero(s,88,18,90,92,4,8192,16384);break;case 844:finish_policy(s,72);break;
-   /* Triangle B: edge v2-v3 (products 38/16, residuals 24/4), edge v1-v3
-    * (76/14, residuals 48/2), then its validity, which the native code
-    * leaves in 16. */
-   case 1036:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1058:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1278:finish_second(s);break;default:break;}}
- }
- for(unsigned j=0;j<TRI_COUNT;j++){
-  if(compact&&agx3b_triangle_compact_skip(j))continue;
-  if(agx3_rt_gen1_triangle_ops[j].target!=UINT32_MAX){
-   RT_ENSURE(!compact||!agx3b_triangle_compact_skip(agx3_rt_gen1_triangle_ops[j].target));
-   size_t at=positions[j],target=positions[agx3_rt_gen1_triangle_ops[j].target];
-   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,true,s->bytes+at,(int64_t)target-(int64_t)at));
-  }
- }
+   RT_ENSURE(n == op->size);
+   append(s, bytes, n, agx3_mnemonic_name(op->name), op->offset);
+}
+
+static void
+emit_branch_b(struct stream *s, size_t *at_out, const char *name)
+{
+   uint8_t bytes[16], n;
+   *at_out = s->size;
+   RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
+   RT_ENSURE(n == AGX3_CF_BRANCH_LENGTH);
+   append(s, bytes, n, name, -1);
+}
+
+static void
+emit_end(struct stream *s)
+{
+   uint8_t bytes[16], n;
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_end, 0, NULL, 0,
+                               NULL, 0, bytes, &n));
+   append(s, bytes, n, "end", -1);
+}
+
+/* Emit the hot opaque fast path contiguously first (falling straight through
+ * the three cold-path guards via `b` when no lane takes the cold path), and
+ * place the two exact-edge tie-breakers and the non-opaque enqueue block out
+ * of line after the main `end` to keep the hot working set compact in I-cache. */
+static void body(struct stream *s, bool corrected, bool compact)
+{
+   size_t positions[TRI_COUNT];
+   size_t cold_exact_a_pos, cold_exact_b_pos, cold_nonopq_pos;
+   size_t ret_exact_a_at, ret_exact_b_at, ret_nonopq_at;
+
+   /* Hot stream: triangle A fast path -> B fast path -> post/commit -> tail. */
+   for (unsigned j = 0; j < TRI_EXACT_A_BRANCH; j++)
+      emit_table_op(s, j, compact, positions);
+   emit_branch_b(s, &positions[TRI_EXACT_A_BRANCH], "b-cold-exact-a");
+
+   for (unsigned j = TRI_HOT_B_FIRST; j < TRI_EXACT_B_BRANCH; j++)
+      emit_table_op(s, j, compact, positions);
+   emit_branch_b(s, &positions[TRI_EXACT_B_BRANCH], "b-cold-exact-b");
+
+   for (unsigned j = TRI_HOT_POST_FIRST; j < TRI_NONOPQ_BRANCH; j++)
+      emit_table_op(s, j, compact, positions);
+   emit_branch_b(s, &positions[TRI_NONOPQ_BRANCH], "b-cold-nonopq");
+
+   for (unsigned j = TRI_TAIL_FIRST; j < TRI_COUNT; j++) {
+      positions[j] = s->size;
+      if (compact && agx3b_triangle_compact_skip(j))
+         continue;
+      emit_table_op(s, j, compact, positions);
+   }
+
+   /* Cold block 1: exact-edge tie-breaker for triangle A. */
+   cold_exact_a_pos = s->size;
+   if (corrected)
+      prepare_policy(s, false);
+   for (unsigned j = TRI_EXACT_A_FIRST; j <= TRI_EXACT_A_LAST; j++) {
+      emit_table_op(s, j, compact, positions);
+      if (corrected) {
+         switch (j) {
+         case TRI_EXACT_A_RES0:
+            residual_zero(s, 72, 10, 76, 78, 1, 512, 1024);
+            break;
+         case TRI_EXACT_A_RES1:
+            residual_zero(s, 80, 82, 84, 86, 2, 2048, 4096);
+            break;
+         case TRI_EXACT_A_RES2:
+            residual_zero(s, 88, 18, 90, 92, 4, 8192, 16384);
+            break;
+         case TRI_EXACT_A_LAST:
+            finish_policy(s, 72);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   emit_branch_b(s, &ret_exact_a_at, "b-return-exact-a");
+   emit_end(s);
+
+   /* Cold block 2: exact-edge tie-breaker for triangle B. */
+   cold_exact_b_pos = s->size;
+   if (corrected)
+      prepare_second(s);
+   for (unsigned j = TRI_EXACT_B_FIRST; j <= TRI_EXACT_B_LAST; j++) {
+      emit_table_op(s, j, compact, positions);
+      if (corrected) {
+         switch (j) {
+         case TRI_EXACT_B_RES0:
+            /* Triangle B: edge v2-v3 (products 38/16, residuals 24/4), edge
+             * v1-v3 (76/14, residuals 48/2), then its validity, which the
+             * native code leaves in 16. */
+            residual_zero(s, 38, 16, 24, 4, 2, 2048, 4096);
+            break;
+         case TRI_EXACT_B_RES1:
+            residual_zero(s, 76, 14, 48, 2, 4, 8192, 16384);
+            break;
+         case TRI_EXACT_B_LAST:
+            finish_second(s);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   emit_branch_b(s, &ret_exact_b_at, "b-return-exact-b");
+   emit_end(s);
+
+   /* Cold block 3: non-opaque candidate enqueue (or compact scoreboard drain). */
+   cold_nonopq_pos = s->size;
+   if (compact) {
+      uint8_t bytes[16], n;
+      positions[TRI_NONOPQ_LAST] = s->size;
+      RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND, true,
+                                 19, 19, 0, AGX3_ALU_HINT_NONE, 0x3f, bytes,
+                                 &n));
+      append(s, bytes, n, "compact-drain-scoreboard", -1);
+   } else {
+      for (unsigned j = TRI_NONOPQ_FIRST; j <= TRI_NONOPQ_LAST; j++)
+         emit_table_op(s, j, compact, positions);
+   }
+   emit_branch_b(s, &ret_nonopq_at, "b-return-nonopq");
+   emit_end(s);
+
+   /* Patch hot->cold guards, cold->hot returns, and internal table branches. */
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + positions[TRI_EXACT_A_BRANCH],
+                                  (int64_t)cold_exact_a_pos -
+                                     (int64_t)positions[TRI_EXACT_A_BRANCH]));
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + positions[TRI_EXACT_B_BRANCH],
+                                  (int64_t)cold_exact_b_pos -
+                                     (int64_t)positions[TRI_EXACT_B_BRANCH]));
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + positions[TRI_NONOPQ_BRANCH],
+                                  (int64_t)cold_nonopq_pos -
+                                     (int64_t)positions[TRI_NONOPQ_BRANCH]));
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + ret_exact_a_at,
+                                  (int64_t)positions[TRI_HOT_B_FIRST] -
+                                     (int64_t)ret_exact_a_at));
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + ret_exact_b_at,
+                                  (int64_t)positions[TRI_HOT_POST_FIRST] -
+                                     (int64_t)ret_exact_b_at));
+   RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B, false,
+                                  s->bytes + ret_nonopq_at,
+                                  (int64_t)positions[TRI_TAIL_FIRST] -
+                                     (int64_t)ret_nonopq_at));
+
+   for (unsigned j = 0; j < TRI_COUNT; j++) {
+      if (is_cold_split_branch(j))
+         continue;
+      if (compact && agx3b_triangle_compact_skip(j))
+         continue;
+      const struct agx3_rt_gen1_native_op *op = &agx3_rt_gen1_triangle_ops[j];
+      if (op->target != UINT32_MAX) {
+         RT_ENSURE(!compact || !agx3b_triangle_compact_skip(op->target));
+         size_t at = positions[j], target = positions[op->target];
+         RT_ENSURE(agx3_cf_patch_branch(AGX_ISA_ENCODING_AGX3B,
+                                        op->name == AGX3_MN_bn,
+                                        s->bytes + at,
+                                        (int64_t)target - (int64_t)at));
+      }
+   }
 }
 #undef RT_ENSURE
 static bool
@@ -248,14 +430,14 @@ agx3b_rt_gen1_compact_triangle_body_generate(uint8_t *out, size_t capacity, size
 }
 /* Dword n of the constants is uniform u(4 + 2n) of the program. What a triangle
  * is tested for by its own state, one of each pair, is a mask in dwords
- *   5, 11   the ray's cull bit for a triangle whose edge functions add up to a
+ *   0, 1    the ray's cull bit for a triangle whose edge functions add up to a
  *           negative or a positive number (the leaf's second triangle, which
  *           runs the other way round, has them swapped)
- *   20, 21  the control word's SkipTriangles and cull bit for a triangle that
+ *   3, 4    the control word's SkipTriangles and cull bit for a triangle that
  *           is not opaque, and for one that is
- * and dword 9 is the distance of a triangle the ray does not hit, +infinity.
+ * and dword 2 is the distance of a triangle the ray does not hit, +infinity.
  * See test/test-agx3-rt-gen1-triangle.c. */
-static const uint8_t triangle_constants[92] = {0x00,0x00,0x00,0x40,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f,0x00,0x01,0x00,0x02,0x00,0x00,0x40,0x00,0x00,0x00,0x04,0x00,0x01,0x08,0x01,0x10,0x00,0x20,0x00,0x80,0x00,0x00,0xe0,0x01,0x00,0x00,0x80,0x7f,0x00,0x00,0x00,0x80,0x00,0x00,0x08,0x00,0xff,0xff,0xff,0xe0,0xe0,0x0f,0xff,0x0f,0x00,0x10,0x01,0x18,0x01,0x20,0x00,0x28,0x01,0x28,0x00,0x40,0x00,0xc0,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x04,0x40,0x00,0x00,0x02,0x40,0xff,0xff,0x1f,0xfe};
+static const uint8_t triangle_constants[40] = {0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x80,0x7f,0x00,0x00,0x04,0x40,0x00,0x00,0x02,0x40,0xe0,0x0f,0xff,0x0f,0x00,0x02,0x00,0x80,0x00,0x28,0x00,0x40,0x00,0xc0,0x00,0x20,0x00,0x10,0x00,0x01};
 void
 agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length)
 {

@@ -51,7 +51,7 @@ static const uint8_t reg_hi[3] = {32, 34, 62};
 
 struct machine {
    uint16_t half[256];
-   uint32_t constants[28];
+   uint32_t constants[6];
    uint32_t random;
 };
 
@@ -113,9 +113,9 @@ read_bits(const struct machine *m, const struct agx3_rt_gen1_native_op *op,
    }
    case 3: {
       const unsigned u = field(op, block + 2);
-      if (u < 8 || (u - 8) / 2 >= ARRAY_SIZE(m->constants) || u % 2)
+      if (u < 4 || (u - 4) / 2 >= ARRAY_SIZE(m->constants) || u % 2)
          return false;
-      *value = m->constants[(u - 8) / 2];
+      *value = m->constants[(u - 4) / 2];
       return size == 2;
    }
    default:

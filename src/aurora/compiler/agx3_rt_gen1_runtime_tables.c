@@ -105,7 +105,7 @@ static const struct agx3_rt_gen1_uniform runtime_uniforms_97[] = {{0,20},{2,22},
 static const struct agx3_rt_gen1_uniform runtime_uniforms_98[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_99[] = {{0,20},{2,22},{44,64},{46,66},{36,56},{38,58},{40,60},{42,62},{28,48},{30,50},{32,52},{34,54},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_100[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
-static const struct agx3_rt_gen1_uniform runtime_uniforms_101[] = {{0,20},{2,22},{52,72},{54,74},{44,64},{46,66},{48,68},{50,70},{36,56},{38,58},{40,60},{42,62},{28,48},{30,50},{32,52},{34,54},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
+UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_101[] = {{0,20},{2,22},{52,72},{54,74},{44,64},{46,66},{48,68},{50,70},{36,56},{38,58},{40,60},{42,62},{28,48},{30,50},{32,52},{34,54},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_102[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_103[] = {{0,20},{2,22},{52,72},{54,74},{44,64},{46,66},{48,68},{50,70},{36,56},{38,58},{40,60},{42,62},{28,48},{30,50},{32,52},{34,54},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_104[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
@@ -143,7 +143,7 @@ static const struct agx3_rt_gen1_uniform runtime_uniforms_135[] = {{0,20},{2,22}
 static const struct agx3_rt_gen1_uniform runtime_uniforms_136[] = {{0,20},{2,22},{4,24},{6,26}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_137[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_138[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
-static const struct agx3_rt_gen1_uniform runtime_uniforms_139[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
+UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_139[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
 UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_140[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_141[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_142[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
@@ -193,7 +193,7 @@ static const struct agx3_rt_gen1_uniform runtime_uniforms_185[] = {{0,20},{2,22}
 static const struct agx3_rt_gen1_uniform runtime_uniforms_186[] = {{0,20},{2,22},{4,24},{6,26}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_187[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_188[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
-static const struct agx3_rt_gen1_uniform runtime_uniforms_189[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
+UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_189[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_190[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_191[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_192[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
@@ -236,7 +236,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {6, 2, 0, 8, runtime_uniforms_18},
    {18, 3, 0, 20, runtime_uniforms_19},
    {6, 2, 0, 8, runtime_uniforms_20},
-   {26, 3, 0, 28, runtime_uniforms_101},
+   {10, 3, 0, 12, runtime_uniforms_13},
    {6, 2, 0, 8, runtime_uniforms_22},
    {14, 3, 0, 16, runtime_uniforms_23},
    {6, 2, 0, 8, runtime_uniforms_24},
@@ -316,7 +316,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {6, 2, 0, 8, runtime_uniforms_98},
    {22, 3, 0, 24, runtime_uniforms_99},
    {6, 2, 0, 8, runtime_uniforms_100},
-   {26, 3, 0, 28, runtime_uniforms_101},
+   {10, 3, 0, 12, runtime_uniforms_13},
    {6, 2, 0, 8, runtime_uniforms_102},
    {26, 3, 0, 28, runtime_uniforms_103},
    {6, 2, 0, 8, runtime_uniforms_104},
@@ -354,7 +354,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {2, 1, 0, 4, runtime_uniforms_136},
    {10, 3, 0, 12, runtime_uniforms_137},
    {10, 3, 0, 12, runtime_uniforms_138},
-   {28, 3, 1, 32, runtime_uniforms_139},
+   {6, 3, 0, 8, runtime_uniforms_0},
    {6, 3, 0, 8, runtime_uniforms_190},
    {28, 3, 1, 32, runtime_uniforms_141},
    {6, 2, 0, 8, runtime_uniforms_142},
@@ -404,7 +404,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {2, 1, 0, 4, runtime_uniforms_186},
    {10, 3, 0, 12, runtime_uniforms_187},
    {10, 3, 0, 12, runtime_uniforms_188},
-   {28, 3, 1, 32, runtime_uniforms_189},
+   {6, 3, 0, 8, runtime_uniforms_0},
    {6, 3, 0, 8, runtime_uniforms_190},
    {28, 3, 1, 32, runtime_uniforms_191},
    {6, 3, 0, 8, runtime_uniforms_192},

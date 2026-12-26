@@ -515,6 +515,8 @@ walk_program(const struct program *p, enum walk_mode mode)
          next = MIN2(next, in->target);
          break;
       }
+      case AGX3_MN_end:
+         break;
       case AGX3_MN_cndst:
       case AGX3_MN_cndef:
       case AGX3_MN_cndlt:
