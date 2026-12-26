@@ -431,11 +431,23 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
    /* Aurora runtime resources (D3D12) perform incremental subresource uploads
     * and scissored draws on WDDM ALLOWNOTZEROED memory without UNDEFINED
-    * layout transitions; keep them plain tiled across both AGX2 and AGX3. */
+    * layout transitions, and Win32 external-memory images are shared across
+    * processes (DWM/Triton/D3D12) without DRM modifiers; keep both plain tiled
+    * across AGX2 and AGX3 so creator and opener always agree on layout. */
    vk_foreach_struct_const(sType, ext, pNext) {
       if (sType == HK_AURORA_RUNTIME_RESOURCE_STYPE) {
          perf_debug_dev(dev, "No compression: Aurora runtime resource");
          return false;
+      }
+      if (sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         const VkExternalMemoryImageCreateInfo *em =
+            (const VkExternalMemoryImageCreateInfo *)ext;
+         if (em->handleTypes &
+             (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT)) {
+            perf_debug_dev(dev, "No compression: Win32 external memory");
+            return false;
+         }
       }
    }
 

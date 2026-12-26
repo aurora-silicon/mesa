@@ -976,13 +976,58 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
    bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
 
+   /* Match AuroraD3D11Triton (tritonOpenResourceNow) and AuroraD3D12
+    * OpenResource: only allocations tagged AGXW_ALLOC_PRIMARY |
+    * AGXW_ALLOC_DIRECT_SCANOUT use linear layout (TRITON_D3D11_MISC_LINEAR_EXPORT).
+    * Composed non-BGRA or padded swapchain buffers stay ordinary SHAREABLE
+    * allocations without PRIMARY/DIRECT_SCANOUT, so DWM opens them as plain
+    * tiled (VK_IMAGE_TILING_OPTIMAL) via CreateTexture2DFromD3DKMTAllocation.
+    * Creating them linear with a smaller linear byte_size than the tiled
+    * VkMemoryRequirements caused dwm.exe to fail OpenResource (0x8898008d)
+    * and crash-loop on every R8G8B8A8_UNORM D3D12 swapchain. */
+   bool linear_primary = false;
+   uint32_t primary_row_bytes = 0u;
+   if (want_primary && rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
+      bool bgra_primary =
+         (rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+      bool need_align128 = false;
+      uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
+      if (row_bytes == 0u) {
+         uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
+         if (bpp == 0u)
+            bpp = 4u;
+         uint64_t rb = rdesc->Width * bpp;
+         if ((rb & 15u) != 0u) {
+            need_align128 = true;
+            rb = align_up_u64(rb, 128u);
+         }
+         row_bytes = (uint32_t)rb;
+      }
+      uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
+      uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
+      uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
+      bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
+                            mips == 1u && layers == 1u && samples <= 1u;
+      if (direct_scanout) {
+         linear_primary = true;
+         primary_row_bytes = row_bytes;
+         kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
+         kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
+                      AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                      AURORA_AGXW_ALLOC_NO_CPU_MAP;
+      }
+   }
+
    uint64_t byte_size = hdesc ? hdesc->ByteSize : 0;
    /* Always check Borealis's layout size for committed resources so the
     * implicit heap is never smaller than the bound VkImage requirement even if
     * the runtime passed a non-zero initial ByteSize. */
    if (rdesc) {
       uint64_t layout_size = 0;
-      calc_resource_layout(dev, rdesc, want_primary, is_shareable, false,
+      calc_resource_layout(dev, rdesc, linear_primary, is_shareable, false,
                            num_castable, castable,
                            &layout_size, NULL, NULL, NULL);
       if (byte_size == 0 || byte_size >= (UINT64_C(1) << 40) ||
@@ -993,49 +1038,11 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       byte_size = 65536u;
    byte_size = align_up_u64(byte_size, 65536u);
    heap->size = byte_size;
-   if (want_primary) {
+   if (linear_primary) {
       heap->is_primary = true;
-      bool bgra_primary = rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
-         (rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
-      if (rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
-         bool need_align128 = false;
-         uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
-         if (row_bytes == 0u) {
-            uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
-            if (bpp == 0u)
-               bpp = 4u;
-            uint64_t rb = rdesc->Width * bpp;
-            if ((rb & 15u) != 0u) {
-               need_align128 = true;
-               rb = align_up_u64(rb, 128u);
-            }
-            row_bytes = (uint32_t)rb;
-         }
-         uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
-         uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
-         uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
-         /* Match aurora_d3d11: GPU-only 1x single-mip tight-pitch BGRA primaries
-          * use DIRECT_SCANOUT | NO_CPU_MAP so KMD backs them directly in the G17
-          * primary pool (bypassing the boot standard-primary snapshot size limit
-          * and eliminating per-flip CPU snapshot copies). Non-BGRA or padded
-          * primaries stay composed SHAREABLE surfaces with matching linear pitch. */
-         bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
-                               mips == 1u && layers == 1u && samples <= 1u;
-         if (direct_scanout) {
-            kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
-            kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
-                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
-                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
-         } else if (need_align128) {
-            kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
-         }
-         byte_size = align_up_u64((uint64_t)row_bytes * rdesc->Height, 65536u);
-         heap->size = byte_size;
-         heap->linear_row_pitch = row_bytes;
-      }
+      byte_size = align_up_u64((uint64_t)primary_row_bytes * rdesc->Height, 65536u);
+      heap->size = byte_size;
+      heap->linear_row_pitch = primary_row_bytes;
    } else if ((kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) && rdesc &&
               rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
               rdesc->Layout == D3D12DDI_TL_ROW_MAJOR) {
@@ -1114,13 +1121,26 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
       if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
          /* If KMD rejects DIRECT_SCANOUT (e.g. primary pool exhausted or legacy
-          * profile), retry as a composed SHAREABLE allocation with the same
-          * linear row pitch so swapchain creation never triggers device removal. */
+          * profile), retry as a composed SHAREABLE plain-tiled allocation so
+          * DWM opens it with matching tiled layout and memory size. */
          aurora_d3d12_log("p12UM DIRECT_SCANOUT AllocateCb hr=0x%08x size=%llu; retrying composed",
                           (unsigned)hr, (unsigned long long)byte_size);
          kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         heap->is_primary = false;
+         heap->linear_row_pitch = 0u;
+         if (rdesc) {
+            uint64_t tiled_sz = 0;
+            calc_resource_layout(dev, rdesc, false, true, false,
+                                 num_castable, castable,
+                                 &tiled_sz, NULL, NULL, NULL);
+            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+            if (tiled_sz > byte_size)
+               byte_size = tiled_sz;
+         }
+         heap->size = byte_size;
+         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_NONE;
@@ -1170,6 +1190,19 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
          kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         heap->is_primary = false;
+         heap->linear_row_pitch = 0u;
+         if (rdesc) {
+            uint64_t tiled_sz = 0;
+            calc_resource_layout(dev, rdesc, false, true, false,
+                                 num_castable, castable,
+                                 &tiled_sz, NULL, NULL, NULL);
+            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+            if (tiled_sz > byte_size)
+               byte_size = tiled_sz;
+         }
+         heap->size = byte_size;
+         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai2.Flags.Primary = 0;
