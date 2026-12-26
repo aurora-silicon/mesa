@@ -13874,6 +13874,106 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
    return true;
 }
 
+bool
+agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
+                           bool ssa, uint16_t staging_dest,
+                           uint8_t staging_slot,
+                           struct agx3_fsel32_gpu1_desc *d)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       I->op != AGX_OPCODE_FCMPSEL ||
+       I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+       (ssa ? !agx3_m5_fsel_register(I->dest[0], true, false)
+            : !agx_is_null(I->dest[0])) ||
+       staging_dest >= 256 || (staging_dest & 1) ||
+       staging_slot < 1 || staging_slot > 8)
+      return false;
+
+   const bool float_threshold =
+      agx3_fcond_witnessed_select(I->fcond) &&
+      ((agx3_m5_fsel_register(I->src[2], ssa, false) &&
+        agx3_m5_fsel_register(I->src[3], ssa, false)) ||
+       (I->fcmpsel_minifloat_select &&
+        agx_is_equiv(I->src[0], I->src[2]) &&
+        agx_is_equiv(I->src[1], I->src[3])));
+   for (unsigned i = 0; i < 4; ++i) {
+      const agx_index x = I->src[i];
+      const bool compared = i < 2;
+      const bool immediate =
+         !x.abs && !x.neg && x.type == AGX_INDEX_IMMEDIATE &&
+         x.value <= UINT8_MAX &&
+         (!compared || agx3_src_is_zero_imm(x) ||
+          (float_threshold && agx3_plain_immediate(x) &&
+           agx3_m5_fsel_register(I->src[i ^ 1], ssa, false)));
+      if (!immediate && !agx3_m5_fsel_register(x, ssa, compared) &&
+          !agx3_m5_fsel_uniform(x, compared))
+         return false;
+   }
+   if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
+       I->src[3].type == AGX_INDEX_IMMEDIATE)
+      return false;
+
+   const bool tied = agx3_fcmpsel_tied_minmax(I);
+   const bool reverse =
+      I->src[0].type == AGX_INDEX_IMMEDIATE ||
+      (!tied && I->src[0].type == AGX_INDEX_UNIFORM &&
+       I->src[1].type != AGX_INDEX_UNIFORM &&
+       I->src[1].type != AGX_INDEX_IMMEDIATE);
+   const agx_index cmp[2] = {I->src[reverse ? 1 : 0], I->src[reverse ? 0 : 1]};
+   unsigned condition = I->fcond;
+   bool swap = I->invert_cond;
+   if (!tied) {
+      if (condition == AGX_FCOND_LTN) {
+         condition = AGX_FCOND_GE;
+         swap = !swap;
+      } else if (condition == AGX_FCOND_GTN) {
+         condition = AGX_FCOND_LE;
+         swap = !swap;
+      }
+   }
+   if (reverse)
+      condition = agx3_fcond_reverse(condition);
+   const agx_index sel[2] = {I->src[swap ? 3 : 2], I->src[swap ? 2 : 3]};
+   const bool tied_float =
+      (agx_is_equiv(I->src[0], I->src[2]) &&
+       agx_is_equiv(I->src[1], I->src[3])) ||
+      (agx_is_equiv(I->src[0], I->src[3]) &&
+       agx_is_equiv(I->src[1], I->src[2]));
+   const agx_index ops[4] = {cmp[0], cmp[1], sel[0], sel[1]};
+   uint16_t value[4];
+   enum agx3_alu_hint hint[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool reg = ops[i].type != AGX_INDEX_IMMEDIATE &&
+                       ops[i].type != AGX_INDEX_UNIFORM;
+      value[i] = ssa && reg ? 0 : ops[i].value;
+      hint[i] = ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(ops[i]);
+   }
+   *d = (struct agx3_fsel32_gpu1_desc){
+      .dest = staging_dest,
+      .dest_cache = false,
+      .stage_dest = true,
+      .stage_slot = staging_slot,
+      .cmp0 = value[0], .cmp1 = value[1],
+      .cmp0_16 = cmp[0].size == AGX_SIZE_16,
+      .cmp0_uniform = cmp[0].type == AGX_INDEX_UNIFORM,
+      .cmp1_16 = cmp[1].type != AGX_INDEX_IMMEDIATE &&
+                 cmp[1].size == AGX_SIZE_16,
+      .cmp1_immediate = cmp[1].type == AGX_INDEX_IMMEDIATE,
+      .cmp1_uniform = cmp[1].type == AGX_INDEX_UNIFORM,
+      .cmp0_hint = hint[0], .cmp1_hint = hint[1],
+      .sel_immediate = {sel[0].type == AGX_INDEX_IMMEDIATE,
+                        sel[1].type == AGX_INDEX_IMMEDIATE},
+      .sel_integer = !tied_float && !I->fcmpsel_minifloat_select,
+      .sel = {value[2], value[3]},
+      .sel_hint = {hint[2], hint[3]},
+      .sel_uniform = {sel[0].type == AGX_INDEX_UNIFORM,
+                      sel[1].type == AGX_INDEX_UNIFORM},
+      .condition = condition,
+   };
+   return true;
+}
+
 
 /* Loop-head hint.
  *
@@ -19564,6 +19664,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                                 staging_slot_id, src,
                                                 I->saturate, wait, bytes, &len);
                if (!ok)
+                  AGX3_REFUSE(I);
+            } else if (I->op == AGX_OPCODE_FCMPSEL) {
+               struct agx3_fsel32_gpu1_desc desc;
+               if (!I->agx3_inline_stage ||
+                   enc != AGX_ISA_ENCODING_AGX3C ||
+                   !agx3_m5_fcmpsel_stage_desc(ctx, I, false, staging_dest,
+                                               staging_slot_id, &desc))
+                  AGX3_REFUSE(I);
+               desc.wait_mask = wait;
+               if (!agx3_alu_fcmp_select32_gpu1(&desc, bytes, &len))
                   AGX3_REFUSE(I);
             } else {
                AGX3_REFUSE(I);

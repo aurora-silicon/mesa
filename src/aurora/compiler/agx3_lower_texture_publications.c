@@ -3,6 +3,7 @@
  */
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx3_alu_core.h"
 #include "agx3_resource_ir.h"
 #include "agx3_staging.h"
 #include <string.h>
@@ -1984,6 +1985,27 @@ fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
 }
 
 static bool
+fcmpsel_staging_producer(const agx_context *ctx, const agx_instr *I,
+                         bool immutable_uniforms)
+{
+   if (!I || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       I->op != AGX_OPCODE_FCMPSEL || I->agx3_tex_coord_stage)
+      return false;
+   if (!immutable_uniforms) {
+      agx_foreach_src(I, s) {
+         if (I->src[s].type == AGX_INDEX_UNIFORM)
+            return false;
+      }
+   }
+   struct agx3_fsel32_gpu1_desc d;
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   /* Probe with staging slot 2 so the producer is guaranteed to encode on
+    * any scoreboard slot 1..8 (not only slot 1's compact forms). */
+   return agx3_m5_fcmpsel_stage_desc(ctx, I, true, 0, 2, &d) &&
+          agx3_alu_fcmp_select32_gpu1(&d, bytes, &len);
+}
+
+static bool
 cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
@@ -2595,10 +2617,15 @@ agx3_fuse_inline_staging(agx_context *ctx)
                continue;
             agx_instr *P = defs[src.value];
             agx_block *pblk = def_block[src.value];
-            if (!P ||
-                (P->op != AGX_OPCODE_FADD && P->op != AGX_OPCODE_FMUL &&
-                 P->op != AGX_OPCODE_FFMA) ||
-                !fma_staging_producer(P, enc, immutable))
+            if (!P)
+               continue;
+            const bool fma_ok =
+               (P->op == AGX_OPCODE_FADD || P->op == AGX_OPCODE_FMUL ||
+                P->op == AGX_OPCODE_FFMA) &&
+               fma_staging_producer(P, enc, immutable);
+            const bool fsel_ok =
+               !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
+            if (!fma_ok && !fsel_ok)
                continue;
             if (pblk != consumer_block && !(can_sink_pred && pblk == single_pred))
                continue;
