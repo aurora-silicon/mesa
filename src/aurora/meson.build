@@ -2079,22 +2079,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
-  # A sparse image bind as a queue's first submission, with no command buffer.
-  test(
-    'hk-g17p-sparse-bind-first-submit',
-    prog_python,
-    args : [
-      files('../gallium/drivers/aurora/tests/run-shim.py'),
-      libasahi_noop_drm_shim,
-      hk_vulkan_sparse_bind_first_submit,
-    ],
-    env : [
-      'ASAHI_SHIM_CHIP=g17p',
-      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-    ],
-    depends : [_dev_icd, libvulkan_aurora],
-    suite : ['asahi'],
-  )
+  # Exercise the first sparse image bind on each exposed queue family.
+  foreach independent : [false, true]
+    test(
+      'hk-g17p-' + (independent ? 'queues-' : '') + 'sparse-bind-first-submit',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_sparse_bind_first_submit,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=g17p',
+        'ASAHI_SHIM_INDEPENDENT_QUEUES=' + (independent ? '1' : '0'),
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # Sparse buffers bind in single 16 KiB pages.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
