@@ -122,7 +122,11 @@ leaf_size()
    return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
              ? SIZEOF(vk_ir_instance_node)
              : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                ? SIZEOF(vk_ir_aabb_node) : SIZEOF(vk_ir_triangle_node);
+                ? SIZEOF(vk_ir_aabb_node)
+                : (args.pairs & HK_AGX3_PLAN_PAIR_QUADS) != 0u
+                   ? SIZEOF(vk_ir_triangle_node) +
+                        SIZEOF(vk_ir_triangle_node_quad)
+                   : SIZEOF(vk_ir_triangle_node);
 }
 
 /* Plan index of an IR child reference: HK_AGX3_LINK_NONE for an absent child
@@ -151,8 +155,9 @@ link_index(uint ir_id)
                return i;
          }
       } else if (kind == vk_ir_node_triangle) {
-         uint i = offset / SIZEOF(vk_ir_triangle_node);
-         if (i * SIZEOF(vk_ir_triangle_node) == offset && i < args.leaf_bound)
+         uint stride = leaf_size();
+         uint i = offset / stride;
+         if (i * stride == offset && i < args.leaf_bound)
             return i;
       }
    } else if (kind == vk_ir_node_internal) {
@@ -203,6 +208,14 @@ pair_flags(uint t0, uint t1)
       OFFSET(args.intermediate_bvh, source_offset(t0)));
    REF(vk_ir_triangle_node) b = REF(vk_ir_triangle_node)(
       OFFSET(args.intermediate_bvh, source_offset(t1)));
+   /* Skip leaves that already hold a pre-paired quad (a native record holds
+    * at most two triangles) or a spatially pre-split clipped piece. */
+   if ((args.pairs & HK_AGX3_PLAN_PAIR_QUADS) != 0u &&
+       (DEREF(vk_ir_triangle_node_get_quad_ref(a)).triangle_id !=
+           VK_QUAD_TRIANGLE_ID_UNUSED ||
+        DEREF(vk_ir_triangle_node_get_quad_ref(b)).triangle_id !=
+           VK_QUAD_TRIANGLE_ID_UNUSED))
+      return 0u;
    uint flags = DEREF(a).geometry_id_and_flags;
    if (flags != DEREF(b).geometry_id_and_flags)
       return 0u;
@@ -1385,11 +1398,7 @@ checked_index(uint ir_id)
    uint offset = ir_id_to_offset(ir_id);
    if (ir_id_to_type(ir_id) == vk_ir_node_internal)
       return args.leaf_bound + (offset - args.root_offset) / SIZEOF(vk_ir_box_node);
-   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-             ? offset / SIZEOF(vk_ir_instance_node)
-             : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                ? offset / SIZEOF(vk_ir_aabb_node)
-                : offset / SIZEOF(vk_ir_triangle_node);
+   return offset / leaf_size();
 }
 
 /* List the native children of a job's node as IR references, in the common

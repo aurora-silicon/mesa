@@ -44,6 +44,12 @@ static const uint32_t presplit_analyze_spv[] = {
 static const uint32_t presplit_triangles_spv[] = {
 #include "vulkan/runtime/bvh/presplit_triangles.spv.h"
 };
+static const uint32_t pair_triangles_spv[] = {
+#include "vulkan/runtime/bvh/pair_triangles.spv.h"
+};
+static const uint32_t id_prefix_sum_spv[] = {
+#include "vulkan/runtime/bvh/id_prefix_sum.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -1787,6 +1793,343 @@ check_triangle_presplit_config(void)
 }
 
 static void
+check_quad_pairing_config(void)
+{
+   const VkAccelerationStructureGeometryKHR opaque_tri = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR nonopaque_tri = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .flags = 0,
+   };
+   const VkAccelerationStructureGeometryKHR aabb_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR inst_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR mixed_tri_aabb[2] = {
+      opaque_tri, aabb_geom,
+   };
+   const VkAccelerationStructureGeometryKHR mixed_tri_opacity[2] = {
+      opaque_tri, nonopaque_tri,
+   };
+   const VkAccelerationStructureGeometryKHR *mixed_tri_ptrs[2] = {
+      &opaque_tri, &nonopaque_tri,
+   };
+
+   VkAccelerationStructureBuildGeometryInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .flags = 0,
+      .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+      .geometryCount = 1,
+      .pGeometries = &opaque_tri,
+   };
+   assert(!vk_as_can_pair_triangles(&info, 0));
+   assert(!vk_as_can_pair_triangles(&info, 1));
+   assert(vk_as_can_pair_triangles(&info, 2));
+   assert(vk_as_can_pair_triangles(&info, 63));
+   assert(vk_as_can_pair_triangles(&info, 64));
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   assert(vk_as_can_pair_triangles(&info, 8000000));
+
+   /* Mode-independent (vkGetAccelerationStructureBuildSizesKHR ignores mode). */
+   info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+
+   /* Allowed vs disallowed build flags. */
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR |
+                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+   info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+   info.flags = 0;
+
+   /* Independent of per-geometry flags; rejects AABBs, mixed types, TLAS, and empty. */
+   info.pGeometries = &nonopaque_tri;
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   info.geometryCount = 2;
+   info.pGeometries = mixed_tri_opacity;
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   info.pGeometries = NULL;
+   info.ppGeometries = mixed_tri_ptrs;
+   assert(vk_as_can_pair_triangles(&info, 1000));
+   info.ppGeometries = NULL;
+   info.pGeometries = mixed_tri_aabb;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+   info.geometryCount = 1;
+   info.pGeometries = &aabb_geom;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+   info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   info.pGeometries = &inst_geom;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+   info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+   info.geometryCount = 0;
+   info.pGeometries = NULL;
+   assert(!vk_as_can_pair_triangles(&info, 1000));
+
+   /* Probe M5 native, GEN1 native, and GEN1 software build configs. */
+   struct hk_device m5_dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_m5_build_ops,
+      .dev.chip = AGX_CHIP_G17S,
+      .m5_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 4,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+   struct hk_device gen1_dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_agx3b_build_ops,
+      .dev.chip = AGX_CHIP_G17P,
+      .g17p_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 4,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+   struct hk_device soft_dev = gen1_dev;
+   soft_dev.g17p_native_as = false;
+
+   struct hk_device *devs[2] = { &m5_dev, &gen1_dev };
+   struct vk_build_config *probes[2] = {
+      &m5_build_config_probe, &agx3b_build_config_probe,
+   };
+   for (unsigned d = 0; d < 2; ++d) {
+      const VkAccelerationStructureBuildGeometryInfoKHR base_info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .geometryCount = 1,
+         .pGeometries = &opaque_tri,
+      };
+      VkAccelerationStructureBuildGeometryInfoKHR upd_mode = base_info;
+      upd_mode.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      VkAccelerationStructureBuildGeometryInfoKHR nonop_info = base_info;
+      nonop_info.pGeometries = &nonopaque_tri;
+      VkAccelerationStructureBuildGeometryInfoKHR fast_build = base_info;
+      fast_build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+      VkAccelerationStructureBuildGeometryInfoKHR allow_upd = base_info;
+      allow_upd.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+      /* Composes with triangle_presplit for orig >= 64, and works alone for 2..63. */
+      const uint32_t prims_big = 1000, prims_small = 32, prims_two = 2, prims_one = 1;
+      VkAccelerationStructureBuildSizesInfoKHR s_big = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR s_upd = s_big, s_nonop = s_big,
+         s_small = s_big, s_two = s_big, s_one = s_big, s_fast = s_big, s_au = s_big;
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &base_info, &prims_big, &s_big,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->late_pair_compression);
+      assert(probes[d]->triangle_presplit);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &upd_mode, &prims_big, &s_upd,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->late_pair_compression);
+      assert(probes[d]->triangle_presplit);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0);
+      assert(s_big.accelerationStructureSize == s_upd.accelerationStructureSize);
+      assert(s_big.buildScratchSize == s_upd.buildScratchSize);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &nonop_info, &prims_big, &s_nonop,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->late_pair_compression);
+      assert(probes[d]->triangle_presplit);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0);
+      assert(s_big.accelerationStructureSize == s_nonop.accelerationStructureSize);
+      assert(s_big.buildScratchSize == s_nonop.buildScratchSize);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &base_info, &prims_small, &s_small,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->late_pair_compression);
+      assert(!probes[d]->triangle_presplit);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &base_info, &prims_two, &s_two,
+                            &devs[d]->accel_struct_args);
+      assert(probes[d]->late_pair_compression);
+      assert(!probes[d]->triangle_presplit);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &base_info, &prims_one, &s_one,
+                            &devs[d]->accel_struct_args);
+      assert(!probes[d]->late_pair_compression);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) == 0);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &fast_build, &prims_big, &s_fast,
+                            &devs[d]->accel_struct_args);
+      assert(!probes[d]->late_pair_compression);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) == 0);
+
+      memset(probes[d], 0, sizeof(*probes[d]));
+      vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &allow_upd, &prims_big, &s_au,
+                            &devs[d]->accel_struct_args);
+      assert(!probes[d]->late_pair_compression);
+      assert((probes[d]->build_flags & VK_BUILD_FLAG_HAS_QUADS) == 0);
+
+      /* Monotonicity of reported sizes across all thresholds. */
+      static const uint32_t counts[] = {
+         0, 1, 2, 3, 63, 64, 65, 256, 257, 1000, 6400000, 7000000, 8000000
+      };
+      VkDeviceSize prev_as = 0, prev_scratch = 0;
+      for (unsigned k = 0; k < ARRAY_SIZE(counts); ++k) {
+         VkAccelerationStructureBuildSizesInfoKHR sz = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+         };
+         vk_get_as_build_sizes(hk_device_to_handle(devs[d]),
+                               VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                               &base_info, &counts[k], &sz,
+                               &devs[d]->accel_struct_args);
+         assert(sz.accelerationStructureSize >= prev_as);
+         assert(sz.buildScratchSize >= prev_scratch);
+         prev_as = sz.accelerationStructureSize;
+         prev_scratch = sz.buildScratchSize;
+      }
+   }
+
+   /* Software fallback (g17p_native_as == false) keeps late_pair_compression off. */
+   {
+      const uint32_t prims = 1000;
+      const VkAccelerationStructureBuildGeometryInfoKHR base_info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .geometryCount = 1,
+         .pGeometries = &opaque_tri,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR sz = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      };
+      memset(&agx3b_build_config_probe, 0, sizeof(agx3b_build_config_probe));
+      vk_get_as_build_sizes(hk_device_to_handle(&soft_dev),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &base_info, &prims, &sz,
+                            &soft_dev.accel_struct_args);
+      assert(!agx3b_build_config_probe.late_pair_compression);
+      assert((agx3b_build_config_probe.build_flags & VK_BUILD_FLAG_HAS_QUADS) == 0);
+   }
+
+   /* Compile pair_triangles, id_prefix_sum, presplit_triangles(HAS_QUADS), and
+    * GEN1/M5 pair planners & node encoders to real AGX machine code across
+    * G15S (M3 Pro), G17P (M4), G17S (M5), and G18G. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+   };
+   const uint32_t base_consts[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, 0},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   const uint32_t quad_consts[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, VK_BUILD_FLAG_HAS_QUADS},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *base_spec =
+      vtn_alloc_specialization(ARRAY_SIZE(base_consts));
+   struct nir_spirv_specialization *quad_spec =
+      vtn_alloc_specialization(ARRAY_SIZE(quad_consts));
+   assert(base_spec && quad_spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(base_consts); ++k) {
+      assert(vtn_add_specialization_entry(
+         base_spec, k, base_consts[k][0], sizeof(uint32_t),
+         &base_consts[k][1], false));
+      assert(vtn_add_specialization_entry(
+         quad_spec, k, quad_consts[k][0], sizeof(uint32_t),
+         &quad_consts[k][1], false));
+   }
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct compiled pair_c = compile_spirv(
+         chips[c], "pair_triangles", pair_triangles_spv,
+         sizeof(pair_triangles_spv), base_spec);
+      assert(pair_c.hash != 0 && pair_c.scratch_size == 0 && pair_c.spill_ops == 0);
+
+      const struct compiled prefix_c = compile_spirv(
+         chips[c], "id_prefix_sum", id_prefix_sum_spv,
+         sizeof(id_prefix_sum_spv), base_spec);
+      assert(prefix_c.hash != 0 && prefix_c.scratch_size == 0 && prefix_c.spill_ops == 0);
+
+      const struct compiled split_q = compile_spirv(
+         chips[c], "presplit_triangles_quads", presplit_triangles_spv,
+         sizeof(presplit_triangles_spv), quad_spec);
+      assert(split_q.hash != 0);
+
+      size_t p_B = 0;
+      const uint32_t *g1_plan = hk_gen1_agx3_plan_spirv(false, true, &p_B);
+      assert(compile_spirv(chips[c], "gen1_plan_pairs", g1_plan, p_B, NULL).hash != 0);
+      const uint32_t *g1_fplan = hk_gen1_agx3_plan_spirv(true, true, &p_B);
+      assert(compile_spirv(chips[c], "gen1_plan_fused_pairs", g1_fplan, p_B, NULL).hash != 0);
+
+      const struct hk_gen1_leaf_programs *g1_leaf =
+         hk_gen1_leaf_programs(hk_agx3_gen1_records_first(chips[c]));
+      const struct compiled g1_node = compile_spirv(
+         chips[c], g1_leaf->node_pairs.name, g1_leaf->node_pairs.code,
+         g1_leaf->node_pairs.size_B, NULL);
+      assert(g1_node.hash != 0 && g1_node.scratch_size == 0 && g1_node.spill_ops == 0);
+
+      const uint32_t *m5_plan = hk_m5_agx3_plan_spirv(false, true, false, &p_B);
+      assert(compile_spirv(chips[c], "m5_plan_pairs", m5_plan, p_B, NULL).hash != 0);
+      const uint32_t *m5_fplan = hk_m5_agx3_plan_spirv(true, true, true, &p_B);
+      assert(compile_spirv(chips[c], "m5_plan_fused_pairs", m5_fplan, p_B, NULL).hash != 0);
+   }
+   vtn_free_specialization(base_spec);
+   vtn_free_specialization(quad_spec);
+   glsl_type_singleton_decref();
+}
+
+static void
 check_gen1_direct_refit_compile(void)
 {
    const struct hk_gen1_leaf_programs *sets[2] = {
@@ -2078,6 +2421,7 @@ main(void)
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
    check_triangle_presplit_config();
+   check_quad_pairing_config();
 
    return 0;
 }

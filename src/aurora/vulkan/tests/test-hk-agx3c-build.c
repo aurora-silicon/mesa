@@ -101,6 +101,27 @@ static const uint32_t presplit_analyze_spv[] = {
 static const uint32_t presplit_triangles_spv[] = {
 #include "vulkan/runtime/bvh/presplit_triangles.spv.h"
 };
+static const uint32_t pair_triangles_spv[] = {
+#include "vulkan/runtime/bvh/pair_triangles.spv.h"
+};
+static const uint32_t id_prefix_sum_spv[] = {
+#include "vulkan/runtime/bvh/id_prefix_sum.spv.h"
+};
+static const uint32_t gen1_plan_pairs_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_pairs.spv.h"
+};
+static const uint32_t gen1_plan_collapse_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse.spv.h"
+};
+static const uint32_t gen1_plan_fused_pairs_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_pairs_area.spv.h"
+};
+static const uint32_t gen1_node_pairs_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs.spv.h"
+};
+static const uint32_t gen1_node_pairs_rf_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs_records_first.spv.h"
+};
 
 enum { ARENA_BYTES = 64 * 1024 * 1024, LEAF_GROUP = 32 };
 /* Morton sort workgroups on M5. */
@@ -3850,6 +3871,1208 @@ check_triangle_presplit_bvh(struct context *ctx)
    vkDestroyPipeline(ctx->device, hploc, NULL);
 }
 
+struct quad_image_stats {
+   uint32_t inner_nodes;
+   uint32_t leaf_nodes;
+   uint32_t paired_records;
+   uint32_t unpaired_records;
+   uint32_t tighter_leaves;
+};
+
+static void
+validate_quad_image(const uint8_t *image, uint32_t end_slot, uint32_t slot,
+                    bool records_first, uint32_t orig_count,
+                    const struct presplit_tri *tris, bool expect_presplit,
+                    struct quad_image_stats *stats, uint32_t *seen_counts)
+{
+   assert(slot < end_slot);
+   const uint64_t *node = (const uint64_t *)(image + (size_t)slot * 64u);
+   uint32_t kind, count, child_slot;
+   float base[3], step[3];
+   decode_node_header(node, &kind, &count, &child_slot, base, step);
+
+   if (kind == HK_AGX3_NODE_INNER) {
+      stats->inner_nodes++;
+      for (uint32_t c = 0; c < count; ++c)
+         validate_quad_image(image, end_slot, child_slot + c, records_first,
+                             orig_count, tris, expect_presplit, stats,
+                             seen_counts);
+      return;
+   }
+
+   assert(kind == HK_AGX3_NODE_LEAF);
+   stats->leaf_nodes++;
+   const uint32_t blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+   for (uint32_t c = 0; c < count; ++c) {
+      float clo[3], chi[3];
+      decode_child_bounds(node[c], base, step, clo, chi);
+      const uint32_t rec_slot =
+         child_slot + (records_first
+                          ? HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, c)
+                          : HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, c));
+      assert(rec_slot < end_slot);
+      const uint32_t *rec =
+         (const uint32_t *)(image + (size_t)rec_slot * 64u);
+      assert((rec[0] & 0x40u) != 0u);
+      const uint32_t prim0 = rec[14] & 0x3fffffffu;
+      const uint32_t prim1 = rec[15] & 0x3fffffffu;
+      const uint32_t rot0 = rec[14] >> 30;
+      const uint32_t rot1 = rec[15] >> 30;
+      assert(rot0 < 3u && rot1 < 3u);
+      assert(prim0 < orig_count && tris[prim0].active);
+      seen_counts[prim0]++;
+
+      const uint32_t expect_geom = tris[prim0].geom_flags & ~VK_GEOMETRY_OPAQUE;
+      const uint32_t expect_type =
+         (tris[prim0].geom_flags & VK_GEOMETRY_OPAQUE) ? 8u : 16u;
+      assert(rec[13] == expect_geom);
+      assert((rec[0] & 0x3fu) == expect_type);
+
+      float x[4], y[4], z[4];
+      memcpy(x, &rec[1], sizeof(x));
+      memcpy(y, &rec[5], sizeof(y));
+      memcpy(z, &rec[9], sizeof(z));
+      const float p[4][3] = {
+         {x[0], y[0], z[0]}, {x[1], y[1], z[1]},
+         {x[2], y[2], z[2]}, {x[3], y[3], z[3]},
+      };
+
+      /* Exact vertex-order / barycentric reconstruction check for triangle A:
+       * stored A = (p0, p1, p2) rotated by rot0 recovers orig_v[k] at
+       * (k + 3 - rot0) % 3. */
+      const float *stored_a[3] = {p[0], p[1], p[2]};
+      for (unsigned k = 0; k < 3; ++k)
+         for (unsigned a = 0; a < 3; ++a)
+            assert(stored_a[(k + 3u - rot0) % 3u][a] == tris[prim0].v[k][a]);
+
+      if (prim1 != prim0) {
+         stats->paired_records++;
+         assert(prim1 < orig_count && tris[prim1].active);
+         assert(tris[prim1].geom_flags == tris[prim0].geom_flags);
+         seen_counts[prim1]++;
+         /* Exact vertex-order / barycentric reconstruction check for triangle B:
+          * stored B = (p2, p1, p3) rotated by rot1 recovers orig_v[k] at
+          * (k + 3 - rot1) % 3. */
+         const float *stored_b[3] = {p[2], p[1], p[3]};
+         for (unsigned k = 0; k < 3; ++k)
+            for (unsigned a = 0; a < 3; ++a)
+               assert(stored_b[(k + 3u - rot1) % 3u][a] == tris[prim1].v[k][a]);
+      } else {
+         stats->unpaired_records++;
+         assert(rot0 == 0u && rot1 == 0u);
+         for (unsigned a = 0; a < 3; ++a)
+            assert(p[3][a] == p[2][a]);
+      }
+
+      /* Verify QTB quantization covers all 4 stored vertices within 1.5 steps. */
+      const uint32_t block = HK_AGX3_M5_QTB_BLOCK(c);
+      const uint32_t lane = HK_AGX3_M5_QTB_LANE(c);
+      const uint32_t qtb_slot =
+         child_slot + (records_first
+                          ? HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)
+                          : HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block));
+      assert(qtb_slot < end_slot);
+      const uint32_t *qtb =
+         (const uint32_t *)(image + (size_t)qtb_slot * 64u);
+      assert((qtb[0] & 0xffu) == 6u);
+      const uint32_t qb_bits[3] = {
+         qtb[0] & 0xffff0000u,
+         qtb[1] << 16,
+         qtb[1] & 0xffff0000u,
+      };
+      float qbase[3], qstep[3];
+      const uint32_t qexp[3] = {
+         qtb[2] & 0xffu, (qtb[2] >> 8) & 0xffu, (qtb[0] >> 8) & 0xffu,
+      };
+      for (unsigned a = 0; a < 3; ++a) {
+         memcpy(&qbase[a], &qb_bits[a], sizeof(float));
+         assert(qexp[a] >= 1u && qexp[a] <= 247u);
+         qstep[a] = ldexpf(1.0f, (int)qexp[a] - 127);
+      }
+      const uint32_t w0 = qtb[4 + lane * 3 + 0];
+      const uint32_t w1 = qtb[4 + lane * 3 + 1];
+      const uint32_t w2 = qtb[4 + lane * 3 + 2];
+      const uint32_t qv[4][3] = {
+         {(w2 >> 24) & 0xffu, (w2 >> 16) & 0xffu, (w2 >> 8) & 0xffu},
+         {w2 & 0xffu, (w1 >> 24) & 0xffu, (w1 >> 16) & 0xffu},
+         {(w1 >> 8) & 0xffu, w1 & 0xffu, (w0 >> 24) & 0xffu},
+         {(w0 >> 16) & 0xffu, (w0 >> 8) & 0xffu, w0 & 0xffu},
+      };
+      for (unsigned v = 0; v < 4; ++v) {
+         for (unsigned a = 0; a < 3; ++a) {
+            const float dec = qbase[a] + (float)qv[v][a] * qstep[a];
+            const float tol = 1.5f * qstep[a] + 1e-5f * (1.0f + fabsf(p[v][a]));
+            assert(fabsf(dec - p[v][a]) <= tol);
+         }
+      }
+
+      if (expect_presplit && prim1 == prim0) {
+         float vlo[3] = {INFINITY, INFINITY, INFINITY};
+         float vhi[3] = {-INFINITY, -INFINITY, -INFINITY};
+         for (unsigned v = 0; v < 3; ++v)
+            for (unsigned a = 0; a < 3; ++a) {
+               vlo[a] = fminf(vlo[a], p[v][a]);
+               vhi[a] = fmaxf(vhi[a], p[v][a]);
+            }
+         const float fd[3] = {vhi[0] - vlo[0], vhi[1] - vlo[1], vhi[2] - vlo[2]};
+         const float cd[3] = {chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]};
+         const float fa = fd[0] * fd[1] + fd[1] * fd[2] + fd[0] * fd[2];
+         const float ca = cd[0] * cd[1] + cd[1] * cd[2] + cd[0] * cd[2];
+         if (fa > 0.0f && ca < 0.85f * fa)
+            stats->tighter_leaves++;
+      }
+   }
+}
+
+static struct ray_hit
+trace_quad_bvh(const uint8_t *image, bool records_first,
+               const float o[3], const float d[3], float tmax)
+{
+   const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+   struct ray_hit hit = {.prim = NONE, .t = tmax, .visits = 0};
+   uint32_t stack_slot[128];
+   float stack_t[128];
+   uint32_t sp = 1;
+   stack_slot[0] = 0;
+   stack_t[0] = 0.0f;
+
+   while (sp > 0) {
+      --sp;
+      if (stack_t[sp] > hit.t)
+         continue;
+      ++hit.visits;
+      const uint64_t *node =
+         (const uint64_t *)(image + (size_t)stack_slot[sp] * 64u);
+      uint32_t kind, count, child_slot;
+      float base[3], step[3];
+      decode_node_header(node, &kind, &count, &child_slot, base, step);
+
+      if (kind == HK_AGX3_NODE_INNER) {
+         uint32_t h_slots[8];
+         float h_ts[8];
+         uint32_t nh = 0;
+         for (uint32_t c = 0; c < count; ++c) {
+            float clo[3], chi[3], tn;
+            decode_child_bounds(node[c], base, step, clo, chi);
+            if (ray_aabb_hit(o, inv_d, 0.0f, hit.t, clo, chi, &tn)) {
+               h_slots[nh] = child_slot + c;
+               h_ts[nh] = tn;
+               ++nh;
+            }
+         }
+         for (uint32_t i = 0; i < nh; ++i)
+            for (uint32_t j = i + 1; j < nh; ++j)
+               if (h_ts[j] > h_ts[i]) {
+                  float ft = h_ts[i]; h_ts[i] = h_ts[j]; h_ts[j] = ft;
+                  uint32_t fs = h_slots[i]; h_slots[i] = h_slots[j]; h_slots[j] = fs;
+               }
+         for (uint32_t i = 0; i < nh; ++i) {
+            assert(sp < ARRAY_SIZE(stack_slot));
+            stack_slot[sp] = h_slots[i];
+            stack_t[sp] = h_ts[i];
+            ++sp;
+         }
+      } else {
+         assert(kind == HK_AGX3_NODE_LEAF);
+         const uint32_t blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+         for (uint32_t c = 0; c < count; ++c) {
+            float clo[3], chi[3], tn;
+            decode_child_bounds(node[c], base, step, clo, chi);
+            if (!ray_aabb_hit(o, inv_d, 0.0f, hit.t, clo, chi, &tn))
+               continue;
+            const uint32_t rec_slot =
+               child_slot + (records_first
+                                ? HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, c)
+                                : HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, c));
+            const uint32_t *rec =
+               (const uint32_t *)(image + (size_t)rec_slot * 64u);
+            float x[4], y[4], z[4];
+            memcpy(x, &rec[1], sizeof(x));
+            memcpy(y, &rec[5], sizeof(y));
+            memcpy(z, &rec[9], sizeof(z));
+            const float p0[3] = {x[0], y[0], z[0]};
+            const float p1[3] = {x[1], y[1], z[1]};
+            const float p2[3] = {x[2], y[2], z[2]};
+            const float p3[3] = {x[3], y[3], z[3]};
+            const uint32_t prim0 = rec[14] & 0x3fffffffu;
+            const uint32_t prim1 = rec[15] & 0x3fffffffu;
+            float th;
+            if (ray_tri_hit(o, d, 0.0f, hit.t, p0, p1, p2, &th) &&
+                (th < hit.t || (th == hit.t && prim0 < hit.prim))) {
+               hit.t = th;
+               hit.prim = prim0;
+            }
+            if (prim1 != prim0 &&
+                ray_tri_hit(o, d, 0.0f, hit.t, p2, p1, p3, &th) &&
+                (th < hit.t || (th == hit.t && prim1 < hit.prim))) {
+               hit.t = th;
+               hit.prim = prim1;
+            }
+         }
+      }
+   }
+   return hit;
+}
+
+struct quad_pair_pipes {
+   VkPipeline analyze;
+   VkPipeline split_plain;
+   VkPipeline split_quads;
+   VkPipeline sort;
+   VkPipeline pair;
+   VkPipeline prefix;
+   VkPipeline hploc;
+   VkPipeline gen1_plan_pairs;
+   VkPipeline gen1_plan_collapse;
+   VkPipeline gen1_plan_fused_pairs;
+   VkPipeline gen1_node_pairs;
+   VkPipeline gen1_node_pairs_rf;
+};
+
+struct quad_pair_result {
+   uint32_t orig_active;
+   uint32_t post_presplit_active;
+   uint32_t final_active;
+   uint32_t m5_slots, m5_jobs;
+   uint32_t gen1_slots, gen1_jobs;
+   struct quad_image_stats m5_stats;
+   struct quad_image_stats gen1_stats;
+   uint32_t hits;
+   uint64_t m5_visits;
+   uint64_t gen1_visits;
+   double rel_area;
+};
+
+static struct quad_pair_result
+run_quad_pair_scene(struct context *ctx, const struct quad_pair_pipes *pipes,
+                    const struct presplit_tri *tris, uint32_t orig_count,
+                    uint32_t extra_budget, bool do_presplit, bool do_quad_pair,
+                    uint32_t rays, uint32_t ray_seed, bool check_gen1)
+{
+   const uint32_t total_leaves = do_presplit ? orig_count + extra_budget : orig_count;
+   const uint32_t lstride =
+      do_quad_pair
+         ? sizeof(struct vk_ir_triangle_node) + sizeof(struct vk_ir_triangle_node_quad)
+         : sizeof(struct vk_ir_triangle_node);
+   const uint32_t ir_root_offset = total_leaves * lstride;
+
+   struct hk_agx3_as_layout m5_layout, g1_layout;
+   assert(hk_agx3_as_layout_init(total_leaves, &m5_layout));
+   assert(hk_gen1_as_layout_init(total_leaves, &g1_layout));
+   const uint32_t node_bound = m5_layout.node_bound;
+   const size_t ir_bytes =
+      (size_t)ir_root_offset +
+      (size_t)(node_bound - total_leaves) * sizeof(struct vk_ir_box_node);
+
+   ctx->used = 0;
+   uint64_t ir_gpu = 0, header_gpu = 0;
+   uint8_t *ir_map = alloc_arena(ctx, ir_bytes, 64, &ir_gpu);
+   struct vk_ir_header *header_map =
+      alloc_arena(ctx, sizeof(*header_map), 64, &header_gpu);
+   memset(ir_map, 0, ir_bytes);
+   memset(header_map, 0, sizeof(*header_map));
+
+   uint64_t ids_gpu[2];
+   struct key32_id_pair *ids_map[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      const size_t id_bytes =
+         MAX2((size_t)total_leaves * sizeof(*ids_map[i]),
+              sizeof(struct vk_presplit_state));
+      ids_map[i] = alloc_arena(ctx, id_bytes, 64, &ids_gpu[i]);
+      memset(ids_map[i], 0xcc, id_bytes);
+   }
+
+   float scene_lo[3] = {INFINITY, INFINITY, INFINITY};
+   float scene_hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+   uint32_t orig_active = 0;
+   bool first_op_set = false, first_op = false, homogeneous_opacity = true;
+   for (uint32_t i = 0; i < orig_count; ++i) {
+      if (!tris[i].active) {
+         ((uint32_t *)ids_map[0])[i] = VK_BVH_INVALID_NODE;
+         continue;
+      }
+      const bool op = (tris[i].geom_flags & VK_GEOMETRY_OPAQUE) != 0u;
+      if (!first_op_set) {
+         first_op = op;
+         first_op_set = true;
+      } else if (op != first_op) {
+         homogeneous_opacity = false;
+      }
+      struct vk_ir_triangle_node *ir =
+         (struct vk_ir_triangle_node *)(ir_map + (size_t)i * lstride);
+      float lo[3] = {INFINITY, INFINITY, INFINITY};
+      float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+      for (unsigned v = 0; v < 3; ++v) {
+         for (unsigned a = 0; a < 3; ++a) {
+            ir->coords[v][a] = tris[i].v[v][a];
+            lo[a] = fminf(lo[a], tris[i].v[v][a]);
+            hi[a] = fmaxf(hi[a], tris[i].v[v][a]);
+         }
+      }
+      memcpy(&ir->base.aabb.min, lo, sizeof(lo));
+      memcpy(&ir->base.aabb.max, hi, sizeof(hi));
+      ir->triangle_id = i;
+      ir->geometry_id_and_flags = tris[i].geom_flags;
+      if (do_quad_pair) {
+         struct vk_ir_triangle_node_quad *quad =
+            (struct vk_ir_triangle_node_quad *)(ir_map + (size_t)i * lstride +
+                                                sizeof(struct vk_ir_triangle_node));
+         quad->triangle_id = VK_QUAD_TRIANGLE_ID_UNUSED;
+      }
+      for (unsigned a = 0; a < 3; ++a) {
+         scene_lo[a] = fminf(scene_lo[a], lo[a]);
+         scene_hi[a] = fmaxf(scene_hi[a], hi[a]);
+      }
+      ((uint32_t *)ids_map[0])[i] = (i * lstride) | vk_ir_node_triangle;
+      orig_active++;
+   }
+   for (uint32_t i = orig_count; i < total_leaves; ++i)
+      ((uint32_t *)ids_map[0])[i] = VK_BVH_INVALID_NODE;
+   assert(orig_active > 0);
+   header_map->active_leaf_count = orig_active;
+   for (unsigned a = 0; a < 3; ++a) {
+      header_map->min_bounds[a] = emulated_float(scene_lo[a]);
+      header_map->max_bounds[a] = emulated_float(scene_hi[a]);
+   }
+
+   if (do_presplit) {
+      memset(ids_map[1], 0, sizeof(struct vk_presplit_state));
+      const struct presplit_args ps_args = {
+         .bvh = ir_gpu,
+         .header = header_gpu,
+         .ids = ids_gpu[0],
+         .state = ids_gpu[1],
+         .orig_leaf_count = orig_count,
+         .leaf_count = total_leaves,
+      };
+      dispatch(ctx, pipes->analyze, &ps_args, sizeof(ps_args),
+               DIV_ROUND_UP(total_leaves, ctx->lanes));
+      dispatch(ctx, do_quad_pair ? pipes->split_quads : pipes->split_plain,
+               &ps_args, sizeof(ps_args), DIV_ROUND_UP(orig_count, ctx->lanes));
+   }
+   const uint32_t post_presplit_active = header_map->active_leaf_count;
+   assert(post_presplit_active >= orig_active && post_presplit_active <= total_leaves);
+
+   /* Morton sort. */
+   const uint32_t groups = DIV_ROUND_UP(total_leaves, SORT_GROUP * SORT_KEYS);
+   const uint32_t passes = util_logbase2_ceil(groups) + 1;
+   for (uint32_t pass = 0; pass < passes; ++pass) {
+      const struct morton_sort_args sargs = {
+         .bvh = ir_gpu, .header = header_gpu,
+         .ids_even = ids_gpu[0], .ids_odd = ids_gpu[1],
+         .leaf_count = total_leaves, .pass = pass,
+      };
+      dispatch(ctx, pipes->sort, &sargs, sizeof(sargs), groups);
+   }
+   unsigned cur_buf = passes & 1u;
+
+   /* Pre-H-PLOC 32-wide quad pairing + lock-free prefix-sum compaction. */
+   if (do_quad_pair) {
+      const uint32_t pair_groups =
+         DIV_ROUND_UP(total_leaves, PAIR_TRIANGLES_WORKGROUP_SIZE);
+      uint64_t parts_gpu = 0;
+      void *parts = alloc_arena(
+         ctx, (size_t)pair_groups * sizeof(struct vk_prefix_scan_partition),
+         64, &parts_gpu);
+      memset(parts, 0xdd, (size_t)pair_groups * sizeof(struct vk_prefix_scan_partition));
+
+      const struct pair_triangles_args pargs = {
+         .bvh = ir_gpu,
+         .header = header_gpu,
+         .src_ids = ids_gpu[cur_buf],
+         .prefix_scan_partitions = parts_gpu,
+      };
+      dispatch(ctx, pipes->pair, &pargs, sizeof(pargs), pair_groups);
+
+      const unsigned dst_buf = cur_buf ^ 1u;
+      const struct id_prefix_sum_args sargs = {
+         .header = header_gpu,
+         .src_ids = ids_gpu[cur_buf],
+         .dst_ids = ids_gpu[dst_buf],
+         .prefix_scan_partitions = parts_gpu,
+      };
+      dispatch(ctx, pipes->prefix, &sargs, sizeof(sargs), pair_groups);
+      cur_buf = dst_buf;
+   }
+
+   const uint32_t final_active = header_map->active_leaf_count;
+   assert(final_active >= 1u && final_active <= post_presplit_active);
+
+   /* H-PLOC internal node construction. */
+   uint64_t ranges_gpu = 0;
+   uint32_t *ranges = alloc_arena(ctx, (size_t)total_leaves * 4u, 64, &ranges_gpu);
+   memset(ranges, 0xff, (size_t)total_leaves * 4u);
+   header_map->ir_internal_node_count = 0;
+   const struct hploc_args hargs = {
+      .header = header_gpu,
+      .bvh = ir_gpu,
+      .ids = ids_gpu[cur_buf],
+      .ranges = ranges_gpu,
+      .cluster_ids = ids_gpu[cur_buf ^ 1u],
+      .internal_node_base = ir_root_offset,
+      .ir_leaf_stride = lstride,
+      .ir_leaf_type = vk_ir_node_triangle,
+   };
+   dispatch(ctx, pipes->hploc, &hargs, sizeof(hargs),
+            DIV_ROUND_UP(total_leaves, ctx->lanes));
+
+   const uint32_t internals = header_map->ir_internal_node_count;
+   assert(internals == (final_active > 1u ? final_active - 1u : 1u));
+
+   /* Compute binary H-PLOC relative SAH area. */
+   double area_sum = 0.0, root_area = 0.0;
+   for (uint32_t i = 0; i < internals; ++i) {
+      const struct vk_ir_box_node *box =
+         (const struct vk_ir_box_node *)(ir_map + ir_root_offset +
+                                         (size_t)i * sizeof(*box));
+      const float dx = box->base.aabb.max.x - box->base.aabb.min.x;
+      const float dy = box->base.aabb.max.y - box->base.aabb.min.y;
+      const float dz = box->base.aabb.max.z - box->base.aabb.min.z;
+      const double a = (double)dx * dy + (double)dy * dz + (double)dx * dz;
+      area_sum += a;
+      if (i + 1u == internals)
+         root_area = a;
+   }
+
+   struct quad_pair_result res = {
+      .orig_active = orig_active,
+      .post_presplit_active = post_presplit_active,
+      .final_active = final_active,
+      .rel_area = root_area > 0.0 ? area_sum / root_area : 0.0,
+   };
+
+   if (!ctx->can_encode)
+      return res;
+
+   /* Scratch buffers reused across M5 and GEN1 encode passes. */
+   const uint32_t plan_pairs =
+      HK_AGX3_PLAN_PAIR_SIBLINGS | (do_quad_pair ? HK_AGX3_PLAN_PAIR_QUADS : 0u);
+   const uint32_t leaf_flags = do_quad_pair ? HK_AGX3_LEAF_FLAG_IR_QUADS : 0u;
+   const bool fused = node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+
+   uint64_t pnodes_gpu, pjobs_gpu, penv_gpu, pstate_gpu;
+   void *pnodes = alloc_arena(ctx, (size_t)node_bound * sizeof(struct hk_agx3_plan_node), 64, &pnodes_gpu);
+   void *pjobs = alloc_arena(ctx, (size_t)node_bound * sizeof(struct hk_agx3_leaf_job), 64, &pjobs_gpu);
+   void *penv = alloc_arena(ctx, sizeof(struct hk_agx3_envelope_job), 64, &penv_gpu);
+   struct hk_agx3_plan_state *pstate =
+      alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &pstate_gpu);
+
+   uint64_t status_gpu = 0;
+   uint32_t *status = alloc_arena(ctx, (size_t)node_bound * sizeof(uint32_t), 64, &status_gpu);
+   const size_t img_mark = ctx->used;
+
+   /* Encode & validate M5 image (and trace rays). */
+   uint64_t m5_img_gpu = 0;
+   const size_t m5_img_bytes = m5_layout.as_bytes + LIBAGX_M5_AS_METADATA_BYTES;
+   uint8_t *m5_img = alloc_arena(ctx, m5_img_bytes, 1024, &m5_img_gpu);
+   memset(m5_img, 0xee, m5_img_bytes);
+   memset(pnodes, 0xcc, (size_t)node_bound * sizeof(struct hk_agx3_plan_node));
+   memset(pjobs, 0xdd, (size_t)node_bound * sizeof(struct hk_agx3_leaf_job));
+   memset(penv, 0xbb, sizeof(struct hk_agx3_envelope_job));
+   memset(pstate, 0xaa, HK_AGX3_M5_PLAN_TAIL_B);
+
+   struct plan mp = {
+      .planner = fused ? PLAN_FUSED_PAIRS : PLAN_PAIRS,
+      .flags = 0,
+      .args = {
+         .intermediate_bvh = ir_gpu,
+         .header = header_gpu,
+         .nodes = pnodes_gpu,
+         .jobs = pjobs_gpu,
+         .envelope = penv_gpu,
+         .state = pstate_gpu,
+         .output_bvh = m5_img_gpu,
+         .root_offset = ir_root_offset,
+         .leaf_bound = total_leaves,
+         .node_bound = node_bound,
+         .slot_bound = m5_layout.slot_bound,
+         .resource_id = 7,
+         .geometry_type = TRIANGLES,
+         .build_flags = 0,
+         .pairs = plan_pairs,
+         .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
+      },
+   };
+   run(ctx, &mp);
+   assert(pstate->error == 0u && pstate->job_count > 0u);
+   res.m5_jobs = pstate->job_count;
+   res.m5_slots = pstate->next_slot;
+
+   memset(status, 0xff, (size_t)res.m5_jobs * sizeof(uint32_t));
+   const struct hk_agx3_leaf_args m5_leaf_push = {
+      .jobs = pjobs_gpu,
+      .status = status_gpu,
+      .job_count = res.m5_jobs,
+      .counts = pstate_gpu,
+      .leaf_bound = total_leaves,
+      .flags = leaf_flags,
+   };
+   dispatch(ctx, ctx->node_pairs, &m5_leaf_push, sizeof(m5_leaf_push),
+            DIV_ROUND_UP(res.m5_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
+   for (uint32_t j = 0; j < res.m5_jobs; ++j)
+      assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+
+   uint32_t *seen_counts = calloc(orig_count, sizeof(*seen_counts));
+   assert(seen_counts);
+   validate_quad_image(m5_img, res.m5_slots, 0, false, orig_count, tris,
+                       do_presplit, &res.m5_stats, seen_counts);
+   for (uint32_t i = 0; i < orig_count; ++i) {
+      if (!tris[i].active)
+         assert(seen_counts[i] == 0u);
+      else if (!do_presplit)
+         assert(seen_counts[i] == 1u);
+      else
+         assert(seen_counts[i] >= 1u && seen_counts[i] <= 8u);
+   }
+
+   /* Trace rays against brute force on M5 image. */
+   for (uint32_t r = 0; r < rays; ++r) {
+      const uint32_t h = (ray_seed * 4099u + r) * 29u;
+      float o[3], d[3], len = 0.0f;
+      for (unsigned a = 0; a < 3; ++a) {
+         const float p = (float)(hash(h + 1 + a) & 0xffffu) / 65535.0f;
+         const float q = (float)(hash(h + 4 + a) & 0xffffu) / 65535.0f;
+         o[a] = scene_lo[a] + (scene_hi[a] - scene_lo[a]) * p;
+         d[a] = 2.0f * q - 1.0f;
+         if (fabsf(d[a]) < 1e-3f)
+            d[a] = 1e-3f;
+         len += d[a] * d[a];
+      }
+      for (unsigned a = 0; a < 3; ++a)
+         d[a] /= sqrtf(len);
+
+      struct ray_hit ref = {.prim = NONE, .t = 1e9f, .visits = 0};
+      for (uint32_t i = 0; i < orig_count; ++i) {
+         if (!tris[i].active)
+            continue;
+         float th;
+         if (ray_tri_hit(o, d, 0.0f, ref.t, tris[i].v[0], tris[i].v[1],
+                         tris[i].v[2], &th) &&
+             (th < ref.t || (th == ref.t && i < ref.prim))) {
+            ref.t = th;
+            ref.prim = i;
+         }
+      }
+      const struct ray_hit m5_hit = trace_quad_bvh(m5_img, false, o, d, 1e9f);
+      assert(m5_hit.prim == ref.prim || fabsf(m5_hit.t - ref.t) <= 1e-3f);
+      res.hits += ref.prim != NONE;
+      res.m5_visits += m5_hit.visits;
+   }
+
+   /* Also encode, validate, and trace GEN1 (both blocks-first G17P and
+    * records-first G15/M3 Pro!). */
+   if (check_gen1) {
+      for (unsigned rf = 0; rf < 2; ++rf) {
+         ctx->used = img_mark;
+         uint64_t g1_img_gpu = 0;
+         uint8_t *g1_img = alloc_arena(ctx, g1_layout.as_bytes, 1024, &g1_img_gpu);
+         memset(g1_img, 0xee, g1_layout.as_bytes);
+         memset(pnodes, 0xcc, (size_t)node_bound * sizeof(struct hk_agx3_plan_node));
+         memset(pjobs, 0xdd, (size_t)node_bound * sizeof(struct hk_agx3_leaf_job));
+         memset(penv, 0xbb, sizeof(struct hk_agx3_envelope_job));
+         memset(pstate, 0xaa, HK_AGX3_M5_PLAN_TAIL_B);
+
+         struct hk_agx3_plan_args g1_plan = {
+            .intermediate_bvh = ir_gpu,
+            .header = header_gpu,
+            .nodes = pnodes_gpu,
+            .jobs = pjobs_gpu,
+            .envelope = penv_gpu,
+            .state = pstate_gpu,
+            .output_bvh = g1_img_gpu,
+            .root_offset = ir_root_offset,
+            .leaf_bound = total_leaves,
+            .node_bound = node_bound,
+            .slot_bound = g1_layout.slot_bound,
+            .resource_id = 7,
+            .geometry_type = TRIANGLES,
+            .build_flags = 0,
+            .pairs = plan_pairs,
+            .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
+         };
+         if (fused) {
+            g1_plan.phase = 0;
+            dispatch(ctx, pipes->gen1_plan_fused_pairs, &g1_plan, sizeof(g1_plan), 1);
+         } else {
+            static const uint32_t g1_phases[] = {
+               0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4
+            };
+            const uint32_t internal_threads =
+               node_bound > total_leaves ? node_bound - total_leaves : 1u;
+            for (unsigned p = 0; p < ARRAY_SIZE(g1_phases); ++p) {
+               const uint32_t ph = g1_phases[p];
+               g1_plan.phase = ph;
+               const uint32_t threads =
+                  ph == 4 ? 1u
+                  : (ph == 1 || ph == 2 || ph == HK_AGX3_PLAN_COLLAPSE)
+                     ? internal_threads : node_bound;
+               VkPipeline pipe = ph == HK_AGX3_PLAN_COLLAPSE
+                                    ? pipes->gen1_plan_collapse
+                                    : pipes->gen1_plan_pairs;
+               dispatch(ctx, pipe, &g1_plan, sizeof(g1_plan),
+                        DIV_ROUND_UP(threads, 64u));
+            }
+         }
+         assert(pstate->error == 0u && pstate->job_count > 0u);
+         const uint32_t g1_jobs = pstate->job_count;
+         const uint32_t g1_slots = pstate->next_slot;
+
+         memset(status, 0xff, (size_t)g1_jobs * sizeof(uint32_t));
+         const struct hk_agx3_leaf_args g1_leaf_push = {
+            .jobs = pjobs_gpu,
+            .status = status_gpu,
+            .job_count = g1_jobs,
+            .counts = pstate_gpu,
+            .leaf_bound = total_leaves,
+            .flags = leaf_flags,
+         };
+         dispatch(ctx, rf ? pipes->gen1_node_pairs_rf : pipes->gen1_node_pairs,
+                  &g1_leaf_push, sizeof(g1_leaf_push),
+                  DIV_ROUND_UP(g1_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
+         for (uint32_t j = 0; j < g1_jobs; ++j)
+            assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+
+         struct quad_image_stats g1_stats = {0};
+         memset(seen_counts, 0, orig_count * sizeof(*seen_counts));
+         validate_quad_image(g1_img, g1_slots, 0, rf != 0, orig_count, tris,
+                             do_presplit, &g1_stats, seen_counts);
+         for (uint32_t i = 0; i < orig_count; ++i) {
+            if (!tris[i].active)
+               assert(seen_counts[i] == 0u);
+            else if (!do_presplit)
+               assert(seen_counts[i] == 1u);
+            else
+               assert(seen_counts[i] >= 1u && seen_counts[i] <= 8u);
+         }
+
+         if (rf == 1) {
+            /* Record G15 records-first stats & trace rays on it! */
+            res.gen1_jobs = g1_jobs;
+            res.gen1_slots = g1_slots;
+            res.gen1_stats = g1_stats;
+            for (uint32_t r = 0; r < rays; ++r) {
+               const uint32_t h = (ray_seed * 4099u + r) * 29u;
+               float o[3], d[3], len = 0.0f;
+               for (unsigned a = 0; a < 3; ++a) {
+                  const float p = (float)(hash(h + 1 + a) & 0xffffu) / 65535.0f;
+                  const float q = (float)(hash(h + 4 + a) & 0xffffu) / 65535.0f;
+                  o[a] = scene_lo[a] + (scene_hi[a] - scene_lo[a]) * p;
+                  d[a] = 2.0f * q - 1.0f;
+                  if (fabsf(d[a]) < 1e-3f)
+                     d[a] = 1e-3f;
+                  len += d[a] * d[a];
+               }
+               for (unsigned a = 0; a < 3; ++a)
+                  d[a] /= sqrtf(len);
+
+               struct ray_hit ref = {.prim = NONE, .t = 1e9f, .visits = 0};
+               for (uint32_t i = 0; i < orig_count; ++i) {
+                  if (!tris[i].active)
+                     continue;
+                  float th;
+                  if (ray_tri_hit(o, d, 0.0f, ref.t, tris[i].v[0], tris[i].v[1],
+                                  tris[i].v[2], &th) &&
+                      (th < ref.t || (th == ref.t && i < ref.prim))) {
+                     ref.t = th;
+                     ref.prim = i;
+                  }
+               }
+               const struct ray_hit g1_hit = trace_quad_bvh(g1_img, true, o, d, 1e9f);
+               assert(g1_hit.prim == ref.prim || fabsf(g1_hit.t - ref.t) <= 1e-3f);
+               res.gen1_visits += g1_hit.visits;
+            }
+         }
+      }
+   }
+
+   free(seen_counts);
+   return res;
+}
+
+static void
+check_quad_pairing_bvh(struct context *ctx)
+{
+   struct quad_pair_pipes pipes = {
+      .analyze = make_runtime_pipeline(ctx, presplit_analyze_spv, sizeof(presplit_analyze_spv), 0),
+      .split_plain = make_runtime_pipeline(ctx, presplit_triangles_spv, sizeof(presplit_triangles_spv), 0),
+      .split_quads = make_runtime_pipeline(ctx, presplit_triangles_spv, sizeof(presplit_triangles_spv),
+                                           VK_BUILD_FLAG_HAS_QUADS),
+      .sort = make_runtime_pipeline(ctx, morton_sort_spv, sizeof(morton_sort_spv), 0),
+      .pair = make_runtime_pipeline(ctx, pair_triangles_spv, sizeof(pair_triangles_spv), 0),
+      .prefix = make_runtime_pipeline(ctx, id_prefix_sum_spv, sizeof(id_prefix_sum_spv), 0),
+      .hploc = make_runtime_pipeline(ctx, hploc_spv, sizeof(hploc_spv),
+                                     VK_BUILD_FLAG_HPLOC_MERGE_CREDIT),
+      .gen1_plan_pairs = make_pipeline(ctx, gen1_plan_pairs_spv, sizeof(gen1_plan_pairs_spv)),
+      .gen1_plan_collapse = make_pipeline(ctx, gen1_plan_collapse_spv, sizeof(gen1_plan_collapse_spv)),
+      .gen1_plan_fused_pairs = make_pipeline(ctx, gen1_plan_fused_pairs_area_spv,
+                                             sizeof(gen1_plan_fused_pairs_area_spv)),
+      .gen1_node_pairs = make_pipeline(ctx, gen1_node_pairs_spv, sizeof(gen1_node_pairs_spv)),
+      .gen1_node_pairs_rf = make_pipeline(ctx, gen1_node_pairs_rf_spv, sizeof(gen1_node_pairs_rf_spv)),
+   };
+
+   /* 1. All 9 (ea, eb) shared-edge rotations explicitly verified bit-for-bit
+    * across M5, GEN1 blocks-first, and GEN1 records-first (G15). */
+   {
+      struct presplit_tri tris[18];
+      for (unsigned ea = 0; ea < 3; ++ea) {
+         for (unsigned eb = 0; eb < 3; ++eb) {
+            const unsigned idx = (ea * 3u + eb) * 2u;
+            const float ox = (float)(ea * 10u), oy = (float)(eb * 10u);
+            /* Canonical quad corners: q0=(0,0), q1=(1,0), q2=(1,1), q3=(0,1).
+             * Shared diagonal edge is q1->q3 on A and q3->q1 on B. */
+            const float q[4][3] = {
+               {ox + 0.0f, oy + 0.0f, 0.25f * (float)ea},
+               {ox + 1.0f, oy + 0.0f, 0.25f * (float)eb},
+               {ox + 1.0f, oy + 1.0f, 0.50f},
+               {ox + 0.0f, oy + 1.0f, 0.10f},
+            };
+            /* Place shared edge (q1, q3) at edge ea of A: a[ea]=q1, a[(ea+1)%3]=q3, a[(ea+2)%3]=q0. */
+            float va[3][3], vb[3][3];
+            memcpy(va[ea], q[1], sizeof(q[1]));
+            memcpy(va[(ea + 1u) % 3u], q[3], sizeof(q[3]));
+            memcpy(va[(ea + 2u) % 3u], q[0], sizeof(q[0]));
+            /* Place reverse shared edge (q3, q1) at edge eb of B: b[eb]=q3, b[(eb+1)%3]=q1, b[(eb+2)%3]=q2. */
+            memcpy(vb[eb], q[3], sizeof(q[3]));
+            memcpy(vb[(eb + 1u) % 3u], q[1], sizeof(q[1]));
+            memcpy(vb[(eb + 2u) % 3u], q[2], sizeof(q[2]));
+            tris[idx] = (struct presplit_tri){
+               .geom_flags = VK_GEOMETRY_OPAQUE, .active = true,
+            };
+            tris[idx + 1] = (struct presplit_tri){
+               .geom_flags = VK_GEOMETRY_OPAQUE, .active = true,
+            };
+            memcpy(tris[idx].v, va, sizeof(va));
+            memcpy(tris[idx + 1].v, vb, sizeof(vb));
+         }
+      }
+      const struct quad_pair_result res =
+         run_quad_pair_scene(ctx, &pipes, tris, 18, 0, false, true, 128, 10, true);
+      assert(res.final_active == 9u);
+      if (ctx->can_encode) {
+         assert(res.m5_stats.paired_records == 9u && res.m5_stats.unpaired_records == 0u);
+         assert(res.gen1_stats.paired_records == 9u && res.gen1_stats.unpaired_records == 0u);
+      }
+   }
+
+   /* 2. Single 2-triangle quad compressing to active_leaf_count == 1. */
+   {
+      const struct presplit_tri tris[2] = {
+         {.v = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}}, .geom_flags = VK_GEOMETRY_OPAQUE, .active = true},
+         {.v = {{2, 2, 0}, {0, 2, 0}, {2, 0, 0}}, .geom_flags = VK_GEOMETRY_OPAQUE, .active = true},
+      };
+      const struct quad_pair_result res =
+         run_quad_pair_scene(ctx, &pipes, tris, 2, 0, false, true, 64, 11, true);
+      assert(res.final_active == 1u);
+      if (ctx->can_encode) {
+         assert(res.m5_stats.paired_records == 1u && res.m5_stats.unpaired_records == 0u);
+         assert(res.gen1_stats.paired_records == 1u && res.gen1_stats.unpaired_records == 0u);
+      }
+   }
+
+   /* 3. Uniform quad grids: 16x16 (512 tris), 64x64 (8192 tris, 32 WGs),
+    * and 96x96 (18432 tris, 72 WGs exercising multi-WG prefix scan). */
+   static const struct {
+      uint32_t grid;
+      uint32_t rays;
+      bool check_gen1;
+   } grids[] = {
+      {16, 200, true},
+      {64, 200, true},
+      {96, 64, false},
+   };
+   for (unsigned g = 0; g < ARRAY_SIZE(grids); ++g) {
+      const uint32_t G = grids[g].grid;
+      const uint32_t total = G * G * 2u;
+      struct presplit_tri *tris = calloc(total, sizeof(*tris));
+      assert(tris);
+      uint32_t idx = 0;
+      for (uint32_t y = 0; y < G; ++y) {
+         for (uint32_t x = 0; x < G; ++x) {
+            const float fx = (float)x, fy = (float)y;
+            tris[idx++] = (struct presplit_tri){
+               .v = {{fx, fy, 0.0f}, {fx + 1.0f, fy, 0.0f}, {fx, fy + 1.0f, 0.0f}},
+               .geom_flags = VK_GEOMETRY_OPAQUE, .active = true,
+            };
+            tris[idx++] = (struct presplit_tri){
+               .v = {{fx + 1.0f, fy + 1.0f, 0.0f}, {fx, fy + 1.0f, 0.0f}, {fx + 1.0f, fy, 0.0f}},
+               .geom_flags = VK_GEOMETRY_OPAQUE, .active = true,
+            };
+         }
+      }
+      const struct quad_pair_result base =
+         run_quad_pair_scene(ctx, &pipes, tris, total, 0, false, false,
+                             grids[g].rays, 20 + g, grids[g].check_gen1);
+      const struct quad_pair_result opt =
+         run_quad_pair_scene(ctx, &pipes, tris, total, 0, false, true,
+                             grids[g].rays, 20 + g, grids[g].check_gen1);
+      const double base_pair_pct =
+         100.0 * (double)(2u * base.m5_stats.paired_records) / total;
+      const double opt_pair_pct =
+         100.0 * (double)(2u * opt.m5_stats.paired_records) / total;
+      printf("  quad_pair Grid %ux%u (%u tris): active %u -> %u, paired %.1f%% -> %.1f%%, "
+             "slots %u -> %u (%+.1f%%), area %.2f -> %.2f",
+             G, G, total, base.final_active, opt.final_active,
+             base_pair_pct, opt_pair_pct,
+             base.m5_slots, opt.m5_slots,
+             base.m5_slots ? 100.0 * ((double)opt.m5_slots / base.m5_slots - 1.0) : 0.0,
+             base.rel_area, opt.rel_area);
+      if (ctx->can_encode) {
+         printf(", visits %.2f -> %.2f (%+.1f%%)",
+                (double)base.m5_visits / grids[g].rays,
+                (double)opt.m5_visits / grids[g].rays,
+                100.0 * ((double)opt.m5_visits / base.m5_visits - 1.0));
+         if (grids[g].check_gen1) {
+            printf(", g15_slots %u -> %u, g15_visits %.2f -> %.2f",
+                   base.gen1_slots, opt.gen1_slots,
+                   (double)base.gen1_visits / grids[g].rays,
+                   (double)opt.gen1_visits / grids[g].rays);
+         }
+      }
+      printf("\n");
+      fflush(stdout);
+      assert(opt.final_active <= total * 62 / 100);
+      assert(opt.rel_area <= base.rel_area);
+      if (ctx->can_encode) {
+         assert(opt_pair_pct >= 75.0);
+         assert(opt.m5_stats.paired_records >= base.m5_stats.paired_records);
+         assert(opt.m5_visits <= base.m5_visits);
+         if (grids[g].check_gen1) {
+            assert(opt.gen1_stats.paired_records >= base.gen1_stats.paired_records);
+            assert(opt.gen1_visits <= base.gen1_visits);
+         }
+      }
+      free(tris);
+   }
+
+   /* 3b. Curved / tilted 3D meshes (wavy 3:1 terrain + tilted 3D cylinder)
+    * where H-PLOC sibling clustering splits quad halves across non-sibling
+    * branches, so pre-H-PLOC subgroup pairing strictly beats post-H-PLOC
+    * sibling-only pairing on paired ratio, BVH size, and traversal visits. */
+   {
+      /* Wavy 3:1 aspect-ratio tilted 3D terrain: 48x48 quads (4608 tris). */
+      enum { GX = 48, GY = 48, TOTAL = GX * GY * 2, RAYS = 300 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      uint32_t idx = 0;
+      for (uint32_t y = 0; y < GY; ++y) {
+         for (uint32_t x = 0; x < GX; ++x) {
+            float p[4][3];
+            const uint32_t cx[4] = {x, x + 1u, x + 1u, x};
+            const uint32_t cy[4] = {y, y, y + 1u, y + 1u};
+            for (unsigned c = 0; c < 4; ++c) {
+               const float u = (float)cx[c] * 3.0f;
+               const float v = (float)cy[c] * 1.0f;
+               const float w = 4.0f * sinf(u * 0.17f) * cosf(v * 0.29f) +
+                               1.5f * sinf((u + v) * 0.21f);
+               /* Tilt 30 deg around X and 20 deg around Y to break axis alignment. */
+               const float tx = u * 0.9397f + w * 0.3420f;
+               const float ty = v * 0.8660f - (-u * 0.3420f + w * 0.9397f) * 0.5f;
+               const float tz = v * 0.5f + (-u * 0.3420f + w * 0.9397f) * 0.8660f;
+               p[c][0] = tx;
+               p[c][1] = ty;
+               p[c][2] = tz;
+            }
+            if ((x ^ y) & 1u) {
+               tris[idx] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+               tris[idx + 1] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+               memcpy(tris[idx].v[0], p[0], sizeof(p[0]));
+               memcpy(tris[idx].v[1], p[1], sizeof(p[1]));
+               memcpy(tris[idx].v[2], p[2], sizeof(p[2]));
+               memcpy(tris[idx + 1].v[0], p[2], sizeof(p[2]));
+               memcpy(tris[idx + 1].v[1], p[3], sizeof(p[3]));
+               memcpy(tris[idx + 1].v[2], p[0], sizeof(p[0]));
+            } else {
+               tris[idx] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+               tris[idx + 1] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+               memcpy(tris[idx].v[0], p[0], sizeof(p[0]));
+               memcpy(tris[idx].v[1], p[1], sizeof(p[1]));
+               memcpy(tris[idx].v[2], p[3], sizeof(p[3]));
+               memcpy(tris[idx + 1].v[0], p[2], sizeof(p[2]));
+               memcpy(tris[idx + 1].v[1], p[3], sizeof(p[3]));
+               memcpy(tris[idx + 1].v[2], p[1], sizeof(p[1]));
+            }
+            idx += 2;
+         }
+      }
+      const struct quad_pair_result base =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, false, RAYS, 25, true);
+      const struct quad_pair_result opt =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, true, RAYS, 25, true);
+      const double base_pair_pct = 100.0 * (double)(2u * base.m5_stats.paired_records) / TOTAL;
+      const double opt_pair_pct = 100.0 * (double)(2u * opt.m5_stats.paired_records) / TOTAL;
+      printf("  quad_pair Wavy3DTerrain 48x48 (%u tris): active %u -> %u, paired %.1f%% -> %.1f%%, "
+             "slots %u -> %u (%+.1f%%), area %.2f -> %.2f, visits %.2f -> %.2f (%+.1f%%), "
+             "g15_slots %u -> %u, g15_visits %.2f -> %.2f\n",
+             TOTAL, base.final_active, opt.final_active, base_pair_pct, opt_pair_pct,
+             base.m5_slots, opt.m5_slots,
+             100.0 * ((double)opt.m5_slots / base.m5_slots - 1.0),
+             base.rel_area, opt.rel_area,
+             (double)base.m5_visits / RAYS, (double)opt.m5_visits / RAYS,
+             100.0 * ((double)opt.m5_visits / base.m5_visits - 1.0),
+             base.gen1_slots, opt.gen1_slots,
+             (double)base.gen1_visits / RAYS, (double)opt.gen1_visits / RAYS);
+      fflush(stdout);
+      assert(opt.final_active <= TOTAL * 70 / 100);
+      assert(opt.rel_area < base.rel_area);
+      if (ctx->can_encode) {
+         assert(opt.m5_stats.paired_records > base.m5_stats.paired_records);
+         assert(opt.gen1_stats.paired_records > base.gen1_stats.paired_records);
+         assert(opt.m5_slots < base.m5_slots && opt.gen1_slots < base.gen1_slots);
+         assert(opt_pair_pct >= 70.0);
+         assert(opt.m5_visits <= base.m5_visits * 103 / 100);
+         assert(opt.gen1_visits <= base.gen1_visits * 103 / 100);
+      }
+      free(tris);
+   }
+
+   {
+      /* Tilted 3D curved torus/pipe: 48x32 quads (3072 tris). */
+      enum { NU = 48, NV = 32, TOTAL = NU * NV * 2, RAYS = 300 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      uint32_t idx = 0;
+      const float pi2 = 6.2831853f;
+      for (uint32_t iv = 0; iv < NV; ++iv) {
+         for (uint32_t iu = 0; iu < NU; ++iu) {
+            float p[4][3];
+            const uint32_t cu[4] = {iu, (iu + 1u) % NU, (iu + 1u) % NU, iu};
+            const uint32_t cv[4] = {iv, iv, (iv + 1u) % NV, (iv + 1u) % NV};
+            for (unsigned c = 0; c < 4; ++c) {
+               const float a = pi2 * (float)cu[c] / (float)NU;
+               const float b = pi2 * (float)cv[c] / (float)NV;
+               const float R = 12.0f, r = 4.0f;
+               const float x0 = (R + r * cosf(b)) * cosf(a);
+               const float y0 = (R + r * cosf(b)) * sinf(a);
+               const float z0 = r * sinf(b);
+               /* Rotate by oblique angles so quads cut across Morton axes. */
+               p[c][0] = x0 * 0.8192f - y0 * 0.5736f;
+               p[c][1] = (x0 * 0.5736f + y0 * 0.8192f) * 0.8660f - z0 * 0.5f;
+               p[c][2] = (x0 * 0.5736f + y0 * 0.8192f) * 0.5f + z0 * 0.8660f;
+            }
+            tris[idx] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+            tris[idx + 1] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+            memcpy(tris[idx].v[0], p[0], sizeof(p[0]));
+            memcpy(tris[idx].v[1], p[1], sizeof(p[1]));
+            memcpy(tris[idx].v[2], p[2], sizeof(p[2]));
+            memcpy(tris[idx + 1].v[0], p[2], sizeof(p[2]));
+            memcpy(tris[idx + 1].v[1], p[3], sizeof(p[3]));
+            memcpy(tris[idx + 1].v[2], p[0], sizeof(p[0]));
+            idx += 2;
+         }
+      }
+      const struct quad_pair_result base =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, false, RAYS, 26, true);
+      const struct quad_pair_result opt =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, true, RAYS, 26, true);
+      const double base_pair_pct = 100.0 * (double)(2u * base.m5_stats.paired_records) / TOTAL;
+      const double opt_pair_pct = 100.0 * (double)(2u * opt.m5_stats.paired_records) / TOTAL;
+      printf("  quad_pair TiltedTorus 48x32 (%u tris): active %u -> %u, paired %.1f%% -> %.1f%%, "
+             "slots %u -> %u (%+.1f%%), area %.2f -> %.2f, visits %.2f -> %.2f (%+.1f%%), "
+             "g15_slots %u -> %u, g15_visits %.2f -> %.2f\n",
+             TOTAL, base.final_active, opt.final_active, base_pair_pct, opt_pair_pct,
+             base.m5_slots, opt.m5_slots,
+             100.0 * ((double)opt.m5_slots / base.m5_slots - 1.0),
+             base.rel_area, opt.rel_area,
+             (double)base.m5_visits / RAYS, (double)opt.m5_visits / RAYS,
+             100.0 * ((double)opt.m5_visits / base.m5_visits - 1.0),
+             base.gen1_slots, opt.gen1_slots,
+             (double)base.gen1_visits / RAYS, (double)opt.gen1_visits / RAYS);
+      fflush(stdout);
+      assert(opt.final_active <= TOTAL * 70 / 100);
+      assert(opt.rel_area < base.rel_area);
+      if (ctx->can_encode) {
+         assert(opt.m5_stats.paired_records > base.m5_stats.paired_records);
+         assert(opt.gen1_stats.paired_records > base.gen1_stats.paired_records);
+         assert(opt.m5_slots < base.m5_slots && opt.gen1_slots < base.gen1_slots);
+         assert(opt_pair_pct >= 70.0);
+         assert(opt.m5_visits <= base.m5_visits * 103 / 100);
+         assert(opt.gen1_visits <= base.gen1_visits * 103 / 100);
+      }
+      free(tris);
+   }
+
+   /* 4. Composed triangle_presplit + pre-H-PLOC quad pairing on a realistic
+    * scene: curved 32x32 quad terrain (2048 tris) + 32 long diagonal planks. */
+   {
+      enum { G = 32, MESH = G * G * 2, LONG = 32, TOTAL = MESH + LONG, RAYS = 400 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      uint32_t idx = 0;
+      for (uint32_t y = 0; y < G; ++y) {
+         for (uint32_t x = 0; x < G; ++x) {
+            float p[4][3];
+            const uint32_t cx[4] = {x, x + 1u, x + 1u, x};
+            const uint32_t cy[4] = {y, y, y + 1u, y + 1u};
+            for (unsigned c = 0; c < 4; ++c) {
+               const float fx = (float)cx[c] * 2.5f;
+               const float fy = (float)cy[c] * 2.5f;
+               p[c][0] = fx;
+               p[c][1] = fy;
+               p[c][2] = 3.0f * sinf(fx * 0.14f) * cosf(fy * 0.19f);
+            }
+            tris[idx] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+            tris[idx + 1] = (struct presplit_tri){.geom_flags = VK_GEOMETRY_OPAQUE, .active = true};
+            memcpy(tris[idx].v[0], p[0], sizeof(p[0]));
+            memcpy(tris[idx].v[1], p[1], sizeof(p[1]));
+            memcpy(tris[idx].v[2], p[2], sizeof(p[2]));
+            memcpy(tris[idx + 1].v[0], p[2], sizeof(p[2]));
+            memcpy(tris[idx + 1].v[1], p[3], sizeof(p[3]));
+            memcpy(tris[idx + 1].v[2], p[0], sizeof(p[0]));
+            idx += 2;
+         }
+      }
+      for (uint32_t i = 0; i < LONG; ++i) {
+         const float off = (float)i * 1.5f;
+         tris[MESH + i] = (struct presplit_tri){
+            .v = {{off, 0.0f, 5.0f + off * 0.25f},
+                  {off + 65.0f, 65.0f, 45.0f + off * 0.25f},
+                  {off + 67.0f, 65.0f, 44.0f + off * 0.25f}},
+            .geom_flags = VK_GEOMETRY_OPAQUE, .active = true,
+         };
+      }
+      const uint32_t extra = TOTAL / 4u;
+      const struct quad_pair_result base =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, extra, false, false, RAYS, 30, true);
+      const struct quad_pair_result ps_only =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, extra, true, false, RAYS, 30, true);
+      const struct quad_pair_result both =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, extra, true, true, RAYS, 30, true);
+
+      printf("  quad_pair + presplit Terrain+Planks (%u tris): active %u -> ps %u -> both %u, "
+             "slots %u -> ps %u -> both %u, paired %u -> both %u, tighter=%u",
+             TOTAL, base.final_active, ps_only.final_active, both.final_active,
+             base.m5_slots, ps_only.m5_slots, both.m5_slots,
+             ps_only.m5_stats.paired_records, both.m5_stats.paired_records,
+             both.m5_stats.tighter_leaves);
+      if (ctx->can_encode) {
+         printf(", visits %.2f -> ps %.2f -> both %.2f (%+.1f%% vs ps, %+.1f%% vs base), "
+                "g15_slots %u -> ps %u -> both %u, g15_visits %.2f -> ps %.2f -> both %.2f",
+                (double)base.m5_visits / RAYS, (double)ps_only.m5_visits / RAYS,
+                (double)both.m5_visits / RAYS,
+                100.0 * ((double)both.m5_visits / ps_only.m5_visits - 1.0),
+                100.0 * ((double)both.m5_visits / base.m5_visits - 1.0),
+                base.gen1_slots, ps_only.gen1_slots, both.gen1_slots,
+                (double)base.gen1_visits / RAYS, (double)ps_only.gen1_visits / RAYS,
+                (double)both.gen1_visits / RAYS);
+      }
+      printf("\n");
+      fflush(stdout);
+      /* Both optimizations must trigger simultaneously without interfering. */
+      assert(both.post_presplit_active > TOTAL);
+      assert(both.final_active < both.post_presplit_active * 70 / 100);
+      if (ctx->can_encode) {
+         assert(both.m5_stats.tighter_leaves > 0 && both.gen1_stats.tighter_leaves > 0);
+         assert(both.m5_stats.paired_records >= ps_only.m5_stats.paired_records);
+         assert(both.m5_visits <= ps_only.m5_visits * 103 / 100 &&
+                both.gen1_visits <= ps_only.gen1_visits * 103 / 100);
+         assert(both.m5_visits < base.m5_visits && both.gen1_visits < base.gen1_visits);
+      }
+      free(tris);
+   }
+
+   /* 5. 3D architectural cubes/rooms (coplanar quad faces + 90-degree shared
+    * edges) + mixed geometry IDs, mixed opacity, inactive, and degenerate tris. */
+   {
+      enum { ROOMS = 64, BOX_TRIS = 12, TOTAL = ROOMS * BOX_TRIS + 16, RAYS = 256 };
+      struct presplit_tri *tris = calloc(TOTAL, sizeof(*tris));
+      assert(tris);
+      static const float cv[8][3] = {
+         {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
+         {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1},
+      };
+      static const uint8_t faces[6][4] = {
+         {0, 1, 2, 3}, {4, 7, 6, 5}, {0, 4, 5, 1},
+         {2, 6, 7, 3}, {0, 3, 7, 4}, {1, 5, 6, 2},
+      };
+      uint32_t idx = 0;
+      for (uint32_t r = 0; r < ROOMS; ++r) {
+         const float ox = (float)(r % 8u) * 3.0f;
+         const float oy = (float)((r / 8u) % 8u) * 3.0f;
+         const float oz = (float)(r & 3u) * 1.5f;
+         const uint32_t gflags = (r % 3u) | ((r & 1u) ? VK_GEOMETRY_OPAQUE : 0u);
+         for (unsigned f = 0; f < 6; ++f) {
+            const uint8_t *q = faces[f];
+            tris[idx] = (struct presplit_tri){.geom_flags = gflags, .active = true};
+            tris[idx + 1] = (struct presplit_tri){.geom_flags = gflags, .active = true};
+            for (unsigned a = 0; a < 3; ++a) {
+               const float off = a == 0 ? ox : a == 1 ? oy : oz;
+               tris[idx].v[0][a] = cv[q[0]][a] + off;
+               tris[idx].v[1][a] = cv[q[1]][a] + off;
+               tris[idx].v[2][a] = cv[q[2]][a] + off;
+               tris[idx + 1].v[0][a] = cv[q[2]][a] + off;
+               tris[idx + 1].v[1][a] = cv[q[3]][a] + off;
+               tris[idx + 1].v[2][a] = cv[q[0]][a] + off;
+            }
+            idx += 2;
+         }
+      }
+      /* Mixed-geometry shared-edge pair (must NEVER pair across geometry IDs),
+       * mixed-opacity shared-edge pair (must NEVER pair across opacity),
+       * inactive triangles, and degenerate zero-area triangles. */
+      tris[idx++] = (struct presplit_tri){
+         .v = {{50, 0, 0}, {51, 0, 0}, {50, 1, 0}}, .geom_flags = 10u | VK_GEOMETRY_OPAQUE, .active = true,
+      };
+      tris[idx++] = (struct presplit_tri){
+         .v = {{51, 1, 0}, {50, 1, 0}, {51, 0, 0}}, .geom_flags = 11u | VK_GEOMETRY_OPAQUE, .active = true,
+      };
+      tris[idx++] = (struct presplit_tri){
+         .v = {{55, 0, 0}, {56, 0, 0}, {55, 1, 0}}, .geom_flags = 12u | VK_GEOMETRY_OPAQUE, .active = true,
+      };
+      tris[idx++] = (struct presplit_tri){
+         .v = {{56, 1, 0}, {55, 1, 0}, {56, 0, 0}}, .geom_flags = 12u, .active = true,
+      };
+      for (unsigned k = 0; k < 6; ++k) {
+         tris[idx++] = (struct presplit_tri){
+            .v = {{60 + (float)k, 0, 0}, {60 + (float)k, 0, 0}, {60 + (float)k, 0, 0}},
+            .geom_flags = VK_GEOMETRY_OPAQUE, .active = (k & 1u) != 0u,
+         };
+      }
+      while (idx < TOTAL) {
+         tris[idx++] = (struct presplit_tri){
+            .v = {{70, 0, 0}, {71, 0, 0}, {70, 1, 0}},
+            .geom_flags = VK_GEOMETRY_OPAQUE, .active = false,
+         };
+      }
+
+      const struct quad_pair_result base =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, false, RAYS, 40, true);
+      const struct quad_pair_result opt =
+         run_quad_pair_scene(ctx, &pipes, tris, TOTAL, 0, false, true, RAYS, 40, true);
+      printf("  quad_pair 3D Boxes+Mixed (%u active): active %u -> %u, paired %u -> %u, "
+             "slots %u -> %u (%+.1f%%), visits %.2f -> %.2f (%+.1f%%), "
+             "g15_slots %u -> %u, g15_visits %.2f -> %.2f\n",
+             base.orig_active, base.final_active, opt.final_active,
+             base.m5_stats.paired_records, opt.m5_stats.paired_records,
+             base.m5_slots, opt.m5_slots,
+             base.m5_slots ? 100.0 * ((double)opt.m5_slots / base.m5_slots - 1.0) : 0.0,
+             (double)base.m5_visits / RAYS, (double)opt.m5_visits / RAYS,
+             base.m5_visits ? 100.0 * ((double)opt.m5_visits / base.m5_visits - 1.0) : 0.0,
+             base.gen1_slots, opt.gen1_slots,
+             (double)base.gen1_visits / RAYS, (double)opt.gen1_visits / RAYS);
+      fflush(stdout);
+      assert(opt.final_active < base.final_active * 70 / 100);
+      if (ctx->can_encode) {
+         assert(opt.m5_stats.paired_records >= base.m5_stats.paired_records);
+         assert(opt.m5_visits <= base.m5_visits * 103 / 100 &&
+                opt.gen1_visits <= base.gen1_visits * 103 / 100);
+      }
+      free(tris);
+   }
+
+   vkDestroyPipeline(ctx->device, pipes.analyze, NULL);
+   vkDestroyPipeline(ctx->device, pipes.split_plain, NULL);
+   vkDestroyPipeline(ctx->device, pipes.split_quads, NULL);
+   vkDestroyPipeline(ctx->device, pipes.sort, NULL);
+   vkDestroyPipeline(ctx->device, pipes.pair, NULL);
+   vkDestroyPipeline(ctx->device, pipes.prefix, NULL);
+   vkDestroyPipeline(ctx->device, pipes.hploc, NULL);
+   vkDestroyPipeline(ctx->device, pipes.gen1_plan_pairs, NULL);
+   vkDestroyPipeline(ctx->device, pipes.gen1_plan_collapse, NULL);
+   vkDestroyPipeline(ctx->device, pipes.gen1_plan_fused_pairs, NULL);
+   vkDestroyPipeline(ctx->device, pipes.gen1_node_pairs, NULL);
+   vkDestroyPipeline(ctx->device, pipes.gen1_node_pairs_rf, NULL);
+}
+
 int
 main(void)
 {
@@ -3965,6 +5188,7 @@ main(void)
    if (ctx.can_build) {
       check_build_quality(&ctx);
       check_triangle_presplit_bvh(&ctx);
+      check_quad_pairing_bvh(&ctx);
    } else {
       printf("Skipping the common builder: no subgroup of eight lanes with "
              "vote and shuffle operations\n");

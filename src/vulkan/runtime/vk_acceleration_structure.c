@@ -272,10 +272,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
 
    if (state->config.triangle_presplit) {
       assert(!state->config.updateable);
-      assert(!state->config.late_pair_compression);
-      assert(!(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS));
       uint32_t extra = vk_presplit_extra_leaf_count(state->orig_leaf_node_count);
-      if (extra > 0 && !(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS)) {
+      if (extra > 0) {
          leaf_count = state->orig_leaf_node_count + extra;
          state->leaf_node_count = leaf_count;
          state->internal_node_count = MAX2(leaf_count, 2) - 1;
@@ -954,20 +952,13 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
                    uint32_t build_count)
 {
    VkPipeline analyze_pipeline;
-   VkPipeline split_pipeline;
+   VkPipeline split_pipelines[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
    VkPipelineLayout layout;
 
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_ANALYZE,
                                                    presplit_analyze_spv, sizeof(presplit_analyze_spv),
                                                    sizeof(struct presplit_args), args, 0,
                                                    &analyze_pipeline, false /* unaligned_dispatch */);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_TRIANGLES,
-                                          presplit_triangles_spv, sizeof(presplit_triangles_spv),
-                                          sizeof(struct presplit_args), args, 0,
-                                          &split_pipeline, false /* unaligned_dispatch */);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1008,13 +999,28 @@ presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
 
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
-   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, split_pipeline);
+   VkPipeline bound_split = VK_NULL_HANDLE;
 
    for (uint32_t i = 0; i < build_count; ++i) {
       if (!states[i].config.triangle_presplit ||
           states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
           !vk_as_should_run_presplit(states[i].build_info))
          continue;
+
+      const uint32_t split_flags = states[i].config.build_flags & VK_PRESPLIT_BUILD_FLAGS;
+      const uint32_t slot = split_flags ? 1 : 0;
+      if (split_pipelines[slot] == VK_NULL_HANDLE) {
+         result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_TRIANGLES,
+                                                presplit_triangles_spv, sizeof(presplit_triangles_spv),
+                                                sizeof(struct presplit_args), args, split_flags,
+                                                &split_pipelines[slot], false /* unaligned_dispatch */);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      if (bound_split != split_pipelines[slot]) {
+         disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, split_pipelines[slot]);
+         bound_split = split_pipelines[slot];
+      }
 
       uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
       const struct presplit_args consts = {
@@ -1188,6 +1194,20 @@ pair_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
                struct vk_acceleration_structure_build_state *states,
                uint32_t build_count, uint32_t build_flags)
 {
+   bool any = false;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         continue;
+      if ((states[i].config.build_flags & VK_PAIR_TRIANGLES_BUILD_FLAGS) != build_flags)
+         continue;
+      if (states[i].config.late_pair_compression) {
+         any = true;
+         break;
+      }
+   }
+   if (!any)
+      return VK_SUCCESS;
+
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
@@ -1262,6 +1282,20 @@ id_prefix_sum(VkCommandBuffer commandBuffer, struct vk_device *device,
               struct vk_acceleration_structure_build_state *states,
               uint32_t build_count, uint32_t build_flags)
 {
+   bool any = false;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         continue;
+      if ((states[i].config.build_flags & VK_ID_PREFIX_SUM_BUILD_FLAGS) != build_flags)
+         continue;
+      if (states[i].config.late_pair_compression) {
+         any = true;
+         break;
+      }
+   }
+   if (!any)
+      return VK_SUCCESS;
+
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
@@ -1923,9 +1957,21 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
       if (batch_state.any_late_pair_compression) {
-         vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount, VK_PAIR_TRIANGLES_BUILD_FLAGS, false);
+         result = vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount,
+                                 VK_PAIR_TRIANGLES_BUILD_FLAGS, false);
+         if (result != VK_SUCCESS) {
+            free(states);
+            vk_command_buffer_set_error(cmd_buffer, result);
+            return;
+         }
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-         vk_build_stage(id_prefix_sum, commandBuffer, device, meta, args, states, infoCount, VK_ID_PREFIX_SUM_BUILD_FLAGS, false);
+         result = vk_build_stage(id_prefix_sum, commandBuffer, device, meta, args, states, infoCount,
+                                 VK_ID_PREFIX_SUM_BUILD_FLAGS, false);
+         if (result != VK_SUCCESS) {
+            free(states);
+            vk_command_buffer_set_error(cmd_buffer, result);
+            return;
+         }
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
       }
 

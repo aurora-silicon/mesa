@@ -101,7 +101,7 @@ fit_qtb(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
  * is (v2, v1, v3) rotated to start at its own vertex eb. */
 #ifdef HK_AGX3_LEAF_PAIRS
 void
-arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 b[3],
+arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 v3,
              uint edges, uint b_id)
 {
    uint ea = edges & 3u, eb = edges >> 2;
@@ -109,7 +109,7 @@ arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 b[3],
    p[0] = a[(ea + 2u) % 3u];
    p[1] = a[ea];
    p[2] = a[(ea + 1u) % 3u];
-   p[3] = b[(eb + 2u) % 3u];
+   p[3] = v3;
    prim0 |= ((ea + 2u) % 3u) << 30;
    prim1 = b_id | (eb << 30);
 }
@@ -436,8 +436,23 @@ main()
             if (edges == ~0u)
                my_bad |= HK_AGX3_LEAF_RANGE;
             else
-               arrange_pair(p, my_primitive, my_primitive1, b, edges,
+               arrange_pair(p, my_primitive, my_primitive1,
+                            b[((edges >> 2) + 2u) % 3u], edges,
                             DEREF(second).triangle_id);
+         } else if ((args.flags & HK_AGX3_LEAF_FLAG_IR_QUADS) != 0u) {
+            vk_ir_triangle_node_quad quad =
+               DEREF(vk_ir_triangle_node_get_quad_ref(src));
+            if (quad.triangle_id < VK_QUAD_TRIANGLE_ID_NO_PAIR) {
+               uint edges = quad.triangle_id >> 28;
+               uint b_id = quad.triangle_id & 0x0fffffffu;
+               if ((edges & 3u) >= 3u || (edges >> 2) >= 3u)
+                  my_bad |= HK_AGX3_LEAF_RANGE;
+               else
+                  arrange_pair(p, my_primitive, my_primitive1,
+                               vec3(quad.coords[0], quad.coords[1],
+                                    quad.coords[2]),
+                               edges, b_id);
+            }
          }
          for (uint v = 0; v < 4; ++v) {
             for (uint a = 0; a < 3; ++a)

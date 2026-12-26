@@ -45,8 +45,16 @@ main(void)
          id = DEREF(key32_id).id;
    }
 
-   if (id != VK_BVH_INVALID_NODE) {
-      REF(vk_ir_triangle_node) triangle_ptr = REF(vk_ir_triangle_node)OFFSET(args.bvh, ir_id_to_offset(id));
+   bool can_pair = id != VK_BVH_INVALID_NODE;
+   REF(vk_ir_triangle_node) triangle_ptr;
+   if (can_pair) {
+      triangle_ptr = REF(vk_ir_triangle_node)OFFSET(args.bvh, ir_id_to_offset(id));
+      /* Skip leaves already paired or spatially pre-split (clipped sub-AABBs). */
+      if (DEREF(vk_ir_triangle_node_get_quad_ref(triangle_ptr)).triangle_id != VK_QUAD_TRIANGLE_ID_UNUSED)
+         can_pair = false;
+   }
+
+   if (can_pair) {
       vk_ir_triangle_node triangle = DEREF(triangle_ptr);
 
       vec3 v0 = vec3(triangle.coords[0][0], triangle.coords[0][1], triangle.coords[0][2]);
@@ -54,6 +62,7 @@ main(void)
       vec3 v2 = vec3(triangle.coords[2][0], triangle.coords[2][1], triangle.coords[2][2]);
 
       vk_aabb bounds = triangle.base.aabb;
+      float self_area = aabb_half_surface_area(bounds);
 
       while (true) {
          uint32_t target_invocation = subgroupBallotFindLSB(subgroupBallot(true));
@@ -65,6 +74,9 @@ main(void)
          vec3 target_v0 = subgroupShuffle(v0, target_invocation);
          vec3 target_v1 = subgroupShuffle(v1, target_invocation);
          vec3 target_v2 = subgroupShuffle(v2, target_invocation);
+         vec3 target_bounds_min = subgroupShuffle(bounds.min, target_invocation);
+         vec3 target_bounds_max = subgroupShuffle(bounds.max, target_invocation);
+         float target_area = subgroupShuffle(self_area, target_invocation);
 
          uint32_t shared_edges = 0xffffffff;
          if (v0 == target_v1 && v1 == target_v0)
@@ -86,16 +98,31 @@ main(void)
          else if (v2 == target_v0 && v0 == target_v2)
             shared_edges = (2 << 2) | 2;
 
-         uint32_t v3_index = ((shared_edges >> 2) + 2) % 3;
+         uint32_t v3_index = shared_edges != 0xffffffff ? (((shared_edges >> 2) + 2) % 3) : 0u;
          vec3 v3 = vec3(triangle.coords[v3_index][0], triangle.coords[v3_index][1], triangle.coords[v3_index][2]);
 
-         bool should_merge = shared_edges != 0xffffffff && gl_SubgroupInvocationID != target_invocation;
+         bool should_merge = shared_edges != 0xffffffff &&
+                             gl_SubgroupInvocationID != target_invocation &&
+                             target_id != triangle.triangle_id &&
+                             target_id < (1u << 30) &&
+                             triangle.triangle_id < (1u << 28);
          driver_should_merge_primitives(should_merge, target_id, triangle.triangle_id);
+         float surface_area = 0.0;
          if (should_merge) {
             vk_aabb merged_aabb;
-            merged_aabb.min = min(bounds.min, v3);
-            merged_aabb.max = max(bounds.max, v3);
-            float surface_area = aabb_half_surface_area(merged_aabb);
+            merged_aabb.min = min(target_bounds_min, v3);
+            merged_aabb.max = max(target_bounds_max, v3);
+            surface_area = aabb_half_surface_area(merged_aabb);
+            /* Only pre-pair triangles whose merged AABB genuinely shrinks
+             * surface area (overlapping quads / triangle strips, ratio ~0.50-0.75).
+             * Rejecting loose side-edge pairings (ratio >= 0.89-1.0) and 90-degree
+             * corners (ratio ~1.5) avoids stealing a triangle from its tighter
+             * mate across a subgroup boundary; remaining pairs still get caught
+             * by post-H-PLOC sibling pairing. */
+            if (!(surface_area <= 0.80 * (target_area + self_area)))
+               should_merge = false;
+         }
+         if (should_merge) {
             float min_surface_area = subgroupMin(surface_area);
             if (surface_area != min_surface_area)
                should_merge = false;

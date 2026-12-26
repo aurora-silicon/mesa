@@ -363,6 +363,36 @@ vk_as_can_presplit_triangles(const VkAccelerationStructureBuildGeometryInfoKHR *
    return true;
 }
 
+/* Whether a bottom-level triangle build enables pre-tree subgroup triangle
+ * quad pairing (late_pair_compression). Depends only on fields guaranteed to
+ * match between vkGetAccelerationStructureBuildSizesKHR and
+ * vkCmdBuildAccelerationStructuresKHR (independent of build_info->mode and
+ * per-geometry flags) and is monotonically non-decreasing in orig_leaf_count. */
+static inline bool
+vk_as_can_pair_triangles(const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
+                         uint32_t orig_leaf_count)
+{
+   if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      return false;
+   if (orig_leaf_count < 2)
+      return false;
+   if (build_info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      return false;
+   if (build_info->geometryCount == 0 ||
+       vk_get_as_geometry_type(build_info) != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return false;
+
+   for (uint32_t i = 0; i < build_info->geometryCount; ++i) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         build_info->pGeometries ? &build_info->pGeometries[i]
+                                 : build_info->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+         return false;
+   }
+   return true;
+}
+
 /* Whether a build-time command should execute the triangle pre-split passes.
  * Requires at least one opaque geometry and skips splitting whenever any
  * opaque geometry forbids duplicate any-hit invocations (for rays/instances

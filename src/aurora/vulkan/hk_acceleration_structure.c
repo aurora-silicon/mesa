@@ -1453,6 +1453,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   .jobs = args->jobs, .status = items[i].node_status,
                   .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
                   .counts = args->state, .leaf_bound = args->leaf_bound,
+                  .flags = (args->pairs & HK_AGX3_PLAN_PAIR_QUADS)
+                              ? HK_AGX3_LEAF_FLAG_IR_QUADS : 0u,
                };
                vk_common_CmdPushConstants(command_buffer, layout[stage],
                                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -2086,10 +2088,13 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                 * triangle per record, so only triangle structures that cannot
                 * be updated pair triangles; and not those preferring a fast
                 * build, where finding pairs costs more than it saves. */
-               .pairs = !allow_update &&
-                        geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-                        !(state->build_info->flags &
-                          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
+               .pairs = ((!allow_update &&
+                          geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+                          !(state->build_info->flags &
+                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+                            ? HK_AGX3_PLAN_PAIR_SIBLINGS : 0u) |
+                        ((state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS)
+                            ? HK_AGX3_PLAN_PAIR_QUADS : 0u),
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
                .metadata = metadata,
             },
@@ -3469,6 +3474,13 @@ hk_agx3b_native_build_config(VkDevice device,
       dev->g17p_native_as &&
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
+   /* Pair adjacent triangles sharing an edge across each 32-lane Morton-sorted
+    * subgroup before H-PLOC so native 4-vertex quad records are formed across
+    * non-sibling neighbors as well, shrinking active leaves and BVH depth. */
+   state->config.late_pair_compression =
+      dev->g17p_native_as &&
+      vk_as_can_pair_triangles(state->build_info,
+                               state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3_envelope.comp refuses infinite bounds. */

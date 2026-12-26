@@ -935,7 +935,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .job_count = args->node_bound,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
-         .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
+         .flags = (agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u) |
+                  ((args->pairs & HK_AGX3_PLAN_PAIR_QUADS) ? HK_AGX3_LEAF_FLAG_IR_QUADS : 0u),
       };
       vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1004,6 +1005,7 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
       .node_status = node_status,
       .envelope_status = envelope_status,
       .save = NULL,
+      .pairs = args->pairs != 0 && HK_AGX3_PLAN_BY_AREA(args->build_flags),
    };
    return hk_cmd_build_agx3_batch_from_ir(command_buffer, &item, 1, false);
 }
@@ -1445,6 +1447,12 @@ hk_m5_native_build_config(VkDevice device,
    state->config.triangle_presplit =
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
+   /* Pair adjacent triangles sharing an edge across each 32-lane Morton-sorted
+    * subgroup before H-PLOC so native 4-vertex quad records are formed across
+    * non-sibling neighbors as well, shrinking active leaves and BVH depth. */
+   state->config.late_pair_compression =
+      vk_as_can_pair_triangles(state->build_info,
+                               state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3c_legacy_envelope.comp refuses infinite bounds. */
@@ -2200,14 +2208,17 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
                .envelope = plan + layout.envelope,
                .state = plan + layout.state,
                .output_bvh = hk_as_native_va(dst),
-               .root_offset = state->leaf_node_count *
-                  hk_agx3_ir_leaf_size(geometry_type),
+               .root_offset = state->scratch.internal_node_offset -
+                  state->scratch.ir_offset,
                .leaf_bound = state->leaf_node_count,
                .node_bound = layout.node_bound,
                .slot_bound = layout.slot_bound,
                .resource_id = dst->driver_resource_id,
                .geometry_type = geometry_type,
                .build_flags = flags,
+               .pairs = (pairs ? HK_AGX3_PLAN_PAIR_SIBLINGS : 0u) |
+                        ((state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS)
+                            ? HK_AGX3_PLAN_PAIR_QUADS : 0u),
                .homogeneous_opacity =
                   hk_m5_plan_homogeneous_opacity(state->build_info),
             },

@@ -744,6 +744,9 @@ struct hk_agx3_leaf_args {
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
  * (count mode) rather than M5's 0x81 (indexed lane mode). */
 #define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
+/* Triangle IR leaves carry a trailing vk_ir_triangle_node_quad written by
+ * pre-tree pair_triangles (80-byte leaf stride). */
+#define HK_AGX3_LEAF_FLAG_IR_QUADS (1u << 1)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
@@ -927,8 +930,10 @@ struct hk_agx3_plan_args {
    uint64_t retained_offset;
    uint32_t build_flags;
    uint32_t keep_retained;
-   /* Nonzero to encode sibling triangle leaves that share an edge as one
-    * native record (see hk_agx3_shared_edge); triangle geometry only. */
+   /* Bit 0 (HK_AGX3_PLAN_PAIR_SIBLINGS): encode binary sibling triangle leaves
+    * sharing an edge as one native record (see hk_agx3_shared_edge).
+    * Bit 1 (HK_AGX3_PLAN_PAIR_QUADS): IR triangle leaves carry a trailing
+    * vk_ir_triangle_node_quad (80-byte stride, pre-paired before tree build). */
    uint32_t pairs;
    /* Nonzero when all triangle geometries in the build share the same
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle
@@ -994,6 +999,9 @@ struct hk_agx3_plan_batch_args {
  * BLAS (node_bound=2047) onto a single core. */
 #define HK_AGX3_PLAN_FUSED_MAX_NODES 768u
 #define HK_AGX3_PLAN_FUSED_GROUP_SIZE 256u
+/* hk_agx3_plan_args.pairs bitmask. */
+#define HK_AGX3_PLAN_PAIR_SIBLINGS (1u << 0)
+#define HK_AGX3_PLAN_PAIR_QUADS    (1u << 1)
 /* hk_agx3_plan_node.depth flags of an internal node whose two children are
  * triangles encoded as one record, and whether that record is opaque. */
 #define HK_AGX3_PLAN_PAIR 0x80000000u

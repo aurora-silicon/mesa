@@ -141,7 +141,8 @@ struct vk_ir_triangle_node {
    uint32_t geometry_id_and_flags;
 };
 
-#define VK_QUAD_TRIANGLE_ID_UNUSED 0xffffffff
+#define VK_QUAD_TRIANGLE_ID_NO_PAIR 0xfffffffe
+#define VK_QUAD_TRIANGLE_ID_UNUSED  0xffffffff
 
 struct vk_ir_triangle_node_quad {
    /*
@@ -614,6 +615,8 @@ struct id_prefix_sum_args {
    VOID_REF dst_ids;
    REF(vk_prefix_scan_partition) prefix_scan_partitions;
 };
+
+#define VK_PRESPLIT_BUILD_FLAGS (VK_BUILD_FLAG_HAS_QUADS)
 
 struct presplit_args {
    VOID_REF bvh;

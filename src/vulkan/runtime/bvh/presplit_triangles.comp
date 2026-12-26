@@ -6,7 +6,12 @@
 
 #version 460
 
+#include "vk_bvh_defines.h"
+#ifdef PRESPLIT_ANALYZE
 #define VK_USED_BUILD_FLAGS 0
+#else
+#define VK_USED_BUILD_FLAGS VK_PRESPLIT_BUILD_FLAGS
+#endif
 #include "vk_bvh_helpers.h"
 
 layout(local_size_x_id = SUBGROUP_SIZE_ID, local_size_y = 1, local_size_z = 1) in;
@@ -472,11 +477,14 @@ main(void)
       return;
 
    uint32_t tri_id = DEREF(src).triangle_id;
+   uint32_t leaf_stride = vk_ir_node_size(VK_GEOMETRY_TYPE_TRIANGLES_KHR);
    DEREF(src).base.aabb = boxes[0];
+   if (VK_TEST_BUILD_FLAG_HAS_QUADS)
+      DEREF(vk_ir_triangle_node_get_quad_ref(src)).triangle_id = VK_QUAD_TRIANGLE_ID_NO_PAIR;
 
    for (uint32_t k = 1u; k < count; ++k) {
       uint32_t slot = args.orig_leaf_count + base + (k - 1u);
-      uint32_t dst_off = slot * SIZEOF(vk_ir_triangle_node);
+      uint32_t dst_off = slot * leaf_stride;
       REF(vk_ir_triangle_node) dst = REF(vk_ir_triangle_node)(OFFSET(args.bvh, dst_off));
       DEREF(dst).base.aabb = boxes[k];
       for (uint32_t c = 0u; c < 3u; ++c) {
@@ -486,6 +494,8 @@ main(void)
       }
       DEREF(dst).triangle_id = tri_id;
       DEREF(dst).geometry_id_and_flags = geom_flags;
+      if (VK_TEST_BUILD_FLAG_HAS_QUADS)
+         DEREF(vk_ir_triangle_node_get_quad_ref(dst)).triangle_id = VK_QUAD_TRIANGLE_ID_NO_PAIR;
       DEREF(INDEX(uint32_t, args.ids, slot)) = pack_ir_node_id(dst_off, vk_ir_node_triangle);
    }
 
