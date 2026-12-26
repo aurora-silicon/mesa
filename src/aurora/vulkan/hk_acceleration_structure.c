@@ -3914,6 +3914,13 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    }
    if (!agx3_rt_gen1_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
+   if (body_length > rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][1] ||
+       table_length > rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][1])
+      goto fail;
+   memset(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][0], 0,
+          rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][1]);
+   memset(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][0], 0,
+          rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][1]);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][0], table, table_length);
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
@@ -3926,6 +3933,13 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    memcpy(code + rows[1][0], constants, sizeof(constants));
    if (!agx3_rt_gen1_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
+   if (body_length > rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][1] ||
+       table_length > rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][1])
+      goto fail;
+   memset(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][0], 0,
+          rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][1]);
+   memset(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][0], 0,
+          rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][1]);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][0], table, table_length);
    if (!agx3_rt_gen1_aabb_body_generate(body, body_bytes, &body_length)) goto fail;

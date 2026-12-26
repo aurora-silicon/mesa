@@ -49,11 +49,11 @@ static const uint8_t reg_vertex[3] = {0, 10, 18}; /* v0, v1, v2, v3 */
 static const uint8_t reg_distance[2] = {68, 50};
 
 /* Dwords of the constants */
-#define CONST_CULL_A      5
-#define CONST_NO_HIT      9
-#define CONST_CULL_B      11
-#define CONST_SKIP_QUEUED 20
-#define CONST_SKIP_OPAQUE 21
+#define CONST_CULL_A      0
+#define CONST_CULL_B      1
+#define CONST_NO_HIT      2
+#define CONST_SKIP_QUEUED 3
+#define CONST_SKIP_OPAQUE 4
 
 #define RAY_CULL_POSITIVE (1u << 18) /* normal along the ray */
 #define RAY_CULL_NEGATIVE (1u << 19)
@@ -69,7 +69,7 @@ static const uint8_t reg_distance[2] = {68, 50};
 
 struct machine {
    uint16_t half[256];
-   uint32_t constants[23];
+   uint32_t constants[10];
    uint32_t random;
    bool predicate;
    unsigned exact; /* one bit per triangle whose exact edge test ran */
@@ -546,7 +546,7 @@ main(void)
 {
    const uint8_t *data;
    size_t length;
-   uint32_t constants[23], broken[23];
+   uint32_t constants[10], broken[10];
    struct counts c;
    bool ok = true;
 
