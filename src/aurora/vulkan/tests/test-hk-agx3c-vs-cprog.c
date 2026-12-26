@@ -648,12 +648,297 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    compile_production_case_ex(chip, features, sw_stage, false, expect_cprog);
 }
 
+static void
+check_selective_cprog_cost_gate(void)
+{
+   struct agx_shader_info plain = {
+      .stats = {.instrs = 1135, .threads = 576, .texture_operations = 0},
+      .device_loads = 48,
+   };
+   struct agx_shader_info cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 64,
+      .stats = {.instrs = 906, .threads = 832, .texture_operations = 0},
+      .device_loads = 11,
+   };
+
+   /* Occupancy tier jump + large instruction/load cut is admitted. */
+   CHECK(hk_vs_cprog_beats_plain(&plain, &cprog));
+
+   /* Reject missing preamble or any new main-body TPS. */
+   struct agx_shader_info bad = cprog;
+   bad.has_preamble = false;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   bad = cprog;
+   bad.scratch_size = 16;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   bad = cprog;
+   bad.agx3_spectpr_scratch_size = 16;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   /* Reject any occupancy, instruction, device-load, or texture regression. */
+   bad = cprog;
+   bad.stats.threads = 512;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   bad = cprog;
+   bad.stats.instrs = plain.stats.instrs + 1;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   bad = cprog;
+   bad.device_loads = plain.device_loads + 1;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   bad = cprog;
+   bad.stats.texture_operations = 1;
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &bad));
+
+   /* Lightweight shader with modest cut stays plain (preserves stage-prefix
+    * overlap on small VS, even if occupancy reaches 1024). */
+   struct agx_shader_info small_plain = {
+      .stats = {.instrs = 199, .threads = 832},
+      .device_loads = 18,
+   };
+   struct agx_shader_info small_cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 64,
+      .stats = {.instrs = 143, .threads = 1024},
+      .device_loads = 0,
+   };
+   CHECK(!hk_vs_cprog_beats_plain(&small_plain, &small_cprog));
+
+   /* Zero-TPS preamble costs no stage-prefix overlap; any win is admitted. */
+   struct agx_shader_info zero_tps = small_cprog;
+   zero_tps.preamble_scratch_size = 0;
+   CHECK(hk_vs_cprog_beats_plain(&small_plain, &zero_tps));
+
+   /* Heavy instruction cut at equal occupancy (>= 128 instrs and >= 20%). */
+   struct agx_shader_info depth_plain = {
+      .stats = {.instrs = 752, .threads = 1024},
+      .device_loads = 54,
+   };
+   struct agx_shader_info depth_cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 48,
+      .stats = {.instrs = 595, .threads = 1024},
+      .device_loads = 46,
+   };
+   CHECK(hk_vs_cprog_beats_plain(&depth_plain, &depth_cprog));
+
+   /* Large shader with < 20% cut and only a single-step (+64) occupancy bump
+    * stays plain so stage-prefix overlap is preserved. */
+   struct agx_shader_info modest_large_plain = {
+      .stats = {.instrs = 2406, .threads = 512},
+      .device_loads = 332,
+   };
+   struct agx_shader_info modest_large_cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 48,
+      .stats = {.instrs = 2129, .threads = 576},
+      .device_loads = 307,
+   };
+   CHECK(!hk_vs_cprog_beats_plain(&modest_large_plain, &modest_large_cprog));
+
+   /* Large shader with >= +128 threads (+2 occupancy steps) and >= 192 instrs
+    * saved is admitted even when under 20%. */
+   struct agx_shader_info occ_large_plain = {
+      .stats = {.instrs = 2451, .threads = 640},
+      .device_loads = 215,
+   };
+   struct agx_shader_info occ_large_cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 48,
+      .stats = {.instrs = 2255, .threads = 768},
+      .device_loads = 195,
+   };
+   CHECK(hk_vs_cprog_beats_plain(&occ_large_plain, &occ_large_cprog));
+
+   /* Multi-texture uniform hoist (>= 2 tex ops + >= 128 instrs saved). */
+   struct agx_shader_info tex_plain = {
+      .stats = {.instrs = 1200, .threads = 640, .texture_operations = 6},
+      .device_loads = 40,
+   };
+   struct agx_shader_info tex_cprog = {
+      .has_preamble = true,
+      .preamble_scratch_size = 48,
+      .stats = {.instrs = 1060, .threads = 640, .texture_operations = 4},
+      .device_loads = 32,
+   };
+   CHECK(hk_vs_cprog_beats_plain(&tex_plain, &tex_cprog));
+
+   /* Occupancy jump alone without meaningful work saved stays plain. */
+   struct agx_shader_info tiny_occ = {
+      .has_preamble = true,
+      .preamble_scratch_size = 64,
+      .stats = {.instrs = plain.stats.instrs - 10, .threads = 832},
+      .device_loads = plain.device_loads,
+   };
+   CHECK(!hk_vs_cprog_beats_plain(&plain, &tiny_occ));
+}
+
+static nir_shader *
+build_heavy_uniform_vs_nir(bool coherent_loads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5_vs_heavy_uniform");
+   const nir_address_format ubo_fmt =
+      hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
+   const unsigned ubo_comps = nir_address_format_num_components(ubo_fmt);
+   const unsigned ubo_bits = nir_address_format_bit_size(ubo_fmt);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, ubo_comps, ubo_bits, nir_imm_int(&b, 0),
+      .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, ubo_comps, ubo_bits, idx,
+      .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *base_deref = nir_build_deref_cast(
+      &b, desc, nir_var_mem_ubo, glsl_uvec4_type(), 16);
+   /* Load an indirect 64-bit buffer base pointer + flags from UBO0 so static
+    * uniform DMA cannot hoist the chained second-level uniform loads below. */
+   nir_def *hdr = nir_load_deref(&b, base_deref);
+   nir_def *ptr =
+      nir_pack_64_2x32_split(&b, nir_channel(&b, hdr, 0), nir_channel(&b, hdr, 1));
+   nir_def *flags = nir_channel(&b, hdr, 2);
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
+   for (unsigned g = 0; g < 6; ++g) {
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << g), 0);
+      nir_push_if(&b, cond);
+      nir_def *cur = acc;
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *addr = nir_iadd_imm(&b, ptr, (uint64_t)(g * 4 + k) * 16u);
+         nir_def *v = coherent_loads
+            ? nir_load_global(&b, 4, 32, addr, .align_mul = 16,
+                              .access = ACCESS_COHERENT)
+            : nir_load_global_constant(&b, 4, 32, addr, .align_mul = 16,
+                                       .access = ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE);
+         nir_def *sq = nir_fsqrt(&b, nir_fadd_imm(&b, nir_fabs(&b, v), 1.0f));
+         nir_def *inv = nir_frcp(&b, sq);
+         cur = nir_ffma(&b, v, inv, cur);
+         cur = nir_fadd(&b, cur, nir_fmul(&b, sq, v));
+      }
+      nir_push_else(&b, NULL);
+      nir_def *alt = nir_fadd_imm(&b, acc, (float)(g + 1) * 0.25f);
+      nir_pop_if(&b, NULL);
+      acc = nir_if_phi(&b, cur, alt);
+   }
+
+   nir_def *vid = nir_i2f32(&b, nir_load_vertex_id(&b));
+   nir_def *pos = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, acc, 0), vid),
+                           nir_channel(&b, acc, 1), nir_channel(&b, acc, 2),
+                           nir_channel(&b, acc, 3));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0),
+                    .io_semantics = {
+                       .location = VARYING_SLOT_POS,
+                       .num_slots = 1,
+                    },
+                    .write_mask = 0xf);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+compile_heavy_uniform_vs_case(enum agx_chip chip, uint64_t features,
+                              bool coherent_loads, bool expect_cprog)
+{
+   fake_code_next = 0;
+
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + sizeof(layout->binding[0]));
+   CHECK(layout);
+   layout->descriptor_generation = agx_chip_descriptor_generation(chip);
+   layout->binding_count = 1;
+   layout->vk.dynamic_descriptor_count = 1;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .array_size = 1,
+      .dynamic_buffer_index = 0,
+   };
+   struct vk_descriptor_set_layout *layouts[] = {&layout->vk};
+
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.features = features;
+   pdev->dev.params.num_clusters_total = 4;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_VERTEX,
+      .nir = build_heavy_uniform_vs_nir(coherent_loads),
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct vk_features vk_feats = {0};
+   struct hk_api_shader *api_shader = NULL;
+   VkResult res = hk_compile_shader(dev, &info, NULL, &vk_feats,
+                                    &dev->vk.alloc, &api_shader);
+   CHECK(res == VK_SUCCESS && api_shader != NULL);
+
+   struct hk_shader *shader = &api_shader->variants[HK_VS_VARIANT_HW];
+   CHECK(shader->compiled);
+   CHECK(shader->b.info.stage == MESA_SHADER_VERTEX);
+   CHECK(shader->b.info.scratch_size == 0);
+   CHECK(shader->b.info.agx3_spectpr_scratch_size == 0);
+
+   if (expect_cprog) {
+      CHECK(shader->b.info.has_preamble);
+      CHECK(shader->b.info.preamble_scratch_size > 0);
+      CHECK(shader->b.info.device_loads == 0);
+      CHECK(shader->agx3_vdm_state_update.source_layout ==
+            AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
+      CHECK(shader->agx3_vdm_state_update.template_info.raw_state_load_count_12 != 0 ||
+            shader->agx3_vdm_state_update.template_info.raw_state_load_count_18 != 0);
+   } else {
+      CHECK(!shader->b.info.has_preamble);
+      CHECK(shader->b.info.preamble_scratch_size == 0);
+      CHECK(shader->agx3_vdm_state_update.source_layout ==
+            AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
+      CHECK(shader->agx3_vdm_state_update.template_info.raw_state_load_count_12 == 0);
+      CHECK(shader->agx3_vdm_state_update.template_info.raw_state_load_count_18 == 0);
+   }
+
+   for (unsigned i = 0; i < hk_num_variants(MESA_SHADER_VERTEX); ++i) {
+      struct hk_shader *v = &api_shader->variants[i];
+      v->bo = NULL;
+      if (v->only_linked) {
+         v->only_linked->b.bo = NULL;
+         if (v->only_linked->g17p_layout)
+            v->only_linked->g17p_layout->bo = NULL;
+         if (v->only_linked->variant_source)
+            v->only_linked->variant_source->bo = NULL;
+      }
+   }
+   hk_api_shader_destroy(&dev->vk, &api_shader->vk, &dev->vk.alloc);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+   free(layout);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_policy();
    check_main_tps_policy();
+   check_selective_cprog_cost_gate();
 
    const uint64_t scheduled = DRM_ASAHI_FEATURE_SCHEDULED_QUEUES;
    const uint64_t scratch = DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
@@ -703,6 +988,14 @@ main(void)
    compile_production_case(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX, true);
    compile_production_layout(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX,
                              false, true, true);
+
+   /* Non-spilling vertex shaders with heavy chained uniform work that static
+    * uniform DMA cannot hoist take the native constant program selectively on
+    * stage-prefix M5 kernels, while coherent non-hoistable loads stay plain. */
+   compile_heavy_uniform_vs_case(AGX_CHIP_G17S, ep | v2, false, true);
+   compile_heavy_uniform_vs_case(AGX_CHIP_G17C, ep | v1, false, true);
+   compile_heavy_uniform_vs_case(AGX_CHIP_G17S, ep | v2, true, false);
+   compile_heavy_uniform_vs_case(AGX_CHIP_G18G, ep | v2, false, false);
 
    /* Native TES and GS raster hardware vertex variants compile cleanly without
     * a CProg on stage-prefix-capable M5 and retain direct root loads. */

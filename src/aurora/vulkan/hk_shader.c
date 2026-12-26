@@ -16795,14 +16795,149 @@ hk_g17p_compile_vs_cprog(struct hk_device *dev, nir_shader **nir,
    return false;
 }
 
+struct hk_vs_uniform_work {
+   unsigned loads;
+   unsigned alu;
+   unsigned ifs;
+};
+
+static bool
+hk_vs_alu_is_boilerplate(nir_op op)
+{
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_vec5:
+   case nir_op_vec8:
+   case nir_op_vec16:
+   case nir_op_pack_64_2x32:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_unpack_64_2x32:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y:
+   case nir_op_pack_32_2x16_split:
+   case nir_op_unpack_32_2x16_split_x:
+   case nir_op_unpack_32_2x16_split_y:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+hk_vs_count_cf_uniform_work(struct exec_list *cf_list, bool in_divergent_cf,
+                            struct hk_vs_uniform_work *work)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def || def->divergent)
+               continue;
+
+            switch (instr->type) {
+            case nir_instr_type_tex:
+               work->loads++;
+               break;
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               switch (intr->intrinsic) {
+               case nir_intrinsic_load_constant_agx:
+               case nir_intrinsic_load_agx:
+               case nir_intrinsic_load_global:
+               case nir_intrinsic_load_global_constant:
+               case nir_intrinsic_load_ubo:
+               case nir_intrinsic_load_ssbo:
+               case nir_intrinsic_bindless_image_load: {
+                  const unsigned access = nir_intrinsic_has_access(intr)
+                                             ? nir_intrinsic_access(intr)
+                                             : 0;
+                  if (!(access & ACCESS_COHERENT) &&
+                      (!in_divergent_cf || (access & ACCESS_CAN_SPECULATE)))
+                     work->loads++;
+                  break;
+               }
+               default:
+                  break;
+               }
+               break;
+            }
+            case nir_instr_type_alu: {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (!hk_vs_alu_is_boilerplate(alu->op))
+                  work->alu++;
+               break;
+            }
+            default:
+               break;
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool div_if = nif->condition.ssa->divergent;
+         if (!div_if)
+            work->ifs++;
+         hk_vs_count_cf_uniform_work(&nif->then_list,
+                                     in_divergent_cf || div_if, work);
+         hk_vs_count_cf_uniform_work(&nif->else_list,
+                                     in_divergent_cf || div_if, work);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         const bool div_loop = in_divergent_cf || loop->divergent_continue ||
+                               loop->divergent_break;
+         hk_vs_count_cf_uniform_work(&loop->body, div_loop, work);
+         if (nir_loop_has_continue_construct(loop))
+            hk_vs_count_cf_uniform_work(&loop->continue_list, div_loop, work);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+/* Cheap post-DMA filter on the plain-compiled vertex NIR: only pay a second
+ * compile with a native constant program when substantial non-DMA uniform
+ * work survives in main (chained UBO/SSBO loads, uniform textures, heavy
+ * uniform ALU, or uniform branches gating uniform loads). */
+static bool
+hk_vs_plain_has_heavy_uniforms(nir_shader *plain)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(plain);
+   if (!impl)
+      return false;
+
+   nir_divergence_analysis(plain);
+
+   struct hk_vs_uniform_work work = {0};
+   hk_vs_count_cf_uniform_work(&impl->body, false, &work);
+
+   return work.loads >= 16u || work.alu >= 160u ||
+          (work.ifs >= 4u && work.loads >= 8u);
+}
+
 /*
  * An M5 hardware vertex shader on a kernel with render stage prefixes
  * (hk_m5_vs_cprog_beside_main_tps()): compile a clone without the vertex
- * constant program, as such a kernel otherwise does. When that main body
- * uses TPS (spills or scratch), the shader already has vertex TPS, so compile
- * it again with the constant program through hk_g17p_compile_vs_cprog() and
- * keep that compile unless its main body needs more TPS. *vs_cprog reports
- * which was kept.
+ * constant program, as such a kernel otherwise does. Retry with the native
+ * constant program through hk_g17p_compile_vs_cprog() in two cases:
+ *  1. The plain main body already uses TPS (spills or scratch), so adding the
+ *     constant program costs no render stage-prefix overlap; keep it unless
+ *     its main body needs more TPS.
+ *  2. The plain compile has heavy surviving uniform work that static uniform
+ *     DMA could not hoist (chained UBO/SSBO loads, uniform branches, heavy
+ *     uniform ALU); keep the constant program only when hk_vs_cprog_beats_plain()
+ *     confirms a decisive per-vertex reduction with zero new spills and no
+ *     occupancy regression.
+ * *vs_cprog reports which compile was kept.
  *
  * Returns true with `shader->b` and `*nir` set to the kept compile. Returns
  * false, with `shader->b` cleared and `*nir` untouched, only when the clone
@@ -16829,7 +16964,11 @@ hk_m5_compile_vs_cprog_beside_main_tps(struct hk_device *dev, nir_shader **nir,
    const unsigned plain_tps_B =
       MAX2(shader->b.info.scratch_size,
            shader->b.info.agx3_spectpr_scratch_size);
-   if (!plain_tps_B) {
+   const bool try_selective =
+      !plain_tps_B && !key->fast_compile &&
+      shader->b.info.stats.instrs >= HK_VS_SELECTIVE_CPROG_MIN_PLAIN_INSTRS &&
+      hk_vs_plain_has_heavy_uniforms(plain);
+   if (!plain_tps_B && !try_selective) {
       ralloc_free(*nir);
       *nir = plain;
       *vs_cprog = false;
@@ -16838,9 +16977,30 @@ hk_m5_compile_vs_cprog_beside_main_tps(struct hk_device *dev, nir_shader **nir,
 
    const struct agx_shader_part plain_part = shader->b;
    memset(&shader->b, 0, sizeof(shader->b));
-   if (hk_g17p_compile_vs_cprog(dev, nir, key, shader) &&
-       MAX2(shader->b.info.scratch_size,
-            shader->b.info.agx3_spectpr_scratch_size) <= plain_tps_B) {
+   const bool cprog_ok = hk_g17p_compile_vs_cprog(dev, nir, key, shader);
+   const bool keep_cprog =
+      cprog_ok &&
+      (plain_tps_B != 0
+          ? MAX2(shader->b.info.scratch_size,
+                 shader->b.info.agx3_spectpr_scratch_size) <= plain_tps_B
+          : hk_vs_cprog_beats_plain(&plain_part.info, &shader->b.info));
+   if (try_selective && (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
+      fprintf(stderr,
+              "HK selective VS CProg: %s plain(i=%u ld=%u tex=%u t=%u) "
+              "cprog(has=%u i=%u ld=%u tex=%u t=%u sp=%u pre=%uB tps=%uB)\n",
+              keep_cprog ? "admitted" : "kept-plain",
+              plain_part.info.stats.instrs, plain_part.info.device_loads,
+              plain_part.info.stats.texture_operations,
+              plain_part.info.stats.threads, shader->b.info.has_preamble,
+              shader->b.info.stats.instrs, shader->b.info.device_loads,
+              shader->b.info.stats.texture_operations,
+              shader->b.info.stats.threads,
+              MAX2(shader->b.info.scratch_size,
+                   shader->b.info.agx3_spectpr_scratch_size),
+              shader->b.info.preamble_size,
+              shader->b.info.preamble_scratch_size);
+   }
+   if (keep_cprog) {
       free(plain_part.binary);
       ralloc_free(plain);
       *vs_cprog = true;
@@ -16853,7 +17013,8 @@ hk_m5_compile_vs_cprog_beside_main_tps(struct hk_device *dev, nir_shader **nir,
    }
 
    /* hk_g17p_compile_vs_cprog() either declined (shader->b cleared, *nir
-    * untouched) or kept a compile that needs more TPS; keep the plain one. */
+    * untouched) or produced a compile that did not clear the cost/TPS gate;
+    * keep the plain one. */
    free(shader->b.binary);
    shader->b = plain_part;
    ralloc_free(*nir);
@@ -20050,11 +20211,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    /* G17P hardware vertex programs (API VS, GS raster and native TES
     * variants) run per-draw uniform work once in a native vertex constant
     * program (e.g. ProjMat * ModelViewMat). On M5 kernels that advertise
-    * render stage prefixes, omit the vertex constant program so non-spilling
-    * vertex shaders stay free of TPS and can overlap earlier fragment work
-    * through stage prefixes (hk_allow_vs_cprog()). A vertex shader whose
-    * main body uses TPS anyway takes it after all
-    * (hk_m5_vs_cprog_beside_main_tps()). */
+    * render stage prefixes, omit the vertex constant program by default so
+    * lightweight non-spilling vertex shaders stay free of TPS and can overlap
+    * earlier fragment work through stage prefixes (hk_allow_vs_cprog()). A
+    * vertex shader whose main body uses TPS anyway, or whose plain compile
+    * retains heavy non-DMA uniform work that a constant program decisively
+    * cuts, takes it after all (hk_m5_vs_cprog_beside_main_tps()). */
    bool vs_cprog = hk_allow_vs_cprog(
       dev->dev.chip, agx_dev_native_graphics_preamble(&dev->dev),
       dev->dev.params.features, hw, nir->info.stage,

@@ -2250,15 +2250,17 @@ hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
 
 /* Whether a hardware vertex shader that hk_allow_vs_cprog() refuses because
  * the M5 kernel advertises stage prefixes may still take its native vertex
- * constant program when its main body uses TPS.
+ * constant program either when its main body uses TPS or when heavy
+ * non-DMA uniform work justifies the added vertex TPS.
  *
  * The constant program costs a render its vertex-over-fragment overlap only
  * through the vertex TPS it adds. A vertex shader whose main body spills or
  * uses scratch already has vertex TPS of its own, which sets
  * cs->m5_vertex_tps for every render that draws with it, so the constant
- * program costs it no overlap. hk_compile_nir() compiles such a shader
- * without the constant program first, and compiles it again with one only
- * when that compile uses TPS. */
+ * program costs it no overlap. For non-spilling shaders, hk_compile_nir()
+ * compiles without the constant program first and retries with one only when
+ * substantial uniform work survives uniform DMA and the compiled constant
+ * program decisively beats the plain compile (hk_vs_cprog_beats_plain()). */
 static inline bool
 hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
                                mesa_shader_stage stage,
@@ -2266,6 +2268,64 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
 {
    return hk_m5_stage_prefixes(chip, features) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+/* Whether a compiled native vertex constant program beats a non-spilling
+ * uniform-DMA-only compile by enough to justify adding vertex TPS on a
+ * render-stage-prefix kernel.
+ *
+ * Adding vertex TPS prevents the render's vertex half from overlapping an
+ * earlier render's fragment stage via a stage-prefix wait, so short or modest
+ * vertex shaders must stay plain. Require zero new main-body scratch/spills,
+ * no occupancy, instruction, device-load, or texture-op regression, and a
+ * decisive per-vertex reduction:
+ *  - >= 20% and >= 128 instructions eliminated per vertex, or
+ *  - >= 128 threads (+2 occupancy steps) gained with >= 192 instructions
+ *    eliminated per vertex, or
+ *  - >= 2 uniform texture fetches hoisted with >= 128 instructions cut. */
+#define HK_VS_SELECTIVE_CPROG_MIN_PLAIN_INSTRS 384u
+
+static inline bool
+hk_vs_cprog_beats_plain(const struct agx_shader_info *plain,
+                        const struct agx_shader_info *cprog)
+{
+   if (!cprog->has_preamble)
+      return false;
+
+   if (MAX2(cprog->scratch_size, cprog->agx3_spectpr_scratch_size) != 0)
+      return false;
+
+   if (cprog->stats.threads < plain->stats.threads ||
+       cprog->stats.instrs > plain->stats.instrs ||
+       cprog->device_loads > plain->device_loads ||
+       cprog->stats.texture_operations > plain->stats.texture_operations)
+      return false;
+
+   const unsigned saved_instrs = plain->stats.instrs - cprog->stats.instrs;
+   const unsigned saved_loads = plain->device_loads - cprog->device_loads;
+   const unsigned saved_tex =
+      plain->stats.texture_operations - cprog->stats.texture_operations;
+   const bool occ_improved = cprog->stats.threads > plain->stats.threads;
+
+   /* A preamble without TPS adds no stage-prefix overlap cost. */
+   if (cprog->preamble_scratch_size == 0)
+      return saved_instrs > 0 || saved_loads > 0 || saved_tex > 0 ||
+             occ_improved;
+
+   if (plain->stats.instrs < HK_VS_SELECTIVE_CPROG_MIN_PLAIN_INSTRS)
+      return false;
+
+   if (saved_instrs >= 128u && saved_instrs * 5u >= plain->stats.instrs)
+      return true;
+
+   if (cprog->stats.threads >= plain->stats.threads + 128u &&
+       saved_instrs >= 192u)
+      return true;
+
+   if (saved_tex >= 2u && saved_instrs >= 128u)
+      return true;
+
+   return false;
 }
 
 /* Complete graphics pipelines without a fragment shader cannot consume user
