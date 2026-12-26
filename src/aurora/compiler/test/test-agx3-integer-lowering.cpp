@@ -363,6 +363,149 @@ TEST(AGX3UniformInteger, M5MadNativeBytesAndDomains)
    }
 }
 
+/* Native G17S AND and OR with a uniform operand, from the instruction corpus
+ * in agx3_compose_corpus_vectors.c. Both operations commute, so the uniform
+ * may arrive in either source. */
+TEST(AGX3UniformInteger, M5BitwiseNativeBytesAndDomains)
+{
+   struct Witness {
+      const char *hex;
+      unsigned table, dest, src, uniform;
+      bool dest_cache;
+   } cases[] = {
+      {"3300078a38f0a11204a5", 0x8, 10, 60, 148, true},
+      {"2302078238f0a10a84a2", 0x8, 4, 30, 138, true},
+      {"330207883830a11284a2", 0x8, 10, 34, 138, true},
+      {"330207803830a10284a2", 0x8, 2, 2, 138, true},
+      {"3302078032b8a11204a4", 0xe, 10, 10, 144, false},
+      {"3302078032b8a11204a2", 0xe, 10, 10, 136, false},
+   };
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   for (const auto &w : cases) {
+      for (unsigned slot : {0u, 1u}) {
+         SCOPED_TRACE(testing::Message() << w.hex << " uniform slot " << slot);
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = enc;
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         agx_index src[2];
+         src[slot] = agx_uniform(w.uniform, AGX_SIZE_32);
+         src[!slot] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_bitop_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                     src[0], src[1], w.table);
+         agx_lower_uniform_sources(b->shader);
+         ASSERT_EQ(I->src[slot].type, AGX_INDEX_UNIFORM);
+
+         I->dest[0] = agx_register(w.dest, AGX_SIZE_32);
+         I->dest[0].cache = w.dest_cache;
+         I->src[!slot] = agx_register(w.src, AGX_SIZE_32);
+         I->src[!slot].discard = true;
+         agx3_uniform_integer_desc d;
+         ASSERT_TRUE(agx3_uniform_integer_for_encoding(enc, I, true, &d));
+         uint8_t bytes[16], length;
+         ASSERT_TRUE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+         ASSERT_EQ(length, 10);
+         for (unsigned j = 0; j < length; j++) {
+            unsigned expected;
+            ASSERT_EQ(sscanf(w.hex + 2 * j, "%2x", &expected), 1);
+            EXPECT_EQ(bytes[j], expected) << "byte " << j;
+         }
+
+         /* Every dependency slot, a cached source and the top of the uniform
+          * file survive the round trip through the decoder. */
+         d.wait_mask = 0xff;
+         d.src[!slot].discard = false;
+         d.src[!slot].cache = true;
+         d.src[slot].value = 510;
+         ASSERT_TRUE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3c_table, bytes, length,
+                               w.table == 0x8 ? AGX3_MN_bit_and
+                                              : AGX3_MN_bit_or, f), 0);
+         EXPECT_EQ(f[2], w.dest);
+         EXPECT_EQ(f[16], w.src);
+         EXPECT_EQ(f[25], 1u);
+         EXPECT_EQ(f[27], 0u);
+         EXPECT_EQ(f[31], 510u);
+         EXPECT_EQ(f[37], AGX3_UI_UNIFORM);
+         for (unsigned i = 0; i < 8; ++i)
+            EXPECT_EQ(f[44 + i], 1u);
+
+         /* No native witness: 16-bit, other operations, two uniforms. */
+         auto invalid = d;
+         invalid.half = true;
+         EXPECT_FALSE(
+            agx3_uniform_integer_encode(enc, &invalid, bytes, &length));
+         invalid = d;
+         invalid.src[!slot] = {AGX3_UI_UNIFORM, 12};
+         EXPECT_FALSE(
+            agx3_uniform_integer_encode(enc, &invalid, bytes, &length));
+         for (auto op : {AGX3_UI_XOR, AGX3_UI_NAND, AGX3_UI_NOR,
+                         AGX3_UI_ANDC}) {
+            invalid = d;
+            invalid.op = op;
+            EXPECT_FALSE(
+               agx3_uniform_integer_encode(enc, &invalid, bytes, &length));
+         }
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* A mask that does not fit the 8-bit immediate belongs in the constant range
+ * of the uniform file, not in a register loaded by every thread. */
+TEST(AGX3UniformInteger, M5BitwisePromotesWideMasks)
+{
+   const struct {
+      unsigned table, bits;
+      bool promotes;
+   } cases[] = {
+      {0x8, 32, true},  {0xe, 32, true},  {0x6, 32, false},
+      {0x2, 32, false}, {0x8, 16, false}, {0xe, 16, false},
+   };
+   for (const auto &c : cases) {
+      for (bool late : {false, true}) {
+         for (unsigned slot : {0u, 1u}) {
+            SCOPED_TRACE(testing::Message() << "table " << c.table << " bits "
+                                            << c.bits << " late " << late
+                                            << " slot " << slot);
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->out = rzalloc(mem, struct agx_shader_info);
+            b->shader->out->push_count = 16;
+            const auto size = c.bits == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            const uint32_t mask = c.bits == 16 ? 0x7f80 : 0x7f800000;
+            agx_index src[2];
+            src[slot] = agx_mov_imm(b, c.bits, mask);
+            src[!slot] = agx_temp(b->shader, size);
+            agx_instr *I = agx_bitop_to(b, agx_temp(b->shader, size), src[0],
+                                        src[1], c.table);
+            if (late)
+               agx_opt_promote_m5_float_constants(b->shader);
+            else
+               agx_opt_promote_constants(b->shader);
+            agx_lower_uniform_sources(b->shader);
+
+            ASSERT_EQ(I->src[slot].type,
+                      c.promotes ? AGX_INDEX_UNIFORM : AGX_INDEX_NORMAL);
+            if (c.promotes) {
+               uint32_t value;
+               memcpy(&value,
+                      &b->shader->rodata[I->src[slot].value -
+                                         b->shader->out->rodata.base_uniform],
+                      sizeof(value));
+               EXPECT_EQ(value, mask);
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
 TEST(AGX3UniformInteger, M5MadPromotesBothConstantsTogether)
 {
    for (bool constant_first : {false, true}) {

@@ -1546,7 +1546,7 @@ TEST_F(AGX3UniformComparands, AGX3BHighUniformTiedMinmaxSafetyGuards)
 /* Late AGX3 constant promotion runs after CF/modifier lowering (which emits
  * mov_imm 0x7fffffff/0x80000000 bitops and materialized IADD constants).
  * Promote those into native uniform-integer operands where the target encoding
- * accepts them: BITOP+IADD on AGX3B, IADD-only on AGX3C (M5). */
+ * accepts them: every BITOP+IADD on AGX3B, AND/OR+IADD on AGX3C (M5). */
 TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
 {
    /* AGX3B: BITOP AND/XOR and IADD promote and pack natively. */
@@ -1590,37 +1590,74 @@ TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
       util_dynarray_fini(&bin);
    }
 
-   /* AGX3C (M5): IADD promotes and packs natively; BITOP stays in GPR. */
+   /* AGX3C (M5): AND and IADD promote and pack natively; XOR stays in GPR. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17S;
 
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
       agx_index abs_mask = agx_mov_imm(b, 32, UINT32_C(0x7fffffff));
+      agx_index neg_mask = agx_mov_imm(b, 32, UINT32_C(0x80000000));
       agx_index add_imm = agx_mov_imm(b, 32, UINT32_C(0x12345678));
 
       agx_instr *and_i = agx_bitop_to(b, agx_temp(b->shader, AGX_SIZE_32), x,
                                       abs_mask, 0x8);
+      agx_instr *xor_i = agx_bitop_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                      and_i->dest[0], neg_mask, 0x6);
       agx_instr *add_i = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
-                                     and_i->dest[0], add_imm, 0);
+                                     xor_i->dest[0], add_imm, 0);
       agx_unit_test(b, add_i->dest[0]);
 
       agx_opt_promote_m5_float_constants(b->shader);
 
-      EXPECT_EQ(and_i->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(and_i->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(xor_i->src[1].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(add_i->src[1].type, AGX_INDEX_UNIFORM);
 
       agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17S;
       pb->shader->max_reg = 31;
-      agx_iadd_to(pb, agx_register(2, AGX_SIZE_32),
-                  agx_register(0, AGX_SIZE_32), add_i->src[1], 0);
+      agx_bitop_to(pb, agx_register(2, AGX_SIZE_32),
+                   agx_register(0, AGX_SIZE_32), and_i->src[1], 0x8);
+      agx_iadd_to(pb, agx_register(4, AGX_SIZE_32),
+                  agx_register(2, AGX_SIZE_32), add_i->src[1], 0);
       agx_stop(pb);
       util_dynarray bin;
       util_dynarray_init(&bin, mem);
       EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
       EXPECT_GT(bin.size, 0u);
       util_dynarray_fini(&bin);
+   }
+}
+
+/* M5 and G18G pack AND and OR with the uniform in either source, over the whole
+ * uniform file, and to the same bytes for both orders. */
+TEST_F(AGX3UniformComparands, M5AndG18gPackBitwiseUniforms)
+{
+   for (auto chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned table : {0x8u, 0xeu}) {
+         for (unsigned uniform : {0u, 254u, 256u, 510u}) {
+            SCOPED_TRACE(testing::Message() << "chip " << chip << " table "
+                                            << table << " u" << uniform);
+            util_dynarray bin[2];
+            for (unsigned slot : {0u, 1u}) {
+               agx_builder *b =
+                  builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+               agx_device_key_set_target(&key.dev, chip);
+               b->shader->max_reg = 31;
+               agx_index src[2];
+               src[slot] = agx_uniform(uniform, AGX_SIZE_32);
+               src[!slot] = agx_register(4, AGX_SIZE_32);
+               agx_bitop_to(b, agx_register(2, AGX_SIZE_32), src[0], src[1],
+                            table);
+               agx_stop(b);
+               util_dynarray_init(&bin[slot], mem);
+               ASSERT_TRUE(agx3_pack_binary(b->shader, &bin[slot]));
+            }
+            ASSERT_EQ(bin[0].size, bin[1].size);
+            EXPECT_EQ(memcmp(bin[0].data, bin[1].data, bin[0].size), 0);
+         }
+      }
    }
 }
 

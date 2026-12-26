@@ -49,6 +49,12 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       src[0] = src[1];
       src[1] = tmp;
    }
+   if (m5 && bitwise && src[0].kind == AGX3_UI_UNIFORM) {
+      /* Native full-width AND and OR both take the uniform second (R/U). */
+      struct agx3_uniform_integer_src tmp = src[0];
+      src[0] = src[1];
+      src[1] = tmp;
+   }
    if (m5 && mad) {
       /* Native full-width endpoints: R/U/U (cs_loop, ld_constant) and
        * U/R/R (sr_ids). Keep absent/immediate C and narrow operands closed. */
@@ -117,15 +123,19 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    if (d->shift)
       FIELD(54, d->shift);
    if (m5) {
-      FIELD(mad ? 59 : 44, 3);
-      FIELD(mad ? 60 : 45, mad ? 84 : d->op == AGX3_UI_SUB ? 100 : 80);
+      FIELD(mad ? 59 : bitwise ? 42 : 44, 3);
+      FIELD(mad ? 60 : bitwise ? 43 : 45,
+            mad                       ? 84
+            : d->op == AGX3_UI_AND ? 10
+            : d->op == AGX3_UI_OR  ? 16
+            : d->op == AGX3_UI_SUB ? 100
+                                   : 80);
    }
+   const unsigned wait_base = bitwise ? 44
+                              : m5    ? (mad ? 61 : 46)
+                                      : (mad ? 60 : 45);
    for (unsigned slot = 0; slot < (m5 ? 8 : 6); ++slot)
-      FIELD((m5 ? (mad ? 61 : 46) : mad       ? 60
-             : bitwise ? 44
-                       : 45) +
-               slot,
-            !!(d->wait_mask & (1u << slot)));
+      FIELD(wait_base + slot, !!(d->wait_mask & (1u << slot)));
 #undef FIELD
    uint8_t bytes[16], size;
    if (!agx3_bind_compose(encoding, mnemonic, endpoint, NULL, 0, fields, n,

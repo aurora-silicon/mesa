@@ -60,7 +60,10 @@ agx3_uniform_integer_operands_valid(enum agx_isa_encoding enc,
       if (d->op == AGX3_UI_MAD)
          return d->src[2].kind == AGX3_UI_REGISTER ||
                 d->src[2].kind == AGX3_UI_UNIFORM;
-      return d->op == AGX3_UI_ADD || (d->op == AGX3_UI_SUB && uniform_second);
+      /* AND and OR commute, so either order reaches the native R/U form. The
+       * other bitwise operations have no M5 witness with a uniform. */
+      return d->op == AGX3_UI_ADD || d->op == AGX3_UI_AND ||
+             d->op == AGX3_UI_OR || (d->op == AGX3_UI_SUB && uniform_second);
    }
 
    if (enc != AGX_ISA_ENCODING_AGX3B)
