@@ -2655,6 +2655,29 @@ cutset_instr_is_spec_const_load(const nir_instr *instr)
                       ACCESS_BUFFER_BINDING_AGX));
 }
 
+/* A buffer descriptor or a constant read from a buffer, if it may be loaded
+ * early. cutset_instr_is_spec_const_load() leaves the descriptors alone.
+ *
+ * Heap indices of textures and samplers have neither flag and stay in the loop.
+ * The sample reads them right away, and keeping them in registers instead has
+ * cost a compute shader with many texture reads a step of threads.
+ */
+static bool
+cutset_instr_is_buffer_const_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+       !nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
+      return false;
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   return (access & ACCESS_CAN_SPECULATE) &&
+          (access & (ACCESS_NON_WRITEABLE | ACCESS_BUFFER_DESCRIPTOR_AGX |
+                     ACCESS_BUFFER_BINDING_AGX)) &&
+          !(access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+}
+
 static unsigned
 cutset_instr_num_srcs(const nir_instr *instr)
 {
@@ -2710,7 +2733,9 @@ cutset_evaluate(const struct licm_estimate *est, nir_loop *loop, nir_block *pre,
             out->non_mov_ops++;
          if (alu_is_expensive_sfu(alu->op))
             out->sfu_ops++;
-      } else if (cutset_instr_is_spec_const_load(instr)) {
+      } else {
+         /* The only intrinsics among the candidates are constant loads. */
+         assert(instr->type == nir_instr_type_intrinsic);
          out->non_mov_ops++;
          out->const_loads++;
          out->has_load = true;
@@ -3048,16 +3073,22 @@ cutset_is_eligible(const struct cutset_metrics *m)
    return m->escaping_scalars <= 12 && m->net_halves <= 12;
 }
 
-/* Simulate hoisting `hoist_instrs` into `pre` and verify that the whole
- * function's register demand stays within `occ_max` (never dropping an
- * occupancy tier or exceeding `limit`), and that already-heavy loops
- * (`initial_occ_max >= 144`) keep RA headroom so backend live-range splitting
- * cannot tip them into spilling. */
-static bool
-cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
+/* Peak register demand in 16-bit halves of a function and of one of its loops,
+ * before and after a simulated hoist. */
+struct cutset_demand {
+   unsigned func_base, func_post;
+   unsigned loop_base, loop_post;
+   /* Halves RA keeps for itself, its allocation granule, and the most the
+    * function may use. */
+   unsigned reserve, align, limit;
+};
+
+/* Simulate hoisting `hoist_instrs` into `pre`. */
+static struct cutset_demand
+cutset_simulate_hoist(nir_function_impl *impl, enum agx_isa_encoding encoding,
                       unsigned budget, bool cap_rt_compute, nir_loop *loop,
                       nir_block *pre, nir_instr *const *hoist_instrs,
-                      unsigned nr_hoist, unsigned initial_occ_max)
+                      unsigned nr_hoist)
 {
    nir_metadata_require(impl, nir_metadata_block_index |
                                  nir_metadata_dominance |
@@ -3087,7 +3118,6 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
    scan_shader_ra_props(&est, impl, &impl_limit);
 
    const unsigned limit = ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
-   const unsigned occ_max = MIN2(initial_occ_max, limit);
 
    struct hash_table *move_set = _mesa_pointer_hash_table_create(mem_ctx);
    for (unsigned i = 0; i < nr_hoist; ++i)
@@ -3149,20 +3179,60 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
          loop_post = MAX2(loop_post, pk);
    }
 
-   bool fits = true;
-   if (func_post > func_base) {
-      unsigned post_demand = ALIGN_POT(func_post + est.reserve, est.align);
-      if (post_demand > occ_max)
-         fits = false;
-   }
-   if (fits && loop_post > loop_base) {
-      unsigned loop_demand = ALIGN_POT(loop_post + est.reserve, est.align);
-      if (loop_demand > occ_max)
-         fits = false;
-   }
-
+   const struct cutset_demand demand = {
+      .func_base = func_base,
+      .func_post = func_post,
+      .loop_base = loop_base,
+      .loop_post = loop_post,
+      .reserve = est.reserve,
+      .align = est.align,
+      .limit = limit,
+   };
    ralloc_free(mem_ctx);
-   return fits;
+   return demand;
+}
+
+/* Verify that with the hoist the whole function's register demand stays within
+ * `initial_occ_max` (never dropping an occupancy tier or exceeding the limit),
+ * and that already-heavy loops (`initial_occ_max >= 144`) keep RA headroom so
+ * backend live-range splitting cannot tip them into spilling. */
+static bool
+cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
+                      unsigned budget, bool cap_rt_compute, nir_loop *loop,
+                      nir_block *pre, nir_instr *const *hoist_instrs,
+                      unsigned nr_hoist, unsigned initial_occ_max)
+{
+   const struct cutset_demand d =
+      cutset_simulate_hoist(impl, encoding, budget, cap_rt_compute, loop, pre,
+                            hoist_instrs, nr_hoist);
+   const unsigned occ_max = MIN2(initial_occ_max, d.limit);
+
+   if (d.func_post > d.func_base &&
+       ALIGN_POT(d.func_post + d.reserve, d.align) > occ_max)
+      return false;
+
+   return d.loop_post <= d.loop_base ||
+          ALIGN_POT(d.loop_post + d.reserve, d.align) <= occ_max;
+}
+
+/* Verify that with the hoist the loop needs at most three quarters of the
+ * function's peak, and that the peak does not move.
+ *
+ * The margin is wide because the peak is only an estimate. Scheduling and
+ * rematerialization lower it: large shaders got by with up to a fifth fewer
+ * registers. A loop just below the estimated peak can then be the real peak,
+ * where every hoisted value costs registers. */
+static bool
+cutset_stays_below_peak(nir_function_impl *impl, enum agx_isa_encoding encoding,
+                        unsigned budget, bool cap_rt_compute, nir_loop *loop,
+                        nir_block *pre, nir_instr *const *hoist_instrs,
+                        unsigned nr_hoist)
+{
+   const struct cutset_demand d =
+      cutset_simulate_hoist(impl, encoding, budget, cap_rt_compute, loop, pre,
+                            hoist_instrs, nr_hoist);
+
+   return d.func_post <= d.func_base && 4 * d.loop_post <= 3 * d.func_base;
 }
 
 static void
@@ -3212,31 +3282,52 @@ struct cutset_proposal {
    bool has_fallback;
 };
 
-static bool
-hoist_high_roi_cutsets_loop(nir_function_impl *impl,
-                            enum agx_isa_encoding encoding, unsigned budget,
-                            bool cap_rt_compute, nir_loop *loop,
-                            unsigned initial_occ_max,
-                            unsigned *loop_added_halves)
+/* Sort proposals by ROI score descending (small list, simple selection). */
+static void
+cutset_sort_proposals(struct cutset_proposal *parr, unsigned nr_props)
 {
-   if (!loop_hoists(loop) || loop_has_terminate(loop))
-      return false;
+   for (unsigned a = 0; a < nr_props; ++a) {
+      unsigned best = a;
+      for (unsigned b = a + 1; b < nr_props; ++b) {
+         if (parr[b].score > parr[best].score)
+            best = b;
+      }
+      if (best != a) {
+         struct cutset_proposal tmp = parr[a];
+         parr[a] = parr[best];
+         parr[best] = tmp;
+      }
+   }
+}
 
-   nir_metadata_require(impl, nir_metadata_block_index |
-                                 nir_metadata_dominance);
+static unsigned
+cutset_score(const struct cutset_metrics *m)
+{
+   if (m->net_halves <= 0)
+      return m->benefit * 16u + 10000u;
+   return (m->benefit * 16u) / (unsigned)(m->net_halves + 1);
+}
 
+/* Instructions that may leave a loop, with the loop-invariant ones grouped into
+ * connected chains. */
+struct cutset_cands {
+   nir_instr **instrs;
+   /* In a block that some iterations skip. */
+   bool *is_cond;
+   /* Candidate of each SSA index, or -1. */
+   int *idx;
+   bool *is_inv;
+   /* Union-find forest of the chains. */
+   unsigned *uf;
+   unsigned nr, nr_inv;
+};
+
+static struct cutset_cands
+cutset_collect(nir_function_impl *impl, nir_loop *loop,
+               bool (*load_ok)(const nir_instr *instr), void *mem_ctx)
+{
    nir_block *pre = nir_loop_predecessor_block(loop);
    nir_block *succ = nir_loop_successor_block(loop);
-
-   void *mem_ctx = ralloc_context(NULL);
-   struct licm_estimate est = {
-      .encoding = encoding,
-      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
-      .mem_ctx = mem_ctx,
-      .ssa_alloc = impl->ssa_alloc,
-   };
-   unsigned dummy_limit = 256u;
-   scan_shader_ra_props(&est, impl, &dummy_limit);
 
    struct util_dynarray cands, cands_is_cond;
    util_dynarray_init(&cands, mem_ctx);
@@ -3251,15 +3342,14 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       const bool is_cond = !dom_exit && !direct_body;
 
       nir_foreach_instr(instr, block) {
-         bool is_spec_const = cutset_instr_is_spec_const_load(instr);
          /* In conditional blocks, only allow load_constant_agx (which Borealis
           * robustness lowering bounds-clamps to the zero page before setting
           * ACCESS_CAN_SPECULATE); keep raw load_global_constant direct-only. */
-         bool load_ok = is_spec_const &&
-                        (!is_cond ||
-                         nir_instr_as_intrinsic(instr)->intrinsic ==
-                            nir_intrinsic_load_constant_agx);
-         bool ok = cutset_alu_is_pure_trap_free(instr) || load_ok;
+         bool ok = cutset_alu_is_pure_trap_free(instr) ||
+                   (load_ok(instr) &&
+                    (!is_cond ||
+                     nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_load_constant_agx));
          if (ok) {
             util_dynarray_append(&cands, instr);
             util_dynarray_append(&cands_is_cond, is_cond);
@@ -3268,10 +3358,8 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
    }
 
    const unsigned nr_cands = util_dynarray_num_elements(&cands, nir_instr *);
-   if (nr_cands == 0) {
-      ralloc_free(mem_ctx);
-      return false;
-   }
+   if (nr_cands == 0)
+      return (struct cutset_cands){0};
 
    nir_instr **carr = cands.data;
    bool *cand_is_cond = cands_is_cond.data;
@@ -3338,10 +3426,55 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       }
    }
 
-   if (nr_inv == 0) {
+   return (struct cutset_cands){
+      .instrs = carr,
+      .is_cond = cand_is_cond,
+      .idx = cand_idx,
+      .is_inv = is_inv,
+      .uf = uf,
+      .nr = nr_cands,
+      .nr_inv = nr_inv,
+   };
+}
+
+static bool
+hoist_high_roi_cutsets_loop(nir_function_impl *impl,
+                            enum agx_isa_encoding encoding, unsigned budget,
+                            bool cap_rt_compute, nir_loop *loop,
+                            unsigned initial_occ_max,
+                            unsigned *loop_added_halves)
+{
+   if (!loop_hoists(loop) || loop_has_terminate(loop))
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance);
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct licm_estimate est = {
+      .encoding = encoding,
+      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+      .mem_ctx = mem_ctx,
+      .ssa_alloc = impl->ssa_alloc,
+   };
+   unsigned dummy_limit = 256u;
+   scan_shader_ra_props(&est, impl, &dummy_limit);
+
+   const struct cutset_cands cands =
+      cutset_collect(impl, loop, cutset_instr_is_spec_const_load, mem_ctx);
+   if (cands.nr_inv == 0) {
       ralloc_free(mem_ctx);
       return false;
    }
+
+   const unsigned nr_cands = cands.nr;
+   nir_instr **carr = cands.instrs;
+   const bool *cand_is_cond = cands.is_cond;
+   const int *cand_idx = cands.idx;
+   const bool *is_inv = cands.is_inv;
+   unsigned *uf = cands.uf;
 
    struct util_dynarray proposals;
    util_dynarray_init(&proposals, mem_ctx);
@@ -3454,12 +3587,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       if (!prop.in_set)
          continue;
 
-      unsigned denom = prop.metrics.net_halves <= 0
-                          ? 1u
-                          : (unsigned)(prop.metrics.net_halves + 1);
-      prop.score = (prop.metrics.benefit * 16u) / denom;
-      if (prop.metrics.net_halves <= 0)
-         prop.score += 10000u;
+      prop.score = cutset_score(&prop.metrics);
       util_dynarray_append(&proposals, prop);
    }
 
@@ -3470,20 +3598,8 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       return false;
    }
 
-   /* Sort proposals by ROI score descending (small list, simple selection). */
    struct cutset_proposal *parr = proposals.data;
-   for (unsigned a = 0; a < nr_props; ++a) {
-      unsigned best = a;
-      for (unsigned b = a + 1; b < nr_props; ++b) {
-         if (parr[b].score > parr[best].score)
-            best = b;
-      }
-      if (best != a) {
-         struct cutset_proposal tmp = parr[a];
-         parr[a] = parr[best];
-         parr[best] = tmp;
-      }
-   }
+   cutset_sort_proposals(parr, nr_props);
 
    bool hoisted_any = false;
    unsigned hoisted_count = 0;
@@ -3580,6 +3696,192 @@ hoist_high_roi_cutsets_cf_list(nir_function_impl *impl,
    return progress;
 }
 
+/* Each if around an instruction in the loop makes it less likely that an
+ * iteration runs it, while a hoisted instruction always runs once. */
+#define LOAD_HOIST_MAX_IF_DEPTH 2
+
+/* Halves a hoisted load may keep live through the loop. A buffer descriptor
+ * needs a 64-bit base and one or two 32-bit bounds. */
+#define LOAD_HOIST_MAX_HALVES 8
+
+static unsigned
+block_if_depth_in_loop(const nir_block *block, const nir_loop *loop)
+{
+   unsigned depth = 0;
+   for (const nir_cf_node *n = block->cf_node.parent; n && n != &loop->cf_node;
+        n = n->parent)
+      depth += n->type == nir_cf_node_if;
+   return depth;
+}
+
+static bool
+loop_has_buffer_const_load(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (cutset_instr_is_buffer_const_load(instr))
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * Hoist loop-invariant buffer descriptors and constants out of a loop that
+ * needs fewer registers than another part of the shader.
+ *
+ * Large material shaders with bindless buffers fill the uniform registers, and
+ * the buffer descriptors that no longer fit are loaded in the main program.
+ * Those of a light loop are loaded again for every light, and every read of
+ * light data waits for them. The cut-sets above do not take them: they are made
+ * for loops at the shader's peak and add at most a few registers.
+ *
+ * A loop well below the peak can keep more values live for free, since RA
+ * allocates registers for the whole shader.
+ */
+static bool
+hoist_loads_below_peak_loop(nir_function_impl *impl,
+                            enum agx_isa_encoding encoding, unsigned budget,
+                            bool cap_rt_compute, nir_loop *loop)
+{
+   if (!loop_hoists(loop) || loop_has_terminate(loop) ||
+       !loop_has_buffer_const_load(loop))
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance);
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   void *mem_ctx = ralloc_context(NULL);
+   struct licm_estimate est = {
+      .encoding = encoding,
+      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+      .mem_ctx = mem_ctx,
+      .ssa_alloc = impl->ssa_alloc,
+   };
+   unsigned dummy_limit = 256u;
+   scan_shader_ra_props(&est, impl, &dummy_limit);
+
+   const struct cutset_cands cands =
+      cutset_collect(impl, loop, cutset_instr_is_buffer_const_load, mem_ctx);
+
+   struct util_dynarray proposals;
+   util_dynarray_init(&proposals, mem_ctx);
+   bool *visited_root = rzalloc_array(mem_ctx, bool, cands.nr);
+
+   for (unsigned i = 0; i < cands.nr; ++i) {
+      if (!cands.is_inv[i] || cands.instrs[i]->type != nir_instr_type_intrinsic)
+         continue;
+      const unsigned root = pn_uf_find(cands.uf, i);
+      if (visited_root[root])
+         continue;
+      visited_root[root] = true;
+
+      bool *in_set = rzalloc_array(mem_ctx, bool, cands.nr);
+      for (unsigned j = 0; j < cands.nr; ++j) {
+         nir_instr *instr = cands.instrs[j];
+         if (!cands.is_inv[j] || pn_uf_find(cands.uf, j) != root ||
+             block_if_depth_in_loop(instr->block, loop) >
+                LOAD_HOIST_MAX_IF_DEPTH)
+            continue;
+
+         /* Definitions come first, so their place in the set is known. */
+         in_set[j] = true;
+         const unsigned nsrcs = cutset_instr_num_srcs(instr);
+         for (unsigned s = 0; s < nsrcs; ++s) {
+            const int def = cands.idx[cutset_instr_src(instr, s)->ssa->index];
+            in_set[j] &= def < 0 || in_set[def];
+         }
+      }
+
+      cutset_prune_redundant_leaves(&est, cands.instrs, cands.idx, in_set,
+                                    cands.nr);
+
+      struct cutset_proposal prop = {.in_set = in_set};
+      cutset_evaluate(&est, loop, pre, cands.instrs, cands.idx, cands.is_cond,
+                      in_set, cands.nr, &prop.metrics, mem_ctx);
+      if (!prop.metrics.has_escaping || !prop.metrics.const_loads ||
+          prop.metrics.net_halves >
+             (int)(LOAD_HOIST_MAX_HALVES * prop.metrics.const_loads))
+         continue;
+
+      /* Loads that every iteration runs come first: hoisting them never adds
+       * work. */
+      prop.score = cutset_score(&prop.metrics);
+      if (!prop.metrics.has_cond)
+         prop.score += 100000u;
+      util_dynarray_append(&proposals, prop);
+   }
+
+   const unsigned nr_props =
+      util_dynarray_num_elements(&proposals, struct cutset_proposal);
+   struct cutset_proposal *parr = proposals.data;
+   cutset_sort_proposals(parr, nr_props);
+
+   /* Find how many of the best sets fit. Usually all do. */
+   struct util_dynarray to_hoist;
+   util_dynarray_init(&to_hoist, mem_ctx);
+   unsigned fits = 0, max_fits = nr_props, n = nr_props;
+   while (true) {
+      util_dynarray_clear(&to_hoist);
+      for (unsigned j = 0; j < cands.nr; ++j) {
+         for (unsigned p = 0; p < n; ++p) {
+            if (parr[p].in_set[j]) {
+               util_dynarray_append(&to_hoist, cands.instrs[j]);
+               break;
+            }
+         }
+      }
+      /* The search ends with the instructions of the sets that fit. */
+      if (fits == max_fits)
+         break;
+
+      if (cutset_stays_below_peak(
+             impl, encoding, budget, cap_rt_compute, loop, pre,
+             util_dynarray_begin(&to_hoist),
+             util_dynarray_num_elements(&to_hoist, nir_instr *)))
+         fits = n;
+      else
+         max_fits = n - 1;
+      n = DIV_ROUND_UP(fits + max_fits, 2);
+   }
+
+   if (fits) {
+      cutset_commit_hoist(loop, pre, util_dynarray_begin(&to_hoist),
+                          util_dynarray_num_elements(&to_hoist, nir_instr *));
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   ralloc_free(mem_ctx);
+   return fits != 0;
+}
+
+static bool
+hoist_loads_below_peak_cf_list(nir_function_impl *impl,
+                               enum agx_isa_encoding encoding, unsigned budget,
+                               bool cap_rt_compute, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= hoist_loads_below_peak_cf_list(
+            impl, encoding, budget, cap_rt_compute, &nif->then_list);
+         progress |= hoist_loads_below_peak_cf_list(
+            impl, encoding, budget, cap_rt_compute, &nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_loads_below_peak_cf_list(
+            impl, encoding, budget, cap_rt_compute, &loop->body);
+         progress |= hoist_loads_below_peak_cf_list(
+            impl, encoding, budget, cap_rt_compute, &loop->continue_list);
+         progress |= hoist_loads_below_peak_loop(impl, encoding, budget,
+                                                 cap_rt_compute, loop);
+      }
+   }
+   return progress;
+}
+
 static bool
 agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
                                   enum agx_isa_encoding encoding,
@@ -3658,6 +3960,8 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
 
       bool progress = hoist_high_roi_cutsets_cf_list(
          impl, encoding, budget, cap_rt_compute, &impl->body, occ_max);
+      progress |= hoist_loads_below_peak_cf_list(impl, encoding, budget,
+                                                 cap_rt_compute, &impl->body);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
    return any;
@@ -3673,7 +3977,8 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
  * and full 1024-thread occupancy is preserved. All higher-pressure shaders
  * use exit-dominating blocks only (NULL filter), followed by pressure-neutral
  * per-chain hoisting (net_live_halves <= 0) and high-ROI cut-set / conditional-
- * block hoisting strictly bounded by the shader's occupancy ceiling.
+ * block hoisting strictly bounded by the shader's occupancy ceiling. Loops that
+ * stay well below the shader's peak also hoist their buffer descriptors.
  */
 bool
 agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding,

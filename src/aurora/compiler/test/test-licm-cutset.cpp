@@ -844,3 +844,373 @@ TEST(LicmCutset, Agx3BCubeDoesNotChargeAgx3CLowCemScratchReserve)
    EXPECT_TRUE(run_cube_case(AGX_ISA_ENCODING_AGX3B));
    EXPECT_FALSE(run_cube_case(AGX_ISA_ENCODING_AGX3C));
 }
+
+/* A light loop reads its records through buffer descriptors from a bindless
+ * heap. The descriptors do not change in the loop. */
+struct descriptor_loop {
+   enum agx_isa_encoding encoding = AGX_ISA_ENCODING_AGX3C;
+   /* 32-bit values that are live together before the loop only, and values that
+    * are live through the loop. */
+   unsigned peak_pads = 56, loop_pads = 28;
+   /* Descriptors loaded by every full iteration, and descriptors loaded under
+    * `if_depth` nested ifs. */
+   unsigned direct = 0, nested = 1, if_depth = 1;
+   unsigned access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX |
+                     ACCESS_BUFFER_BINDING_AGX;
+   /* The descriptor index depends on the loop counter. */
+   bool varying = false;
+   /* The loop can end the fragment. */
+   bool terminate = false;
+   /* Load the descriptor with a raw 64-bit address. */
+   bool raw_address = false;
+};
+
+struct descriptor_loop_result {
+   unsigned direct_in_loop, nested_in_loop;
+   unsigned descriptors, records_in_loop;
+};
+
+/* The load's base index tells the two kinds of descriptors apart. */
+#define DIRECT_BASE 2
+#define NESTED_BASE 18
+
+static nir_def *
+read_light_record(nir_builder *b, const struct descriptor_loop *p,
+                  nir_def *heap, nir_def *heap_index, nir_def *light,
+                  unsigned slot, int base)
+{
+   nir_def *index = nir_iadd_imm(b, heap_index, 12 + slot);
+   if (p->varying)
+      index = nir_iadd(b, index, light);
+   index = nir_umin(b, index, nir_imm_int(b, 999999));
+
+   const enum gl_access_qualifier access = (enum gl_access_qualifier)p->access;
+   nir_def *desc;
+   if (p->raw_address) {
+      nir_def *addr =
+         nir_iadd(b, heap, nir_u2u64(b, nir_ishl_imm(b, index, 5)));
+      desc = nir_load_global_constant(b, 4, 32, addr, .access = access,
+                                      .align_mul = 16);
+   } else {
+      desc = nir_load_constant_agx(b, 4, 32, heap, nir_ishl_imm(b, index, 1),
+                                   .access = access, .base = base,
+                                   .format = PIPE_FORMAT_R32_UINT);
+   }
+
+   nir_def *address = nir_pack_64_2x32_split(b, nir_channel(b, desc, 0),
+                                             nir_channel(b, desc, 1));
+   nir_def *offset = nir_iadd_imm(b, nir_imul_imm(b, light, 144), 16);
+   nir_def *record = nir_load_agx(
+      b, 1, 32, address, offset,
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_ROBUST_PER_ELEMENT),
+      .base = 8, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *limit =
+      nir_usub_sat(b, nir_channel(b, desc, 2), nir_imm_int(b, 3));
+   return nir_bcsel(b, nir_ult(b, offset, limit), record, nir_imm_int(b, 0));
+}
+
+/* Every definition comes before its uses. */
+static void
+expect_defs_before_uses(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance);
+   nir_index_instrs(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         nir_foreach_src(
+            instr,
+            [](nir_src *src, void *data) {
+               nir_instr *use = (nir_instr *)data;
+               nir_instr *def = nir_def_instr(src->ssa);
+               EXPECT_TRUE(def->block == use->block
+                              ? def->index < use->index
+                              : nir_block_dominates(def->block, use->block));
+               return true;
+            },
+            instr);
+      }
+   }
+}
+
+static struct descriptor_loop_result
+run_descriptor_loop(const struct descriptor_loop &p)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "descriptor_loop");
+   nir_def *coord = nir_u2u32(&b, nir_load_pixel_coord(&b));
+   nir_def *x = nir_u2f32(&b, nir_channel(&b, coord, 0));
+   nir_def *heap_index = nir_channel(&b, coord, 1);
+   nir_def *heap = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *pads[128];
+   assert(p.loop_pads + p.peak_pads <= ARRAY_SIZE(pads));
+   build_pressure_pads(&b, x, p.loop_pads + p.peak_pads, pads);
+   nir_def *sum =
+      consume_pressure_pads(&b, x, pads + p.loop_pads, p.peak_pads);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *light_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&light_phi->instr, &light_phi->def, 1, 32);
+   nir_phi_instr_add_src(light_phi, pre, zero);
+   nir_def *light = &light_phi->def;
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_def *acc = &acc_phi->def;
+
+   /* Top-tested break so the body does not dominate the exit. */
+   nir_push_if(&b, nir_uge_imm(&b, light, 8));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   if (p.terminate)
+      nir_terminate_if(&b, nir_ieq_imm(&b, nir_iadd(&b, light, heap_index), 77));
+
+   nir_def *next = acc;
+   for (unsigned d = 0; d < p.direct; ++d) {
+      next = nir_fadd(&b, next,
+                      read_light_record(&b, &p, heap, heap_index, light, d,
+                                        DIRECT_BASE));
+   }
+
+   if (p.nested) {
+      nir_def *skipped = next;
+      for (unsigned k = 0; k < p.if_depth; ++k) {
+         nir_def *bits = nir_iadd(&b, light, heap_index);
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, bits, 1u << k), 0));
+      }
+      for (unsigned d = 0; d < p.nested; ++d) {
+         next = nir_fadd(&b, next,
+                         read_light_record(&b, &p, heap, heap_index, light,
+                                           p.direct + d, NESTED_BASE));
+      }
+      for (unsigned k = 0; k < p.if_depth; ++k) {
+         nir_pop_if(&b, NULL);
+         next = nir_if_phi(&b, next, skipped);
+      }
+   }
+
+   next = consume_pressure_pads(&b, next, pads, p.loop_pads);
+   nir_def *next_light = nir_iadd_imm(&b, light, 1);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(light_phi, latch, next_light);
+   nir_phi_instr_add_src(acc_phi, latch, next);
+   nir_instr_insert(nir_before_block(header), &light_phi->instr);
+   nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_fadd(&b, acc, sum), ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "descriptor_loop pre");
+
+   agx_nir_opt_licm_for_encoding(b.shader, p.encoding,
+                                 p.encoding == AGX_ISA_ENCODING_AGX3B ? 176
+                                                                      : 240,
+                                 false);
+   nir_validate_shader(b.shader, "descriptor_loop post");
+   expect_defs_before_uses(b.shader);
+
+   struct descriptor_loop_result r = {};
+   nir_loop *post_loop = find_first_loop(b.shader);
+   EXPECT_NE(post_loop, nullptr);
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent)
+            in_loop |= n == &post_loop->cf_node;
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_agx) {
+               r.records_in_loop += in_loop;
+            } else if (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+                       intr->intrinsic == nir_intrinsic_load_global_constant) {
+               r.descriptors++;
+               /* Later passes find descriptors by these flags. */
+               EXPECT_EQ((unsigned)nir_intrinsic_access(intr), p.access);
+               if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+                   nir_intrinsic_base(intr) == DIRECT_BASE)
+                  r.direct_in_loop += in_loop;
+               else
+                  r.nested_in_loop += in_loop;
+            }
+         }
+      }
+   }
+   ralloc_free(b.shader);
+
+   /* The pass moves descriptor loads, it does not copy or drop them. The light
+    * records change with every iteration and stay. */
+   EXPECT_EQ(r.descriptors, p.direct + p.nested);
+   EXPECT_EQ(r.records_in_loop, p.direct + p.nested);
+   return r;
+}
+
+/* The shader's register peak is outside the loop, so the loop has room for the
+ * descriptor's address and bound. AGX3B and AGX3C take the same path. */
+TEST(LicmBelowPeak, HoistsDescriptorLoads)
+{
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      struct descriptor_loop p;
+      p.encoding = encoding;
+      p.peak_pads = 44;
+      p.direct = 1;
+      p.nested = 2;
+      struct descriptor_loop_result r = run_descriptor_loop(p);
+      EXPECT_EQ(r.direct_in_loop, 0u);
+      EXPECT_EQ(r.nested_in_loop, 0u);
+   }
+}
+
+/* Constants read from a buffer move like descriptors. */
+TEST(LicmBelowPeak, HoistsReadOnlyLoads)
+{
+   struct descriptor_loop p;
+   p.access = ACCESS_CAN_SPECULATE | ACCESS_NON_WRITEABLE;
+   EXPECT_EQ(run_descriptor_loop(p).nested_in_loop, 0u);
+}
+
+/* Heap indices of textures and samplers have no buffer flags. */
+TEST(LicmBelowPeak, KeepsLoadsThatAreNotFromBuffers)
+{
+   struct descriptor_loop p;
+   p.access = ACCESS_CAN_SPECULATE;
+   p.direct = 1;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_EQ(r.direct_in_loop, 1u);
+   EXPECT_EQ(r.nested_in_loop, 1u);
+}
+
+/* At the shader's peak every added value costs registers. */
+TEST(LicmBelowPeak, KeepsDescriptorLoadsInPeakLoop)
+{
+   struct descriptor_loop p;
+   p.peak_pads = 0;
+   p.loop_pads = 60;
+   p.direct = 1;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_EQ(r.direct_in_loop, 1u);
+   EXPECT_EQ(r.nested_in_loop, 1u);
+}
+
+/* The peak is an estimate, so a loop just below it may be the real peak. */
+TEST(LicmBelowPeak, KeepsDescriptorLoadsNearThePeak)
+{
+   struct descriptor_loop p;
+   p.peak_pads = 22;
+   p.loop_pads = 40;
+   p.direct = 1;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_EQ(r.direct_in_loop, 1u);
+   EXPECT_EQ(r.nested_in_loop, 1u);
+}
+
+/* The loop takes only as many descriptors as fit well below the peak. */
+TEST(LicmBelowPeak, StopsBelowThePeak)
+{
+   struct descriptor_loop p;
+   p.peak_pads = 48;
+   p.loop_pads = 28;
+   p.nested = 16;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_GT(r.nested_in_loop, 0u);
+   EXPECT_LT(r.nested_in_loop, 16u);
+}
+
+/* If not all loads fit, the ones that every iteration runs win, and more room
+ * never hoists fewer loads. */
+TEST(LicmBelowPeak, PrefersLoadsThatAlwaysRun)
+{
+   const unsigned nested = 4;
+   bool only_direct = false;
+   unsigned last_in_loop = 1 + nested;
+   for (unsigned peak_pads = 0; peak_pads <= 60; ++peak_pads) {
+      struct descriptor_loop p;
+      p.peak_pads = peak_pads;
+      p.loop_pads = 24;
+      p.direct = 1;
+      p.nested = nested;
+      struct descriptor_loop_result r = run_descriptor_loop(p);
+      if (r.nested_in_loop < nested) {
+         EXPECT_EQ(r.direct_in_loop, 0u) << peak_pads << " peak pads";
+      }
+      only_direct |= !r.direct_in_loop && r.nested_in_loop == nested;
+
+      const unsigned in_loop = r.direct_in_loop + r.nested_in_loop;
+      EXPECT_LE(in_loop, last_in_loop) << peak_pads << " peak pads";
+      last_in_loop = in_loop;
+   }
+   EXPECT_TRUE(only_direct);
+   EXPECT_EQ(last_in_loop, 0u);
+}
+
+/* Few iterations reach a load under many ifs. */
+TEST(LicmBelowPeak, KeepsLoadsUnderManyIfs)
+{
+   struct descriptor_loop p;
+   p.if_depth = 2;
+   EXPECT_EQ(run_descriptor_loop(p).nested_in_loop, 0u);
+   p.if_depth = 3;
+   EXPECT_EQ(run_descriptor_loop(p).nested_in_loop, 1u);
+}
+
+/* The index of the descriptor changes with every light. */
+TEST(LicmBelowPeak, KeepsVaryingDescriptorLoads)
+{
+   struct descriptor_loop p;
+   p.varying = true;
+   p.direct = 1;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_EQ(r.direct_in_loop, 1u);
+   EXPECT_EQ(r.nested_in_loop, 1u);
+}
+
+/* The loop may never reach the load, so the load has to be safe to run early,
+ * and it must not see other memory than in its place. */
+TEST(LicmBelowPeak, KeepsLoadsThatCannotRunEarly)
+{
+   const unsigned descriptor =
+      ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX;
+   const unsigned accesses[] = {
+      descriptor,
+      descriptor | ACCESS_CAN_SPECULATE | ACCESS_COHERENT,
+      descriptor | ACCESS_CAN_SPECULATE | ACCESS_VOLATILE,
+   };
+   for (unsigned access : accesses) {
+      struct descriptor_loop p;
+      p.access = access;
+      EXPECT_EQ(run_descriptor_loop(p).nested_in_loop, 1u) << access;
+   }
+
+   /* Borealis clamps only load_constant_agx to memory that is always mapped. */
+   struct descriptor_loop raw;
+   raw.raw_address = true;
+   EXPECT_EQ(run_descriptor_loop(raw).nested_in_loop, 1u);
+}
+
+/* The loop can end the fragment before it reaches the load. */
+TEST(LicmBelowPeak, KeepsLoadsInLoopsThatTerminate)
+{
+   struct descriptor_loop p;
+   p.terminate = true;
+   p.direct = 1;
+   struct descriptor_loop_result r = run_descriptor_loop(p);
+   EXPECT_EQ(r.direct_in_loop, 1u);
+   EXPECT_EQ(r.nested_in_loop, 1u);
+}
