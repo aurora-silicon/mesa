@@ -6425,6 +6425,7 @@ struct hk_cmd_buffer {
 
       uint8_t deferred_clear_count;
       uint8_t evicted_carry_clear_count;
+      uint8_t pending_lazy_fill_count;
       bool deferred_clear_flushing;
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
        * commands can interleave writes before the emitted fast clear. */
@@ -6635,6 +6636,11 @@ struct hk_cmd_buffer {
        * descriptor read/UAB/mem-write, mid-pass split, or pass-merge commit),
        * drained through in-place VDM coalescing once the pass exits sync.in_pass. */
       struct hk_deferred_clear evicted_carry_clears[HK_MAX_DEFERRED_CLEARS];
+      /* Stack-local lazy_fills[] extracted by hk_take_deferred_clears_full()
+       * while hk_flush_deferred_clears_for_render_ex() runs before
+       * hk_flush_lazy_deferred_clears(), so VDM coalescing or dropping keeps
+       * their gfx_dep pointers current. */
+      struct hk_deferred_clear *pending_lazy_fills;
 
       /* AGX3: the last ended single-stream multisample render pass stored one
        * active colour attachment without resolving it. An immediately following

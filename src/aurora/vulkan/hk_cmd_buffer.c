@@ -2072,6 +2072,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                     offsetof(struct hk_cmd_buffer, state.cs),
                  "deferred_clear, pending_msaa_resolve, pending_dual_store, cs, and gfx must sit at the tail of state");
    memset(&cmd->state, 0, state_tail);
+   cmd->state.pending_lazy_fills = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
@@ -18763,8 +18764,18 @@ hk_unkeep_deferred_clear_vdms_entries(struct hk_cmd_buffer *cmd,
          vdm[vdm_count++] = e->vdm_cs;
       e->vdm_cs = NULL;
    }
-   for (unsigned i = vdm_count; i-- > 0;)
+   for (unsigned i = vdm_count; i-- > 0;) {
+      if (!vdm[i] || hk_deferred_clear_vdm_in_use(cmd, vdm[i]))
+         continue;
+      /* entries[] was already copied out of cmd->state.deferred_clear[], so
+       * hk_sync_forget_stream() inside hk_drop_deferred_clear_vdm() cannot see
+       * it; forget vdm[i] from entries[].gfx_dep before unlinking & recycling
+       * vdm[i] so later entries cannot inherit a recycled CDM pointer in
+       * dep[HK_SYNC_VDM].cut. */
+      for (unsigned j = 0; j < count; ++j)
+         hk_sync_dep_forget_stream(cmd, entries[j].gfx_dep, vdm[i]);
       hk_drop_deferred_clear_vdm(cmd, vdm[i]);
+   }
 }
 
 static void
@@ -20711,8 +20722,16 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
       }
    }
    cmd->state.deferred_clear_count = kept;
-   for (unsigned i = 0; i < dropped_vdm_count; ++i)
+   for (unsigned i = 0; i < dropped_vdm_count; ++i) {
+      if (!dropped_vdm[i] || hk_deferred_clear_vdm_in_use(cmd, dropped_vdm[i]))
+         continue;
+      if (allow_lazy_fill) {
+         for (unsigned j = 0; j < *lazy_fill_count_out; ++j)
+            hk_sync_dep_forget_stream(cmd, lazy_fills_out[j].gfx_dep,
+                                      dropped_vdm[i]);
+      }
       hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
+   }
    /* The pass does the clear now, so what waits for it comes after the pass. */
    if (kept != count && cmd->marker_pending.after_clear)
       cmd->marker_pending.before_render = false;

@@ -13508,8 +13508,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          ? __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST)
          : 0;
    bool carried_non_att = false;
+   cmd->state.pending_lazy_fills = lazy_fill_count ? lazy_fills : NULL;
+   cmd->state.pending_lazy_fill_count = lazy_fill_count;
    const bool flushed_fill =
       hk_flush_deferred_clears_for_render_ex(cmd, taken, &carried_non_att);
+   cmd->state.pending_lazy_fills = NULL;
+   cmd->state.pending_lazy_fill_count = 0;
    if (lazy_fill_count) {
       if (unlikely(cmd->marker_pending.count) &&
           cmd->marker_pending.before_render)
