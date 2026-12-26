@@ -9105,14 +9105,15 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* A shared compressed texture viewed through an incompatible format
-       * class cannot swap its backing BO; decompress the accessed range in
-       * place so an uncompressed descriptor reads exact twiddled pixels while
-       * keeping metadata uncompressed for peers. */
+      /* A shared image cannot swap its BO. Decompress the accessed range
+       * in place for incompatible formats and for Gen9 cube views of
+       * compressed arrays, which have no compressed cube descriptor.
+       */
       const bool tex_no_compress =
          tex->base.target != PIPE_BUFFER &&
          agx_resource_decompresses_in_place(rsrc) &&
-         !ail_is_view_compatible(&rsrc->layout, tex->format);
+         (!ail_is_view_compatible(&rsrc->layout, tex->format) ||
+          (agx_chip_native_agx3(dev->chip) && target_is_cube(tex->base.target)));
       if (tex_no_compress) {
          agx_decompress_shared_view(
             batch, rsrc, tex->base.u.tex.first_level,
