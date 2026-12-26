@@ -307,6 +307,14 @@ main()
    bool instances = live && kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = live && kind == HK_AGX3_NODE_AABBS;
 #endif
+   /* Whether the node is one of a structure of instances (agx3_as_margin.h).
+    * The variant for instances encodes all of a build's. An update's leaf jobs
+    * have no inner nodes: agx3_refit.comp encodes those. */
+#ifdef HK_AGX3_LEAF_ONLY
+   const bool top_level = HK_AGX3_LEAF_ONLY == HK_AGX3_NODE_INSTANCES;
+#else
+   bool top_level = instances;
+#endif
    /* This lane's child: its bounds, record vertices and words. Lanes past
     * the last child keep empty bounds, which the reductions ignore. */
    bool mine = live && lane < count;
@@ -350,6 +358,8 @@ main()
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
+         if (top_level)
+            agx3_as_widen_box(my_lo, my_hi);
       } else {
 #ifndef HK_AGX3_LEAF_PAIRS
          vec3 tri[3];
@@ -529,8 +539,13 @@ main()
 #else
          uint cs = DEREF(job).child_slot;
 #endif
-         my_root = root_word(lane, count, kind, type0, cs,
-                             args.slot_bias, base, exponent, my_lo, my_hi, ok);
+         vec3 child_lo = my_lo, child_hi = my_hi;
+         if (top_level) {
+            agx3_as_widen_grid(base, node_hi, exponent);
+            agx3_as_widen_child(base, exponent, child_lo, child_hi);
+         }
+         my_root = root_word(lane, count, kind, type0, cs, args.slot_bias,
+                             base, exponent, child_lo, child_hi, ok);
       }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;

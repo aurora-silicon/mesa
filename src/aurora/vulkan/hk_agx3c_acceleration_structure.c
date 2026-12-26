@@ -935,7 +935,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .job_count = args->node_bound,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
-         .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
+         .flags = (agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u) |
+                  (args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                      ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0u),
       };
       vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1482,7 +1484,7 @@ static_assert(offsetof(struct vk_ir_header, driver_internal) ==
 static_assert(sizeof(struct hk_m5_envelope_args) == 48, "M5 envelope push ABI");
 static_assert(sizeof(struct libagx_m5_as_metadata) == LIBAGX_M5_AS_METADATA_BYTES,
               "M5 trailer ABI");
-static_assert(sizeof(struct hk_m5_leaf_task) == 16, "M5 node task ABI");
+static_assert(sizeof(struct hk_m5_leaf_task) == 24, "M5 node task ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "M5 envelope job ABI");
 static_assert(sizeof(struct hk_m5_retained_job) == sizeof(struct hk_agx3_leaf_job),
               "M5 retained job ABI");
@@ -2060,6 +2062,9 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                               sizeof(struct vk_ir_header);
       tasks[u] = (struct hk_m5_leaf_task){
          .jobs = encode + as_layout.jobs, .status = encode + as_layout.node_status,
+         .flags = vk_get_as_geometry_type(state->build_info) ==
+                        VK_GEOMETRY_TYPE_INSTANCES_KHR
+                     ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0u,
       };
       if (state->build_info->srcAccelerationStructure !=
           state->build_info->dstAccelerationStructure)

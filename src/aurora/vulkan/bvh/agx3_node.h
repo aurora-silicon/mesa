@@ -7,6 +7,8 @@
 #ifndef HK_AGX3_NODE_H
 #define HK_AGX3_NODE_H
 
+#include "../../libagx/agx3_as_margin.h"
+
 TYPE(uvec3, 4);
 
 #define RO_TYPE(type, align)                                                  \

@@ -2,10 +2,15 @@
 #include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_gen1_ray_query.h"
+#include "agx_nir_ray_query.h"
 #include "agx_nir_rq_loops.h"
+#include "aurora/libagx/agx3_as_margin.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/spirv.h"
+#include "util/u_math.h"
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -3552,9 +3557,83 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
    printf("Gen1_SCS_SINGLE_EXIT_REUSE_AND_VIS_CONFIRM_PASS\n");
 }
 
+/* The margin in the control word: 5 * 2^-24 of the largest distances to a bound
+ * along the major axis and along the others, rounded up to 14 bits. Bounds
+ * count up to AGX3_AS_NEAR from the world's origin. */
+static void
+ray_core_margin(void)
+{
+   static const struct {
+      float origin[3], direction[3], lo[3], hi[3];
+      float major, other; /* distances */
+   } rays[] = {
+      /* Close to the origin, the farthest bound counts. */
+      {{0, 0, 0}, {0, 0, 1}, {-1, -2, -3}, {1, 2, 4}, 4, 2},
+      {{10, 20, 30}, {1, 0, 0}, {0, 0, 0}, {1000, 500, 250}, 990, 480},
+      {{10, 20, 30}, {0, -1, 0}, {-32768, -32768, -32768}, {32768, 32768, 32768}, 32788, 32798},
+      {{1e6f, 0, 0}, {1, 0, 0}, {-32768, -1, -1}, {32768, 1, 1}, 1e6f + 32768, 1},
+      {{1e6f, 1e6f, 0}, {0, 0, 1}, {1e6f - 1000, 1e6f, 0}, {1e6f, 1e6f + 500, 1}, 1, 1000},
+      /* One bound far out counts as AGX3_AS_NEAR, on its own axis only. */
+      {{0, 0, 0}, {1, 0, 0}, {-1e8f, -1, -1}, {1e8f, 2, 1}, AGX3_AS_NEAR, 2},
+      {{0, -500, 0}, {0, 0, 1}, {-1e8f, -1, -8}, {1e8f, 2, 1}, 8, AGX3_AS_NEAR},
+      {{100, -500, 0}, {0, 1, 0}, {-1e8f, -1e8f, -1e8f}, {1e8f, 1e8f, 1e8f},
+       500 + AGX3_AS_NEAR, 100 + AGX3_AS_NEAR},
+      {{5, 0, 0}, {1, 0, 0}, {-FLT_MAX, -1, -1}, {FLT_MAX, 1, 1}, 5 + AGX3_AS_NEAR, 1},
+      {{5, 0, 0}, {1, 0, 0}, {-INFINITY, -1, -1}, {INFINITY, 1, 1}, 5 + AGX3_AS_NEAR, 1},
+      /* A far origin counts in full. */
+      {{-1e7f, 0, 0}, {0, 0, 1}, {-1e8f, -1, -1}, {1e8f, 1, 1}, 1, 1e7f + AGX3_AS_NEAR},
+   };
+   for (unsigned r = 0; r < ARRAY_SIZE(rays); ++r) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 ray margin");
+      const float *v[] = {rays[r].origin, rays[r].direction, rays[r].lo, rays[r].hi};
+      nir_def *in[4], *words[2];
+      for (unsigned i = 0; i < 4; ++i)
+         in[i] = nir_imm_vec3(&b, v[i][0], v[i][1], v[i][2]);
+      agx_nir_gen1_ray_core_words(&b, in[0], in[1], nir_imm_float(&b, 100), in[2],
+                                  in[3], nir_imm_int(&b, 0), nir_imm_false(&b), words);
+      nir_store_global(&b, nir_channel(&b, words[1], 3), nir_imm_int64(&b, 4096),
+                       .align_mul = 4);
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+      uint32_t control = 0;
+      bool found = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            control = nir_src_as_uint(intr->src[0]);
+            found = true;
+         }
+      }
+      CHECK(found);
+      /* The packet takes the next ulp of some distances. */
+      const uint32_t got = (control >> 2) & 0x3fff;
+      const float margin = (rays[r].major + rays[r].other) * 0x1.4p-22f;
+      const uint32_t low = (fui(margin * 0x1.ffffep-1f) + 131071) >> 17;
+      const uint32_t high = (fui(margin * 0x1.00001p0f) + 131071) >> 17;
+      if (got < low || got > high)
+         fprintf(stderr, "ray %u: margin 0x%x, expected 0x%x to 0x%x\n", r, got, low, high);
+      CHECK(got >= low && got <= high);
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_RAY_CORE_MARGIN_PASS rays=%u\n", (unsigned)ARRAY_SIZE(rays));
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
+ ray_core_margin();
  standard_ray_query(1, 0, false, false);
  standard_ray_query(2, 0, false, false);
  standard_ray_query(8, 0, false, false);
