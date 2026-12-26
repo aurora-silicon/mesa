@@ -2266,3 +2266,371 @@ TEST_F(PreamblePriority, SaturatedAncestorPromotionProtectsBufferDescAndAddressC
       ralloc_free(b.shader);
    }
 }
+
+static unsigned
+main_load_agx_count(nir_shader *s, unsigned comps)
+{
+   unsigned n = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         n += intr->intrinsic == nir_intrinsic_load_agx &&
+              intr->def.num_components == comps;
+      }
+   }
+   return n;
+}
+
+/* Read-only reorderable load_agx (e.g. Vulkan readonly SSBO/UBO lowered
+ * loads) receives the same span/use bonus as load_constant_agx on AGX3B and
+ * AGX3C, while mutable/coherent load_agx stays out of the preamble. */
+TEST_F(PreamblePriority, ReadonlyReorderableLoadAgxMatchesUboPriority)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ro_load_agx");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, fc, 0);
+      nir_def *ix = nir_f2u32(&b, x);
+
+      nir_def *vecs[8];
+      for (unsigned i = 0; i < 8; ++i) {
+         vecs[i] = nir_load_agx(
+            &b, 4, 32, base, nir_imm_int(&b, i * 4),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      }
+      /* Mutable load_agx must remain in main. */
+      nir_def *mut = nir_load_agx(
+         &b, 2, 32, base, nir_imm_int(&b, 256),
+         .access = (enum gl_access_qualifier)(ACCESS_COHERENT),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      consume(&b, mut);
+
+      for (unsigned blk = 0; blk < 5; ++blk) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, ix, 1u << blk), 0));
+         nir_def *acc = x;
+         for (unsigned i = 0; i < 8; ++i)
+            acc = nir_fadd(&b, acc, nir_channel(&b, vecs[i], blk & 3));
+         consume(&b, acc);
+         nir_pop_if(&b, NULL);
+      }
+
+      /* Overflow the 500-half fragment budget with single-use cheap ALU. */
+      nir_def *acc = x;
+      for (unsigned i = 0; i < 260; ++i)
+         acc = nir_fadd(&b, acc,
+                        nir_fmul_imm(&b, u0, 1.0f + (float)i * 0.25f));
+      consume(&b, acc);
+
+      unsigned sizes[] = {16, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after ro load_agx");
+      EXPECT_EQ(main_load_agx_count(b.shader, 4), 0u);
+      EXPECT_EQ(main_load_agx_count(b.shader, 2), 1u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* A dominant fragment early-out guard (`if (early_exit) { tiny_stub } else {
+ * > 80% of main's blocks }`) must not incur the /8 cold-branch penalty on
+ * AGX3B or AGX3C. */
+TEST_F(PreamblePriority, FragmentDominantEarlyOutGuardNotPenalized)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag_early_out");
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *ix = nir_f2u32(&b, x);
+
+      /* 140 entry-block vec2 loads (560 halves > 500 limit). */
+      for (unsigned i = 0; i < 140; ++i)
+         consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
+
+      /* Dominant early-out guard: 1-block early-out stub + >= 8-block body
+       * wrapping > 80% of main's blocks. */
+      nir_push_if(&b, nir_ieq_imm(&b, ix, 0));
+      consume(&b, nir_imm_int(&b, 0));
+      nir_push_else(&b, NULL);
+      nir_def *hot_vecs[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         hot_vecs[i] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 16 * (i + 1)),
+                                    .access = ACCESS_CAN_SPECULATE,
+                                    .align_mul = 4, .range = 1 << 16);
+      }
+      for (unsigned k = 0; k < 8; ++k) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, ix, 1u << k), 0));
+         for (unsigned i = 0; i < 4; ++i)
+            consume(&b, nir_channel(&b, hot_vecs[i], k & 3));
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after frag early-out guard");
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Under a saturated preamble, sequential top-level 1-bit uniform compares
+ * guarding separate top-level ifs are hoisted (when pure & speculatable with
+ * no external uses) and packed into a shared 32-bit uniform word, reclaiming
+ * uniform slots for payload loads. Unsaturated shaders and non-speculatable
+ * post-if loads are left untouched. */
+TEST_F(PreamblePriority, SaturatedPreamblePacksCrossBlockTopLevelBools)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+
+      /* 1. Saturated: 12 sequential top-level compares + 244 UBO loads (488
+       * halves). Without packing, 12 separate bool exports need 24 halves
+       * (512 > 500 -> spill); packed into 1 word they need 2 halves (490 <= 500). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "sat_pack_bools");
+         nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+         for (unsigned i = 0; i < 12; ++i) {
+            nir_def *u = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 4 * i),
+                                      .access = ACCESS_CAN_SPECULATE,
+                                      .align_mul = 4, .range = 1 << 16);
+            nir_push_if(&b, nir_ine_imm(&b, u, 0));
+            consume(&b, nir_fadd_imm(&b, x, (float)i));
+            nir_pop_if(&b, NULL);
+         }
+         for (unsigned i = 0; i < 244; ++i)
+            consume(&b, ubo_load(&b, 1, 256 + 4 * i));
+
+         unsigned sizes[] = {0, 1000, 1000};
+         ASSERT_TRUE(
+            agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+         nir_validate_shader(b.shader, "after sat cross-block bool pack");
+         EXPECT_EQ(main_loads(b.shader, 1), 0u);
+         EXPECT_GE(main_alu_op_count(b.shader, nir_op_iand), 4u);
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Unsaturated: same 12 sequential top-level ifs without saturating
+       * payload must NOT emit bit-packing unpack ALU in main. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "unsat_pack_bools");
+         nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+         for (unsigned i = 0; i < 12; ++i) {
+            nir_def *u = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 4 * i),
+                                      .access = ACCESS_CAN_SPECULATE,
+                                      .align_mul = 4, .range = 1 << 16);
+            nir_push_if(&b, nir_ine_imm(&b, u, 0));
+            consume(&b, nir_fadd_imm(&b, x, (float)i));
+            nir_pop_if(&b, NULL);
+         }
+
+         unsigned sizes[] = {0, 1000, 1000};
+         ASSERT_TRUE(
+            agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+         nir_validate_shader(b.shader, "after unsat cross-block bools");
+         EXPECT_EQ(main_alu_op_count(b.shader, nir_op_iand), 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Negative safety: non-speculatable loads after an earlier top-level
+       * if with an external divergent consumer must NOT be hoisted ahead of
+       * the earlier if. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "nospec_pack_bools");
+         nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+         for (unsigned i = 0; i < 8; ++i) {
+            nir_def *u = ubo_load(&b, 1, 4 * i);
+            nir_push_if(&b, nir_ine_imm(&b, u, 0));
+            consume(&b, nir_fadd(&b, x, u));
+            nir_pop_if(&b, NULL);
+         }
+         for (unsigned i = 0; i < 245; ++i)
+            consume(&b, ubo_load(&b, 1, 256 + 4 * i));
+
+         unsigned sizes[] = {0, 1000, 1000};
+         ASSERT_TRUE(
+            agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+         nir_validate_shader(b.shader, "after nospec bool safety");
+         EXPECT_EQ(main_alu_op_count(b.shader, nir_op_iand), 0u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Under a saturated preamble with genuine post-preamble mixed register
+ * pressure (cur_div >= 32h, cur_conv >= 16h, total >= 136h), peak-live
+ * conditional if_phis outbid low-pressure top-level UBO loads; when the
+ * remaining post-preamble convergent live set at the divergent peak is tiny
+ * (< 16h), hot-pressure promotion stays inactive and low-pressure top-level
+ * loads win. */
+TEST_F(PreamblePriority, SaturatedHighPressureFavorsPeakLiveConditionalPhis)
+{
+   for (bool agx3c : {false, true}) {
+      for (bool high_conv_peak : {true, false}) {
+         SCOPED_TRACE(testing::Message()
+                      << (agx3c ? "AGX3C" : "AGX3B")
+                      << (high_conv_peak ? " mixed_peak" : " div_only_peak"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "hot_pressure_phis");
+         nir_def *fc = nir_load_frag_coord(&b);
+         nir_def *x = nir_channel(&b, fc, 0);
+         nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+         /* 255 low-pressure top-level scalar UBO loads consumed immediately
+          * before the high-pressure region (> 500 halves). */
+         for (unsigned i = 0; i < 255; ++i)
+            consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+
+         /* Conditional uniform if with side effect so it survives flatten.
+          * high_conv_peak=true produces 12 scalar if_phis (24h >= 16h);
+          * high_conv_peak=false produces 2 scalar if_phis (4h < 16h). */
+         const unsigned n_phis = high_conv_peak ? 12u : 2u;
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *arm[12];
+         nir_push_if(&b, cond);
+         consume(&b, nir_imm_int(&b, 1));
+         for (unsigned i = 0; i < n_phis; ++i)
+            arm[i] = ubo_load(&b, 1, 64 + 4 * i);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+
+         nir_def *phis[12];
+         for (unsigned i = 0; i < n_phis; ++i)
+            phis[i] = nir_if_phi(&b, arm[i], zero);
+
+         /* High divergent live set (~140h) spanning all n_phis. */
+         nir_def *divs[70];
+         for (unsigned i = 0; i < 70; ++i)
+            divs[i] = nir_fadd_imm(&b, x, (float)(i + 1) * 0.25f);
+
+         nir_def *acc = nir_imm_float(&b, 0.0f);
+         for (unsigned i = 0; i < n_phis; ++i)
+            acc = nir_fadd(&b, acc, phis[i]);
+         for (unsigned i = 0; i < 70; ++i)
+            acc = nir_fadd(&b, acc, divs[i]);
+         consume(&b, acc);
+
+         unsigned sizes[] = {0, 1000, 1000};
+         ASSERT_TRUE(
+            agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+         nir_validate_shader(b.shader, "after hot pressure phis");
+
+         unsigned main_phis = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_phi(phi, block) {
+               (void)phi;
+               main_phis++;
+            }
+         }
+         if (high_conv_peak)
+            EXPECT_EQ(main_phis, 0u);
+         else
+            EXPECT_EQ(main_phis, n_phis);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* When speculative buffer loads compete for limited remaining uniform budget,
+ * allow_speculative_loads() admits higher-value loop loads ahead of earlier
+ * cold single-use branch loads rather than blind NIR program order. */
+TEST_F(PreamblePriority, SpeculativeLoadPriorityAdmitsHigherValueFirst)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "spec_load_priority");
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *ix = nir_f2u32(&b, x);
+
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, tbl, nir_imm_int(&b, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *buf_addr = nir_pack_64_2x32_split(
+         &b, nir_channel(&b, desc, 0), nir_channel(&b, desc, 1));
+
+      /* Earlier in NIR order: 4 cold single-use speculative vec4 loads
+       * (32 halves) inside a divergent branch. */
+      nir_push_if(&b, nir_ine_imm(&b, ix, 0));
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *cold = nir_load_constant_agx(
+            &b, 4, 32, buf_addr, nir_imm_int(&b, i * 4),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER),
+            .base = 0, .format = PIPE_FORMAT_R32_UINT);
+         consume(&b, cold);
+      }
+      nir_pop_if(&b, NULL);
+
+      /* Later in NIR order: 2 hot speculative vec4 loads (16 halves) inside a
+       * loop under a divergent branch. */
+      nir_push_if(&b, nir_ine_imm(&b, ix, 1));
+      nir_push_loop(&b);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *hot = nir_load_constant_agx(
+            &b, 4, 32, buf_addr, nir_imm_int(&b, 64 + i * 4),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER),
+            .base = 0, .format = PIPE_FORMAT_R32_UINT);
+         consume(&b, hot);
+      }
+      nir_break_if(&b, nir_ieq_imm(&b, ix, 2));
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      /* Budget leaves 16 halves free after sizes[0]=4 and buf_addr=4 so only
+       * the 2 loop vec4s (16 halves) can be admitted speculatively. */
+      fold_channels(b.shader);
+      unsigned sizes[] = {4, 1000, 1000};
+      const unsigned cap = 24u;
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, agx3c,
+                                              false, true, cap, &flatten));
+      nir_validate_shader(b.shader, "after spec load priority");
+
+      unsigned loop_loads_left = 0;
+      unsigned cold_loads_left = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+                intr->def.num_components != 4 ||
+                (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+               continue;
+            const unsigned idx = nir_src_as_uint(intr->src[1]);
+            if (idx >= 64u)
+               loop_loads_left++;
+            else
+               cold_loads_left++;
+         }
+      }
+      EXPECT_EQ(loop_loads_left, 0u);
+      EXPECT_GT(cold_loads_left, 0u);
+      ralloc_free(b.shader);
+   }
+}
