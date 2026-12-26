@@ -1821,3 +1821,428 @@ TEST(AGX3CLateSrcRA, ThreeChannelSamplePaddingWriteDoesNotRetireCooldown)
    ralloc_free(mem);
    ralloc_free(nb.shader);
 }
+
+TEST(AGX3BLateSrcRA, StraightLineSampleAndFetchAvoidDescReuse)
+{
+   /* On AGX3B, TEXTURE_SAMPLE (src[3]/src[4]) and TEXTURE_LOAD/IMAGE_LOAD
+    * (src[3]) read register descriptors asynchronously after issue. RA should
+    * keep killed descriptor registers cool while the sample/fetch is pending,
+    * without crossing the 96-half occupancy tier. */
+   nir_builder nb = make_compute_shader("agx3b-late-src-straight-line");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   agx_index t1_lo = agx_mov_imm(b, 32, 0x101u);
+   agx_index t1_hi = agx_mov_imm(b, 32, 0x0u);
+   agx_index tex_desc1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *tc1 = agx_collect_to(b, tex_desc1, 2);
+   tc1->src[0] = t1_lo;
+   tc1->src[1] = t1_hi;
+
+   agx_index s1_lo = agx_mov_imm(b, 32, 0x102u);
+   agx_index s1_hi = agx_mov_imm(b, 32, 0x0u);
+   agx_index smp_desc1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *sc1 = agx_collect_to(b, smp_desc1, 2);
+   sc1->src[0] = s1_lo;
+   sc1->src[1] = s1_hi;
+
+   agx_index tex1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *smp1 = agx_texture_sample_to(
+      b, tex1, coords, agx_immediate(0), agx_immediate(0), tex_desc1,
+      smp_desc1, agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+      false, false, AGX_GATHER_NONE, false);
+
+   agx_index indep = agx_mov_imm(b, 32, 0x202u);
+   agx_index t2_lo = agx_mov_imm(b, 32, 0x303u);
+   agx_index t2_hi = agx_mov_imm(b, 32, 0x0u);
+   agx_index tex_desc2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *tc2 = agx_collect_to(b, tex_desc2, 2);
+   tc2->src[0] = t2_lo;
+   tc2->src[1] = t2_hi;
+
+   agx_index tex2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *fetch2 = agx_image_load_to(
+      b, tex2, coords, agx_immediate(0), agx_immediate(0), tex_desc2,
+      agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+      false, false);
+
+   agx_index indep2 = agx_mov_imm(b, 32, 0x404u);
+
+   agx_unit_test(b, tex1);
+   agx_unit_test(b, tex2);
+   agx_unit_test(b, indep);
+   agx_unit_test(b, indep2);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   ASSERT_EQ(smp1->src[3].type, AGX_INDEX_REGISTER);
+   ASSERT_EQ(smp1->src[4].type, AGX_INDEX_REGISTER);
+   ASSERT_EQ(fetch2->src[3].type, AGX_INDEX_REGISTER);
+   const unsigned t1_reg = smp1->src[3].value;
+   const unsigned s1_reg = smp1->src[4].value;
+   const unsigned t2_reg = fetch2->src[3].value;
+   EXPECT_FALSE(reg_ranges_overlap(t1_reg, 4, t2_reg, 4));
+   EXPECT_FALSE(reg_ranges_overlap(s1_reg, 4, t2_reg, 4));
+   EXPECT_LE(b->shader->max_reg + 1u, 96u);
+
+   bool saw_indep = false, saw_indep2 = false;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x202u) {
+         saw_indep = true;
+         ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+         EXPECT_FALSE(reg_ranges_overlap(t1_reg, 4, I->dest[0].value, 2));
+         EXPECT_FALSE(reg_ranges_overlap(s1_reg, 4, I->dest[0].value, 2));
+      } else if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x404u) {
+         saw_indep2 = true;
+         ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+         EXPECT_FALSE(reg_ranges_overlap(t1_reg, 4, I->dest[0].value, 2));
+         EXPECT_FALSE(reg_ranges_overlap(s1_reg, 4, I->dest[0].value, 2));
+         EXPECT_FALSE(reg_ranges_overlap(t2_reg, 4, I->dest[0].value, 2));
+      }
+   }
+   EXPECT_TRUE(saw_indep);
+   EXPECT_TRUE(saw_indep2);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(AGX3BLateSrcRA, CrossIfSampleAvoidsDescReuse)
+{
+   /* Across joined structured if/else arms, a late-read sample in the first
+    * arm stays cooling after POP_EXEC even if the else arm writes the sample's
+    * result register. */
+   nir_builder nb = make_compute_shader("agx3b-late-src-cross-if");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *b_then1 = agx_test_block(b->shader);
+   agx_block *b_else1 = agx_test_block(b->shader);
+   agx_block *b_merge1 = agx_test_block(b->shader);
+   agx_block_add_successor(entry, b_then1);
+   agx_block_add_successor(entry, b_else1);
+   agx_block_add_successor(b_then1, b_merge1);
+   agx_block_add_successor(b_else1, b_merge1);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index cx = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index pad0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index pad1 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, b_else1);
+
+   b->cursor = agx_after_block(b_then1);
+   agx_index d_lo = agx_mov_imm(b, 32, 0x222u);
+   agx_index d_hi = agx_mov_imm(b, 32, 0x0u);
+   agx_index desc = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *dc = agx_collect_to(b, desc, 2);
+   dc->src[0] = d_lo;
+   dc->src[1] = d_hi;
+   agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *smp = agx_texture_sample_to(
+      b, texel, coords, agx_immediate(0), agx_immediate(0), desc,
+      agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+      false, false, false, AGX_GATHER_NONE, false);
+   agx_else_icmp(b, agx_zero(), agx_zero(), 1, AGX_ICOND_UEQ, false, b_merge1);
+
+   b->cursor = agx_after_block(b_else1);
+   agx_index fallback = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *fc = agx_collect_to(b, fallback, 4);
+   for (unsigned c = 0; c < 4; ++c)
+      fc->src[c] = agx_zero();
+   agx_pop_exec(b, 1);
+
+   b->cursor = agx_after_block(b_merge1);
+   agx_index merged = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *phi = agx_phi_to(b, merged, 2);
+   phi->src[0] = texel;
+   phi->src[1] = fallback;
+   agx_index after_join = agx_mov_imm(b, 32, 0x333u);
+   agx_unit_test(b, cond);
+   agx_unit_test(b, pad0);
+   agx_unit_test(b, pad1);
+   agx_unit_test(b, coords);
+   agx_unit_test(b, merged);
+   agx_unit_test(b, after_join);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   ASSERT_EQ(smp->src[3].type, AGX_INDEX_REGISTER);
+   ASSERT_EQ(smp->dest[0].type, AGX_INDEX_REGISTER);
+   const unsigned desc_reg = smp->src[3].value;
+   ASSERT_FALSE(reg_ranges_overlap(desc_reg, 4, smp->dest[0].value, 8));
+   bool saw_after_join = false;
+   agx_foreach_instr_in_block(b_merge1, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x333u) {
+         saw_after_join = true;
+         ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+         EXPECT_FALSE(reg_ranges_overlap(desc_reg, 4, I->dest[0].value, 2));
+      }
+   }
+   EXPECT_TRUE(saw_after_join);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(AGX3BLateSrcRA, DescriptorCooldownCoexistsWithSpillStoreCooldown)
+{
+   /* On AGX3B, a spilling shader with register-descriptor texture ops must
+    * preserve static spill-store WAR cooldown alongside descriptor cooldown. */
+   nir_builder nb = make_compute_shader("agx3b-late-src-spill-coexist");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->ra_budget_cut = 8;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* Keep coords live so the 2-channel fetch destination takes a fresh aligned
+    * slot disjoint from desc, leaving desc genuinely free right after fetch so
+    * after_fetch avoids it via descriptor cooldown. */
+   agx_index desc = agx_mov_imm(b, 32, 0x777u);
+   agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *fetch = agx_texture_load_to(
+      b, texel, coords, agx_immediate(0), agx_immediate(0), desc, agx_zero(),
+      agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x3, false, false);
+   agx_instr *tex_sp = agx_split(b, 2, texel);
+   for (unsigned c = 0; c < 2; ++c)
+      tex_sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index after_fetch = agx_fadd(b, cx, cy);
+
+   const unsigned N = 96;
+   agx_index vals[N];
+   agx_index cur = agx_mov_imm(b, 32, 0x3f800000u);
+   for (unsigned i = 0; i < N; ++i) {
+      cur = agx_rcp(b, cur);
+      vals[i] = cur;
+   }
+   for (unsigned i = 16; i < N; ++i)
+      agx_unit_test(b, vals[i]);
+   for (unsigned i = 0; i < 16; ++i)
+      agx_unit_test(b, vals[i]);
+   for (unsigned c = 0; c < 2; ++c)
+      agx_unit_test(b, tex_sp->dest[c]);
+   agx_unit_test(b, after_fetch);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GT(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, (unsigned)AGX3B_NUM_REGS);
+   ASSERT_EQ(fetch->src[3].type, AGX_INDEX_REGISTER);
+   ASSERT_EQ(fetch->dest[0].type, AGX_INDEX_REGISTER);
+   const unsigned desc_reg = fetch->src[3].value;
+   const unsigned texel_reg = fetch->dest[0].value;
+   ASSERT_FALSE(reg_ranges_overlap(desc_reg, 2, texel_reg, 4));
+
+   bool saw_after_fetch = false;
+   unsigned spill_stores = 0;
+   unsigned immediate_spill_war = 0;
+   int prev_store_reg = -1;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_FADD) {
+         saw_after_fetch = true;
+         ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+         EXPECT_FALSE(reg_ranges_overlap(desc_reg, 2, I->dest[0].value, 2));
+      }
+      if (prev_store_reg >= 0 && I->op != AGX_OPCODE_STACK_STORE) {
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_REGISTER) {
+               unsigned reg = I->dest[d].value;
+               unsigned nr = agx_size_align_16(I->dest[d].size) *
+                             agx_channels(I->dest[d]);
+               if ((unsigned)prev_store_reg < reg + nr &&
+                   reg < (unsigned)prev_store_reg + 2u)
+                  immediate_spill_war++;
+            }
+         }
+         prev_store_reg = -1;
+      }
+      if (I->op == AGX_OPCODE_STACK_STORE &&
+          I->src[0].type == AGX_INDEX_REGISTER) {
+         spill_stores++;
+         prev_store_reg = (int)I->src[0].value;
+      }
+   }
+   EXPECT_TRUE(saw_after_fetch);
+   EXPECT_GT(spill_stores, 0u);
+   EXPECT_EQ(immediate_spill_war, 0u);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(AGX3BLateSrcRA, OccupancyTierCapAndRetire)
+{
+   /* Case 1: Consuming the sample result retires descriptor cooldown on AGX3B. */
+   {
+      nir_builder nb = make_compute_shader("agx3b-late-src-retire");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_shader_info out = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->nir = nb.shader;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      agx_index desc = agx_mov_imm(b, 32, 0x666u);
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *fetch = agx_texture_load_to(
+         b, texel, coords, agx_immediate(0), agx_immediate(0), desc,
+         agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+         false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index sum = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      agx_index after_retire = agx_mov_imm(b, 32, 0x777u);
+      agx_unit_test(b, sum);
+      agx_unit_test(b, after_retire);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_EQ(fetch->src[3].type, AGX_INDEX_REGISTER);
+      const unsigned desc_reg = fetch->src[3].value;
+      bool saw_after = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x777u) {
+            saw_after = true;
+            ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+            EXPECT_LE(I->dest[0].value, desc_reg);
+         }
+      }
+      EXPECT_TRUE(saw_after);
+
+      ralloc_free(mem);
+      ralloc_free(nb.shader);
+   }
+
+   /* Case 2: At the exact 104-half AGX3B occupancy ceiling (1024 threads),
+    * descriptor cooldown must never step across into 896 threads. */
+   {
+      nir_builder nb = make_compute_shader("agx3b-late-src-tier-cap");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_shader_info out = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->nir = nb.shader;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      agx_index live[45];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_mov_imm(b, 32, 0x1000u + i);
+
+      agx_index desc = agx_mov_imm(b, 32, 0x888u);
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(0), agx_immediate(0),
+                          desc, agx_zero(), agx_null(), AGX_DIM_2D,
+                          AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_index indep = agx_mov_imm(b, 32, 0x999u);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+      agx_unit_test(b, texel);
+      agx_unit_test(b, indep);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_LE(b->shader->max_reg + 1u, 104u);
+      EXPECT_EQ(
+         agx_occupancy_for_register_count(b->shader->max_reg + 1u).max_threads,
+         1024u);
+
+      ralloc_free(mem);
+      ralloc_free(nb.shader);
+   }
+}

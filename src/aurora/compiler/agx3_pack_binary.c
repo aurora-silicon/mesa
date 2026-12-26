@@ -10049,9 +10049,9 @@ agx3_find_wait_operand(const struct agx3_slot_instr *sl,
    }
 
    /* Write-after-read fallback on overwritten destinations: an async op with
-    * latches_srcs or late_src_mask (such as texture publication or an AGX3C
-    * register-descriptor texture fetch/sample) reads a destination half after
-    * issue without writing it. Because I overwrites its destination,
+    * latches_srcs or late_src_mask (such as texture publication or an
+    * AGX3B/AGX3C register-descriptor texture fetch/sample) reads a destination
+    * half after issue without writing it. Because I overwrites its destination,
     * agx3_slot_assign() includes every live writer and late reader of that
     * destination in pending_waits. Only emit an identity on a half where
     * `slot` is the sole still-pending late reader and no pending async writer
@@ -17265,30 +17265,34 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                continue;
             const unsigned first = ns;
             ns = agx3_expand_regs(I->src[s], e->src, ns);
-            /* AGX3C SMP reads a register texture/sampler descriptor after
-             * issue: redefining that register while the sample is in flight
-             * gave wrong texels intermittently (vertex-stage comparisons
-             * with runtime offsets, 13 of 40 runs on M5 vmfix6; 0 of 40
-             * with the register treated as read late). Write-after-read
-             * then waits for the sample's slot before the redefinition.
-             * M5 TEX reads its register texture descriptor late as well:
-             * a ray-tracing miss shader's first imageLoad returned a wrong
-             * texel in 14 of 40 runs when the next instructions redefined
-             * half of its heap index, and in 0 of 40 with the register
-             * treated as read late. Its bindless base (source 2) cannot
-             * race this way: agx3_emit_texture_fetch() takes only an
-             * immediate 0 or a 64-bit uniform there and refuses a register.
-             * Only a preamble writes uniforms, before the main shader runs,
-             * and a preamble's own fetches take their heap base from the
-             * driver's uniforms below key->reserved_preamble, which it
-             * never writes. */
-            const bool m5_fetch =
-               enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+            /* AGX3B and AGX3C SMP read a register texture/sampler descriptor
+             * asynchronously after issue (and after coordinate staging
+             * completes): redefining that register while the sample is in
+             * flight can clobber the descriptor before SMP reads it (vertex-
+             * stage comparisons with runtime offsets gave wrong texels
+             * intermittently: 13 of 40 runs on M5 vmfix6; 0 of 40 with the
+             * register treated as read late). Write-after-read then waits for
+             * the sample's slot before the redefinition.
+             * AGX3B and non-emit_agx3d AGX3C texture/image fetches read their
+             * register texture descriptor late as well (on M5, a ray-tracing
+             * miss shader's first imageLoad returned a wrong texel in 14 of 40
+             * runs when the next instructions redefined half of its heap index,
+             * and in 0 of 40 with the register treated as read late). Its
+             * bindless base (source 2) cannot race this way:
+             * agx3_emit_texture_fetch() takes only an immediate 0 or a 64-bit
+             * uniform there and refuses a register. Only a preamble writes
+             * uniforms, before the main shader runs, and a preamble's own
+             * fetches take their heap base from the driver's uniforms below
+             * key->reserved_preamble, which it never writes. */
+            const bool late_reg_desc_fetch =
+               (enc == AGX_ISA_ENCODING_AGX3B ||
+                (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
                (I->op == AGX_OPCODE_TEXTURE_LOAD ||
                 I->op == AGX_OPCODE_IMAGE_LOAD);
-            if (enc == AGX_ISA_ENCODING_AGX3C &&
+            if ((enc == AGX_ISA_ENCODING_AGX3B ||
+                 enc == AGX_ISA_ENCODING_AGX3C) &&
                 ((I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4)) ||
-                 (m5_fetch && s == 3)) &&
+                 (late_reg_desc_fetch && s == 3)) &&
                 I->src[s].type == AGX_INDEX_REGISTER) {
                for (unsigned t = first; t < ns && t < 32; ++t)
                   e->late_src_mask |= UINT32_C(1) << t;
