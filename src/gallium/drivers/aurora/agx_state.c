@@ -8086,12 +8086,13 @@ agx_update_fs(struct agx_batch *batch)
    /* Fast link with prolog/epilog */
    bool msaa = ctx->rast->base.multisample;
    unsigned sample_mask = ctx->sample_mask & BITFIELD_MASK(nr_samples);
+   const bool writes_memory = ctx->fs->so && ctx->fs->so->info.writes_memory;
    const bool nontrivial_force_early =
       ctx->fs->b.info.early_fragment_tests &&
-      (ctx->fs->b.info.writes_sample_mask ||
-       (ctx->fs->so && ctx->fs->so->info.writes_memory));
+      ctx->fs->b.info.writes_sample_mask;
    const bool defer_api_sample_mask = agx_chip_native_agx3(dev->chip) && msaa &&
-      sample_mask != BITFIELD_MASK(nr_samples) && !nontrivial_force_early;
+      sample_mask != BITFIELD_MASK(nr_samples) && !nontrivial_force_early &&
+      !writes_memory && !ctx->fs->b.info.early_fragment_tests;
 
    const bool viewport_cuts =
       batch->viewport_cuts && agx_fs_can_cut_viewport(batch);
@@ -8299,12 +8300,20 @@ agx_update_fs(struct agx_batch *batch)
                            link_key.prolog.fs.cull_distance_size ||
                            link_key.prolog.fs.polygon_stipple || prolog_cuts);
 
-   /* The prolog runs tests if neither the main shader nor epilog will */
-   link_key.prolog.fs.run_zs_tests = !nontrivial_force_early &&
-                                     !ctx->fs->b.info.writes_sample_mask &&
-                                     !epilog_discards && prolog_discards;
+   const bool early_prolog_zs = ctx->fs->b.info.early_fragment_tests &&
+                                !nontrivial_force_early &&
+                                (prolog_discards || epilog_discards);
 
-   link_key.epilog.fs.link.already_ran_zs |= nontrivial_force_early;
+   /* The prolog runs tests if neither the main shader nor epilog will, or when
+    * early_fragment_tests relies on hardware ISP early-Z in the main shader and
+    * a prolog/epilog discard disables it. */
+   link_key.prolog.fs.run_zs_tests =
+      early_prolog_zs || (!nontrivial_force_early &&
+                          !ctx->fs->b.info.writes_sample_mask &&
+                          !epilog_discards && prolog_discards);
+
+   link_key.epilog.fs.link.already_ran_zs |=
+      nontrivial_force_early || early_prolog_zs;
 
    if (link_key.prolog.fs.cull_distance_size)
       link_key.prolog.fs.cf_base = ctx->fs->b.info.varyings.fs.nr_cf;

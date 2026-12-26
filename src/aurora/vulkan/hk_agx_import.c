@@ -208,6 +208,7 @@ import_stage(struct hk_device *dev, struct hk_shader *s,
       i->outputs = (uint64_t)r->written << FRAG_RESULT_DATA0;
       i->reads_tib = true;
       i->writes_sample_mask = !!(r->keeps & HK_AGX_IMPORT_KEEP_COVERAGE);
+      i->writes_memory = !!(f & HK_AGX_IMPORT_WRITES_MEMORY);
       const bool late_stores = (f & HK_AGX_IMPORT_WRITES_MEMORY) &&
                                !(f & HK_AGX_IMPORT_EARLY_TESTS);
       if (f & HK_AGX_IMPORT_WRITES_MEMORY) {

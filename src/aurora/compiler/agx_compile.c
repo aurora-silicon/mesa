@@ -37762,6 +37762,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
       info->reads_tib = nir->info.fs.uses_fbfetch_output;
       info->early_fragment_tests = nir->info.fs.early_fragment_tests;
+      info->writes_memory = nir->info.writes_memory;
    } else if (nir->info.stage == MESA_SHADER_COMPUTE ||
               nir->info.stage == MESA_SHADER_MESH ||
               nir->info.stage == MESA_SHADER_TASK) {

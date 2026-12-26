@@ -15,8 +15,10 @@
  * defer hardware depth rejection. Keep the existing all-live sample test on
  * other devices.
  *
- * For side effects with force early testing forced, the sample mask is written
- * at the *beginning* of the shader.
+ * For side effects with force early testing forced, hardware ISP early-Z runs
+ * depth/stencil tests before launching the shader when there is no discard or
+ * depth/stencil export; otherwise the sample mask is written at the *beginning*
+ * of the shader.
  */
 
 #define ALL_SAMPLES (0xFF)
@@ -240,11 +242,11 @@ legacy_frag_sidefx(nir_shader *s)
       s->info.outputs_written &
       (BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_DEPTH));
 
-   /* If the shader wants early fragment tests, the sample mask lowering legacy_pass
-    * will trigger an early test at the beginning of the shader. This lets us
-    * use a Passthrough punch type, instead of Opaque which may result in the
-    * shader getting skipped incorrectly and then the side effects not kicking
-    * in. But this happens there to avoid it happening twice with a discard.
+   /* If the shader wants early fragment tests, hardware ISP runs depth/stencil
+    * tests before launching the shader, and agx_fast_link() selects
+    * AGX_PASS_TYPE_TRANSLUCENT for memory writes so HSR cannot elide side
+    * effects. Shaders that also discard or export depth/stencil run tests at
+    * start in agx_nir_lower_sample_mask.
     */
    if (s->info.fs.early_fragment_tests)
       return false;
@@ -290,11 +292,11 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
       s->info.outputs_written &
       (BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_DEPTH));
 
-   /* If the shader wants early fragment tests, the sample mask lowering pass
-    * will trigger an early test at the beginning of the shader. This lets us
-    * use a Passthrough punch type, instead of Opaque which may result in the
-    * shader getting skipped incorrectly and then the side effects not kicking
-    * in. But this happens there to avoid it happening twice with a discard.
+   /* If the shader wants early fragment tests, hardware ISP runs depth/stencil
+    * tests before launching the shader, and agx_fast_link() selects
+    * AGX_PASS_TYPE_TRANSLUCENT for memory writes so HSR cannot elide side
+    * effects. Shaders that also discard or export depth/stencil run tests at
+    * start in agx_nir_lower_sample_mask.
     */
    if (s->info.fs.early_fragment_tests)
       return false;

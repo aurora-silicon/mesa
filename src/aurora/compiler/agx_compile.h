@@ -315,6 +315,9 @@ struct agx_shader_info {
    /* Does the shader require early fragment tests? */
    bool early_fragment_tests;
 
+   /* Does the shader write to memory (SSBOs, images, atomics, stats)? */
+   bool writes_memory;
+
    /* Does the shader potentially draw to a nonzero viewport? */
    bool nonzero_viewport;
 
