@@ -4875,6 +4875,284 @@ test_coalesce_deferred_clear_vdms(void)
 }
 
 static void
+test_cross_cb_end_keep_vdm_and_cclear(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17S;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[2 * 1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+   cmd.zclear.enabled = true;
+
+   struct hk_device_memory mem = {0};
+   mock_coalesce_render = true;
+
+   /* 1. ORDERED_PARTIAL_RENDERS (load_hazard_frag) keeps an uncompressed
+    * graphics clear-only VDM at vkEndCommandBuffer() and registers it with
+    * hk_cclear. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[0].value.color.uint32[0] = 17;
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+      assert(count_streams(&cmd, HK_CS_CDM) == 0);
+      assert(fill_count == 0 && fast_clear_count == 0);
+      assert(cmd.cclear.layer_count == 1);
+      assert(cmd.cclear.layers[0].value.uint32[0] == 17);
+   }
+
+   /* 2. Open earlier compute stream ahead of trailing compressed + uncompressed
+    * clear VDMs closes cleanly at vkEndCommandBuffer(), allowing all 3 clears
+    * to coalesce into 1 VDM and arm hk_cclear on all 3 targets. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_cs *open_cdm = hk_cmd_buffer_get_cs(&cmd, true);
+      assert(open_cdm != NULL);
+      open_cdm->stats.cmds++;
+
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x12000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+
+      push_deferred_clear_vdm(&cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[2].value.color.uint32[0] = 23;
+      assert(cmd.current_cs.cs == open_cdm);
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(cmd.current_cs.cs == NULL);
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 3);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+      assert(count_streams(&cmd, HK_CS_CDM) == 1);
+      assert(fill_count == 0 && fast_clear_count == 0);
+      assert(cmd.cclear.layer_count == 3);
+      assert(cmd.cclear.layers[2].value.uint32[0] == 23);
+   }
+
+   /* 3. Negative: non_att_visible entry drops to CDM fill at end of CB. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[0].non_att_visible = true;
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 0);
+      assert(count_streams(&cmd, HK_CS_CDM) == 1);
+      assert(fill_count == 1);
+   }
+
+   /* 4. Negative: transfer-origin clear (from_gfx == false) drops to CDM fill. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, false);
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 0);
+      assert(count_streams(&cmd, HK_CS_CDM) == 1);
+      assert(fill_count == 1);
+   }
+
+   /* 5. Negative: without ORDERED_PARTIAL_RENDERS (load_hazard_frag == false),
+    * uncompressed clear VDM still drops to CDM fill at end of CB. */
+   dev.load_hazard_frag = false;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 0);
+      assert(count_streams(&cmd, HK_CS_CDM) == 1);
+      assert(fill_count == 1);
+   }
+
+   /* 6. Non-tail kept clear VDM followed by a draw VDM stays VDM with zero
+    * fills; untainted entry still registers with hk_cclear, while a tainted
+    * entry (overlapping write) does not. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[0].value.color.uint32[0] = 29;
+      struct hk_cs *draw_vdm = record_render(&cmd);
+      draw_vdm->stats.cmds = 1;
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(count_streams(&cmd, HK_CS_CDM) == 0);
+      assert(fill_count == 0 && fast_clear_count == 0);
+      assert(cmd.cclear.layer_count == 1);
+      assert(cmd.cclear.layers[0].value.uint32[0] == 29);
+   }
+
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[0].value.color.uint32[0] = 31;
+      cmd.state.deferred_clear[0].zclear_tainted = true;
+      struct hk_cs *draw_vdm = record_render(&cmd);
+      draw_vdm->stats.cmds = 1;
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(count_streams(&cmd, HK_CS_CDM) == 0);
+      assert(fill_count == 0 && fast_clear_count == 0);
+      assert(cmd.cclear.layer_count == 0);
+   }
+
+   /* 7. Negative: open earlier compute stream with queued immediate writes
+    * stays open through deferred-clear end flush so hk_cclear refuses to note
+    * the clear while the kept VDM still stays intact. */
+   dev.load_hazard_frag = true;
+   reset_coalesce_cmd(&cmd, &pool);
+   cmd.cclear.layer_count = 0;
+   {
+      struct hk_cs *open_cdm = hk_cmd_buffer_get_cs(&cmd, true);
+      assert(open_cdm != NULL);
+      open_cdm->stats.cmds++;
+      struct libagx_imm_write dummy_write = {0};
+      util_dynarray_append(&open_cdm->imm_writes, dummy_write);
+
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+      push_deferred_clear_vdm(&cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R32_UINT, true);
+      cmd.state.deferred_clear[0].value.color.uint32[0] = 37;
+
+      cmd.state.deferred_clear_flushing_at_end = true;
+      hk_flush_deferred_clears(&cmd);
+      cmd.state.deferred_clear_flushing_at_end = false;
+
+      assert(cmd.current_cs.cs == open_cdm);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+      assert(fill_count == 0 && fast_clear_count == 0);
+      assert(cmd.cclear.layer_count == 0);
+      util_dynarray_fini(&open_cdm->imm_writes);
+   }
+
+   mock_coalesce_render = false;
+   reset_coalesce_cmd(&cmd, &pool);
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
+static void
 test_empty_pass_unstored_clear_elision(void)
 {
    struct hk_physical_device pdev = {0};
@@ -7288,6 +7566,7 @@ main(void)
    test_lazy_general_non_vdm_deferred_clear();
    test_barrier_pending_z_store();
    test_coalesce_deferred_clear_vdms();
+   test_cross_cb_end_keep_vdm_and_cclear();
    test_empty_pass_unstored_clear_elision();
    test_defer_clear_subresource();
    test_msaa_deferred_clear_and_resolve_absorption();
