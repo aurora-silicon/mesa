@@ -36617,6 +36617,22 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          nir_divergence_analysis(nir);
       }
 
+      /* Replace remaining multi-field buffer bounds check clusters
+       * (bounds_agx, bounds_lt_agx, and robust-per-element ult+bcsel)
+       * sharing a common `(base_offset, buffer_size)` or remainder with one
+       * coarse guard and an exact fallback slow path. Run after
+       * agx_nir_opt_ubo_zero_page_clusters so single-block zero-page pointer
+       * clusters are collapsed first without double-versioning. */
+      bool coarse_dyn = false;
+      NIR_PASS(coarse_dyn, nir, agx_nir_opt_coarse_dynamic_bounds,
+               agx_encoding_is_agx3(key->dev.encoding));
+      if (coarse_dyn) {
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
       bool paired_tex = false;
       NIR_PASS(paired_tex, nir, agx_nir_opt_pair_cond_tex);
       if (paired_tex) {
