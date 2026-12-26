@@ -127,6 +127,38 @@ hk_root_bytes_equal(const void *uploaded_cpu,
           memcmp(a + g16_off_B, b + g16_off_B, root_size - g16_off_B) == 0;
 }
 
+static inline bool
+hk_root_bytes_equal_for_size(const void *uploaded_cpu,
+                             const struct hk_root_descriptor_table *root,
+                             VkPipelineBindPoint bind_point, size_t size,
+                             uint8_t dynamic_buffer_end)
+{
+   const size_t head_B = MIN2(
+      size,
+      hk_root_descriptor_offset(dynamic_buffers) +
+         dynamic_buffer_end * sizeof(root->dynamic_buffers[0]));
+   const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
+   const size_t dyn_sizes_off_B =
+      hk_root_descriptor_offset(dynamic_buffer_sizes);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
+   const size_t tail_head_end_B = MIN2(
+      size,
+      dyn_sizes_off_B +
+         dynamic_buffer_end * sizeof(root->dynamic_buffer_sizes[0]));
+   const size_t cs_end_B = hk_root_descriptor_offset(cs) + sizeof(root->cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   const bool skip_draw_gap =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
+   const size_t head_copy_B =
+      (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
+       head_B > cs_end_B && head_B <= push_off_B)
+         ? cs_end_B
+         : head_B;
+   return hk_root_bytes_equal(uploaded_cpu, root, skip_draw_gap, cs_end_B,
+                              push_off_B, head_B, head_copy_B, tail_B,
+                              tail_head_end_B, g16_off_B, size);
+}
+
 static inline void
 hk_root_history_demote_mru(struct hk_descriptor_state *desc,
                            VkPipelineBindPoint bind_point)
@@ -166,18 +198,27 @@ hk_root_finish_reuse(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    desc->root.root_desc_addr = desc->uploaded_root.gpu;
    desc->uploaded_root_generation = desc->generation;
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-      if (desc->root_change.blend_const_launched ||
+      const bool size_changed =
+         cmd->state.gfx.root_size != desc->uploaded_root_size;
+      const bool cpu_changed =
+         cmd->state.gfx.root_cpu != desc->uploaded_root.cpu;
+      if (desc->root_change.blend_const_launched || size_changed ||
           (cmd->state.gfx.root &&
            desc->uploaded_root.gpu != cmd->state.gfx.root)) {
          cmd->state.gfx.g17p_bind_tail.valid = false;
          cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
       }
+      if (unlikely(size_changed || cpu_changed)) {
+         cmd->state.gfx.fs_root_checked_root = 0;
+         cmd->state.gfx.fs_root_checked_push_match = false;
+      }
       cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
       cmd->state.gfx.root_size = desc->uploaded_root_size;
       cmd->state.gfx.root_cpu_cached = true;
       if (verify && agx_chip_agx3bc_path(dev->dev.chip) &&
-          cmd->state.gfx.root_fragment_snapshot_cpu !=
-             desc->uploaded_root.cpu) {
+          (cmd->state.gfx.root_fragment_snapshot_cpu !=
+              desc->uploaded_root.cpu ||
+           size_changed)) {
          hk_root_fragment_snapshot_publish(&cmd->state.gfx,
                                            desc->uploaded_root.cpu,
                                            desc->uploaded_root.cpu,
@@ -283,6 +324,18 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
           hk_root_bytes_equal(desc->uploaded_root.cpu, root, skip_draw_gap,
                               cs_end_B, push_off_B, head_B, head_copy_B, tail_B,
                               tail_head_end_B, g16_off_B, root_size)) {
+         /* When reusing a wider uploaded root for a narrower pipeline, keep
+          * uploaded_root_size wide only if the unverified tail bytes still
+          * match desc->root. Otherwise clamp uploaded_root_size to root_size
+          * so a later wider pipeline sees hk_root_upload_needs_growth() and
+          * uploads fresh bytes instead of reading stale tail data. */
+         if (unlikely(desc->uploaded_root_size > root_size) &&
+             !hk_root_bytes_equal_for_size(desc->uploaded_root.cpu, root,
+                                           bind_point, desc->uploaded_root_size,
+                                           desc->dynamic_buffer_end)) {
+            desc->uploaded_root_size = root_size;
+            desc->uploaded_root_hash_valid = false;
+         }
          hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
          return desc->uploaded_root.gpu;
       }
@@ -323,12 +376,16 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
                .cpu_cached = desc->uploaded_root_cpu_cached,
             };
 
+            const bool full_match =
+               hit.size == root_size ||
+               hk_root_bytes_equal_for_size(hit.ptr.cpu, root, bind_point,
+                                            hit.size, desc->dynamic_buffer_end);
             desc->uploaded_root = hit.ptr;
-            desc->uploaded_root_size = hit.size;
+            desc->uploaded_root_size = full_match ? hit.size : root_size;
             desc->uploaded_dynamic_buffer_end = hit.dynamic_buffer_end;
             desc->uploaded_root_cpu_cached = hit.cpu_cached;
             desc->uploaded_root_inval_gen = inval_gen;
-            desc->uploaded_root_hash = hit.hash;
+            desc->uploaded_root_hash = full_match ? hit.hash : root_hash;
             desc->uploaded_root_hash_valid = true;
             hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
             return desc->uploaded_root.gpu;

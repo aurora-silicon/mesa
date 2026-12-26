@@ -975,9 +975,11 @@ reuse_correctness(struct fixture *f)
    const size_t small_B = 64;
    cs->variants[0].root_descriptor_size = small_B;
    cd->root.push[0] = 0x78;
-   /* Contraction from full compute root reuses the wider upload. */
+   /* Contraction from full compute root reuses the wider upload for the narrow
+    * prefix, while clamping uploaded_root_size to small_B because push[0] past
+    * small_B diverged from the uploaded buffer. */
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == compute);
-   CHECK(cd->uploaded_root_size == sizeof(cd->root));
+   CHECK(cd->uploaded_root_size == small_B);
    /* Mutating the prefix forces a fresh small_B upload. */
    cd->root.sets[0] ^= 1;
    uint64_t small = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);

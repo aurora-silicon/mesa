@@ -631,6 +631,124 @@ test_root_upload_8_entry_lru_and_invalidation(void)
    CHECK(desc->uploaded_root_size == large_size);
    CHECK(f.cmd.state.gfx.root_size == large_size);
 
+   /* 4b. Prefix-contraction reuse with dirty tail push constants MUST clamp
+    * uploaded_root_size on BOTH MRU and history hits so a subsequent wider
+    * pipeline sees hk_root_upload_needs_growth() and uploads updated tail bytes
+    * instead of reading stale push constants. */
+   {
+      const uint32_t small_push_size =
+         (uint32_t)hk_root_descriptor_offset(push) + 16u;
+      const uint32_t wide_push_size =
+         (uint32_t)hk_root_descriptor_offset(push) + 40u;
+
+      /* MRU contraction with modified push[6] (byte 24) and push[8] (byte 32). */
+      const uint32_t p0_mru = 0x3100u;
+      const uint32_t p6_old = 0x0903u, p6_new = 0x0802u;
+      const uint32_t p8_old = 0x0b03u, p8_new = 0x0a02u;
+      set_gfx_root_size(&f, wide_push_size);
+      memcpy(desc->root.push + 0, &p0_mru, sizeof(p0_mru));
+      memcpy(desc->root.push + 24, &p6_old, sizeof(p6_old));
+      memcpy(desc->root.push + 32, &p8_old, sizeof(p8_old));
+      desc->generation++;
+      desc->root_value_gen++;
+      const uint64_t gpu_wide1 =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_wide1 != 0);
+      CHECK(desc->uploaded_root_size == wide_push_size);
+
+      /* Mutate push[6]/push[8] past small_push_size and draw with narrow root. */
+      memcpy(desc->root.push + 24, &p6_new, sizeof(p6_new));
+      memcpy(desc->root.push + 32, &p8_new, sizeof(p8_new));
+      desc->generation++;
+      desc->root_value_gen++;
+      set_gfx_root_size(&f, small_push_size);
+      const uint64_t gpu_narrow_reuse =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_narrow_reuse == gpu_wide1);
+      CHECK(desc->uploaded_root_size == small_push_size);
+      CHECK(f.cmd.state.gfx.root_size == small_push_size);
+      CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
+                                        wide_push_size));
+      struct hk_root_fragment_snapshot expected_clamped;
+      hk_root_fragment_snapshot_store(&expected_clamped, desc->uploaded_root.cpu,
+                                      small_push_size);
+      CHECK(f.cmd.state.gfx.root_fragment_snapshot_cpu ==
+            desc->uploaded_root.cpu);
+      CHECK(memcmp(&expected_clamped, &f.cmd.state.gfx.root_fragment_snapshot,
+                   sizeof(expected_clamped)) == 0);
+
+      /* Growing back to wide_push_size MUST upload a fresh root with new push. */
+      set_gfx_root_size(&f, wide_push_size);
+      const uint64_t gpu_wide2 =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_wide2 != 0 && gpu_wide2 != gpu_wide1);
+      CHECK(desc->uploaded_root_size == wide_push_size);
+      const struct hk_root_descriptor_table *up_wide2 = desc->uploaded_root.cpu;
+      uint32_t got_p6 = 0, got_p8 = 0;
+      memcpy(&got_p6, up_wide2->push + 24, sizeof(got_p6));
+      memcpy(&got_p8, up_wide2->push + 32, sizeof(got_p8));
+      CHECK(got_p6 == p6_new && got_p8 == p8_new);
+
+      /* History contraction with dirty tail push constants. */
+      const uint32_t p0_hist_a = 0x3200u, p0_hist_b = 0x3201u;
+      set_gfx_root_size(&f, wide_push_size);
+      memcpy(desc->root.push + 0, &p0_hist_a, sizeof(p0_hist_a));
+      memcpy(desc->root.push + 32, &p8_old, sizeof(p8_old));
+      desc->generation++;
+      desc->root_value_gen++;
+      const uint64_t gpu_hist_a =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_hist_a != 0 && desc->uploaded_root_size == wide_push_size);
+
+      /* Demote gpu_hist_a into root_history[] via a distinct small root. */
+      set_gfx_root_size(&f, small_push_size);
+      memcpy(desc->root.push + 0, &p0_hist_b, sizeof(p0_hist_b));
+      desc->generation++;
+      desc->root_value_gen++;
+      const uint64_t gpu_hist_b =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_hist_b != 0 && gpu_hist_b != gpu_hist_a);
+
+      /* Hit gpu_hist_a in root_history[] at small_push_size after mutating
+       * push[8] past small_push_size: MUST reuse gpu_hist_a but clamp size. */
+      memcpy(desc->root.push + 0, &p0_hist_a, sizeof(p0_hist_a));
+      memcpy(desc->root.push + 32, &p8_new, sizeof(p8_new));
+      desc->generation++;
+      desc->root_value_gen++;
+      const uint64_t gpu_hist_reuse =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_hist_reuse == gpu_hist_a);
+      CHECK(desc->uploaded_root_size == small_push_size);
+      CHECK(f.cmd.state.gfx.root_size == small_push_size);
+      CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
+                                        wide_push_size));
+      hk_root_fragment_snapshot_store(&expected_clamped, desc->uploaded_root.cpu,
+                                      small_push_size);
+      CHECK(f.cmd.state.gfx.root_fragment_snapshot_cpu ==
+            desc->uploaded_root.cpu);
+      CHECK(memcmp(&expected_clamped, &f.cmd.state.gfx.root_fragment_snapshot,
+                   sizeof(expected_clamped)) == 0);
+
+      /* Growing back to wide_push_size MUST upload a fresh root with p8_new
+       * (and demote the clamped gpu_hist_a safely at small_push_size). */
+      set_gfx_root_size(&f, wide_push_size);
+      const uint64_t gpu_hist_wide_new =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu_hist_wide_new != 0 && gpu_hist_wide_new != gpu_hist_a);
+      const struct hk_root_descriptor_table *up_hist_new =
+         desc->uploaded_root.cpu;
+      memcpy(&got_p8, up_hist_new->push + 32, sizeof(got_p8));
+      CHECK(got_p8 == p8_new);
+
+      /* Restore large_a as MRU before section 5 invalidation checks. */
+      set_gfx_root_size(&f, push_size);
+      memcpy(desc->root.push, &val_a, sizeof(val_a));
+      desc->generation++;
+      desc->root_value_gen++;
+      CHECK(hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) !=
+            0);
+   }
+
    /* 5. Invalidation: non_dynbuf_generation++, manual generation++ (without
     * root_value_gen++), and hk_descriptor_state_invalidate_uploaded_root() all
     * drop history immediately and force fresh uploads. */
