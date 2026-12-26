@@ -39,6 +39,8 @@ int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
 void __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 void __real_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void __wrap_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
+void __real_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier,
                                 enum libagx_program idx, void *data,
@@ -50,6 +52,7 @@ void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
 static bool wrap_fs2cs_flush_intercept;
 static unsigned wrap_fs2cs_flush_calls;
+static unsigned wrap_fs2cs_state_change_calls;
 static bool wrap_fs2cs_flush_saw_vs[8];
 static bool wrap_fs2cs_flush_saw_cond_active[8];
 static bool wrap_fs2cs_flush_saw_pass_merge_valid[8];
@@ -83,6 +86,24 @@ __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       return;
    }
    __real_hk_fs2cs_flush_pending_slow(cmd);
+}
+
+void
+__wrap_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd)
+{
+   if (wrap_fs2cs_flush_intercept) {
+      wrap_fs2cs_state_change_calls++;
+      if (!cmd->state.fs2cs.pending)
+         return;
+      if (!cmd->state.fs2cs.multidraw_eligible ||
+          cmd->state.fs2cs.holds_secondary_state ||
+          cmd->state.fs2cs.draw_count == 0 ||
+          cmd->state.fs2cs.draw_count > HK_FS2CS_MAX_DRAWS) {
+         __wrap_hk_fs2cs_flush_pending_slow(cmd);
+         return;
+      }
+   }
+   __real_hk_fs2cs_before_state_change_slow(cmd);
 }
 
 void
@@ -2388,6 +2409,7 @@ test_fs2cs_entry_point_flushes(void)
 #define RESET_FS2CS_STATE(pending_val)                                         \
    do {                                                                        \
       wrap_fs2cs_flush_calls = 0;                                              \
+      wrap_fs2cs_state_change_calls = 0;                                       \
       cmd->vk.record_result = VK_SUCCESS;                                      \
       cmd->state.fs2cs.pending = (pending_val);                                \
       open_cs.current = cdm_buf;                                               \
@@ -2674,8 +2696,9 @@ test_fs2cs_entry_point_flushes(void)
    util_dynarray_fini(&post_cs.imm_writes);
    cmd->current_cs.post_gfx = NULL;
 
-   /* 7. Task/mesh-only graphics push-constant updates must flush deferred
-    *    FS2CS BEFORE overwriting cmd->state.gfx.descriptors.root.push. */
+   /* 7. Task/mesh-only graphics push-constant updates must snapshot/flush
+    *    deferred FS2CS via hk_fs2cs_before_state_change() BEFORE overwriting
+    *    cmd->state.gfx.descriptors.root.push. */
    const uint32_t old_val = 0xaaaa1111u;
    const uint32_t new_val = 0xbbbb2222u;
    const uint32_t new_val2 = 0xcccc3333u;
@@ -2683,7 +2706,8 @@ test_fs2cs_entry_point_flushes(void)
    RESET_FS2CS_STATE(true);
    hk_CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_MESH_BIT_EXT, 0,
                        sizeof(new_val), &new_val);
-   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+   CHECK_FS2CS(wrap_fs2cs_state_change_calls == 1 &&
+                  wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
                   wrap_fs2cs_flush_saw_push0[0] == old_val &&
                   memcmp(cmd->state.gfx.descriptors.root.push, &new_val,
                          sizeof(new_val)) == 0,
@@ -2698,7 +2722,8 @@ test_fs2cs_entry_point_flushes(void)
    };
    RESET_FS2CS_STATE(true);
    hk_CmdPushConstants2KHR(cb, &pc2);
-   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+   CHECK_FS2CS(wrap_fs2cs_state_change_calls == 1 &&
+                  wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
                   wrap_fs2cs_flush_saw_push0[0] == new_val &&
                   memcmp(cmd->state.gfx.descriptors.root.push, &new_val2,
                          sizeof(new_val2)) == 0,

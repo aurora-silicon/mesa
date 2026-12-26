@@ -4637,6 +4637,7 @@ if with_tests
       '-Wl,--wrap=drmSyncobjCreate',
       '-Wl,--wrap=drmSyncobjDestroy',
       '-Wl,--wrap=hk_fs2cs_flush_pending_slow',
+      '-Wl,--wrap=hk_fs2cs_before_state_change_slow',
       '-Wl,--wrap=hk_dispatch_precomp']),
     timeout : 30, suite : ['asahi'])
   test('hk_submit_sync_oom', executable('hk_submit_sync_oom_test',

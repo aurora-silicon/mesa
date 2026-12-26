@@ -12804,7 +12804,7 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
       const bool multi_tri =
          twin_key.num_verts == HK_FS2CS_NUM_VERTS_MULTI_TRI;
       twin_key.roll_block_fast_loop =
-         hk_fs2cs_block_store_roll_fast_loop(dev->dev.chip, twin_key.rt_count,
+         hk_fs2cs_block_store_roll_fast_loop(&dev->dev, twin_key.rt_count,
                                              multi_tri, fs_s->b.info.nr_gprs)
             ? 1
             : 0;

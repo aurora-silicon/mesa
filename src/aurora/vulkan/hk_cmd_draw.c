@@ -11921,6 +11921,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    assert(!cmd->state.fs2cs.end_held);
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.pending_clear = false;
    cmd->state.fs2cs.draw_count = 0;
    cmd->state.fs2cs.multidraw_eligible = false;
    cmd->state.fs2cs.last_draw_captured = false;
@@ -13481,6 +13482,8 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       fs2cs_executed = hk_fs2cs_execute_pending(cmd);
       if (!fs2cs_executed)
          hk_fs2cs_flush_pending_slow(cmd);
+   } else if (unlikely(cmd->state.fs2cs.pending_clear)) {
+      hk_fs2cs_flush_pending_slow(cmd);
    }
    hk_fs2cs_end_deferred_cdm(cmd);
 
@@ -14887,7 +14890,7 @@ hk_try_fold_clear_attachments(struct hk_cmd_buffer *cmd,
 {
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta ||
        cmd->in_begin_rendering_clear || !cmd->used_gfx || !cmd->sync.in_pass ||
-       cmd->state.fs2cs.pending ||
+       cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear ||
        hk_conditional_render_is_active(&cmd->state.conditional, false, true) ||
        cmd->state.oq_pending_render || cmd->sync.in_pass_marker_cs ||
        cmd->current_cs.post_gfx || vk_command_buffer_has_error(&cmd->vk) ||
@@ -17364,7 +17367,7 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT || !shader)
       hk_fs2cs_before_state_change(cmd);
    else
-      hk_fs2cs_flush_pending(cmd);
+      hk_fs2cs_flush_pending_draws(cmd);
 
    const uint32_t stage_bit = BITFIELD_BIT(stage);
    const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
@@ -38051,7 +38054,7 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   if (unlikely(cmd->state.fs2cs.pending)) {
+   if (unlikely(cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear)) {
       if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
                              firstVertex, 0, firstInstance))
          return;
@@ -38193,7 +38196,7 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   if (unlikely(cmd->state.fs2cs.pending)) {
+   if (unlikely(cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear)) {
       if (hk_try_defer_fs2cs(cmd, true, indexCount, instanceCount,
                              firstIndex, vertexOffset, firstInstance))
          return;

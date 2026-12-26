@@ -13926,13 +13926,62 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    hk_cmd_copy(cmd, dst, src, range);
 }
 
+void
+hk_cmd_clear_attachments_emit(struct hk_cmd_buffer *cmd,
+                              uint32_t filtered_count,
+                              const VkClearAttachment *filtered,
+                              uint32_t rect_count, const VkClearRect *rects)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const VkImageAspectFlags active_zs =
+      (hk_render_has_active_depth(render) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+      (hk_render_has_active_stencil(render) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+
+   if (cmd->used_gfx)
+      cmd->state.gfx.render.copy_1to1.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
+
+   struct vk_meta_rendering_info render_info;
+   hk_meta_init_render(cmd, &render_info);
+
+   for (uint32_t i = 0; i < filtered_count; ++i) {
+      const VkClearAttachment *att = &filtered[i];
+      if (att->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                             VK_IMAGE_ASPECT_STENCIL_BIT))
+         hk_g17p_note_depth_clear(cmd, att->aspectMask & active_zs);
+      if (att->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+         const uint8_t bit = BITFIELD_BIT(att->colorAttachment);
+         cmd->state.gfx.render.color_written |= bit;
+         cmd->state.gfx.render.color_tib_touched = true;
+         if (!cmd->in_begin_rendering_clear && cmd->current_cs.gfx)
+            cmd->current_cs.gfx->user_color_written_mask |= bit;
+      }
+   }
+
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   /* Unlike transfer/meta operations, CmdClearAttachments is explicitly a
+    * rendering command and remains inside an active conditional scope. The
+    * clears that begin a pass are load operations, which no condition skips. */
+   assert(!cmd->conditional_meta);
+   cmd->conditional_meta = !cmd->in_begin_rendering_clear;
+   cmd->in_clear_attachments = true;
+   vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
+                             filtered_count, filtered, rect_count, rects);
+   cmd->in_clear_attachments = false;
+   cmd->conditional_meta = false;
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                        const VkClearAttachment *pAttachments,
                        uint32_t rectCount, const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!attachmentCount || !rectCount)
       return;
 
@@ -13994,51 +14043,19 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    }
 
    if (hk_try_fold_clear_attachments(cmd, filtered_count, filtered, rectCount,
-                                     pRects)) {
+                                     pRects) ||
+       hk_fs2cs_try_defer_clear(cmd, filtered_count, filtered, rectCount,
+                                pRects)) {
       if (filtered != filtered_stack)
          free(filtered);
       return;
    }
 
    hk_fs2cs_flush_pending(cmd);
-   if (cmd->used_gfx)
-      cmd->state.gfx.render.copy_1to1.valid = false;
-   if (unlikely(cmd->m5_superset.tracking))
-      hk_m5_superset_clear(cmd);
-
-   struct vk_meta_rendering_info render_info;
-   hk_meta_init_render(cmd, &render_info);
-
-   for (uint32_t i = 0; i < filtered_count; ++i) {
-      const VkClearAttachment *att = &filtered[i];
-      if (att->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT |
-                             VK_IMAGE_ASPECT_STENCIL_BIT))
-         hk_g17p_note_depth_clear(cmd, att->aspectMask & active_zs);
-      if (att->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         const uint8_t bit = BITFIELD_BIT(att->colorAttachment);
-         cmd->state.gfx.render.color_written |= bit;
-         cmd->state.gfx.render.color_tib_touched = true;
-         if (!cmd->in_begin_rendering_clear && cmd->current_cs.gfx)
-            cmd->current_cs.gfx->user_color_written_mask |= bit;
-      }
-   }
-
-   struct hk_meta_save save;
-   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-
-   /* Unlike transfer/meta operations, CmdClearAttachments is explicitly a
-    * rendering command and remains inside an active conditional scope. The
-    * clears that begin a pass are load operations, which no condition skips. */
-   assert(!cmd->conditional_meta);
-   cmd->conditional_meta = !cmd->in_begin_rendering_clear;
-   cmd->in_clear_attachments = true;
-   vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
-                             filtered_count, filtered, rectCount, pRects);
+   hk_cmd_clear_attachments_emit(cmd, filtered_count, filtered, rectCount,
+                                 pRects);
    if (filtered != filtered_stack)
       free(filtered);
-   cmd->in_clear_attachments = false;
-   cmd->conditional_meta = false;
-   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
 /* Transfer entry points name their destination for the G17P transfer write
