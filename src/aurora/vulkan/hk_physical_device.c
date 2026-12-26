@@ -70,6 +70,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
+#include "aurora/lib/agx_d3dkmt_bridge.h"
 #include "aurora/lib/agx_bridge_vma.h"
 #endif
 
@@ -3433,8 +3434,20 @@ hk_GetPhysicalDeviceMemoryProperties2(
                   budget = used - MIN2(used, reserve - available);
                } else {
                   /* Round only the additional headroom to MiB. */
+                  uint64_t headroom_avail = available - reserve;
+#ifdef _WIN32
+                  /* Clamp available headroom by live KMD backing-pool free
+                   * bytes (carveout + elastic headroom) without double-
+                   * subtracting the OS RAM reserve from the dedicated pool. */
+                  uint64_t kmd_pool_free = 0;
+                  if (pdev->d3dkmt &&
+                      agx_d3dkmt_query_pool_free_bytes(&pdev->dev,
+                                                       &kmd_pool_free)) {
+                     headroom_avail = MIN2(headroom_avail, kmd_pool_free);
+                  }
+#endif
                   const uint64_t headroom = vk_physical_device_heap_budget(
-                     available - reserve, 0.9f, heap->size, 0);
+                     headroom_avail, 0.9f, heap->size, 0);
                   budget = used + headroom;
                }
                const uint64_t app_limit = hk_heap_app_limit(heap, internal);

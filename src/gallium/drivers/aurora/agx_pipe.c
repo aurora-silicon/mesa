@@ -5844,13 +5844,24 @@ agx_screen_init_common(struct agx_screen *agx_screen)
 
    agx_disk_cache_init(agx_screen);
 
+#ifdef _WIN32
+   /* Cap background Gallium shader compiler threads on Windows and mark them
+    * minimum-priority (BELOW_NORMAL + EcoQoS) so high-core Apple Silicon Macs
+    * do not spawn up to 16+ normal-priority workers contending with game render
+    * threads on performance cores. */
+   const unsigned num_threads =
+      CLAMP(util_get_cpu_caps()->nr_cpus / 2u, 1u, 4u);
+   const unsigned queue_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY |
+                                UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
+#else
    const unsigned num_threads =
       CLAMP(util_get_cpu_caps()->nr_cpus, 1u, 32u);
+   const unsigned queue_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY;
+#endif
    util_queue_init(&agx_screen->shader_compiler_queue, "agx_sh", 64,
-                   num_threads,
-                   UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                      UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
-                   NULL);
+                   num_threads, queue_flags, NULL);
 
    /* TODO: Refactor readonly data? */
    {

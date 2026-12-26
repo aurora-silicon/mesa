@@ -916,6 +916,12 @@ static void hk_host_qcopy_arm(struct hk_device *dev, struct hk_queue *queue,
 static void hk_host_qcopy_cancel_unarmed(struct hk_device *dev,
                                          struct hk_queue *queue,
                                          struct hk_host_qcopy_job *job);
+#ifdef _WIN32
+static VkResult hk_queue_ensure_drm_for_submit(struct hk_device *dev,
+                                               struct hk_queue *queue,
+                                               unsigned render_rq,
+                                               bool *replaced);
+#endif
 /*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
@@ -935,14 +941,17 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       VkResult status = vk_device_check_status(&dev->vk);
       if (status != VK_SUCCESS)
          return status;
-      /* Offload same-queue empty wait+signal (notably WSI vkQueuePresentKHR's
-       * render-done semaphore -> present-fence bridge) onto the winsys async
-       * worker so the main thread returns immediately and overlaps Frame N+1
-       * CPU recording with Frame N GPU execution. */
-      if (submit->wait_count <= 7 && submit->signal_count > 0 &&
+      /* Offload same-queue and cross-queue empty wait+signal (including WSI
+       * render-done -> present-fence and multi-queue D3D12 Fence::Wait/Signal
+       * on both standalone D3DKMT and runtime-bridge devices) via GPU-ordered
+       * WaitFromGpu + SignalFromGpu on this queue's FIFO WDDM context.
+       * When waits are present, also advance queue->drm.syncobj in the same
+       * SignalFromGpu call so QueueWaitIdle and subsequent empty submits stay
+       * strictly ordered behind any cross-queue wait. */
+      if (submit->wait_count <= 15 && submit->signal_count > 0 &&
           submit->signal_count <= 8) {
-         uint32_t wh[7], sh[8];
-         uint64_t wp[7], sp[8];
+         uint32_t wh[15], sh[8];
+         uint64_t wp[15], sp[8];
          uint32_t wcount = 0;
          bool ok = true;
          for (unsigned i = 0; i < submit->wait_count; ++i) {
@@ -958,6 +967,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                             : 0;
             wcount++;
          }
+         bool q_sync_already_in_sigs = false;
          for (unsigned i = 0; ok && i < submit->signal_count; ++i) {
             if (!vk_sync_type_is_drm_syncobj(submit->signals[i].sync->type)) {
                ok = false;
@@ -967,6 +977,26 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
             sp[i] = (submit->signals[i].sync->flags & VK_SYNC_IS_TIMELINE)
                        ? submit->signals[i].signal_value
                        : 0;
+            if (sh[i] == queue->drm.syncobj)
+               q_sync_already_in_sigs = true;
+         }
+         uint32_t total_sigs = submit->signal_count;
+         bool advance_queue_timeline = false;
+         uint64_t next_q_point = 0;
+         if (ok && wcount > 0) {
+            if (total_sigs < 8 && !q_sync_already_in_sigs &&
+                queue->drm.syncobj != 0 &&
+                queue->drm.timeline_value < UINT64_MAX) {
+               next_q_point = queue->drm.timeline_value + 1;
+               sh[total_sigs] = queue->drm.syncobj;
+               sp[total_sigs] = next_q_point;
+               total_sigs++;
+               advance_queue_timeline = true;
+            } else {
+               /* Keep QueueWaitIdle ordering airtight: fall back if we cannot
+                * piggyback queue->drm.syncobj onto the cross-queue signal. */
+               ok = false;
+            }
          }
          if (ok) {
             const bool empty_waits_internal =
@@ -976,26 +1006,46 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
             if (!empty_waits_internal)
                hk_gpu_waits_taint_signals(dev, submit->signal_count,
                                           submit->signals);
-            const uint64_t tok = hk_gpu_waits_begin_submit(
-               dev, submit->signal_count, submit->signals);
-            if (agx_d3dkmt_async_empty_submit(
-                   &dev->dev, p_atomic_read(&queue->drm.id),
-                   queue->drm.syncobj, queue->drm.timeline_value,
-                   wh, wp, wcount,
-                   sh, sp, submit->signal_count) == 0) {
-               hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
-               hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
-                                                    submit->waits);
-               hk_gpu_waits_end_submit(
-                  dev, queue, tok, submit->signal_count, submit->signals,
-                  VK_SUCCESS,
-                  empty_waits_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0,
-                  (empty_waits_internal && wcount == 0)
-                     ? queue->drm.timeline_value
-                     : 0);
-               return VK_SUCCESS;
+            for (unsigned attempt = 0; attempt < 2; ++attempt) {
+               const uint64_t tok = hk_gpu_waits_begin_submit(
+                  dev, submit->signal_count, submit->signals);
+               uint32_t qid = p_atomic_read(&queue->drm.id);
+               int ret = agx_d3dkmt_async_empty_submit(
+                  &dev->dev, qid, queue->drm.syncobj, queue->drm.timeline_value,
+                  wh, wp, wcount, sh, sp, total_sigs);
+               if (ret == 0) {
+                  if (advance_queue_timeline) {
+                     queue->drm.timeline_value = next_q_point;
+                     p_atomic_set(&queue->drm.non_kick_timeline_point,
+                                  next_q_point);
+                     if (!empty_waits_internal)
+                        queue->drm.external_wait_point = next_q_point;
+                  }
+                  hk_gpu_waits_forget_waits(dev, submit->wait_count,
+                                            submit->waits);
+                  hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                                       submit->waits);
+                  hk_gpu_waits_end_submit(
+                     dev, queue, tok, submit->signal_count, submit->signals,
+                     VK_SUCCESS,
+                     empty_waits_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0,
+                     (empty_waits_internal && wcount == 0)
+                        ? queue->drm.timeline_value
+                        : 0);
+                  return VK_SUCCESS;
+               }
+               int err = errno;
+               hk_gpu_waits_cancel_submit(dev, tok);
+               if (attempt == 0 && err == EAGAIN && qid == UINT32_MAX) {
+                  bool replaced = false;
+                  if (hk_queue_ensure_drm_for_submit(dev, queue, 0,
+                                                     &replaced) == VK_SUCCESS &&
+                      p_atomic_read(&queue->drm.id) != UINT32_MAX) {
+                     continue;
+                  }
+               }
+               break;
             }
-            hk_gpu_waits_cancel_submit(dev, tok);
          }
       }
       if (submit->wait_count > 0) {
@@ -1009,7 +1059,82 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       return queue_signal_empty_on_cpu(dev, queue, submit);
    }
 
-   case HK_EMPTY_SUBMIT_CPU_WAIT:
+   case HK_EMPTY_SUBMIT_CPU_WAIT: {
+      VkResult status = vk_device_check_status(&dev->vk);
+      if (status != VK_SUCCESS)
+         return status;
+      if (submit->wait_count <= 15) {
+         uint32_t wh[15];
+         uint64_t wp[15];
+         uint32_t wcount = 0;
+         bool ok = true;
+         for (unsigned i = 0; i < submit->wait_count; ++i) {
+            if (vk_sync_type_is_dummy(submit->waits[i].sync->type))
+               continue;
+            if (!vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type)) {
+               ok = false;
+               break;
+            }
+            wh[wcount] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
+            wp[wcount] = (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
+                            ? submit->waits[i].wait_value
+                            : 0;
+            wcount++;
+         }
+         if (ok && wcount == 0) {
+            hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+            hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                                 submit->waits);
+            return VK_SUCCESS;
+         }
+         if (ok) {
+            uint32_t qid = p_atomic_read(&queue->drm.id);
+            /* Fast zero-syscall check if every wait is already retired. */
+            if (agx_d3dkmt_async_empty_submit(
+                   &dev->dev, qid, queue->drm.syncobj,
+                   queue->drm.timeline_value, wh, wp, wcount, NULL, NULL,
+                   0) == 0) {
+               hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+               hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                                    submit->waits);
+               return VK_SUCCESS;
+            }
+            /* Waits are still in flight on GPU: queue GPU WaitFromGpu +
+             * SignalFromGpu(queue->drm.syncobj, next_point) so QueueWaitIdle
+             * and subsequent submits wait on GPU without stalling the CPU. */
+            if (errno == EBUSY && queue->drm.syncobj != 0 &&
+                queue->drm.timeline_value < UINT64_MAX) {
+               if (qid == UINT32_MAX) {
+                  bool replaced = false;
+                  if (hk_queue_ensure_drm_for_submit(dev, queue, 0,
+                                                     &replaced) == VK_SUCCESS)
+                     qid = p_atomic_read(&queue->drm.id);
+               }
+               if (qid != UINT32_MAX) {
+                  const bool empty_waits_internal =
+                     !hk_queue_has_pending_external_wait(dev, queue) &&
+                     (hk_queue_waits_known_internal(queue, submit) ||
+                      hk_submit_waits_host_or_gpu_internal(dev, submit));
+                  uint64_t next_q_point = queue->drm.timeline_value + 1;
+                  if (agx_d3dkmt_async_empty_submit(
+                         &dev->dev, qid, queue->drm.syncobj,
+                         queue->drm.timeline_value, wh, wp, wcount,
+                         &queue->drm.syncobj, &next_q_point, 1) == 0) {
+                     queue->drm.timeline_value = next_q_point;
+                     p_atomic_set(&queue->drm.non_kick_timeline_point,
+                                  next_q_point);
+                     if (!empty_waits_internal)
+                        queue->drm.external_wait_point = next_q_point;
+                     hk_gpu_waits_forget_waits(dev, submit->wait_count,
+                                               submit->waits);
+                     hk_queue_clear_binary_waits_host_seq(
+                        dev, submit->wait_count, submit->waits);
+                     return VK_SUCCESS;
+                  }
+               }
+            }
+         }
+      }
       if (vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                             VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS)
          return vk_error(dev, VK_ERROR_DEVICE_LOST);
@@ -1017,6 +1142,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
                                            submit->waits);
       return vk_device_check_status(&dev->vk);
+   }
 
    case HK_EMPTY_SUBMIT_TIMELINE:
       break;

@@ -1702,29 +1702,58 @@ install_slot(struct agx_d3dkmt_fns *f, unsigned slot)
  * bridge mode where ws->device is a sentinel.  Throttled, because DXVK
  * re-queries the budget frequently and this crosses into the kernel.
  * ------------------------------------------------------------------------- */
-uint64_t
-agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+#define AGX_POOL_CACHE_SLOTS 8u
+
+struct agx_pool_cache_entry {
+   bool valid;
+   bool ok;
+   uint64_t luid_key;
+   ULONGLONG deadline;
+   uint64_t bytes;
+};
+
+static SRWLOCK g_pool_cache_lock = SRWLOCK_INIT;
+static struct agx_pool_cache_entry g_pool_cache[AGX_POOL_CACHE_SLOTS];
+
+bool
+agx_d3dkmt_query_pool_free_bytes(struct agx_device *dev, uint64_t *out_bytes)
 {
-   static ULONGLONG cache_deadline;
-   static uint64_t cache_value;
    struct agx_d3dkmt_winsys *ws;
    struct {
       struct agxw_escape_header header;
       struct agxw_escape_pool pool;
    } blob;
    struct agx_kmt_escape escape;
-   ULONGLONG now;
 
-   if (dev == NULL)
-      return 0;
-   now = GetTickCount64();
-   if (cache_deadline != 0 && now < cache_deadline)
-      return cache_value;
+   if (out_bytes != NULL)
+      *out_bytes = 0;
+   if (dev == NULL || dev->hdev == NULL)
+      return false;
 
    ws = agx_d3dkmt_ws(dev);
    if (ws == NULL || ws->fns.Escape == NULL || ws->adapter == 0)
-      return 0;
+      return false;
 
+   const uint64_t luid_key =
+      ((uint64_t)(uint32_t)ws->luid.HighPart << 32) | ws->luid.LowPart;
+   const ULONGLONG now = GetTickCount64();
+
+   AcquireSRWLockShared(&g_pool_cache_lock);
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key &&
+          g_pool_cache[i].deadline != 0 && now < g_pool_cache[i].deadline) {
+         const bool cached_ok = g_pool_cache[i].ok;
+         const uint64_t cached_bytes = g_pool_cache[i].bytes;
+         ReleaseSRWLockShared(&g_pool_cache_lock);
+         if (out_bytes != NULL)
+            *out_bytes = cached_ok ? cached_bytes : 0;
+         return cached_ok;
+      }
+   }
+   ReleaseSRWLockShared(&g_pool_cache_lock);
+
+   /* Issue the read-only adapter-scoped escape outside g_pool_cache_lock so
+    * this lock never nests outside bridge g_context_gate or kernel calls. */
    memset(&blob, 0, sizeof(blob));
    blob.header.magic = AGXW_ESCAPE_MAGIC;
    blob.header.version = AGXW_ESCAPE_VERSION;
@@ -1733,23 +1762,65 @@ agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
 
    memset(&escape, 0, sizeof(escape));
    escape.hAdapter = ws->adapter;
-   escape.hDevice = 0; /* adapter-scoped: ws->device is a bridge sentinel */
+   escape.hDevice = 0; /* adapter-scoped: ws->device may be a bridge sentinel */
    escape.pPrivateDriverData = &blob;
    escape.PrivateDriverDataSize = (uint32_t)sizeof(blob);
 
-   if (!AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) || blob.header.status != 0) {
-      /* Fail soft: caller keeps its previous (synthetic) budget. Re-probe
-       * after the throttle so a late BackingPoolReady is picked up. */
-      cache_deadline = now + 500ull;
-      cache_value = 0;
-      return 0;
+   bool ok = false;
+   uint64_t free_bytes = 0;
+   if (AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) && blob.header.status == 0 &&
+       blob.pool.page_size > 0) {
+      const uint64_t free_pages = (uint64_t)blob.pool.cached_free_pages +
+                                  (uint64_t)blob.pool.noncached_free_pages;
+      if (free_pages <= UINT64_MAX / (uint64_t)blob.pool.page_size) {
+         free_bytes = free_pages * (uint64_t)blob.pool.page_size;
+         ok = true;
+      }
    }
 
-   cache_value = ((uint64_t)blob.pool.cached_free_pages +
-                  (uint64_t)blob.pool.noncached_free_pages) *
-                 (uint64_t)blob.pool.page_size;
-   cache_deadline = now + 200ull;
-   return cache_value;
+   /* Date the TTL from before the escape so a slow call cannot extend reuse.
+    * On failure, back off for 500 ms so a late BackingPoolReady is picked up. */
+   const ULONGLONG next_deadline = now + (ok ? 200ull : 500ull);
+   AcquireSRWLockExclusive(&g_pool_cache_lock);
+   unsigned slot = 0;
+   unsigned free_slot = AGX_POOL_CACHE_SLOTS;
+   ULONGLONG oldest_deadline = UINT64_MAX;
+   bool matched = false;
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key) {
+         slot = i;
+         matched = true;
+         break;
+      }
+      if (!g_pool_cache[i].valid) {
+         if (free_slot == AGX_POOL_CACHE_SLOTS)
+            free_slot = i;
+      } else if (g_pool_cache[i].deadline < oldest_deadline) {
+         oldest_deadline = g_pool_cache[i].deadline;
+         slot = i;
+      }
+   }
+   if (!matched && free_slot < AGX_POOL_CACHE_SLOTS)
+      slot = free_slot;
+   g_pool_cache[slot] = (struct agx_pool_cache_entry){
+      .valid = true,
+      .ok = ok,
+      .luid_key = luid_key,
+      .deadline = next_deadline,
+      .bytes = ok ? free_bytes : 0,
+   };
+   ReleaseSRWLockExclusive(&g_pool_cache_lock);
+
+   if (out_bytes != NULL)
+      *out_bytes = ok ? free_bytes : 0;
+   return ok;
+}
+
+uint64_t
+agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+{
+   uint64_t bytes = 0;
+   return agx_d3dkmt_query_pool_free_bytes(dev, &bytes) ? bytes : 0;
 }
 
 bool
