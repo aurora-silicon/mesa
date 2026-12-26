@@ -25,11 +25,15 @@
  * every offsetof pairwise. If Microsoft ever changes a layout, that test
  * fails; it is never "checked by hand".
  *
- * SCOPE: only 64-bit Windows (aarch64 and x86_64). On _WIN32 the SDK's own
- * D3DKMT_PTR(Type,Name) macro expands to a plain `Type Name;` and
- * D3DKMT_ALIGN64 expands to nothing (VERIFIED d3dukmdt.h:168-178), so the
- * plain field declarations below ARE the Microsoft layout -- there is no
- * 32-bit thunking shape to reproduce.
+ * SCOPE: 64-bit Windows (aarch64 and x86_64) and 32-bit WoW64 Windows (i686).
+ * Under user-mode _WIN32 (both 32-bit and 64-bit), the SDK's D3DKMT_PTR(Type,
+ * Name) macro expands to a plain native `Type Name;` and D3DKMT_ALIGN64
+ * expands to nothing (d3dukmdt.h:168-178); SysWOW64 gdi32.dll thunks the
+ * 32-bit D3DKMT structs to the 64-bit kernel while passing KMD private driver
+ * data through verbatim. On Windows i686, uint64_t is 8-byte aligned and
+ * AGX_KMT_API expands to __stdcall (matching APIENTRY), so every vendored
+ * struct and thunk signature matches the SDK on both 32-bit and 64-bit targets
+ * (enforced by agx_d3dkmt_conformance.cpp).
  *
  * NAMING: Microsoft field names are kept verbatim so the conformance test's
  * offsetof pairs can be written mechanically, and so a reader can diff this

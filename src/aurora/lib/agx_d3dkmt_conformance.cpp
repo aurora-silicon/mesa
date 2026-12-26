@@ -7,8 +7,8 @@
  * ABI conformance gate for agx_d3dkmt.h's vendored D3DKMT declarations.
  *
  * This TU is NEVER part of the Mesa build (no meson target references it).
- * It is compiled -- syntax-only, by the same aarch64-w64-mingw32 cross
- * compiler the real build uses -- by
+ * It is compiled -- syntax-only, by the same cross compilers the real builds
+ * use (aarch64-w64-mingw32 and i686-w64-mingw32) -- by
  * gpu/honeykrisp-port/tests/run-host-tests.sh, which points -I at an
  * isolated copy of the three real Windows SDK headers
  * (shared/d3dkmthk.h, shared/d3dkmdt.h, shared/d3dukmdt.h). Those three
@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdbool>
 #include <cstdint>
+#include <type_traits>
 
 namespace vend {
 #include "agx_d3dkmt.h"
@@ -50,6 +51,9 @@ static_assert(sizeof(D3DGPU_VIRTUAL_ADDRESS) == sizeof(vend::agx_kmt_gpuva),
               "gpuva");
 static_assert(sizeof(D3DGPU_SIZE_T) == sizeof(vend::agx_kmt_gpusize), "gpusize");
 static_assert(sizeof(NTSTATUS) == sizeof(vend::agx_kmt_status), "status");
+static_assert(std::is_same<void(APIENTRY *)(void *),
+                           void(AGX_KMT_API *)(void *)>::value,
+              "calling convention mismatch: APIENTRY vs AGX_KMT_API");
 CHECK_SIZE(LUID, agx_kmt_luid);
 CHECK_OFF(LUID, agx_kmt_luid, LowPart);
 CHECK_OFF(LUID, agx_kmt_luid, HighPart);
@@ -297,6 +301,8 @@ CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, OffsetInPages);
 CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, SizeInPages);
 CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, Protection);
 CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, DriverProtection);
+CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, Reserved0);
+CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, Reserved1);
 CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, VirtualAddress);
 CHECK_OFF(D3DDDI_MAPGPUVIRTUALADDRESS, agx_kmt_mapgpuva, PagingFenceValue);
 
@@ -306,6 +312,8 @@ CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, hContext);
 CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, hFenceObject);
 CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, NumOperations);
 CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, Operations);
+CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, Reserved0);
+CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, Reserved1);
 CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, FenceValue);
 CHECK_OFF(D3DKMT_UPDATEGPUVIRTUALADDRESS, agx_kmt_updategpuva, Flags);
 
@@ -368,6 +376,16 @@ static_assert(offsetof(D3DDDI_SYNCHRONIZATIONOBJECTINFO2,
                  offsetof(vend::agx_kmt_syncobjinfo2,
                           MonitoredFence.InitialFenceValue),
               "MonitoredFence.InitialFenceValue");
+static_assert(offsetof(D3DDDI_SYNCHRONIZATIONOBJECTINFO2,
+                       MonitoredFence.FenceValueGPUVirtualAddress) ==
+                 offsetof(vend::agx_kmt_syncobjinfo2,
+                          MonitoredFence.FenceValueGPUVirtualAddress),
+              "MonitoredFence.FenceValueGPUVirtualAddress");
+static_assert(offsetof(D3DDDI_SYNCHRONIZATIONOBJECTINFO2,
+                       MonitoredFence.EngineAffinity) ==
+                 offsetof(vend::agx_kmt_syncobjinfo2,
+                          MonitoredFence.EngineAffinity),
+              "MonitoredFence.EngineAffinity");
 
 CHECK_SIZE(D3DKMT_CREATESYNCHRONIZATIONOBJECT2, agx_kmt_createsyncobj2);
 CHECK_OFF(D3DKMT_CREATESYNCHRONIZATIONOBJECT2, agx_kmt_createsyncobj2, hDevice);
