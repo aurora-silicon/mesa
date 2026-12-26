@@ -1022,6 +1022,10 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* Pressure-aware early vertex output writeout on 192-half AGX3B GPUs:
+    * skip agx3_sink_vertex_outputs() and schedule ST_VARY stores early so
+    * per-output live ranges retire immediately after their producers. */
+   bool early_vertex_outputs;
    /* Set by agx_pressure_schedule() when it left a compute block above the
     * targeted occupancy tier because the block has texture reads and no buffer
     * loads. */
