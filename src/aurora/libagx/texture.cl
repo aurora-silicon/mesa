@@ -224,7 +224,7 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
                   ((d.layer_stride_sw / bytes_per_sample_B) >> samples_log2);
    }
 
-   uint total_sa = (total_px << samples_log2) + sample_idx;
+   uint total_sa = is_msaa ? ((total_px << samples_log2) + sample_idx) : total_px;
 
    if (return_index)
       return total_sa;
@@ -267,27 +267,34 @@ libagx_bound_image_texel_address(uint4 base, uint4 layout, uint4 coord,
 }
 
 /* Validate that a Gen9/Gen10 PBE descriptor describes an uncompressed,
- * non-extended, non-interchange image whose texel blocksize matches the
- * shader's bytes_per_sample_B.  Software-lowered image atomics and coherent
- * memory-path image accesses multiply the tiled pixel index by the shader's
- * bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16), a null
- * PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound, addressing
- * through the PBE would stretch 2x-8x past the image BO into adjacent GPU
- * allocations.
+ * non-interchange, non-linear-extended image whose texel blocksize matches
+ * the shader's bytes_per_sample_B.  Software-lowered image atomics and
+ * coherent memory-path image accesses multiply the tiled pixel index by the
+ * shader's bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16),
+ * a null PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound,
+ * addressing through the PBE would stretch 2x-8x past the image BO into
+ * adjacent GPU allocations.
  *
  * Gen9 and Gen10 PBE descriptors share bit positions for Layout [5:4],
- * Channels [12:6], and Extended [127].
+ * Channels [12:6], and Extended [127].  Mipmapped uncompressed descriptors
+ * also set Extended [127] for their mip-chain words while keeping atomic_sw
+ * intact, so check the Compressed bit (word0[61] = w1[29] on Gen10,
+ * word0[59] = w1[27] on Gen9) and reject Extended only on linear layouts
+ * (Gen9 linear 2D arrays, which omit atomic_sw).
  */
 bool
 libagx_pbe_atomic_valid_gen9(constant const struct agx_pbe_gen9_packed *ptr,
-                             uint bytes_per_sample_B)
+                             uint bytes_per_sample_B, bool gen10)
 {
    const uint w0 = ptr->opaque[0];
    const uint layout = (w0 >> 4) & 0x3u;
    const uint channels = (w0 >> 6) & 0x7fu;
+   const bool compressed =
+      (ptr->opaque[1] & (gen10 ? (1u << 29) : (1u << 27))) != 0;
    const bool extended = (ptr->opaque[3] & (1u << 31)) != 0;
 
-   if (extended || layout == AGX_LAYOUT_INTERCHANGE)
+   if (compressed || layout == AGX_LAYOUT_INTERCHANGE ||
+       (layout == AGX_LAYOUT_LINEAR && extended))
       return false;
 
    if (bytes_per_sample_B == 4)
@@ -337,11 +344,29 @@ libagx_image_texel_address_gen9(
    const uint tile_height_px = 1u << ((sw >> 31) & 0xfu);
    const uint layer_stride_B = (uint)((sw >> 35) & 0x7ffffffu) << 7;
 
+   if (bytes_per_sample_B == 0) {
+      const uint channels = (ptr->opaque[0] >> 6) & 0x7fu;
+      if (channels == AGX_CHANNELS_R32G32B32A32)
+         bytes_per_sample_B = 16;
+      else if (channels == AGX_CHANNELS_R32G32 ||
+               channels == AGX_CHANNELS_R16G16B16A16)
+         bytes_per_sample_B = 8;
+      else if (channels >= AGX_CHANNELS_R32 &&
+               channels <= AGX_CHANNELS_R8G8B8A8)
+         bytes_per_sample_B = 4;
+      else if (channels >= AGX_CHANNELS_R16 &&
+               channels <= AGX_CHANNELS_R5G5B5A1)
+         bytes_per_sample_B = 2;
+      else
+         bytes_per_sample_B = 1;
+   }
+   const uint shift_B = __builtin_ctz(bytes_per_sample_B);
+
    uint total_px;
    if (is_1d) {
       total_px = coord.x;
    } else if (linear) {
-      total_px = coord.y * (linear_stride_B / bytes_per_sample_B) + coord.x;
+      total_px = coord.y * (linear_stride_B >> shift_B) + coord.x;
    } else {
       const uint width_px = max(width_px_lod0 >> level, 1u);
       /* libcl's generic align() asserts dynamically that its alignment is a
@@ -361,15 +386,16 @@ libagx_image_texel_address_gen9(
 
    if (is_layered) {
       total_px += coord[is_1d ? 1 : 2] *
-                  ((layer_stride_B / bytes_per_sample_B) >> samples_log2);
+                  ((layer_stride_B >> shift_B) >> samples_log2);
    }
 
-   const uint total_sa = (total_px << samples_log2) + sample_idx;
+   const uint total_sa =
+      is_msaa ? ((total_px << samples_log2) + sample_idx) : total_px;
    if (return_index)
       return total_sa;
 
    return (buffer + (is_msaa ? 0 : level_offset_B)) +
-          (uint64_t)total_sa * bytes_per_sample_B;
+          ((uint64_t)total_sa << shift_B);
 }
 
 /* eMRT writes MS images through a linear PBE view. Its native descriptor

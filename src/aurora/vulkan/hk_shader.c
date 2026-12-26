@@ -13386,11 +13386,15 @@ hk_mark_derefs_in_bounds(nir_shader *nir, nir_variable_mode modes)
                                      nir_metadata_all, &modes);
 }
 
-/* See image_load_needs_memory_path() in hk_nir_lower_descriptors.c: the
- * multi-cluster AGX2 GPUs (G13 and G14 Pro/Max/Ultra). */
+/* See image_access_needs_memory_path() in hk_nir_lower_descriptors.c:
+ * multi-cluster AGX2 GPUs (G13 and G14 Pro/Max/Ultra) and multi-die GPUs
+ * (G17D / M5 Ultra), where PBE stores and texture-path loads are not coherent
+ * across clusters/dies even with device-scope barriers. */
 static bool
 hk_coherent_images_in_memory(const struct agx_device *dev)
 {
+   if (dev->params.num_dies > 1)
+      return true;
    return agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX2 &&
           dev->params.num_clusters_total > 1;
 }

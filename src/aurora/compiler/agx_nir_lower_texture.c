@@ -3952,8 +3952,9 @@ txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
 
 static bool
 lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
-                                 UNUSED void *data)
+                                 void *data)
 {
+   const struct agx_texture_lower_options *options = data;
    bool swap;
    if (intr->intrinsic == nir_intrinsic_bindless_image_atomic)
       swap = false;
@@ -3982,8 +3983,9 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
 
    const unsigned blocksize_B = util_format_get_blocksize(format);
    nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
-   nir_def *valid =
-      libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
+   nir_def *valid = libagx_pbe_atomic_valid_gen9(
+      b, desc_address, nir_imm_int(b, blocksize_B),
+      nir_imm_bool(b, options->gen10));
    const bool result_used = !list_is_empty(&intr->def.uses);
    nir_def *zero = result_used ? nir_imm_zero(b, num_comps, bit_size) : NULL;
 
@@ -4046,7 +4048,8 @@ lower_bindless_image_atomic64_load_store(nir_builder *b,
       nir_def *desc_address =
          nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
       nir_def *valid = libagx_pbe_atomic_valid_gen9(
-         b, desc_address, nir_imm_int(b, util_format_get_blocksize(format)));
+         b, desc_address, nir_imm_int(b, util_format_get_blocksize(format)),
+         nir_imm_bool(b, options->gen10));
       nir_push_if(b, valid);
    }
 
@@ -4113,9 +4116,16 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
    bool layered = nir_intrinsic_image_array(intr) ||
                   (dim == GLSL_SAMPLER_DIM_CUBE) ||
                   (dim == GLSL_SAMPLER_DIM_3D);
-   assert((return_index && !layered) || format != PIPE_FORMAT_NONE);
+   const bool dynamic_blocksize =
+      format == PIPE_FORMAT_NONE && !return_index && (gen9 || gen10) &&
+      dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS;
+   assert((return_index && !layered) || format != PIPE_FORMAT_NONE ||
+          dynamic_blocksize);
 
-   nir_def *blocksize_B = nir_imm_int(b, util_format_get_blocksize(format));
+   nir_def *blocksize_B =
+      nir_imm_int(b, format == PIPE_FORMAT_NONE
+                        ? 0
+                        : util_format_get_blocksize(format));
 
    if (dim == GLSL_SAMPLER_DIM_BUF && return_index) {
       return nir_channel(b, coord, 0);
@@ -5794,7 +5804,8 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
 
    if (gen9 || options.gen10) {
       NIR_PASS(progress, s, nir_shader_intrinsics_pass,
-               lower_agx3_bindless_image_atomic, nir_metadata_none, NULL);
+               lower_agx3_bindless_image_atomic, nir_metadata_none,
+               (void *)&options);
    }
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);

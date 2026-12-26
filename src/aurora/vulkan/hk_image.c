@@ -585,6 +585,79 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * ASAHI_MESA_DEBUG=nocompress to disable compression globally. */
 
 static bool
+hk_pipe_format_uses_coherent_memory_path(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R64_SINT:
+   case PIPE_FORMAT_R64_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* On multi-die GPUs, coherent storage images access texels directly in device
+ * memory (hk_coherent_images_in_memory()), which requires uncompressed storage
+ * layouts for any format (or compatible view format) that can take that path.
+ * Formats that never take the coherent memory path (such as non-mutable RGBA8,
+ * B10G11R11, R8, RG8, or mutable images whose format list excludes them) keep
+ * compressed storage layouts. */
+static bool
+hk_storage_image_needs_uncompressed_for_coherency(const struct agx_device *dev,
+                                                  VkFormat format,
+                                                  VkImageCreateFlags flags,
+                                                  VkImageUsageFlags usage,
+                                                  const void *pNext)
+{
+   if (dev->params.num_dies <= 1 || !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      return false;
+
+   const enum pipe_format p_format = hk_format_to_pipe_format(format);
+   if (hk_pipe_format_uses_coherent_memory_path(p_format))
+      return true;
+
+   if (!(flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      return false;
+
+   const struct VkImageFormatListCreateInfo *list =
+      pNext ? vk_find_struct_const(pNext, IMAGE_FORMAT_LIST_CREATE_INFO) : NULL;
+   if (list && list->viewFormatCount) {
+      for (unsigned i = 0; i < list->viewFormatCount; ++i) {
+         if (list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+            continue;
+         if (hk_pipe_format_uses_coherent_memory_path(
+                hk_format_to_pipe_format(list->pViewFormats[i])))
+            return true;
+      }
+      return false;
+   }
+
+   /* Mutable without a format list allows views of any same-blocksize format
+    * (e.g. R8G8B8A8_UNORM viewed as R32_UINT or R16G16_SFLOAT). */
+   const unsigned blocksize_B = util_format_get_blocksize(p_format);
+   return blocksize_B == 2 || blocksize_B == 4 || blocksize_B == 8 ||
+          blocksize_B == 16;
+}
+
+static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                                  const VkImageCreateInfo *info,
                                  bool float_image_atomics)
@@ -642,6 +715,10 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * descriptor is byte-identical to the end-of-tile one, so there is no
     * descriptor bit to fix this with. */
    if (agx_chip_native_agx3(dev->chip))
+      return false;
+
+   if (hk_storage_image_needs_uncompressed_for_coherency(
+          dev, info->format, info->flags, info->usage, info->pNext))
       return false;
 
    /* Chips with agx_chip_m5_layer_operand() (G17S/G17C) keep layered storage
@@ -837,6 +914,8 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
                                      const void *pNext)
 {
    if ((dev->debug & AGX_DBG_NOCOMPRESS) ||
+       hk_storage_image_needs_uncompressed_for_coherency(
+          dev, format, flags, usage, pNext) ||
        !hk_g17p_shared_compression_shape(dev->chip, format, type, flags,
                                          usage) ||
        !hk_g17p_store_class_matches(dev, format))
@@ -1602,9 +1681,11 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       allow_agx3 = false;
 
    const bool allow_storage_compress =
-      m5_storage || g17p_storage_rt ||
-      (g17p_shared &&
-       hk_m5_shared_storage_compression_supported(dev->chip, info->format));
+      !hk_storage_image_needs_uncompressed_for_coherency(
+         dev, info->format, info->flags, info->usage, info->pNext) &&
+      (m5_storage || g17p_storage_rt ||
+       (g17p_shared &&
+        hk_m5_shared_storage_compression_supported(dev->chip, info->format)));
 
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,

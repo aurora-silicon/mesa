@@ -130,7 +130,8 @@ TEST(ImageAtomicMetadata, SidebandLeavesBufferAtomics)
 static unsigned
 count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
                              enum pipe_format format, unsigned bit_size,
-                             bool swap, uint32_t pbe_w0, uint32_t pbe_w3)
+                             bool swap, uint32_t pbe_w0, uint32_t pbe_w1,
+                             uint32_t pbe_w3)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "pbe atomic blocksize guard");
@@ -166,8 +167,9 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
    }
    while (nir_opt_constant_folding(b.shader)) {}
 
-   /* Substitute the PBE's word 0 (layout/channels) and word 3 (extended) so
-    * constant folding + dead-CF can evaluate the guard statically. */
+   /* Substitute the PBE's word 0 (layout/channels), word 1 (compressed), and
+    * word 3 (extended) so constant folding + dead-CF can evaluate the guard
+    * statically. */
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -181,6 +183,9 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
          if (addr == base) {
             b.cursor = nir_before_instr(instr);
             nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w0));
+         } else if (addr == base + 4) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w1));
          } else if (addr == base + 12) {
             b.cursor = nir_before_instr(instr);
             nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w3));
@@ -214,7 +219,7 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
 
 TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
 {
-   const uint32_t linear = 1u << 4; /* AGX_LAYOUT_LINEAR */
+   const uint32_t linear = 0u << 4; /* AGX_LAYOUT_LINEAR */
    const uint32_t tiled = 2u << 4; /* AGX_LAYOUT_GPU */
    const uint32_t interchange = 3u << 4; /* AGX_LAYOUT_INTERCHANGE */
    const uint32_t ch_r8 = 0x00u << 6;
@@ -226,99 +231,109 @@ TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
 
    for (unsigned generation : {9u, 10u}) {
       SCOPED_TRACE(generation);
-      /* 32-bit atomic: only 4-byte-per-texel uncompressed non-extended PBEs
-       * may run; R8/R16/zeroed/R32G32/extended/interchange are dropped. */
+      const uint32_t compressed = generation == 10u ? (1u << 29) : (1u << 27);
+      const uint32_t mipmapped = generation == 10u ? (1u << 28) : (1u << 26);
+
+      /* 32-bit atomic: uncompressed single-level and mipmapped PBEs (which set
+       * Extended without Compressed) may run; R8/R16/zeroed/R32G32/compressed/
+       * linear-extended/interchange are dropped. */
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32, 0),
+                                             tiled | ch_r32, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_rgba8, 0),
+                                             tiled | ch_rgba8, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r8, 0),
+                                             tiled | ch_r32, mipmapped,
+                                             extended),
+                1u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
+                                             PIPE_FORMAT_R32_UINT, 32, false,
+                                             tiled | ch_r8, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r16, 0),
+                                             tiled | ch_r16, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             0, 0),
+                                             0, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32g32, 0),
+                                             tiled | ch_r32g32, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32, extended),
+                                             tiled | ch_r32, compressed,
+                                             extended),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             interchange | ch_r32, 0),
+                                             interchange | ch_r32, 0, 0),
                 0u);
 
       /* 64-bit atomic: accepts 8-byte-per-texel PBE, rejects 4-byte R32. */
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R64_UINT, 64, false,
-                                             tiled | ch_r32g32, 0),
+                                             tiled | ch_r32g32, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R64_UINT, 64, false,
-                                             tiled | ch_r32, 0),
+                                             tiled | ch_r32, 0, 0),
                 0u);
 
       /* Storage texel buffer (GLSL_SAMPLER_DIM_BUF) atomics (#2664):
        * linear PBE carries the view's texel size; reject narrower, wider,
-       * zeroed, extended, or interchange views on both atomic and swap. */
+       * zeroed, linear-extended, or interchange views on both atomic and swap. */
       for (bool swap : {false, true}) {
          SCOPED_TRACE(swap);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32, 0),
+                      32, swap, linear | ch_r32, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_rgba8, 0),
+                      32, swap, linear | ch_rgba8, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r8, 0),
+                      32, swap, linear | ch_r8, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r16, 0),
+                      32, swap, linear | ch_r16, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, 0, 0),
+                      32, swap, 0, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32g32, 0),
+                      32, swap, linear | ch_r32g32, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32, extended),
+                      32, swap, linear | ch_r32, 0, extended),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, interchange | ch_r32, 0),
+                      32, swap, interchange | ch_r32, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r32g32, 0),
+                      64, swap, linear | ch_r32g32, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r8, 0),
+                      64, swap, linear | ch_r8, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r32, 0),
+                      64, swap, linear | ch_r32, 0, 0),
                    0u);
       }
    }
