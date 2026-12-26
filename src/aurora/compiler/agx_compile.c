@@ -31341,6 +31341,48 @@ agx_weighted_waits(const struct agx_shader_info *info)
 }
 
 /*
+ * Spill-reduction acceptance for structural NIR pressure passes
+ * (phi-load sinking and disjoint-phi packing): accept standard sampled-sched
+ * wins, and also accept large stack-op reductions (>= 16 fewer spill/fill ops)
+ * that keep scratch, occupancy, and instruction bounds intact while adding at
+ * most one loop-weighted scoreboard wait point per 8 eliminated stack ops.
+ */
+static bool
+agx_nir_pressure_spill_better(const struct agx_shader_info *base,
+                              const struct agx_shader_info *cand)
+{
+   if (agx_m5_sampled_sched_better(base, cand))
+      return true;
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   const unsigned base_scratch = agx_effective_scratch_B(base);
+   const unsigned cand_scratch = agx_effective_scratch_B(cand);
+   if (cand_spills + 16u > base_spills || cand_scratch > base_scratch)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   if (cand_threads < base_threads)
+      return false;
+
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
+   if (cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack ||
+       cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
+      return false;
+
+   return agx_weighted_waits(cand) <=
+          agx_weighted_waits(base) + (base_spills - cand_spills) / 8u;
+}
+
+/*
  * Whether a trial's waits cost no more than before. It may add waits outside
  * loops, which a thread reaches once, if it removes enough of them from loops
  * or only moves them to branches, and nothing else grows.
@@ -32612,6 +32654,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if (hoist_window && nir->info.stage == MESA_SHADER_VERTEX &&
        agx_shader_profile(nir)->skin_shadow)
       hoist_window = 0;
+   const unsigned default_hoist_window = hoist_window;
    unsigned selected_hoist_ra_cap = 0;
    unsigned hoist_max_dist = 0;
    unsigned selected_budget = rt_budget;
@@ -33307,16 +33350,26 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * regressing occupancy or scoreboard bounds. When non-spilling, accept
     * only when occupancy strictly lifts (or when nr_gprs strictly drops at
     * <= instrs/native/loads/carriers/cf_drains) with zero spills/scratch. */
+   enum {
+      NIR_PRESSURE_PHI_LOADS = 0,
+      NIR_PRESSURE_PACK_DISJOINT_PHIS,
+      NIR_PRESSURE_SINK_LCA,
+      NIR_PRESSURE_HOIST_FANIN,
+      NIR_PRESSURE_SINK_LOOPS,
+      NIR_PRESSURE_COUNT,
+   };
    nir_shader *phi_loads_nir = NULL;
+   nir_shader *pack_phis_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
    bool nir_pressure_improved = false;
    if (agx3_main && impl->function->is_entrypoint) {
-      nir_shader **owned[4] = {&phi_loads_nir, &lca_nir, &hoist_nir,
-                               &sink_loop_nir};
+      nir_shader **owned[NIR_PRESSURE_COUNT] = {
+         &phi_loads_nir, &pack_phis_nir, &lca_nir, &hoist_nir, &sink_loop_nir,
+      };
 
-      for (unsigned pi = 0; pi < 4; ++pi) {
+      for (unsigned pi = 0; pi < NIR_PRESSURE_COUNT; ++pi) {
          if (agx_compile_should_abort())
             break;
          const bool is_spilling =
@@ -33351,15 +33404,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          if (!is_spilling && !high_gpr_occ)
             continue;
 
-         if (pi == 0) {
+         if (pi == NIR_PRESSURE_PHI_LOADS) {
             if (impl->num_blocks < 5 || !agx_nir_has_phi_load_candidate(nir))
                continue;
-         } else if (pi == 1) {
+         } else if (pi == NIR_PRESSURE_PACK_DISJOINT_PHIS) {
+            if (impl->num_blocks < 5 ||
+                !agx_nir_has_pack_disjoint_phi_candidate(nir))
+               continue;
+         } else if (pi == NIR_PRESSURE_SINK_LCA) {
             if (impl->num_blocks < 3 ||
                 (is_spilling && m5_fragment && !agx3b_main &&
                  agx_nir_has_loop(nir)))
                continue;
-         } else if (pi == 2) {
+         } else if (pi == NIR_PRESSURE_HOIST_FANIN) {
             if (!is_spilling && !(agx3b_main && near_occ_cliff) &&
                 out->nr_gprs < 152)
                continue;
@@ -33377,14 +33434,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          cand_nir->options = nir->options;
 
          bool changed = false;
-         if (pi == 0) {
+         if (pi == NIR_PRESSURE_PHI_LOADS) {
             changed = agx_nir_opt_phi_loads(cand_nir);
             if (changed)
                nir_opt_dce(cand_nir);
-         } else if (pi == 1) {
+         } else if (pi == NIR_PRESSURE_PACK_DISJOINT_PHIS) {
+            changed = agx_nir_opt_pack_disjoint_phis(cand_nir);
+            if (changed)
+               nir_opt_dce(cand_nir);
+         } else if (pi == NIR_PRESSURE_SINK_LCA) {
             changed = agx_nir_opt_sink_to_lca_ex(cand_nir, key->dev.encoding,
                                                  is_spilling);
-         } else if (pi == 2) {
+         } else if (pi == NIR_PRESSURE_HOIST_FANIN) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
             changed = agx_nir_opt_sink_past_loops_ex(
@@ -33405,11 +33466,163 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
          bool shifted = false;
+         bool fresh_defaults_win = false;
+         bool sampled_cap_off_win = false;
+         unsigned off_remat_cap = 0;
+         bool unhoist_nir_win = false;
+         unsigned fresh_hoist_max_dist = hoist_max_dist;
          ok = ok && agx_compile_function_nir(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
             selected_sampled_cap, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, selected_sched_mode, hoist_window,
             selected_hoist_ra_cap, 0, 0, 0, NULL, NULL);
+
+         /* Structural NIR pressure passes (phi-load sinking and disjoint-phi
+          * packing) can drop live pressure by 30-100 halves, making earlier
+          * spill-mitigation schedule/hoist overrides counterproductive. Retry
+          * once with fresh defaults when those overrides were active. */
+         if ((pi == NIR_PRESSURE_PHI_LOADS ||
+              pi == NIR_PRESSURE_PACK_DISJOINT_PHIS) &&
+             (selected_sampled_cap != AGX_SAMPLED_CAP_DENSE ||
+              selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT ||
+              hoist_window != default_hoist_window ||
+              selected_hoist_ra_cap != 0)) {
+            struct util_dynarray fresh_trial = {0};
+            bool fresh_ok = agx_copy_prefix(&fresh_trial, binary, prefix);
+            struct agx_shader_info fresh_info = initial_out;
+            struct agx_shader_key fresh_key = initial_key;
+            unsigned fresh_offset = 0;
+            bool fresh_shifted = false;
+            unsigned trial_hoist_dist = 0;
+            fresh_ok = fresh_ok && agx_compile_function_nir(
+               cand_nir, cand_impl, &fresh_key, &fresh_trial, &fresh_info,
+               &fresh_offset, 0, AGX_SAMPLED_CAP_DENSE, selected_budget,
+               opt_select_shifted_half, &fresh_shifted, 0, false,
+               AGX_M5_SAMPLE_SCHED_DEFAULT, default_hoist_window, 0, 0, 0, 0,
+               &trial_hoist_dist, NULL);
+            bool use_fresh = false;
+            if (fresh_ok) {
+               if (!ok) {
+                  use_fresh = true;
+               } else {
+                  const unsigned st_sp = agx_spill_ops(&info.stats);
+                  const unsigned fr_sp = agx_spill_ops(&fresh_info.stats);
+                  const unsigned st_sc = agx_effective_scratch_B(&info);
+                  const unsigned fr_sc = agx_effective_scratch_B(&fresh_info);
+                  const unsigned st_th =
+                     info.nr_gprs
+                        ? agx_occupancy_for_register_count(info.nr_gprs)
+                             .max_threads
+                        : 0;
+                  const unsigned fr_th =
+                     fresh_info.nr_gprs
+                        ? agx_occupancy_for_register_count(fresh_info.nr_gprs)
+                             .max_threads
+                        : 0;
+                  const bool fresh_better_waits =
+                     fr_th == st_th && fr_sp == st_sp && fr_sc == st_sc &&
+                     agx_weighted_waits(&fresh_info) <
+                        agx_weighted_waits(&info) &&
+                     fresh_info.stats.instrs <=
+                        MAX2(info.stats.instrs, out->stats.instrs) +
+                           MAX2(8u, info.stats.instrs / 32u);
+                  if (fr_th >= st_th && fr_sc <= st_sc && fr_sp <= st_sp &&
+                      (((fr_th > st_th || fr_sp < st_sp || fr_sc < st_sc) &&
+                        (fr_sp == 0 ||
+                         agx_weighted_waits(&fresh_info) <=
+                            agx_weighted_waits(&info) +
+                               agx_spill_saving_wait_slack(&info,
+                                                           &fresh_info))) ||
+                       fresh_better_waits)) {
+                     use_fresh = true;
+                  }
+               }
+            }
+            if (use_fresh) {
+               util_dynarray_fini(&trial);
+               trial = fresh_trial;
+               info = fresh_info;
+               trial_key = fresh_key;
+               offset = fresh_offset;
+               shifted = fresh_shifted;
+               ok = true;
+               fresh_defaults_win = true;
+               fresh_hoist_max_dist = trial_hoist_dist;
+            } else {
+               util_dynarray_fini(&fresh_trial);
+            }
+         }
+
+         /* When a structural NIR pressure pass (phi-load sinking or
+          * disjoint-phi packing) eliminates all spills on a previously
+          * spilling shader, the baseline schedule may carry extra loop wait
+          * carriers or sit just above the next occupancy tier. Retry once
+          * with AGX_SAMPLED_CAP_OFF and a next-tier remat cap (within the
+          * standard 24-half window) to reclaim both occupancy and wait count. */
+         const unsigned cur_sampled_cap =
+            fresh_defaults_win ? AGX_SAMPLED_CAP_DENSE : selected_sampled_cap;
+         const unsigned info_threads =
+            (ok && info.nr_gprs)
+               ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+               : 0;
+         const unsigned info_next_tier =
+            (info_threads > 0 && info_threads < max_threads)
+               ? agx_max_registers_for_occupancy(info_threads + 1)
+               : 0;
+         const unsigned try_remat_cap =
+            (info_next_tier > 0 && info.nr_gprs > info_next_tier &&
+             info.nr_gprs - info_next_tier <= 24u)
+               ? info_next_tier
+               : 0;
+         if (ok && is_spilling &&
+             (pi == NIR_PRESSURE_PHI_LOADS ||
+              pi == NIR_PRESSURE_PACK_DISJOINT_PHIS) &&
+             !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info) &&
+             (cur_sampled_cap != AGX_SAMPLED_CAP_OFF || try_remat_cap != 0) &&
+             info.stats.carriers > out->stats.carriers) {
+            struct util_dynarray off_trial = {0};
+            bool ook = agx_copy_prefix(&off_trial, binary, prefix);
+            struct agx_shader_info oinfo = initial_out;
+            struct agx_shader_key okey = initial_key;
+            unsigned ooffset = 0;
+            bool oshifted = false;
+            const unsigned o_hoist_window =
+               fresh_defaults_win ? default_hoist_window : hoist_window;
+            const unsigned o_hoist_ra_cap =
+               fresh_defaults_win ? 0 : selected_hoist_ra_cap;
+            const enum agx_m5_sample_sched_mode o_sched_mode =
+               fresh_defaults_win ? AGX_M5_SAMPLE_SCHED_DEFAULT
+                                  : selected_sched_mode;
+            ook = ook && agx_compile_function_nir(
+               cand_nir, cand_impl, &okey, &off_trial, &oinfo, &ooffset, 0,
+               AGX_SAMPLED_CAP_OFF, selected_budget, opt_select_shifted_half,
+               &oshifted, try_remat_cap, m5_compute, o_sched_mode,
+               o_hoist_window, o_hoist_ra_cap, 0, 0, 0, NULL, NULL);
+            const unsigned o_threads =
+               oinfo.nr_gprs
+                  ? agx_occupancy_for_register_count(oinfo.nr_gprs).max_threads
+                  : 0;
+            if (ook && !agx_spill_ops(&oinfo.stats) &&
+                !agx_effective_scratch_B(&oinfo) &&
+                o_threads >= info_threads &&
+                (o_threads > info_threads ||
+                 agx_weighted_waits(&oinfo) < agx_weighted_waits(&info)) &&
+                agx_weighted_waits(&oinfo) <= agx_weighted_waits(&info) &&
+                oinfo.stats.instrs <=
+                   MAX2(info.stats.instrs, out->stats.instrs) +
+                      MAX2(8u, out->stats.instrs / 32u)) {
+               util_dynarray_fini(&trial);
+               trial = off_trial;
+               info = oinfo;
+               trial_key = okey;
+               offset = ooffset;
+               shifted = oshifted;
+               sampled_cap_off_win = true;
+               off_remat_cap = try_remat_cap;
+            } else {
+               util_dynarray_fini(&off_trial);
+            }
+         }
 
          /* If a spilling NIR pressure pass reduced spills but spilled down to
           * the full 192-half file instead of staying at the baseline's 184-half
@@ -33425,12 +33638,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             struct agx_shader_key cut_key = initial_key;
             unsigned cut_offset = 0;
             bool cut_shifted = false;
+            const unsigned cut_sampled_cap =
+               fresh_defaults_win ? AGX_SAMPLED_CAP_DENSE
+                                  : selected_sampled_cap;
+            const enum agx_m5_sample_sched_mode cut_sched_mode =
+               fresh_defaults_win ? AGX_M5_SAMPLE_SCHED_DEFAULT
+                                  : selected_sched_mode;
+            const unsigned cut_hoist_window =
+               fresh_defaults_win ? default_hoist_window : hoist_window;
+            const unsigned cut_hoist_ra_cap =
+               fresh_defaults_win ? 0 : selected_hoist_ra_cap;
             cut_ok = cut_ok && agx_compile_function_nir(
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
-               &cut_offset, 8, selected_sampled_cap, selected_budget,
-               opt_select_shifted_half, &cut_shifted, 0, false,
-               selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0, 0,
-               NULL, NULL);
+               &cut_offset, 8, cut_sampled_cap, selected_budget,
+               opt_select_shifted_half, &cut_shifted, 0, false, cut_sched_mode,
+               cut_hoist_window, cut_hoist_ra_cap, 0, 0, 0, NULL, NULL);
             if (cut_ok && cut_info.nr_gprs <= 184) {
                util_dynarray_fini(&trial);
                trial = cut_trial;
@@ -33438,6 +33660,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                trial_key = cut_key;
                offset = cut_offset;
                shifted = cut_shifted;
+               sampled_cap_off_win = false;
+               off_remat_cap = 0;
             } else {
                util_dynarray_fini(&cut_trial);
             }
@@ -33457,10 +33681,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
+               const bool spill_better =
+                  (pi == NIR_PRESSURE_PHI_LOADS ||
+                   pi == NIR_PRESSURE_PACK_DISJOINT_PHIS)
+                     ? agx_nir_pressure_spill_better(out, &info)
+                     : agx_m5_sampled_sched_better(out, &info);
                take =
-                  (agx_m5_sampled_sched_better(out, &info) &&
+                  (spill_better &&
                    info.stats.carriers <= out->stats.carriers + carrier_slack &&
-                   (pi != 3 || agx_frag_sink_retry_better(out, &info))) ||
+                   (pi != NIR_PRESSURE_SINK_LOOPS ||
+                    agx_frag_sink_retry_better(out, &info))) ||
                   agx_same_spills_but_shorter(out, &info);
             } else {
                const bool cand_clean =
@@ -33479,7 +33709,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                const unsigned native_slack = MAX2(8u, out->stats.native / 32);
                /* Waits count as native instructions. A program that is shorter
                 * even with them may add one per four instructions it saves. */
-               if (pi == 0 && agx3b_main && info.stats.native < out->stats.native) {
+               if (pi == NIR_PRESSURE_PHI_LOADS && agx3b_main &&
+                   info.stats.native < out->stats.native) {
                   carrier_slack =
                      MAX2(carrier_slack,
                           (out->stats.native - info.stats.native) / 4u);
@@ -33492,7 +33723,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                       info.stats.native <= out->stats.native + native_slack &&
                       info.stats.carriers <= out->stats.carriers + carrier_slack) {
                      take = true;
-                  } else if (pi != 2 && info.nr_gprs < out->nr_gprs &&
+                  } else if (pi != NIR_PRESSURE_HOIST_FANIN &&
+                             info.nr_gprs < out->nr_gprs &&
                              info.stats.instrs <= out->stats.instrs &&
                              info.stats.native <= out->stats.native &&
                              info.stats.carriers <= out->stats.carriers) {
@@ -33507,7 +33739,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           * trial (remat_cap = next_tier, split_remat = m5_compute) and commit
           * only when the combined result strictly lifts occupancy cleanly. */
          bool remat_nir_win = false;
-         if (!take && pi == 2 && agx3b_main && !is_spilling && near_occ_cliff &&
+         if (!take && pi == NIR_PRESSURE_HOIST_FANIN && agx3b_main && !is_spilling && near_occ_cliff &&
              ok && !agx_spill_ops(&info.stats) &&
              !agx_effective_scratch_B(&info) &&
              info.nr_gprs > next_tier && info.nr_gprs < out->nr_gprs) {
@@ -33558,7 +33790,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             }
          }
 
-         bool unhoist_nir_win = false;
          if (!take && g18g_main && !is_spilling &&
              nir->info.stage == MESA_SHADER_COMPUTE && hoist_window != 0 &&
              selected_hoist_ra_cap != 0) {
@@ -33618,6 +33849,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                selected_remat_cap = 0;
                selected_split_remat = false;
             }
+            if (fresh_defaults_win) {
+               selected_sampled_cap = AGX_SAMPLED_CAP_DENSE;
+               selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
+               hoist_window = default_hoist_window;
+               selected_hoist_ra_cap = 0;
+               hoist_max_dist = fresh_hoist_max_dist;
+            }
+            if (sampled_cap_off_win) {
+               selected_sampled_cap = AGX_SAMPLED_CAP_OFF;
+               if (off_remat_cap) {
+                  selected_remat_cap = off_remat_cap;
+                  selected_split_remat = m5_compute;
+               }
+            }
             if (unhoist_nir_win) {
                hoist_window = 0;
                selected_hoist_ra_cap = 0;
@@ -33635,7 +33880,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              * agx_nir_opt_sink_to_lca_ex(..., is_spilling=true) may not beat
              * the baseline at the wide budget yet fit a tighter straight-spill
              * tier (128/136/144/160 halves) once reorderable loads are sunk. */
-            if (pi == 1 && is_spilling && retry_rt_budgets && agx3_main &&
+            if (pi == NIR_PRESSURE_SINK_LCA && is_spilling && retry_rt_budgets && agx3_main &&
                 out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
                 agx_rt_straight_spill_needed(out)) {
                struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
@@ -35148,6 +35393,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
+   ralloc_free(pack_phis_nir);
    ralloc_free(phi_loads_nir);
    if (agx_compile_should_abort())
       return false;
