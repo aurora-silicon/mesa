@@ -7088,12 +7088,13 @@ check_2tri_rmw_subrect_clear_and_descbuf(void)
    }
 
    /* 2. 6-vertex TRI_LIST blended RMW on AGX3B compressed block-store:
-    *    - With compute CProg (no_compute_cprog == 0): slow_loop is rolled
-    *      (dont_unroll) and contains the rolled inner 2-tri painter's-order
-    *      loop (dont_unroll).
+    *    - With compute CProg (no_compute_cprog == 0): full_cover fast/slow
+    *      split is emitted, and slow_loop is rolled (dont_unroll) and contains
+    *      the rolled inner 2-tri painter's-order loop (dont_unroll).
     *    - Without compute CProg (legacy G15, no_compute_cprog == 1):
-    *      slow_loop stays unrollable (none) while inner tri_loop stays rolled
-    *      (dont_unroll). */
+    *      6-vertex TRI_LIST full_cover is gated off so slow_loop sits directly
+    *      in the entrypoint body, stays unrollable (none), and contains the
+    *      rolled inner tri_loop (dont_unroll). */
    for (unsigned nocprog = 0; nocprog < 2; ++nocprog) {
       struct hk_fs2cs_key key = {
          .vs_id = 1202 + nocprog,
@@ -7119,16 +7120,24 @@ check_2tri_rmw_subrect_clear_and_descbuf(void)
             .dst_alpha = VK_BLEND_FACTOR_ZERO,
          }},
       };
-      nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, NULL);
+      bool uses_txd = false;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
       CHECK(cs != NULL);
       CHECK(cs->info.cs.image_block_size_per_thread_agx == 4);
+      CHECK(uses_txd == (nocprog != 0));
       struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
       CHECK(c.bindless_image_store_block == 1);
 
-      nir_if *fc_if = find_first_top_if(cs);
-      CHECK(fc_if != NULL);
+      struct exec_list *slow_list = NULL;
+      if (nocprog) {
+         slow_list = &nir_shader_get_entrypoint(cs)->body;
+      } else {
+         nir_if *fc_if = find_first_top_if(cs);
+         CHECK(fc_if != NULL);
+         slow_list = &fc_if->else_list;
+      }
       unsigned slow_loops = 0, inner_tri_loops = 0;
-      foreach_list_typed(nir_cf_node, en, node, &fc_if->else_list) {
+      foreach_list_typed(nir_cf_node, en, node, slow_list) {
          if (en->type != nir_cf_node_loop)
             continue;
          nir_loop *sl = nir_cf_node_as_loop(en);

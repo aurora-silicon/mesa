@@ -3884,6 +3884,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                nir_iand(&b, ext2, ext3)),
                   nir_iand(&b, nir_iand(&b, z0_all, z1_all), z_match)));
    } else if (key->topology == HK_FS2CS_TOPO_TRI_LIST &&
+              !key->no_compute_cprog &&
               !fs_ctx.uses_prim_id &&
               !BITSET_TEST(fs->info.system_values_read,
                            SYSTEM_VALUE_PRIMITIVE_ID)) {
@@ -3892,7 +3893,10 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
        * diagonal splits the plane into two strictly disjoint top-left
        * half-planes. When all 4 exterior edges cover the dispatch rectangle
        * and affine varying/Z planes match, every pixel in disp is covered by
-       * exactly one of t0 or t1 (even with blending). */
+       * exactly one of t0 or t1 (even with blending). Require compute CProg
+       * preambles so the 6-vertex diagonal/edge setup hoists into uniform
+       * registers instead of overflowing block-store GPR budgets on devices
+       * without compute preambles. */
       nir_def *t0_cov_all[3], *t1_cov_all[3];
       for (unsigned k = 0; k < 3; ++k) {
          t0_cov_all[k] =
