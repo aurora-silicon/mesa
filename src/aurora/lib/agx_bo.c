@@ -1382,20 +1382,10 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
 
    bo->reused = reused;
 
-   /* A cache fetch owns this unreferenced, unlinked BO exclusively. Let
-    * non-coherent winsys backends clean any prior-lifetime dirty WB CPU lines
-    * and reset WriteWatch tracking before the BO is zeroed or published. */
-   if (reused && dev->ops.bo_reuse_prepare != NULL &&
-       dev->ops.bo_reuse_prepare(dev, bo) != 0) {
-      simple_mtx_lock(&dev->bo_map_lock);
-      agx_bo_free(dev, bo);
-      simple_mtx_unlock(&dev->bo_map_lock);
-      return NULL;
-   }
-
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
-    * before publishing the new reference; a failed map must neither expose
-    * stale contents nor put an unmappable object back into the cache. */
+    * before publishing the new reference; a failed map or cache sync must
+    * neither expose stale contents nor put an unmappable object back into the
+    * cache. */
    if (reused && zero_on_reuse) {
       assert(!(bo->flags & (AGX_BO_GPU_CACHED | AGX_BO_NO_CPU_MAP)));
       void *map = agx_bo_map(bo);
@@ -1406,9 +1396,25 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
-      (void)agx_bo_sync_for_device(bo, 0, bo->size);
+      if (agx_bo_sync_for_device(bo, 0, bo->size) != 0) {
+         simple_mtx_lock(&dev->bo_map_lock);
+         agx_bo_free(dev, bo);
+         simple_mtx_unlock(&dev->bo_map_lock);
+         return NULL;
+      }
       if (!(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
          agx_bo_mark_cpu_written(bo, 0, bo->size);
+   }
+
+   /* Run after zero_on_reuse (still while refcnt == 0 and exclusively owned)
+    * so non-coherent winsys backends clean any prior-lifetime or zero-fill
+    * dirty WB CPU lines and reset WriteWatch tracking before publication. */
+   if (reused && dev->ops.bo_reuse_prepare != NULL &&
+       dev->ops.bo_reuse_prepare(dev, bo) != 0) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
+      return NULL;
    }
 
    if (unlikely(agx_perfstats_on) && !reused) {
