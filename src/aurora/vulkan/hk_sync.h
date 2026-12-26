@@ -1946,6 +1946,9 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
     : (cmd)->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT            \
                            : HK_SYNC_COMPUTE)
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_dep_forget_stream(struct hk_cmd_buffer *cmd,
+                               struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
+                               struct hk_cs *cs);
 void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
