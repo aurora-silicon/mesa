@@ -1338,6 +1338,7 @@ libhk = static_library(
         inc_include,
         inc_src,
         inc_asahi,
+        libasahi_lib_inc_win,
         include_directories('.'),
       ]
     : [
