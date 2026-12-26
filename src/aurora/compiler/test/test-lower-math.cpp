@@ -748,3 +748,38 @@ TEST(LowerMath, TrigCappedMagnitude)
       }
    }
 }
+
+TEST(LowerMath, GuardedOrderedSign)
+{
+   for (bool reversed : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ordered sign");
+      b.fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *addr = nir_imm_int64(&b, 0x1000);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *pos = nir_flt(&b, zero, x);
+      nir_def *neg = nir_flt(&b, x, reversed ? zero : nir_imm_float(&b, 1.0f));
+      nir_def *one = nir_imm_int(&b, 1);
+      nir_def *diff = nir_isub(&b, nir_bcsel(&b, pos, one, zero),
+                               nir_bcsel(&b, neg, one, zero));
+      nir_def *sign = nir_i2f32(&b, diff);
+      sign = nir_bcsel(&b, nir_fneu(&b, x, zero), sign, zero);
+      nir_store_global(&b, sign, addr, .align_mul = 4);
+
+      EXPECT_EQ(agx_nir_fuse_selects(b.shader), reversed);
+      nir_opt_dce(b.shader);
+      nir_opt_cse(b.shader);
+      agx_nir_opt_bcsel_guard(b.shader);
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_op(b.shader, nir_op_isub), reversed ? 0u : 1u);
+      EXPECT_EQ(count_op(b.shader, nir_op_i2f32), reversed ? 0u : 1u);
+      for (float v : {-INFINITY, -1.0f, -0.0f, 0.0f, 0.5f, 1.0f,
+                      INFINITY, NAN}) {
+         const float want =
+            v == 0 ? 0 : int(v > 0) - int(v < (reversed ? 0.0f : 1.0f));
+         EXPECT_EQ(fui(run_turns(b.shader, v)), fui(want));
+      }
+      ralloc_free(b.shader);
+   }
+}
