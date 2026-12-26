@@ -26727,6 +26727,15 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       const unsigned native =
          g17p ? 1 : (native_fragment_depth || g18g) ? 2 : 0;
       if (native) {
+         if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+             !agx_nir_is_single_block(nir)) {
+            bool reused = false;
+            NIR_PASS(reused, nir, agx_nir_opt_reuse_guarded_trig);
+            if (reused) {
+               NIR_PASS(_, nir, nir_opt_dce);
+               NIR_PASS(_, nir, nir_opt_dead_cf);
+            }
+         }
          NIR_PASS(_, nir, agx_lower_sincos, native, g17p || m5);
       } else {
          NIR_PASS(_, nir, agx_nir_lower_sincos);
