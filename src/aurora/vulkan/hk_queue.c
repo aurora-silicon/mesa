@@ -19199,6 +19199,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                vk_Result_to_str(errored->record_result));
    }
 
+   if (submit->command_buffer_count > 0)
+      hk_device_reopt_note_submit(dev);
+
    /* While a resource may alias, the command buffers recorded before it get
     * memory scope at their patch sites (hk_cdm_alias_scope()), before
     * anything reads their streams: submit packing copies them, holding
