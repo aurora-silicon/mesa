@@ -5390,6 +5390,30 @@ check_subrect_depth_clear(enum agx_chip chip)
       CHECK(!render->depth_fast_clear.valid);
       CHECK(render->depth_covered && render->depth_covered_subrect);
       z_img.planes[0].layout.compressed = true;
+
+      /* Active occlusion queries (including overlapping D3D12 queries that
+       * both end before EndRendering, leaving occlusion state clear there)
+       * must reject Layer 1 at draw-record time while keeping Layer 2. */
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_BOOLEAN;
+      gfx->occlusion.active_count = 1;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_COUNTING;
+      gfx->occlusion.active_count = 2;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+      gfx->occlusion.active_count = 0;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(render->depth_fast_clear.valid == !hal300);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
    }
 
    /* 4. Alignment distinctions: 16x16-only sub-rect qualifies for Layer 1 on

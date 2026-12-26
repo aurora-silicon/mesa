@@ -6329,6 +6329,8 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!buffered && !fs && has_subrect && draw.b.count[1] == 1 &&
        !vs->info.writes_external_memory && !vs->info.writes_images &&
        !gfx->xfb_enabled && !dyn->rs.depth_bias.enable &&
+       gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE &&
+       gfx->occlusion.active_count == 0 &&
        render->tilebuffer.nr_samples == 1 &&
        render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
        (vs->info.vs.covers_clip_z_mask & HK_VS_COVER_Z_CONST_BIT)) {
