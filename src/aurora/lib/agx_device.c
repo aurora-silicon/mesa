@@ -55,7 +55,6 @@
 #ifdef _WIN32
 #include "agx_device_d3dkmt.h"
 #include "win/agx_device_g18.h"
-#include <windows.h> /* HANDLE / CloseHandle, agx_close_device() */
 #endif
 #include "util/blob.h"
 #include "util/log.h"
@@ -73,7 +72,7 @@
 
 /*
  * The Linux DRM / virtio-gpu backend bodies. A non-libdrm backend (the
- * Windows winsys in agx_device_win.c / agx_device_d3dkmt.c / win/agx_device_g18.c)
+ * Windows winsys in agx_device_d3dkmt.c / win/agx_device_g18.c)
  * installs its own agx_device_ops_t before agx_open_device() runs and never
  * reaches these.
  */
@@ -2820,17 +2819,15 @@ agx_close_device(struct agx_device *dev)
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    glsl_type_singleton_decref();
 
-   /* D3DKMT keeps its winsys object in hdev; only the private AGXKMD backend
-    * keeps an NT HANDLE there.  Release both at this one ownership boundary
-    * so a successful Vulkan teardown cannot leak either. */
+   /* Release the Windows winsys handle at this one ownership boundary so a
+    * successful Vulkan teardown cannot leak it. */
 #ifdef _WIN32
-   /* The G18 render node keeps a transport pseudo-fd in fd instead. */
+   /* The G18 render node keeps a transport pseudo-fd in fd; D3DKMT keeps its
+    * winsys object in hdev. */
    if (agx_device_is_g18(dev))
       agx_g18_close_fd(dev->fd);
    else if (agx_device_is_d3dkmt_ops(dev))
       agx_d3dkmt_close_device(dev);
-   else
-      CloseHandle((HANDLE)dev->hdev);
    dev->hdev = NULL;
 #else
 #ifdef HAVE_LIBDRM

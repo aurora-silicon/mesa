@@ -103,22 +103,20 @@ libasahi_lib_files = files(
   'pool.c',
 )
 
-# The Windows backends. Three winsys backends implement agx_device_ops_t on
+# The Windows backends. Two winsys backends implement agx_device_ops_t on
 # Windows:
 #
 #  - the G18 render node (win/agx_device_g18.c, \\.\G18Win0): asahi DRM
 #    ioctls framed in DeviceIoControl calls on the g18win driver, user-mode
 #    sync objects. Self-contained, always built on Windows.
-#  - the D3DKMT winsys (agx_device_d3dkmt.c and friends) and
-#  - the private AGXKMD node (agx_device_win.c, \\.\AGXKMD).
+#  - the D3DKMT winsys (agx_device_d3dkmt.c and friends).
 #
-# The last two compile sources and headers from a separate drivers tree
-# (kmd-uapi-core, AppleAgxWddm/core) that the build names through the
-# cross-file properties ntagx_kmd_uapi_core and ntagx_wddm_contract_core.
-# They are built only when those properties are set, so a cross build
+# The D3DKMT backend compiles sources and headers from a separate drivers tree
+# (AppleAgxWddm/core) that the build names through the cross-file property
+# ntagx_wddm_contract_core (or derives from ntagx_kmd_uapi_core for legacy
+# cross files). It is built only when that property resolves, so a cross build
 # without that tree still configures and links the G18 backend.
-# hk_win_c_args (below) tells hk which of them exist.
-asahi_win_agxkmd = false
+# hk_win_c_args (below) tells hk whether D3DKMT is present.
 asahi_win_d3dkmt = false
 libasahi_lib_inc_win = []
 
@@ -139,28 +137,20 @@ if host_machine.system() == 'windows'
     'win/agx_device_g18.c',
     'win/agx_device_g18.h',
   ) + asahi_win_kmd_files
-  kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core', '')
   wddm_contract_dir = meson.get_external_property('ntagx_wddm_contract_core',
                                                   '')
-  asahi_win_agxkmd = kmd_uapi_core_dir != ''
-  asahi_win_d3dkmt = asahi_win_agxkmd or wddm_contract_dir != ''
-  # Without them, these give the entry points hk and agx_device.c name
-  # (enumeration finds nothing; the bridge helpers take the no-bridge path).
-  if not asahi_win_agxkmd
-    libasahi_lib_files += files('win/agx_win_no_agxkmd.c')
+  if wddm_contract_dir == ''
+    kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core', '')
+    if kmd_uapi_core_dir != ''
+      wddm_contract_dir = kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
+    endif
   endif
+  asahi_win_d3dkmt = wddm_contract_dir != ''
+  # Without D3DKMT, this gives the entry points hk and agx_device.c name
+  # (enumeration finds nothing; the bridge helpers take the no-bridge path).
   if not asahi_win_d3dkmt
     libasahi_lib_files += files('win/agx_win_no_d3dkmt.c')
   endif
-endif
-
-if asahi_win_agxkmd
-  libasahi_lib_files += files(
-    'agx_device_win.c',
-    'agx_device_win.h',
-    'agx_sync_win.c',
-  )
-  libasahi_lib_files += files(kmd_uapi_core_dir / 'kmd_uapi.c')
 endif
 
 if asahi_win_d3dkmt
@@ -179,10 +169,8 @@ if asahi_win_d3dkmt
     'agx_device_d3dkmt.h',
     'agx_sync_d3dkmt.c',
   )
-  agxw_contract_dir = wddm_contract_dir != '' ? wddm_contract_dir : \
-    kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
-  libasahi_lib_files += files(agxw_contract_dir / 'agxw_contract.c')
-  libasahi_lib_inc_win = include_directories(agxw_contract_dir)
+  libasahi_lib_files += files(wddm_contract_dir / 'agxw_contract.c')
+  libasahi_lib_inc_win = include_directories(wddm_contract_dir)
 endif
 
 if host_machine.system() != 'windows'
@@ -197,9 +185,6 @@ if asahi_lib_has_virtio
 endif
 
 asahi_win_c_args = []
-if asahi_win_agxkmd
-  asahi_win_c_args += '-DAGX_WIN_AGXKMD=1'
-endif
 if asahi_win_d3dkmt
   asahi_win_c_args += '-DAGX_WIN_D3DKMT=1'
 endif

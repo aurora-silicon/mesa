@@ -5,8 +5,8 @@
 
 /*
  * G18 render-node backend for agx_device_ops_t, next to native DRM
- * (agx_device.c), virtio native context (agx_device_virtio.c) and the other
- * Windows backends (agx_device_d3dkmt.c, agx_device_win.c).
+ * (agx_device.c), virtio native context (agx_device_virtio.c) and the
+ * WDDM D3DKMT Windows backend (agx_device_d3dkmt.c).
  *
  * It speaks the asahi uAPI to the g18win render node through
  * win/agx_win_kmd.h (ABI: win/g18_uapi.h). The asahi structs are passed

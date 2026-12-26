@@ -71,7 +71,6 @@
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
 #include "aurora/lib/agx_bridge_vma.h"
-#include "aurora/lib/agx_device_win.h"
 #include "aurora/lib/win/agx_device_g18.h"
 #endif
 
@@ -3202,48 +3201,29 @@ fail_fd:
 #ifdef _WIN32
 VkResult
 hk_create_win_physical_device(struct vk_instance *_instance,
-                              const char *path,
                               const struct agx_kmt_luid *luid,
                               struct vk_physical_device **pdev_out)
 {
    struct hk_instance *instance = (struct hk_instance *)_instance;
-   HANDLE hdev = INVALID_HANDLE_VALUE;
    VkResult result;
 
-   assert((path != NULL) != (luid != NULL));
-
-   if (path != NULL) {
-      hdev = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-      if (hdev == INVALID_HANDLE_VALUE) {
-         return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                          "failed to open device %s", path);
-      }
-   }
+   assert(luid != NULL);
 
    struct hk_physical_device *pdev =
       vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
 
-   if (pdev == NULL) {
-      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto fail_hdev;
-   }
+   if (pdev == NULL)
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    /* We're render-only, same as the Linux path. */
    pdev->master_fd = -1;
+   pdev->d3dkmt = true;
+   pdev->adapter_luid = *luid;
 
-   if (luid != NULL) {
-      pdev->d3dkmt = true;
-      pdev->adapter_luid = *luid;
-      if (!agx_d3dkmt_open_device(&pdev->dev, luid)) {
-         result = VK_ERROR_INCOMPATIBLE_DRIVER;
-         goto fail_pdev_alloc;
-      }
-   } else {
-      snprintf(pdev->device_path, sizeof(pdev->device_path), "%s", path);
-      agx_win_open_device(&pdev->dev, (void *)hdev);
+   if (!agx_d3dkmt_open_device(&pdev->dev, luid)) {
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
+      goto fail_pdev_alloc;
    }
 
    if (!agx_open_device(NULL, &pdev->dev)) {
@@ -3252,23 +3232,17 @@ hk_create_win_physical_device(struct vk_instance *_instance,
    }
 
    struct hk_physical_device_os_info os = {
-      .device_key = luid != NULL
-                       ? ((uint64_t)(uint32_t)luid->HighPart << 32) |
-                            luid->LowPart
-                       : (uint64_t)(uintptr_t)hdev,
+      .device_key = ((uint64_t)(uint32_t)luid->HighPart << 32) |
+                    luid->LowPart,
    };
-   if (pdev->d3dkmt) {
-      STATIC_ASSERT(sizeof(pdev->adapter_luid) == VK_LUID_SIZE);
-      memcpy(os.luid, &pdev->adapter_luid, VK_LUID_SIZE);
-      os.luid_valid = true;
-   }
+   STATIC_ASSERT(sizeof(pdev->adapter_luid) == VK_LUID_SIZE);
+   memcpy(os.luid, &pdev->adapter_luid, VK_LUID_SIZE);
+   os.luid_valid = true;
 
    /* Provider-based sync-type wiring: the Windows counterpart of
     * vk_drm_syncobj_get_type(fd). The type only records which operations
     * the provider has, so this probe provider is released right away. */
-   struct util_sync_provider *probe =
-      pdev->d3dkmt ? util_sync_provider_d3dkmt(&pdev->dev)
-                   : util_sync_provider_ntagx(pdev->dev.hdev);
+   struct util_sync_provider *probe = util_sync_provider_d3dkmt(&pdev->dev);
    if (!probe) {
       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_agx_device;
@@ -3288,17 +3262,9 @@ fail_agx_device:
    vk_free(&instance->vk.alloc, pdev);
    return result;
 fail_winsys:
-   if (pdev->d3dkmt)
-      agx_d3dkmt_close_device(&pdev->dev);
-   vk_free(&instance->vk.alloc, pdev);
-   if (hdev != INVALID_HANDLE_VALUE)
-      CloseHandle(hdev);
-   return result;
+   agx_d3dkmt_close_device(&pdev->dev);
 fail_pdev_alloc:
    vk_free(&instance->vk.alloc, pdev);
-fail_hdev:
-   if (hdev != INVALID_HANDLE_VALUE)
-      CloseHandle(hdev);
    return result;
 }
 

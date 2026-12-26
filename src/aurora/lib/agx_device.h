@@ -289,9 +289,9 @@ struct agx_device {
    int fd;
 
    /*
-    * Windows winsys handle (agx_device_win.c / agx_device_d3dkmt.c), opaque
-    * pointer (NT HANDLE or winsys context) so this header stays includable
-    * without <windows.h>. NULL/unused on Linux/virtio where `fd` is live.
+    * Windows winsys handle (agx_device_d3dkmt.c), opaque pointer so this
+    * header stays includable without <windows.h>. NULL/unused on Linux/virtio
+    * and the G18 render node where `fd` is live.
     */
    void *hdev;
 

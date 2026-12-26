@@ -77,24 +77,13 @@ hk_heap_app_limit(const struct hk_memory_heap *heap, uint64_t internal)
 
 struct hk_physical_device {
    struct vk_physical_device vk;
-   dev_t render_dev; /* unused on Windows -- see device_path below */
+   dev_t render_dev; /* unused on Windows -- see adapter_luid / g18 below */
    int master_fd;
 
    /*
-    * honeykrisp-h1-execution.md SS2.2 row P1: the KMD device-interface
-    * path this physical device was opened from (CreateFileA target),
-    * stashed so hk_device.c's per-logical-device re-open (SS2.2 row P4)
-    * doesn't need a DRM render-node round trip to rediscover it. Sized
-    * like Win32 MAX_PATH without pulling in <windows.h> here.
-    */
-   char device_path[260];
-
-   /*
     * The D3DKMT adapter this physical device was opened from, when it was
-    * opened that way (d3dkmt == true). This is the identity Vulkan is
-    * supposed to expose as VkPhysicalDeviceIDProperties::deviceLUID and the
-    * one a D3D application matches an IDXGIAdapter against -- which a raw NT
-    * file handle on a private ioctl node could never provide.
+    * opened that way (d3dkmt == true). This is the identity Vulkan exposes
+    * as VkPhysicalDeviceIDProperties::deviceLUID and matches an IDXGIAdapter.
     */
    bool d3dkmt;
    struct agx_kmt_luid adapter_luid;
@@ -264,16 +253,8 @@ VkResult hk_create_drm_physical_device(struct vk_instance *vk_instance,
                                        struct vk_physical_device **pdev_out);
 
 #ifdef _WIN32
-/* honeykrisp-h1-execution.md SS2.2 row P1 (hk_physical_device.c) / SS4 item
- * 4 (hk_physical_device_win.c). */
-/*
- * Exactly one of `path` and `luid` must be non-NULL: `path` opens the legacy
- * private \\.\AGXKMD ioctl node, `luid` opens a WDDM adapter through
- * D3DKMT. The legacy path is retained only because patch 0009's user-mode
- * shim has no WDDM miniport to talk to.
- */
+/* Open a WDDM adapter physical device through D3DKMT. */
 VkResult hk_create_win_physical_device(struct vk_instance *vk_instance,
-                                       const char *path,
                                        const struct agx_kmt_luid *luid,
                                        struct vk_physical_device **pdev_out);
 VkResult hk_enumerate_physical_devices_win(struct vk_instance *vk_instance);
