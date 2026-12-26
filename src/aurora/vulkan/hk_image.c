@@ -1290,6 +1290,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    }
 
    const VkExternalMemoryProperties *ext_mem_props = NULL;
+   VkExternalMemoryProperties ext_mem_props_storage;
    if (external_info != NULL && external_info->handleType != 0) {
       bool tiling_has_explicit_layout;
       switch (pImageFormatInfo->tiling) {
@@ -1325,7 +1326,16 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                              "requires VK_IMAGE_TILING_LINEAR or "
                              "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
          }
-         ext_mem_props = ax03 ? &hk_ax03_mem_props : &hk_dma_buf_mem_props;
+         ext_mem_props_storage =
+            ax03 ? hk_ax03_mem_props : hk_dma_buf_mem_props;
+         if (!(pImageFormatInfo->flags &
+               (VK_IMAGE_CREATE_DISJOINT_BIT |
+                VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))) {
+            ext_mem_props_storage.externalMemoryFeatures |=
+               VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+         }
+         ext_mem_props = &ext_mem_props_storage;
          break;
 
 #ifdef _WIN32
@@ -2113,6 +2123,8 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
 #else
       const bool binding_only = false;
 #endif
+      const bool single_va_sparse =
+         hk_image_flags_single_va_sparse(dev, create_flags);
       if (!binding_only) {
          VkResult result = hk_reserve_sparse_scratch(dev, size);
          if (result != VK_SUCCESS) {
@@ -2122,7 +2134,9 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
             return result;
          }
          plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
-         result = hk_bind_scratch(dev, plane->va, 0, size);
+         result = single_va_sparse
+                     ? hk_bind_scratch_primary(dev, plane->va, 0, size)
+                     : hk_bind_scratch(dev, plane->va, 0, size);
          if (result != VK_SUCCESS) {
             hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
             plane->sparse_scratch_B = 0;
@@ -2133,9 +2147,14 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
          }
       }
       /* Bound memory is reached through this plane's own address as well
-       * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the count,
-       * also when a later step of the image's creation fails. */
-      hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+       * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the tracking or
+       * alias count, also when a later step of the image's creation fails. */
+      if (single_va_sparse) {
+         plane->sparse_alias_tracked = true;
+         p_atomic_inc(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+      }
    }
 
    if (sparse_resident) {
@@ -2188,7 +2207,13 @@ hk_image_plane_finish(struct hk_device *dev, struct hk_image_plane *plane,
    if (plane->va) {
       agx_va_free(&dev->dev, plane->va, true);
       plane->va = NULL;
-      hk_device_va_alias_put(dev);
+      if (plane->sparse_alias_tracked) {
+         hk_sparse_va_table_fini(dev, &plane->sparse_va_table);
+         plane->sparse_alias_tracked = false;
+         p_atomic_dec(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_put(dev);
+      }
    }
    hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
    plane->sparse_scratch_B = 0;
@@ -2355,9 +2380,18 @@ hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
  * 256 MiB, packing even large render targets one to three per chunk; the
  * Subnautica menu leaves at least 31% of those chunks unused. Prefer (never
  * require) a dedicated allocation for attachments and for large images so
- * they get exactly their size. Sparse and disjoint images cannot take one,
- * and images that may be exported or imported keep their answer. */
+ * they get exactly their size. Sparse and disjoint images cannot take one;
+ * non-sparse, non-disjoint DMA-BUF external images require (and prefer) a
+ * dedicated allocation, matching VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT. */
 #define HK_DEDICATED_IMAGE_MIN_B (4ull << 20)
+
+static bool
+hk_image_requires_dedicated(const struct hk_image *image, bool sparse)
+{
+   return !sparse && !image->disjoint &&
+          (image->vk.external_handle_types &
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
+}
 
 static bool
 hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
@@ -2421,9 +2455,12 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         const bool requires_dedicated =
+            hk_image_requires_dedicated(image, sparse);
+         dedicated->requiresDedicatedAllocation = requires_dedicated;
          dedicated->prefersDedicatedAllocation =
+            requires_dedicated ||
             hk_image_prefers_dedicated(image, sparse, size_B);
-         dedicated->requiresDedicatedAllocation = false;
          break;
       }
       default:
@@ -2687,6 +2724,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
+      if (!p_atomic_read(&mem->has_direct_image_binding)) {
+         p_atomic_set(&mem->has_direct_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2735,6 +2776,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
+      if (!p_atomic_read(&mem->has_direct_image_binding)) {
+         p_atomic_set(&mem->has_direct_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);

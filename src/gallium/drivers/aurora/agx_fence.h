@@ -24,6 +24,7 @@ struct pipe_fence_handle {
    bool is_timeline;
 #endif
    bool owns_private_handle;
+   bool is_semaphore;
    bool signaled;
    bool faulted;
 };
@@ -51,9 +52,14 @@ agx_fence_create_unflushed(struct pipe_context *pctx,
 
 void agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f);
 
+struct pipe_fence_handle *agx_semaphore_create(struct pipe_screen *pscreen);
+
 void agx_create_fence_fd(struct pipe_context *pctx,
                          struct pipe_fence_handle **pfence, int fd,
                          enum pipe_fd_type type);
 
 void agx_fence_server_sync(struct pipe_context *pctx,
                            struct pipe_fence_handle *f, uint64_t value);
+
+void agx_fence_server_signal(struct pipe_context *pctx,
+                             struct pipe_fence_handle *f, uint64_t value);

@@ -42,6 +42,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
    const bool generated = hk_cmd_generates_roots(cmd, bind_point);
+   const bool generated_cpu = generated && !cmd->state.generated.gpu_build;
 
    /* A compute shader's measured root prefix (hk_compile_nir()), or an
     * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
@@ -81,7 +82,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
    const size_t dyn_sizes_off_B =
       hk_root_descriptor_offset(dynamic_buffer_sizes);
-   const size_t g16_off_B = hk_root_descriptor_offset(g16_host_unif);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
    static_assert(hk_root_descriptor_offset(set_dynamic_buffer_start) <=
                     hk_root_descriptor_offset(dynamic_buffer_sizes),
                  "set_dynamic_buffer_start must precede dynamic_buffer_sizes");
@@ -113,7 +114,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          ? desc->uploaded_root.cpu
          : (desc->uploaded_root_shadow_valid ? &desc->uploaded_root_shadow
                                              : NULL);
-   if (!generated && prev_root_cpu && desc->uploaded_root.gpu &&
+   if (!generated_cpu && prev_root_cpu && desc->uploaded_root.gpu &&
        desc->uploaded_root_size >= root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
@@ -180,7 +181,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
        cmd->state.gfx.root && root_ptr.gpu != cmd->state.gfx.root)
       cmd->state.gfx.g17p_bind_tail.valid = false;
    root->root_desc_addr = root_ptr.gpu;
-   if (generated && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
+   if (generated_cpu && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
       return 0;
    /* Capture a shadow snapshot only when the GPU-mapped root is uncached (or
     * AGX_DBG_VERIFY validates shadow parity). CPU write-back roots compare

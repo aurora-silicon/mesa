@@ -1013,8 +1013,15 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
       {"fmul_sat_narrow", AGX_OPCODE_FMUL, true, true, false, true},
       {"ffma_sat_narrow", AGX_OPCODE_FFMA, true, true, false, true},
       {"rcp_narrow_blocked", AGX_OPCODE_RCP, false, true, false, false},
-      {"fadd_imm_sat_blocked", AGX_OPCODE_FADD, true, false, true, false},
-      {"ffma_imm_narrow_blocked", AGX_OPCODE_FFMA, false, true, true, false},
+      {"fadd_imm_sat", AGX_OPCODE_FADD, true, false, true, true},
+      {"fmul_imm_sat", AGX_OPCODE_FMUL, true, false, true, true},
+      {"ffma_imm_sat", AGX_OPCODE_FFMA, true, false, true, true},
+      {"fadd_imm_narrow", AGX_OPCODE_FADD, false, true, true, true},
+      {"fmul_imm_narrow", AGX_OPCODE_FMUL, false, true, true, true},
+      {"ffma_imm_narrow", AGX_OPCODE_FFMA, false, true, true, true},
+      {"fadd_imm_sat_narrow", AGX_OPCODE_FADD, true, true, true, true},
+      {"fmul_imm_sat_narrow", AGX_OPCODE_FMUL, true, true, true, true},
+      {"ffma_imm_sat_narrow", AGX_OPCODE_FFMA, true, true, true, true},
    };
 
    for (const Case &c : cases) {
@@ -1053,8 +1060,8 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
       }
    }
 
-   /* Constant operand must not be inlined afterwards into saturated or
-    * narrowing G18G FADD/FMUL/FFMA. */
+   /* Constant operand now inlines cleanly into saturated or narrowing AGX3D
+    * FFMA as well. */
    for (bool narrow : {false, true}) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1073,7 +1080,7 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
 
       EXPECT_EQ(I->dest[0].size, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
       EXPECT_EQ(I->saturate, !narrow);
-      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 }
 
@@ -1832,7 +1839,7 @@ TEST_F(Optimizer, G18GBallotOfFloatZeroStaysFused)
             agx_builder *expected = agx_test_builder(mem_ctx);
             struct agx_shader_key key = {};
             agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-            ASSERT_TRUE(agx_is_g18g(&key.dev));
+            ASSERT_TRUE(agx_is_agx3d(&key.dev));
             actual->shader->key = &key;
             expected->shader->key = &key;
 
@@ -4824,6 +4831,32 @@ TEST_F(Optimizer, FoldsIdenticalArmIcmpselAndConstMovImmPredicate)
 
    agx_optimize_and_dce(actual->shader);
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(Optimizer, Agx3DerivativesKeepExplicitWidening)
+{
+   for (auto chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool dy : {false, true}) {
+         for (bool widen : {false, true}) {
+            agx_builder *b = agx_test_builder(mem_ctx);
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            b->shader->key = &key;
+
+            agx_index x = agx_preload(b, widen ? hx : wx);
+            agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, word, x);
+            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *I = dy ? agx_dfdy_to(b, dst, word)
+                              : agx_dfdx_to(b, dst, word);
+            agx_unit_test(b, dst);
+
+            agx_optimize_and_dce(b->shader);
+            EXPECT_EQ(I->src[0].size, AGX_SIZE_32);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], widen ? word : x));
+         }
+      }
+   }
 }
 
 TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)

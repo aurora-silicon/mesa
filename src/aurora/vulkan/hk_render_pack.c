@@ -552,9 +552,21 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
    const struct hk_device_memory *mem = image->planes[0].mem;
    if (!mem)
       return (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
-   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
-          mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0;
+   if (mem->alias_import || mem->alias_fd || mem->vk.export_handle_types != 0)
+      return true;
+   /* Only narrow buffer aliasing on non-HOST_VISIBLE (device-local-only)
+    * memory: on HOST_VISIBLE memory an application can bind an overlapping
+    * buffer after a compressed render and populate it via CPU map without any
+    * GPU buffer write (writes_buffer_mem == false), where a deferred
+    * dirty/dormant decompress would overwrite host-written buffer data. On
+    * non-HOST_VISIBLE memory hk_MapMemory2KHR() rejects CPU mappings and every
+    * buffer write goes through GPU commands (writes_buffer_mem == true), which
+    * drain dirty/dormant entries ahead of execution. */
+   if (image->va_bind_tracked && !mem->host_visible) {
+      return __atomic_load_n(&image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+             __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_ACQUIRE);
+   }
+   return p_atomic_read(&mem->has_buffer_binding) != 0;
 }
 
 static bool
@@ -790,7 +802,11 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
-   if (first->sync.usc_inval_elided)
+   if (first->sync.usc_inval_elided &&
+       (!first->agx3_vdm_barrier_ptr ||
+        (first->cmd &&
+         (first->cmd->usage_flags &
+          VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))))
       return "usc inval needed";
 
    const bool g17p_dirty =
@@ -3012,6 +3028,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   slice->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    slice->sync.buf_barrier_skipped_gfx_img =
       source->sync.buf_barrier_skipped_gfx_img;
    if (carry_tail_req || carry_in_slice_req)
@@ -3644,7 +3661,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
                                                      alias_scope) &&
              pre_cs[j].sync.heap_slot == pre_cs[i].sync.heap_slot &&
              (!res_ref || rpack_pre_cs_resources_compatible(res_ref, &pre_cs[j]))) {
-         if (g18_res && group_cmds + pre_cs[j].stats.cmds > HK_G18_BATCH_LAUNCHES)
+         if (g18_res && group_cmds + pre_cs[j].stats.cmds > HK_AGX3D_BATCH_LAUNCHES)
             break;
          const uint32_t next_wg =
             MAX2(max_wg, pre_cs[j].m5_max_workgroup_threads);
@@ -3899,7 +3916,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.sync.dep_ta[HK_SYNC_CDM].cut =
             max_cut_ta_old >= 0 ? &pre_cs[pre_map[max_cut_ta_old]] : NULL;
          if (agx_g18_compute_resources(&dev->dev) &&
-             merged.stats.cmds >= HK_G18_BATCH_LAUNCHES)
+             merged.stats.cmds >= HK_AGX3D_BATCH_LAUNCHES)
             merged.g18_dispatch_sealed = true;
 
          pre_cs[new_n] = merged;

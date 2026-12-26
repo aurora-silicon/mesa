@@ -1358,10 +1358,16 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    uint32_t create_flags = 0;
 
    /* Default to write-combine resources, but use writeback if that is expected
-    * to be beneficial.
+    * to be beneficial. OpenCL/compute global buffers (PIPE_BIND_GLOBAL) are
+    * routinely read back and mapped by the host (clEnqueueReadBuffer,
+    * clEnqueueMapBuffer), where uncached write-combine reads stall to ~50 MB/s.
+    * Writes to writeback BOs are cleaned and invalidated with
+    * agx_bo_sync_for_device() on transfer unmap/flush to avoid GPU L2 snoop
+    * stalls.
     */
    if (nresource->base.b.usage == PIPE_USAGE_STAGING ||
-       (nresource->base.b.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)) {
+       (nresource->base.b.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) ||
+       (bind & PIPE_BIND_GLOBAL)) {
 
       create_flags |= AGX_BO_WRITEBACK;
    }
@@ -1422,6 +1428,64 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    }
 
    agx_resource_debug(nresource, "New: ");
+   return &nresource->base.b;
+}
+
+static struct pipe_resource *
+agx_resource_from_user_memory(struct pipe_screen *screen,
+                              const struct pipe_resource *templ,
+                              void *user_memory)
+{
+   struct agx_device *dev = agx_device(screen);
+
+   if (!user_memory || templ->target != PIPE_BUFFER || !templ->width0 ||
+       templ->width0 >= (1ull << 32) || !agx_has_userptr(dev))
+      return NULL;
+
+   uint64_t host_page = AIL_PAGESIZE;
+   os_get_page_size(&host_page);
+   const size_t page_size = MAX2((size_t)AIL_PAGESIZE, (size_t)host_page);
+   if (((uintptr_t)user_memory & (page_size - 1)) ||
+       (templ->width0 & (page_size - 1)))
+      return NULL;
+
+   struct agx_resource *nresource = CALLOC_STRUCT(agx_resource);
+   if (!nresource)
+      return NULL;
+
+   nresource->desc_generation = 1;
+   nresource->create_context_seq =
+      p_atomic_read(&agx_screen(screen)->context_seq);
+   nresource->base.b = *templ;
+   nresource->base.b.screen = screen;
+   nresource->modifier = DRM_FORMAT_MOD_LINEAR;
+   if (templ->depth0 == 1)
+      nresource->base.b.bind |= PIPE_BIND_SHADER_IMAGE;
+
+   agx_resource_setup(dev, nresource);
+   pipe_reference_init(&nresource->base.b.reference, 1);
+   ail_make_miptree(&nresource->layout);
+   assert(nresource->layout.tiling == AIL_TILING_LINEAR);
+
+   if (nresource->layout.size_B != templ->width0) {
+      FREE(nresource);
+      return NULL;
+   }
+
+   nresource->bo = agx_bo_import_host_ptr(dev, user_memory, templ->width0,
+                                          page_size, AGX_HOST_PTR_ANY);
+   if (!nresource->bo) {
+      FREE(nresource);
+      return NULL;
+   }
+
+   threaded_resource_init(&nresource->base.b, false);
+   util_range_init(&nresource->valid_buffer_range);
+   agx_valid_buffer_range_set_full(nresource);
+   agx_resource_set_valid(nresource, 0);
+   agx_bo_sync_for_device(nresource->bo, 0, templ->width0);
+
+   agx_resource_debug(nresource, "From user memory: ");
    return &nresource->base.b;
 }
 
@@ -1565,6 +1629,15 @@ agx_mark_level_cpu_written(struct agx_resource *rsrc, unsigned level,
 #endif
 
 static void
+agx_sync_bo_clamped(struct agx_bo *bo, size_t offset, size_t size)
+{
+   if (!bo || !size || offset >= bo->size)
+      return;
+
+   agx_bo_sync_for_device(bo, offset, MIN2(size, bo->size - offset));
+}
+
+static void
 agx_transfer_flush_region(struct pipe_context *pipe,
                           struct pipe_transfer *transfer,
                           const struct pipe_box *box)
@@ -1583,10 +1656,21 @@ agx_transfer_flush_region(struct pipe_context *pipe,
    abs_box.y += transfer->box.y;
    abs_box.z += transfer->box.z;
    agx_mark_linear_box_cpu_written(bo, rsrc, transfer->level, &abs_box);
+   if (!trans->staging.rsrc && transfer->resource->target == PIPE_BUFFER &&
+       abs_box.x >= 0 && abs_box.width > 0) {
+      agx_sync_bo_clamped(bo, (size_t)abs_box.x, (size_t)abs_box.width);
+   }
 #else
-   (void)pipe;
-   (void)transfer;
-   (void)box;
+   struct agx_transfer *trans = agx_transfer(transfer);
+   struct pipe_resource *prsrc = transfer->resource;
+
+   if (!trans->staging.rsrc && (transfer->usage & PIPE_MAP_WRITE) &&
+       prsrc->target == PIPE_BUFFER && transfer->box.x >= 0 && box->x >= 0 &&
+       box->width > 0) {
+      agx_sync_bo_clamped(agx_resource(prsrc)->bo,
+                          (size_t)transfer->box.x + (size_t)box->x,
+                          (size_t)box->width);
+   }
 #endif
 }
 
@@ -1693,10 +1777,10 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    if (dev->debug & AGX_DBG_NOSHADOW)
       return false;
 
-   /* If a resource is (or could be) shared, shadowing would desync across
-    * processes. (It's also not what this path is for.)
+   /* If a resource is (or could be) shared or aliases user memory, shadowing
+    * would desync across processes or break the host pointer alias.
     */
-   if (agx_resource_is_shared(rsrc))
+   if (agx_resource_is_shared(rsrc) || (old->flags & AGX_BO_HOST_PTR))
       return false;
 
    /* Do not shadow resources that are too large or non-CPU-mappable when a
@@ -1742,6 +1826,7 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
 #ifdef _WIN32
       agx_bo_mark_cpu_written(new_, 0, size);
 #endif
+      agx_bo_sync_for_device(new_, 0, size);
    } else {
       agx_init_gen9_compressed_metadata(dev, &rsrc->layout, new_);
    }
@@ -2333,11 +2418,13 @@ agx_stage_buffer_write(struct agx_context *ctx, struct agx_resource *rsrc,
                  TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE)))
       return false;
 
-   /* G17G copies buffers on the CPU (no precompiled kernels) */
-   if (agx_chip_g17_m5(dev->chip) || (dev->debug & AGX_DBG_NOSHADOW))
+   if ((agx_chip_g17_m5(dev->chip) &&
+        !(agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) &&
+          agx_precomp_launchable(ctx, LIBAGX_COPY_UCHAR))) ||
+       (dev->debug & AGX_DBG_NOSHADOW))
       return false;
 
-   if (rsrc->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))
+   if (rsrc->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_READONLY))
       return false;
 
    /* A range nothing wrote yet can be written directly */
@@ -2843,6 +2930,16 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    agx_mark_level_cpu_written(rsrc, level, box->z, box->depth);
 #endif
 
+   if (rsrc->bo->flags & AGX_BO_WRITEBACK) {
+      const size_t level_size = ail_get_level_size_B(&rsrc->layout, level);
+      for (unsigned z = 0; z < box->depth; ++z) {
+         agx_sync_bo_clamped(rsrc->bo,
+                             ail_get_layer_level_B(&rsrc->layout,
+                                                   box->z + z, level),
+                             level_size);
+      }
+   }
+
    agx_resource_set_valid(rsrc, level);
 }
 
@@ -2868,6 +2965,11 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
          agx_bo_mark_cpu_written(stg->bo, (uint64_t)trans->staging.box.x,
                                  (uint64_t)transfer->box.width);
 #endif
+      if (trans->staging.box.x >= 0 && transfer->box.width > 0) {
+         agx_sync_bo_clamped(agx_resource(trans->staging.rsrc)->bo,
+                             (size_t)trans->staging.box.x,
+                             (size_t)transfer->box.width);
+      }
       agx_copy_buffer_range(pctx, prsrc, transfer->box.x, trans->staging.rsrc,
                             trans->staging.box.x, transfer->box.width);
    } else if (trans->staging.rsrc && (usage & PIPE_MAP_WRITE)) {
@@ -2877,6 +2979,8 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
       if (stg && stg->bo)
          agx_bo_mark_cpu_written(stg->bo, 0, stg->bo->size);
 #endif
+      struct agx_bo *staging_bo = agx_resource(trans->staging.rsrc)->bo;
+      agx_sync_bo_clamped(staging_bo, 0, staging_bo->size);
       agx_blit_from_staging(pctx, trans);
 #ifdef _WIN32
       agx_batch_note_staging_upload(agx_context(pctx),
@@ -2899,6 +3003,43 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
       agx_mark_level_cpu_written(rsrc, transfer->level, transfer->box.z,
                                  transfer->box.depth);
 #endif
+      if (rsrc->bo->flags & AGX_BO_WRITEBACK) {
+         const size_t level_size =
+            ail_get_level_size_B(&rsrc->layout, transfer->level);
+         for (unsigned z = 0; z < transfer->box.depth; ++z) {
+            agx_sync_bo_clamped(rsrc->bo,
+                                ail_get_layer_level_B(&rsrc->layout,
+                                                      transfer->box.z + z,
+                                                      transfer->level),
+                                level_size);
+         }
+      }
+   } else if (!trans->staging.rsrc && !trans->map && (usage & PIPE_MAP_WRITE) &&
+              !(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+#ifdef _WIN32
+      struct agx_bo *sync_bo = trans->write_bo ? trans->write_bo : rsrc->bo;
+#else
+      struct agx_bo *sync_bo = rsrc->bo;
+#endif
+      if (prsrc->target == PIPE_BUFFER) {
+         if (transfer->box.x >= 0 && transfer->box.width > 0) {
+            agx_sync_bo_clamped(sync_bo, (size_t)transfer->box.x,
+                                (size_t)transfer->box.width);
+         }
+      } else if (transfer->box.depth > 0 && transfer->box.height > 0 &&
+                 transfer->box.width > 0) {
+         const uint64_t offset =
+            rsrc->layout.level_offsets_B[0] +
+            ail_get_linear_pixel_B(&rsrc->layout, transfer->level,
+                                   transfer->box.x, transfer->box.y,
+                                   transfer->box.z);
+         const size_t row_bytes =
+            util_format_get_stride(rsrc->layout.format, transfer->box.width);
+         const size_t span =
+            (size_t)transfer->layer_stride * (transfer->box.depth - 1) +
+            (size_t)transfer->stride * (transfer->box.height - 1) + row_bytes;
+         agx_sync_bo_clamped(sync_bo, offset, span);
+      }
    }
 
 #ifdef _WIN32
@@ -3200,14 +3341,21 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
 
    /* flush_resource is used to prepare resources for sharing, so if this is not
-    * already a shareabe resource, make it so
+    * already a shareabe resource, make it so. Semaphore barriers can also pass
+    * buffers or mipmapped/multisampled textures; flush their writer without
+    * transitioning them to single-level shared surfaces.
     */
    struct agx_bo *old = rsrc->bo;
    if (!(old->flags & AGX_BO_SHAREABLE)) {
-      assert(rsrc->layout.levels == 1 &&
-             "Shared resources must not be mipmapped");
-      assert(rsrc->layout.sample_count_sa == 1 &&
-             "Shared resources must not be multisampled");
+      if (pres->target == PIPE_BUFFER || rsrc->layout.levels != 1 ||
+          rsrc->layout.sample_count_sa != 1) {
+         agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
+         agx_submit_pending(agx_context(pctx));
+         agx_context(pctx)->batches.barrier_seqnum =
+            agx_context(pctx)->batches.seqnum;
+         return;
+      }
+
       assert(rsrc->bo);
       assert(!(pres->bind & PIPE_BIND_SHARED));
 
@@ -3798,8 +3946,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
 
    agx_batch_add_bo(batch, batch->cdm.bo);
 
-   if (batch->cs_scratch)
+   if (batch->cs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_cs.buf);
+      if (ctx->scratch_cs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_cs.blocks_bo);
+   }
 
    *cmdbuf = (struct drm_asahi_cmd_compute){
       .cdm_ctrl_stream_base = batch->cdm.bo->va->addr,
@@ -3851,10 +4002,16 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
 
-   if (batch->vs_scratch)
+   if (batch->vs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_vs.buf);
-   if (batch->fs_scratch)
+      if (ctx->scratch_vs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_vs.blocks_bo);
+   }
+   if (batch->fs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_fs.buf);
+      if (ctx->scratch_fs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_fs.blocks_bo);
+   }
 
    assert(batch->initialized);
 
@@ -3930,11 +4087,25 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    /* Scissor and depth bias arrays are staged to dynamic arrays on the CPU. At
     * submit time, they're done growing and are uploaded to GPU memory attached
     * to the batch.
+    *
+    * A pass without draws has empty arrays. A zero-sized pool upload returns
+    * the slab cursor, which is past the end of the slab when the slab is full,
+    * and the kernel refuses a scissor base that is not mapped. Back an empty
+    * scissor array with one zeroed record and leave an empty depth bias array
+    * unset. The hardware reads neither without draws.
     */
-   uint64_t scissor = agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
-                                              batch->scissor.size, 64);
-   uint64_t zbias = agx_pool_upload_aligned(
-      &batch->pool, batch->depth_bias.data, batch->depth_bias.size, 64);
+   static const uint8_t empty_scissor[AGX_SCISSOR_LENGTH];
+   uint64_t scissor =
+      batch->scissor.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
+                                   batch->scissor.size, 64)
+         : agx_pool_upload_aligned(&batch->pool, empty_scissor,
+                                   sizeof(empty_scissor), 64);
+   uint64_t zbias =
+      batch->depth_bias.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->depth_bias.data,
+                                   batch->depth_bias.size, 64)
+         : 0;
 
    /* BO list for a given batch consists of:
     *  - BOs for the batch's pools
@@ -4455,13 +4626,12 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          bytes[i] = bytes[i % clear_value_size];
       }
 
-      /* M5 does not launch these kernels: refusing one would drop the batch,
-       * so the CPU clears the buffer there, as it copies them. */
+      /* Launch the precompiled fill kernels when supported on this chip;
+       * otherwise fall back to u_default_clear_buffer(). */
       if (aligned_16 && agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4)) {
-         struct agx_batch *batch = agx_get_compute_batch(ctx);
+         struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          const uint32_t count_uint4 = size / 16;
          libagx_fill_uint4(batch,
@@ -4473,10 +4643,9 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4 &&
                  agx_precomp_launchable(ctx, LIBAGX_FILL)) {
-         struct agx_batch *batch = agx_get_compute_batch(ctx);
+         struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
                      agx_map_gpu(agx_resource(resource)) + offset, color.ui[0]);
@@ -4655,6 +4824,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->create_fence_fd = agx_create_fence_fd;
    pctx->fence_server_sync = agx_fence_server_sync;
+   pctx->fence_server_signal = agx_fence_server_signal;
 
    pctx->get_device_reset_status = asahi_get_device_reset_status;
    pctx->set_device_reset_callback = asahi_set_device_reset_callback;
@@ -4890,8 +5060,11 @@ agx_init_compute_caps(struct pipe_screen *pscreen)
 
    caps->grid_dimension = 3;
 
-   caps->max_grid_size[0] = caps->max_grid_size[1] = caps->max_grid_size[2] =
-      65535;
+   /* Keep grid[0] * max_threads_per_block (1024) within uint32_t so 1D global
+    * thread counts in agx_launch_grid() never overflow while avoiding 64x grid
+    * splitting in rusticl for large 1D dispatches. */
+   caps->max_grid_size[0] = UINT32_MAX / 1024;
+   caps->max_grid_size[1] = caps->max_grid_size[2] = 65535;
 
    caps->max_block_size[0] = caps->max_block_size[1] = caps->max_block_size[2] =
       1024;
@@ -5005,6 +5178,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->polygon_stipple = true;
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
+   caps->fence_signal = !agx_device(pscreen)->is_d3dkmt;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -5041,6 +5215,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->image_load_formatted = true;
    caps->image_store_formatted = true;
    caps->compute = true;
+   caps->resource_from_user_memory_compute_only = agx_has_userptr(dev);
    caps->int64 = true;
    caps->sample_shading = true;
    caps->fs_sample_variables = true;
@@ -5624,6 +5799,7 @@ agx_screen_init_common(struct agx_screen *agx_screen)
    screen->is_dmabuf_modifier_supported = agx_is_dmabuf_modifier_supported;
    screen->context_create = agx_create_context;
    screen->resource_from_handle = agx_resource_from_handle;
+   screen->resource_from_user_memory = agx_resource_from_user_memory;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
    screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
@@ -5633,6 +5809,7 @@ agx_screen_init_common(struct agx_screen *agx_screen)
    screen->fence_reference = agx_fence_reference;
    screen->fence_finish = agx_fence_finish;
    screen->fence_get_fd = agx_fence_get_fd;
+   screen->semaphore_create = agx_semaphore_create;
    screen->get_disk_shader_cache = agx_get_disk_shader_cache;
    screen->set_max_shader_compiler_threads =
       agx_set_max_shader_compiler_threads;
