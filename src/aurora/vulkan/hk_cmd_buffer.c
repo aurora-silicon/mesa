@@ -2663,10 +2663,9 @@ hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
     * (Windows D3DKMT), back them with GPU-read-only HK_CMD_BO_STREAM BOs/slabs
     * so GPU shaders cannot corrupt control streams and WDDM shadow sync stays
     * minimal. */
-   const bool ro_streams =
-      agx_chip_agx3_path(dev->dev.chip) || dev->dev.primary_write_contract;
    return hk_pool_alloc_from(cmd, &cmd->uploader.streams, size, alignment,
-                             ro_streams ? HK_CMD_BO_STREAM : HK_CMD_BO_MAIN);
+                             hk_pool_cs_gpu_readonly(dev) ? HK_CMD_BO_STREAM
+                                                          : HK_CMD_BO_MAIN);
 }
 
 
@@ -17024,6 +17023,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    return true;
 }
 
+static void hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
 __attribute__((hot)) void
 hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        size_t space)
@@ -17045,15 +17046,39 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (likely(hk_cs_space_fits(cs->end - cs->current, space, link_length)))
       return;
 
-   /* Otherwise, allocate a continuation chunk from the dedicated stream
-    * uploader so it uses the 64 KiB stream slab bucket and stays eligible for
-    * exact chunk-only cache publication without evicting uploader.main. */
+   hk_cs_next_chunk(cmd, cs);
+}
+
+/* Continue the stream in memory that the GPU can write. Needed ahead of
+ * commands that a compute kernel fills in or patches: where the stream is
+ * read-only for the GPU, the write is dropped and the hardware executes what
+ * the CPU left there. */
+void
+hk_ensure_cs_gpu_writable(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (cs->gpu_writable || !hk_pool_cs_gpu_readonly(hk_cmd_buffer_device(cmd)))
+      return;
+
+   cs->gpu_writable = true;
+   hk_cs_next_chunk(cmd, cs);
+}
+
+static void
+hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const bool vdm = cs->type == HK_CS_VDM;
+
+   /* Allocate a continuation chunk from the dedicated stream uploader so it
+    * uses the 64 KiB stream slab bucket and stays eligible for exact
+    * chunk-only cache publication without evicting uploader.main. */
    size_t size = HK_CS_CHUNK_SIZE;
-   struct agx_ptr T = hk_pool_cs_alloc(cmd, size, 256);
+   struct agx_ptr T = cs->gpu_writable ? hk_pool_alloc(cmd, size, 256)
+                                       : hk_pool_cs_alloc(cmd, size, 256);
    if (!T.cpu)
       return;
 
-   const bool keep_chunk_only = !cs->stream_linked || cs->chunk_only_linked;
+   const bool keep_chunk_only =
+      !cs->gpu_writable && (!cs->stream_linked || cs->chunk_only_linked);
    void *old_chunk_start = cs->chunk.cpu ? cs->chunk.cpu : cs->start;
 
    /* Jump from the old control stream to the new control stream. */
@@ -17074,6 +17099,8 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
       }
       cs->chunk_only_linked = true;
+   } else {
+      cs->chunk_only_linked = false;
    }
 
    /* Swap out the control stream */
