@@ -1512,9 +1512,10 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * skip recording an alias patch site so hoisted render-pack pre_cs streams
     * remain copy-eligible for submit-time coalescing. */
    if (cs->robust_index_only) {
-      const bool need_mem = hk_cdm_visible_completion(dev);
+      const bool need_mem = gfx_vis_alias || hk_cdm_visible_completion(dev);
       if ((robust_flush_pending || indirect_vdm_flush_pending ||
-           dgc_prep_flush_pending || pre_gfx_overlap_pending || need_mem) &&
+           dgc_prep_flush_pending || pre_gfx_overlap_pending ||
+           gfx_vis_alias || need_mem) &&
           hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, need_mem);

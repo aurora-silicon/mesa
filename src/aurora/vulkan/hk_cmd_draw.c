@@ -40475,8 +40475,17 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    hk_zclear_internal_end(cmd);
    hk_primary_private_end(cmd);
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
-   if (overlap && cmd->current_cs.pre_gfx)
-      cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
+   if (cmd->current_cs.pre_gfx) {
+      if (overlap)
+         cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
+      /* WDDM W^X dual-VA alias: pre-gfx CDM wrote Ioto programs through
+       * write_va while VDM/UL1C fetches from ioto_out_gpu in usc_heap.
+       * Require a memory-scoped CDM flush (0x600215fe on G15/G16G,
+       * 0x6000157c on G17P/M5/G18G) so VA-tagged GPU L2 writes reach DRAM
+       * before VDM/UL1C executes the aliased USC VA. */
+      if (ioto_write_gpu != ioto_out_gpu)
+         cmd->current_cs.pre_gfx->pending_gfx_visibility_alias = true;
+   }
    if (republishes) {
       /* The GPU-built sub-stream ends on the last draw's vertex program rather
        * than draw 0's; clear host draw-ID/loader caches so a subsequent draw
@@ -41236,6 +41245,9 @@ hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
    if (cmd->current_cs.pre_gfx) {
       cmd->current_cs.pre_gfx->pre_gfx_writes_preamble = true;
       cmd->current_cs.pre_gfx->cdm_flush_pending = true;
+      if ((vs_ioto_write_gpu && vs_ioto_write_gpu != vs_ioto_out_gpu) ||
+          (fs_ioto_write_gpu && fs_ioto_write_gpu != fs_ioto_out_gpu))
+         cmd->current_cs.pre_gfx->pending_gfx_visibility_alias = true;
    }
    hk_primary_private_end(cmd);
 
