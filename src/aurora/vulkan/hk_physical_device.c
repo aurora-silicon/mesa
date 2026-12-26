@@ -1791,7 +1791,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
       .maxMultiviewInstanceIndex = UINT32_MAX,
       .maxPerSetDescriptors = UINT32_MAX,
-      .maxMemoryAllocationSize = (1ull << 37),
+      /* On 32-bit builds (e.g. WoW64 x86), hk_AllocateMemory rejects any
+       * allocation whose 16 KiB-aligned size overflows size_t. */
+      .maxMemoryAllocationSize =
+         sizeof(size_t) < 8 ? (1ull << 31) : (1ull << 37),
 
       /* Vulkan 1.2 properties */
       .supportedDepthResolveModes =
@@ -2593,6 +2596,17 @@ hk_init_sysmem_heap(struct hk_physical_device *pdev,
    else if (heuristic && swapless && !dev->is_virtio &&
             (dev->aurora_v2 || uncapped))
       heap->size = MIN2(heap->capacity, half_ram);
+
+#if defined(_WIN32) && !defined(_WIN64)
+   /* A 32-bit WoW64 process cannot map more than its 32-bit virtual address
+    * space, and legacy 32-bit callers frequently narrow UMA heap sizes
+    * through SIZE_T (wrapping exact multiples of 4 GiB to zero). Cap the
+    * advertised heap and allocation limit to 3 GiB, matching lavapipe. */
+   const uint64_t wow64_cap = 3ull << 30;
+   heap->capacity = MIN2(heap->capacity, wow64_cap);
+   heap->allocation_limit = MIN2(heap->allocation_limit, wow64_cap);
+   heap->size = MIN2(heap->size, wow64_cap);
+#endif
 }
 
 static simple_mtx_t hk_heap_usage_lock = SIMPLE_MTX_INITIALIZER;
