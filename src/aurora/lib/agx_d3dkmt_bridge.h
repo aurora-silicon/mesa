@@ -63,10 +63,14 @@ bool agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws);
 bool agx_d3dkmt_bridge_install_direct(struct agx_d3dkmt_winsys *ws,
                                       const void *rt_bridge);
 
-/* Bytes still free in the shared AGBP carveout, or 0 if unavailable.
- * Adapter-scoped AGXW_ESC_GET_POOL escape, throttled internally. Lets the ICD
- * report a heap budget that means something instead of a synthetic constant. */
+/* Bytes still free in the shared AGBP carveout (including elastic headroom),
+ * queried via adapter-scoped AGXW_ESC_GET_POOL and cached thread-safely per
+ * adapter LUID. agx_d3dkmt_query_pool_free_bytes() distinguishes a genuine
+ * 0-byte exhausted pool (returns true, *out_bytes = 0) from an unavailable
+ * escape / non-backing-pool KMD (returns false, *out_bytes = 0). */
 struct agx_device;
+bool agx_d3dkmt_query_pool_free_bytes(struct agx_device *dev,
+                                      uint64_t *out_bytes);
 uint64_t agx_d3dkmt_pool_free_bytes(struct agx_device *dev);
 
 /* Release this ws's provider slot (recovered from ws->device's sentinel) and

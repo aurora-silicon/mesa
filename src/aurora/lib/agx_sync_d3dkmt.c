@@ -583,25 +583,48 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
-   /* Spin briefly on both finite and infinite waits to catch fast compute
-    * completions with zero syscall overhead, then sleep on a kernel event/sync
-    * wait for immediate GPU IRQ wakeup (avoiding 15.6 ms Sleep(1) tick stalls):
-    * - Runtime-bridge devices (AuroraD3D11 / WinUI 3 / DWM) cap at 50 us.
-    * - Standalone Vulkan spins up to 2500 us universally across Apple GPUs. */
+   /* Spin briefly on both finite and infinite waits to catch fast completions
+    * with zero syscall overhead, then sleep on a kernel event/sync wait for
+    * immediate GPU IRQ wakeup (avoiding 15.6 ms Sleep(1) tick stalls):
+    * - Runtime-bridge devices (AuroraD3D11 / AuroraD3D12 / WinUI / DWM) cap at
+    *   50 us.
+    * - Standalone Vulkan caps at 150 us (overridable via AGX_WIN_WAIT_SPIN_US,
+    *   clamped to [0, 10000] us) instead of burning a core for milliseconds. */
    ULONGLONG start_ms = (ms != AGX_D3DKMT_INFINITE) ? GetTickCount64() : 0;
+   static int64_t cached_spin_override = -2ll;
+   int64_t spin_override =
+      __atomic_load_n(&cached_spin_override, __ATOMIC_RELAXED);
+   if (unlikely(spin_override == -2ll)) {
+      const char *env = getenv("AGX_WIN_WAIT_SPIN_US");
+      spin_override = -1ll;
+      if (env != NULL && env[0] != '\0') {
+         char *end = NULL;
+         long long parsed = strtoll(env, &end, 10);
+         if (end != env && *end == '\0') {
+            if (parsed < 0ll)
+               parsed = 0ll;
+            else if (parsed > 10000ll)
+               parsed = 10000ll;
+            spin_override = (int64_t)parsed;
+         }
+      }
+      __atomic_store_n(&cached_spin_override, spin_override, __ATOMIC_RELAXED);
+   }
+   LONGLONG spin_us = (spin_override >= 0ll)
+                         ? (LONGLONG)spin_override
+                         : (agxw_bridge_is_sentinel(ws->device) ? 50ll : 150ll);
    static LONGLONG cached_qpc_freq = 0;
-   LONGLONG freq = cached_qpc_freq;
-   if (freq <= 0) {
+   LONGLONG freq = __atomic_load_n(&cached_qpc_freq, __ATOMIC_RELAXED);
+   if (spin_us > 0 && freq <= 0) {
       LARGE_INTEGER qf = {0};
       if (QueryPerformanceFrequency(&qf) && qf.QuadPart > 0) {
          freq = qf.QuadPart;
-         cached_qpc_freq = freq;
+         __atomic_store_n(&cached_qpc_freq, freq, __ATOMIC_RELAXED);
       }
    }
-   if (freq > 0) {
+   if (spin_us > 0 && freq > 0) {
       LARGE_INTEGER spin_start = {0};
       QueryPerformanceCounter(&spin_start);
-      LONGLONG spin_us = agxw_bridge_is_sentinel(ws->device) ? 50ll : 2500ll;
       LONGLONG spin_budget = (freq * spin_us) / 1000000ll;
       for (;;) {
          state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles,
@@ -1296,6 +1319,29 @@ util_sync_provider_d3dkmt(struct agx_device *dev)
    return &d->base;
 }
 
+/* Max distinct GPU waits accepted by agx_d3dkmt_async_empty_submit()
+ * (user waits + optional queue_syncobj; strictly <= D3DDDI_MAX_OBJECT_WAITED_ON). */
+#define AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS 16u
+
+static bool
+async_empty_add_gpu_wait(agx_kmt_handle *kmt_arr, uint64_t *val_arr,
+                         uint32_t *count, agx_kmt_handle kmt, uint64_t val)
+{
+   for (uint32_t i = 0; i < *count; ++i) {
+      if (kmt_arr[i] == kmt) {
+         if (val > val_arr[i])
+            val_arr[i] = val;
+         return true;
+      }
+   }
+   if (*count >= AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS)
+      return false;
+   kmt_arr[*count] = kmt;
+   val_arr[*count] = val;
+   (*count)++;
+   return true;
+}
+
 int
 agx_d3dkmt_async_empty_submit(
    struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
@@ -1304,14 +1350,24 @@ agx_d3dkmt_async_empty_submit(
    const uint32_t *sig_handles, const uint64_t *sig_points,
    uint32_t sig_count)
 {
-   if (dev == NULL || dev->hdev == NULL)
+   if (dev == NULL || dev->hdev == NULL) {
+      errno = EINVAL;
       return -1;
+   }
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
-   if (ws == NULL || agxw_bridge_is_sentinel(ws->device) ||
+   if (ws == NULL ||
        ws->fns.SignalSynchronizationObjectFromCpu == NULL ||
        ws->fns.SignalSynchronizationObjectFromGpu == NULL ||
-       sig_count == 0 || sig_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS)
+       ws->fns.WaitForSynchronizationObjectFromGpu == NULL ||
+       wait_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS - 1u ||
+       sig_count > AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS ||
+       (wait_count > 0 && wait_handles == NULL) ||
+       (sig_count > 0 && sig_handles == NULL)) {
+      errno = EINVAL;
       return -1;
+   }
+   if (wait_count == 0 && sig_count == 0)
+      return 0;
 
    if (__atomic_load_n(&ws->deferred_ctxs, __ATOMIC_ACQUIRE) != 0)
       (void)agx_d3dkmt_flush_queue(dev, 0);
@@ -1319,6 +1375,7 @@ agx_d3dkmt_async_empty_submit(
    simple_mtx_lock(&ws->lock);
    if (ws->device_lost) {
       simple_mtx_unlock(&ws->lock);
+      errno = EIO;
       return -1;
    }
 
@@ -1329,15 +1386,20 @@ agx_d3dkmt_async_empty_submit(
       q_hctx = q_ctx->hContext;
    }
 
-   /* Validate input waits. Only offload unsatisfied waits that are already
-    * submitted on this exact FIFO queue context (preserving strict FIFO
-    * ordering for subsequent submissions without cross-queue hazards). */
+   /* Validate input waits (both same-queue and cross-queue). Every unsatisfied
+    * wait must already be submitted to dxgkrnl (never wait-before-signal).
+    * Waits already strictly ordered on FIFO q_hctx need no WaitFromGpu;
+    * cross-queue / foreign-signaled waits are collected for GPU WaitFromGpu. */
+   agx_kmt_handle gpu_wait_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
+   uint64_t gpu_wait_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
+   uint32_t n_gpu_waits = 0;
    bool has_unsatisfied_wait = false;
    for (uint32_t i = 0; i < wait_count; ++i) {
       struct agx_d3dkmt_sync *s =
          agx_d3dkmt_sync_table_get(&ws->syncs, wait_handles[i]);
       if (s == NULL || s->cpu_va == NULL) {
          simple_mtx_unlock(&ws->lock);
+         errno = EINVAL;
          return -1;
       }
       uint64_t wval = (wait_points != NULL && wait_points[i] != 0)
@@ -1347,13 +1409,19 @@ agx_d3dkmt_async_empty_submit(
          continue;
       if (wval > s->submitted) {
          simple_mtx_unlock(&ws->lock);
+         errno = EWOULDBLOCK;
          return -1;
       }
       const bool foreign_done =
          s->foreign_signal_val == 0 || *s->cpu_va >= s->foreign_signal_val;
-      if (q_hctx == 0 || s->last_signal_ctx != q_hctx ||
-          wval > s->last_signal_val || !foreign_done) {
+      const bool ordered_on_q =
+         q_hctx != 0 && s->last_signal_ctx == q_hctx &&
+         wval <= s->last_signal_val && foreign_done;
+      if (!ordered_on_q &&
+          !async_empty_add_gpu_wait(gpu_wait_kmt, gpu_wait_val, &n_gpu_waits,
+                                    s->kmt, wval)) {
          simple_mtx_unlock(&ws->lock);
+         errno = E2BIG;
          return -1;
       }
       has_unsatisfied_wait = true;
@@ -1365,29 +1433,60 @@ agx_d3dkmt_async_empty_submit(
          agx_d3dkmt_sync_table_get(&ws->syncs, queue_syncobj);
       if (qs == NULL || qs->cpu_va == NULL) {
          simple_mtx_unlock(&ws->lock);
+         errno = EINVAL;
          return -1;
       }
       uint64_t qval = qs->timeline_offset + queue_point;
       if (*qs->cpu_va < qval) {
+         if (qval > qs->submitted) {
+            simple_mtx_unlock(&ws->lock);
+            errno = EWOULDBLOCK;
+            return -1;
+         }
          const bool q_foreign_done =
             qs->foreign_signal_val == 0 || *qs->cpu_va >= qs->foreign_signal_val;
-         if (q_hctx == 0 || qval > qs->submitted ||
-             qs->last_signal_ctx != q_hctx || qval > qs->last_signal_val ||
-             !q_foreign_done) {
+         const bool q_ordered_on_q =
+            q_hctx != 0 && qs->last_signal_ctx == q_hctx &&
+            qval <= qs->last_signal_val && q_foreign_done;
+         if (!q_ordered_on_q &&
+             !async_empty_add_gpu_wait(gpu_wait_kmt, gpu_wait_val, &n_gpu_waits,
+                                       qs->kmt, qval)) {
             simple_mtx_unlock(&ws->lock);
+            errno = E2BIG;
             return -1;
          }
          has_unsatisfied_wait = true;
       }
    }
 
-   /* Validate all output handles before mutating any state. */
+   /* Wait-only probe: succeeds with zero syscalls when every wait is already
+    * retired; otherwise returns EBUSY so caller attaches a queue timeline
+    * signal target (preserving QueueWaitIdle and subsequent empty-submit
+    * ordering) or falls back to a CPU wait. */
+   if (sig_count == 0) {
+      simple_mtx_unlock(&ws->lock);
+      if (!has_unsatisfied_wait)
+         return 0;
+      errno = EBUSY;
+      return -1;
+   }
+
+   /* Validate all output handles (and reject duplicates) before mutating any
+    * syncobj state. */
    struct agx_d3dkmt_sync *sig_objs[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
    for (uint32_t i = 0; i < sig_count; ++i) {
       sig_objs[i] = agx_d3dkmt_sync_table_get(&ws->syncs, sig_handles[i]);
       if (sig_objs[i] == NULL) {
          simple_mtx_unlock(&ws->lock);
+         errno = EINVAL;
          return -1;
+      }
+      for (uint32_t j = 0; j < i; ++j) {
+         if (sig_objs[j] == sig_objs[i] || sig_objs[j]->kmt == sig_objs[i]->kmt) {
+            simple_mtx_unlock(&ws->lock);
+            errno = EINVAL;
+            return -1;
+         }
       }
    }
 
@@ -1400,6 +1499,7 @@ agx_d3dkmt_async_empty_submit(
             uint64_t v = e->timeline_offset + sig_points[i];
             if ((e->cpu_va == NULL || *e->cpu_va < v) && v <= e->last_request) {
                simple_mtx_unlock(&ws->lock);
+               errno = EBUSY;
                return -1;
             }
          }
@@ -1445,6 +1545,7 @@ agx_d3dkmt_async_empty_submit(
          agx_kmt_status st = ws->fns.SignalSynchronizationObjectFromCpu(&signal);
          if (!AGX_KMT_SUCCESS(st)) {
             agx_d3dkmt_mark_device_lost(ws, NULL);
+            errno = EIO;
             return -1;
          }
          agx_d3dkmt_notify_sync_avail(ws);
@@ -1452,18 +1553,20 @@ agx_d3dkmt_async_empty_submit(
       return 0;
    }
 
-   /* All unsatisfied waits are already ordered on q_hctx, which is a strictly
-    * FIFO WDDM hardware context. Queue SignalSynchronizationObjectFromGpu
-    * directly on q_hctx instead of deferring SignalSynchronizationObjectFromCpu
-    * onto a background thread:
-    *  - Returns immediately (non-blocking) without worker wakeup latency.
-    *  - Guarantees strict FIFO ordering in dxgmms2 before any subsequent
-    *    WaitFromGpu/SignalFromGpu on the same timeline fence (avoiding WDDM
-    *    rejecting an out-of-order lower SignalFromCpu after a higher
-    *    SignalFromGpu has already been queued on the same monitored fence). */
-   if (q_ctx == NULL || q_hctx == 0 || q_ctx->submit_refs != 0 ||
+   /* Queue any cross-queue/foreign GPU waits followed by GPU output signals on
+    * the strictly FIFO WDDM hardware context q_hctx (works uniformly for both
+    * standalone D3DKMT and runtime-bridge devices like AuroraD3D12):
+    *  - Returns immediately (non-blocking) with zero CPU fence wait stall.
+    *  - Preserves strict monotonic monitored-fence ordering in dxgmms2. */
+   if (q_ctx == NULL || q_hctx == 0) {
+      simple_mtx_unlock(&ws->lock);
+      errno = EAGAIN;
+      return -1;
+   }
+   if (q_ctx->submit_failed || q_ctx->submit_refs != 0 ||
        q_ctx->defer_hw_cmds != 0 || q_ctx->defer_flushing) {
       simple_mtx_unlock(&ws->lock);
+      errno = EBUSY;
       return -1;
    }
 
@@ -1473,14 +1576,19 @@ agx_d3dkmt_async_empty_submit(
          uint64_t v = e->timeline_offset + sig_points[i];
          if ((e->cpu_va == NULL || *e->cpu_va < v) && v <= e->last_request) {
             simple_mtx_unlock(&ws->lock);
+            errno = EBUSY;
             return -1;
          }
       }
    }
 
-   agx_kmt_handle gpu_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-   uint64_t gpu_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   /* +1 slot for q_ctx->fence when queueing foreign WaitFromGpu packets so
+    * agx_d3dkmt_queue_last_fence() / agx_d3dkmt_queue_present_sync() strictly
+    * cover the queued cross-queue wait. */
+   agx_kmt_handle gpu_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS + 1u];
+   uint64_t gpu_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS + 1u];
    uint32_t gpu_handles[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   uint32_t n_gpu_user = 0;
    uint32_t n_gpu = 0;
    for (uint32_t i = 0; i < sig_count; ++i) {
       struct agx_d3dkmt_sync *e = sig_objs[i];
@@ -1506,10 +1614,17 @@ agx_d3dkmt_async_empty_submit(
 
       gpu_kmt[n_gpu] = e->kmt;
       gpu_val[n_gpu] = v;
-      gpu_handles[n_gpu] = sig_handles[i];
+      gpu_handles[n_gpu_user] = sig_handles[i];
+      n_gpu_user++;
       n_gpu++;
    }
-   if (n_gpu == 0) {
+   if (n_gpu_waits > 0 && q_ctx->fence != 0) {
+      uint64_t retire = ++q_ctx->fence_next;
+      gpu_kmt[n_gpu] = q_ctx->fence;
+      gpu_val[n_gpu] = retire;
+      n_gpu++;
+   }
+   if (n_gpu_waits == 0 && n_gpu == 0) {
       simple_mtx_unlock(&ws->lock);
       return 0;
    }
@@ -1517,17 +1632,29 @@ agx_d3dkmt_async_empty_submit(
    ws->active_submits++;
    simple_mtx_unlock(&ws->lock);
 
-   struct agx_kmt_signalsyncfromgpu signal = {
-      .hContext = q_hctx,
-      .ObjectCount = n_gpu,
-      .ObjectHandleArray = gpu_kmt,
-      .MonitoredFenceValueArray = gpu_val,
-   };
-   agx_kmt_status st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
+   agx_kmt_status st = 0;
+   if (n_gpu_waits > 0) {
+      struct agx_kmt_waitsyncfromgpu wait = {
+         .hContext = q_hctx,
+         .ObjectCount = n_gpu_waits,
+         .ObjectHandleArray = gpu_wait_kmt,
+         .MonitoredFenceValueArray = gpu_wait_val,
+      };
+      st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
+   }
+   if (AGX_KMT_SUCCESS(st) && n_gpu > 0) {
+      struct agx_kmt_signalsyncfromgpu signal = {
+         .hContext = q_hctx,
+         .ObjectCount = n_gpu,
+         .ObjectHandleArray = gpu_kmt,
+         .MonitoredFenceValueArray = gpu_val,
+      };
+      st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
+   }
 
    simple_mtx_lock(&ws->lock);
    if (AGX_KMT_SUCCESS(st)) {
-      for (uint32_t i = 0; i < n_gpu; ++i) {
+      for (uint32_t i = 0; i < n_gpu_user; ++i) {
          struct agx_d3dkmt_sync *e =
             agx_d3dkmt_sync_table_get(&ws->syncs, gpu_handles[i]);
          if (e != NULL && gpu_val[i] > e->submitted)
@@ -1539,10 +1666,12 @@ agx_d3dkmt_async_empty_submit(
    simple_mtx_unlock(&ws->lock);
 
    if (!AGX_KMT_SUCCESS(st)) {
-      agx_d3dkmt_mark_device_lost(ws, NULL);
+      agx_d3dkmt_mark_device_lost(ws, q_ctx);
+      errno = EIO;
       return -1;
    }
-   agx_d3dkmt_notify_sync_avail(ws);
+   if (n_gpu_user > 0)
+      agx_d3dkmt_notify_sync_avail(ws);
    return 0;
 }
 

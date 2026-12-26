@@ -1842,6 +1842,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * Windows case inside that Linux-shaped helper.
     */
 #ifdef _WIN32
+   /* Keep host_qcopy_enabled, host_qreset_enabled, and ts_alias_pack_enabled
+    * disabled (zero-initialized) on Windows D3DKMT:
+    * - host_qcopy requires libdrm syncobj handle duplication/reset
+    *   (hk_host_qcopy_dup_syncobj / hk_queue_syncobj_reset are HAVE_LIBDRM-only
+    *   and D3DKMT syncobj handle_to_fd returns -EINVAL), bo_mmap_independent
+    *   (false on D3DKMT), empty-submit worker barrier integration, and explicit
+    *   agx_bo_sync_for_device() + MEM_WRITE_WATCH coordination for dst_map.
+    * - host_qreset requires DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS (not in
+    *   AGX_D3DKMT_SUPPORTED_FEATURES), routes external waits through
+    *   hk_syncobj_transfer() / single-FIFO ws->xfer_ctx (which deadlocks
+    *   multi-queue D3D12 workloads), and hk_host_reset_timestamp_queries()
+    *   writes query BOs without calling agx_bo_sync_for_device() as required
+    *   for WDDM v6 AGX_BO_WRITEBACK | AGX_BO_EXPLICIT_CPU_SYNC pools.
+    * - ts_alias_pack depends on both host_qcopy_enabled and
+    *   COMPUTE_NO_QUERY_ACCESS, and hk_host_ts_alias_execute() likewise writes
+    *   mapped query pool memory without agx_bo_sync_for_device(). */
    hk_gpu_waits_init(dev);
    dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
    /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:

@@ -81,15 +81,20 @@ static agx_kmt_handle g_raw_adapter[AGXW_BRIDGE_MAX_DEVICES];
 static volatile LONG g_local_calls[AGXW_BRIDGE_MAX_DEVICES];
 static volatile LONG g_local_closing[AGXW_BRIDGE_MAX_DEVICES];
 static _Thread_local unsigned g_local_depth[AGXW_BRIDGE_MAX_DEVICES];
-/* Context operations serialize translation, callback, and token retirement.
- * Workers never need the UMD foreground lock. CPU fence waits stay outside. */
-static CRITICAL_SECTION g_context_gate[AGXW_BRIDGE_MAX_DEVICES];
-#define CONTEXT_INVOKE(slot_, call_) \
-   __extension__({ \
-      EnterCriticalSection(&g_context_gate[(slot_)]); \
-      agx_kmt_status _context_status = (call_); \
-      LeaveCriticalSection(&g_context_gate[(slot_)]); \
-      _context_status; \
+/* Per-device lifecycle reader-writer gate: acquired SHARED by all concurrent
+ * context/escape thunks across independent queues (graphics, async compute,
+ * copy, VA paging), and EXCLUSIVE only during bridge_uninstall teardown.
+ * Per-context serialization is enforced independently by g_ctx_slot_lock so
+ * distinct HCONTEXTs run concurrently with zero cross-queue serialization.
+ * CPU fence waits stay outside both locks. */
+static SRWLOCK g_device_gate[AGXW_BRIDGE_MAX_DEVICES];
+static SRWLOCK g_ctx_slot_lock[AGXW_BRIDGE_MAX_DEVICES][AGXW_BRIDGE_MAX_CONTEXTS];
+#define DEVICE_SHARED_INVOKE(slot_, call_)                                     \
+   __extension__({                                                             \
+      AcquireSRWLockShared(&g_device_gate[(slot_)]);                           \
+      agx_kmt_status _dev_status = (call_);                                    \
+      ReleaseSRWLockShared(&g_device_gate[(slot_)]);                           \
+      _dev_status;                                                             \
    })
 
 
@@ -150,6 +155,65 @@ consumer_close(unsigned slot)
 
 static SRWLOCK g_ctx_lock[AGXW_BRIDGE_MAX_DEVICES];
 static SRWLOCK g_resource_lock[AGXW_BRIDGE_MAX_DEVICES];
+
+/* Lock hierarchy in this translation unit (strict one-way DAG):
+ *   g_device_gate[s] (shared for thunks, exclusive only in uninstall)
+ *     -> g_ctx_slot_lock[s][0..MAX-1] (exclusive, ascending slot index order)
+ *       -> g_ctx_lock[s] / g_resource_lock[s] / g_diag_lock[s] / g_registry_lock
+ *
+ * ctx_acquire_slot() looks up the token's slot index under g_ctx_lock[s],
+ * drops g_ctx_lock[s], acquires g_ctx_slot_lock[s][idx] exclusive, and then
+ * re-verifies token liveness under g_ctx_lock[s]. Because ctx_seq is monotonic
+ * and DestroyContext holds g_ctx_slot_lock[s][idx] across both the runtime
+ * pfnDestroyContextCb callback and agxw_bridge_ctx_free(), no submit/wait/
+ * signal/VA-update can ever observe a destroyed HCONTEXT, while operations on
+ * distinct HCONTEXTs run completely in parallel. */
+static int
+ctx_find_slot_locked(const struct agxw_bridge_provider_core *p, uint32_t token)
+{
+   if (p == NULL || token == 0)
+      return -1;
+   for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i)
+      if (p->ctx[i].in_use && p->ctx[i].token == token)
+         return (int)i;
+   return -1;
+}
+
+static int
+ctx_acquire_slot(unsigned s, const struct agxw_bridge_provider_core *p,
+                 uint32_t token, agxw_ddi_handle *out_handle)
+{
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   int idx = ctx_find_slot_locked(p, token);
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+   if (idx < 0)
+      return -1;
+
+   AcquireSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   const bool still_live =
+      p->ctx[idx].in_use && p->ctx[idx].token == token &&
+      p->ctx[idx].handle != NULL;
+   agxw_ddi_handle hctx =
+      still_live ? (agxw_ddi_handle)p->ctx[idx].handle : NULL;
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   if (!still_live) {
+      ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+      return -1;
+   }
+
+   *out_handle = hctx;
+   return idx;
+}
+
+static void
+ctx_release_slot(unsigned s, int idx)
+{
+   assert(idx >= 0 && (unsigned)idx < AGXW_BRIDGE_MAX_CONTEXTS);
+   ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+}
 
 static bool
 bridge_allocation_private(const struct agx_kmt_allocationinfo2 *info,
@@ -1075,11 +1139,9 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
 #endif
 
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL) {
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0) {
 #if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].update_failures++;
@@ -1106,6 +1168,7 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
       .Flags = a->Flags,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnUpdateGpuVirtualAddressCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
 #if AGX_GPU_DIAG >= 2
    const bool failed = !AGX_KMT_SUCCESS(st);
 
@@ -1230,11 +1293,9 @@ impl_destroy_context(unsigned s, const struct agx_kmt_destroycontext *a)
    const uint64_t call = ++g_diag[s].context_destroy_calls;
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
 #endif
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL) {
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0) {
 #if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].context_destroy_lookup_failures++;
@@ -1258,6 +1319,7 @@ impl_destroy_context(unsigned s, const struct agx_kmt_destroycontext *a)
    AcquireSRWLockExclusive(&g_ctx_lock[s]);
    agxw_bridge_ctx_free(p, a->hContext);
    ReleaseSRWLockExclusive(&g_ctx_lock[s]);
+   ctx_release_slot(s, ctx_slot);
 #if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE DestroyContext slot=%u call=%llu stage=callback "
@@ -1286,23 +1348,68 @@ impl_submit_command(unsigned s, const struct agx_kmt_submitcommand *a)
       .NumHistoryBuffers = a->NumHistoryBuffers,
       .HistoryBufferArray = a->HistoryBufferArray,
    };
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
-      agxw_ddi_handle hctx =
-         (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->BroadcastContext[i]);
-      if (hctx == NULL) {
-         ReleaseSRWLockShared(&g_ctx_lock[s]);
-         return AGXW_STATUS_INVALID_PARAMETER;
-      }
-      c.BroadcastContext[i] = hctx;
-   }
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-
    for (uint32_t i = 0;
         i < a->NumPrimaries && i < AGX_KMT_MAX_WRITTEN_PRIMARIES; ++i)
       c.WrittenPrimaries[i] = a->WrittenPrimaries[i];
 
-   return BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+   if (a->BroadcastContextCount == 1) {
+      agxw_ddi_handle hctx = NULL;
+      int ctx_slot = ctx_acquire_slot(s, p, a->BroadcastContext[0], &hctx);
+      if (ctx_slot < 0)
+         return AGXW_STATUS_INVALID_PARAMETER;
+      c.BroadcastContext[0] = hctx;
+      agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+      ctx_release_slot(s, ctx_slot);
+      return st;
+   }
+
+   int raw_slots[AGX_KMT_MAX_BROADCAST_CONTEXT];
+   int lock_order[AGX_KMT_MAX_BROADCAST_CONTEXT];
+   uint32_t lock_count = 0;
+
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
+      int idx = ctx_find_slot_locked(p, a->BroadcastContext[i]);
+      if (idx < 0) {
+         ReleaseSRWLockShared(&g_ctx_lock[s]);
+         return AGXW_STATUS_INVALID_PARAMETER;
+      }
+      raw_slots[i] = idx;
+      uint32_t pos = 0;
+      while (pos < lock_count && lock_order[pos] < idx)
+         pos++;
+      if (pos == lock_count || lock_order[pos] != idx) {
+         for (uint32_t j = lock_count; j > pos; --j)
+            lock_order[j] = lock_order[j - 1];
+         lock_order[pos] = idx;
+         lock_count++;
+      }
+   }
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   for (uint32_t i = 0; i < lock_count; ++i)
+      AcquireSRWLockExclusive(&g_ctx_slot_lock[s][lock_order[i]]);
+
+   bool all_live = true;
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
+      const int idx = raw_slots[i];
+      if (!p->ctx[idx].in_use || p->ctx[idx].token != a->BroadcastContext[i] ||
+          p->ctx[idx].handle == NULL) {
+         all_live = false;
+         break;
+      }
+      c.BroadcastContext[i] = (agxw_ddi_handle)p->ctx[idx].handle;
+   }
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   agx_kmt_status st = AGXW_STATUS_INVALID_PARAMETER;
+   if (all_live)
+      st = BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+
+   for (uint32_t i = lock_count; i > 0; --i)
+      ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][lock_order[i - 1]]);
+   return st;
 }
 
 static agx_kmt_status
@@ -1428,11 +1535,9 @@ static agx_kmt_status
 impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
 {
    PROVIDER(s);
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL)
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0)
       return AGXW_STATUS_INVALID_PARAMETER;
 
    struct agxw_ddi_signalsyncfromgpu c = {
@@ -1453,6 +1558,7 @@ impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
       (unsigned long long)first_value);
 #endif
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
 #if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE SignalSyncGpu slot=%u stage=return status=0x%08x context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
@@ -1466,11 +1572,9 @@ static agx_kmt_status
 impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
 {
    PROVIDER(s);
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL)
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0)
       return AGXW_STATUS_INVALID_PARAMETER;
 
    struct agxw_ddi_waitsyncfromgpu c = {
@@ -1479,7 +1583,9 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .MonitoredFenceValueArray = a->MonitoredFenceValueArray,
    };
-   return BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
+   return st;
 }
 
 /* -------------------------------------------------------------------------
@@ -1547,22 +1653,22 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
    static agx_kmt_status AGX_KMT_API bt_uva_##N(                              \
       const struct agx_kmt_updategpuva *a)                                     \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_update_gpuva((N), a)));                                        \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_update_gpuva((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ccv_##N(                              \
       struct agx_kmt_createcontextvirtual *a)                                  \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_create_context_virtual((N), a)));                             \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_create_context_virtual((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_dc_##N(                               \
       const struct agx_kmt_destroycontext *a)                                  \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_destroy_context((N), a)));                                     \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_destroy_context((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_sc_##N(                               \
       const struct agx_kmt_submitcommand *a)                                   \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_command((N), a)));                                      \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_submit_command((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_cso2_##N(                             \
       struct agx_kmt_createsyncobj2 *a)                                        \
@@ -1587,17 +1693,17 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
    static agx_kmt_status AGX_KMT_API bt_sgpu_##N(                             \
       const struct agx_kmt_signalsyncfromgpu *a)                              \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_signal_from_gpu((N), a)));                                     \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_signal_from_gpu((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_wgpu_##N(                             \
       const struct agx_kmt_waitsyncfromgpu *a)                                \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_wait_from_gpu((N), a)));                                       \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_wait_from_gpu((N), a))); \
    }
 
 #define GEN_ESCAPE(N) \
    static agx_kmt_status AGX_KMT_API bt_esc_##N(const struct agx_kmt_escape *a) \
-   { return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_escape((N), a))); }
+   { return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_escape((N), a))); }
 
 #define INST(N)                                                                \
    case (N):                                                                   \
@@ -1702,29 +1808,58 @@ install_slot(struct agx_d3dkmt_fns *f, unsigned slot)
  * bridge mode where ws->device is a sentinel.  Throttled, because DXVK
  * re-queries the budget frequently and this crosses into the kernel.
  * ------------------------------------------------------------------------- */
-uint64_t
-agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+#define AGX_POOL_CACHE_SLOTS 8u
+
+struct agx_pool_cache_entry {
+   bool valid;
+   bool ok;
+   uint64_t luid_key;
+   ULONGLONG deadline;
+   uint64_t bytes;
+};
+
+static SRWLOCK g_pool_cache_lock = SRWLOCK_INIT;
+static struct agx_pool_cache_entry g_pool_cache[AGX_POOL_CACHE_SLOTS];
+
+bool
+agx_d3dkmt_query_pool_free_bytes(struct agx_device *dev, uint64_t *out_bytes)
 {
-   static ULONGLONG cache_deadline;
-   static uint64_t cache_value;
    struct agx_d3dkmt_winsys *ws;
    struct {
       struct agxw_escape_header header;
       struct agxw_escape_pool pool;
    } blob;
    struct agx_kmt_escape escape;
-   ULONGLONG now;
 
-   if (dev == NULL)
-      return 0;
-   now = GetTickCount64();
-   if (cache_deadline != 0 && now < cache_deadline)
-      return cache_value;
+   if (out_bytes != NULL)
+      *out_bytes = 0;
+   if (dev == NULL || dev->hdev == NULL)
+      return false;
 
    ws = agx_d3dkmt_ws(dev);
    if (ws == NULL || ws->fns.Escape == NULL || ws->adapter == 0)
-      return 0;
+      return false;
 
+   const uint64_t luid_key =
+      ((uint64_t)(uint32_t)ws->luid.HighPart << 32) | ws->luid.LowPart;
+   const ULONGLONG now = GetTickCount64();
+
+   AcquireSRWLockShared(&g_pool_cache_lock);
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key &&
+          g_pool_cache[i].deadline != 0 && now < g_pool_cache[i].deadline) {
+         const bool cached_ok = g_pool_cache[i].ok;
+         const uint64_t cached_bytes = g_pool_cache[i].bytes;
+         ReleaseSRWLockShared(&g_pool_cache_lock);
+         if (out_bytes != NULL)
+            *out_bytes = cached_ok ? cached_bytes : 0;
+         return cached_ok;
+      }
+   }
+   ReleaseSRWLockShared(&g_pool_cache_lock);
+
+   /* Issue the read-only adapter-scoped escape outside g_pool_cache_lock so
+    * this lock never nests outside bridge g_device_gate or kernel calls. */
    memset(&blob, 0, sizeof(blob));
    blob.header.magic = AGXW_ESCAPE_MAGIC;
    blob.header.version = AGXW_ESCAPE_VERSION;
@@ -1733,23 +1868,65 @@ agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
 
    memset(&escape, 0, sizeof(escape));
    escape.hAdapter = ws->adapter;
-   escape.hDevice = 0; /* adapter-scoped: ws->device is a bridge sentinel */
+   escape.hDevice = 0; /* adapter-scoped: ws->device may be a bridge sentinel */
    escape.pPrivateDriverData = &blob;
    escape.PrivateDriverDataSize = (uint32_t)sizeof(blob);
 
-   if (!AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) || blob.header.status != 0) {
-      /* Fail soft: caller keeps its previous (synthetic) budget. Re-probe
-       * after the throttle so a late BackingPoolReady is picked up. */
-      cache_deadline = now + 500ull;
-      cache_value = 0;
-      return 0;
+   bool ok = false;
+   uint64_t free_bytes = 0;
+   if (AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) && blob.header.status == 0 &&
+       blob.pool.page_size > 0) {
+      const uint64_t free_pages = (uint64_t)blob.pool.cached_free_pages +
+                                  (uint64_t)blob.pool.noncached_free_pages;
+      if (free_pages <= UINT64_MAX / (uint64_t)blob.pool.page_size) {
+         free_bytes = free_pages * (uint64_t)blob.pool.page_size;
+         ok = true;
+      }
    }
 
-   cache_value = ((uint64_t)blob.pool.cached_free_pages +
-                  (uint64_t)blob.pool.noncached_free_pages) *
-                 (uint64_t)blob.pool.page_size;
-   cache_deadline = now + 200ull;
-   return cache_value;
+   /* Date the TTL from before the escape so a slow call cannot extend reuse.
+    * On failure, back off for 500 ms so a late BackingPoolReady is picked up. */
+   const ULONGLONG next_deadline = now + (ok ? 200ull : 500ull);
+   AcquireSRWLockExclusive(&g_pool_cache_lock);
+   unsigned slot = 0;
+   unsigned free_slot = AGX_POOL_CACHE_SLOTS;
+   ULONGLONG oldest_deadline = UINT64_MAX;
+   bool matched = false;
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key) {
+         slot = i;
+         matched = true;
+         break;
+      }
+      if (!g_pool_cache[i].valid) {
+         if (free_slot == AGX_POOL_CACHE_SLOTS)
+            free_slot = i;
+      } else if (g_pool_cache[i].deadline < oldest_deadline) {
+         oldest_deadline = g_pool_cache[i].deadline;
+         slot = i;
+      }
+   }
+   if (!matched && free_slot < AGX_POOL_CACHE_SLOTS)
+      slot = free_slot;
+   g_pool_cache[slot] = (struct agx_pool_cache_entry){
+      .valid = true,
+      .ok = ok,
+      .luid_key = luid_key,
+      .deadline = next_deadline,
+      .bytes = ok ? free_bytes : 0,
+   };
+   ReleaseSRWLockExclusive(&g_pool_cache_lock);
+
+   if (out_bytes != NULL)
+      *out_bytes = ok ? free_bytes : 0;
+   return ok;
+}
+
+uint64_t
+agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+{
+   uint64_t bytes = 0;
+   return agx_d3dkmt_query_pool_free_bytes(dev, &bytes) ? bytes : 0;
 }
 
 bool
@@ -1948,11 +2125,10 @@ agx_d3dkmt_bridge_install_common(struct agx_d3dkmt_winsys *ws,
 
    AcquireSRWLockExclusive(&g_registry_lock);
    int slot = agxw_bridge_provider_alloc(&g_registry, b->callbacks, b->hRTDevice);
-   if (slot >= 0 && !InitializeCriticalSectionEx(&g_context_gate[slot], 0, 0)) {
-      agxw_bridge_provider_free(&g_registry, (unsigned)slot);
-      slot = -1;
-   }
    if (slot >= 0) {
+      InitializeSRWLock(&g_device_gate[slot]);
+      for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i)
+         InitializeSRWLock(&g_ctx_slot_lock[slot][i]);
       g_publisher[slot] = umd;
       g_raw_adapter[slot] = ws->adapter;
       g_raw_escape[slot] = ws->fns.Escape;
@@ -2076,6 +2252,10 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
    /* No registry/context lock held: entered callbacks may still need them. */
    consumer_close(slot);
 
+   /* Exclusive device-lifecycle barrier: guarantees zero concurrent thunks
+    * remain in flight before inspecting counts and tearing down the slot. */
+   AcquireSRWLockExclusive(&g_device_gate[slot]);
+
    AcquireSRWLockShared(&g_registry_lock);
    const struct agxw_bridge_provider_core *provider =
       agxw_bridge_provider_get(&g_registry, slot);
@@ -2083,6 +2263,7 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
    const unsigned live_contexts = agxw_bridge_ctx_count(provider);
    ReleaseSRWLockShared(&g_registry_lock);
    if (live_resources != 0 || live_contexts != 0) {
+      ReleaseSRWLockExclusive(&g_device_gate[slot]);
       agx_bridge_valog("BRIDGE PRESERVED slot=%u resources=%u contexts=%u; "
                        "cleanup incomplete, retaining owner and module",
                        slot, live_resources, live_contexts);
@@ -2143,7 +2324,13 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
    ReleaseSRWLockShared(&g_diag_lock[slot]);
 #endif
 
-   DeleteCriticalSection(&g_context_gate[slot]);
+   /* Release the exclusive device gate before freeing the slot in g_registry:
+    * consumer_close(slot) already keeps g_local_closing[slot] == 1 until a
+    * future install completes, and unlocking first prevents a racing
+    * bridge_install_common() reusing this slot from re-initializing
+    * g_device_gate[slot] while it is still held. */
+   ReleaseSRWLockExclusive(&g_device_gate[slot]);
+
    AcquireSRWLockExclusive(&g_registry_lock);
    HMODULE publisher = g_publisher[slot];
    g_publisher[slot] = NULL;

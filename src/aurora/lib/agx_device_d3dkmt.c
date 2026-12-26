@@ -171,6 +171,74 @@ static SRWLOCK agx_d3dkmt_proc_fallback_lock = SRWLOCK_INIT;
 static SRWLOCK agx_d3dkmt_device_lease_lock = SRWLOCK_INIT;
 static struct agx_d3dkmt_device_lease *agx_d3dkmt_device_leases;
 
+/* -------------------------------------------------------------------------
+ * Per-winsys private extension + process-local deferred VA-unmap / BO-destroy
+ * reclaim structures (Wave G3.2b).
+ *
+ * Lock hierarchy (strict one-way DAG):
+ *   bo_cache.lock -> bo_map_lock -> vma_lock/arena->lock
+ *     -> { ws->lock, ext->va_op_lock, ext->deferred_destroy_lock } (disjoint)
+ *     -> g_pending_unmap_lock -> ext->va_life_lock (shared)
+ *     -> { ws->explicit_dirty_lock, ws->sync_avail_lock } (pure leaf)
+ *     -> bridge g_device_gate -> g_ctx_slot_lock[i] -> g_ctx_lock (pure leaf)
+ *
+ * ext->va_op_lock serializes ws->va_context and ws->va_fence_next across
+ * kernel D3DKMTUpdateGpuVirtualAddress syscalls without holding ws->lock.
+ * Neither ext->deferred_destroy_lock nor g_pending_unmap_lock is ever held
+ * across a kernel syscall or blocking fence wait.
+ * ------------------------------------------------------------------------- */
+#define AGX_D3DKMT_DEFERRED_DESTROY_CAP 128u
+#define AGX_D3DKMT_PENDING_UNMAP_CAP 256u
+
+struct agx_d3dkmt_deferred_destroy {
+   struct agx_d3dkmt_allocation_record record;
+   uint64_t va_fence;
+};
+
+struct agx_d3dkmt_winsys_ext {
+   struct agx_d3dkmt_winsys base;
+   simple_mtx_t va_op_lock;
+   SRWLOCK va_life_lock;
+   bool va_closing;
+   uint64_t last_unmap_fence;
+   simple_mtx_t deferred_destroy_lock;
+   struct agx_d3dkmt_deferred_destroy
+      deferred_destroys[AGX_D3DKMT_DEFERRED_DESTROY_CAP];
+   uint32_t deferred_head;
+   uint32_t deferred_count;
+   uint32_t deferred_count_atomic;
+};
+
+static_assert(offsetof(struct agx_d3dkmt_winsys_ext, base) == 0,
+              "agx_d3dkmt_winsys_ext must embed agx_d3dkmt_winsys at offset 0");
+
+static inline struct agx_d3dkmt_winsys_ext *
+d3dkmt_ws_ext(struct agx_d3dkmt_winsys *ws)
+{
+   return (struct agx_d3dkmt_winsys_ext *)ws;
+}
+
+static inline uint64_t
+d3dkmt_ws_vm_key(const struct agx_d3dkmt_winsys *ws)
+{
+   return (uint64_t)(uint32_t)ws->luid.LowPart |
+          ((uint64_t)(uint32_t)ws->luid.HighPart << 32);
+}
+
+struct agx_d3dkmt_pending_unmap {
+   struct agx_d3dkmt_winsys_ext *owner;
+   uint64_t vm_key;
+   uint64_t start;
+   uint64_t end;
+   uint64_t va_fence;
+};
+
+static SRWLOCK g_pending_unmap_lock = SRWLOCK_INIT;
+static struct agx_d3dkmt_pending_unmap
+   g_pending_unmaps[AGX_D3DKMT_PENDING_UNMAP_CAP];
+static uint32_t g_pending_unmap_count;
+static uint32_t g_pending_unmap_count_atomic;
+
 static struct agx_d3dkmt_proc_shared *
 d3dkmt_proc_lock(bool *used_mutex)
 {
@@ -928,6 +996,8 @@ d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
    return ret;
 }
 
+static int d3dkmt_wait_foreign_pending_unmaps(struct agx_d3dkmt_winsys *ws);
+
 /* Make `hContext` safe to run work that uses BOs created since the last
  * submit. Without deferred residency this is the CPU wait for pending VA MAP
  * updates it always was. With it, the context waits on the GPU for the
@@ -938,6 +1008,9 @@ static int
 d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
                                  agx_kmt_handle hContext)
 {
+   if (d3dkmt_wait_foreign_pending_unmaps(ws) != 0)
+      return -1;
+
    if (!ws->async_residency)
       return d3dkmt_wait_pending_va(ws);
 
@@ -988,26 +1061,249 @@ d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
 }
 
 /* -------------------------------------------------------------------------
- * GEM_CREATE / GEM_CLOSE.
+ * Pending VA-unmap tracker + fence-deferred BO destruction (Rule A safe).
  * ------------------------------------------------------------------------- */
-static void
-d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
-                      const struct agx_d3dkmt_allocation_record *record)
+static bool
+d3dkmt_uop_overlaps_interval(const struct agx_kmt_updategpuva_op *op,
+                             uint64_t start, uint64_t end)
 {
-   if (record == NULL ||
-       (record->allocation == 0 && record->resource == 0))
+   switch (op->OperationType) {
+   case AGX_KMT_UPDATEGPUVA_MAP:
+      return op->Map.SizeInBytes > 0 && op->Map.BaseAddress < end &&
+             start < op->Map.BaseAddress + op->Map.SizeInBytes;
+   case AGX_KMT_UPDATEGPUVA_MAP_PROTECT:
+      return op->MapProtect.SizeInBytes > 0 &&
+             op->MapProtect.BaseAddress < end &&
+             start < op->MapProtect.BaseAddress + op->MapProtect.SizeInBytes;
+   case AGX_KMT_UPDATEGPUVA_UNMAP:
+      return op->Unmap.SizeInBytes > 0 && op->Unmap.BaseAddress < end &&
+             start < op->Unmap.BaseAddress + op->Unmap.SizeInBytes;
+   case AGX_KMT_UPDATEGPUVA_COPY: {
+      bool src_ov = op->Copy.SizeInBytes > 0 &&
+                    op->Copy.SourceAddress < end &&
+                    start < op->Copy.SourceAddress + op->Copy.SizeInBytes;
+      bool dst_ov = op->Copy.SizeInBytes > 0 &&
+                    op->Copy.DestAddress < end &&
+                    start < op->Copy.DestAddress + op->Copy.SizeInBytes;
+      return src_ov || dst_ov;
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+d3dkmt_pending_unmaps_reap_locked(void)
+{
+   uint32_t w = 0;
+   for (uint32_t i = 0; i < g_pending_unmap_count; ++i) {
+      const struct agx_d3dkmt_pending_unmap *e = &g_pending_unmaps[i];
+      const volatile uint64_t *cpu = e->owner->base.va_fence_cpu;
+      if (cpu != NULL && *cpu >= e->va_fence)
+         continue;
+      if (w != i)
+         g_pending_unmaps[w] = *e;
+      w++;
+   }
+   g_pending_unmap_count = w;
+   __atomic_store_n(&g_pending_unmap_count_atomic, w, __ATOMIC_RELEASE);
+}
+
+static void
+d3dkmt_pending_unmaps_remove_owner(struct agx_d3dkmt_winsys_ext *ext)
+{
+   if (__atomic_load_n(&g_pending_unmap_count_atomic, __ATOMIC_ACQUIRE) == 0)
       return;
+   AcquireSRWLockExclusive(&g_pending_unmap_lock);
+   uint32_t w = 0;
+   for (uint32_t i = 0; i < g_pending_unmap_count; ++i) {
+      if (g_pending_unmaps[i].owner == ext)
+         continue;
+      if (w != i)
+         g_pending_unmaps[w] = g_pending_unmaps[i];
+      w++;
+   }
+   g_pending_unmap_count = w;
+   __atomic_store_n(&g_pending_unmap_count_atomic, w, __ATOMIC_RELEASE);
+   ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+}
 
-   /* The outer D3D runtime owns same-process imports. This winsys owns only
-    * the BO wrapper and GPUVA binding, so stop before DestroyAllocation2.
-    * Do not Evict to balance MakeResident either: a BO is often freed after
-    * the runtime destroyed the allocation, and dxgkrnl answers an Evict of a
-    * dead handle by failing the whole device. Destruction drops residency. */
-   if (record->borrowed)
-      return;
+static bool
+d3dkmt_pending_unmaps_record(struct agx_d3dkmt_winsys_ext *ext,
+                             const struct agx_kmt_updategpuva_op *uops,
+                             uint32_t nops, uint64_t completion_value)
+{
+   uint32_t need = 0;
+   for (uint32_t i = 0; i < nops; ++i) {
+      if (uops[i].OperationType == AGX_KMT_UPDATEGPUVA_UNMAP &&
+          uops[i].Unmap.SizeInBytes > 0)
+         need++;
+   }
+   if (need == 0)
+      return true;
+   if (need > AGX_D3DKMT_PENDING_UNMAP_CAP || ext->base.va_fence_cpu == NULL)
+      return false;
 
-   (void)d3dkmt_wait_pending_va(ws);
+   const uint64_t vm_key = d3dkmt_ws_vm_key(&ext->base);
+   AcquireSRWLockExclusive(&g_pending_unmap_lock);
+   d3dkmt_pending_unmaps_reap_locked();
+   if (g_pending_unmap_count + need > AGX_D3DKMT_PENDING_UNMAP_CAP) {
+      ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+      return false;
+   }
+   for (uint32_t i = 0; i < nops; ++i) {
+      if (uops[i].OperationType != AGX_KMT_UPDATEGPUVA_UNMAP ||
+          uops[i].Unmap.SizeInBytes == 0)
+         continue;
+      g_pending_unmaps[g_pending_unmap_count++] =
+         (struct agx_d3dkmt_pending_unmap){
+            .owner = ext,
+            .vm_key = vm_key,
+            .start = uops[i].Unmap.BaseAddress,
+            .end = uops[i].Unmap.BaseAddress + uops[i].Unmap.SizeInBytes,
+            .va_fence = completion_value,
+         };
+   }
+   __atomic_store_n(&g_pending_unmap_count_atomic, g_pending_unmap_count,
+                    __ATOMIC_RELEASE);
+   ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+   return true;
+}
 
+static bool
+d3dkmt_has_overlapping_unmap(struct agx_d3dkmt_winsys *ws,
+                             const struct agx_kmt_updategpuva_op *uops,
+                             uint32_t nops)
+{
+   if (__atomic_load_n(&g_pending_unmap_count_atomic, __ATOMIC_ACQUIRE) == 0)
+      return false;
+
+   const uint64_t vm_key = d3dkmt_ws_vm_key(ws);
+   bool overlap = false;
+   AcquireSRWLockExclusive(&g_pending_unmap_lock);
+   d3dkmt_pending_unmaps_reap_locked();
+   for (uint32_t i = 0; i < g_pending_unmap_count && !overlap; ++i) {
+      const struct agx_d3dkmt_pending_unmap *e = &g_pending_unmaps[i];
+      if (e->vm_key != vm_key)
+         continue;
+      for (uint32_t j = 0; j < nops; ++j) {
+         if (d3dkmt_uop_overlaps_interval(&uops[j], e->start, e->end)) {
+            overlap = true;
+            break;
+         }
+      }
+   }
+   ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+   return overlap;
+}
+
+/* Wait for any unretired deferred UNMAP (on this device OR any sibling device
+ * sharing the same process TTBR0 / vm_key) whose GPU VA interval overlaps any
+ * operation in uops[]. Never called while holding va_op_lock or ws->lock. */
+static int
+d3dkmt_wait_overlapping_unmaps(struct agx_d3dkmt_winsys *ws,
+                               const struct agx_kmt_updategpuva_op *uops,
+                               uint32_t nops)
+{
+   if (__atomic_load_n(&g_pending_unmap_count_atomic, __ATOMIC_ACQUIRE) == 0)
+      return 0;
+
+   const uint64_t vm_key = d3dkmt_ws_vm_key(ws);
+   for (;;) {
+      struct agx_d3dkmt_winsys_ext *target = NULL;
+      uint64_t wait_fence = 0;
+
+      AcquireSRWLockExclusive(&g_pending_unmap_lock);
+      d3dkmt_pending_unmaps_reap_locked();
+      for (uint32_t i = 0; i < g_pending_unmap_count; ++i) {
+         const struct agx_d3dkmt_pending_unmap *e = &g_pending_unmaps[i];
+         if (e->vm_key != vm_key)
+            continue;
+         bool hits = false;
+         for (uint32_t j = 0; j < nops; ++j) {
+            if (d3dkmt_uop_overlaps_interval(&uops[j], e->start, e->end)) {
+               hits = true;
+               break;
+            }
+         }
+         if (!hits)
+            continue;
+         if (target == NULL) {
+            target = e->owner;
+            wait_fence = e->va_fence;
+         } else if (target == e->owner && e->va_fence > wait_fence) {
+            wait_fence = e->va_fence;
+         }
+      }
+      if (target != NULL)
+         AcquireSRWLockShared(&target->va_life_lock);
+      ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+
+      if (target == NULL)
+         return 0;
+
+      int ret = d3dkmt_wait_fence_for(&target->base, AGX_PERF_WAIT_VA_UNMAP,
+                                      target->base.va_fence,
+                                      target->base.va_fence_cpu, wait_fence,
+                                      AGX_D3DKMT_INFINITE);
+      ReleaseSRWLockShared(&target->va_life_lock);
+      if (ret != 0)
+         return -1;
+   }
+}
+
+/* Before a GPU submit on `ws`, ensure any unretired deferred UNMAP queued by a
+ * DIFFERENT winsys sharing the same process TTBR0 (`vm_key`) has retired so
+ * unbound sparse VAs allocated from the shared bridge arena can never read a
+ * stale PTE from a sibling device's pending UNMAP. Own-device UNMAPs are
+ * already covered by ws->pending_va_fence in d3dkmt_sync_residency_for_submit. */
+static int
+d3dkmt_wait_foreign_pending_unmaps(struct agx_d3dkmt_winsys *ws)
+{
+   if (__atomic_load_n(&g_pending_unmap_count_atomic, __ATOMIC_ACQUIRE) == 0)
+      return 0;
+
+   struct agx_d3dkmt_winsys_ext *self = d3dkmt_ws_ext(ws);
+   const uint64_t vm_key = d3dkmt_ws_vm_key(ws);
+   for (;;) {
+      struct agx_d3dkmt_winsys_ext *target = NULL;
+      uint64_t wait_fence = 0;
+
+      AcquireSRWLockExclusive(&g_pending_unmap_lock);
+      d3dkmt_pending_unmaps_reap_locked();
+      for (uint32_t i = 0; i < g_pending_unmap_count; ++i) {
+         const struct agx_d3dkmt_pending_unmap *e = &g_pending_unmaps[i];
+         if (e->vm_key != vm_key || e->owner == self)
+            continue;
+         if (target == NULL) {
+            target = e->owner;
+            wait_fence = e->va_fence;
+         } else if (target == e->owner && e->va_fence > wait_fence) {
+            wait_fence = e->va_fence;
+         }
+      }
+      if (target != NULL)
+         AcquireSRWLockShared(&target->va_life_lock);
+      ReleaseSRWLockExclusive(&g_pending_unmap_lock);
+
+      if (target == NULL)
+         return 0;
+
+      int ret = d3dkmt_wait_fence_for(&target->base, AGX_PERF_WAIT_VA_UNMAP,
+                                      target->base.va_fence,
+                                      target->base.va_fence_cpu, wait_fence,
+                                      AGX_D3DKMT_INFINITE);
+      ReleaseSRWLockShared(&target->va_life_lock);
+      if (ret != 0)
+         return -1;
+   }
+}
+
+static void
+d3dkmt_destroy_allocation_now(
+   struct agx_d3dkmt_winsys *ws,
+   const struct agx_d3dkmt_allocation_record *record)
+{
    const agx_kmt_handle list[1] = {record->allocation};
    struct agx_kmt_destroyallocation2 destroy = {
       .hDevice = ws->device,
@@ -1020,6 +1316,224 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
    AGX_PERF_INC(destroy_allocation);
    if (!AGX_KMT_SUCCESS(st))
       agx_d3dkmt_fail(st);
+}
+
+/* Reap fence-ordered deferred BO destructions whose va_fence UNMAP has
+ * retired. When `drain_all` is true (OOM retry or device teardown), waits on
+ * ws->va_fence until every queued allocation is destroyed and clears this
+ * device's pending-unmap entries. Returns the number of allocations destroyed. */
+static uint32_t
+d3dkmt_deferred_reap(struct agx_d3dkmt_winsys *ws, bool drain_all)
+{
+   struct agx_d3dkmt_winsys_ext *ext = d3dkmt_ws_ext(ws);
+   uint32_t total_reaped = 0;
+
+   if (!drain_all &&
+       __atomic_load_n(&ext->deferred_count_atomic, __ATOMIC_ACQUIRE) == 0)
+      return 0;
+
+   for (;;) {
+      struct agx_d3dkmt_allocation_record batch[32];
+      uint32_t n = 0;
+      uint64_t wait_fence = 0;
+      bool more_ready = false;
+
+      simple_mtx_lock(&ext->deferred_destroy_lock);
+      const uint64_t done =
+         (ws->va_fence_cpu != NULL) ? *ws->va_fence_cpu : 0ull;
+      while (ext->deferred_count > 0 && n < ARRAY_SIZE(batch)) {
+         const struct agx_d3dkmt_deferred_destroy *head =
+            &ext->deferred_destroys[ext->deferred_head];
+         if (ws->va_fence == 0 ||
+             (ws->va_fence_cpu != NULL && done >= head->va_fence)) {
+            batch[n++] = head->record;
+            ext->deferred_head =
+               (ext->deferred_head + 1u) % AGX_D3DKMT_DEFERRED_DESTROY_CAP;
+            ext->deferred_count--;
+         } else {
+            if (drain_all) {
+               uint32_t tail_idx =
+                  (ext->deferred_head + ext->deferred_count - 1u) %
+                  AGX_D3DKMT_DEFERRED_DESTROY_CAP;
+               wait_fence = ext->deferred_destroys[tail_idx].va_fence;
+            }
+            break;
+         }
+      }
+      if (!drain_all && n == ARRAY_SIZE(batch) && ext->deferred_count > 0) {
+         const struct agx_d3dkmt_deferred_destroy *head =
+            &ext->deferred_destroys[ext->deferred_head];
+         if (ws->va_fence == 0 ||
+             (ws->va_fence_cpu != NULL && done >= head->va_fence))
+            more_ready = true;
+      }
+      __atomic_store_n(&ext->deferred_count_atomic, ext->deferred_count,
+                       __ATOMIC_RELEASE);
+      simple_mtx_unlock(&ext->deferred_destroy_lock);
+
+      for (uint32_t i = 0; i < n; ++i) {
+         d3dkmt_destroy_allocation_now(ws, &batch[i]);
+         total_reaped++;
+      }
+
+      if (wait_fence != 0) {
+         int wret = d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_VA_UNMAP,
+                                          ws->va_fence, ws->va_fence_cpu,
+                                          wait_fence, AGX_D3DKMT_INFINITE);
+         if (wret != 0) {
+            /* Device lost or fence unreadable: drain remaining records without
+             * spinning so handles never leak on teardown or TDR. */
+            for (;;) {
+               uint32_t dn = 0;
+               simple_mtx_lock(&ext->deferred_destroy_lock);
+               while (ext->deferred_count > 0 && dn < ARRAY_SIZE(batch)) {
+                  batch[dn++] = ext->deferred_destroys[ext->deferred_head].record;
+                  ext->deferred_head = (ext->deferred_head + 1u) %
+                                       AGX_D3DKMT_DEFERRED_DESTROY_CAP;
+                  ext->deferred_count--;
+               }
+               __atomic_store_n(&ext->deferred_count_atomic,
+                                ext->deferred_count, __ATOMIC_RELEASE);
+               simple_mtx_unlock(&ext->deferred_destroy_lock);
+               if (dn == 0)
+                  break;
+               for (uint32_t i = 0; i < dn; ++i) {
+                  d3dkmt_destroy_allocation_now(ws, &batch[i]);
+                  total_reaped++;
+               }
+            }
+            break;
+         }
+         continue;
+      }
+
+      if (drain_all) {
+         if (__atomic_load_n(&ext->deferred_count_atomic, __ATOMIC_ACQUIRE) == 0)
+            break;
+         continue;
+      }
+      if (!more_ready)
+         break;
+   }
+
+   if (drain_all) {
+      (void)d3dkmt_wait_pending_va(ws);
+      d3dkmt_pending_unmaps_remove_owner(ext);
+   }
+   return total_reaped;
+}
+
+/* -------------------------------------------------------------------------
+ * GEM_CREATE / GEM_CLOSE.
+ * ------------------------------------------------------------------------- */
+static void
+d3dkmt_destroy_record_ex(struct agx_d3dkmt_winsys *ws,
+                         const struct agx_d3dkmt_allocation_record *record,
+                         bool was_bound)
+{
+   if (record == NULL ||
+       (record->allocation == 0 && record->resource == 0))
+      return;
+
+   struct agx_d3dkmt_winsys_ext *ext = d3dkmt_ws_ext(ws);
+
+   /* Non-blocking opportunistic reap of retired deferred destroys. */
+   (void)d3dkmt_deferred_reap(ws, false);
+
+   /* The outer D3D runtime owns same-process imports. This winsys owns only
+    * the BO wrapper and GPUVA binding, so stop before DestroyAllocation2.
+    * Do not Evict to balance MakeResident either: a BO is often freed after
+    * the runtime destroyed the allocation, and dxgkrnl answers an Evict of a
+    * dead handle by failing the whole device. Destruction drops residency.
+    *
+    * Because the runtime caller may invoke pfnDeallocateCb immediately after
+    * agx_bo_unreference() returns, wait for any unretired UNMAP on this winsys
+    * before returning so Rule A is strictly preserved for borrowed handles. */
+   if (record->borrowed) {
+      if (was_bound && ws->va_fence != 0) {
+         const uint64_t want =
+            __atomic_load_n(&ext->last_unmap_fence, __ATOMIC_ACQUIRE);
+         if (want != 0 &&
+             (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < want)) {
+            if (d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_VA_UNMAP, ws->va_fence,
+                                      ws->va_fence_cpu, want,
+                                      AGX_D3DKMT_INFINITE) != 0)
+               agx_d3dkmt_mark_device_lost(ws, NULL);
+         }
+      }
+      return;
+   }
+
+   /* Allocations destroyed on error paths before any UpdateGpuVirtualAddress
+    * bind was issued need no va_fence wait. */
+   if (!was_bound) {
+      d3dkmt_destroy_allocation_now(ws, record);
+      return;
+   }
+
+   /* Resource-backed / shared allocations (including Triton bridge tokens) and
+    * teardown paths destroy synchronously after waiting for pending VA ops so
+    * external owners and bridge resource counters stay strictly coherent. */
+   if (record->resource != 0 || ws->va_fence == 0 ||
+       ws->va_fence_cpu == NULL ||
+       __atomic_load_n(&ext->va_closing, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
+      (void)d3dkmt_wait_pending_va(ws);
+      d3dkmt_destroy_allocation_now(ws, record);
+      return;
+   }
+
+   /* Private BO destruction fast path: enqueue onto the fence-ordered deferred
+    * reclaim ring if ws->pending_va_fence has not yet retired, guaranteeing
+    * zero synchronous ws->va_fence stalls on transient resource destruction
+    * while preserving Rule A before DestroyAllocation2. */
+   for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      uint64_t wait_head_fence = 0;
+
+      simple_mtx_lock(&ext->deferred_destroy_lock);
+      /* Read pending_va_fence under deferred_destroy_lock so enqueued entries
+       * are guaranteed monotonically non-decreasing in va_fence order. */
+      const uint64_t need_fence =
+         __atomic_load_n(&ws->pending_va_fence, __ATOMIC_ACQUIRE);
+      if (need_fence == 0 || *ws->va_fence_cpu >= need_fence) {
+         simple_mtx_unlock(&ext->deferred_destroy_lock);
+         d3dkmt_destroy_allocation_now(ws, record);
+         return;
+      }
+      if (ext->deferred_count < AGX_D3DKMT_DEFERRED_DESTROY_CAP) {
+         const uint32_t tail = (ext->deferred_head + ext->deferred_count) %
+                               AGX_D3DKMT_DEFERRED_DESTROY_CAP;
+         ext->deferred_destroys[tail] = (struct agx_d3dkmt_deferred_destroy){
+            .record = *record,
+            .va_fence = need_fence,
+         };
+         ext->deferred_count++;
+         __atomic_store_n(&ext->deferred_count_atomic, ext->deferred_count,
+                          __ATOMIC_RELEASE);
+         simple_mtx_unlock(&ext->deferred_destroy_lock);
+         return;
+      }
+      wait_head_fence = ext->deferred_destroys[ext->deferred_head].va_fence;
+      simple_mtx_unlock(&ext->deferred_destroy_lock);
+
+      /* Ring full: wait only for the oldest entry's fence and reap a batch. */
+      if (d3dkmt_wait_fence_for(ws, AGX_PERF_WAIT_VA_UNMAP, ws->va_fence,
+                                ws->va_fence_cpu, wait_head_fence,
+                                AGX_D3DKMT_INFINITE) != 0)
+         break;
+      (void)d3dkmt_deferred_reap(ws, false);
+   }
+
+   /* Fallback if wait failed (device lost): wait best-effort and destroy now. */
+   (void)d3dkmt_wait_pending_va(ws);
+   d3dkmt_destroy_allocation_now(ws, record);
+}
+
+static void
+d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
+                      const struct agx_d3dkmt_allocation_record *record)
+{
+   d3dkmt_destroy_record_ex(ws, record, false);
 }
 
 static bool
@@ -1038,6 +1552,12 @@ d3dkmt_make_resident_ex(struct agx_d3dkmt_winsys *ws,
 
    agx_kmt_status st = ws->fns.MakeResident(&mr);
    AGX_PERF_INC(make_resident);
+   if (!AGX_KMT_SUCCESS(st) && d3dkmt_deferred_reap(ws, true) > 0) {
+      mr.PagingFenceValue = 0;
+      mr.NumBytesToTrim = 0;
+      st = ws->fns.MakeResident(&mr);
+      AGX_PERF_INC(make_resident);
+   }
    if (!AGX_KMT_SUCCESS(st)) {
       /* Loud on purpose, matching the UpdateGpuVirtualAddress diagnostic
        * below: MakeResident was the only kernel refusal on this path that
@@ -1116,8 +1636,24 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
                                                 external_type),
    };
 
+   /* Reclaim any already-retired deferred BO destroys before asking VidMm for
+    * fresh backing; under memory pressure, drain all pending deferred destroys
+    * and retry CreateAllocation2 once (never retrying a consumed bridge
+    * resource handoff). */
+   (void)d3dkmt_deferred_reap(ws, false);
+
    agx_kmt_status st = ws->fns.CreateAllocation2(&create);
    AGX_PERF_INC(create_allocation);
+   if (!AGX_KMT_SUCCESS(st) &&
+       (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE ||
+        !agxw_bridge_is_sentinel(ws->device)) &&
+       d3dkmt_deferred_reap(ws, true) > 0) {
+      info.hAllocation = 0;
+      create.hResource = 0;
+      create.hGlobalShare = 0;
+      st = ws->fns.CreateAllocation2(&create);
+      AGX_PERF_INC(create_allocation);
+   }
    if (!AGX_KMT_SUCCESS(st)) {
       d3dkmt_log_flushed(
          "D3DKMTCreateAllocation2 fail: st=0x%08x size=0x%llx bo_flags=0x%x "
@@ -1363,7 +1899,7 @@ d3dkmt_bo_free(struct agx_device *dev, uint32_t handle)
    if (!found)
       return;
 
-   d3dkmt_destroy_record(ws, &record);
+   d3dkmt_destroy_record_ex(ws, &record, true);
 }
 
 /* A shared resource opened here may have been created by the outer D3D
@@ -2059,11 +2595,34 @@ d3dkmt_va_range_index(const struct agx_d3dkmt_winsys *ws, uint64_t addr)
    return -1;
 }
 
+static bool
+d3dkmt_uop_touches_fixed_alias(const struct agx_device *dev,
+                               const struct agx_kmt_updategpuva_op *op)
+{
+   /* Fixed process-shared bootstrap aliases (zero/scratch/ctx-store/USC base)
+    * and Gen1 RT fixed windows may be handed over across independent DLLs
+    * sharing one TTBR0; keep both MAP and UNMAP synchronous on them. */
+   if (dev->shader_base != 0 &&
+       d3dkmt_uop_overlaps_interval(op, dev->shader_base,
+                                    dev->shader_base + AIL_PAGESIZE))
+      return true;
+   if (d3dkmt_uop_overlaps_interval(op, 0u, UINT64_C(0x1000100000)))
+      return true;
+   if (d3dkmt_uop_overlaps_interval(op, UINT64_C(0x10010000000),
+                                    UINT64_C(0x1002c000000)))
+      return true;
+   if (d3dkmt_uop_overlaps_interval(op, UINT64_C(0x10040000000),
+                                    UINT64_C(0x10044000000)))
+      return true;
+   return false;
+}
+
 static int
 d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                uint32_t count)
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   struct agx_d3dkmt_winsys_ext *ext = d3dkmt_ws_ext(ws);
    struct agx_d3dkmt_policy bind_policy;
    struct agx_d3dkmt_bind stack_binds[8];
    struct agx_kmt_updategpuva_op stack_ops[16];
@@ -2083,8 +2642,6 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       }
    }
 
-   /* Resolve dense GEM handles to D3DKMT allocation handles. */
-   simple_mtx_lock(&ws->lock);
    for (uint32_t i = 0; i < count; ++i) {
       const uint64_t granularity = UINT64_C(0x10000);
       uint64_t range = ops[i].range;
@@ -2092,7 +2649,6 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       if ((ops[i].addr & (granularity - 1)) != 0 ||
           (ops[i].offset & (granularity - 1)) != 0 || range == 0 ||
           range > UINT64_MAX - (granularity - 1)) {
-         simple_mtx_unlock(&ws->lock);
          d3dkmt_log_flushed(
             "d3dkmt_bo_bind align fail: i=%u addr=0x%llx offset=0x%llx range=0x%llx\n",
             i, (unsigned long long)ops[i].addr,
@@ -2116,7 +2672,6 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          .addr = ops[i].addr,
       };
    }
-   simple_mtx_unlock(&ws->lock);
 
    if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
        AGX_D3DKMT_OK) {
@@ -2160,47 +2715,72 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       }
    }
 
-   bool has_non_map = false;
+   bool has_unmap = false;
+   bool force_sync = false;
    for (uint32_t i = 0; i < nops; ++i) {
-      if (uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP &&
-          uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP_PROTECT) {
-         has_non_map = true;
-         break;
+      if (uops[i].OperationType == AGX_KMT_UPDATEGPUVA_UNMAP) {
+         has_unmap = true;
+      } else if (uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP &&
+                 uops[i].OperationType != AGX_KMT_UPDATEGPUVA_MAP_PROTECT) {
+         force_sync = true;
       }
-      /* Fixed process-shared bootstrap aliases (zero/scratch/ctx-store/USC base)
-       * may be bound or handed over across multiple devices sharing one TTBR0;
-       * synchronize them immediately so a sibling's destroy never races them. */
-      uint64_t baddr = uops[i].MapProtect.BaseAddress;
-      if (baddr == dev->shader_base || baddr <= UINT64_C(0x1000010000)) {
-         has_non_map = true;
-         break;
-      }
+      if (d3dkmt_uop_touches_fixed_alias(dev, &uops[i]))
+         force_sync = true;
+   }
+
+   /* Ensure any still-unretired deferred UNMAP overlapping any VA range in
+    * uops[] (on this device or a sibling sharing the process TTBR0) has
+    * completed before issuing new page-table updates. */
+   if (d3dkmt_wait_overlapping_unmaps(ws, uops, nops) != 0) {
+      agx_d3dkmt_mark_device_lost(ws, NULL);
+      goto out;
    }
 
    /*
-    * Pure MAP/MAP_PROTECT operations only affect GPU UAT page tables (CPU
-    * Lock2 access only requires residency, which MakeResident already made
-    * synchronous). Deferring the monitored-fence wait until the next GPU
-    * submit (or synchronous UNMAP/COPY/destroy) coalesces back-to-back BO
-    * allocations without blocking the CPU per allocation while strictly
-    * preserving Rule A on UNMAP before DestroyAllocation2/DeallocateCb.
+    * Serialize ws->va_context and ws->va_fence_next under dedicated
+    * ext->va_op_lock — NEVER holding ws->lock across kernel VidMm paging so
+    * concurrent submits, syncobj operations, and pool lookups are never
+    * blocked by UpdateGpuVirtualAddress.
+    *
+    * Both pure MAP/MAP_PROTECT and ordinary dynamic UNMAP operations defer
+    * their ws->va_fence wait:
+    *   - MAP waits are synchronized on the next submit via ws->pending_va_fence
+    *     (GPU-side when async_residency is enabled, CPU-side otherwise).
+    *   - UNMAP ranges are tracked in g_pending_unmaps until ws->va_fence
+    *     retires so any overlapping reuse (same-device or sibling-device)
+    *     waits before re-binding, while private DestroyAllocation2 calls are
+    *     deferred onto ext->deferred_destroys[] to preserve KMD Rule A with
+    *     zero synchronous stalls on transient resource destruction.
     */
-   simple_mtx_lock(&ws->lock);
+   for (;;) {
+      simple_mtx_lock(&ext->va_op_lock);
+      if (d3dkmt_has_overlapping_unmap(ws, uops, nops)) {
+         simple_mtx_unlock(&ext->va_op_lock);
+         if (d3dkmt_wait_overlapping_unmaps(ws, uops, nops) != 0) {
+            agx_d3dkmt_mark_device_lost(ws, NULL);
+            goto out;
+         }
+         continue;
+      }
+      break;
+   }
+
    struct agx_d3dkmt_policy submit_policy;
    if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy,
                               &submit_policy) != AGX_D3DKMT_OK ||
        agx_d3dkmt_validate_translated_binds(
           binds, count, &submit_policy, uops, nops) != AGX_D3DKMT_OK) {
-      simple_mtx_unlock(&ws->lock);
+      simple_mtx_unlock(&ext->va_op_lock);
       d3dkmt_gpuva_guard_report("pre-submit", dev, ws, binds, count, uops,
                                 nops);
       errno = EIO;
       goto out;
    }
-   if (ws->device_lost || ws->va_context == 0 || ws->va_fence == 0 ||
+   const bool device_lost = __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE);
+   if (device_lost || ws->va_context == 0 || ws->va_fence == 0 ||
        ws->va_fence_next >= UINT64_MAX - (AGX_D3DKMT_MAX_VA_LEASE_RANGES + 2u)) {
-      simple_mtx_unlock(&ws->lock);
-      errno = ws->device_lost ? EIO : EINVAL;
+      simple_mtx_unlock(&ext->va_op_lock);
+      errno = device_lost ? EIO : EINVAL;
       goto out;
    }
 
@@ -2218,7 +2798,9 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       }
    }
 
-   bool wait_now = has_non_map || ws->va_fence_cpu == NULL;
+   bool wait_now = force_sync ||
+                   __atomic_load_n(&ext->va_closing, __ATOMIC_ACQUIRE) ||
+                   ws->va_fence_cpu == NULL;
    agx_kmt_status st = 0;
    uint64_t completion_value = 0;
    struct agx_kmt_updategpuva update = {
@@ -2247,7 +2829,7 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       if (nops > ARRAY_SIZE(sub_stack)) {
          sub_ops = malloc((size_t)nops * sizeof(*sub_ops));
          if (!sub_ops) {
-            simple_mtx_unlock(&ws->lock);
+            simple_mtx_unlock(&ext->va_op_lock);
             errno = ENOMEM;
             goto out;
          }
@@ -2306,21 +2888,28 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                                              uops[i].MapProtect.SizeInBytes);
          }
       }
+      if (!wait_now && completion_value > 0 && ws->va_fence_cpu != NULL) {
+         const uint64_t done = *ws->va_fence_cpu;
+         if (completion_value > done && completion_value - done >= 32u)
+            wait_now = true;
+      }
+      if (has_unmap && completion_value > 0) {
+         d3dkmt_atomic_max_u64(&ext->last_unmap_fence, completion_value);
+         if (!wait_now &&
+             (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value) &&
+             !d3dkmt_pending_unmaps_record(ext, uops, nops, completion_value))
+            wait_now = true;
+      }
    }
-   if (AGX_KMT_SUCCESS(st) && !wait_now && completion_value > 0) {
-      const uint64_t done = *ws->va_fence_cpu;
-      if (completion_value > done && completion_value - done >= 32u)
-         wait_now = true;
-   }
-   simple_mtx_unlock(&ws->lock);
+   simple_mtx_unlock(&ext->va_op_lock);
 
    if (!AGX_KMT_SUCCESS(st)) {
       /* Preserve Rule A for any earlier range sub-batch that succeeded. */
-      if (wait_now && completion_value > 0 &&
+      if (completion_value > 0 &&
           (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value)) {
          (void)d3dkmt_wait_fence_for(ws,
-                                     has_non_map ? AGX_PERF_WAIT_VA_UNMAP
-                                                 : AGX_PERF_WAIT_VA_MAP,
+                                     has_unmap ? AGX_PERF_WAIT_VA_UNMAP
+                                               : AGX_PERF_WAIT_VA_MAP,
                                      ws->va_fence, ws->va_fence_cpu,
                                      completion_value, AGX_D3DKMT_INFINITE);
       }
@@ -2351,17 +2940,19 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       goto out;
    }
 
-   if (wait_now &&
+   if (wait_now && completion_value > 0 &&
        (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value))
       ret = d3dkmt_wait_fence_for(ws,
-                                  has_non_map ? AGX_PERF_WAIT_VA_UNMAP
-                                              : AGX_PERF_WAIT_VA_MAP,
+                                  has_unmap ? AGX_PERF_WAIT_VA_UNMAP
+                                            : AGX_PERF_WAIT_VA_MAP,
                                   ws->va_fence, ws->va_fence_cpu,
                                   completion_value, AGX_D3DKMT_INFINITE);
    else
       ret = 0;
    if (ret != 0)
       agx_d3dkmt_mark_device_lost(ws, NULL);
+   else if (has_unmap || wait_now)
+      (void)d3dkmt_deferred_reap(ws, false);
 
    if (ws->v6_log && count == 1 && ops[0].range >= (16u << 20)) {
       static uint32_t large_bind_events;
@@ -7837,9 +8428,13 @@ bool
 agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *luid,
                           const void *rt_bridge)
 {
-   struct agx_d3dkmt_winsys *ws = calloc(1, sizeof(*ws));
-   if (ws == NULL)
+   struct agx_d3dkmt_winsys_ext *ext = calloc(1, sizeof(*ext));
+   if (ext == NULL)
       return false;
+   struct agx_d3dkmt_winsys *ws = &ext->base;
+   simple_mtx_init(&ext->va_op_lock, mtx_plain);
+   simple_mtx_init(&ext->deferred_destroy_lock, mtx_plain);
+   InitializeSRWLock(&ext->va_life_lock);
 
    if (!agx_d3dkmt_load(&ws->fns))
       goto fail_alloc;
@@ -8052,7 +8647,10 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    return true; /* caller then runs agx_open_device() */
 
 fail_device:;
-   (void)d3dkmt_wait_pending_va(ws);
+   __atomic_store_n(&ext->va_closing, true, __ATOMIC_RELEASE);
+   (void)d3dkmt_deferred_reap(ws, true);
+   AcquireSRWLockExclusive(&ext->va_life_lock);
+   ReleaseSRWLockExclusive(&ext->va_life_lock);
 
    agx_d3dkmt_bridge_wait_teardown(ws);
    agx_d3dkmt_bridge_uninstall(ws);
@@ -8063,7 +8661,9 @@ fail_adapter:;
    struct agx_kmt_closeadapter ca = {.hAdapter = ws->adapter};
    ws->fns.CloseAdapter(&ca);
 fail_alloc:
-   free(ws);
+   simple_mtx_destroy(&ext->deferred_destroy_lock);
+   simple_mtx_destroy(&ext->va_op_lock);
+   free(ext);
    return false;
 }
 
@@ -8079,8 +8679,14 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (ws == NULL)
       return;
+   struct agx_d3dkmt_winsys_ext *ext = d3dkmt_ws_ext(ws);
 
-   (void)d3dkmt_wait_pending_va(ws);
+   /* Stop deferring new VA unmaps / BO destroys during teardown and drain all
+    * currently queued deferred destructions before tearing down contexts. */
+   simple_mtx_lock(&ext->va_op_lock);
+   __atomic_store_n(&ext->va_closing, true, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&ext->va_op_lock);
+   (void)d3dkmt_deferred_reap(ws, true);
 
    agx_d3dkmt_bridge_wait_teardown(ws);
 
@@ -8124,6 +8730,13 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    ws->wb_track_cap = 0;
    free(ws->ctxs);
 
+   /* Final drain after staging-ring BO unrefs and before destroying va_fence /
+    * va_context / device, then cycle va_life_lock exclusive so any sibling
+    * device waiting on our va_fence finishes before we destroy it. */
+   (void)d3dkmt_deferred_reap(ws, true);
+   AcquireSRWLockExclusive(&ext->va_life_lock);
+   ReleaseSRWLockExclusive(&ext->va_life_lock);
+
    if (ws->va_context != 0) {
       struct agx_kmt_destroycontext dc = {.hContext = ws->va_context};
       ws->fns.DestroyContext(&dc);
@@ -8161,6 +8774,8 @@ agx_d3dkmt_close_device(struct agx_device *dev)
 
    agx_d3dkmt_pool_finish(&ws->pool);
    agx_d3dkmt_sync_table_finish(&ws->syncs);
+   simple_mtx_destroy(&ext->deferred_destroy_lock);
+   simple_mtx_destroy(&ext->va_op_lock);
    simple_mtx_destroy(&ws->explicit_dirty_lock);
    simple_mtx_destroy(&ws->lock);
    free(ws->cached_primaries);
@@ -8169,7 +8784,7 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    free(ws->cached_mappable_wc);
    free(ws->cached_writable_cpu);
    free(ws->params);
-   free(ws);
+   free(ext);
 
    dev->hdev = NULL;
 }
