@@ -437,6 +437,36 @@ CHECK_OFF(D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, agx_kmt_waitsyncfromgpu,
 CHECK_OFF(D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, agx_kmt_waitsyncfromgpu,
           MonitoredFenceValueArray);
 
+CHECK_SIZE(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, agx_kmt_opensync_nt2);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, agx_kmt_opensync_nt2, hNtHandle);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, agx_kmt_opensync_nt2, hDevice);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, agx_kmt_opensync_nt2, Flags);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, agx_kmt_opensync_nt2,
+          hSyncObject);
+static_assert(offsetof(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2,
+                       MonitoredFence.FenceValueCPUVirtualAddress) ==
+                 offsetof(vend::agx_kmt_opensync_nt2,
+                          MonitoredFence.FenceValueCPUVirtualAddress),
+              "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::FenceValueCPUVirtualAddress");
+static_assert(offsetof(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2,
+                       MonitoredFence.FenceValueGPUVirtualAddress) ==
+                 offsetof(vend::agx_kmt_opensync_nt2,
+                          MonitoredFence.FenceValueGPUVirtualAddress),
+              "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::FenceValueGPUVirtualAddress");
+static_assert(offsetof(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2,
+                       MonitoredFence.EngineAffinity) ==
+                 offsetof(vend::agx_kmt_opensync_nt2,
+                          MonitoredFence.EngineAffinity),
+              "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::EngineAffinity");
+
+CHECK_SIZE(D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME, agx_kmt_opensync_nt_from_name);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME, agx_kmt_opensync_nt_from_name,
+          dwDesiredAccess);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME, agx_kmt_opensync_nt_from_name,
+          pObjAttrib);
+CHECK_OFF(D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME, agx_kmt_opensync_nt_from_name,
+          hNtHandle);
+
 /* Clock calibration / escape. */
 CHECK_SIZE(DXGK_GPUCLOCKDATA, agx_kmt_gpuclockdata);
 CHECK_OFF(DXGK_GPUCLOCKDATA, agx_kmt_gpuclockdata, GpuFrequency);

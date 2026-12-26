@@ -76,61 +76,15 @@
  *  - Never elide GPU waits using process-local last_signal_ctx / submitted.
  *  - Keep timeline_offset == 0 so raw monitored-fence values match D3D12
  *    ID3D12Fence / cross-process Vulkan timeline counters 1:1.
+ *
+ * Layout of struct agx_kmt_opensync_nt2 and struct agx_kmt_opensync_nt_from_name
+ * lives in agx_d3dkmt.h and is verified against the real WDK d3dkmthk.h on both
+ * aarch64-w64-mingw32 (64-bit) and i686-w64-mingw32 (32-bit WoW64) by
+ * agx_d3dkmt_conformance.cpp.
  */
-struct agx_kmt_opensync_nt2 { /* D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 */
-   void *hNtHandle;
-   agx_kmt_handle hDevice;
-   uint32_t Flags;
-   agx_kmt_handle hSyncObject;
-   uint32_t Padding0;
-   union {
-      struct {
-         void *FenceValueCPUVirtualAddress;
-         agx_kmt_gpuva FenceValueGPUVirtualAddress;
-         uint32_t EngineAffinity;
-         uint32_t Padding1;
-      } MonitoredFence;
-      uint64_t Reserved[8];
-   };
-};
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2, hNtHandle) == 0,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::hNtHandle offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2, hDevice) == 8,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::hDevice offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2, Flags) == 12,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::Flags offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2, hSyncObject) == 16,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::hSyncObject offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2,
-                        MonitoredFence.FenceValueCPUVirtualAddress) == 24,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::FenceValueCPUVirtualAddress");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2,
-                        MonitoredFence.FenceValueGPUVirtualAddress) == 32,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::FenceValueGPUVirtualAddress");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt2,
-                        MonitoredFence.EngineAffinity) == 40,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2::EngineAffinity");
-_Static_assert(sizeof(struct agx_kmt_opensync_nt2) == 88,
-               "D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 size");
-
-struct agx_kmt_opensync_nt_from_name { /* D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME */
-   uint32_t dwDesiredAccess;
-   uint32_t Padding0;
-   void *pObjAttrib;
-   void *hNtHandle;
-};
-_Static_assert(offsetof(struct agx_kmt_opensync_nt_from_name, dwDesiredAccess) == 0,
-               "D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME::dwDesiredAccess offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt_from_name, pObjAttrib) == 8,
-               "D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME::pObjAttrib offset");
-_Static_assert(offsetof(struct agx_kmt_opensync_nt_from_name, hNtHandle) == 16,
-               "D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME::hNtHandle offset");
-_Static_assert(sizeof(struct agx_kmt_opensync_nt_from_name) == 24,
-               "D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME size");
-
-typedef agx_kmt_status(WINAPI *pfn_d3dkmt_open_sync_nt2)(
+typedef agx_kmt_status(AGX_KMT_API *pfn_d3dkmt_open_sync_nt2)(
    struct agx_kmt_opensync_nt2 *);
-typedef agx_kmt_status(WINAPI *pfn_d3dkmt_open_sync_nt_from_name)(
+typedef agx_kmt_status(AGX_KMT_API *pfn_d3dkmt_open_sync_nt_from_name)(
    struct agx_kmt_opensync_nt_from_name *);
 
 static pfn_d3dkmt_open_sync_nt2 g_open_sync_nt2 = NULL;

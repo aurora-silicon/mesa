@@ -580,6 +580,27 @@ struct agx_kmt_waitsyncfromgpu { /* D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *
    };
 };
 
+struct agx_kmt_opensync_nt2 { /* D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 */
+   void *hNtHandle;
+   agx_kmt_handle hDevice;
+   uint32_t Flags;
+   agx_kmt_handle hSyncObject;
+   union {
+      struct {
+         void *FenceValueCPUVirtualAddress;
+         agx_kmt_gpuva FenceValueGPUVirtualAddress;
+         uint32_t EngineAffinity;
+      } MonitoredFence;
+      uint64_t Reserved[8];
+   };
+};
+
+struct agx_kmt_opensync_nt_from_name { /* D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME */
+   uint32_t dwDesiredAccess;
+   void *pObjAttrib;
+   void *hNtHandle;
+};
+
 /* -------------------------------------------------------------------------
  * Clock calibration (the GET_TIME replacement) and escape (unused; declared
  * so the fn table is complete and a future need does not have to re-derive
