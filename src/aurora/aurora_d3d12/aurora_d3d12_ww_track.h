@@ -125,6 +125,28 @@ aurora_ww_pull_page(uint8_t *ww, uint8_t *base, const uint8_t *wc)
    return stored;
 }
 
+static inline bool
+aurora_ww_page_is_zero(const uint8_t *page)
+{
+   const aurora_ww_word *w = (const aurora_ww_word *)page;
+   for (unsigned i = 0; i < AURORA_WW_WORDS; i++) {
+      if (w[i] != 0u)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+aurora_ww_shadow_page_is_zero_atomic(const uint8_t *ww_page)
+{
+   const aurora_ww_word *w = (const aurora_ww_word *)ww_page;
+   for (unsigned i = 0; i < AURORA_WW_WORDS; i++) {
+      if (__atomic_load_n(&w[i], __ATOMIC_RELAXED) != 0u)
+         return false;
+   }
+   return true;
+}
+
 /* The GPU may write [off, off + size) from now on. Returns false if that range
  * cannot be tracked. */
 static inline bool
@@ -177,18 +199,107 @@ aurora_ww_track_add(struct aurora_ww_track *t, uint8_t *ww, const uint8_t *wc,
          return false;
       }
 
-      /* A clean page has the same bytes on both sides, so take the cached
-       * copy. A dirty page holds CPU bytes that wc has not received; ask after
-       * the copy, so that a write racing with it counts as dirty. */
-      memcpy(t->base + run, ww + run, run_size);
-      ULONG_PTR count = ARRAY_SIZE(dirty);
+      /* Query WriteWatch BEFORE reading ww: on Windows 11 ARM64, reading a
+       * freshly committed demand-zero MEM_WRITE_WATCH page resolves a
+       * demand-zero fault and marks that page dirty in GetWriteWatch(). Pages
+       * already dirty before our read hold CPU bytes that wc has not received,
+       * so copy their baseline directly from wc without touching ww and leave
+       * their write-watch marks armed. */
+      bool was_dirty[256] = { false };
+      ULONG_PTR pre_count = ARRAY_SIZE(dirty);
       DWORD gran = 0;
-      if (GetWriteWatch(0, ww + run, run_size, dirty, &count, &gran) != 0) {
+      if (GetWriteWatch(0, ww + run, run_size, dirty, &pre_count, &gran) != 0) {
          memcpy(t->base + run, wc + run, run_size);
       } else {
-         for (ULONG_PTR i = 0; i < count; i++) {
+         for (ULONG_PTR i = 0; i < pre_count; i++) {
             const uint64_t d = (uint64_t)((uint8_t *)dirty[i] - ww);
-            memcpy(t->base + d, wc + d, AURORA_WW_PAGE);
+            if (d >= run && d < run + run_size)
+               was_dirty[(d - run) / AURORA_WW_PAGE] = true;
+         }
+
+         bool any_clean = false;
+         if (pre_count == 0) {
+            memcpy(t->base + run, ww + run, run_size);
+            any_clean = true;
+         } else {
+            for (uint32_t k = 0; k < n; k++) {
+               const uint64_t page_off = run + (uint64_t)k * AURORA_WW_PAGE;
+               if (was_dirty[k]) {
+                  memcpy(t->base + page_off, wc + page_off, AURORA_WW_PAGE);
+               } else {
+                  memcpy(t->base + page_off, ww + page_off, AURORA_WW_PAGE);
+                  any_clean = true;
+               }
+            }
+         }
+
+         if (any_clean) {
+            ULONG_PTR post_count = ARRAY_SIZE(dirty);
+            if (GetWriteWatch(0, ww + run, run_size, dirty, &post_count,
+                              &gran) != 0) {
+               for (uint32_t k = 0; k < n; k++) {
+                  if (!was_dirty[k]) {
+                     const uint64_t page_off =
+                        run + (uint64_t)k * AURORA_WW_PAGE;
+                     memcpy(t->base + page_off, wc + page_off, AURORA_WW_PAGE);
+                  }
+               }
+            } else if (post_count > 0) {
+               bool need_reset[256] = { false };
+               bool any_reset = false;
+               for (ULONG_PTR i = 0; i < post_count; i++) {
+                  const uint64_t d = (uint64_t)((uint8_t *)dirty[i] - ww);
+                  if (d < run || d >= run + run_size)
+                     continue;
+                  const uint32_t k = (uint32_t)((d - run) / AURORA_WW_PAGE);
+                  if (was_dirty[k])
+                     continue;
+                  /* Only a demand-zero page can fault-on-read (always zeros).
+                   * Any non-zero byte proves a concurrent CPU write raced with
+                   * our read: copy wc as baseline and keep WriteWatch armed. */
+                  if (!aurora_ww_page_is_zero(t->base + d)) {
+                     memcpy(t->base + d, wc + d, AURORA_WW_PAGE);
+                  } else {
+                     need_reset[k] = true;
+                     any_reset = true;
+                  }
+               }
+               if (any_reset) {
+                  uint32_t k = 0;
+                  while (k < n) {
+                     if (!need_reset[k]) {
+                        k++;
+                        continue;
+                     }
+                     uint32_t r_end = k + 1u;
+                     while (r_end < n && need_reset[r_end])
+                        r_end++;
+                     const uint64_t r_off = run + (uint64_t)k * AURORA_WW_PAGE;
+                     const size_t r_sz =
+                        (size_t)(r_end - k) * AURORA_WW_PAGE;
+                     if (ResetWriteWatch(ww + r_off, r_sz) != 0) {
+                        memcpy(t->base + r_off, wc + r_off, r_sz);
+                     } else {
+                        for (uint32_t j = k; j < r_end; j++) {
+                           const uint64_t page_off =
+                              run + (uint64_t)j * AURORA_WW_PAGE;
+                           if (!aurora_ww_shadow_page_is_zero_atomic(
+                                  ww + page_off)) {
+                              /* A real concurrent CPU write landed before
+                               * ResetWriteWatch. Keep t->base all zeros (the
+                               * clean baseline ww held before our read, so any
+                               * pre-existing GPU writes in wc stay intact) and
+                               * re-arm WriteWatch without disturbing stores. */
+                              (void)__atomic_fetch_or(
+                                 (aurora_ww_word *)(ww + page_off), 0u,
+                                 __ATOMIC_RELAXED);
+                           }
+                        }
+                     }
+                     k = r_end;
+                  }
+               }
+            }
          }
       }
       BITSET_SET_RANGE(t->pages, p, p + n - 1u);

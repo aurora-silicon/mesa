@@ -2261,6 +2261,20 @@ test_write_watch_and_granular_sync(void)
       AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
 
    /* Granular shadow-sync submit flag selection & legacy fallback. */
+   CHECK_EQ(AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT, UINT64_C(1) << 55);
+   CHECK_EQ(AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN, UINT64_C(1) << 56);
+   CHECK_EQ(AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC, UINT64_C(1) << 57);
+   CHECK_EQ(AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN, UINT64_C(1) << 58);
+   CHECK_EQ((AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT |
+             AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN) &
+               (AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC |
+                AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN |
+                AGXW_IDENTITY_FEAT_D3D11_TEST |
+                AGXW_IDENTITY_FEAT_D3D11_PRESENT |
+                AGXW_IDENTITY_FEAT_D3D11_ALL |
+                AGXW_IDENTITY_FEAT_D3D11_UMD |
+                AGXW_IDENTITY_FEAT_GATE_POLICY),
+            0u);
    CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, false) == 0u);
    CHECK(agx_d3dkmt_submit_sync_flags(true, false, false, false) == 0u);
    CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, true) ==

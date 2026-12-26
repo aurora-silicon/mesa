@@ -35,9 +35,17 @@ typedef uint32_t DWORD;
 #define EMU_PAGE                4096u
 
 static struct {
-   uint8_t *mem, *clean;
+   uint8_t *mem, *clean, *base;
    bool *marked;
+   bool *untouched;
    size_t size;
+   size_t commit_first, commit_end;
+   bool commit_pending;
+   bool read_armed;
+   bool demand_zero_fault_on_read;
+   /* Optional hook invoked right before ResetWriteWatch resets pages, used to
+    * simulate a concurrent CPU write landing between memcpy and ResetWriteWatch. */
+   void (*pre_reset_hook)(size_t first, size_t end);
 } emu;
 static int emu_allocs;
 static bool emu_out_of_memory;
@@ -51,6 +59,13 @@ VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect)
    if (addr) {
       assert(type == MEM_COMMIT);
       memset(addr, 0, size);
+      if (emu.base && (uint8_t *)addr >= emu.base &&
+          (size_t)((uint8_t *)addr - emu.base) + size <= emu.size) {
+         emu.commit_first = (size_t)((uint8_t *)addr - emu.base) / EMU_PAGE;
+         emu.commit_end = emu.commit_first + size / EMU_PAGE;
+         emu.commit_pending = true;
+         emu.read_armed = false;
+      }
       return addr;
    }
    /* Reserved but uncommitted memory must not be relied on: poison it. */
@@ -63,8 +78,12 @@ VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect)
       emu.mem = p;
       emu.clean = calloc(1, size);
       emu.marked = calloc(size / EMU_PAGE, sizeof(bool));
+      emu.untouched = malloc(size / EMU_PAGE * sizeof(bool));
       emu.size = size;
-      assert(emu.clean && emu.marked);
+      assert(emu.clean && emu.marked && emu.untouched);
+      memset(emu.untouched, 1, size / EMU_PAGE * sizeof(bool));
+   } else if (type == MEM_RESERVE) {
+      emu.base = p;
    }
    return p;
 }
@@ -74,9 +93,16 @@ VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
    assert(size == 0 && type == MEM_RELEASE);
    if (addr == emu.mem) {
+      const bool dz = emu.demand_zero_fault_on_read;
       free(emu.clean);
       free(emu.marked);
+      free(emu.untouched);
       memset(&emu, 0, sizeof(emu));
+      emu.demand_zero_fault_on_read = dz;
+   } else if (addr == emu.base) {
+      emu.base = NULL;
+      emu.commit_pending = false;
+      emu.read_armed = false;
    }
    free(addr);
    emu_allocs--;
@@ -95,6 +121,8 @@ static void
 emu_reset(size_t page)
 {
    __atomic_store_n(&emu.marked[page], false, __ATOMIC_RELEASE);
+   if (emu.untouched)
+      emu.untouched[page] = false;
    memcpy(emu.clean + page * EMU_PAGE, emu.mem + page * EMU_PAGE, EMU_PAGE);
 }
 
@@ -103,14 +131,34 @@ GetWriteWatch(DWORD flags, void *addr, SIZE_T size, void **out,
               ULONG_PTR *count, DWORD *gran)
 {
    const size_t first = (size_t)((uint8_t *)addr - emu.mem) / EMU_PAGE;
+   const size_t end = first + size / EMU_PAGE;
    ULONG_PTR n = 0;
    assert(size % EMU_PAGE == 0 && first * EMU_PAGE + size <= emu.size);
-   for (size_t p = first; p < first + size / EMU_PAGE && n < *count; p++) {
+   /* Emulate Windows 11 ARM64 demand-zero read-fault behavior: reading freshly
+    * committed MEM_WRITE_WATCH pages between aurora_ww_track_add()'s pre-read
+    * and post-read GetWriteWatch queries resolves demand-zero faults and marks
+    * those untouched pages dirty. */
+   if (emu.demand_zero_fault_on_read && flags == 0 && emu.read_armed &&
+       first == emu.commit_first && end == emu.commit_end) {
+      for (size_t p = first; p < end; p++) {
+         if (emu.untouched[p]) {
+            emu.untouched[p] = false;
+            __atomic_store_n(&emu.marked[p], true, __ATOMIC_RELEASE);
+         }
+      }
+      emu.read_armed = false;
+   }
+   for (size_t p = first; p < end && n < *count; p++) {
       if (!emu_dirty(p))
          continue;
       out[n++] = emu.mem + p * EMU_PAGE;
       if (flags & WRITE_WATCH_FLAG_RESET)
          emu_reset(p);
+   }
+   if (emu.demand_zero_fault_on_read && flags == 0 && emu.commit_pending &&
+       first == emu.commit_first && end == emu.commit_end) {
+      emu.commit_pending = false;
+      emu.read_armed = true;
    }
    *count = n;
    *gran = EMU_PAGE;
@@ -121,8 +169,11 @@ static unsigned
 ResetWriteWatch(void *addr, SIZE_T size)
 {
    const size_t first = (size_t)((uint8_t *)addr - emu.mem) / EMU_PAGE;
+   const size_t end = first + size / EMU_PAGE;
    assert(size % EMU_PAGE == 0 && first * EMU_PAGE + size <= emu.size);
-   for (size_t p = first; p < first + size / EMU_PAGE; p++)
+   if (emu.pre_reset_hook)
+      emu.pre_reset_hook(first, end);
+   for (size_t p = first; p < end; p++)
       emu_reset(p);
    return 0;
 }
@@ -168,6 +219,7 @@ cpu_write(uint64_t off, uint32_t value)
 {
    __atomic_store_n((uint32_t *)(heap.ww + off), value, __ATOMIC_RELAXED);
 #ifndef _WIN32
+   emu.untouched[off / EMU_PAGE] = false;
    __atomic_store_n(&emu.marked[off / EMU_PAGE], true, __ATOMIC_RELEASE);
 #endif
 }
@@ -672,6 +724,122 @@ test_writeback_cacheline_pre_invalidate(void)
    heap_destroy();
 }
 
+#ifndef _WIN32
+static size_t race_inject_page;
+static uint32_t race_inject_val;
+static bool race_inject_fired;
+
+static void
+emu_inject_pre_reset_write(size_t first, size_t end)
+{
+   if (!race_inject_fired && race_inject_page >= first &&
+       race_inject_page < end) {
+      race_inject_fired = true;
+      cpu_write((uint64_t)race_inject_page * AURORA_WW_PAGE + 12u,
+                race_inject_val);
+   }
+}
+#endif
+
+/* Windows 11 ARM64 demand-zero MEM_WRITE_WATCH read-fault regression test:
+ * reading freshly committed demand-zero pages in aurora_ww_track_add() marks
+ * them dirty in GetWriteWatch() unless cleared. Covers:
+ *  1. Untouched demand-zero page with pre-existing GPU write in wc
+ *     (reproduces map_coherency_test.c:770).
+ *  2. Multi-page untouched demand-zero tracking followed by GPU writes
+ *     (reproduces ww_track_test.c:487).
+ *  3. Mixed pre-dirty and untouched demand-zero pages in one tracked run.
+ *  4. Host-emulated concurrent CPU write landing between memcpy and
+ *     ResetWriteWatch. */
+static void
+test_demand_zero_read_fault(void)
+{
+#ifndef _WIN32
+   const bool prev_dz = emu.demand_zero_fault_on_read;
+   emu.demand_zero_fault_on_read = true;
+#endif
+
+   /* 1. GPU wrote 8 to an untouched demand-zero page before tracking starts. */
+   heap_create();
+   const uint64_t target_off = 2u * AURORA_WW_PAGE;
+   gpu_write(target_off, 8u);
+   gpu_may_write(target_off + 64u, 4u);
+   assert(dirty_pages() == 0u);
+   assert(!nested_map());
+   assert(cpu_read(target_off) == 8u);
+   assert(gpu_read(target_off) == 8u);
+   heap_destroy();
+
+   /* 2. Large untouched demand-zero range must remain clean after track_add. */
+   heap_create();
+   const uint32_t first = 31u, last = 600u;
+   gpu_may_write((uint64_t)first * AURORA_WW_PAGE,
+                 (uint64_t)(last - first + 1u) * AURORA_WW_PAGE);
+   assert(dirty_pages() == 0u);
+   for (uint32_t p = first; p <= last; p++)
+      gpu_write((uint64_t)p * AURORA_WW_PAGE + 8u, p + 1u);
+   assert(!nested_map());
+   for (uint32_t p = first; p <= last; p++) {
+      assert(cpu_read((uint64_t)p * AURORA_WW_PAGE + 8u) == p + 1u);
+      assert(gpu_read((uint64_t)p * AURORA_WW_PAGE + 8u) == p + 1u);
+   }
+   heap_destroy();
+
+   /* 3. Mixed pre-dirty pages (0, 2) + untouched demand-zero page (1) in one
+    * run: pages 0 & 2 keep their WriteWatch marks and pending CPU writes while
+    * page 1 stays clean and pulls its pre-existing GPU write. */
+   heap_create();
+   cpu_write(0u, 0x11111111u);
+   gpu_write(AURORA_WW_PAGE + 4u, 0x22222222u);
+   cpu_write(2u * AURORA_WW_PAGE, 0x33333333u);
+   gpu_may_write(0u, 3u * AURORA_WW_PAGE);
+   assert(dirty_pages() == 2u);
+   assert(!nested_map());
+   assert(cpu_read(0u) == 0x11111111u && gpu_read(0u) == 0x11111111u);
+   assert(cpu_read(AURORA_WW_PAGE + 4u) == 0x22222222u &&
+          gpu_read(AURORA_WW_PAGE + 4u) == 0x22222222u);
+   assert(cpu_read(2u * AURORA_WW_PAGE) == 0x33333333u &&
+          gpu_read(2u * AURORA_WW_PAGE) == 0x33333333u);
+   heap_destroy();
+
+#ifndef _WIN32
+   /* 4. Concurrent CPU write lands between memcpy(ww->base) and
+    * ResetWriteWatch(): post-reset zero check detects the non-zero word, keeps
+    * t->base at the clean all-zero baseline (preserving pre-existing GPU writes
+    * in wc), and re-arms WriteWatch so submit()+pull() keep both sides' writes. */
+   heap_create();
+   gpu_write(5u * AURORA_WW_PAGE + 4u, 0xaaaa5555u);
+   race_inject_page = 5u;
+   race_inject_val = 0xdeadbeefu;
+   race_inject_fired = false;
+   emu.pre_reset_hook = emu_inject_pre_reset_write;
+   gpu_may_write(4u * AURORA_WW_PAGE, 3u * AURORA_WW_PAGE);
+   emu.pre_reset_hook = NULL;
+   assert(race_inject_fired);
+   uint32_t base_gpu = 1u, base_cpu = 1u;
+   memcpy(&base_gpu, heap.track.base + 5u * AURORA_WW_PAGE + 4u, 4u);
+   memcpy(&base_cpu, heap.track.base + 5u * AURORA_WW_PAGE + 12u, 4u);
+   assert(base_gpu == 0u);
+   assert(base_cpu == 0u);
+   assert(cpu_read(5u * AURORA_WW_PAGE + 12u) == 0xdeadbeefu);
+   /* On real hardware __atomic_fetch_or(..., 0) re-arms WriteWatch; mark it in
+    * the MMU-less emulator and confirm nested_map() preserves both GPU & CPU
+    * words cleanly. */
+   __atomic_store_n(&emu.marked[5u], true, __ATOMIC_RELEASE);
+   assert(!nested_map());
+   assert(gpu_read(5u * AURORA_WW_PAGE + 4u) == 0xaaaa5555u);
+   assert(cpu_read(5u * AURORA_WW_PAGE + 4u) == 0xaaaa5555u);
+   assert(gpu_read(5u * AURORA_WW_PAGE + 12u) == 0xdeadbeefu);
+   assert(cpu_read(5u * AURORA_WW_PAGE + 12u) == 0xdeadbeefu);
+   heap_destroy();
+
+   /* Re-run key existing tests under demand-zero read-fault emulation. */
+   test_pending_upload_when_tracking_starts();
+   test_ranges();
+   emu.demand_zero_fault_on_read = prev_dz;
+#endif
+}
+
 int
 main(void)
 {
@@ -688,6 +856,7 @@ main(void)
    test_concurrent_cpu_writes();
    test_out_of_memory();
    test_writeback_cacheline_pre_invalidate();
+   test_demand_zero_read_fault();
    puts("ok");
    return 0;
 }

@@ -231,7 +231,9 @@ struct agx_d3dkmt_winsys {
     * device that negotiated the primary-write contract; nothing is logged and
     * nothing changes on any other device. Counters are updated atomically. */
    bool v6_log;
-   bool granular_shadow_sync; /* KMD advertises AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC */
+   bool granular_shadow_sync;  /* KMD advertises AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC */
+   bool direct_wb_coherent;    /* KMD advertises AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT */
+   bool kmd_wb_overflow_clean; /* KMD advertises AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN */
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */

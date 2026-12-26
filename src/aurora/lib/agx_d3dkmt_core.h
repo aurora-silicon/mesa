@@ -52,9 +52,17 @@ extern "C" {
  * Mesa-free; agx_device_d3dkmt.c static_asserts the two agree. */
 #define AGX_D3DKMT_PAGE_SIZE AGXW_PAGE_SIZE
 
-/* Fallback definition when built against a Glass contract header predating
- * Glass#195 (bit 58 of agxw_adapter_identity.features advertises EL1 DC CVAC
- * cleaning of direct-mapped MmCached pages listed in v6 submit read_ranges). */
+/* Fallback definitions when built against an older Glass contract header:
+ *  - bit 55: direct-mapped WB pages are hardware IO-coherent with the GPU
+ *  - bit 56: KMD WB/explicit overflow sweep cleans direct-mapped WB pages
+ *  - bit 57: KMD supports granular WC/WB/explicit shadow-sync submit flags
+ *  - bit 58: KMD cleans direct-mapped MmCached pages listed in v6 read_ranges */
+#ifndef AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT
+#define AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT    (UINT64_C(1) << 55)
+#endif
+#ifndef AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN
+#define AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN (UINT64_C(1) << 56)
+#endif
 #ifndef AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC
 #define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
 #endif
