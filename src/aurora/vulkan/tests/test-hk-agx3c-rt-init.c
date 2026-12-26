@@ -60,6 +60,14 @@ static enum fake_compile_mode compile_mode;
 static uint32_t synth_main_size;
 static uint16_t synth_nr_gprs = 4;
 
+struct flush_rec {
+   const void *start;
+   size_t size;
+};
+
+static struct flush_rec flush_recs[16];
+static unsigned flush_rec_count;
+
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
                                     const char *label);
@@ -68,12 +76,35 @@ bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                                    struct agx_shader_part *out);
 bool __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                                    struct agx_shader_part *out);
+void __wrap_util_flush_inval_range(void *start, size_t size);
+
+void
+__wrap_util_flush_inval_range(void *start, size_t size)
+{
+   if (flush_rec_count < ARRAY_SIZE(flush_recs)) {
+      flush_recs[flush_rec_count].start = start;
+      flush_recs[flush_rec_count].size = size;
+   }
+   flush_rec_count++;
+}
+
+static bool
+flushed_exact(const void *start, size_t size)
+{
+   for (unsigned i = 0; i < flush_rec_count && i < ARRAY_SIZE(flush_recs); ++i) {
+      if (flush_recs[i].start == start && flush_recs[i].size == size)
+         return true;
+   }
+   return false;
+}
 
 static void
 reset_fakes(unsigned alloc_fail, unsigned map_fail, bool compile_fail)
 {
    CHECK(fake_bo_live == 0);
    memset(fake_bos, 0, sizeof(fake_bos));
+   memset(flush_recs, 0, sizeof(flush_recs));
+   flush_rec_count = 0;
    fake_bo_calls = 0;
    fail_alloc_at = alloc_fail;
    fail_map_at = map_fail;
@@ -381,6 +412,27 @@ check_m5_rt_init_va_and_nulls(void)
    dev.dev.chip = AGX_CHIP_G17P;
    CHECK(!hk_m5_rt_supported(&dev.dev));
 
+   /* G18G (AGX3D) requires COMPUTE_RAY_QUERY, G18_COMPUTE_RESOURCES, and
+    * G18_COMPUTE_RAY_QUERY (so older kernels advertising only the first two
+    * keep falling back to software traversal). */
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.params.features = 0;
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                             DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   dev.dev.params.features = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   aurora.info.feat_compat = 0;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   aurora.info.feat_compat = DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   /* Both old bits without DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY: must stay
+    * disabled to preserve software fallback on older kernels. */
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                             DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(hk_m5_rt_supported(&dev.dev));
+
    CHECK(hk_m5_rt_init(NULL) == VK_ERROR_INITIALIZATION_FAILED);
    hk_m5_rt_finish(NULL);
    CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
@@ -542,7 +594,32 @@ main(int argc, char **argv)
    init_m5_dev(&dev, true, true);
    CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
    CHECK(dev.m5_rt.enabled);
+   CHECK(!dev.m5_rt.split_scs);
    CHECK(fake_bo_live == 3);
+   CHECK(flush_rec_count == 2);
+   CHECK(flushed_exact(agx_bo_map(dev.m5_rt.as_table_uniform), 4096));
+   CHECK(flushed_exact(agx_bo_map(dev.m5_rt.pool), HK_M5_RT_POOL_B));
+   hk_m5_rt_finish(&dev);
+   CHECK(!dev.m5_rt.enabled);
+   CHECK(fake_bo_live == 0);
+
+   /* G18G (AGX3D) happy path: sets split_scs, compiles & transcodes entries. */
+   reset_fakes(0, 0, false);
+   init_m5_dev(&dev, false, true);
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   struct agx_aurora_v2_state g18_aurora = {
+      .info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                          DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
+   };
+   dev.dev.aurora_v2 = &g18_aurora;
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
+   CHECK(dev.m5_rt.enabled);
+   CHECK(dev.m5_rt.split_scs);
+   CHECK(fake_bo_live == 3);
+   CHECK(flush_rec_count == 2);
+   CHECK(flushed_exact(agx_bo_map(dev.m5_rt.as_table_uniform), 4096));
+   CHECK(flushed_exact(agx_bo_map(dev.m5_rt.pool), HK_M5_RT_POOL_B));
    hk_m5_rt_finish(&dev);
    CHECK(!dev.m5_rt.enabled);
    CHECK(fake_bo_live == 0);

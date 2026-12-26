@@ -31,7 +31,6 @@ agx3_bind_form_size(enum agx_isa_encoding encoding,
    return form < 0 ? 0 : t->forms[form].size;
 }
 
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -201,38 +200,55 @@ struct agx3_bind_memo {
    uint8_t out[2 * AGX3_MAX_WORDS];
 };
 
-/* Composition runs on parallel shader-compiler threads too. The memo is a
- * try-lock: a thread that finds it busy composes without it (and does not
- * store), so nobody waits, and the binder needs no threading library. */
-static struct agx3_bind_memo agx3_bind_memo[AGX3_BIND_MEMO_SLOTS];
-static atomic_flag agx3_bind_memo_busy = ATOMIC_FLAG_INIT;
-
-static bool
-agx3_bind_memo_lock(void)
-{
-   return !atomic_flag_test_and_set_explicit(&agx3_bind_memo_busy,
-                                             memory_order_acquire);
-}
+/* Per-thread composition memo: uses the same 8-byte static TLS pointer +
+ * tss_create(..., free) pattern as agx3_bind_scratch_buffer() so parallel
+ * shader-compiler threads never contend on a global atomic lock or skip memo
+ * lookups/stores while another thread is encoding. */
+static tss_t agx3_bind_memo_key_tss;
+static once_flag agx3_bind_memo_once = ONCE_FLAG_INIT;
+static bool agx3_bind_memo_key_valid;
+static _Thread_local struct agx3_bind_memo *agx3_bind_memo_tls;
 
 static void
-agx3_bind_memo_unlock(void)
+agx3_bind_memo_key_init(void)
 {
-   atomic_flag_clear_explicit(&agx3_bind_memo_busy, memory_order_release);
+   agx3_bind_memo_key_valid =
+      tss_create(&agx3_bind_memo_key_tss, free) == thrd_success;
+}
+
+static struct agx3_bind_memo *
+agx3_bind_memo_table(void)
+{
+   struct agx3_bind_memo *tbl = agx3_bind_memo_tls;
+   if (likely(tbl != NULL))
+      return tbl;
+   call_once(&agx3_bind_memo_once, agx3_bind_memo_key_init);
+   if (!agx3_bind_memo_key_valid)
+      return NULL;
+   tbl = tss_get(agx3_bind_memo_key_tss);
+   if (!tbl) {
+      tbl = calloc(AGX3_BIND_MEMO_SLOTS, sizeof(*tbl));
+      if (tbl && tss_set(agx3_bind_memo_key_tss, tbl) != thrd_success) {
+         free(tbl);
+         tbl = NULL;
+      }
+   }
+   agx3_bind_memo_tls = tbl;
+   return tbl;
 }
 
 /* The memo key for this composition, false if it has more nonzero fields
- * than an entry holds. */
+ * than an entry holds. agx3_bind_memo_key_ep() completes it. */
 static bool
-agx3_bind_memo_key(const agx3_table *t, enum agx3_mnemonic mnemonic, int ep,
+agx3_bind_memo_key(const agx3_table *t, enum agx3_mnemonic mnemonic,
                    const uint64_t fields[AGX3_MAX_FIELDS],
                    const uint64_t nonzero[3], struct agx3_bind_memo *key)
 {
    key->table = t;
    key->mnemonic = mnemonic;
-   key->ep = ep;
    key->nfields = 0;
    uint64_t hash = ((uint64_t)(uintptr_t)t) * UINT64_C(0x9e3779b97f4a7c15);
-   hash ^= ((uint64_t)(uint32_t)mnemonic << 32) | (uint32_t)ep;
+   hash ^= (uint64_t)(uint32_t)mnemonic << 32;
    hash *= UINT64_C(0xbf58476d1ce4e5b9);
    for (unsigned w = 0; w < 3; ++w) {
       uint64_t bits = nonzero[w];
@@ -247,27 +263,38 @@ agx3_bind_memo_key(const agx3_table *t, enum agx3_mnemonic mnemonic, int ep,
                 UINT64_C(0x9e3779b97f4a7c15);
       }
    }
-   hash ^= hash >> 33;
-   hash *= UINT64_C(0xff51afd7ed558ccd);
-   hash ^= hash >> 33;
    key->hash = hash;
    return true;
 }
 
-static struct agx3_bind_memo *
-agx3_bind_memo_slot(const struct agx3_bind_memo *key)
+/* Complete a key of agx3_bind_memo_key(), whose hash is `fields_hash`, for
+ * one encoding point. */
+static void
+agx3_bind_memo_key_ep(struct agx3_bind_memo *key, uint64_t fields_hash, int ep)
 {
-   return &agx3_bind_memo[key->hash & (AGX3_BIND_MEMO_SLOTS - 1)];
+   uint64_t hash = fields_hash ^ (uint32_t)ep;
+   hash ^= hash >> 33;
+   hash *= UINT64_C(0xff51afd7ed558ccd);
+   hash ^= hash >> 33;
+   key->ep = ep;
+   key->hash = hash;
+}
+
+static struct agx3_bind_memo *
+agx3_bind_memo_slot(struct agx3_bind_memo *tbl, const struct agx3_bind_memo *key)
+{
+   return &tbl[key->hash & (AGX3_BIND_MEMO_SLOTS - 1)];
 }
 
 static enum agx3_bind_memo_status
 agx3_bind_memo_get(const struct agx3_bind_memo *key, uint8_t *out,
                    uint8_t *len)
 {
-   if (!agx3_bind_memo_lock())
+   struct agx3_bind_memo *tbl = agx3_bind_memo_table();
+   if (!tbl)
       return AGX3_BIND_MEMO_MISS;
    enum agx3_bind_memo_status status = AGX3_BIND_MEMO_MISS;
-   const struct agx3_bind_memo *e = agx3_bind_memo_slot(key);
+   const struct agx3_bind_memo *e = agx3_bind_memo_slot(tbl, key);
    if (e->len && e->hash == key->hash && e->table == key->table &&
        e->mnemonic == key->mnemonic && e->ep == key->ep &&
        e->nfields == key->nfields &&
@@ -282,7 +309,6 @@ agx3_bind_memo_get(const struct agx3_bind_memo *key, uint8_t *out,
          status = AGX3_BIND_MEMO_HIT;
       }
    }
-   agx3_bind_memo_unlock();
    return status;
 }
 
@@ -290,9 +316,10 @@ static void
 agx3_bind_memo_put(const struct agx3_bind_memo *key, const uint8_t *out,
                    uint8_t len)
 {
-   if (len == 0 || len > sizeof(key->out) || !agx3_bind_memo_lock())
+   struct agx3_bind_memo *tbl = agx3_bind_memo_table();
+   if (len == 0 || len > sizeof(key->out) || !tbl)
       return;
-   struct agx3_bind_memo *e = agx3_bind_memo_slot(key);
+   struct agx3_bind_memo *e = agx3_bind_memo_slot(tbl, key);
    e->hash = key->hash;
    e->table = key->table;
    e->mnemonic = key->mnemonic;
@@ -304,7 +331,6 @@ agx3_bind_memo_put(const struct agx3_bind_memo *key, const uint8_t *out,
    }
    memcpy(e->out, out, len);
    e->len = len;
-   agx3_bind_memo_unlock();
 }
 
 bool
@@ -365,8 +391,9 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
    }
 
    struct agx3_bind_memo key;
-   const bool memo = agx3_bind_memo_key(t, mnemonic, ep, fields, nonzero, &key);
+   const bool memo = agx3_bind_memo_key(t, mnemonic, fields, nonzero, &key);
    if (memo) {
+      agx3_bind_memo_key_ep(&key, key.hash, ep);
       const enum agx3_bind_memo_status status =
          agx3_bind_memo_get(&key, out, len);
       if (status != AGX3_BIND_MEMO_MISS) {
@@ -401,16 +428,14 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
    return true;
 }
 
-bool
-agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
-                           enum agx3_mnemonic mnemonic,
-                           unsigned first_ep, unsigned last_ep,
-                           int skip_ep, unsigned max_length,
-                           bool monotonic_size,
-                           const struct agx3_field_kv *baseline,
-                           unsigned nbaseline,
-                           const struct agx3_field_kv *overrides,
-                           unsigned noverrides, uint8_t *out, uint8_t *len)
+static bool
+agx3_bind_compose_eps(enum agx_isa_encoding encoding,
+                      enum agx3_mnemonic mnemonic, unsigned first_ep,
+                      unsigned last_ep, int skip_ep, unsigned max_length,
+                      bool monotonic_size, bool shortest,
+                      const struct agx3_field_kv *baseline, unsigned nbaseline,
+                      const struct agx3_field_kv *overrides,
+                      unsigned noverrides, uint8_t *out, uint8_t *len)
 {
    if (out == NULL || len == NULL || first_ep > last_ep || last_ep > UINT8_MAX)
       return false;
@@ -435,6 +460,9 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
                                   fields, nonzero))
       return false;
 
+   struct agx3_bind_memo key;
+   uint64_t fields_hash = 0;
+   bool keyed = false, memo = false;
    bool ok = false;
    for (unsigned ep = first_ep; ep <= last_ep; ++ep) {
       if ((int)ep == skip_ep)
@@ -451,15 +479,21 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
       if (!agx3_form_preds_match(t, (uint32_t)form, fields))
          continue;
 
-      struct agx3_bind_memo key;
-      const bool memo = agx3_bind_memo_key(t, mnemonic, (int)ep, fields,
-                                           nonzero, &key);
+      if (!keyed) {
+         memo = agx3_bind_memo_key(t, mnemonic, fields, nonzero, &key);
+         fields_hash = memo ? key.hash : 0;
+         keyed = true;
+      }
       if (memo) {
+         agx3_bind_memo_key_ep(&key, fields_hash, (int)ep);
          const enum agx3_bind_memo_status status =
             agx3_bind_memo_get(&key, out, len);
          if (status != AGX3_BIND_MEMO_MISS) {
             ok = status == AGX3_BIND_MEMO_HIT;
-            break;
+            if (!ok || !shortest)
+               break;
+            max_length = fsize;
+            continue;
          }
       }
 
@@ -475,10 +509,42 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
          if (memo)
             agx3_bind_memo_put(&key, staged, fsize);
          ok = true;
-         break;
+         if (!shortest)
+            break;
+         max_length = fsize;
       }
    }
 
    agx3_bind_fields_clear_nonzero(fields, nonzero);
    return ok;
+}
+
+bool
+agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
+                           enum agx3_mnemonic mnemonic,
+                           unsigned first_ep, unsigned last_ep,
+                           int skip_ep, unsigned max_length,
+                           bool monotonic_size,
+                           const struct agx3_field_kv *baseline,
+                           unsigned nbaseline,
+                           const struct agx3_field_kv *overrides,
+                           unsigned noverrides, uint8_t *out, uint8_t *len)
+{
+   return agx3_bind_compose_eps(encoding, mnemonic, first_ep, last_ep, skip_ep,
+                                max_length, monotonic_size, false, baseline,
+                                nbaseline, overrides, noverrides, out, len);
+}
+
+bool
+agx3_bind_compose_shortest(enum agx_isa_encoding encoding,
+                           enum agx3_mnemonic mnemonic,
+                           unsigned first_ep, unsigned last_ep,
+                           const struct agx3_field_kv *baseline,
+                           unsigned nbaseline,
+                           const struct agx3_field_kv *overrides,
+                           unsigned noverrides, uint8_t *out, uint8_t *len)
+{
+   return agx3_bind_compose_eps(encoding, mnemonic, first_ep, last_ep, -1, 0,
+                                false, true, baseline, nbaseline, overrides,
+                                noverrides, out, len);
 }

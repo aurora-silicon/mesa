@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 TEST(UniformRemat, ImmutableAlignedCopiesOnly)
 {
@@ -14,7 +15,10 @@ TEST(UniformRemat, ImmutableAlignedCopiesOnly)
       bool emit_agx3d;
       bool remat;
    } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false, true},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, true},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true},
@@ -36,10 +40,9 @@ TEST(UniformRemat, ImmutableAlignedCopiesOnly)
                agx_instr *I = agx_mov_to(b, agx_temp(b->shader, size), uniform);
                EXPECT_EQ(agx_can_rematerialize_uniform(b->shader, I),
                          t.remat && !preamble && !(value & 1) &&
-                            ((size == AGX_SIZE_32 && value <= 510) ||
-                             (size == AGX_SIZE_64 && value <= 508) ||
-                             (size == AGX_SIZE_16 && value <= 510 &&
-                              t.encoding == AGX_ISA_ENCODING_AGX3C)))
+                            ((size == AGX_SIZE_16 && value <= 510) ||
+                             (size == AGX_SIZE_32 && value <= 510) ||
+                             (size == AGX_SIZE_64 && value <= 508)))
                   << "chip " << t.chip << " agx3d " << t.emit_agx3d;
             }
          }
@@ -71,15 +74,17 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip,
    key.has_scratch = true;
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
-   agx_index values[16];
-   for (unsigned i = 0; i < 16; ++i)
-      values[i] = agx_mov(b, agx_uniform(508 - agx_size_align_16(size) * i, size));
+   const unsigned n = size == AGX_SIZE_16 ? 32u : 16u;
+   const unsigned step = MAX2(agx_size_align_16(size), 2u);
+   std::vector<agx_index> values(n);
+   for (unsigned i = 0; i < n; ++i)
+      values[i] = agx_mov(b, agx_uniform(508 - step * i, size));
    for (agx_index value : values)
       agx_unit_test(b, value);
    agx_stop(b);
    agx_compute_liveness(b->shader);
    EXPECT_GT(agx_calc_register_demand(b->shader, false), 24u);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    unsigned copies = 0, rematerialized = 0;
    bool used_copy = false;
    agx_foreach_instr_global(b->shader, I) {
@@ -95,7 +100,7 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip,
          rematerialized += used_copy;
       }
    }
-   EXPECT_GE(copies, 16u) << "chip " << chip;
+   EXPECT_GE(copies, n) << "chip " << chip;
    EXPECT_GT(rematerialized, 0u) << "chip " << chip;
    /* Allocate the recreated copies, then verify both halves can be encoded. */
    b->shader->nir = rzalloc(mem, nir_shader);
@@ -118,14 +123,15 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip,
 
 TEST(UniformRemat, SpillerRecreatesUniformsWithoutMemoryTraffic)
 {
-   for (auto size : {AGX_SIZE_32, AGX_SIZE_64})
-      spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, size);
+   for (auto chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P})
+      for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64})
+         spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3B, chip, size);
 }
 
 TEST(UniformRemat, SpillerRecreatesUniformsWithoutMemoryTrafficOnAGX3C)
 {
    for (auto chip : {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C})
-      for (auto size : {AGX_SIZE_32, AGX_SIZE_64})
+      for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64})
          spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3C, chip, size);
 }
 
@@ -147,7 +153,7 @@ TEST(UniformRemat, G18GSpillsUniformCopies)
    for (agx_index value : values)
       agx_unit_test(b, value);
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    unsigned memory = 0;
    agx_foreach_instr_global(b->shader, I) {
       agx_foreach_src(I, s)
@@ -176,7 +182,7 @@ TEST(UniformRemat, UniformWritesKeepCapturedValuesInMemory)
    for (agx_index value : values)
       agx_unit_test(b, value);
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    EXPECT_TRUE(b->shader->uniforms_written);
    unsigned memory = 0;
    agx_foreach_instr_global(b->shader, I) {
@@ -218,7 +224,7 @@ class UniformRematPressure : public testing::Test {
          agx_unit_test(b, pressure[i]);
 
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       agx_compute_liveness(b->shader);
       EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    }
@@ -371,83 +377,85 @@ TEST_F(UniformRematPressure, TwoIntermediateALUsRequireRoom)
 
 TEST(UniformRemat, AGX3BSplitPaddedLoadBothModesFragmentAndCompute)
 {
-   for (mesa_shader_stage stage :
-        {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
-      for (bool remat_only : {true, false}) {
-         SCOPED_TRACE(::testing::Message()
-                      << "stage=" << stage << " remat_only=" << remat_only);
-         void *mem = ralloc_context(NULL);
-         agx_builder *b = agx_test_builder(mem);
-         agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-         key.dev.chip = AGX_CHIP_G17P;
-         key.has_scratch = true;
-         b->shader->key = &key;
-         b->shader->stage = stage;
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P}) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+         for (bool remat_only : {true, false}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "chip=" << chip << " stage=" << stage
+                         << " remat_only=" << remat_only);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            key.has_scratch = true;
+            b->shader->key = &key;
+            b->shader->stage = stage;
 
-         agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
-         agx_index idx = agx_preload(b, agx_register(4, AGX_SIZE_32));
+            agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+            agx_index idx = agx_preload(b, agx_register(4, AGX_SIZE_32));
 
-         /* 3 computed-base vec3 loads + 1 indexed sparse vec4 load. Keeping
-          * all four vector defs live until their delayed splits peaks at
-          * 4 * 8 + 6 = 38 halves; hoisting each split immediately after its
-          * load drops peak demand by 8 halves (2 per padded load). */
-         agx_instr *loads[4];
-         agx_index vecs[4];
-         for (unsigned i = 0; i < 3; ++i) {
-            vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
-            loads[i] = agx_device_load_to(b, vecs[i], base,
-                                          agx_immediate(i * 12), AGX_FORMAT_I32,
-                                          0x7, 0, false);
-         }
-         vecs[3] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-         loads[3] = agx_device_load_to(b, vecs[3], base, idx, AGX_FORMAT_I32,
-                                       0xf, 0, false);
-
-         agx_instr *splits[4];
-         agx_index scalars[12];
-         unsigned s = 0;
-         for (unsigned i = 0; i < 4; ++i) {
-            const unsigned n = i < 3 ? 3 : 4;
-            splits[i] = agx_split(b, n, vecs[i]);
-            for (unsigned c = 0; c < 3; ++c) {
-               scalars[s] = agx_temp(b->shader, AGX_SIZE_32);
-               splits[i]->dest[c] = scalars[s++];
+            /* 3 computed-base vec3 loads + 1 indexed sparse vec4 load. Keeping
+             * all four vector defs live until their delayed splits peaks at
+             * 4 * 8 + 6 = 38 halves; hoisting each split immediately after its
+             * load drops peak demand by 8 halves (2 per padded load). */
+            agx_instr *loads[4];
+            agx_index vecs[4];
+            for (unsigned i = 0; i < 3; ++i) {
+               vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+               loads[i] = agx_device_load_to(b, vecs[i], base,
+                                             agx_immediate(i * 12),
+                                             AGX_FORMAT_I32, 0x7, 0, false);
             }
-            if (n == 4)
-               splits[i]->dest[3] = agx_null();
-         }
-         for (unsigned i = 0; i < s; ++i)
-            agx_unit_test(b, scalars[i]);
-         agx_stop(b);
+            vecs[3] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            loads[3] = agx_device_load_to(b, vecs[3], base, idx, AGX_FORMAT_I32,
+                                          0xf, 0, false);
 
-         agx_compute_liveness(b->shader);
-         const unsigned before = agx_calc_register_demand(b->shader, false);
-         ASSERT_GE(before, 36u);
-
-         /* Budget fits after split_padded_load() without needing spills. */
-         const unsigned k = remat_only ? 36u : 40u;
-         agx_spill(b->shader, k, remat_only);
-         ASSERT_FALSE(b->shader->ra_failed);
-         agx_validate(b->shader, "agx3b split_padded_load");
-         agx_compute_liveness(b->shader);
-         const unsigned after = agx_calc_register_demand(b->shader, false);
-         EXPECT_LT(after, before);
-
-         for (unsigned i = 0; i < 4; ++i)
-            EXPECT_EQ(loads[i]->link.next, &splits[i]->link);
-
-         if (remat_only) {
-            unsigned mem_ops = 0;
-            agx_foreach_instr_global(b->shader, I) {
-               agx_foreach_src(I, src)
-                  mem_ops += I->src[src].memory;
-               agx_foreach_dest(I, dst)
-                  mem_ops += I->dest[dst].memory;
+            agx_instr *splits[4];
+            agx_index scalars[12];
+            unsigned s = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+               const unsigned n = i < 3 ? 3 : 4;
+               splits[i] = agx_split(b, n, vecs[i]);
+               for (unsigned c = 0; c < 3; ++c) {
+                  scalars[s] = agx_temp(b->shader, AGX_SIZE_32);
+                  splits[i]->dest[c] = scalars[s++];
+               }
+               if (n == 4)
+                  splits[i]->dest[3] = agx_null();
             }
-            EXPECT_EQ(mem_ops, 0u);
+            for (unsigned i = 0; i < s; ++i)
+               agx_unit_test(b, scalars[i]);
+            agx_stop(b);
+
+            agx_compute_liveness(b->shader);
+            const unsigned before = agx_calc_register_demand(b->shader, false);
+            ASSERT_GE(before, 36u);
+
+            /* Budget fits after split_padded_load() without needing spills. */
+            const unsigned k = remat_only ? 36u : 40u;
+            agx_spill(b->shader, k, remat_only);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_validate(b->shader, "split_padded_load");
+            agx_compute_liveness(b->shader);
+            const unsigned after = agx_calc_register_demand(b->shader, false);
+            EXPECT_LT(after, before);
+
+            for (unsigned i = 0; i < 4; ++i)
+               EXPECT_EQ(loads[i]->link.next, &splits[i]->link);
+
+            if (remat_only) {
+               unsigned mem_ops = 0;
+               agx_foreach_instr_global(b->shader, I) {
+                  agx_foreach_src(I, src)
+                     mem_ops += I->src[src].memory;
+                  agx_foreach_dest(I, dst)
+                     mem_ops += I->dest[dst].memory;
+               }
+               EXPECT_EQ(mem_ops, 0u);
+            }
+            ralloc_free(mem);
          }
-         ralloc_free(mem);
       }
    }
 }
@@ -522,7 +530,7 @@ TEST(UniformRemat, AGX3BRepeatSharedFfmasFragmentAndCompute)
          agx_stop(b);
 
          agx_compute_liveness(b->shader);
-         agx_spill(b->shader, 24, false);
+         agx_test_spill(b->shader, 16);
          ASSERT_FALSE(b->shader->ra_failed);
          agx_validate(b->shader, "agx3b repeat_shared_ffmas");
 
@@ -538,5 +546,122 @@ TEST(UniformRemat, AGX3BRepeatSharedFfmasFragmentAndCompute)
          }
          ralloc_free(mem);
       }
+   }
+}
+
+TEST(UniformRemat, Agx2RematerializesUniformCopiesAndRepeatsScalarLoads)
+{
+   /* 1. Uniform copies on AGX2 (G14G) rematerialize from the uniform file
+    *    instead of spilling to scratch, and pack cleanly via agx_pack_binary. */
+   for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.dev.chip = AGX_CHIP_G14G;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      const unsigned n = size == AGX_SIZE_16 ? 32u : 16u;
+      std::vector<agx_index> values(n);
+      const unsigned step = MAX2(agx_size_align_16(size), 2u);
+      for (unsigned i = 0; i < n; ++i)
+         values[i] = agx_mov(b, agx_uniform(508 - step * i, size));
+      for (agx_index value : values)
+         agx_unit_test(b, value);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      ASSERT_GT(agx_calc_register_demand(b->shader, false), 24u);
+      agx_test_spill(b->shader, 16);
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      agx_dce(b->shader, false);
+      agx_validate(b->shader, "agx2 uniform remat");
+
+      unsigned rematerialized = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
+            rematerialized++;
+      }
+      EXPECT_GT(rematerialized, 0u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Read-only scalar device loads + cheap ALU on AGX2 (G14G) repeat on
+    *    eviction instead of writing/reading scratch slots. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G14G;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index loads[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      agx_instr *ld = agx_device_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), base, agx_immediate(i * 4),
+         AGX_FORMAT_I32, 0x1, 0, false);
+      ld->memory_can_reorder = true;
+      loads[i] = agx_iadd(b, ld->dest[0], agx_immediate(1), 0);
+   }
+   for (agx_index v : loads)
+      agx_unit_test(b, v);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 8);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   ralloc_free(mem);
+}
+
+TEST(UniformRemat, Agx2RematScanSkipsInstructionsWithoutDestinations)
+{
+   /* The AGX2 spiller asks can_remat_load() about every instruction. It must
+    * check the opcode and destination count before reading dest[0]: an
+    * instruction without destinations owns no dest[0], so reading it is past
+    * the end of the instruction. Give the destination-less instructions no
+    * destination storage at all and spill a G13G and a G14G shader. */
+   for (auto chip : {AGX_CHIP_G13G, AGX_CHIP_G14G}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.dev.chip = chip;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index loads[12];
+      for (unsigned i = 0; i < 12; ++i) {
+         agx_instr *ld = agx_device_load_to(
+            b, agx_temp(b->shader, AGX_SIZE_32), base, agx_immediate(i * 4),
+            AGX_FORMAT_I32, 0x1, 0, false);
+         ld->memory_can_reorder = true;
+         loads[i] = agx_iadd(b, ld->dest[0], agx_immediate(1), 0);
+      }
+      for (agx_index v : loads)
+         agx_unit_test(b, v);
+      agx_stop(b);
+
+      unsigned without_dests = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->nr_dests == 0) {
+            I->dest = NULL;
+            without_dests++;
+         }
+      }
+      ASSERT_GT(without_dests, 0u);
+
+      agx_compute_liveness(b->shader);
+      ASSERT_GT(agx_calc_register_demand(b->shader, false), 16u);
+      agx_test_spill(b->shader, 8);
+
+      /* Read-only scalar loads are still repeated instead of spilled. */
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      ralloc_free(mem);
    }
 }

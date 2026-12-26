@@ -18,15 +18,18 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    /* From the Vulkan spec:
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
+    *
+    * Keep this branchless so identical queries on one descriptor CSE and hoist
+    * into the preamble instead of splitting control flow around each texel
+    * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Buffer textures are lowered to 2D so the original size is irrecoverable.
     * Instead, we stash it in the software-defined section.
     */
    if (is_buffer)
-      return d.buffer_size_sw;
+      return is_null ? (uint3)(0) : (uint3)(d.buffer_size_sw);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -59,7 +62,7 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -68,11 +71,8 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
-   /* We may assume the input is multisampled, so just check the samples */
-   return (d.samples == AGX_SAMPLE_COUNT_2) ? 2 : 4;
+   const uint samples = (d.samples == AGX_SAMPLE_COUNT_2) ? 2u : 4u;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS) ? 0u : samples;
 }
 
 uint
@@ -80,10 +80,9 @@ libagx_texture_levels(constant struct agx_texture_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS)
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /*
@@ -158,22 +157,15 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
    return tile_row_start_px + tile_col_start_px + offset_within_tile_px;
 }
 
-static uint32_t
-libagx_spread_morton_16_gen9(uint16_t input)
-{
-   uint32_t x = input;
-   x = (x | (x << 8)) & 0x00ff00ffu;
-   x = (x | (x << 4)) & 0x0f0f0f0fu;
-   x = (x | (x << 2)) & 0x33333333u;
-   x = (x | (x << 1)) & 0x55555555u;
-   return x;
-}
-
 /* AGX2 has a dedicated INTL instruction.  No INTL exists in the complete
  * G17P compiler corpus; Apple's texture-atomic shaders instead build their
- * Morton index from integer bit operations.  Use the canonical four-stage
- * SWAR expansion on Gen9, which keeps this architectural lowering out of the
- * AGX2 path and avoids inventing an AGX3 encoding. */
+ * Morton index from integer bit operations.
+ *
+ * Every AGX tile fits inside a 16 KiB page (layout_core.c), so tile_w_px and
+ * tile_h_px are powers of two <= 128 (at most 7 offset bits each). Packing
+ * offs_px.x in bits [0..7] and offs_px.y in bits [16..23] lets a single
+ * 3-stage SWAR spread interleave both coordinates in parallel (exact for all
+ * tile dimensions <= 256). */
 static uint32_t
 libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
                                 uint16_t tile_h_px,
@@ -183,10 +175,11 @@ libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
       (ushort2)(tile_w_px - 1, tile_h_px - 1);
    const uint32_t tile_mask = upsample(tile_mask_vec.y, tile_mask_vec.x);
    const uint32_t coord_xy = upsample(coord.y, coord.x);
-   const ushort2 offs_px = as_ushort2(coord_xy & tile_mask);
-   const uint32_t offset_within_tile_px =
-      libagx_spread_morton_16_gen9(offs_px.x) |
-      (libagx_spread_morton_16_gen9(offs_px.y) << 1);
+   uint32_t xy = coord_xy & tile_mask;
+   xy = (xy | (xy << 4)) & 0x0f0f0f0fu;
+   xy = (xy | (xy << 2)) & 0x33333333u;
+   xy = (xy | (xy << 1)) & 0x55555555u;
+   const uint32_t offset_within_tile_px = (uint16_t)(xy | (xy >> 15));
    const ushort2 tile_px = as_ushort2(coord_xy & ~tile_mask);
 
    return tile_px.y * aligned_width_px +
@@ -416,6 +409,18 @@ libagx_texture_is_rgb32(constant struct agx_texture_packed *ptr)
    return d.channels == AGX_CHANNELS_R32G32B32_EMULATED;
 }
 
+static uint4
+load_rgb32(uint64_t addr, bool is_float)
+{
+   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
+    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
+    * buffer on its last element.
+    */
+   uint3 data = vload3(0, (constant uint *)addr);
+
+   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
+}
+
 uint4
 libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
                           bool is_float)
@@ -427,15 +432,20 @@ libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
     * For emulated RGB32 descriptors, buffer_offset_sw stores the sub-16-byte
     * base-address tail in 4-byte components (0..3).
     */
-   uint64_t addr =
-      d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4;
-   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
-    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
-    * buffer on its last element.
-    */
-   uint3 data = vload3(0, (constant uint *)addr);
+   return load_rgb32(d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4,
+                     is_float);
+}
 
-   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
+/* The format is where libagx_texture_is_rgb32() looks for it, but the address
+ * starts two bits earlier. There is no offset: a view starts at 16 bytes.
+ */
+uint4
+libagx_texture_load_rgb32_gen10(constant struct agx_texture_gen10_packed *ptr,
+                                uint coord, bool is_float)
+{
+   agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
+
+   return load_rgb32(d.address + ((uint64_t)(coord * 3)) * 4, is_float);
 }
 
 uint
@@ -748,6 +758,27 @@ libagx_buffer_raw_load(uint64_t base, uint index, uint kind)
 void
 libagx_buffer_raw_store(uint64_t base, uint index, uint kind, uint4 v)
 {
+   /* Saturate to the channel width, as the PBE store of a UINT format does */
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8:
+      v = min(v, (uint4)0xff);
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16:
+      v = min(v, (uint4)0xffff);
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32:
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2:
+      v = min(v, (uint4)(0x3ff, 0x3ff, 0x3ff, 0x3));
+      break;
+   }
+
    global uchar *b = (global uchar *)base;
    global ushort *h = (global ushort *)base;
    global uint *w = (global uint *)base;

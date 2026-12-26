@@ -59,6 +59,15 @@ bvh_shaders = [
     'pair_triangles',
   ],
   [
+    'presplit_triangles.comp',
+    'presplit_analyze',
+    [ 'PRESPLIT_ANALYZE=1' ]
+  ],
+  [
+    'presplit_triangles.comp',
+    'presplit_triangles',
+  ],
+  [
     'ploc_internal.comp',
     'ploc_internal',
   ],
@@ -71,6 +80,11 @@ bvh_shaders = [
     'hploc_internal_shuffle',
     [ 'HPLOC_SHUFFLE_SEARCH=1' ]
   ],
+  [
+    'hploc_internal.comp',
+    'hploc_internal_short',
+    [ 'HPLOC_SHUFFLE_SEARCH=1', 'SEARCH_RADIUS=5' ]
+  ],
 ]
 
 spirv_include_dir = dir_source_root + '/src/compiler/spirv'
@@ -78,6 +92,7 @@ vk_bvh_include_dir = dir_source_root + '/src/vulkan/runtime/bvh'
 
 vk_bvh_includes = files(
   'leaf.h',
+  'leaf_morton.h',
   'pair_triangles.h',
   'vk_bvh_defines.h',
   'vk_bvh_helpers.h',
@@ -134,3 +149,6 @@ foreach s : bvh_shaders
     depend_files: vk_bvh_includes
   )
 endforeach
+
+# Drivers reuse the name bvh_spv for their own shaders.
+vk_bvh_spv = bvh_spv

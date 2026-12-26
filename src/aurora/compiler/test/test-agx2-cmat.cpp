@@ -14,6 +14,7 @@
 extern "C" {
 #include "aurora/isa/disasm.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx3_matrix_core.h"
 #include "agx_nir.h"
 }
 
@@ -554,5 +555,816 @@ TEST(AGX2Cmat, SoftwareFallbackRobustSSBOGuardsOverflow)
    EXPECT_EQ(bounded_loads, 64u);
 
    ralloc_free(nir);
+   glsl_type_singleton_decref();
+}
+
+static unsigned
+count_alu_op(const nir_shader *nir, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               ++n;
+         }
+      }
+   }
+   return n;
+}
+
+TEST(AGX2Cmat, SoftwareConvertHonorsSignedMask)
+{
+   glsl_type_singleton_init_or_ref();
+
+   struct Case {
+      enum glsl_base_type src_base;
+      enum glsl_base_type dst_base;
+      nir_cmat_signed signed_mask;
+      nir_op expect_op;
+      nir_op forbid_op;
+   } cases[] = {
+      /* OpConvertSToF on signless uint matrix */
+      {GLSL_TYPE_UINT, GLSL_TYPE_FLOAT, NIR_CMAT_A_SIGNED, nir_op_i2f32,
+       nir_op_u2f32},
+      /* OpConvertUToF on signless int matrix */
+      {GLSL_TYPE_INT, GLSL_TYPE_FLOAT, (nir_cmat_signed)0, nir_op_u2f32,
+       nir_op_i2f32},
+      /* OpConvertFToS into signless uint matrix */
+      {GLSL_TYPE_FLOAT, GLSL_TYPE_UINT, NIR_CMAT_RESULT_SIGNED, nir_op_f2i32,
+       nir_op_f2u32},
+      /* OpConvertFToU into signless int matrix */
+      {GLSL_TYPE_FLOAT, GLSL_TYPE_INT, (nir_cmat_signed)0, nir_op_f2u32,
+       nir_op_f2i32},
+      /* OpSConvert widening signless uint8 -> uint32 */
+      {GLSL_TYPE_UINT8, GLSL_TYPE_UINT,
+       (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_RESULT_SIGNED),
+       nir_op_i2i32, nir_op_u2u32},
+      /* OpUConvert widening signless int8 -> int32 */
+      {GLSL_TYPE_INT8, GLSL_TYPE_INT, (nir_cmat_signed)0, nir_op_u2u32,
+       nir_op_i2i32},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_sw_convert_signed");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *vs = nir_local_variable_create(
+         b.impl, make_cmat_type(tc.src_base, GLSL_CMAT_USE_ACCUMULATOR), "s");
+      nir_variable *vd = nir_local_variable_create(
+         b.impl, make_cmat_type(tc.dst_base, GLSL_CMAT_USE_ACCUMULATOR), "d");
+      nir_deref_instr *ds = nir_build_deref_var(&b, vs);
+      nir_deref_instr *dd = nir_build_deref_var(&b, vd);
+
+      nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      nir_deref_instr *ptr_s = nir_build_deref_cast(
+         &b, addr, nir_var_mem_global, glsl_scalar_type(tc.src_base),
+         glsl_base_type_bit_size(tc.src_base) / 8);
+      nir_deref_instr *ptr_d = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 512), nir_var_mem_global,
+         glsl_scalar_type(tc.dst_base),
+         glsl_base_type_bit_size(tc.dst_base) / 8);
+
+      nir_def *stride = nir_imm_int(&b, 8);
+      nir_cmat_load(&b, &ds->def, &ptr_s->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_convert(&b, &dd->def, &ds->def, .saturate = false,
+                       .cmat_signed_mask = tc.signed_mask);
+      nir_cmat_store(&b, &ptr_d->def, &dd->def, stride,
+                     GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+      ASSERT_TRUE(agx_nir_lower_cmat_sw(b.shader, false));
+      nir_validate_shader(b.shader, "cmat_sw_convert_signed");
+
+      EXPECT_EQ(count_alu_op(b.shader, tc.expect_op), 64u);
+      EXPECT_EQ(count_alu_op(b.shader, tc.forbid_op), 0u);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX2Cmat, SoftwareMulAddHonorsSignedMaskAndSaturate)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. Mixed signed A (int8 via signless uint8 + NIR_CMAT_A_SIGNED),
+    * unsigned B (uint8), signed saturating int32 accumulator. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_sw_muladd_mixed_sat");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *va = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_UINT8, GLSL_CMAT_USE_A), "a");
+      nir_variable *vb = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_UINT8, GLSL_CMAT_USE_B), "b");
+      nir_variable *vc = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_UINT, GLSL_CMAT_USE_ACCUMULATOR), "c");
+      nir_variable *vd = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_UINT, GLSL_CMAT_USE_ACCUMULATOR), "d");
+
+      nir_deref_instr *da = nir_build_deref_var(&b, va);
+      nir_deref_instr *db = nir_build_deref_var(&b, vb);
+      nir_deref_instr *dc = nir_build_deref_var(&b, vc);
+      nir_deref_instr *dd = nir_build_deref_var(&b, vd);
+
+      nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      nir_deref_instr *ptr_a = nir_build_deref_cast(
+         &b, addr, nir_var_mem_global, glsl_uint8_t_type(), 1);
+      nir_deref_instr *ptr_b = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 256), nir_var_mem_global,
+         glsl_uint8_t_type(), 1);
+      nir_deref_instr *ptr_c = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 512), nir_var_mem_global,
+         glsl_uint_type(), 4);
+      nir_deref_instr *ptr_d = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 1024), nir_var_mem_global,
+         glsl_uint_type(), 4);
+
+      nir_def *stride = nir_imm_int(&b, 8);
+      nir_cmat_load(&b, &da->def, &ptr_a->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, &db->def, &ptr_b->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, &dc->def, &ptr_c->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_muladd(
+         &b, &dd->def, &da->def, &db->def, &dc->def, .saturate = true,
+         .cmat_signed_mask = (nir_cmat_signed)(NIR_CMAT_A_SIGNED |
+                                               NIR_CMAT_C_SIGNED |
+                                               NIR_CMAT_RESULT_SIGNED));
+      nir_cmat_store(&b, &ptr_d->def, &dd->def, stride,
+                     GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+      ASSERT_TRUE(agx_nir_lower_cmat_sw(b.shader, false));
+      nir_validate_shader(b.shader, "cmat_sw_muladd_mixed_sat");
+
+      /* 64 elements of A sign-extended (i2i32), 64 elements of B zero-extended
+       * (u2u32), and 8*8*8 = 512 signed saturating accumulations (iadd_sat). */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_i2i32), 64u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_u2u32), 64u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_iadd_sat), 512u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_uadd_sat), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Unsigned saturating uint8 * uint8 + uint32 -> uint32 (using signless
+    * int8/int32 matrices with (nir_cmat_signed)0) must zero-extend both
+    * inputs and emit uadd_sat. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_sw_muladd_unsig_sat");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *va = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_INT8, GLSL_CMAT_USE_A), "a");
+      nir_variable *vb = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_INT8, GLSL_CMAT_USE_B), "b");
+      nir_variable *vc = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_INT, GLSL_CMAT_USE_ACCUMULATOR), "c");
+      nir_variable *vd = nir_local_variable_create(
+         b.impl, make_cmat_type(GLSL_TYPE_INT, GLSL_CMAT_USE_ACCUMULATOR), "d");
+
+      nir_deref_instr *da = nir_build_deref_var(&b, va);
+      nir_deref_instr *db = nir_build_deref_var(&b, vb);
+      nir_deref_instr *dc = nir_build_deref_var(&b, vc);
+      nir_deref_instr *dd = nir_build_deref_var(&b, vd);
+
+      nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      nir_deref_instr *ptr_a = nir_build_deref_cast(
+         &b, addr, nir_var_mem_global, glsl_int8_t_type(), 1);
+      nir_deref_instr *ptr_b = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 256), nir_var_mem_global,
+         glsl_int8_t_type(), 1);
+      nir_deref_instr *ptr_c = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 512), nir_var_mem_global,
+         glsl_int_type(), 4);
+      nir_deref_instr *ptr_d = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, addr, 1024), nir_var_mem_global,
+         glsl_int_type(), 4);
+
+      nir_def *stride = nir_imm_int(&b, 8);
+      nir_cmat_load(&b, &da->def, &ptr_a->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, &db->def, &ptr_b->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, &dc->def, &ptr_c->def, stride,
+                    GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def,
+                      .saturate = true,
+                      .cmat_signed_mask = (nir_cmat_signed)0);
+      nir_cmat_store(&b, &ptr_d->def, &dd->def, stride,
+                     GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+      ASSERT_TRUE(agx_nir_lower_cmat_sw(b.shader, false));
+      nir_validate_shader(b.shader, "cmat_sw_muladd_unsig_sat");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_i2i32), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_u2u32), 128u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_uadd_sat), 512u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_iadd_sat), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Non-saturating signed muladd still honors signedness without emitting
+    * saturating adds. */
+   {
+      nir_shader *nir = build_cmat_muladd_shader(GLSL_TYPE_UINT8,
+                                                 GLSL_TYPE_UINT, 16);
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_cmat_muladd) {
+                  nir_intrinsic_set_cmat_signed_mask(
+                     nir_instr_as_intrinsic(instr),
+                     (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED |
+                                       NIR_CMAT_C_SIGNED |
+                                       NIR_CMAT_RESULT_SIGNED));
+               }
+            }
+         }
+      }
+
+      ASSERT_TRUE(agx_nir_lower_cmat_sw(nir, false));
+      nir_validate_shader(nir, "cmat_sw_muladd_signed_wrap");
+
+      EXPECT_EQ(count_alu_op(nir, nir_op_i2i32), 128u);
+      EXPECT_EQ(count_alu_op(nir, nir_op_u2u32), 0u);
+      EXPECT_EQ(count_alu_op(nir, nir_op_iadd_sat), 0u);
+      EXPECT_EQ(count_alu_op(nir, nir_op_uadd_sat), 0u);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+static uint64_t
+eval_cmat_sw_muladd_1x1(enum glsl_base_type a_base,
+                        enum glsl_base_type b_base,
+                        enum glsl_base_type c_base,
+                        enum glsl_base_type d_base,
+                        nir_cmat_signed signed_mask,
+                        bool sat,
+                        unsigned k,
+                        uint64_t a_raw,
+                        uint64_t b_raw,
+                        uint64_t c_raw,
+                        nir_shader **out_shader = nullptr)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_sw_muladd_eval");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   struct glsl_cmat_description da_desc = {};
+   da_desc.rows = 1;
+   da_desc.cols = k;
+   da_desc.element_type = a_base;
+   da_desc.scope = SCOPE_SUBGROUP;
+   da_desc.use = GLSL_CMAT_USE_A;
+
+   struct glsl_cmat_description db_desc = {};
+   db_desc.rows = k;
+   db_desc.cols = 1;
+   db_desc.element_type = b_base;
+   db_desc.scope = SCOPE_SUBGROUP;
+   db_desc.use = GLSL_CMAT_USE_B;
+
+   struct glsl_cmat_description dc_desc = {};
+   dc_desc.rows = 1;
+   dc_desc.cols = 1;
+   dc_desc.element_type = c_base;
+   dc_desc.scope = SCOPE_SUBGROUP;
+   dc_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+
+   struct glsl_cmat_description dd_desc = {};
+   dd_desc.rows = 1;
+   dd_desc.cols = 1;
+   dd_desc.element_type = d_base;
+   dd_desc.scope = SCOPE_SUBGROUP;
+   dd_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+
+   nir_variable *va =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "a");
+   nir_variable *vb =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "b");
+   nir_variable *vc =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&dc_desc), "c");
+   nir_variable *vd =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&dd_desc), "d");
+
+   nir_deref_instr *da = nir_build_deref_var(&b, va);
+   nir_deref_instr *db = nir_build_deref_var(&b, vb);
+   nir_deref_instr *dc = nir_build_deref_var(&b, vc);
+   nir_deref_instr *dd = nir_build_deref_var(&b, vd);
+
+   nir_cmat_construct(
+      &b, &da->def, nir_imm_intN_t(&b, a_raw, glsl_base_type_bit_size(a_base)));
+   nir_cmat_construct(
+      &b, &db->def, nir_imm_intN_t(&b, b_raw, glsl_base_type_bit_size(b_base)));
+   nir_cmat_construct(
+      &b, &dc->def, nir_imm_intN_t(&b, c_raw, glsl_base_type_bit_size(c_base)));
+   nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def, .saturate = sat,
+                   .cmat_signed_mask = signed_mask);
+
+   nir_def *elem = nir_cmat_extract(
+      &b, glsl_base_type_bit_size(d_base), &dd->def, nir_imm_int(&b, 0));
+   nir_store_global(&b, elem, nir_imm_int64(&b, 0x10000),
+                    .align_mul = glsl_base_type_bit_size(d_base) / 8);
+
+   EXPECT_TRUE(agx_nir_lower_cmat_sw(b.shader, false));
+   nir_validate_shader(b.shader, "cmat_sw_muladd_eval");
+
+   if (out_shader) {
+      *out_shader = nir_shader_clone(nullptr, b.shader);
+   }
+
+   /* Replace the dynamic extract index with constant 0 so vars-to-SSA and
+    * constant folding evaluate element 0 directly through the lowered ALU. */
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type == nir_deref_type_array &&
+                !nir_src_is_const(deref->arr.index)) {
+               nir_builder b2 = nir_builder_at(nir_before_instr(instr));
+               nir_src_rewrite(&deref->arr.index, nir_imm_int(&b2, 0));
+            }
+         }
+      }
+   }
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+
+   /* Fold uniform-constant shuffles emitted by gather_elem(). */
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_shuffle &&
+                nir_src_is_const(intr->src[0])) {
+               nir_def_replace(&intr->def, intr->src[0].ssa);
+            }
+         }
+      }
+   }
+
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+   uint64_t result = 0;
+   bool found_const = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_global) {
+               EXPECT_TRUE(nir_src_is_const(intr->src[0]));
+               if (nir_src_is_const(intr->src[0])) {
+                  result = nir_src_as_uint(intr->src[0]);
+                  found_const = true;
+               }
+            }
+         }
+      }
+   }
+   EXPECT_TRUE(found_const);
+   ralloc_free(b.shader);
+   return result;
+}
+
+TEST(AGX2Cmat, SoftwareMulAddSaturateEdgeCases)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. SINT8 * UINT8 + UINT32 -> UINT32 (sat=true): signed negative product
+    * must clamp to 0 (and not wrap via uadd_sat to UINT32_MAX). */
+   {
+      nir_shader *lowered = nullptr;
+      uint64_t res = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT, GLSL_TYPE_UINT,
+         NIR_CMAT_A_SIGNED, true, 1, (uint8_t)-1, 1, 0, &lowered);
+      EXPECT_EQ(res, 0u);
+      ASSERT_NE(lowered, nullptr);
+      EXPECT_EQ(count_alu_op(lowered, nir_op_uadd_sat), 0u);
+      EXPECT_GT(count_alu_op(lowered, nir_op_imax), 0u);
+      ralloc_free(lowered);
+
+      /* Positive accumulator minus small negative product stays exact. */
+      EXPECT_EQ(eval_cmat_sw_muladd_1x1(
+                   GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT,
+                   GLSL_TYPE_UINT, NIR_CMAT_A_SIGNED, true, 1, (uint8_t)-1, 1,
+                   5),
+                4u);
+      /* Upper saturation still clamps to UINT32_MAX. */
+      EXPECT_EQ(eval_cmat_sw_muladd_1x1(
+                   GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT,
+                   GLSL_TYPE_UINT, NIR_CMAT_A_SIGNED, true, 1, 10, 10,
+                   UINT32_MAX - 5),
+                UINT32_MAX);
+   }
+
+   /* 2. SINT16 * SINT16 + UINT16 -> UINT16 (sat=true): negative product clamps
+    * to 0; large positive (-1000)*(-1000) clamps to UINT16_MAX. */
+   {
+      nir_shader *lowered = nullptr;
+      uint64_t res_neg = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT16, GLSL_TYPE_UINT16, GLSL_TYPE_UINT16, GLSL_TYPE_UINT16,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED), true, 1,
+         (uint16_t)-1000, 1000, 5, &lowered);
+      EXPECT_EQ(res_neg, 0u);
+      ASSERT_NE(lowered, nullptr);
+      EXPECT_EQ(count_alu_op(lowered, nir_op_uadd_sat), 0u);
+      EXPECT_GT(count_alu_op(lowered, nir_op_imax), 0u);
+      ralloc_free(lowered);
+
+      uint64_t res_pos = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT16, GLSL_TYPE_UINT16, GLSL_TYPE_UINT16, GLSL_TYPE_UINT16,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED), true, 1,
+         (uint16_t)-1000, (uint16_t)-1000, 0);
+      EXPECT_EQ(res_pos, UINT16_MAX);
+   }
+
+   /* 3. UINT32 * UINT32 + SINT32 -> SINT32 (sat=true): unsigned 64-bit product
+    * >= 2^63 must clamp unsigned before signed add and saturate to INT32_MAX,
+    * NOT wrap negative to INT32_MIN. */
+   {
+      nir_shader *lowered = nullptr;
+      uint64_t res = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT, GLSL_TYPE_UINT, GLSL_TYPE_UINT, GLSL_TYPE_UINT,
+         (nir_cmat_signed)(NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED), true, 1,
+         UINT32_MAX, UINT32_MAX, (uint32_t)INT32_MIN, &lowered);
+      EXPECT_EQ((int32_t)res, INT32_MAX);
+      ASSERT_NE(lowered, nullptr);
+      EXPECT_GT(count_alu_op(lowered, nir_op_umin), 0u);
+      ralloc_free(lowered);
+
+      /* Smaller product that does not overflow INT32 stays exact. */
+      uint64_t res_exact = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT, GLSL_TYPE_UINT, GLSL_TYPE_UINT, GLSL_TYPE_UINT,
+         (nir_cmat_signed)(NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED), true, 1,
+         100, 200, (uint32_t)-500);
+      EXPECT_EQ((int32_t)res_exact, 19500);
+   }
+
+   /* 4. Mismatched c_type vs d_type (UINT32 C -> SINT32 D, and SINT32 C ->
+    * UINT32 D, sat=true): initial accumulator must saturate to d_type range
+    * rather than wrapping via cmat_convert_elem(..., false). */
+   {
+      /* UINT32(0xffffffff) C + 0*0 -> SINT32 must clamp to INT32_MAX. */
+      uint64_t u_to_s = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT, GLSL_TYPE_UINT,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED |
+                           NIR_CMAT_RESULT_SIGNED),
+         true, 1, 0, 0, UINT32_MAX);
+      EXPECT_EQ((int32_t)u_to_s, INT32_MAX);
+
+      /* SINT32(-5) C + 0*0 -> UINT32 must clamp to 0. */
+      uint64_t s_to_u = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT, GLSL_TYPE_UINT,
+         NIR_CMAT_C_SIGNED, true, 1, 0, 0, (uint32_t)-5);
+      EXPECT_EQ(s_to_u, 0u);
+
+      /* Mismatched bit size + signedness: UINT32(0xffffffff) C -> SINT16 D
+       * must clamp to INT16_MAX, and SINT8(-1) * UINT8(1) + UINT16(0) ->
+       * UINT16 must clamp to 0. */
+      uint64_t u32_to_s16 = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT, GLSL_TYPE_UINT16,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED |
+                           NIR_CMAT_RESULT_SIGNED),
+         true, 1, 0, 0, UINT32_MAX);
+      EXPECT_EQ((int16_t)u32_to_s16, INT16_MAX);
+
+      uint64_t s8_u8_u16 = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT8, GLSL_TYPE_UINT8, GLSL_TYPE_UINT16, GLSL_TYPE_UINT16,
+         NIR_CMAT_A_SIGNED, true, 1, (uint8_t)-1, 1, 0);
+      EXPECT_EQ(s8_u8_u16, 0u);
+
+      /* 64-bit saturating SINT64 * SINT64 + SINT64 -> SINT64: no shift UB and
+       * overflows clamp to INT64_MAX / INT64_MIN. */
+      uint64_t s64_pos = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT64, GLSL_TYPE_UINT64, GLSL_TYPE_UINT64, GLSL_TYPE_UINT64,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED |
+                           NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED),
+         true, 1, (uint64_t)INT64_MIN, (uint64_t)INT64_MIN,
+         (uint64_t)INT64_MIN);
+      EXPECT_EQ((int64_t)s64_pos, INT64_MAX);
+
+      uint64_t s64_neg = eval_cmat_sw_muladd_1x1(
+         GLSL_TYPE_UINT64, GLSL_TYPE_UINT64, GLSL_TYPE_UINT64, GLSL_TYPE_UINT64,
+         (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED |
+                           NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED),
+         true, 1, (uint64_t)INT64_MIN, 2, 100);
+      EXPECT_EQ((int64_t)s64_neg, INT64_MIN);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+namespace {
+
+static nir_def *
+cmat16_var(nir_builder *b, enum glsl_base_type type, enum glsl_cmat_use use)
+{
+   struct glsl_cmat_description desc = {};
+   desc.rows = 16;
+   desc.cols = 16;
+   desc.element_type = type;
+   desc.scope = SCOPE_SUBGROUP;
+   desc.use = use;
+   return &nir_build_deref_var(
+              b, nir_local_variable_create(b->impl, glsl_cmat_type(&desc), "m"))
+              ->def;
+}
+
+/* Loads A (row-major) and B, and stores their product. Returns A. */
+static nir_def *
+build_cmat16_product(nir_builder *b, enum glsl_base_type ab,
+                     enum glsl_base_type c, enum glsl_matrix_layout b_layout,
+                     bool saturate, unsigned offset)
+{
+   nir_def *addr = nir_iadd_imm(
+      b, nir_pack_64_2x32(b, nir_load_preamble(b, 2, 32)), offset);
+   auto pointer = [&](enum glsl_base_type type, unsigned offs) {
+      return &nir_build_deref_cast(b, nir_iadd_imm(b, addr, offs),
+                                   nir_var_mem_global, glsl_scalar_type(type),
+                                   glsl_base_type_bit_size(type) / 8)
+                 ->def;
+   };
+   nir_def *ma = cmat16_var(b, ab, GLSL_CMAT_USE_A);
+   nir_def *mb = cmat16_var(b, ab, GLSL_CMAT_USE_B);
+   nir_def *mc = cmat16_var(b, c, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_def *stride = nir_imm_int(b, 16);
+
+   nir_cmat_load(b, ma, pointer(ab, 0), stride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(b, mb, pointer(ab, 1024), stride, b_layout);
+   nir_cmat_construct(b, mc, nir_imm_int(b, 0));
+   nir_cmat_muladd(b, mc, ma, mb, mc, .saturate = saturate,
+                   .cmat_signed_mask = (nir_cmat_signed)(
+                      ab == GLSL_TYPE_INT8 ? 0xf : 0));
+   nir_cmat_store(b, pointer(c, 2048), mc, stride,
+                  GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   return ma;
+}
+
+static nir_builder
+cmat16_builder()
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_cmat16_test");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   return b;
+}
+
+} /* namespace */
+
+/* The INT8 operands of a 16x16 GEMM are loaded as the 32-bit words the
+ * instruction takes, with no byte moved, in both layouts of B. */
+TEST(AGX3Cmat, Int8Gemm16OperandsAreLoadedWords)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool col = i & 1, saturate = i & 2;
+      nir_builder b = cmat16_builder();
+      build_cmat16_product(&b, GLSL_TYPE_INT8, GLSL_TYPE_INT,
+                           col ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                               : GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                           saturate, 0);
+      nir_shader *nir = b.shader;
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, false, true, false));
+      nir_validate_shader(nir, "after agx_nir_lower_cmat int8");
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+
+      unsigned muladds = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+               continue;
+            ++muladds;
+            EXPECT_EQ(nir_intrinsic_saturate(intr),
+                      (saturate ? 1u : 0u) |
+                      (col ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0u));
+            for (unsigned s = 0; s < 2; ++s) {
+               for (unsigned c = 0; c < 2; ++c) {
+                  nir_scalar word = nir_scalar_chase_movs(
+                     nir_get_scalar(intr->src[s].ssa, c));
+                  ASSERT_TRUE(nir_scalar_is_intrinsic(word));
+                  EXPECT_EQ(nir_scalar_intrinsic_op(word),
+                            nir_intrinsic_load_deref);
+                  EXPECT_EQ(word.def->bit_size, 32u);
+               }
+            }
+         }
+      }
+      EXPECT_EQ(muladds, 1u);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* An INT8 matrix that needs the usual layout does not take the relabelled one
+ * from the 16-bit matrices of the shader. */
+TEST(AGX3Cmat, Int8ElementAccessKeepsF16Relabelled)
+{
+   glsl_type_singleton_init_or_ref();
+
+   nir_builder b = cmat16_builder();
+   build_cmat16_product(&b, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT,
+                        GLSL_MATRIX_LAYOUT_COLUMN_MAJOR, false, 0);
+   nir_def *a = build_cmat16_product(&b, GLSL_TYPE_INT8, GLSL_TYPE_INT,
+                                     GLSL_MATRIX_LAYOUT_COLUMN_MAJOR, false,
+                                     8192);
+   nir_cmat_insert(&b, a, nir_imm_intN_t(&b, 1, 8), a, nir_imm_int(&b, 0));
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
+   nir_validate_shader(b.shader, "after agx_nir_lower_cmat mixed sizes");
+
+   unsigned muladds = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+            continue;
+         ++muladds;
+         const bool f16 = nir_intrinsic_src_type(intr) == nir_type_float16;
+         EXPECT_EQ(nir_intrinsic_saturate(intr),
+                   f16 ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0u);
+      }
+   }
+   EXPECT_EQ(muladds, 2u);
+   ralloc_free(b.shader);
+
+   glsl_type_singleton_decref();
+}
+
+namespace {
+
+/* Lowers a 16x16 row-major load of an A operand from shared memory, through
+ * the pointer `point` builds from a variable of the type, and expects two
+ * loads of `bits` with exactly the alignment `align`. */
+template <typename F>
+static void
+expect_shared_loads(const char *name, const struct glsl_type *type,
+                    enum glsl_base_type element, unsigned stride,
+                    unsigned bits, unsigned align, F point)
+{
+   SCOPED_TRACE(name);
+   nir_builder b = cmat16_builder();
+   nir_variable *var =
+      nir_variable_create(b.shader, nir_var_mem_shared, type, "shared");
+   nir_deref_instr *ptr = point(&b, nir_build_deref_var(&b, var));
+   nir_cmat_load(&b, cmat16_var(&b, element, GLSL_CMAT_USE_A), &ptr->def,
+                 nir_imm_int(&b, stride), GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
+   nir_validate_shader(b.shader, "after agx_nir_lower_cmat shared");
+
+   unsigned loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!nir_deref_mode_is(deref, nir_var_mem_shared))
+            continue;
+         ++loads;
+         EXPECT_EQ(intr->def.bit_size, bits);
+         ASSERT_EQ(deref->deref_type, nir_deref_type_cast);
+         EXPECT_EQ(deref->cast.align_mul, align);
+         EXPECT_EQ(deref->cast.align_offset, 0u);
+      }
+   }
+   EXPECT_EQ(loads, 2u);
+   /* The variable is aligned to what the loads take, and only then. */
+   const unsigned element_bytes = glsl_base_type_bit_size(element) / 8;
+   EXPECT_EQ(var->data.alignment, align > element_bytes ? align : 0u);
+   ralloc_free(b.shader);
+}
+
+} /* namespace */
+
+/* Where a shared array starts is up to the driver, so one that matrices are
+ * loaded from in words is aligned to them. That needs every step from the
+ * variable to the matrix to be a multiple of a word; else the loads are of
+ * elements and claim no more than their alignment. */
+TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const struct glsl_type *i8 = glsl_int8_t_type(), *u8 = glsl_uint8_t_type();
+   auto at = [](nir_builder *b, nir_deref_instr *d, unsigned i) {
+      return nir_build_deref_array_imm(b, d, i);
+   };
+   auto tile = [&](unsigned i, unsigned j) {
+      return [=](nir_builder *b, nir_deref_instr *d) {
+         return at(b, at(b, d, i), j);
+      };
+   };
+   /* An index no pass knows, times a factor. */
+   auto dynamic = [](nir_builder *b, unsigned factor) {
+      return nir_imul_imm(b, nir_load_local_invocation_index(b), factor);
+   };
+
+   expect_shared_loads("array", glsl_array_type(i8, 256, 0), GLSL_TYPE_INT8,
+                       16, 32, 4, [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 0);
+                       });
+   expect_shared_loads("array, offset 1", glsl_array_type(i8, 257, 0),
+                       GLSL_TYPE_INT8, 16, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 1);
+                       });
+   expect_shared_loads("array, stride 17", glsl_array_type(i8, 272, 0),
+                       GLSL_TYPE_INT8, 17, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 0);
+                       });
+   for (unsigned factor = 1; factor <= 16; factor *= 16) {
+      const bool known = factor == 16;
+      expect_shared_loads(known ? "array[16 * x]" : "array[x]",
+                          glsl_array_type(i8, 1024, 0), GLSL_TYPE_INT8, 16,
+                          known ? 32 : 8, known ? 4 : 1,
+                          [&](nir_builder *b, nir_deref_instr *d) {
+                             return nir_build_deref_array(
+                                b, d, dynamic(b, factor));
+                          });
+   }
+
+   /* uint8_t tiles[2][257]: tiles[1] starts at byte 257. */
+   const struct glsl_type *odd =
+      glsl_array_type(glsl_array_type(u8, 257, 0), 2, 0);
+   expect_shared_loads("tiles[1][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
+                       1, tile(1, 0));
+   expect_shared_loads("tiles[0][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 32,
+                       4, tile(0, 0));
+   expect_shared_loads("tiles[x][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
+                       1, [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
+                                    0);
+                       });
+   expect_shared_loads("tiles[x][0] of [2][260]",
+                       glsl_array_type(glsl_array_type(u8, 260, 0), 2, 0),
+                       GLSL_TYPE_UINT8, 16, 32, 4,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
+                                    0);
+                       });
+
+   /* A member of a structure, behind a byte. */
+   struct glsl_struct_field fields[2] = {
+      glsl_struct_field(i8, "pad"),
+      glsl_struct_field(glsl_array_type(i8, 256, 0), "data"),
+   };
+   expect_shared_loads("struct member", glsl_struct_type(fields, 2, "s", false),
+                       GLSL_TYPE_INT8, 16, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_struct(b, d, 1), 0);
+                       });
+
+   /* The other element types do not claim more than is known either. */
+   const struct glsl_type *f16_tiles =
+      glsl_array_type(glsl_array_type(glsl_float16_t_type(), 257, 0), 2, 0);
+   expect_shared_loads("float16_t tiles[1][0]", f16_tiles, GLSL_TYPE_FLOAT16,
+                       16, 16, 2, tile(1, 0));
+   expect_shared_loads("float16_t tiles[0][0]", f16_tiles, GLSL_TYPE_FLOAT16,
+                       16, 16, 4, tile(0, 0));
+
    glsl_type_singleton_decref();
 }

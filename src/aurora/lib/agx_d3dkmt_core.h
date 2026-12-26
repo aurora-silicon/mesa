@@ -55,8 +55,20 @@ extern "C" {
 /* Fallback definition when built against a Glass contract header predating
  * Glass#195 (bit 58 of agxw_adapter_identity.features advertises EL1 DC CVAC
  * cleaning of direct-mapped MmCached pages listed in v6 submit read_ranges). */
+#ifndef AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC
+#define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
+#endif
 #ifndef AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
+#endif
+#ifndef AGXW_SUBMIT_SYNC_WC_SHADOWS
+#define AGXW_SUBMIT_SYNC_WC_SHADOWS    0x00000040u
+#endif
+#ifndef AGXW_SUBMIT_SYNC_WB_SHADOWS
+#define AGXW_SUBMIT_SYNC_WB_SHADOWS    0x00000080u
+#endif
+#ifndef AGXW_SUBMIT_SYNC_EXPLICIT_ONLY
+#define AGXW_SUBMIT_SYNC_EXPLICIT_ONLY 0x00000100u
 #endif
 
 /* sizeof(struct drm_asahi_params_global) in the Mesa UAPI this winsys is
@@ -76,7 +88,19 @@ extern "C" {
  * dropped from the params the driver sees. VM_STATUS alone is carried on G17
  * when the KMD advertises it (agx_d3dkmt_published_features, "VM status"
  * below). */
-#define AGX_D3DKMT_SUPPORTED_FEATURES UINT64_C(0x1) /* SOFT_FAULTS */
+#define AGX_D3DKMT_SUPPORTED_FEATURES                                          \
+   (UINT64_C(0x1) /* SOFT_FAULTS */ |                                          \
+    AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
+    AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES |                                    \
+    AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS |                                 \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS |                         \
+    AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS |                           \
+    AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
+    AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH |                          \
+    AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \
+    AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 
 /* D3DDDI_RESERVEGPUVIRTUALADDRESS is a Windows UMD ABI rather than an AGX
  * page-table ABI: BaseAddress, MinimumAddress, MaximumAddress and Size are
@@ -209,6 +233,11 @@ struct agx_d3dkmt_allocation_record {
    /* Validated KMD metadata, never an importer-provided mapping hint. */
    bool cpu_mapping_forbidden;
    bool is_primary;
+   /* Created with D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch. */
+   bool write_watch;
+   /* True once freshly allocated OS-zeroed MmCached pages were cleaned+invalidated
+    * to PoC in d3dkmt_create_allocation() prior to GPU VA bind / publication. */
+   bool wb_initial_cleaned;
 };
 
 struct agx_d3dkmt_handle_pool {
@@ -276,8 +305,10 @@ bool agx_d3dkmt_pool_release_record(
 #define AGX_D3DKMT_BO_PRIMARY               (1u << 10)
 #define AGX_D3DKMT_BO_NO_CPU_MAP            (1u << 11)
 #define AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC     (1u << 12)
+#define AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ   (1u << 13)
 #define AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE (1u << 14)
 #define AGX_D3DKMT_BO_EXTERNAL_CPU_MAP      (1u << 15)
+#define AGX_D3DKMT_BO_GPU_CACHED            (1u << 18)
 
 /* A drm_asahi_gem_bind_op with the GEM handle already resolved to D3DKMT. */
 struct agx_d3dkmt_bind {
@@ -425,6 +456,7 @@ struct agx_d3dkmt_sync {
    uint64_t last_signal_val;       /* raw value queued by last_signal_ctx */
    uint64_t foreign_signal_val;    /* highest raw value queued by a different ctx */
    uint32_t waiter_count;          /* active CPU waiters (under ws->lock) */
+   bool shared;                    /* true if shared/imported or aliased to a shared fence */
    /* CONTRACT.md SS6.3: guaranteed non-NULL by the miniport. Kept optional
     * here so the degradation is explicit rather than a crash if it ever
     * isn't. */
@@ -452,6 +484,39 @@ agx_d3dkmt_sync_table_get(struct agx_d3dkmt_sync_table *t, uint32_t handle);
 /* Removes `handle`, returning the D3DKMT fence handle (0 if not live). */
 agx_kmt_handle agx_d3dkmt_sync_table_remove(struct agx_d3dkmt_sync_table *t,
                                             uint32_t handle);
+
+/* Returns true if any live slot in `t` still references `kmt`. Used when
+ * removing or replacing a shared/aliased syncobj so the underlying monitored
+ * fence is only destroyed once the last alias is gone. */
+bool agx_d3dkmt_sync_table_kmt_in_use(const struct agx_d3dkmt_sync_table *t,
+                                      agx_kmt_handle kmt);
+
+struct agx_d3dkmt_sync_move_result {
+   /* Displaced kernel fence handle with no remaining live aliases in the sync
+    * table; caller must recycle (when !retired_shared && retired_cpu_va) or
+    * destroy it. Zero when nothing was displaced or the old kmt is still
+    * referenced by another live slot. */
+   agx_kmt_handle retired_kmt;
+   const volatile uint64_t *retired_cpu_va;
+   uint64_t retired_min_ready;
+   bool retired_shared;
+   /* True when dst is a distinct shared syncobj (dst_is_shared &&
+    * dst->kmt != src->kmt) whose kernel fence cannot be replaced; caller must
+    * transfer src's binary payload into dst and reset src instead. */
+   bool need_transfer;
+};
+
+/* Move the current binary payload from `src_handle` into `dst_handle` and
+ * reset `src_handle` without sync_file export/import. When moving from a
+ * shared binary semaphore into a temporary (`!dst_is_shared`), aliases `dst`
+ * onto `src`'s monitored fence at `src`'s current binary epoch; when restoring
+ * back to the same shared semaphore (`dst->kmt == src->kmt`), restores `dst`'s
+ * epoch cleanly with zero kernel calls. */
+int agx_d3dkmt_sync_table_move_binary(struct agx_d3dkmt_sync_table *t,
+                                      uint32_t dst_handle,
+                                      uint32_t src_handle,
+                                      bool dst_is_shared,
+                                      struct agx_d3dkmt_sync_move_result *res);
 
 /* Current fence watermark for signalling/reset decisions: max of the kernel's
  * CPU-visible fence and the last value we requested. */
@@ -633,6 +698,15 @@ int agx_d3dkmt_plan_m5_vm(const struct agxw_va_layout *layout,
                           uint64_t vm_kernel_min_size, uint64_t shader_base,
                           uint64_t kernel_start, uint64_t kernel_end,
                           struct agx_d3dkmt_vm_plan *plan);
+int agx_d3dkmt_plan_native_agx3_vm_ex(const struct agxw_va_layout *layout,
+                                      uint64_t vm_start, uint64_t vm_end,
+                                      uint64_t shader_base,
+                                      uint64_t shader_size,
+                                      bool reserve_t8122_holes,
+                                      uint64_t kernel_start,
+                                      uint64_t kernel_end,
+                                      struct agx_d3dkmt_vm_plan *plan);
+
 int agx_d3dkmt_plan_native_agx3_vm(const struct agxw_va_layout *layout,
                                    uint64_t vm_start, uint64_t vm_end,
                                    uint64_t shader_base, uint64_t kernel_start,
@@ -729,13 +803,22 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
  * ------------------------------------------------------------------------- */
 #define AGX_D3DKMT_ESC_VM_STATUS            3u
 #define AGX_D3DKMT_G17_FEATURE_VM_STATUS    (UINT64_C(1) << 1)
+#define AGX_D3DKMT_G17_FEATURE_PER_COMMAND_INPUT_SYNCS (UINT64_C(1) << 10)
 #define AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS (UINT64_C(1) << 12)
 #define AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES (UINT64_C(1) << 13)
 #define AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS (UINT64_C(1) << 14)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY (UINT64_C(1) << 15)
 #define AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD (UINT64_C(1) << 16)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES (UINT64_C(1) << 17)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 (UINT64_C(1) << 18)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
+#define AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE (UINT64_C(1) << 21)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_SHADER_WRITES (UINT64_C(1) << 22)
+#define AGX_D3DKMT_G17_FEATURE_M5_DEPTH_MSAA_COMPRESSION (UINT64_C(1) << 23)
+#define AGX_D3DKMT_G17_FEATURE_COMPUTE_STAGE_BARRIERS (UINT64_C(1) << 24)
+#define AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES (UINT64_C(1) << 25)
+#define AGX_D3DKMT_G17_FEATURE_M5_STENCIL_MSAA_COMPRESSION (UINT64_C(1) << 26)
+#define AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS (UINT64_C(1) << 27)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS (UINT64_C(1) << 30)
 #define AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH (UINT64_C(1) << 31)
@@ -749,18 +832,35 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
 #define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
 #define AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED (UINT64_C(1) << 48)
+#define AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH (UINT64_C(1) << 51)
 #define AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES (UINT64_C(1) << 52)
 #define AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS (UINT64_C(1) << 53)
+#define AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS (UINT64_C(1) << 54)
+#define AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B (UINT64_C(1) << 55)
+#define AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE (UINT64_C(1) << 56)
+#define AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES (UINT64_C(1) << 57)
+#define AGX_D3DKMT_G17_FEATURE_ZLS_DEPTH_ONLY (UINT64_C(1) << 58)
+#define AGX_D3DKMT_G17_FEATURE_SPLIT_EMPTY_TILES (UINT64_C(1) << 59)
+#define AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE (UINT64_C(1) << 60)
 #define AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+    AGX_D3DKMT_G17_FEATURE_PER_COMMAND_INPUT_SYNCS |                           \
     AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
     AGX_D3DKMT_G17_FEATURE_FEW_PRIMITIVES |                                    \
     AGX_D3DKMT_G17_FEATURE_FRAGMENT_BARRIERS |                                 \
     AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY |                                  \
     AGX_D3DKMT_G17_FEATURE_BOUNDED_AS_BUILD |                                  \
     AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
+    AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 |                               \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
+    AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE |                                 \
+    AGX_D3DKMT_G17_FEATURE_RENDER_SHADER_WRITES |                              \
+    AGX_D3DKMT_G17_FEATURE_M5_DEPTH_MSAA_COMPRESSION |                         \
+    AGX_D3DKMT_G17_FEATURE_COMPUTE_STAGE_BARRIERS |                            \
+    AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES |                             \
+    AGX_D3DKMT_G17_FEATURE_M5_STENCIL_MSAA_COMPRESSION |                       \
+    AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS |                          \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |                           \
     AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH |                              \
@@ -774,8 +874,16 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
     AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |                           \
     AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH |                          \
     AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |                             \
     AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \
+    AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS |                              \
+    AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B |                              \
+    AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE |                           \
+    AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES |                               \
+    AGX_D3DKMT_G17_FEATURE_ZLS_DEPTH_ONLY |                                    \
+    AGX_D3DKMT_G17_FEATURE_SPLIT_EMPTY_TILES |                                 \
+    AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE |                         \
     AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 /* DRM_ASAHI_PARAM_GROUP_VM_STATUS (agx_device_d3dkmt.c static_asserts it). */
 #define AGX_D3DKMT_PARAM_GROUP_VM_STATUS    1u
@@ -950,6 +1058,88 @@ _Static_assert(sizeof(struct agxw_video_complete) == 16,
 _Static_assert(sizeof(struct agx_d3dkmt_video_complete_escape) == 40,
                "video complete escape total width");
 #endif
+
+/* -------------------------------------------------------------------------
+ * Multi-adapter identity matching & D3D11/D3D12 pre-device capability gating.
+ * ------------------------------------------------------------------------- */
+struct agx_d3dkmt_pdev_candidate {
+   bool is_d3dkmt;
+   uint32_t chip_id;
+   uint32_t gpu_generation;
+   uint32_t gpu_variant;
+   uint32_t gpu_revision;
+};
+
+bool agx_d3dkmt_adapter_identity_matches(
+   const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+
+/* Select matching physical device index in [0, count), or -1 if none matches.
+ * When has_identity is true, requires full (chip_id, gpu_generation,
+ * gpu_variant, gpu_revision) match, preferring is_d3dkmt candidates, and fails
+ * closed (-1) if none matches. When has_identity is false, prefers the first
+ * is_d3dkmt candidate and falls back to index 0. */
+int agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
+                           uint32_t count, bool has_identity,
+                           uint32_t chip_id, uint32_t gpu_generation,
+                           uint32_t gpu_variant, uint32_t gpu_revision);
+
+/* Per-generation D3D11 MaxGPUVirtualAddressBitsPerResource: 39 on 42-bit
+ * AGX3+ (G15..G18), 36 on 39-bit AGX2 (G13/G14) or unknown identity. */
+uint32_t agx_d3dkmt_d3d11_gpuva_bits(bool has_identity,
+                                     uint32_t gpu_generation);
+
+/* Honest pre-device D3D12 MeshShaderTier / RaytracingTier gating from adapter
+ * UMDRIVERPRIVATE identity and KMD feature bits (never defaults unknown
+ * identity to G15). */
+bool agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
+                                                uint32_t gpu_generation,
+                                                uint32_t gpu_variant,
+                                                uint64_t kmd_features);
+
+bool agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity,
+                                               bool env_enabled,
+                                               uint32_t gpu_generation,
+                                               uint32_t gpu_variant);
+
+/* Honest D3D12 ProgrammableSamplePositionsTier gating matching Honeykrisp's
+ * hk_dev_has_sample_locations(): pre-G18 adapters (G13..G17) unconditionally
+ * support Tier 1; G18+ requires AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS. */
+bool agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
+                                                 uint32_t gpu_generation,
+                                                 uint64_t kmd_features);
+
+/* Minimum sizes for opting private CPU-mappable WDDM allocations into native
+ * D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch dirty-page tracking. Smaller BOs fit
+ * trivially in v6 read_ranges without a GetWriteWatch syscall. */
+#define AGX_D3DKMT_WW_MIN_WB_BYTES (UINT64_C(256) * 1024u)
+#define AGX_D3DKMT_WW_MIN_WC_BYTES (UINT64_C(1024) * 1024u)
+
+bool agx_d3dkmt_bo_wants_write_watch(
+   uint64_t size, uint32_t agx_bo_flags,
+   enum agx_d3dkmt_external_memory_type external_type);
+
+/* Compute the v6 submit shadow-sweep flags for the exact overflow classes
+ * observed while building read_ranges. Falls back to legacy all-inclusive
+ * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS when the KMD does not advertise
+ * AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC. */
+uint32_t agx_d3dkmt_submit_sync_flags(bool granular_supported,
+                                      bool overflow_explicit,
+                                      bool overflow_wb, bool overflow_wc);
+
+struct agx_d3dkmt_ww_span {
+   uint64_t offset;
+   uint64_t length;
+};
+
+/* Sort (when needed) and coalesce Win32 GetWriteWatch() page addresses into
+ * sorted, disjoint, 16 KiB UAT-aligned spans clamped to [0, bo_size). Returns
+ * the number of spans written (at most out_cap; if more spans exist, the tail
+ * span is extended to cover remaining pages so no dirty page is ever lost). */
+size_t agx_d3dkmt_coalesce_write_watch_pages(
+   uintptr_t base, uint64_t bo_size, uint32_t granularity,
+   void **addrs, size_t addr_count,
+   struct agx_d3dkmt_ww_span *out_spans, size_t out_cap);
 
 #ifdef __cplusplus
 }

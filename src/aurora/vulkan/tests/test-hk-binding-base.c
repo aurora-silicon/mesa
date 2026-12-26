@@ -953,12 +953,12 @@ check_valid_layouts_accepted(void)
 static void
 check_descriptor_buffer_soft_fault_preamble_hoist(void)
 {
-   /* Verify soft-fault-safe ACCESS_BUFFER_DESCRIPTOR_AGX on EXT_descriptor_buffer:
-    * - G17P (Gen9/Gen10 + soft_fault=true) preserves ACCESS_BUFFER_DESCRIPTOR_AGX
-    *   on uniform (const or push-constant-indexed) non-UPDATE_UNUSED_WHILE_PENDING
-    *   EXT_descriptor_buffer UBO/SSBO/MUTABLE descriptors, enabling speculative
-    *   preamble hoisting across a divergent branch guarded onto
-    *   AGX_ZERO_PAGE_ADDRESS.
+   /* Verify soft-fault-safe ACCESS_BUFFER_DESCRIPTOR_AGX across standard,
+    * dynamic, mutable, and EXT_descriptor_buffer sets:
+    * - Gen9/Gen10 + soft_fault=true preserves ACCESS_BUFFER_DESCRIPTOR_AGX on
+    *   uniform (const or push-constant-indexed) non-UPDATE_UNUSED_WHILE_PENDING
+    *   UBO/SSBO/MUTABLE/DYNAMIC descriptors, enabling speculative preamble
+    *   hoisting across a divergent branch guarded onto AGX_ZERO_PAGE_ADDRESS.
     * - Non-soft-fault (soft_fault=false, e.g. G13/G14/G15/AGX2), Gen8,
     *   UPDATE_UNUSED_WHILE_PENDING bindings, and divergent descriptor indices
     *   all stay strictly conservative (no ACCESS_BUFFER_DESCRIPTOR_AGX, load
@@ -966,39 +966,72 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
    enum idx_kind {
       IDX_CONST,
       IDX_PUSH_CONST_ADD,
+      IDX_PUSH_CONST_IMAD,
       IDX_DIVERGENT,
    };
+   const VkDescriptorSetLayoutCreateFlags db_flag =
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
    const struct {
       const char *name;
       unsigned gen;
       bool soft_fault;
       VkDescriptorType type;
+      VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
       enum idx_kind idx;
       bool expect_hoist;
    } cases[] = {
       {"g17p_db_ubo_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_CONST, true},
       {"g17p_db_ubo_push_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
        IDX_PUSH_CONST_ADD, true},
       {"g17p_db_mutable_push_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+       VK_DESCRIPTOR_TYPE_MUTABLE_EXT, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
       {"g17_m5_db_ubo_const", AGX_DESCRIPTOR_GENERATION_10, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, true},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, true},
+      {"g17p_std_ubo_partially_bound_push_const", AGX_DESCRIPTOR_GENERATION_9,
+       true, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
+      {"g17_m5_std_mutable_var_count_imad", AGX_DESCRIPTOR_GENERATION_10, true,
+       VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+       IDX_PUSH_CONST_IMAD, true},
+      {"g17_m5_dyn_ubo_partially_bound_push_const",
+       AGX_DESCRIPTOR_GENERATION_10, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
       {"non_soft_fault_g13_gen8_db_ubo", AGX_DESCRIPTOR_GENERATION_8, false,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, false},
+      {"soft_fault_gen8_std_ubo_pb", AGX_DESCRIPTOR_GENERATION_8, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_CONST, false},
       {"non_soft_fault_gen9_db_ubo", AGX_DESCRIPTOR_GENERATION_9, false,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, false},
+      {"non_soft_fault_gen9_std_ubo_pb", AGX_DESCRIPTOR_GENERATION_9, false,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, false},
+      {"non_soft_fault_gen10_dyn_ubo_pb", AGX_DESCRIPTOR_GENERATION_10, false,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, false},
       {"g17p_db_update_unused_while_pending", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
+       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, IDX_CONST, false},
+      {"g17p_std_update_unused_while_pending", AGX_DESCRIPTOR_GENERATION_9,
+       true, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, IDX_CONST, false},
       {"g17p_db_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_DIVERGENT, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_DIVERGENT, false},
+      {"g17p_std_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_DIVERGENT, false},
+      {"g17p_dyn_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, 0, IDX_DIVERGENT, false},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -1006,7 +1039,7 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
       layout->descriptor_generation = cases[i].gen;
       layout->binding[0].flags = cases[i].binding_flags;
       layout->binding[0].array_size = 16;
-      layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+      layout->vk.flags = cases[i].set_flags;
 
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
@@ -1021,6 +1054,12 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
          nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
                                               .base = 0, .range = 16);
          desc_idx = nir_iadd_imm(&b, pc, 2);
+         break;
+      }
+      case IDX_PUSH_CONST_IMAD: {
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                              .base = 0, .range = 16);
+         desc_idx = nir_imad(&b, pc, nir_imm_int(&b, 2), nir_imm_int(&b, 1));
          break;
       }
       case IDX_DIVERGENT:
@@ -1052,7 +1091,7 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
       CHECK(hk_nir_lower_descriptors_ex(
          b.shader, &vk_robustness_disabled, 1, layouts, false, false, false,
          false, 0, false, false, false, false, false, false, false,
-         cases[i].soft_fault));
+         cases[i].soft_fault, false, false));
 
       unsigned tagged_descs = 0;
       nir_foreach_block(blk, b.impl) {
@@ -1138,6 +1177,425 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
    }
 }
 
+static unsigned
+count_ifs_in_shader(const nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            n++;
+      }
+   }
+   return n;
+}
+
+static void
+check_no_speculate_unbounded_loads(void)
+{
+   const nir_opt_peephole_select_options peephole_opts = {
+      .limit = 16,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = true,
+      .discard_ok = false,
+   };
+
+   for (unsigned sf = 0; sf < 2; ++sf) {
+      const bool soft_fault = sf != 0;
+
+      /* 1. Guarded load_push_constant: on hard-fault devices (soft_fault=false),
+       *    dynamic offset must NOT get ACCESS_CAN_SPECULATE and must NOT be
+       *    hoisted by peephole_select, while constant offset (including
+       *    unfolded iadd(0, imm) emitted by nir_lower_explicit_io for struct
+       *    members before constant folding) and soft-fault devices
+       *    (soft_fault=true) still speculate and hoist cleanly. */
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         const bool dyn = mode == 1;
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options,
+            mode == 0 ? "pc-const-guard"
+                      : (mode == 1 ? "pc-dyn-guard" : "pc-const-expr-guard"));
+         nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+         nir_def *off;
+         if (mode == 0)
+            off = nir_imm_int(&b, 0);
+         else if (mode == 1)
+            off = nir_ishl_imm(&b, lid, 2);
+         else {
+            off = nir_build_alu2(&b, nir_op_iadd, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, 16));
+            CHECK(!nir_def_is_const(off));
+         }
+         nir_def *zero = nir_imm_int(&b, 0);
+
+         nir_push_if(&b, nir_ult_imm(&b, lid, 4));
+         nir_def *v =
+            nir_load_push_constant(&b, 1, 32, off, .base = 0, .range = 16);
+         nir_pop_if(&b, NULL);
+         nir_def *res = nir_if_phi(&b, v, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 4,
+                          .write_mask = 1);
+
+         CHECK(hk_nir_lower_descriptors_ex(
+            b.shader, &vk_robustness_disabled, 0, NULL, false, false, false,
+            false, 0, false, false, false, false, false, false, false,
+            soft_fault, false, false));
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         nir_validate_shader(b.shader, "after lower push constant");
+
+         unsigned loads = 0, spec_loads = 0;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+                  loads++;
+                  if (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)
+                     spec_loads++;
+               }
+            }
+         }
+         const bool expect_spec = soft_fault || !dyn;
+         CHECK(loads == 1);
+         CHECK(spec_loads == (expect_spec ? 1u : 0u));
+
+         NIR_PASS(_, b.shader, nir_opt_peephole_select, &peephole_opts);
+         nir_validate_shader(b.shader, "after peephole push constant");
+         CHECK(count_ifs_in_shader(b.shader) == (expect_spec ? 0u : 1u));
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Guarded load_constant: on hard-fault devices, dynamic offset must
+       *    NOT get ACCESS_CAN_SPECULATE and must NOT be hoisted, while
+       *    constant offset and soft-fault devices still speculate and hoist. */
+      for (unsigned dyn = 0; dyn < 2; ++dyn) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options,
+            dyn ? "const-dyn-guard" : "const-const-guard");
+         b.shader->constant_data_size = 16;
+         b.shader->constant_data = rzalloc_size(b.shader, 16);
+         nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+         nir_def *off = dyn ? nir_ishl_imm(&b, lid, 2) : nir_imm_int(&b, 0);
+         nir_def *zero = nir_imm_int(&b, 0);
+
+         nir_push_if(&b, nir_ult_imm(&b, lid, 4));
+         nir_def *v = nir_load_constant(&b, 1, 32, off, .base = 0, .range = 16,
+                                        .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         nir_def *res = nir_if_phi(&b, v, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 4,
+                          .write_mask = 1);
+
+         CHECK(hk_nir_lower_descriptors_ex(
+            b.shader, &vk_robustness_disabled, 0, NULL, false, false, false,
+            false, 0, false, false, false, false, false, false, false,
+            soft_fault, false, false));
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         nir_validate_shader(b.shader, "after lower load_constant");
+
+         /* Lowering emits two loads: root-table constant_data_addr (64-bit ptr,
+          * always speculatable) and the 32-bit element load (speculatable when
+          * soft_fault or constant offset). */
+         unsigned elem_loads = 0, elem_spec_loads = 0;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                   intr->def.bit_size == 32) {
+                  elem_loads++;
+                  if (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)
+                     elem_spec_loads++;
+               }
+            }
+         }
+         const bool expect_spec = soft_fault || !dyn;
+         CHECK(elem_loads == 1);
+         CHECK(elem_spec_loads == (expect_spec ? 1u : 0u));
+
+         NIR_PASS(_, b.shader, nir_opt_peephole_select, &peephole_opts);
+         nir_validate_shader(b.shader, "after peephole load_constant");
+         CHECK(count_ifs_in_shader(b.shader) == (expect_spec ? 0u : 1u));
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Guarded load_descriptor (standard UBO and dynamic UBO): when
+       *    !soft_fault && !clamp_desc_array_bounds && !nir_def_is_const(index),
+       *    descriptor loads must NOT carry ACCESS_CAN_SPECULATE and must NOT
+       *    hoist out of the if; constant index, clamped dynamic index, and
+       *    soft_fault devices still speculate. */
+      const VkDescriptorType types[] = {
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      };
+      for (unsigned ti = 0; ti < ARRAY_SIZE(types); ++ti) {
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            /* mode 0: dynamic unclamped -> speculates only with soft_fault
+             * mode 1: constant unclamped -> speculates
+             * mode 2: dynamic clamped (robustness) -> speculates */
+            const bool dyn = mode != 1;
+            const bool clamped = mode == 2;
+            struct hk_descriptor_set_layout *layout = make_layout(types[ti]);
+            layout->binding[0].array_size = 4;
+
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "desc-spec-guard");
+            nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            nir_def *idx = dyn ? lid : nir_imm_int(&b, 1);
+            nir_def *zero_vec = nir_imm_vec4(&b, 0, 0, 0, 0);
+
+            nir_push_if(&b, nir_ult_imm(&b, lid, 4));
+            nir_def *res_idx = nir_vulkan_resource_index(
+               &b, 4, 32, idx, .desc_set = 0, .binding = 0,
+               .desc_type = nir_descriptor_type_uniform_buffer,
+               .resource_type = nir_resource_type_uniform_buffer);
+            nir_def *desc = nir_load_vulkan_descriptor(
+               &b, 4, 32, res_idx,
+               .desc_type = nir_descriptor_type_uniform_buffer);
+            nir_pop_if(&b, NULL);
+            nir_def *res = nir_if_phi(&b, desc, zero_vec);
+            nir_store_global(&b, res, nir_imm_int64(&b, 0x300000),
+                             .align_mul = 16, .write_mask = 0xf);
+
+            struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+            if (clamped)
+               rs.uniform_buffers =
+                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+
+            struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+            CHECK(hk_nir_lower_descriptors_ex(
+               b.shader, &rs, 1, layouts, false, false, false, false, 0, false,
+               false, false, false, false, false, false, soft_fault, false, false));
+            NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+                     lower_offset_loads, nir_metadata_control_flow, NULL);
+            NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+                     lower_root_and_sets, nir_metadata_control_flow, NULL);
+            NIR_PASS(_, b.shader, nir_opt_dce);
+            NIR_PASS(_, b.shader, nir_opt_constant_folding);
+            nir_validate_shader(b.shader, "after lower desc");
+
+            unsigned desc_loads = 0, desc_spec = 0;
+            nir_foreach_block(blk, b.impl) {
+               nir_foreach_instr(instr, blk) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if ((intr->intrinsic ==
+                          nir_intrinsic_load_global_constant_offset ||
+                       intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                      (nir_intrinsic_access(intr) & ACCESS_BUFFER_BINDING_AGX)) {
+                     desc_loads++;
+                     if (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)
+                        desc_spec++;
+                  }
+               }
+            }
+            const bool expect_spec = soft_fault || !dyn || clamped;
+            CHECK(desc_loads == 1);
+            CHECK(desc_spec == (expect_spec ? 1u : 0u));
+
+            NIR_PASS(_, b.shader, nir_opt_peephole_select, &peephole_opts);
+            nir_validate_shader(b.shader, "after peephole desc");
+            CHECK(count_ifs_in_shader(b.shader) == (expect_spec ? 0u : 1u));
+
+            ralloc_free(b.shader);
+            free(layout);
+         }
+      }
+
+      /* 4. Guarded lower_load_ssbo_descriptor (complex SSBO resource index
+       *    via bcsel): unbounded dynamic SSBO descriptor loads omit
+       *    ACCESS_CAN_SPECULATE on hard-fault devices and keep it on
+       *    soft-fault devices. */
+      {
+         struct hk_descriptor_set_layout *layout =
+            make_layout(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+         layout->binding[0].array_size = 4;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "ssbo-desc-spec-guard");
+         nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+         nir_def *zero_vec = nir_imm_vec4(&b, 0, 0, 0, 0);
+
+         nir_push_if(&b, nir_ult_imm(&b, lid, 4));
+         nir_def *res0 = nir_vulkan_resource_index(
+            &b, 5, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+            .desc_type = nir_descriptor_type_storage_buffer,
+            .resource_type = nir_resource_type_read_write_storage_buffer);
+         nir_def *res1 = nir_vulkan_resource_index(
+            &b, 5, 32, lid, .desc_set = 0, .binding = 0,
+            .desc_type = nir_descriptor_type_storage_buffer,
+            .resource_type = nir_resource_type_read_write_storage_buffer);
+         nir_def *sel = nir_bcsel(&b, nir_ieq_imm(&b, lid, 0), res0, res1);
+         nir_def *desc = nir_load_vulkan_descriptor(
+            &b, 5, 32, sel, .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc4 = nir_trim_vector(&b, desc, 4);
+         nir_pop_if(&b, NULL);
+         nir_def *res = nir_if_phi(&b, desc4, zero_vec);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 16,
+                          .write_mask = 0xf);
+
+         struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+         rs.null_storage_buffer_descriptor = false;
+
+         struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+         CHECK(hk_nir_lower_descriptors_ex(
+            b.shader, &rs, 1, layouts, false, false, false, false, 0, false,
+            false, false, false, false, false, false, soft_fault, false, false));
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         nir_validate_shader(b.shader, "after lower ssbo desc");
+
+         unsigned desc_loads = 0, desc_spec = 0;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if ((intr->intrinsic ==
+                       nir_intrinsic_load_global_constant_offset ||
+                    intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                   (nir_intrinsic_access(intr) & ACCESS_BUFFER_BINDING_AGX)) {
+                  desc_loads++;
+                  if (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)
+                     desc_spec++;
+               }
+            }
+         }
+         CHECK(desc_loads == 1);
+         CHECK(desc_spec == (soft_fault ? 1u : 0u));
+
+         NIR_PASS(_, b.shader, nir_opt_peephole_select, &peephole_opts);
+         nir_validate_shader(b.shader, "after peephole ssbo desc");
+         CHECK(count_ifs_in_shader(b.shader) == (soft_fault ? 0u : 1u));
+
+         ralloc_free(b.shader);
+         free(layout);
+      }
+   }
+}
+
+static void
+check_draw_id_uniform_and_single_elem_clamp(void)
+{
+   /* 1. Draw-uniform system values (e.g. load_draw_id) indexing a partially
+    *    bound buffer binding on soft-fault Gen9/Gen10 get
+    *    ACCESS_BUFFER_DESCRIPTOR_AGX, while soft_fault=false stays untagged. */
+   for (unsigned sf = 0; sf < 2; ++sf) {
+      struct hk_descriptor_set_layout *layout =
+         make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      layout->descriptor_generation = AGX_DESCRIPTOR_GENERATION_9;
+      layout->binding[0].flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+      layout->binding[0].array_size = 16;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "draw-id-uniform-desc");
+      nir_def *idx = nir_iadd_imm(&b, nir_load_draw_id(&b), 1);
+      nir_def *res_idx = nir_vulkan_resource_index(
+         &b, 4, 32, idx, .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 4, 32, res_idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *root = nir_build_deref_cast_with_alignment(
+         &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4, 4, 0);
+      nir_def *val = nir_load_deref_with_access(
+         &b, root, ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_store_global(&b, val, nir_imm_int64(&b, 0x400000), .align_mul = 4);
+
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      CHECK(hk_nir_lower_descriptors_ex(
+         b.shader, &vk_robustness_disabled, 1, layouts, false, false, false,
+         false, 0, false, false, false, false, false, false, false, sf != 0,
+         false, false));
+      nir_validate_shader(b.shader, "draw_id uniform desc");
+
+      unsigned tagged = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_global_constant_offset ||
+                 intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+               tagged++;
+         }
+      }
+      CHECK(tagged == (sf ? 1u : 0u));
+      ralloc_free(b.shader);
+      free(layout);
+   }
+
+   /* 2. Single-element descriptor bindings (array_size == 1) with bounds
+    *    clamping enabled fold dynamic indices directly to 0 with no umin. */
+   {
+      struct hk_descriptor_set_layout *layout =
+         make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      layout->binding[0].array_size = 1;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "single-elem-clamp");
+      nir_def *dyn = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .range = 32);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 4, 32, dyn, .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *root = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+      nir_store_global(&b, nir_load_deref(&b, root),
+                       nir_imm_int64(&b, 0x400000), .align_mul = 4);
+
+      struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+      rs.uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      CHECK(hk_nir_lower_descriptors(b.shader, &rs, 1, layouts, false, false, 0,
+                                     false, false, false, false, false, false,
+                                     false));
+      nir_validate_shader(b.shader, "single-elem clamp");
+
+      bool saw_umin = false;
+      unsigned tagged = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_umin)
+               saw_umin = true;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
+                   (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+                  tagged++;
+            }
+         }
+      }
+      CHECK(!saw_umin);
+      CHECK(tagged == 1u);
+      ralloc_free(b.shader);
+      free(layout);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1199,6 +1657,8 @@ main(int argc, char **argv)
    check_packed_uvec4_refused(true);
    check_mutable_and_complex_ssbo_zero_offset();
    check_descriptor_buffer_soft_fault_preamble_hoist();
+   check_draw_id_uniform_and_single_elem_clamp();
+   check_no_speculate_unbounded_loads();
    glsl_type_singleton_decref();
    return 0;
 }

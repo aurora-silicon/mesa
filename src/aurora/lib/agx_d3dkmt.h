@@ -25,11 +25,15 @@
  * every offsetof pairwise. If Microsoft ever changes a layout, that test
  * fails; it is never "checked by hand".
  *
- * SCOPE: only 64-bit Windows (aarch64 and x86_64). On _WIN32 the SDK's own
- * D3DKMT_PTR(Type,Name) macro expands to a plain `Type Name;` and
- * D3DKMT_ALIGN64 expands to nothing (VERIFIED d3dukmdt.h:168-178), so the
- * plain field declarations below ARE the Microsoft layout -- there is no
- * 32-bit thunking shape to reproduce.
+ * SCOPE: 64-bit Windows (aarch64 and x86_64) and 32-bit WoW64 Windows (i686).
+ * Under user-mode _WIN32 (both 32-bit and 64-bit), the SDK's D3DKMT_PTR(Type,
+ * Name) macro expands to a plain native `Type Name;` and D3DKMT_ALIGN64
+ * expands to nothing (d3dukmdt.h:168-178); SysWOW64 gdi32.dll thunks the
+ * 32-bit D3DKMT structs to the 64-bit kernel while passing KMD private driver
+ * data through verbatim. On Windows i686, uint64_t is 8-byte aligned and
+ * AGX_KMT_API expands to __stdcall (matching APIENTRY), so every vendored
+ * struct and thunk signature matches the SDK on both 32-bit and 64-bit targets
+ * (enforced by agx_d3dkmt_conformance.cpp).
  *
  * NAMING: Microsoft field names are kept verbatim so the conformance test's
  * offsetof pairs can be written mechanically, and so a reader can diff this
@@ -83,6 +87,17 @@ typedef int32_t agx_kmt_status;   /* NTSTATUS == LONG */
 struct agx_kmt_luid {
    uint32_t LowPart;
    int32_t HighPart;
+};
+
+/* Adapter LUID + KMD UMDRIVERPRIVATE identity returned by
+ * agx_d3dkmt_enumerate_adapters_ex(). */
+struct agx_d3dkmt_adapter_desc {
+   struct agx_kmt_luid luid;
+   uint32_t chip_id;
+   uint32_t gpu_generation;
+   uint32_t gpu_variant;
+   uint32_t gpu_revision;
+   uint64_t features;
 };
 
 /* d3dukmdt.h:343, 2072 */
@@ -182,6 +197,7 @@ struct agx_kmt_allocationinfo2 { /* D3DDDI_ALLOCATIONINFO2 */
 #define AGX_KMT_CREATEALLOC_EXISTINGSYSMEM (1u << 5)
 #define AGX_KMT_CREATEALLOC_NTSECURITYSHARING (1u << 6)
 #define AGX_KMT_CREATEALLOC_READONLY       (1u << 7)
+#define AGX_KMT_CREATEALLOC_WRITEWATCH     (1u << 15)
 #define AGX_KMT_CREATEALLOC_ALLOWNOTZEROED (1u << 18)
 
 struct agx_kmt_createallocation { /* D3DKMT_CREATEALLOCATION */
@@ -563,6 +579,27 @@ struct agx_kmt_waitsyncfromgpu { /* D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *
       uint64_t FenceValue;
       uint64_t Reserved[8];
    };
+};
+
+struct agx_kmt_opensync_nt2 { /* D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 */
+   void *hNtHandle;
+   agx_kmt_handle hDevice;
+   uint32_t Flags;
+   agx_kmt_handle hSyncObject;
+   union {
+      struct {
+         void *FenceValueCPUVirtualAddress;
+         agx_kmt_gpuva FenceValueGPUVirtualAddress;
+         uint32_t EngineAffinity;
+      } MonitoredFence;
+      uint64_t Reserved[8];
+   };
+};
+
+struct agx_kmt_opensync_nt_from_name { /* D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME */
+   uint32_t dwDesiredAccess;
+   void *pObjAttrib;
+   void *hNtHandle;
 };
 
 /* -------------------------------------------------------------------------

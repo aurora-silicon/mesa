@@ -65,9 +65,7 @@ LAYERS = [
       conditions=["zink_debug & ZINK_DEBUG_VALIDATION"]),
     Layer("VK_LAYER_LUNARG_standard_validation",
       conditions=["zink_debug & ZINK_DEBUG_VALIDATION", "!have_layer_KHRONOS_validation"]),
-    Layer("VK_LAYER_MESA_device_select")
 ]
-
 
 REPLACEMENTS = {
     "VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_EXTENSION_NAME" : "VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME"
@@ -154,8 +152,8 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
 
    GET_PROC_ADDR_INSTANCE_LOCAL(screen, NULL, EnumerateInstanceExtensionProperties);
    GET_PROC_ADDR_INSTANCE_LOCAL(screen, NULL, EnumerateInstanceLayerProperties);
-   /* a directly loaded ICD (ZINK_VULKAN_ICD) has no layer enumeration: no layers */
-   if (!vk_EnumerateInstanceExtensionProperties)
+   if (!vk_EnumerateInstanceExtensionProperties ||
+       !vk_EnumerateInstanceLayerProperties)
       return NULL;
 
    // Build up the extensions from the reported ones but only for the unnamed layer
@@ -185,9 +183,7 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
     // Build up the layers from the reported ones
     uint32_t layer_count = 0;
 
-    if (!vk_EnumerateInstanceLayerProperties) {
-        /* no loader: no layers */
-    } else if (vk_EnumerateInstanceLayerProperties(&layer_count, NULL) != VK_SUCCESS) {
+    if (vk_EnumerateInstanceLayerProperties(&layer_count, NULL) != VK_SUCCESS) {
         if (!screen->driver_name_is_inferred)
            mesa_loge("ZINK: vkEnumerateInstanceLayerProperties failed");
     } else {
@@ -267,7 +263,11 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
    VkLayerSettingEXT ds_layer = {0};
    VkLayerSettingsCreateInfoEXT lsci = {0};
    uint32_t no_device_select_value = instance_info->no_device_select;
-   if (have_EXT_layer_settings && have_layer_MESA_device_select) {
+   /* The device select layer is implicit: the loader enables it by itself and
+    * skips it if its library cannot be loaded. Naming it in ppEnabledLayerNames
+    * would turn that into VK_ERROR_LAYER_NOT_PRESENT.
+    */
+   if (have_EXT_layer_settings) {
        ds_layer.pLayerName = "MESA_device_select";
        ds_layer.pSettingName = "no_device_select";
        ds_layer.type = VK_LAYER_SETTING_TYPE_BOOL32_EXT;

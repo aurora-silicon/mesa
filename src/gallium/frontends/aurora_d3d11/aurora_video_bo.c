@@ -40,8 +40,10 @@ aurora_video_alloc_dummy_dma_bo(struct pipe_screen *pscreen,
 
    /* Mapping waits for pending MakeResident paging and zeroes the dummy DMA payload. */
    void *cpu = agx_bo_map(bo);
-   if (cpu)
+   if (cpu) {
       memset(cpu, 0, 64u);
+      agx_bo_mark_cpu_written(bo, 0, 64u);
+   }
 
    if (out_gpu_va)
       *out_gpu_va = bo->va->addr;

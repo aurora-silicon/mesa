@@ -119,12 +119,6 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
    abort();
 }
 
-bool
-hk_robust_idx_batch_enabled(void)
-{
-   return true;
-}
-
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -167,6 +161,13 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* The depth value tracking counts here; nothing reads the counters. */
 uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
@@ -182,6 +183,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;
@@ -304,8 +321,8 @@ main(void)
    /* Batched query resets apply to native AGX3 and M5; meta-fill availability
     * publication stays restricted to native AGX3 where hk_g17p_meta_fill_addr()
     * is supported. */
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G13G));
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G18G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G13G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G18G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G15G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G16G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G17P));

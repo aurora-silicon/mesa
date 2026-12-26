@@ -26,7 +26,6 @@ libasahi_lib_files = files(
   'agx_ioto_state_core.c',
   'agx_ioto_state_core.h',
   'agx3b_draw_state_upload.h',
-  'agx_rt_result.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
   'agx_bo.c',
@@ -38,6 +37,7 @@ libasahi_lib_files = files(
   'agx_linker.c',
   'agx_bg_eot.c',
   'agx_bg_eot_key.c',
+  'agx_inflight_cache_core.h',
   'agx_tile_mip.h',
   'agx_tilebuffer.c',
   'agx_nir_lower_msaa.c',
@@ -103,64 +103,31 @@ libasahi_lib_files = files(
   'pool.c',
 )
 
-# The Windows backends. Three winsys backends implement agx_device_ops_t on
-# Windows:
+# The Windows winsys backend implements agx_device_ops_t over WDDM D3DKMT
+# (agx_device_d3dkmt.c and friends) for all Apple Silicon generations (M1-M6).
 #
-#  - the G18 render node (win/agx_device_g18.c, \\.\G18Win0): asahi DRM
-#    ioctls framed in DeviceIoControl calls on the g18win driver, user-mode
-#    sync objects. Self-contained, always built on Windows.
-#  - the D3DKMT winsys (agx_device_d3dkmt.c and friends) and
-#  - the private AGXKMD node (agx_device_win.c, \\.\AGXKMD).
-#
-# The last two compile sources and headers from a separate drivers tree
-# (kmd-uapi-core, AppleAgxWddm/core) that the build names through the
-# cross-file properties ntagx_kmd_uapi_core and ntagx_wddm_contract_core.
-# They are built only when those properties are set, so a cross build
-# without that tree still configures and links the G18 backend.
-# hk_win_c_args (below) tells hk which of them exist.
-asahi_win_agxkmd = false
+# It compiles sources and headers from the AppleAgxWddm/core contract tree
+# named through the cross-file property ntagx_wddm_contract_core (or derived
+# from ntagx_kmd_uapi_core for legacy cross files). Windows builds fail closed
+# at configure time if that property is absent.
 asahi_win_d3dkmt = false
 libasahi_lib_inc_win = []
 
-# The G18 render-node transport (DeviceIoControl on the g18win render node,
-# ABI in win/g18_uapi.h) and the in-process stub node with its G18R recorder.
-# The tests below build it on any host.
-asahi_win_kmd_files = files(
-  'win/agx_win_g18r.c',
-  'win/agx_win_g18r.h',
-  'win/agx_win_kmd.c',
-  'win/agx_win_kmd.h',
-  'win/agx_win_kmd_stub.c',
-  'win/g18_uapi.h',
-)
-
 if host_machine.system() == 'windows'
-  libasahi_lib_files += files(
-    'win/agx_device_g18.c',
-    'win/agx_device_g18.h',
-  ) + asahi_win_kmd_files
-  kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core', '')
   wddm_contract_dir = meson.get_external_property('ntagx_wddm_contract_core',
                                                   '')
-  asahi_win_agxkmd = kmd_uapi_core_dir != ''
-  asahi_win_d3dkmt = asahi_win_agxkmd or wddm_contract_dir != ''
-  # Without them, these give the entry points hk and agx_device.c name
-  # (enumeration finds nothing; the bridge helpers take the no-bridge path).
-  if not asahi_win_agxkmd
-    libasahi_lib_files += files('win/agx_win_no_agxkmd.c')
+  if wddm_contract_dir == ''
+    kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core', '')
+    if kmd_uapi_core_dir != ''
+      wddm_contract_dir = kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
+    endif
   endif
-  if not asahi_win_d3dkmt
-    libasahi_lib_files += files('win/agx_win_no_d3dkmt.c')
+  if wddm_contract_dir == ''
+    error('Windows builds of aurora require the cross-file property ' +
+          'ntagx_wddm_contract_core (or ntagx_kmd_uapi_core) pointing to ' +
+          'AppleAgxWddm/core.')
   endif
-endif
-
-if asahi_win_agxkmd
-  libasahi_lib_files += files(
-    'agx_device_win.c',
-    'agx_device_win.h',
-    'agx_sync_win.c',
-  )
-  libasahi_lib_files += files(kmd_uapi_core_dir / 'kmd_uapi.c')
+  asahi_win_d3dkmt = true
 endif
 
 if asahi_win_d3dkmt
@@ -179,10 +146,8 @@ if asahi_win_d3dkmt
     'agx_device_d3dkmt.h',
     'agx_sync_d3dkmt.c',
   )
-  agxw_contract_dir = wddm_contract_dir != '' ? wddm_contract_dir : \
-    kmd_uapi_core_dir / '..' / '..' / '..' / 'AppleAgxWddm' / 'core'
-  libasahi_lib_files += files(agxw_contract_dir / 'agxw_contract.c')
-  libasahi_lib_inc_win = include_directories(agxw_contract_dir)
+  libasahi_lib_files += files(wddm_contract_dir / 'agxw_contract.c')
+  libasahi_lib_inc_win = include_directories(wddm_contract_dir)
 endif
 
 if host_machine.system() != 'windows'
@@ -197,9 +162,6 @@ if asahi_lib_has_virtio
 endif
 
 asahi_win_c_args = []
-if asahi_win_agxkmd
-  asahi_win_c_args += '-DAGX_WIN_AGXKMD=1'
-endif
 if asahi_win_d3dkmt
   asahi_win_c_args += '-DAGX_WIN_D3DKMT=1'
 endif
@@ -244,7 +206,7 @@ libasahi_decode = static_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   gnu_symbol_visibility : 'hidden',
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
   build_by_default : false,
 )
 
@@ -254,7 +216,7 @@ libasahi_decode_shared = shared_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   build_by_default : with_tools.contains('aurora'),
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
 )
 
 if asahi_lib_has_virtio
@@ -299,15 +261,6 @@ libasahi_lib = static_library(
 )
 
 if with_tests
-  # G18 transport framing against the stub render node; runs on any host.
-  test('asahi-win-kmd-stub',
-    executable('asahi-win-kmd-stub',
-      ['tests/test-win-kmd-stub.c', asahi_win_kmd_files],
-      include_directories : [inc_include, inc_asahi],
-    ),
-    suite : ['asahi'],
-  )
-
   foreach rt_test : ['rt-bvh', 'scs-layout']
     test('asahi-' + rt_test,
       executable('asahi-' + rt_test,
@@ -323,6 +276,45 @@ if with_tests
     executable(
       'asahi-agx-bo-cache',
       files('tests/test-agx-bo-cache.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      # LTO would resolve the calls before the linker applies the wrap.
+      link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                   '-Wl,--wrap=drmIoctl'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-agx-bo-cache-bestfit',
+    executable(
+      'asahi-agx-bo-cache-bestfit',
+      files('tests/test-agx-bo-cache-bestfit.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-agx-scratch',
+    executable(
+      'asahi-agx-scratch',
+      files('tests/test-agx-scratch.c'),
       include_directories : [
         inc_include, inc_src, inc_asahi, libasahi_lib_includes,
         include_directories('../libagx'),
@@ -487,6 +479,19 @@ if with_tests
     suite : ['asahi'],
   )
   test(
+    'asahi-decode-agx3',
+    executable(
+      'asahi-decode-agx3',
+      files('tests/test-decode-agx3.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+      link_with : [libasahi_decode],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
     'asahi-agx-cdm-barrier-word',
     executable(
       'asahi-agx-cdm-barrier-word',
@@ -542,6 +547,18 @@ if with_tests
   )
 
   test(
+    'asahi-d3d-float-rt-rtz',
+    executable(
+      'asahi-d3d-float-rt-rtz',
+      files('tests/test-d3d-float-rt-rtz.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-uvs-relocatable',
     executable(
       'asahi-uvs-relocatable',
@@ -563,6 +580,7 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],
+    timeout : 120,
   )
 
   test(
@@ -854,6 +872,17 @@ if with_tests
   )
 
   test(
+    'asahi-viewport',
+    executable(
+      'asahi-viewport',
+      files('tests/test-viewport.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [dep_m],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-pbe-agx3-core',
     executable(
       'asahi-pbe-agx3-core',
@@ -923,8 +952,13 @@ if with_tests
         'tests/test-primitive-varyings.cpp',
         '../vulkan/hk_nir_widen_16bit_varyings.c',
         'tests/test-dual-source-epilog.cpp',
+        'tests/test-viewport-cut.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [
+        cpp_msvc_compat_args,
+        cpp.get_supported_arguments('-Wno-c99-designator'),
+      ],
       gnu_symbol_visibility : 'hidden',
       dependencies: [
         idep_gtest, idep_agx_pack, idep_mesautil, idep_nir,
@@ -1040,4 +1074,16 @@ if with_tests
       idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
     ],
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
+  test('asahi-agx-bo-cache-locks', executable('asahi-agx-bo-cache-locks',
+    files('tests/test-agx-bo-cache-locks.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG'],
+    gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
 endif

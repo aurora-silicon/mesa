@@ -12,7 +12,7 @@
  * Only duplicate substantial expressions and bound total code growth.
  */
 #define MAX_OPS       128
-#define MAX_EXTRA     4
+#define MAX_EXTRA     8
 #define MIN_CLONE_OPS 8
 #define CLONE_BUDGET  256
 
@@ -20,7 +20,7 @@ struct cone {
    nir_block *from, *to[2];
    nir_alu_instr *ops[MAX_OPS];
    nir_def *extra[MAX_EXTRA];
-   unsigned count, extra_count, extra_halves, root_halves;
+   unsigned count, extra_count;
 };
 
 /* An empty else arm paired with a non-empty then arm can be elided by
@@ -143,6 +143,13 @@ compare_order(const void *a, const void *b)
 }
 
 static bool
+dest_covered(const struct cone *c, nir_block *to)
+{
+   return nir_block_dominates(c->to[0], to) ||
+          (c->to[1] && nir_block_dominates(c->to[1], to));
+}
+
+static bool
 can_absorb(const struct cone *c, nir_def *start)
 {
    nir_alu_instr *seed = nir_def_as_alu_or_null(start);
@@ -173,7 +180,7 @@ can_absorb(const struct cone *c, nir_def *start)
             }
          } else {
             nir_block *to = destination(c->from, use);
-            if (!to || (to != c->to[0] && to != c->to[1]))
+            if (!to || !dest_covered(c, to))
                return false;
          }
       }
@@ -184,46 +191,98 @@ can_absorb(const struct cone *c, nir_def *start)
 static bool
 add_extra(struct cone *c, nir_def *def)
 {
-   /* Allow a dominating ALU value with an external use to stay in place as an
-    * input when its total size does not exceed the sunk root (zero net live
-    * pressure increase across intervening blocks).
+   /* Allow a dominating non-cross-lane value to stay in place as an input;
+    * exact net live-pressure growth against all sunk cone outputs is checked
+    * after cone closure in collect().
     */
-   if (nir_def_instr(def)->type != nir_instr_type_alu ||
-       !nir_block_dominates(nir_def_block(def), c->from))
+   nir_instr *instr = nir_def_instr(def);
+   if (!nir_block_dominates(instr->block, c->from))
       return false;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_semantic(
+             intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP) ||
+          intr->intrinsic == nir_intrinsic_quad_ballot_agx)
+         return false;
+   }
 
    for (unsigned i = 0; i < c->extra_count; i++) {
       if (c->extra[i] == def)
          return true;
    }
 
-   unsigned h = halves(def);
-   if (c->extra_count == MAX_EXTRA || c->extra_halves + h > c->root_halves)
+   if (c->extra_count == MAX_EXTRA)
       return false;
 
    c->extra[c->extra_count++] = def;
-   c->extra_halves += h;
+   return true;
+}
+
+static bool
+pick_destinations(struct cone *c, nir_def *root)
+{
+   nir_block *all_lca = NULL;
+   nir_foreach_use_including_if(use, root) {
+      nir_block *to = destination(c->from, use);
+      if (!to)
+         return false;
+      all_lca = nir_dominance_lca(all_lca, to);
+   }
+
+   if (!all_lca)
+      return false;
+
+   /* If all uses share a common dominator strictly below c->from, sink once
+    * to that dominator with zero code duplication. */
+   if (all_lca != c->from) {
+      if (!nir_block_dominates(c->from, all_lca) || is_empty_else_arm(all_lca))
+         return false;
+      c->to[0] = all_lca;
+      return true;
+   }
+
+   /* Uses diverge immediately after c->from: partition them into two mutually
+    * exclusive subtrees, taking each side's dominator LCA so arms containing
+    * nested control flow still split cleanly. */
+   nir_block *sides[2] = {NULL, NULL};
+   nir_foreach_use_including_if(use, root) {
+      nir_block *to = destination(c->from, use);
+      if (!to)
+         return false;
+
+      bool placed = false;
+      for (unsigned s = 0; s < 2; s++) {
+         if (!sides[s]) {
+            sides[s] = to;
+            placed = true;
+            break;
+         }
+         nir_block *merged = nir_dominance_lca(sides[s], to);
+         if (merged && merged != c->from &&
+             nir_block_dominates(c->from, merged)) {
+            sides[s] = merged;
+            placed = true;
+            break;
+         }
+      }
+      if (!placed)
+         return false;
+   }
+
+   if (!sides[0] || !sides[1] || !exclusive(sides[0], sides[1]) ||
+       is_empty_else_arm(sides[0]) || is_empty_else_arm(sides[1]))
+      return false;
+
+   c->to[0] = sides[0];
+   c->to[1] = sides[1];
    return true;
 }
 
 static bool
 collect(struct cone *c, nir_def *root)
 {
-   c->root_halves = halves(root);
-   nir_foreach_use_including_if(use, root) {
-      nir_block *to = destination(c->from, use);
-      if (!to)
-         return false;
-      if (!c->to[0] || c->to[0] == to)
-         c->to[0] = to;
-      else if (!c->to[1] || c->to[1] == to)
-         c->to[1] = to;
-      else
-         return false;
-   }
-
-   if (!c->to[0] || (c->to[1] && !exclusive(c->to[0], c->to[1])) ||
-       !add_op(c, root))
+   if (!pick_destinations(c, root) || !add_op(c, root))
       return false;
 
    /* Close over shared intermediates too, e.g. the components of a
@@ -255,10 +314,47 @@ collect(struct cone *c, nir_def *root)
                return false;
          } else {
             nir_block *to = destination(c->from, use);
-            if (!to || (to != c->to[0] && to != c->to[1]))
+            if (!to || !dest_covered(c, to))
                return false;
          }
       }
+   }
+
+   /* Require zero net live-register growth across c->from's exit and into each
+    * destination, accounting for all live-out outputs absorbed into the cone
+    * (e.g. scalarized normalize/unpack/transform outputs sharing intermediates).
+    */
+   if (c->extra_count > 0) {
+      unsigned removed_from_out = 0;
+      unsigned sunk_dest[2] = {0, 0};
+      for (unsigned i = 0; i < c->count; i++) {
+         nir_def *def = &c->ops[i]->def;
+         unsigned h = halves(def);
+         if (u_sparse_bitset_test(&c->from->live_out, def->index))
+            removed_from_out += h;
+         if (u_sparse_bitset_test(&c->to[0]->live_in, def->index))
+            sunk_dest[0] += h;
+         if (c->to[1] && u_sparse_bitset_test(&c->to[1]->live_in, def->index))
+            sunk_dest[1] += h;
+      }
+
+      unsigned new_from_out = 0;
+      unsigned extra_dest[2] = {0, 0};
+      for (unsigned e = 0; e < c->extra_count; e++) {
+         nir_def *def = c->extra[e];
+         unsigned h = halves(def);
+         if (!u_sparse_bitset_test(&c->from->live_out, def->index))
+            new_from_out += h;
+         if (!u_sparse_bitset_test(&c->to[0]->live_in, def->index))
+            extra_dest[0] += h;
+         if (c->to[1] && !u_sparse_bitset_test(&c->to[1]->live_in, def->index))
+            extra_dest[1] += h;
+      }
+
+      if (new_from_out > removed_from_out ||
+          extra_dest[0] > sunk_dest[0] ||
+          (c->to[1] && extra_dest[1] > sunk_dest[1]))
+         return false;
    }
 
    qsort(c->ops, c->count, sizeof(c->ops[0]), compare_order);
@@ -345,16 +441,42 @@ sink(nir_shader *shader, struct cone *c)
       nir_instr_move(nir_before_block_after_phis(c->to[0]), &c->ops[i]->instr);
 }
 
+static bool
+impl_has_cross_block_alu_root(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         bool has_use = false;
+         bool has_same_block = false;
+         nir_foreach_use_including_if(use, def) {
+            has_use = true;
+            if (nir_src_get_block(use) == block) {
+               has_same_block = true;
+               break;
+            }
+         }
+         if (has_use && !has_same_block)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
-agx_nir_opt_sink_branch_alu(nir_shader *shader)
+agx_nir_opt_sink_branch_alu(nir_shader *shader, bool keep_light_phi)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   if (!impl->structured || exec_list_is_singular(&impl->body))
+   if (!impl->structured || exec_list_is_singular(&impl->body) ||
+       !impl_has_cross_block_alu_root(impl))
       return nir_no_progress(impl);
 
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_dominance |
-                           nir_metadata_live_defs | nir_metadata_instr_index);
+                           nir_metadata_dominance_lca | nir_metadata_live_defs |
+                           nir_metadata_instr_index);
    uint8_t *sizes = calloc(impl->ssa_alloc, sizeof(*sizes));
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -394,6 +516,19 @@ agx_nir_opt_sink_branch_alu(nir_shader *shader)
          if (!fits(&c, c.to[0], peak, sizes) ||
              (c.to[1] && !fits(&c, c.to[1], peak, sizes)))
             continue;
+
+         /* In the lighting shaders, extending a scalar phi's
+          * lifetime to sink these short expressions prevents flattening
+          * the intervening branch. Keep the add and multiply trees together.
+          */
+         if (keep_light_phi && !c.to[1] && c.extra_count == 1 &&
+             c.extra[0]->bit_size == 32 && c.extra[0]->num_components == 1 &&
+             nir_def_instr(c.extra[0])->type == nir_instr_type_phi) {
+            nir_op op = nir_def_as_alu_or_null(*root)->op;
+            if ((op == nir_op_fadd && c.count == 3) ||
+                (op == nir_op_fmul && c.count == 2))
+               continue;
+         }
 
          sink(shader, &c);
          if (c.to[1])

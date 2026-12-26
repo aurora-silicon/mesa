@@ -83,7 +83,7 @@ struct aurora_agxw_context_private {
 #define AURORA_AGXW_PRIORITY_MEDIUM            1u
 #define AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK  0x00000001u
 #define AURORA_AGXW_VM_USER_START              UINT64_C(0x0000000100000000)
-#define AURORA_AGXW_42BIT_USC_EXEC_BASE        UINT64_C(0x0000004c00000000)
+#define AURORA_AGXW_42BIT_USC_EXEC_BASE        UINT64_C(0x0000010000000000)
 
 struct aurora_d3d12_alloc_private {
    uint32_t version;
@@ -207,6 +207,9 @@ struct aurora_d3d12_pso;
 struct aurora_d3d12_pipeline_library;
 struct aurora_d3d12_state_object;
 struct aurora_d3d12_accel_struct;
+struct aurora_d3d12_cached_stage;
+struct disk_cache;
+struct hash_table;
 
 /* =========================================================================
  * Honeykrisp Vulkan Feature & Extension Capabilities
@@ -232,6 +235,15 @@ struct aurora_d3d12_vk_caps {
    bool imageless_framebuffer;
    bool subgroup_extended_types;
    bool shared_int64_atomics;
+   bool buffer_int64_atomics;
+   bool image_int64_atomics;
+   bool sparse_binding;
+   bool sparse_residency_buffer;
+   bool sparse_residency_image_2d;
+   bool sparse_residency_image_3d;
+   bool sparse_residency_aliased;
+   bool shader_resource_residency;
+   bool has_sparse_queue;
    bool dynamic_rendering;
    bool synchronization2;
    bool demote_to_helper;
@@ -297,6 +309,11 @@ struct aurora_d3d12_vk_caps {
    bool ext_4444_formats;
    bool ext_shader_stencil_export;
    bool ext_image_view_min_lod;
+   bool ext_conservative_rasterization;
+   bool eds3_conservative_rasterization_mode;
+   bool ext_fragment_shader_interlock;
+   bool ext_shader_image_atomic_int64;
+   bool ext_device_generated_commands;
 
    /* Hardware properties */
    uint32_t rt_shader_group_handle_size;
@@ -306,6 +323,12 @@ struct aurora_d3d12_vk_caps {
    uint32_t max_sampler_anisotropy;
    uint32_t max_bound_descriptor_sets;
    uint32_t subgroup_size;
+   uint32_t dgc_max_sequences;
+   uint32_t dgc_max_tokens;
+   uint32_t dgc_max_token_offset;
+   uint32_t dgc_max_stride;
+   VkShaderStageFlags dgc_supported_stages;
+   VkIndirectCommandsInputModeFlagsEXT dgc_input_modes;
    float    timestamp_period;
 };
 
@@ -382,6 +405,8 @@ struct aurora_d3d12_device {
    VkQueue vk_queue; /* Default direct queue[0] */
    const struct vk_instance_dispatch_table *vki;
    const struct vk_device_dispatch_table *vkt;
+   struct vk_device_dispatch_table vkt_storage;
+   PFN_vkCreateGraphicsPipelines real_create_graphics_pipelines;
    struct aurora_d3d12_vk_caps vk_caps;
 
    /* Multi-queue families & queues (Direct / Async Compute / Transfer) */
@@ -458,8 +483,26 @@ struct aurora_d3d12_device {
    VkDescriptorSet empty_dset;
    VkDescriptorSetLayout bindless_dsl[AURORA_BINDLESS_SLOT_COUNT];
    VkSampler default_sampler;
+   SRWLOCK pipeline_cache_lock;
    VkPipelineCache pipeline_cache;
    VkDescriptorPool fallback_desc_pool;
+
+   /* Thread-safe in-memory + disk-cache-backed DXIL->SPIR-V & VkShaderModule
+    * cache, plus D3D12DDI_FEATURE_0021_SHADERCACHING runtime callbacks and
+    * ImplicitShaderCacheControl state. */
+   SRWLOCK shader_cache_lock;
+   struct hash_table *shader_cache_ht;
+   struct aurora_d3d12_cached_stage *shader_cache_lru_head;
+   struct aurora_d3d12_cached_stage *shader_cache_lru_tail;
+   uint32_t shader_cache_entries;
+   size_t shader_cache_bytes;
+   struct disk_cache *dxil_disk_cache;
+   uint64_t dxil_caps_hash;
+   uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
+   volatile LONG implicit_cache_disabled;
+   volatile LONG cache_epoch;
+   D3D12DDI_SHADERCACHE_CALLBACKS_0021 shader_cache_cbs;
+   bool shader_cache_ext_enabled;
 
    /* Zeroed dummy vertex/storage buffer for null VBVs & null descriptors */
    VkDeviceMemory zero_buf_mem;
@@ -526,6 +569,11 @@ struct aurora_d3d12_res_ref {
    struct aurora_d3d12_resource *res;
 };
 
+struct aurora_d3d12_tile_binding {
+   VkDeviceMemory vk_mem;
+   uint64_t mem_offset;
+};
+
 struct aurora_d3d12_resource {
    struct aurora_d3d12_device *dev;
    struct aurora_d3d12_heap *heap; /* Committed owns its heap; placed borrows */
@@ -546,10 +594,24 @@ struct aurora_d3d12_resource {
    bool is_placed;
    bool is_reserved;
    bool owns_reserved_heap;
+   bool is_sparse_vk;
    bool is_rt_as;
    /* Linear image in a CPU-visible custom heap; CheckSubresourceInfo reports
     * Honeykrisp's real layout for it. */
    bool cpu_linear;
+
+   /* Sparse tile tracking for real VA-only reserved resources (CopyTileMappings). */
+   SRWLOCK tile_lock;
+   struct aurora_d3d12_tile_binding *tile_bindings;
+   uint32_t tile_count;
+   uint32_t sparse_tile_w;
+   uint32_t sparse_tile_h;
+   uint32_t sparse_tile_d;
+   uint32_t sparse_first_packed_mip;
+   uint32_t sparse_packed_tiles;
+   uint64_t sparse_mip_tail_offset;
+   uint64_t sparse_mip_tail_stride;
+   bool sparse_mip_tail_single;
 
    /* Honeykrisp objects bound to this resource's memory. */
    VkBuffer vk_buffer;
@@ -715,6 +777,7 @@ struct aurora_d3d12_rootsig {
    VkSampler *static_vk_samplers;
    D3D12DDI_ROOT_SIGNATURE_FLAGS flags;
    uint32_t push_constant_bytes;
+   uint8_t layout_hash[32];
 };
 
 struct aurora_d3d12_pso_binding {
@@ -841,6 +904,10 @@ struct aurora_d3d12_pso {
    VkShaderModule vk_ds;
    VkShaderModule vk_as;
    VkShaderModule vk_ms;
+   /* Cached stage owners (indexed by enum aurora_d3d12_shader_stage 0..7).
+    * When non-NULL, the corresponding vk_* handle is borrowed from the cache
+    * entry and released by refcount in DestroyPipelineState. */
+   struct aurora_d3d12_cached_stage *cached_stages[8];
    VkDescriptorSetLayout vk_dsl;
    VkPipelineLayout vk_layout;
    VkPipeline vk_pipeline;
@@ -849,6 +916,9 @@ struct aurora_d3d12_pso {
    SRWLOCK variant_lock;
    uint32_t num_dsv_variants;
    struct aurora_d3d12_pso_dsv_variant dsv_variants[AURORA_D3D12_MAX_DSV_VARIANTS];
+   struct aurora_d3d12_pso_dsv_variant *extra_dsv_variants;
+   uint32_t extra_dsv_count;
+   uint32_t extra_dsv_cap;
 };
 
 struct aurora_d3d12_pipeline_library {
@@ -856,6 +926,11 @@ struct aurora_d3d12_pipeline_library {
    VkPipelineCache vk_cache;
    SRWLOCK lock;
    uint32_t pso_count;
+   bool dirty;
+   struct hash_table *stage_ht;
+   struct aurora_d3d12_cached_stage **stages;
+   uint32_t stage_count;
+   uint32_t stage_cap;
 };
 
 /* =========================================================================
@@ -866,8 +941,27 @@ struct aurora_d3d12_sched_group {
    D3D12DDI_HRTSCHEDULINGGROUP_0050 rt_group;
 };
 
+enum aurora_d3d12_async_kind {
+   AURORA_ASYNC_CMDLIST = 0,
+   AURORA_ASYNC_SPARSE_BIND = 1,
+};
+
+struct aurora_d3d12_async_sparse_payload {
+   struct aurora_d3d12_res_ref *res_ref;
+   uint32_t buf_info_count;
+   VkSparseBufferMemoryBindInfo *buf_infos;
+   VkSparseMemoryBind **buf_bind_arrays;
+   uint32_t opaque_info_count;
+   VkSparseImageOpaqueMemoryBindInfo *opaque_infos;
+   VkSparseMemoryBind **opaque_bind_arrays;
+   uint32_t img_info_count;
+   VkSparseImageMemoryBindInfo *img_infos;
+   VkSparseImageMemoryBind **img_bind_arrays;
+};
+
 struct aurora_d3d12_async_submit {
    struct aurora_d3d12_async_submit *next;
+   enum aurora_d3d12_async_kind kind;
    VkQueue submit_vkq;
    SRWLOCK *submit_lock;
    uint32_t retire_idx;
@@ -876,6 +970,7 @@ struct aurora_d3d12_async_submit {
    uint64_t out_val;
    uint32_t count;
    VkCommandBufferSubmitInfo cbs[64];
+   struct aurora_d3d12_async_sparse_payload sparse;
 };
 
 struct aurora_d3d12_queue {
@@ -906,6 +1001,10 @@ struct aurora_d3d12_queue {
    SRWLOCK *pending_sync_lock;
    uint32_t pending_sync_fam;
    volatile LONG pending_sync_dirty;
+   /* Highest retire-timeline values submitted on this queue, used to order
+    * sparse tile updates strictly after earlier draws/dispatches on q. */
+   uint64_t submitted_retire_seq[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   volatile LONG submitted_without_retire_sem;
    /* Lazy async overflow worker for deep wait-before-signal chains so
     * ExecuteCommandLists never blocks the CPU thread on staging_ring. */
    SRWLOCK async_lock;
@@ -935,6 +1034,14 @@ struct aurora_d3d12_query_heap {
    uint32_t resolve_words64;
 };
 
+struct aurora_d3d12_dgc_cache_entry {
+   VkPipelineLayout vk_layout;
+   VkShaderStageFlags stages;
+   VkShaderStageFlags pc_stages;
+   uint32_t stride;
+   VkIndirectCommandsLayoutEXT layout;
+};
+
 struct aurora_d3d12_cmd_sig {
    struct aurora_d3d12_device *dev;
    struct aurora_d3d12_rootsig *rootsig;
@@ -942,6 +1049,10 @@ struct aurora_d3d12_cmd_sig {
    uint32_t num_args;
    bool has_state_args;
    D3D12DDI_INDIRECT_ARGUMENT_DESC *args;
+   SRWLOCK dgc_lock;
+   struct aurora_d3d12_dgc_cache_entry *dgc_cache;
+   uint32_t dgc_cache_count;
+   uint32_t dgc_cache_cap;
 };
 
 /* =========================================================================
@@ -1214,6 +1325,8 @@ struct aurora_d3d12_cmdlist {
    uint32_t num_scissors;
    float blend_factor[4];
    uint32_t stencil_ref;
+   float depth_bounds_min;
+   float depth_bounds_max;
    uint32_t view_instance_mask;
    uint32_t active_view_mask;
    D3D12DDI_VERTEX_BUFFER_VIEW vbs[AURORA_D3D12_MAX_VBS];
@@ -1289,7 +1402,9 @@ struct aurora_d3d12_cmdlist {
 #define AURORA_GFX_DIRTY_VB           (1u << 9)
 #define AURORA_GFX_DIRTY_IB           (1u << 10)
 #define AURORA_GFX_DIRTY_PRIM_RESTART (1u << 11)
-#define AURORA_GFX_DIRTY_ALL          0xFFFu
+#define AURORA_GFX_DIRTY_CONS_RAST    (1u << 12)
+#define AURORA_GFX_DIRTY_DEPTH_BOUNDS (1u << 13)
+#define AURORA_GFX_DIRTY_ALL          0x3FFFu
 
    uint32_t gfx_dirty;
    uint32_t vb_dirty_mask;
@@ -1415,6 +1530,9 @@ void aurora_d3d12_begin_submit_ctx_capture(struct aurora_d3d12_device *dev);
 uint32_t aurora_d3d12_end_submit_ctx_capture(HANDLE *out_ctxs, uint32_t max_ctxs);
 
 /* Shaders, Root Signatures, State Objects & PSOs (aurora_d3d12_shader.c) */
+void aurora_d3d12_shader_cache_init(struct aurora_d3d12_device *dev);
+void aurora_d3d12_shader_cache_destroy(struct aurora_d3d12_device *dev);
+void aurora_d3d12_shader_cache_clear(struct aurora_d3d12_device *dev);
 VkPipeline aurora_d3d12_pso_get_pipeline(struct aurora_d3d12_pso *pso,
                                          VkFormat active_dsv_fmt,
                                          uint32_t active_view_mask,

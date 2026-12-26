@@ -604,6 +604,694 @@ main(void)
       CHECK(att_avail);
    }
 
+   /* Depth/stencil-only Pass 1 -> colour-adding Pass 2 policy. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .samples = 1,
+         .layer_count = 1,
+         .width = 1920,
+         .height = 1080,
+         .whole_attachments = true,
+         .depth = {
+            .iview = (void *)0x1000,
+            .samples = 1,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+         .stencil = {
+            .iview = (void *)0x1000,
+            .samples = 1,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.stencil.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color_count = 1;
+      next.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x2000,
+         .samples = 1,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+
+      struct hk_pass_merge_subset_result res = {0};
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
+      CHECK(res.color_added);
+      CHECK(res.color_eot_changed);
+      CHECK(res.active_color_mask == 1);
+      CHECK(res.active_depth && res.active_stencil);
+
+      /* DONT_CARE with STORE is accepted, but DONT_CARE + STORE_OP_NONE
+       * (background-load no_store_wa) and LOAD_OP_NONE are refused. */
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) == NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+
+      next.color[0].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
+      next.color[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
+
+      /* LOAD_OP_LOAD on a newly added colour target is refused. */
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) != NULL);
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      /* Ordered continuation with colour-add in GENERAL layout must drop
+       * layout_proof even when Pass 1 depth/stencil was attachment-only,
+       * so bound descriptor sets/buffers are refused. */
+      {
+         struct hk_pass_merge_pass_desc gen_next = next;
+         gen_next.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+         bool lp = true;
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, true, false, &lp) !=
+               NULL);
+         CHECK(!lp);
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, true, &lp) !=
+               NULL);
+         CHECK(!lp);
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, false, &lp) ==
+               NULL);
+         CHECK(!lp);
+
+         /* Attachment-only added colour keeps layout_proof. */
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &next, true, true, false, &lp) == NULL);
+         CHECK(lp);
+
+         /* Aliasable added colour is refused when att_available. */
+         gen_next.color[0].aliasable = true;
+         CHECK(hk_pass_merge_ordered_subset_refusal(
+                  AGX_CHIP_G17P, &prev, &gen_next, true, false, false, &lp) !=
+               NULL);
+      }
+
+      /* Depth-only OPAQUE/PUNCH_THROUGH draws with tag writes enabled can
+       * hide the tile BG shader: AGX3 uses an ordered translucent boundary
+       * clear draw when conditional rendering is inactive; non-AGX3 or active
+       * conditional rendering refuses LOAD_OP_CLEAR colour-add; DONT_CARE and
+       * streams without HSR BG-skip draws need no boundary clear. */
+      {
+         bool need_clear = false;
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G15G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G16G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17P, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G18G, true, 0x1, false, &need_clear) == NULL);
+         CHECK(need_clear);
+
+         /* Conditional rendering or AGX2 classic PPP (G13/G14) refuses. */
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G17P, true, 0x1, true, &need_clear) != NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G14G, true, 0x1, false, &need_clear) != NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, true, 0x1, false, &need_clear) != NULL);
+         CHECK(!need_clear);
+
+         /* No BG-skip draws or DONT_CARE (clear mask 0) needs no boundary clear. */
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, false, 0x1, false, &need_clear) == NULL);
+         CHECK(!need_clear);
+         CHECK(hk_pass_merge_color_add_boundary_clear(
+                  AGX_CHIP_G13G, true, 0x0, true, &need_clear) == NULL);
+         CHECK(!need_clear);
+      }
+
+      /* AGX3C, AGX3D, and AGX2 accept colour-adding policy; unknown chips refuse. */
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G18G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G13G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_added && res.active_color_mask == 1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_UNKNOWN, &prev, &next, &res) !=
+            NULL);
+
+      /* MSAA, layered, partial area, resolve, flags, feedback loop refused. */
+      struct hk_pass_merge_pass_desc bad_p = prev, bad_n = next;
+      bad_p.samples = 4;
+      bad_p.depth.samples = 4;
+      bad_p.stencil.samples = 4;
+      bad_n.samples = 4;
+      bad_n.depth.samples = 4;
+      bad_n.stencil.samples = 4;
+      bad_n.color[0].samples = 4;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_p.whole_attachments = false;
+      bad_n.whole_attachments = false;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_n.color[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_n.color[0].feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) != NULL);
+   }
+
+   /* Speculative unwritten-colour continuation (deferred_color_mask):
+    * Pass 2 shares depth/stencil with Pass 1 (no shared active colour slots)
+    * and binds mismatched or extra LOAD/NONE + STORE/NONE colour attachments. */
+   {
+      const struct hk_pass_merge_att_desc c0_prev = {
+         .iview = (const void *)0x100,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+      const struct hk_pass_merge_att_desc c0_next = {
+         .iview = (const void *)0x300,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      };
+      const struct hk_pass_merge_att_desc ds_prev = {
+         .iview = (const void *)0x200,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      };
+      const struct hk_pass_merge_att_desc ds_next = {
+         .iview = (const void *)0x200,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      };
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {128, 128}},
+         .width = 128,
+         .height = 128,
+         .layer_count = 1,
+         .samples = 1,
+         .whole_attachments = true,
+         .zls_precise = true,
+         .color_count = 1,
+         .color = {c0_prev},
+         .depth = ds_prev,
+         .stencil = ds_prev,
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color[0] = c0_next;
+      next.depth = ds_next;
+      next.stencil = ds_next;
+
+      struct hk_pass_merge_subset_result res;
+
+      /* Positive: LOAD/NONE x STORE/NONE on mismatched view, plus extra slot. */
+      const VkAttachmentLoadOp ok_loads[] = {
+         VK_ATTACHMENT_LOAD_OP_LOAD,
+         VK_ATTACHMENT_LOAD_OP_NONE,
+      };
+      const VkAttachmentStoreOp ok_stores[] = {
+         VK_ATTACHMENT_STORE_OP_STORE,
+         VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      for (unsigned li = 0; li < sizeof(ok_loads) / sizeof(ok_loads[0]); ++li) {
+         for (unsigned si = 0; si < sizeof(ok_stores) / sizeof(ok_stores[0]); ++si) {
+            struct hk_pass_merge_pass_desc n = next;
+            n.color[0].load_op = ok_loads[li];
+            n.color[0].store_op = ok_stores[si];
+            CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &n, &res) ==
+                  NULL);
+            CHECK(res.deferred_color_mask == 0x1);
+            CHECK(res.active_color_mask == 0x0);
+            CHECK(res.active_depth && res.active_stencil && res.is_subset);
+            CHECK(!res.color_added && !res.color_eot_changed &&
+                  !res.zls_changed);
+         }
+      }
+
+      /* Extra slot beyond prev.color_count also defers cleanly. */
+      {
+         struct hk_pass_merge_pass_desc n = next;
+         n.color_count = 2;
+         n.color[1] = c0_next;
+         n.color[1].iview = (const void *)0x301;
+         CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &n, &res) ==
+               NULL);
+         CHECK(res.deferred_color_mask == 0x3);
+         CHECK(res.active_color_mask == 0x0);
+      }
+
+      /* Works across supported AGX chips; refused on unknown. */
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G16G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G18G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G13G, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_UNKNOWN, &prev, &next, &res) !=
+            NULL);
+
+      /* Negative: CLEAR / DONT_CARE loadOp, DONT_CARE storeOp, resolve, flags,
+       * feedback loop, aliasable, sample mismatch. */
+      struct hk_pass_merge_pass_desc bad_p, bad_n;
+      bad_n = next;
+      bad_n.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].flags = 1;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].layout =
+         VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].aliasable = true;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.color[0].samples = 4;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      /* Negative: mixed shared active colour + deferred colour refused. */
+      bad_p = prev;
+      bad_p.color_count = 2;
+      bad_p.color[1] = c0_prev;
+      bad_p.color[1].iview = (const void *)0x101;
+      bad_n = bad_p;
+      bad_n.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      bad_n.color[1] = c0_next;
+      bad_n.color[1].iview = (const void *)0x301;
+      bad_n.depth = ds_next;
+      bad_n.stencil = ds_next;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
+            NULL);
+
+      /* Negative: prev depth/stencil not stored (materialization needs ZLS). */
+      bad_p = prev;
+      bad_n = next;
+      bad_p.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      bad_n.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
+            NULL);
+
+      bad_p = prev;
+      bad_n = next;
+      bad_p.stencil.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      bad_n.stencil.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
+            NULL);
+
+      /* Negative: secondary CBs, zls_changed, or no active depth/stencil. */
+      bad_n = next;
+      bad_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+
+      bad_n = next;
+      bad_n.depth = (struct hk_pass_merge_att_desc){0};
+      bad_n.stencil = (struct hk_pass_merge_att_desc){0};
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+            NULL);
+   }
+
+   /* Attachment pNext no-op classifier (vk_common_CmdBeginRenderPass always
+    * chains VkRenderingAttachmentFlagsInfoKHR with flags == 0). */
+   {
+      CHECK(hk_pass_merge_att_pnext_is_noop(NULL));
+
+      VkRenderingAttachmentFlagsInfoKHR flags_zero = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = 0,
+      };
+      CHECK(hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      VkRenderingAttachmentFlagsInfoKHR flags_nonzero = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT,
+      };
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_nonzero));
+
+      VkAttachmentFeedbackLoopInfoEXT fb_false = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_FALSE,
+      };
+      CHECK(hk_pass_merge_att_pnext_is_noop(&fb_false));
+
+      VkAttachmentFeedbackLoopInfoEXT fb_true = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_TRUE,
+      };
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&fb_true));
+
+      /* Chained no-op structs pass; chaining a non-noop or unknown fails. */
+      flags_zero.pNext = &fb_false;
+      CHECK(hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      flags_zero.pNext = &fb_true;
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      VkBaseInStructure unknown = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      };
+      flags_zero.pNext = &unknown;
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_zero));
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&unknown));
+   }
+
+   /* A barrier between passes that moved a resident attachment to a
+    * descriptor-readable layout sets prev.descriptor_reachable, which drops
+    * layout_proof and refuses bound descriptor sets/buffers while still
+    * allowing a merge when no descriptor is bound. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {64, 64}},
+         .layer_count = 1,
+         .color_count = 2,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 64,
+         .height = 64,
+      };
+      prev.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x1,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      prev.color[1] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x2,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 1;
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color[1] = (struct hk_pass_merge_att_desc){0};
+
+      bool lp = false;
+      CHECK(hk_pass_merge_resident_excludes_descriptors(AGX_CHIP_G18G, &prev));
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, true, false, &lp) == NULL);
+      CHECK(lp);
+
+      prev.descriptor_reachable = true;
+      CHECK(!hk_pass_merge_resident_excludes_descriptors(AGX_CHIP_G18G, &prev));
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, true, false, &lp) != NULL);
+      CHECK(!lp);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, false, true, &lp) != NULL);
+      CHECK(!lp);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, false, false, &lp) == NULL);
+      CHECK(!lp);
+   }
+
+   /* Part A: remapped superset -> subset (e.g. 8RT + Z + S -> 2RT {rt0, rt2}
+    * + Z + S) and return to 8RT + Z + S. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {128, 128}},
+         .layer_count = 1,
+         .color_count = 8,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 128,
+         .height = 128,
+      };
+      for (uint32_t i = 0; i < 8; ++i) {
+         prev.color[i] = (struct hk_pass_merge_att_desc){
+            .iview = (const void *)(uintptr_t)(0x100 + i),
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 1,
+         };
+      }
+      prev.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x200,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.stencil = prev.depth;
+
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 2;
+      memset(next.color, 0, sizeof(next.color));
+      next.color[0] = prev.color[0];
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color[1] = prev.color[2];
+      next.color[1].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.depth.store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      next.stencil = (struct hk_pass_merge_att_desc){0};
+
+      struct hk_pass_merge_subset_result res;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_remapped);
+      CHECK(!res.color_upgraded);
+      CHECK(res.is_subset);
+      CHECK(res.active_color_mask == ((1u << 0) | (1u << 2)));
+      CHECK(res.color_tile_to_api[0] == 0);
+      CHECK(res.color_tile_to_api[2] == 1);
+      CHECK(res.color_tile_to_api[1] == -1);
+      CHECK(res.active_depth && !res.active_stencil);
+
+      /* Ordered check over remapped subset checks prev[2] against next[1]. */
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) ==
+            NULL);
+      CHECK(lp);
+      next.color[1].layout = VK_IMAGE_LAYOUT_GENERAL;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) !=
+            NULL);
+      next.color[1].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+      /* Negative: duplicate target view in remapped subset refused. */
+      struct hk_pass_merge_pass_desc bad = next;
+      bad.color[1].iview = prev.color[0].iview;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad, &res) !=
+            NULL);
+
+      /* Negative: unknown view not in prev refuses remapped subset (and
+       * upgrade when prev already has views absent from next). */
+      bad = next;
+      bad.color[1].iview = (const void *)0x999;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad, &res) !=
+            NULL);
+   }
+
+   /* Part B: remapped subset -> superset with optional Z/S add
+    * (2RT {rt0, rt2} + z:L- -> 8RT + z:L- + s:L-). */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {128, 128}},
+         .layer_count = 1,
+         .color_count = 2,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 128,
+         .height = 128,
+      };
+      prev.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x300,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.color[1] = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x302,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 8;
+      for (uint32_t i = 0; i < 8; ++i) {
+         next.color[i] = (struct hk_pass_merge_att_desc){
+            .iview = (const void *)(uintptr_t)(0x300 + i),
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 1,
+         };
+      }
+      next.stencil = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+
+      struct hk_pass_merge_subset_result res;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &next, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded);
+      CHECK(!res.color_remapped);
+      CHECK(res.stencil_added);
+      CHECK(!res.depth_added);
+      CHECK(res.prev_to_next_color[0] == 0);
+      CHECK(res.prev_to_next_color[1] == 2);
+      CHECK(res.added_color_mask == (uint8_t)(0xffu & ~((1u << 0) | (1u << 2))));
+      CHECK(res.active_color_mask == 0xffu);
+      CHECK(res.active_depth && res.active_stencil);
+
+      /* Ordered check over upgraded pass verifies added color & stencil slots. */
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) ==
+            NULL);
+      CHECK(lp);
+      next.color[5].layout = VK_IMAGE_LAYOUT_GENERAL;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) !=
+            NULL);
+      CHECK(!lp);
+      next.color[5].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+      /* allow_upgrade=false refuses superset upgrade cleanly. */
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &next, false,
+                                         &res) != NULL);
+
+      /* Pure permutation ({rt0, rt2} -> {rt2, rt0}) uses upgrade path. */
+      struct hk_pass_merge_pass_desc perm = prev;
+      perm.color[0] = prev.color[1];
+      perm.color[1] = prev.color[0];
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &perm, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded);
+      CHECK(res.prev_to_next_color[0] == 1 && res.prev_to_next_color[1] == 0);
+      CHECK(res.added_color_mask == 0);
+
+      /* Negative: MSAA refuses upgrade. */
+      struct hk_pass_merge_pass_desc bad_p = prev, bad_n = next;
+      bad_p.samples = bad_n.samples = 4;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &bad_p, &bad_n, true,
+                                         &res) != NULL);
+
+      /* Negative: added color with DONT_CARE+NONE refused. */
+      bad_n = next;
+      bad_n.color[4].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      bad_n.color[4].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &bad_n, true,
+                                         &res) != NULL);
+
+      /* Negative: added stencil with feedback loop refused. */
+      bad_n = next;
+      bad_n.stencil.feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &bad_n, true,
+                                         &res) != NULL);
+
+      /* Secondary CBs support superset upgrade (color, depth, stencil) and
+       * remapped subsets just like primary passes. */
+      struct hk_pass_merge_pass_desc sec_p = prev, sec_n = next;
+      sec_p.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_n.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_p.depth = (struct hk_pass_merge_att_desc){0};
+      sec_n.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &sec_p, &sec_n, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded && res.depth_added && res.stencil_added);
+      CHECK(res.prev_to_next_color[0] == 0 && res.prev_to_next_color[1] == 2);
+
+      /* Remapped subset back from 8RT -> {rt0, rt2} with secondary CBs. */
+      struct hk_pass_merge_pass_desc sec_sub = sec_p;
+      sec_sub.depth = sec_n.depth;
+      sec_sub.stencil = sec_n.stencil;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &sec_n, &sec_sub, false,
+                                         &res) == NULL);
+      CHECK(res.is_subset && res.color_remapped);
+      CHECK(res.color_tile_to_api[0] == 0 && res.color_tile_to_api[2] == 1);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

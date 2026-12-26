@@ -87,7 +87,17 @@ struct hk_mesh_info {
     * together always agree. */
    bool m5_no_grid_record;
 
-   
+   /* M5: HK_TASK_VARIANT_MAIN does not hold the API task shader, which writes
+    * memory and so must run exactly once per workgroup. It launches the
+    * children and hands on the payload that HK_TASK_VARIANT_SW recorded
+    * (hk_build_m5_task_replay()). */
+   bool m5_task_replay;
+
+   /* G17P: the shader has ray queries, which only its compute variant
+    * (HK_MESH_VARIANT_SW) runs. The hardware variant holds the interface with
+    * the fragment shader and must not be drawn with. */
+   bool rays_in_compute;
+
    /* Task payload slot footprint in bytes:
     * - G17P: software-task ring entry stride
     *   (LIBAGX_TASK_ENTRY_PAYLOAD_B + ALIGN_POT(task_payload_size, 16)).
@@ -95,4 +105,8 @@ struct hk_mesh_info {
     *   ((grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0) +
     *    task_payload_size), passed to agx_vdm_m5_mesh_set_task_payload(). */
    uint32_t payload_size_B;
+
+   /* Per-workgroup global staging stride in bytes for HK_MESH_VARIANT_SW when
+    * outputs + API shared memory exceed 32 KiB threadgroup memory, else 0. */
+   uint32_t sw_staging_stride_B;
 };

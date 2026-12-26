@@ -39,6 +39,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef AGX_GPU_DIAG
+#define AGX_GPU_DIAG 0
+#endif
+
 /* One ABI declaration is shared with the publisher; imports use GetProcAddress. */
 #define AURORA_GPU_BRIDGE_API
 #include "aurora_gpu_bridge.h"
@@ -77,15 +81,20 @@ static agx_kmt_handle g_raw_adapter[AGXW_BRIDGE_MAX_DEVICES];
 static volatile LONG g_local_calls[AGXW_BRIDGE_MAX_DEVICES];
 static volatile LONG g_local_closing[AGXW_BRIDGE_MAX_DEVICES];
 static _Thread_local unsigned g_local_depth[AGXW_BRIDGE_MAX_DEVICES];
-/* Context operations serialize translation, callback, and token retirement.
- * Workers never need the UMD foreground lock. CPU fence waits stay outside. */
-static CRITICAL_SECTION g_context_gate[AGXW_BRIDGE_MAX_DEVICES];
-#define CONTEXT_INVOKE(slot_, call_) \
-   __extension__({ \
-      EnterCriticalSection(&g_context_gate[(slot_)]); \
-      agx_kmt_status _context_status = (call_); \
-      LeaveCriticalSection(&g_context_gate[(slot_)]); \
-      _context_status; \
+/* Per-device lifecycle reader-writer gate: acquired SHARED by all concurrent
+ * context/escape thunks across independent queues (graphics, async compute,
+ * copy, VA paging), and EXCLUSIVE only during bridge_uninstall teardown.
+ * Per-context serialization is enforced independently by g_ctx_slot_lock so
+ * distinct HCONTEXTs run concurrently with zero cross-queue serialization.
+ * CPU fence waits stay outside both locks. */
+static SRWLOCK g_device_gate[AGXW_BRIDGE_MAX_DEVICES];
+static SRWLOCK g_ctx_slot_lock[AGXW_BRIDGE_MAX_DEVICES][AGXW_BRIDGE_MAX_CONTEXTS];
+#define DEVICE_SHARED_INVOKE(slot_, call_)                                     \
+   __extension__({                                                             \
+      AcquireSRWLockShared(&g_device_gate[(slot_)]);                           \
+      agx_kmt_status _dev_status = (call_);                                    \
+      ReleaseSRWLockShared(&g_device_gate[(slot_)]);                           \
+      _dev_status;                                                             \
    })
 
 
@@ -147,6 +156,81 @@ consumer_close(unsigned slot)
 static SRWLOCK g_ctx_lock[AGXW_BRIDGE_MAX_DEVICES];
 static SRWLOCK g_resource_lock[AGXW_BRIDGE_MAX_DEVICES];
 
+/* Lock hierarchy in this translation unit (strict one-way DAG):
+ *   g_device_gate[s] (shared for thunks, exclusive only in uninstall)
+ *     -> g_ctx_slot_lock[s][0..MAX-1] (exclusive, ascending slot index order)
+ *       -> g_ctx_lock[s] / g_resource_lock[s] / g_diag_lock[s] / g_registry_lock
+ *
+ * ctx_acquire_slot() looks up the token's slot index under g_ctx_lock[s],
+ * drops g_ctx_lock[s], acquires g_ctx_slot_lock[s][idx] exclusive, and then
+ * re-verifies token liveness under g_ctx_lock[s]. Because ctx_seq is monotonic
+ * and DestroyContext holds g_ctx_slot_lock[s][idx] across both the runtime
+ * pfnDestroyContextCb callback and agxw_bridge_ctx_free(), no submit/wait/
+ * signal/VA-update can ever observe a destroyed HCONTEXT, while operations on
+ * distinct HCONTEXTs run completely in parallel. */
+static int
+ctx_find_slot_locked(const struct agxw_bridge_provider_core *p, uint32_t token)
+{
+   if (p == NULL || token == 0)
+      return -1;
+   for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i)
+      if (p->ctx[i].in_use && p->ctx[i].token == token)
+         return (int)i;
+   return -1;
+}
+
+static int
+ctx_acquire_slot(unsigned s, const struct agxw_bridge_provider_core *p,
+                 uint32_t token, agxw_ddi_handle *out_handle)
+{
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   int idx = ctx_find_slot_locked(p, token);
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+   if (idx < 0)
+      return -1;
+
+   AcquireSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   const bool still_live =
+      p->ctx[idx].in_use && p->ctx[idx].token == token &&
+      p->ctx[idx].handle != NULL;
+   agxw_ddi_handle hctx =
+      still_live ? (agxw_ddi_handle)p->ctx[idx].handle : NULL;
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   if (!still_live) {
+      ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+      return -1;
+   }
+
+   *out_handle = hctx;
+   return idx;
+}
+
+static void
+ctx_release_slot(unsigned s, int idx)
+{
+   assert(idx >= 0 && (unsigned)idx < AGXW_BRIDGE_MAX_CONTEXTS);
+   ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][idx]);
+}
+
+static bool
+bridge_allocation_private(const struct agx_kmt_allocationinfo2 *info,
+                          uint64_t *size, uint32_t *flags)
+{
+   if (info == NULL || info->pPrivateDriverData == NULL)
+      return false;
+   const struct agxw_alloc_private *priv =
+      (const struct agxw_alloc_private *)info->pPrivateDriverData;
+   if (agxw_alloc_private_validate(priv, info->PrivateDriverDataSize) != 0)
+      return false;
+   *size = priv->size;
+   *flags = priv->flags;
+   return true;
+}
+
+#if AGX_GPU_DIAG >= 2
 /* -------------------------------------------------------------------------
  * Per-provider BO diagnostics.
  *
@@ -298,21 +382,6 @@ diag_take_target_fence_locked(struct agxw_bridge_diag *d,
 }
 
 static bool
-diag_allocation_private(const struct agx_kmt_allocationinfo2 *info,
-                        uint64_t *size, uint32_t *flags)
-{
-   if (info == NULL || info->pPrivateDriverData == NULL)
-      return false;
-   const struct agxw_alloc_private *priv =
-      (const struct agxw_alloc_private *)info->pPrivateDriverData;
-   if (agxw_alloc_private_validate(priv, info->PrivateDriverDataSize) != 0)
-      return false;
-   *size = priv->size;
-   *flags = priv->flags;
-   return true;
-}
-
-static bool
 diag_context_private(const struct agx_kmt_createcontextvirtual *a,
                      uint32_t *priority, uint32_t *flags,
                      uint64_t *usc_exec_base)
@@ -331,6 +400,7 @@ diag_context_private(const struct agx_kmt_createcontextvirtual *a,
    *usc_exec_base = priv->usc_exec_base;
    return true;
 }
+#endif /* AGX_GPU_DIAG >= 2 */
 
 /* Resolve slot -> provider + its callbacks + device handle, with a guard.
  * cb/hRTDevice are set once at install and constant until teardown, so reading
@@ -460,16 +530,19 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
       AGX_KMT_CREATEALLOC_ALLOWNOTZEROED;
    if ((a->Flags & ~create_flags_allowed) != 0)
       return AGXW_STATUS_INVALID_PARAMETER;
+   const bool resource_requested =
+      (a->Flags & AGX_KMT_CREATEALLOC_CREATERESOURCE) != 0;
    uint64_t valid_bytes = 0;
    uint32_t valid_count = 0;
-   uint32_t target_count = 0;
    uint32_t first_flags = 0;
-   if (a != NULL && a->pAllocationInfo2 != NULL) {
+#if AGX_GPU_DIAG >= 2
+   uint32_t target_count = 0;
+   if (a->pAllocationInfo2 != NULL) {
       for (uint32_t i = 0; i < a->NumAllocations; ++i) {
          uint64_t size = 0;
          uint32_t flags = 0;
-         if (!diag_allocation_private(&a->pAllocationInfo2[i], &size,
-                                      &flags))
+         if (!bridge_allocation_private(&a->pAllocationInfo2[i], &size,
+                                        &flags))
             continue;
          if (valid_count == 0)
             first_flags = flags;
@@ -482,8 +555,14 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
             target_count++;
       }
    }
-   const bool resource_requested =
-      (a->Flags & AGX_KMT_CREATEALLOC_CREATERESOURCE) != 0;
+#else
+   if (resource_requested && a->NumAllocations == 1 &&
+       a->pAllocationInfo2 != NULL &&
+       bridge_allocation_private(&a->pAllocationInfo2[0], &valid_bytes,
+                                 &first_flags)) {
+      valid_count = 1;
+   }
+#endif
    AuroraGpuResourceBridge handoff = {
       .struct_size = sizeof(handoff),
       .abi_version = AURORA_GPU_RESOURCE_BRIDGE_ABI_VERSION,
@@ -519,8 +598,8 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
       uint32_t want_flags = 0;
       bool can_degrade =
          a->NumAllocations == 1 && a->pAllocationInfo2 != NULL &&
-         diag_allocation_private(&a->pAllocationInfo2[0], &want_bytes,
-                                 &want_flags) &&
+         bridge_allocation_private(&a->pAllocationInfo2[0], &want_bytes,
+                                   &want_flags) &&
          (want_flags & AGXW_ALLOC_PRIMARY) == 0;
       if (can_degrade) {
          memcpy(&degraded_private, a->pAllocationInfo2[0].pPrivateDriverData,
@@ -535,6 +614,7 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
                           &degraded_private, sizeof(degraded_private)) == 0;
       }
       if (!can_degrade) {
+#if AGX_GPU_DIAG >= 2
          AcquireSRWLockExclusive(&g_diag_lock[s]);
          struct agxw_bridge_diag *rd = &g_diag[s];
          rd->alloc_calls++;
@@ -549,9 +629,11 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
             s, (unsigned long long)refused_call,
             (unsigned long long)want_bytes, want_flags, (unsigned)a->Flags,
             a->NumAllocations);
+#endif
          return AGXW_STATUS_INVALID_PARAMETER;
       }
       degraded = true;
+#if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].alloc_degraded_no_handoff++;
       ReleaseSRWLockExclusive(&g_diag_lock[s]);
@@ -563,6 +645,7 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
             "VM-private create, export will fail cleanly if redeemed)",
             s, (unsigned long long)want_bytes, want_flags,
             degraded_private.flags);
+#endif
    }
 
    struct agxw_alloc_private bridged_private;
@@ -782,6 +865,7 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
    }
    const bool failed = !AGX_KMT_SUCCESS(st) || bad_output;
 
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *d = &g_diag[s];
    const uint64_t call = ++d->alloc_calls;
@@ -794,7 +878,7 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
       for (uint32_t i = 0; i < a->NumAllocations; ++i) {
          uint64_t size = 0;
          uint32_t flags = 0;
-         if (diag_allocation_private(&a->pAllocationInfo2[i], &size, &flags) &&
+         if (bridge_allocation_private(&a->pAllocationInfo2[i], &size, &flags) &&
              size == AGXW_DIAG_TARGET_SIZE)
             diag_add_target_handle_locked(d,
                                           a->pAllocationInfo2[i].hAllocation);
@@ -827,7 +911,14 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
          degraded ? 1u : 0u, donor_handoff ? 1u : 0u,
          (unsigned long long)handoff_allocation_size,
          bad_output ? 1u : 0u);
+#endif
    if (failed) {
+#if AGX_GPU_DIAG < 2
+      if (!resource_requested && a->NumAllocations > 0 &&
+          a->pAllocationInfo2 != NULL)
+         bridge_allocation_private(&a->pAllocationInfo2[0], &valid_bytes,
+                                   &first_flags);
+#endif
       fprintf(stderr,
               "agx_bridge CreateAllocation2 fail: slot=%u st=0x%08x bytes=0x%llx "
               "flags0=0x%x create_flags=0x%x handoff=%u hrt=%p degraded=%u "
@@ -875,6 +966,7 @@ impl_destroy_allocation2(unsigned s, const struct agx_kmt_destroyallocation2 *a)
       .Flags = a->Flags,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDeallocate2Cb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    if (AGX_KMT_SUCCESS(st) && a->phAllocationList != NULL) {
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       for (uint32_t i = 0; i < a->AllocationCount; ++i)
@@ -891,6 +983,7 @@ impl_destroy_allocation2(unsigned s, const struct agx_kmt_destroyallocation2 *a)
                        ? a->phAllocationList[0]
                        : 0),
          (unsigned)a->hResource);
+#endif
    return st;
 }
 
@@ -902,6 +995,7 @@ impl_make_resident(unsigned s, struct agx_kmt_makeresident *a)
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnMakeResidentCb(dev, a));
    const agx_kmt_status returned =
       st == AGXW_HRESULT_E_PENDING ? AGXW_STATUS_PENDING : st;
+#if AGX_GPU_DIAG >= 2
    const bool failed = !AGX_KMT_SUCCESS(returned);
 
    AcquireSRWLockExclusive(&g_diag_lock[s]);
@@ -931,6 +1025,7 @@ impl_make_resident(unsigned s, struct agx_kmt_makeresident *a)
          (unsigned)(a->NumAllocations && a->AllocationList
                        ? a->AllocationList[0]
                        : 0));
+#endif
    return returned; /* E_PENDING remains success-class for the winsys wait */
 }
 
@@ -1034,6 +1129,7 @@ static agx_kmt_status
 impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
 {
    PROVIDER(s);
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *d = &g_diag[s];
    const bool target =
@@ -1041,12 +1137,12 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
    const uint64_t call = ++d->update_calls;
    d->update_target_calls += target;
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
+#endif
 
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL) {
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0) {
+#if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].update_failures++;
       ReleaseSRWLockExclusive(&g_diag_lock[s]);
@@ -1057,6 +1153,7 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
          s, (unsigned long long)call, a->NumOperations, target ? 1u : 0u,
          (unsigned)AGXW_STATUS_INVALID_PARAMETER,
          (unsigned long long)a->FenceValue, a->Flags, (unsigned)a->hContext);
+#endif
       return AGXW_STATUS_INVALID_PARAMETER;
    }
 
@@ -1071,6 +1168,8 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
       .Flags = a->Flags,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnUpdateGpuVirtualAddressCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
+#if AGX_GPU_DIAG >= 2
    const bool failed = !AGX_KMT_SUCCESS(st);
 
    AcquireSRWLockExclusive(&g_diag_lock[s]);
@@ -1099,6 +1198,7 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
          (unsigned)(op0_maps ? op0->Map.hAllocation : 0),
          (unsigned long long)(op0_maps ? op0->Map.BaseAddress : 0),
          (unsigned long long)(op0_maps ? op0->Map.SizeInBytes : 0));
+#endif
    return st;
 }
 
@@ -1106,11 +1206,13 @@ static agx_kmt_status
 impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
 {
    PROVIDER(s);
+#if AGX_GPU_DIAG >= 2
    uint32_t priority = 0;
    uint32_t private_flags = 0;
    uint64_t usc_exec_base = 0;
    const bool private_valid = diag_context_private(
       a, &priority, &private_flags, &usc_exec_base);
+#endif
    struct agxw_ddi_createcontextvirtual c = {
       .NodeOrdinal = a->NodeOrdinal,
       .EngineAffinity = a->EngineAffinity,
@@ -1119,12 +1221,15 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
       .PrivateDriverDataSize = a->PrivateDriverDataSize,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnCreateContextVirtualCb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *diag = &g_diag[s];
    const uint64_t call = ++diag->context_create_calls;
    diag->context_create_callback_failures += !AGX_KMT_SUCCESS(st);
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
+#endif
    if (!AGX_KMT_SUCCESS(st)) {
+#if AGX_GPU_DIAG >= 2
       agx_bridge_valog(
          "QUEUE CreateContextVirtual slot=%u call=%llu stage=callback "
          "status=0x%08x node=%u affinity=0x%08x ddi_flags=0x%08x "
@@ -1133,6 +1238,7 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
          s, (unsigned long long)call, (unsigned)st, a->NodeOrdinal,
          a->EngineAffinity, a->Flags, private_valid ? 1u : 0u, priority,
          private_flags, (unsigned long long)usc_exec_base, c.hContext, 0u);
+#endif
       return st;
    }
 
@@ -1142,6 +1248,7 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
    if (token == 0) {
       struct agxw_ddi_destroycontext d = {.hContext = c.hContext};
       agx_kmt_status cleanup_st = BRIDGE_INVOKE(s, p, cb->pfnDestroyContextCb(dev, &d));
+#if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].context_create_token_failures++;
       g_diag[s].context_destroy_calls++;
@@ -1158,9 +1265,13 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
          a->NodeOrdinal, a->EngineAffinity, a->Flags,
          private_valid ? 1u : 0u, priority, private_flags,
          (unsigned long long)usc_exec_base, c.hContext, 0u);
+#else
+      (void)cleanup_st;
+#endif
       return AGXW_STATUS_INSUFFICIENT_RESOURCES;
    }
    a->hContext = token;
+#if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE CreateContextVirtual slot=%u call=%llu stage=complete "
       "status=0x%08x node=%u affinity=0x%08x ddi_flags=0x%08x "
@@ -1169,6 +1280,7 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
       s, (unsigned long long)call, (unsigned)st, a->NodeOrdinal,
       a->EngineAffinity, a->Flags, private_valid ? 1u : 0u, priority,
       private_flags, (unsigned long long)usc_exec_base, c.hContext, token);
+#endif
    return st;
 }
 
@@ -1176,14 +1288,15 @@ static agx_kmt_status
 impl_destroy_context(unsigned s, const struct agx_kmt_destroycontext *a)
 {
    PROVIDER(s);
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    const uint64_t call = ++g_diag[s].context_destroy_calls;
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL) {
+#endif
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0) {
+#if AGX_GPU_DIAG >= 2
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].context_destroy_lookup_failures++;
       ReleaseSRWLockExclusive(&g_diag_lock[s]);
@@ -1192,21 +1305,27 @@ impl_destroy_context(unsigned s, const struct agx_kmt_destroycontext *a)
          "status=0x%08x token=0x%08x context=NULL",
          s, (unsigned long long)call, (unsigned)AGXW_STATUS_INVALID_PARAMETER,
          (unsigned)a->hContext);
+#endif
       return AGXW_STATUS_INVALID_PARAMETER;
    }
 
    struct agxw_ddi_destroycontext c = {.hContext = hctx};
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDestroyContextCb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    g_diag[s].context_destroy_callback_failures += !AGX_KMT_SUCCESS(st);
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
+#endif
    AcquireSRWLockExclusive(&g_ctx_lock[s]);
    agxw_bridge_ctx_free(p, a->hContext);
    ReleaseSRWLockExclusive(&g_ctx_lock[s]);
+   ctx_release_slot(s, ctx_slot);
+#if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE DestroyContext slot=%u call=%llu stage=callback "
       "status=0x%08x token=0x%08x context=%p",
       s, (unsigned long long)call, (unsigned)st, (unsigned)a->hContext, hctx);
+#endif
    return st;
 }
 
@@ -1229,23 +1348,68 @@ impl_submit_command(unsigned s, const struct agx_kmt_submitcommand *a)
       .NumHistoryBuffers = a->NumHistoryBuffers,
       .HistoryBufferArray = a->HistoryBufferArray,
    };
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
-      agxw_ddi_handle hctx =
-         (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->BroadcastContext[i]);
-      if (hctx == NULL) {
-         ReleaseSRWLockShared(&g_ctx_lock[s]);
-         return AGXW_STATUS_INVALID_PARAMETER;
-      }
-      c.BroadcastContext[i] = hctx;
-   }
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-
    for (uint32_t i = 0;
         i < a->NumPrimaries && i < AGX_KMT_MAX_WRITTEN_PRIMARIES; ++i)
       c.WrittenPrimaries[i] = a->WrittenPrimaries[i];
 
-   return BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+   if (a->BroadcastContextCount == 1) {
+      agxw_ddi_handle hctx = NULL;
+      int ctx_slot = ctx_acquire_slot(s, p, a->BroadcastContext[0], &hctx);
+      if (ctx_slot < 0)
+         return AGXW_STATUS_INVALID_PARAMETER;
+      c.BroadcastContext[0] = hctx;
+      agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+      ctx_release_slot(s, ctx_slot);
+      return st;
+   }
+
+   int raw_slots[AGX_KMT_MAX_BROADCAST_CONTEXT];
+   int lock_order[AGX_KMT_MAX_BROADCAST_CONTEXT];
+   uint32_t lock_count = 0;
+
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
+      int idx = ctx_find_slot_locked(p, a->BroadcastContext[i]);
+      if (idx < 0) {
+         ReleaseSRWLockShared(&g_ctx_lock[s]);
+         return AGXW_STATUS_INVALID_PARAMETER;
+      }
+      raw_slots[i] = idx;
+      uint32_t pos = 0;
+      while (pos < lock_count && lock_order[pos] < idx)
+         pos++;
+      if (pos == lock_count || lock_order[pos] != idx) {
+         for (uint32_t j = lock_count; j > pos; --j)
+            lock_order[j] = lock_order[j - 1];
+         lock_order[pos] = idx;
+         lock_count++;
+      }
+   }
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   for (uint32_t i = 0; i < lock_count; ++i)
+      AcquireSRWLockExclusive(&g_ctx_slot_lock[s][lock_order[i]]);
+
+   bool all_live = true;
+   AcquireSRWLockShared(&g_ctx_lock[s]);
+   for (uint32_t i = 0; i < a->BroadcastContextCount; ++i) {
+      const int idx = raw_slots[i];
+      if (!p->ctx[idx].in_use || p->ctx[idx].token != a->BroadcastContext[i] ||
+          p->ctx[idx].handle == NULL) {
+         all_live = false;
+         break;
+      }
+      c.BroadcastContext[i] = (agxw_ddi_handle)p->ctx[idx].handle;
+   }
+   ReleaseSRWLockShared(&g_ctx_lock[s]);
+
+   agx_kmt_status st = AGXW_STATUS_INVALID_PARAMETER;
+   if (all_live)
+      st = BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
+
+   for (uint32_t i = lock_count; i > 0; --i)
+      ReleaseSRWLockExclusive(&g_ctx_slot_lock[s][lock_order[i - 1]]);
+   return st;
 }
 
 static agx_kmt_status
@@ -1258,6 +1422,7 @@ impl_create_syncobj2(unsigned s, struct agx_kmt_createsyncobj2 *a)
       a->Info = c.Info; /* carries FenceValueCPU/GPUVirtualAddress out */
       a->hSyncObject = c.hSyncObject;
    }
+#if AGX_GPU_DIAG >= 2
    const bool bad_output = AGX_KMT_SUCCESS(st) && c.hSyncObject == 0;
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *diag = &g_diag[s];
@@ -1284,6 +1449,7 @@ impl_create_syncobj2(unsigned s, struct agx_kmt_createsyncobj2 *a)
          ? c.Info.MonitoredFence.EngineAffinity
          : 0,
       bad_output ? 1u : 0u);
+#endif
    return st;
 }
 
@@ -1293,6 +1459,7 @@ impl_destroy_syncobj(unsigned s, const struct agx_kmt_destroysyncobj *a)
    PROVIDER(s);
    struct agxw_ddi_destroysyncobj c = {.hSyncObject = a->hSyncObject};
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDestroySynchronizationObjectCb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *diag = &g_diag[s];
    const uint64_t call = ++diag->sync_destroy_calls;
@@ -1301,6 +1468,7 @@ impl_destroy_syncobj(unsigned s, const struct agx_kmt_destroysyncobj *a)
    agx_bridge_valog(
       "QUEUE DestroySyncObject slot=%u call=%llu status=0x%08x sync=0x%08x",
       s, (unsigned long long)call, (unsigned)st, (unsigned)a->hSyncObject);
+#endif
    return st;
 }
 
@@ -1308,6 +1476,7 @@ static agx_kmt_status
 impl_signal_from_cpu(unsigned s, const struct agx_kmt_signalsyncfromcpu *a)
 {
    PROVIDER(s);
+#if AGX_GPU_DIAG >= 2
    const agx_kmt_handle first_handle =
       a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
    const uint64_t first_value =
@@ -1315,16 +1484,19 @@ impl_signal_from_cpu(unsigned s, const struct agx_kmt_signalsyncfromcpu *a)
    agx_bridge_valog(
       "QUEUE SignalSyncCpu slot=%u stage=entry count=%u first_sync=0x%08x first_value=%llu",
       s, a->ObjectCount, first_handle, (unsigned long long)first_value);
+#endif
    struct agxw_ddi_signalsyncfromcpu c = {
       .ObjectCount = a->ObjectCount,
       .ObjectHandleArray = a->ObjectHandleArray,
       .FenceValueArray = a->FenceValueArray,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSignalSynchronizationObjectFromCpuCb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE SignalSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, a->ObjectCount, first_handle,
       (unsigned long long)first_value);
+#endif
    return st;
 }
 
@@ -1332,6 +1504,7 @@ static agx_kmt_status
 impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
 {
    PROVIDER(s);
+#if AGX_GPU_DIAG >= 2
    const agx_kmt_handle first_handle =
       a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
    const uint64_t first_value =
@@ -1340,6 +1513,7 @@ impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
       "QUEUE WaitSyncCpu slot=%u stage=entry count=%u first_sync=0x%08x first_value=%llu event=%p flags=0x%08x",
       s, a->ObjectCount, first_handle, (unsigned long long)first_value,
       a->hAsyncEvent, a->Flags);
+#endif
    struct agxw_ddi_waitsyncfromcpu c = {
       .ObjectCount = a->ObjectCount,
       .ObjectHandleArray = a->ObjectHandleArray,
@@ -1348,10 +1522,12 @@ impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
       .Flags = a->Flags,
    };
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromCpuCb(dev, &c));
+#if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE WaitSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, a->ObjectCount, first_handle,
       (unsigned long long)first_value);
+#endif
    return st;
 }
 
@@ -1359,11 +1535,9 @@ static agx_kmt_status
 impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
 {
    PROVIDER(s);
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL)
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0)
       return AGXW_STATUS_INVALID_PARAMETER;
 
    struct agxw_ddi_signalsyncfromgpu c = {
@@ -1372,6 +1546,7 @@ impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .MonitoredFenceValueArray = a->MonitoredFenceValueArray,
    };
+#if AGX_GPU_DIAG >= 2
    const agx_kmt_handle first_handle =
       a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
    const uint64_t first_value =
@@ -1381,11 +1556,15 @@ impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
       "QUEUE SignalSyncGpu slot=%u stage=entry context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)(uintptr_t)hctx, a->ObjectCount, first_handle,
       (unsigned long long)first_value);
+#endif
    agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
+#if AGX_GPU_DIAG >= 2
    agx_bridge_valog(
       "QUEUE SignalSyncGpu slot=%u stage=return status=0x%08x context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, (unsigned)(uintptr_t)hctx, a->ObjectCount,
       first_handle, (unsigned long long)first_value);
+#endif
    return st;
 }
 
@@ -1393,11 +1572,9 @@ static agx_kmt_status
 impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
 {
    PROVIDER(s);
-   AcquireSRWLockShared(&g_ctx_lock[s]);
-   agxw_ddi_handle hctx =
-      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hContext);
-   ReleaseSRWLockShared(&g_ctx_lock[s]);
-   if (hctx == NULL)
+   agxw_ddi_handle hctx = NULL;
+   int ctx_slot = ctx_acquire_slot(s, p, a->hContext, &hctx);
+   if (ctx_slot < 0)
       return AGXW_STATUS_INVALID_PARAMETER;
 
    struct agxw_ddi_waitsyncfromgpu c = {
@@ -1406,7 +1583,9 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .MonitoredFenceValueArray = a->MonitoredFenceValueArray,
    };
-   return BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
+   ctx_release_slot(s, ctx_slot);
+   return st;
 }
 
 /* -------------------------------------------------------------------------
@@ -1474,22 +1653,22 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
    static agx_kmt_status AGX_KMT_API bt_uva_##N(                              \
       const struct agx_kmt_updategpuva *a)                                     \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_update_gpuva((N), a)));                                        \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_update_gpuva((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ccv_##N(                              \
       struct agx_kmt_createcontextvirtual *a)                                  \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_create_context_virtual((N), a)));                             \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_create_context_virtual((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_dc_##N(                               \
       const struct agx_kmt_destroycontext *a)                                  \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_destroy_context((N), a)));                                     \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_destroy_context((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_sc_##N(                               \
       const struct agx_kmt_submitcommand *a)                                   \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_command((N), a)));                                      \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_submit_command((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_cso2_##N(                             \
       struct agx_kmt_createsyncobj2 *a)                                        \
@@ -1514,17 +1693,17 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
    static agx_kmt_status AGX_KMT_API bt_sgpu_##N(                             \
       const struct agx_kmt_signalsyncfromgpu *a)                              \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_signal_from_gpu((N), a)));                                     \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_signal_from_gpu((N), a))); \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_wgpu_##N(                             \
       const struct agx_kmt_waitsyncfromgpu *a)                                \
    {                                                                           \
-      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_wait_from_gpu((N), a)));                                       \
+      return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_wait_from_gpu((N), a))); \
    }
 
 #define GEN_ESCAPE(N) \
    static agx_kmt_status AGX_KMT_API bt_esc_##N(const struct agx_kmt_escape *a) \
-   { return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_escape((N), a))); }
+   { return CONSUMER_INVOKE((N), DEVICE_SHARED_INVOKE((N), impl_escape((N), a))); }
 
 #define INST(N)                                                                \
    case (N):                                                                   \
@@ -1629,29 +1808,58 @@ install_slot(struct agx_d3dkmt_fns *f, unsigned slot)
  * bridge mode where ws->device is a sentinel.  Throttled, because DXVK
  * re-queries the budget frequently and this crosses into the kernel.
  * ------------------------------------------------------------------------- */
-uint64_t
-agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+#define AGX_POOL_CACHE_SLOTS 8u
+
+struct agx_pool_cache_entry {
+   bool valid;
+   bool ok;
+   uint64_t luid_key;
+   ULONGLONG deadline;
+   uint64_t bytes;
+};
+
+static SRWLOCK g_pool_cache_lock = SRWLOCK_INIT;
+static struct agx_pool_cache_entry g_pool_cache[AGX_POOL_CACHE_SLOTS];
+
+bool
+agx_d3dkmt_query_pool_free_bytes(struct agx_device *dev, uint64_t *out_bytes)
 {
-   static ULONGLONG cache_deadline;
-   static uint64_t cache_value;
    struct agx_d3dkmt_winsys *ws;
    struct {
       struct agxw_escape_header header;
       struct agxw_escape_pool pool;
    } blob;
    struct agx_kmt_escape escape;
-   ULONGLONG now;
 
-   if (dev == NULL)
-      return 0;
-   now = GetTickCount64();
-   if (cache_deadline != 0 && now < cache_deadline)
-      return cache_value;
+   if (out_bytes != NULL)
+      *out_bytes = 0;
+   if (dev == NULL || dev->hdev == NULL)
+      return false;
 
    ws = agx_d3dkmt_ws(dev);
    if (ws == NULL || ws->fns.Escape == NULL || ws->adapter == 0)
-      return 0;
+      return false;
 
+   const uint64_t luid_key =
+      ((uint64_t)(uint32_t)ws->luid.HighPart << 32) | ws->luid.LowPart;
+   const ULONGLONG now = GetTickCount64();
+
+   AcquireSRWLockShared(&g_pool_cache_lock);
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key &&
+          g_pool_cache[i].deadline != 0 && now < g_pool_cache[i].deadline) {
+         const bool cached_ok = g_pool_cache[i].ok;
+         const uint64_t cached_bytes = g_pool_cache[i].bytes;
+         ReleaseSRWLockShared(&g_pool_cache_lock);
+         if (out_bytes != NULL)
+            *out_bytes = cached_ok ? cached_bytes : 0;
+         return cached_ok;
+      }
+   }
+   ReleaseSRWLockShared(&g_pool_cache_lock);
+
+   /* Issue the read-only adapter-scoped escape outside g_pool_cache_lock so
+    * this lock never nests outside bridge g_device_gate or kernel calls. */
    memset(&blob, 0, sizeof(blob));
    blob.header.magic = AGXW_ESCAPE_MAGIC;
    blob.header.version = AGXW_ESCAPE_VERSION;
@@ -1660,23 +1868,65 @@ agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
 
    memset(&escape, 0, sizeof(escape));
    escape.hAdapter = ws->adapter;
-   escape.hDevice = 0; /* adapter-scoped: ws->device is a bridge sentinel */
+   escape.hDevice = 0; /* adapter-scoped: ws->device may be a bridge sentinel */
    escape.pPrivateDriverData = &blob;
    escape.PrivateDriverDataSize = (uint32_t)sizeof(blob);
 
-   if (!AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) || blob.header.status != 0) {
-      /* Fail soft: caller keeps its previous (synthetic) budget. Re-probe
-       * after the throttle so a late BackingPoolReady is picked up. */
-      cache_deadline = now + 500ull;
-      cache_value = 0;
-      return 0;
+   bool ok = false;
+   uint64_t free_bytes = 0;
+   if (AGX_KMT_SUCCESS(ws->fns.Escape(&escape)) && blob.header.status == 0 &&
+       blob.pool.page_size > 0) {
+      const uint64_t free_pages = (uint64_t)blob.pool.cached_free_pages +
+                                  (uint64_t)blob.pool.noncached_free_pages;
+      if (free_pages <= UINT64_MAX / (uint64_t)blob.pool.page_size) {
+         free_bytes = free_pages * (uint64_t)blob.pool.page_size;
+         ok = true;
+      }
    }
 
-   cache_value = ((uint64_t)blob.pool.cached_free_pages +
-                  (uint64_t)blob.pool.noncached_free_pages) *
-                 (uint64_t)blob.pool.page_size;
-   cache_deadline = now + 200ull;
-   return cache_value;
+   /* Date the TTL from before the escape so a slow call cannot extend reuse.
+    * On failure, back off for 500 ms so a late BackingPoolReady is picked up. */
+   const ULONGLONG next_deadline = now + (ok ? 200ull : 500ull);
+   AcquireSRWLockExclusive(&g_pool_cache_lock);
+   unsigned slot = 0;
+   unsigned free_slot = AGX_POOL_CACHE_SLOTS;
+   ULONGLONG oldest_deadline = UINT64_MAX;
+   bool matched = false;
+   for (unsigned i = 0; i < AGX_POOL_CACHE_SLOTS; ++i) {
+      if (g_pool_cache[i].valid && g_pool_cache[i].luid_key == luid_key) {
+         slot = i;
+         matched = true;
+         break;
+      }
+      if (!g_pool_cache[i].valid) {
+         if (free_slot == AGX_POOL_CACHE_SLOTS)
+            free_slot = i;
+      } else if (g_pool_cache[i].deadline < oldest_deadline) {
+         oldest_deadline = g_pool_cache[i].deadline;
+         slot = i;
+      }
+   }
+   if (!matched && free_slot < AGX_POOL_CACHE_SLOTS)
+      slot = free_slot;
+   g_pool_cache[slot] = (struct agx_pool_cache_entry){
+      .valid = true,
+      .ok = ok,
+      .luid_key = luid_key,
+      .deadline = next_deadline,
+      .bytes = ok ? free_bytes : 0,
+   };
+   ReleaseSRWLockExclusive(&g_pool_cache_lock);
+
+   if (out_bytes != NULL)
+      *out_bytes = ok ? free_bytes : 0;
+   return ok;
+}
+
+uint64_t
+agx_d3dkmt_pool_free_bytes(struct agx_device *dev)
+{
+   uint64_t bytes = 0;
+   return agx_d3dkmt_query_pool_free_bytes(dev, &bytes) ? bytes : 0;
 }
 
 bool
@@ -1875,11 +2125,10 @@ agx_d3dkmt_bridge_install_common(struct agx_d3dkmt_winsys *ws,
 
    AcquireSRWLockExclusive(&g_registry_lock);
    int slot = agxw_bridge_provider_alloc(&g_registry, b->callbacks, b->hRTDevice);
-   if (slot >= 0 && !InitializeCriticalSectionEx(&g_context_gate[slot], 0, 0)) {
-      agxw_bridge_provider_free(&g_registry, (unsigned)slot);
-      slot = -1;
-   }
    if (slot >= 0) {
+      InitializeSRWLock(&g_device_gate[slot]);
+      for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i)
+         InitializeSRWLock(&g_ctx_slot_lock[slot][i]);
       g_publisher[slot] = umd;
       g_raw_adapter[slot] = ws->adapter;
       g_raw_escape[slot] = ws->fns.Escape;
@@ -1897,9 +2146,11 @@ agx_d3dkmt_bridge_install_common(struct agx_d3dkmt_winsys *ws,
       return false;
    }
 
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockExclusive(&g_diag_lock[slot]);
    memset(&g_diag[slot], 0, sizeof(g_diag[slot]));
    ReleaseSRWLockExclusive(&g_diag_lock[slot]);
+#endif
 
    install_slot(&ws->fns, (unsigned)slot);
    ws->device = agxw_bridge_sentinel_for_slot((unsigned)slot);
@@ -1924,8 +2175,18 @@ agx_d3dkmt_bridge_install_direct(struct agx_d3dkmt_winsys *ws,
 bool
 agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 {
+   static const char *const kBridgeModules[] = {
+      AURORA_GPU_BRIDGE_MODULE,
+      "AuroraD3D11Triton_arm64.dll",
+      "AuroraD3D11Triton_ec.dll",
+      "AuroraD3D11Triton_x86.dll",
+   };
    HMODULE umd = NULL;
-   if (!GetModuleHandleExA(0, AURORA_GPU_BRIDGE_MODULE, &umd)) {
+   for (unsigned i = 0; i < ARRAY_SIZE(kBridgeModules); ++i) {
+      if (GetModuleHandleExA(0, kBridgeModules[i], &umd))
+         break;
+   }
+   if (umd == NULL) {
       fprintf(stderr, "agx_d3dkmt_bridge: %s not loaded in this process\n",
               AURORA_GPU_BRIDGE_MODULE);
       return false;
@@ -1991,6 +2252,10 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
    /* No registry/context lock held: entered callbacks may still need them. */
    consumer_close(slot);
 
+   /* Exclusive device-lifecycle barrier: guarantees zero concurrent thunks
+    * remain in flight before inspecting counts and tearing down the slot. */
+   AcquireSRWLockExclusive(&g_device_gate[slot]);
+
    AcquireSRWLockShared(&g_registry_lock);
    const struct agxw_bridge_provider_core *provider =
       agxw_bridge_provider_get(&g_registry, slot);
@@ -1998,6 +2263,7 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
    const unsigned live_contexts = agxw_bridge_ctx_count(provider);
    ReleaseSRWLockShared(&g_registry_lock);
    if (live_resources != 0 || live_contexts != 0) {
+      ReleaseSRWLockExclusive(&g_device_gate[slot]);
       agx_bridge_valog("BRIDGE PRESERVED slot=%u resources=%u contexts=%u; "
                        "cleanup incomplete, retaining owner and module",
                        slot, live_resources, live_contexts);
@@ -2007,6 +2273,7 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
       return;
    }
 
+#if AGX_GPU_DIAG >= 2
    AcquireSRWLockShared(&g_diag_lock[slot]);
    const struct agxw_bridge_diag *summary = &g_diag[slot];
    agx_bridge_valog(
@@ -2055,8 +2322,15 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
       (unsigned long long)summary->sync_destroy_calls,
       (unsigned long long)summary->sync_destroy_failures);
    ReleaseSRWLockShared(&g_diag_lock[slot]);
+#endif
 
-   DeleteCriticalSection(&g_context_gate[slot]);
+   /* Release the exclusive device gate before freeing the slot in g_registry:
+    * consumer_close(slot) already keeps g_local_closing[slot] == 1 until a
+    * future install completes, and unlocking first prevents a racing
+    * bridge_install_common() reusing this slot from re-initializing
+    * g_device_gate[slot] while it is still held. */
+   ReleaseSRWLockExclusive(&g_device_gate[slot]);
+
    AcquireSRWLockExclusive(&g_registry_lock);
    HMODULE publisher = g_publisher[slot];
    g_publisher[slot] = NULL;
@@ -2073,6 +2347,13 @@ agx_d3dkmt_bridge_log_paging_wait(
    const struct agx_d3dkmt_winsys *ws,
    enum agx_d3dkmt_bridge_wait_stage stage, uint64_t fence_value, int result)
 {
+#if AGX_GPU_DIAG < 2
+   (void)ws;
+   (void)stage;
+   (void)fence_value;
+   (void)result;
+   return;
+#else
    if (ws == NULL || !agxw_bridge_is_sentinel(ws->device))
       return;
    const unsigned slot = agxw_bridge_slot_of_sentinel(ws->device);
@@ -2095,6 +2376,7 @@ agx_d3dkmt_bridge_log_paging_wait(
          stage == AGX_D3DKMT_BRIDGE_WAIT_MAKE_RESIDENT ? "MakeResident"
                                                        : "UpdateGpuVA",
          target ? 1u : 0u, (unsigned long long)fence_value, result);
+#endif
 }
 
 const void *

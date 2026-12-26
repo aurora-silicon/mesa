@@ -7,6 +7,7 @@
 #include "poly/geometry.h"
 #include "agx_pack.h"
 #include "libagx_dgc.h"
+#include "trace_rays.h"
 
 /*
  * To implement drawIndirectCount generically, we dispatch a kernel to
@@ -79,13 +80,7 @@ libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc)
       constant struct libagx_indirect_ia_stats_desc *st =
          (constant struct libagx_indirect_ia_stats_desc *)(uintptr_t)
             desc->ia_stats_desc;
-      uint32_t count = desc->max_draw_count;
-      if (desc->count_buffer) {
-         uint32_t raw_count =
-            *(const global uint32_t *)(uintptr_t)desc->count_buffer;
-         if (raw_count < count)
-            count = raw_count;
-      }
+      const uint32_t count = libagx_indirect_vdm_effective_count(desc);
       const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
       const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
       uint32_t v = 0u, p = 0u;
@@ -149,6 +144,7 @@ libagx_build_indirect_vdm_coalesce(
    constant struct libagx_indirect_vdm_coalesce_desc *desc)
 {
    local struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
@@ -180,7 +176,8 @@ libagx_build_indirect_vdm_coalesce(
 
    if (num_nonempty == 0u) {
       libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, 0u, sh_cmd,
-                                              sh_run_start, sh_run_end);
+                                              sh_orig_lid, sh_run_start,
+                                              sh_run_end);
       return;
    }
 
@@ -202,13 +199,17 @@ libagx_build_indirect_vdm_coalesce(
          libagx_commit_ia_stats(st, wg_v, wg_p);
    }
 
-   if (nonempty)
+   if (nonempty) {
       sh_cmd[compact_idx] = cmd;
+      sh_orig_lid[compact_idx] = (uint16_t)lid;
+   }
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint32_t is_start = 0u, is_end = 0u;
+   /* Draws with distinct gl_DrawID cannot be merged into one instanced draw. */
    const bool allow_merge =
-      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u;
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u &&
+      desc->base.draw_ids_out == 0u;
    libagx_indirect_vdm_coalesce_chunk_classify(
       sh_cmd, lid, num_nonempty, allow_merge, &is_start, &is_end);
    uint32_t num_runs = 0u;
@@ -236,11 +237,12 @@ libagx_build_indirect_vdm_coalesce(
 
    if (desc->ioto_bump_va && desc->base.ioto_out) {
       libagx_indirect_vdm_coalesce_chunk_emit_at(
-         desc, wg, lid, count, sh_emit_runs, sh_cmd, sh_run_start, sh_run_end,
-         (uint64_t)sh_ioto_off);
+         desc, wg, lid, count, sh_emit_runs, sh_cmd, sh_orig_lid, sh_run_start,
+         sh_run_end, (uint64_t)sh_ioto_off);
    } else {
       libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
-                                              sh_cmd, sh_run_start, sh_run_end);
+                                              sh_cmd, sh_orig_lid, sh_run_start,
+                                              sh_run_end);
    }
 }
 
@@ -259,6 +261,22 @@ libagx_patch_vdm_indirect_count(
 {
    libagx_vdm_patch_indirect_count_impl(state, spans, draw_count, num_spans,
                                         max_draw_count, link_w0, link_w1);
+}
+
+/*
+ * Batched form of libagx_patch_vdm_indirect_count(): patches VDM stream-link
+ * truncation sites accumulated across consecutive DrawIndirectCount and
+ * graphics vkCmdExecuteGeneratedCommandsEXT() calls in one pre-graphics launch.
+ */
+KERNEL(64)
+libagx_patch_vdm_indirect_count_batch(
+   global struct libagx_vdm_truncate_job *jobs, uint32_t count)
+{
+   const uint32_t idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   libagx_vdm_patch_indirect_count_job(jobs + idx);
 }
 
 /*
@@ -314,6 +332,8 @@ libagx_draw_indirect_byte_count(global VkDrawIndirectCommand *out,
  * object workgroup; patch its object thread counts before the render runs and
  * publish whether the draw executes, which the task shader checks on entry
  * (a disabled draw keeps one workgroup, which launches no mesh children).
+ * Without a flag, the grid is that of a software task record, empty for a
+ * disabled draw, and the record itself says so (libagx_task_setup).
  */
 KERNEL(1)
 libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
@@ -331,7 +351,70 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    record[0] = enabled ? grid[0] * local_x : local_x;
    record[1] = enabled ? grid[1] * local_y : local_y;
    record[2] = enabled ? grid[2] * local_z : local_z;
-   *flag = enabled ? 1 : 0;
+   if (flag)
+      *flag = enabled ? 1 : 0;
+}
+
+/* Add to a 64-bit report using native 32-bit atomics, including the carry. */
+static inline void
+libagx_add_statistic(global uint32_t *statistic, uint64_t value)
+{
+   uint32_t low = value;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (value >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
+}
+
+/* Sum over the subgroup, in its last lane only. Each part has room for the
+ * carries of all lanes. */
+static inline uint64_t
+libagx_last_lane_sum(uint64_t value)
+{
+   uint32_t lo = value & 0xffffff;
+   uint32_t mid = (value >> 24) & 0xffffff;
+   uint32_t hi = value >> 48;
+   lo += sub_group_scan_exclusive_add(lo);
+   mid += sub_group_scan_exclusive_add(mid);
+   hi += sub_group_scan_exclusive_add(hi);
+   return lo + ((uint64_t)mid << 24) + ((uint64_t)hi << 48);
+}
+
+/*
+ * libagx_increment_ia() for the records of a multi-draw from first_draw on,
+ * one per invocation. `draws` is the first of them; the optional draw_count is
+ * the whole multi-draw's. Disabled statistics are the scratch page.
+ */
+KERNEL(32)
+libagx_increment_ia_multi(global uint32_t *ia_vertices,
+                          global uint32_t *ia_primitives,
+                          global uint32_t *vs_invocations,
+                          global uint32_t *c_prims, global uint32_t *c_invs,
+                          constant uint32_t *draws,
+                          constant uint32_t *draw_count, uint32_t first_draw,
+                          uint32_t max_draws, uint32_t stride_el,
+                          enum mesa_prim prim)
+{
+   const uint32_t draw = cl_global_id.x;
+   uint32_t active = max_draws;
+   if (draw_count)
+      active = libagx_indirect_draws_left(*draw_count, first_draw, max_draws);
+
+   struct libagx_ia_count count = {0, 0};
+   if (draw < active) {
+      const uint2 record = vload2(0, draws + (uint64_t)draw * stride_el);
+      count = libagx_draw_ia_count(record.x, record.y, prim);
+   }
+
+   const uint64_t vertices = libagx_last_lane_sum(count.vertices);
+   const uint64_t primitives = libagx_last_lane_sum(count.primitives);
+   if (get_sub_group_local_id() == get_sub_group_size() - 1u && vertices) {
+      libagx_add_statistic(ia_vertices, vertices);
+      libagx_add_statistic(vs_invocations, vertices);
+      libagx_add_statistic(ia_primitives, primitives);
+      libagx_add_statistic(c_prims, primitives);
+      libagx_add_statistic(c_invs, primitives);
+   }
 }
 
 /* Account for one view's task dispatch. An indirect or conditional draw
@@ -345,15 +428,9 @@ libagx_m5_count_task_invocations(constant uint32_t *grid,
    if (execute && !*execute)
       return;
 
-   /* A single legal task draw can reach 2^32 invocations. Accumulate the
-    * 64-bit report using native 32-bit atomics, including the carry when
-    * earlier draws have already incremented the low word. */
-   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
-   uint32_t low = invocations;
-   uint32_t previous = atomic_add(statistic, low);
-   uint32_t high = (invocations >> 32) + (previous + low < previous);
-   if (high)
-      atomic_add(statistic + 1, high);
+   /* A single legal task draw can reach 2^32 invocations. */
+   libagx_add_statistic(statistic,
+                        (uint64_t)local_size * grid[0] * grid[1] * grid[2]);
 }
 
 /*
@@ -389,6 +466,192 @@ libagx_task_setup(global struct libagx_task_record *rec,
       rec->dispatch[i] = enabled ? grid[i] : 0;
 }
 
+/* Prepare the compute mesh conservative rasterization dispatch: resolve the
+ * workgroup grid (from a software task record or an indirect/predicated mesh
+ * grid), allocate the unwelded vertex buffer (and optional staging buffer) from
+ * the geometry heap, zero the draw command, and write the indirect-local grid. */
+static inline void
+mesh_conservative_prep_one(
+   global struct libagx_mesh_conservative_params *params,
+   global struct poly_vertex_params *vp,
+   global uint32_t *out_dispatch,
+   global struct poly_heap *heap,
+   constant struct libagx_mesh_conservative_prep_info *info)
+{
+   global uint32_t *draw_cmd = (global uint32_t *)(uintptr_t)params->draw_cmd;
+   draw_cmd[0] = 0;
+   draw_cmd[1] = 1;
+   draw_cmd[2] = 0;
+   draw_cmd[3] = 0;
+
+   uint32_t gx = 0, gy = 0, gz = 0;
+   if (info->task_rec) {
+      constant struct libagx_task_record *rec =
+         (constant struct libagx_task_record *)(uintptr_t)info->task_rec;
+      gx = rec->max_children;
+      gy = rec->task_count;
+      gz = 1;
+   } else {
+      bool enabled = true;
+      if (info->draw_count) {
+         constant uint32_t *dc =
+            (constant uint32_t *)(uintptr_t)info->draw_count;
+         enabled = enabled && info->draw_index < *dc;
+      }
+      if (info->predicate) {
+         constant uint32_t *pred =
+            (constant uint32_t *)(uintptr_t)info->predicate;
+         enabled = enabled && ((*pred != 0) != (info->inverted != 0));
+      }
+      if (enabled && info->grid) {
+         constant uint32_t *g = (constant uint32_t *)(uintptr_t)info->grid;
+         gx = g[0];
+         gy = g[1];
+         gz = g[2];
+      }
+   }
+
+   uint32_t vpp = info->verts_per_prim;
+   uint64_t total_wgs = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
+   uint64_t max_tris = total_wgs * (uint64_t)info->max_primitives_out;
+   uint64_t threads_x = (uint64_t)gx * (uint64_t)info->local_x;
+   uint64_t threads_y = (uint64_t)gy * (uint64_t)info->local_y;
+   uint64_t threads_z = (uint64_t)gz * (uint64_t)info->local_z;
+   bool ok = vpp != 0 && total_wgs != 0 && max_tris != 0 &&
+             max_tris <= (UINT32_MAX / vpp) &&
+             threads_x <= UINT32_MAX && threads_y <= UINT32_MAX &&
+             threads_z <= UINT32_MAX;
+
+   uint32_t out_offs = 0, stage_offs = 0;
+   if (ok) {
+      uint64_t out_bytes = max_tris * (uint64_t)vpp * (uint64_t)info->vert_stride_B;
+      ok &= poly_heap_try_alloc_offs(heap, out_bytes, &out_offs);
+      if (ok && info->staging_stride_B) {
+         uint64_t stage_bytes = total_wgs * (uint64_t)info->staging_stride_B;
+         ok &= poly_heap_try_alloc_offs(heap, stage_bytes, &stage_offs);
+      }
+   }
+
+   if (!ok) {
+      gx = gy = gz = 0;
+      max_tris = 0;
+      out_offs = stage_offs = 0;
+   }
+
+   uint64_t out_buf = (uint64_t)(uintptr_t)heap->base + out_offs;
+   draw_cmd[0] = ok ? (uint32_t)(max_tris * (uint64_t)vpp) : 0u;
+   params->output_buffer = out_buf;
+   params->staging_buffer =
+      info->staging_stride_B ? ((uint64_t)(uintptr_t)heap->base + stage_offs)
+                             : 0;
+   params->max_triangles = (uint32_t)max_tris;
+   params->staging_stride_B = info->staging_stride_B;
+   vp->output_buffer = out_buf;
+
+   out_dispatch[0] = gx * info->local_x;
+   out_dispatch[1] = gy * info->local_y;
+   out_dispatch[2] = gz * info->local_z;
+   out_dispatch[3] = info->local_x;
+   out_dispatch[4] = info->local_y;
+   out_dispatch[5] = info->local_z;
+}
+
+KERNEL(1)
+libagx_mesh_conservative_prep(
+   global struct libagx_mesh_conservative_params *params,
+   global struct poly_vertex_params *vp,
+   global uint32_t *out_dispatch,
+   global struct poly_heap *heap,
+   constant struct libagx_mesh_conservative_prep_info *info)
+{
+   mesh_conservative_prep_one(params, vp, out_dispatch, heap, info);
+}
+
+KERNEL(64)
+libagx_mesh_conservative_prep_batch(
+   constant struct libagx_mesh_conservative_prep_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_mesh_conservative_prep_job j = jobs[idx];
+   mesh_conservative_prep_one(
+      (global struct libagx_mesh_conservative_params *)(uintptr_t)j.params,
+      (global struct poly_vertex_params *)(uintptr_t)j.vp,
+      (global uint32_t *)(uintptr_t)j.out_dispatch,
+      (global struct poly_heap *)(uintptr_t)j.heap,
+      (constant struct libagx_mesh_conservative_prep_info *)(uintptr_t)j.info);
+}
+
+static inline void
+mesh_conservative_finish_one(constant uint32_t *draw_cmd,
+                             global struct poly_vertex_params *vp,
+                             global struct poly_geometry_params *p,
+                             global struct poly_heap *heap,
+                             uint32_t max_indices, uint32_t shape_u32,
+                             uint32_t prim_u32)
+{
+   enum poly_gs_shape shape = (enum poly_gs_shape)shape_u32;
+   enum mesa_prim prim = (enum mesa_prim)prim_u32;
+   uint32_t vertex_count = draw_cmd[0];
+   poly_vertex_params_set_draw(vp, vertex_count, 1);
+   poly_geometry_params_set_draw(p, prim, shape, max_indices, vertex_count, 1);
+
+   uint64_t primitives = (uint64_t)p->grid[0];
+   uint32_t index_offs = 0;
+   bool allocated = true;
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      uint64_t indices = primitives * (uint64_t)max_indices;
+      allocated &= poly_heap_try_alloc_offs(
+         heap, min(indices, (uint64_t)UINT32_MAX + 1) * 4u, &index_offs);
+   }
+
+   if (!allocated) {
+      index_offs = 0;
+      p->draw.index_count = 0;
+      poly_vertex_params_set_draw(vp, 0, 0);
+      poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
+   }
+
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      p->draw.first_index = index_offs / 4u;
+      p->output_index_buffer = (global uint *)(heap->base + index_offs);
+   }
+}
+
+/* Finalize poly_vertex_params and poly_geometry_params after HK_MESH_VARIANT_SW
+ * has atomically accumulated its unwelded triangle vertex count into draw_cmd[0].
+ * Preserves vp->output_buffer (already populated by the compute mesh shader). */
+KERNEL(1)
+libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
+                                global struct poly_vertex_params *vp,
+                                global struct poly_geometry_params *p,
+                                global struct poly_heap *heap,
+                                uint32_t max_indices, uint32_t shape_u32,
+                                uint32_t prim_u32)
+{
+   mesh_conservative_finish_one(draw_cmd, vp, p, heap, max_indices, shape_u32,
+                                prim_u32);
+}
+
+KERNEL(64)
+libagx_mesh_conservative_finish_batch(
+   constant struct libagx_mesh_conservative_finish_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_mesh_conservative_finish_job j = jobs[idx];
+   mesh_conservative_finish_one(
+      (constant uint32_t *)(uintptr_t)j.draw_cmd,
+      (global struct poly_vertex_params *)(uintptr_t)j.vp,
+      (global struct poly_geometry_params *)(uintptr_t)j.p,
+      (global struct poly_heap *)(uintptr_t)j.heap,
+      j.max_indices, j.shape_u32, j.prim_u32);
+}
+
 KERNEL(1)
 libagx_conditional_render(global uint32_t *out, constant uint32_t *in,
                           constant uint32_t *predicate, uint32_t words,
@@ -398,6 +661,31 @@ libagx_conditional_render(global uint32_t *out, constant uint32_t *in,
 
    for (uint i = 0; i < words; ++i)
       out[i] = execute ? in[i] : 0;
+}
+
+/*
+ * Batched form of libagx_conditional_render() for multi-draw indirect commands
+ * on AGX2 or fallback paths where the GPU indirect VDM builder is not used:
+ * one parallel dispatch predicates all `drawCount` records in place of N
+ * serialized KERNEL(1) dispatches.
+ */
+KERNEL(32)
+libagx_conditional_render_multi(global uint32_t *out, constant uint32_t *in,
+                                constant uint32_t *predicate,
+                                uint32_t stride_el, uint32_t indexed,
+                                uint32_t inverted)
+{
+   const uint draw = cl_global_id.x;
+   const uint words = indexed ? 5u : 4u;
+   const bool execute = ((*predicate != 0u) != (inverted != 0u));
+   out += (uint64_t)draw * words;
+   in += (uint64_t)draw * stride_el;
+
+   /* Vulkan indirect strides guarantee dword alignment only. */
+   uint4 command = execute ? vload4(0, in) : (uint4)(0);
+   vstore4(command, 0, out);
+   if (indexed)
+      out[4] = execute ? in[4] : 0u;
 }
 
 /*
@@ -526,6 +814,39 @@ libagx_draw_without_adj(global VkDrawIndirectCommand *out,
 }
 
 /*
+ * Reserve geometry heap space for a copy of `count` indices. Returns its offset,
+ * or UINT32_MAX without room, which the heap reset then reports to the driver.
+ */
+static uint
+libagx_alloc_index_copy(global struct poly_heap *heap, uint count,
+                        enum agx_index_size index_size)
+{
+   uint size_B = 0, alloc_B = 0;
+   if (!agx_robust_index_shadow_sizes(count, index_size, &size_B, &alloc_B) ||
+       alloc_B > AGX_ROBUST_INDEX_MAX_COPY_B) {
+      poly_heap_refuse(heap, POLY_HEAP_REFUSED_SIZE);
+      return UINT32_MAX;
+   }
+
+   /* Reserve only while the whole span fits: a failed reservation leaves bottom
+    * unchanged, so parallel draws can neither wrap it nor reuse the storage of
+    * a successful one. */
+   volatile global atomic_uint *bottom =
+      (volatile global atomic_uint *)(&heap->bottom);
+   uint offset = atomic_load(bottom);
+   uint units = alloc_B / POLY_HEAP_UNIT_B;
+   uint capacity = heap->size / POLY_HEAP_UNIT_B;
+   while (poly_heap_large_admission_open(heap) &&
+          poly_heap_allocation_fits(offset, units, capacity)) {
+      if (atomic_compare_exchange_weak(bottom, &offset, offset + units))
+         return offset * POLY_HEAP_UNIT_B;
+   }
+
+   poly_heap_refuse(heap, POLY_HEAP_REFUSED_ROOM);
+   return UINT32_MAX;
+}
+
+/*
  * AGX does not implement robustBufferAccess2 semantics for
  * index buffers, where out-of-bounds indices read as zero. When we
  * dynamically detect index buffer overread (this if-statement), we need
@@ -541,10 +862,10 @@ libagx_draw_without_adj(global VkDrawIndirectCommand *out,
  */
 static struct agx_draw
 libagx_resolve_robust_index(
-   global struct poly_heap *heap, global uint32_t *printf_buffer,
-   constant VkDrawIndexedIndirectCommand *cmd, uint2 counts, uint64_t in_buf_ptr,
-   uint64_t in_buf_range_B, uint64_t scratch, ushort restart,
-   enum agx_primitive topology, enum agx_index_size index_size, uint tid)
+   global struct poly_heap *heap, constant VkDrawIndexedIndirectCommand *cmd,
+   uint2 counts, uint64_t in_buf_ptr, uint64_t in_buf_range_B, uint64_t scratch,
+   ushort restart, enum agx_primitive topology, enum agx_index_size index_size,
+   uint tid)
 {
    bool first = tid == 0;
    uint first_index = cmd->firstIndex;
@@ -589,46 +910,34 @@ libagx_resolve_robust_index(
 
          agx_robust_index_copy(padded, in_buf, in_size_B, out_size_B, tid);
       } else {
-         /* Reserve only a representable span. Failed reservations leave bottom
-          * unchanged, so parallel draws cannot reuse a successful allocation. */
          uint padded_offs = 0xffffffffu;
-         if (first && size_valid && heap &&
-             poly_heap_large_admission_open(heap)) {
-            /* Failed parallel allocations must not wrap bottom and reuse a
-             * successful draw's storage. Reserve only while the whole span fits. */
-            volatile global atomic_uint *bottom =
-               (volatile global atomic_uint *)(&heap->bottom);
-            uint offset = atomic_load(bottom);
-            uint units = alloc_size_B / POLY_HEAP_UNIT_B;
-            uint capacity = heap->size / POLY_HEAP_UNIT_B;
-            while (poly_heap_allocation_fits(offset, units, capacity)) {
-               if (atomic_compare_exchange_weak(bottom, &offset, offset + units)) {
-                  padded_offs = offset * POLY_HEAP_UNIT_B;
-                  break;
-               }
+         if (first && heap) {
+            padded_offs = libagx_alloc_index_copy(heap, out_size_el, index_size);
+
+            /* No room for all zeros of a point list. They all draw vertex 0, so
+             * a few of them do for plain opaque points. */
+            if (padded_offs == 0xffffffffu &&
+                topology == AGX_PRIMITIVE_POINTS) {
+               out_size_el = agx_robust_index_clamped_count(
+                  out_size_el, in_size_el, AGX_PRIMITIVE_TRIANGLES);
+               padded_offs =
+                  libagx_alloc_index_copy(heap, out_size_el, index_size);
             }
          }
 
          padded_offs = sub_group_broadcast(padded_offs, 0);
+         out_size_el = sub_group_broadcast(out_size_el, 0);
          /* The winning reservation already proved that the full byte range
           * fits. A unit-aligned offset cannot equal the failure sentinel. */
          if (padded_offs == 0xffffffffu) {
-            /* Match nir_lower_printf's abort word. The address is a runtime
-             * argument, never embedded in cached code. vk_check_printf_status()
-             * turns this sticky execution failure into VK_ERROR_DEVICE_LOST.
-             * Finish the VDM continuation safely instead of halting before it is
-             * initialized; an empty draw alone is not successful robustness.
-             */
-            if (first)
-               atomic_store((volatile global atomic_uint *)(printf_buffer + 1), 1);
-
-            draw.b.count[0] = 0;
-            draw.index_buffer = AGX_ZERO_PAGE_ADDRESS;
-            draw.index_buffer_range_B = 4;
-            draw.start = 0;
+            /* No room for a copy at all. Draw the indices that the buffer holds
+             * from the buffer itself, and leave out the zeros after them. */
+            draw.b.count[0] = in_size_el;
          } else {
             uint in_size_B = agx_indices_to_B(in_size_el, index_size);
             global uchar *padded = heap->base + padded_offs;
+            out_size_B = agx_indices_to_B(out_size_el, index_size);
+            draw.b.count[0] = out_size_el;
             draw.index_buffer = (uintptr_t)padded;
             draw.index_buffer_range_B = out_size_B;
             draw.start = 0;
@@ -643,7 +952,6 @@ libagx_resolve_robust_index(
 
 static void
 libagx_draw_robust_index_impl(global uint32_t *vdm, global struct poly_heap *heap,
-                         global uint32_t *printf_buffer,
                          constant VkDrawIndexedIndirectCommand *cmd,
                          uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                          ushort restart, uint32_t restart_index,
@@ -656,8 +964,8 @@ libagx_draw_robust_index_impl(global uint32_t *vdm, global struct poly_heap *hea
    uint tid = get_sub_group_local_id();
    uint2 counts = vload2(0, (constant uint32_t *)cmd);
    struct agx_draw draw = libagx_resolve_robust_index(
-      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, 0, restart,
-      topology, index_size__3, tid);
+      heap, cmd, counts, in_buf_ptr, in_buf_range_B, 0, restart, topology,
+      index_size__3, tid);
    if (tid == 0) {
       draw.index_bias = cmd->vertexOffset;
       draw.start_instance = cmd->firstInstance;
@@ -667,10 +975,8 @@ libagx_draw_robust_index_impl(global uint32_t *vdm, global struct poly_heap *hea
    }
 }
 
-/* Both entrypoints publish failures through the device-owned abort buffer. */
 KERNEL(32)
 libagx_draw_robust_index(global uint32_t *vdm, global struct poly_heap *heap,
-                         global uint32_t *printf_buffer,
                          constant VkDrawIndexedIndirectCommand *cmd,
                          uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                          ushort restart, uint32_t restart_index,
@@ -681,15 +987,14 @@ libagx_draw_robust_index(global uint32_t *vdm, global struct poly_heap *heap,
                          enum agx_index_size index_size__3)
 {
    libagx_draw_robust_index_impl(
-      vdm, heap, printf_buffer, cmd, in_buf_ptr, in_buf_range_B, restart,
-      restart_index, chip, topology, draw_state_context_offset,
-      render_state_emitted, empty_draw_jump, index_size__3);
+      vdm, heap, cmd, in_buf_ptr, in_buf_range_B, restart, restart_index, chip,
+      topology, draw_state_context_offset, render_state_emitted,
+      empty_draw_jump, index_size__3);
 }
 
 KERNEL(32)
 libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                global struct poly_heap *heap,
-                               global uint32_t *printf_buffer,
                                uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                                ushort restart, uint32_t restart_index,
                                enum agx_chip chip, enum agx_primitive topology,
@@ -703,8 +1008,8 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
       (constant VkDrawIndexedIndirectCommand *)job->command;
    uint2 counts = vload2(0, (constant uint32_t *)cmd);
    struct agx_draw draw = libagx_resolve_robust_index(
-      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, 0, restart,
-      topology, index_size__3, tid);
+      heap, cmd, counts, in_buf_ptr, in_buf_range_B, 0, restart, topology,
+      index_size__3, tid);
    if (tid == 0) {
       uint64_t jump = libagx_robust_index_coalesce_empty_jump(
          draws, g, batch_count, chip, counts.x == 0 || counts.y == 0);
@@ -721,8 +1026,7 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
  * the empty-draw link recorded for its slot. */
 KERNEL(32)
 libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
-                              global struct poly_heap *heap,
-                              global uint32_t *printf_buffer, ushort restart,
+                              global struct poly_heap *heap, ushort restart,
                               uint32_t restart_index, enum agx_chip chip,
                               enum agx_primitive topology,
                               enum agx_index_size index_size__3)
@@ -734,9 +1038,8 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
       (constant VkDrawIndexedIndirectCommand *)job->command;
    uint2 counts = vload2(0, (constant uint32_t *)cmd);
    struct agx_draw draw = libagx_resolve_robust_index(
-      heap, printf_buffer, cmd, counts, job->index_buffer,
-      job->index_buffer_range_B, job->scratch, restart, topology, index_size__3,
-      tid);
+      heap, cmd, counts, job->index_buffer, job->index_buffer_range_B,
+      job->scratch, restart, topology, index_size__3, tid);
    if (tid == 0) {
       draw.index_bias = cmd->vertexOffset;
       draw.start_instance = cmd->firstInstance;
@@ -780,40 +1083,13 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
  * be copied to for the kernels to read, or zero when the record already holds
  * them.  `handles` lists each kernel's raygen handle index.
  */
-/* Same non-wrapping round-up as hk_rt_launch_group_count_for_wg: 8x8 tiles for
- * 2D/3D launches (height > 1) with 64-lane workgroups, 8x4 tiles for 32-lane
- * workgroups, and flat strips for 1D launches. */
-static inline uint2
-libagx_trace_rays_group_count(uint32_t width, uint32_t height,
-                              uint32_t local_size_x_log2)
-{
-   if (local_size_x_log2 == 6u && height > 1u) {
-      return (uint2)(
-         (width >> 3u) + ((width & 7u) ? 1u : 0u),
-         (height >> 3u) + ((height & 7u) ? 1u : 0u)
-      );
-   }
-   if (local_size_x_log2 == 5u && height > 1u) {
-      return (uint2)(
-         (width >> 3u) + ((width & 7u) ? 1u : 0u),
-         (height >> 2u) + ((height & 3u) ? 1u : 0u)
-      );
-   }
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
-   return (uint2)(
-      (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u),
-      height
-   );
-}
-
 KERNEL(1)
 libagx_trace_rays_select_setup(constant uint64_t *record,
                                global uint32_t *out_record_dims,
                                global VkDispatchIndirectCommand *out_groups,
                                constant uint32_t *in_dims,
                                constant uint32_t *handles,
-                               uint32_t kernel_count,
-                               uint32_t local_size_x_log2)
+                               uint32_t kernel_count)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -825,36 +1101,31 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
    const uint32_t selected =
       (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
-   for (uint32_t k = 0; k < kernel_count; ++k) {
-      const bool run = handles[k] == selected;
-      out_groups[k] = (VkDispatchIndirectCommand){
-         .x = run ? groups_xy.x : 0u,
-         .y = run ? groups_xy.y : 0u,
-         .z = run ? depth : 0u,
-      };
-   }
+   libagx_trace_rays_write_groups(out_groups, handles, kernel_count, selected,
+                                  groups_xy, depth);
 }
 
 /*
- * Single-kick variant of libagx_trace_rays_select_setup, used on M5. Instead of K indirect dispatches, the host
- * records one Stream Link with return into `slot`, and this invocation writes
- * the selected kernel's launch there, as Metal's indirect command buffers do
- * (a GPU-written 40-byte direct launch reached through a barrier and a link).
+ * Single-kick variant of libagx_trace_rays_select_setup, used where
+ * hk_trace_rays_single_kick_supported() allows it. Instead of K indirect
+ * dispatches, the host records one Stream Link with return into `slot`, and
+ * this invocation writes the selected kernel's launch there, as Metal's
+ * indirect command buffers do (a GPU-written 40-byte direct launch reached
+ * through a barrier and a link).
  *
  * `templates` holds, per kernel, the 11 words the host encoded for that
  * kernel: the 40-byte direct launch (sizes are overwritten here) and its
  * trailing barrier. `slot` is {0x60000000, launch[10], barrier, return}; the
- * host wrote words 0 and 12. With no matching kernel the launch keeps kernel
- * 0's header with every size zero, the encoding Metal uses for an empty
- * command. `out_groups` still receives the VkDispatchIndirectCommand the
- * kernels' root descriptor points at.
+ * host wrote words 0 and 12. With no matching kernel or an empty launch, this
+ * writes an immediate Stream Return (0x80000000u) to `slot[1]` instead of a
+ * zero-size launch. `out_groups` still receives the VkDispatchIndirectCommand
+ * the kernels' root descriptor points at.
  */
 KERNEL(1)
 libagx_trace_rays_select_launch(constant uint64_t *record,
@@ -864,8 +1135,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
                                 constant uint32_t *handles,
                                 constant uint32_t *templates,
                                 global uint32_t *slot,
-                                uint32_t kernel_count,
-                                uint32_t local_size_x_log2)
+                                uint32_t kernel_count)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -877,8 +1147,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    const uint32_t groups_x = groups_xy.x;
    const uint32_t groups_y = groups_xy.y;
 
@@ -899,28 +1168,27 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       .z = run ? depth : 0u,
    };
 
-   constant uint32_t *t = templates + 11u * (run ? chosen : 0u);
-   uint32_t word0 = t[0];
-   if (!run || (groups_y < 2u && depth < 2u))
-      word0 &= 0xfff1ffffu;
-   slot[1] = word0;
-   slot[2] = t[1];
-   slot[3] = t[2];
-   slot[4] = t[3];
-   slot[5] = run ? (groups_x << local_size_x_log2) : 0u;
-   slot[6] = run ? groups_y : 0u;
-   slot[7] = run ? depth : 0u;
-   slot[8] = run ? t[7] : 0u;
-   slot[9] = run ? t[8] : 0u;
-   slot[10] = run ? t[9] : 0u;
-   slot[11] = t[10];
+   if (!run) {
+      /* Return immediately from the Stream Link without encoding a zero-size
+       * compute launch, which HAL200/G16G does not accept. */
+      slot[1] = 0x80000000u;
+      return;
+   }
+
+   libagx_trace_rays_write_launch(slot, templates + 11u * chosen, groups_x,
+                                  groups_y, depth);
 }
 
+/* `out_geometry`, if not null, receives the same launch as the six words an
+ * AGX_CDM_MODE_INDIRECT_LOCAL launch reads: the grid in threads, then the
+ * workgroup size. It is what the grid helper of an indirect dispatch would
+ * publish for `out_groups`, in the same wrapping 32-bit arithmetic, so an empty
+ * trace stays an empty launch. */
 KERNEL(1)
 libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
                                  global VkDispatchIndirectCommand *out_groups,
-                                 constant uint32_t *in_dims,
-                                 uint32_t local_size_x_log2)
+                                 global uint32_t *out_geometry,
+                                 constant uint32_t *in_dims)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -944,17 +1212,16 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
     * Count is 2^30, so a conforming application cannot reach it -- but the
     * width comes out of a device buffer nothing validates, and a wrap here is
     * a whole trace that quietly does not happen.  The host side computes the
-    * same thing the same way (hk_rt_launch_group_count), and
-    * test-hk-ray-tracing-core pins the two together at the top of the range;
-    * the first version of this kernel used the wrapping form and that test is
-    * what caught it. */
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+    * same thing the same way (hk_rt_launch_group_count). */
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    *out_groups = (VkDispatchIndirectCommand){
       .x = groups_xy.x,
       .y = groups_xy.y,
       .z = depth,
    };
+
+   if (out_geometry)
+      libagx_trace_rays_write_geometry(out_geometry, groups_xy, depth);
 }
 
 /* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G

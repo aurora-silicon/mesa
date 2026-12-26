@@ -131,13 +131,6 @@ option(
 )
 
 option(
-  'gallium-d3d10umd',
-  type : 'boolean',
-  value : false,
-  description : 'build gallium D3D10 WDDM UMD frontend.',
-)
-
-option(
   'gallium-rusticl',
   type : 'boolean',
   value : false,
@@ -160,14 +153,6 @@ option(
   value : 'libgallium_wgl',
   description : 'name of gallium wgl target DLL built for Windows. ' +
                 'defaults to libgallium_wgl.dll to match DRI',
-)
-
-option(
-  'gallium-d3d10-dll-name',
-  type : 'string',
-  value : 'libgallium_d3d10',
-  description : 'name of gallium d3d10 target DLL built for Windows. ' +
-                'defaults to libgallium_d3d10.dll to match DRI',
 )
 
 option(
@@ -288,8 +273,8 @@ option(
                 'by enviroment variable if needed. Should be set to a number ' +
                 'optionally followed by ``K``, ``M``, or ``G`` to specify ' +
                 'a size in kilobytes, megabytes, or gigabytes. By default, ' +
-                'gigabytes will be assumed. And if unset, a maximum size of ' +
-                '1GB will be used.'
+                'gigabytes will be assumed. If unset, the driver default ' +
+                'is 4 GiB for Borealis and 1 GiB for other drivers.'
 )
 
 option(

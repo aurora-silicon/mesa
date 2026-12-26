@@ -580,6 +580,24 @@ vk_common_GetShaderBinaryDataEXT(VkDevice _device,
     * pretty fast on a null blob.
     */
    struct blob blob;
+   if (pData && shader->variable_binary_size) {
+      /* A new binary could be published between the two serializations
+       * below. Take one snapshot before touching the caller's buffer.
+       */
+      blob_init(&blob);
+      result = vk_shader_serialize(device, shader, &blob);
+      if (blob.out_of_memory)
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      else if (result == VK_SUCCESS && blob.size > *pDataSize)
+         result = VK_INCOMPLETE;
+
+      if (result == VK_SUCCESS)
+         memcpy(pData, blob.data, blob.size);
+      *pDataSize = result == VK_SUCCESS ? blob.size : 0;
+      blob_finish(&blob);
+      return result;
+   }
+
    blob_init_fixed(&blob, NULL, SIZE_MAX);
    result = vk_shader_serialize(device, shader, &blob);
    assert(result == VK_SUCCESS);
@@ -853,6 +871,17 @@ vk_common_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RP_ATTACHMENTS);
          BITSET_SET(dyn->changed_since_pipeline_bind,
                     MESA_VK_DYNAMIC_RP_ATTACHMENTS);
+         dyn->generation++;
+      }
+
+      /* A pipeline bound before may have left a smaller count. */
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT) ||
+          dyn->dr.rectangle_count != MESA_VK_MAX_DISCARD_RECTANGLES) {
+         dyn->dr.rectangle_count = MESA_VK_MAX_DISCARD_RECTANGLES;
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
+         BITSET_SET(dyn->changed_since_pipeline_bind,
+                    MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
          dyn->generation++;
       }
    }

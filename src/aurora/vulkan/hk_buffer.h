@@ -54,6 +54,9 @@ struct hk_buffer {
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
+   /* The buffer's range of va, if it has one. */
+   struct hk_alias_range alias_range;
+
    /** Capture/replay address the application asked for, 0 for none. */
    uint64_t opaque_capture_address;
 
@@ -70,12 +73,17 @@ struct hk_buffer {
    /** True when tracked per-page in dev->sparse_alias instead of raising
     * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
+   /** Lazy read-only shadow state for single-VA SPARSE_RESIDENCY_BIT buffers
+    * on soft-fault chips with dynamic host-alias tracking. */
+   bool ro_shadow_active;
+   bool ro_shadow_lock_init;
+   simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
-    * for exact ALIAS_BIT image att_bloom (hk_sync.c). List linkage and
+    * for exact ALIAS_BIT image att_bloom (hk_sync.c). Tree linkage and
     * va_bind_mem are protected by hk_device::image_va_binds_lock. */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
@@ -85,6 +93,18 @@ struct hk_buffer {
     * (neither AGX_BO_SHARED nor AGX_BO_SHAREABLE), so transfers into
     * this buffer can never write a WDDM primary. */
    bool primary_private;
+
+   /* Live binding link on linear_alias_mem->linear_alias_buffers for
+    * linear-shader-image / buffer memory-alias tracking, guarded by
+    * hk_device::linear_alias_lock. */
+   struct hk_device_memory *linear_alias_mem;
+   struct list_head linear_alias_link;
+
+   struct hk_fa_cover_reject *cover_reject;
+
+   /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
+    * an address. */
+   struct list_head descriptor_buffer_link;
 };
 
 /* Sparse buffers and buffers with their own VA (capture/replay) cannot be
@@ -99,12 +119,84 @@ hk_primary_buffer_ambiguous(const struct hk_buffer *buffer)
             VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) != 0;
 }
 
+/* Tracked direct bindings keep their memory link until destruction/free.
+ * An untracked or alternate VA poisons the entire allocation at bind time. */
+static inline void
+hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
+                            uint64_t size, enum hk_cover_write_cause cause)
+{
+   if (!buffer || !buffer->va_bind_mem)
+      return;
+   struct hk_device_memory *mem = buffer->va_bind_mem;
+   if (offset >= buffer->vk.size || offset > UINT64_MAX - buffer->va_bind_lo) {
+      hk_cover_note_write(mem, cause);
+      return;
+   }
+   if (size == VK_WHOLE_SIZE)
+      size = buffer->vk.size - offset;
+   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, cause);
+}
+
+static inline void
+hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause cause)
+{
+   hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
+}
+
+/* Buffer usages whose GPU accesses on a HOST_VISIBLE | HOST_COHERENT slab are
+ * tracked either per-VA-range (transfers) or via bind/BDA hazard detection so
+ * readback suballocators (e.g. TRANSFER_DST | TRANSFER_SRC | STORAGE_BUFFER |
+ * SHADER_DEVICE_ADDRESS) stay eligible for host_qcopy until an actual GPU
+ * conflict demotes the backing VkDeviceMemory. Descriptor-buffer, AS storage,
+ * SBT, preprocess, and unknown usages are excluded statically. */
+#define HK_QCOPY_ALLOWED_USAGE                                                \
+   (VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | \
+    VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |                             \
+    VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |                                    \
+    VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |                                    \
+    VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |                              \
+    VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |                              \
+    VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |                                      \
+    VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |                                     \
+    VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |                                   \
+    VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |                         \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |                     \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |             \
+    VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
 {
    return buf && buf->qcopy_dst_mem_safe && buf->qcopy_dst_mem != NULL &&
           !p_atomic_read(&buf->qcopy_dst_mem->has_gpu_readable_binding) &&
           !p_atomic_read(&buf->qcopy_dst_mem->has_image_binding);
+}
+
+static inline bool
+hk_buffer_qcopy_dst_mem_is_eligible(const struct hk_buffer *buf)
+{
+   if (!buf || !buf->qcopy_dst_mem || buf->va != NULL ||
+       buf->vk.create_flags != 0 || buf->storage_backing_handle == 0 ||
+       !buf->va_bind_tracked ||
+       (buf->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0)
+      return false;
+
+   const struct hk_device_memory *mem = buf->qcopy_dst_mem;
+   return !p_atomic_read(&mem->has_image_binding) &&
+          !p_atomic_read(&mem->has_sparse_binding) &&
+          !p_atomic_read(&mem->has_qcopy_disallowed_usage) &&
+          !p_atomic_read(&mem->qcopy_unflushed_gpu_write) &&
+          !p_atomic_read(&mem->qcopy_gpu_conflict_demoted);
+}
+
+static inline void
+hk_buffer_note_qcopy_gpu_bound(struct hk_device *dev,
+                               const struct hk_buffer *buf)
+{
+   if (unlikely(buf && buf->qcopy_dst_mem &&
+                !p_atomic_read_relaxed(
+                   &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted)))
+      hk_device_memory_note_qcopy_gpu_bound(dev, buf->qcopy_dst_mem);
 }
 
 static inline bool
@@ -178,6 +270,20 @@ hk_buffer_address(const struct hk_buffer *buffer, uint64_t offset,
    return vk_buffer_address(&buffer->vk, offset);
 }
 
+/* The buffer's bytes have one GPU address in this device: the buffer is
+ * bound to memory of this device alone and is addressed through it. Not so
+ * for a sparse buffer or a capture/replay address, which map the memory a
+ * second time at an address of the buffer's own, nor for memory that is
+ * imported or can be exported (fd, dma-buf, host pointer): two imports of the
+ * same pages have different addresses. hk_BindBufferMemory2() sets
+ * storage_backing_handle for exactly the first kind. Any two such buffers
+ * that share memory reach it through the same address. */
+static inline bool
+hk_buffer_has_one_address(const struct hk_buffer *buffer)
+{
+   return buffer && !buffer->va && buffer->storage_backing_handle;
+}
+
 static inline uint64_t
 hk_buffer_address_rw(const struct hk_buffer *buffer, uint64_t offset)
 {
@@ -224,9 +330,9 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 /* Chips that lazily specialize sparse-buffer shader guards until the first
  * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
  * M5 (AGX3C) defers physical BDA loads, SSBO store/atomic guards, and
- * texel-buffer residency checks; G17P defers SSBO store/atomic guards (when
- * soft faults leave unbound pages unmapped) and texel-buffer residency checks;
- * Classic AGX3B chips (G15G/S/C, G16G) and AGX3D (G18G) defer texel-buffer
+ * texel-buffer residency checks; G17P and AGX3D (G18G) defer SSBO store/atomic
+ * guards (when soft faults leave unbound pages unmapped) and texel-buffer
+ * residency checks; Classic AGX3B chips (G15G/S/C, G16G) defer texel-buffer
  * residency checks (leaving unmapped-VA SSBO guards and physical_sparse_map
  * off, matching the Classic kernel contract). */
 static inline bool
@@ -244,20 +350,43 @@ hk_device_lazy_sparse_bda(const struct agx_device *dev)
    return hk_chip_lazy_sparse_bda(dev->chip) || agx_sparse_map_scheme(dev);
 }
 
-/* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound
- * primary pages unmapped (hardware zero-read / dropped-write) and have no
- * residency bitmap or capture/replay alias, so reads and writes can both use
- * the single primary VA without introducing an internal RW/RO VA alias. */
+/* Sparse buffers on soft-fault chips (G17P / M5 / G18G) leave unbound primary
+ * pages unmapped (hardware zero-read / dropped-write), so shader and meta
+ * reads can use the single primary VA without creating an internal RW/RO VA
+ * alias. Binding-only buffers stay single-VA for life; residency buffers with
+ * dynamic host-alias tracking start single-VA and lazily materialize a
+ * read-only zero-page shadow on first fixed-function hardware read
+ * (hk_buffer_ensure_ro_shadow()). */
 static inline bool
 hk_buffer_single_va_sparse(const struct hk_device *dev,
                            const struct hk_buffer *buffer)
 {
-   return hk_sparse_buffer_unmapped(&dev->dev) && buffer->va != NULL &&
-          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
-          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
-          !(buffer->vk.create_flags &
-            (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
-             VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT));
+   if (!hk_sparse_buffer_unmapped(&dev->dev) || buffer->va == NULL ||
+       !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+       (buffer->vk.create_flags &
+        (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+         VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)))
+      return false;
+
+   if (!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT))
+      return true;
+
+   return dev->host_alias.dynamic &&
+          !__atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE);
+}
+
+VkResult hk_buffer_ensure_ro_shadow(struct hk_device *dev,
+                                    struct hk_buffer *buffer);
+VkResult hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
+                                           struct hk_buffer *buffer);
+
+static inline VkResult
+hk_buffer_require_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (likely(!buffer || !buffer->va || !buffer->ro_shadow_lock_init ||
+              __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE)))
+      return VK_SUCCESS;
+   return hk_buffer_ensure_ro_shadow(dev, buffer);
 }
 
 /* G13 and G14 build a texel buffer as a plain linear texture, which has no
@@ -279,6 +408,8 @@ hk_buffer_in_physical_sparse_map(const struct hk_device *dev,
           (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
 }
 
+VkResult hk_bind_scratch_primary(struct hk_device *dev, struct agx_va *va,
+                                 unsigned offs_B, size_t size_B);
 VkResult hk_bind_scratch(struct hk_device *dev, struct agx_va *va,
                          unsigned offs_B, size_t size_B);
 VkResult hk_bind_unbound_sparse_buffer(struct hk_device *dev,
@@ -305,6 +436,12 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
  * outlives every command recorded with that address. */
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
+bool hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
+                              uint64_t size, bool tail);
+
+/* The end address of the VkBuffer with a descriptor buffer usage that contains
+ * `address`, or 0. */
+uint64_t hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address);
 
 /* The buffer, if any, that a command given an address range must treat as
  * the range's buffer: only a range the application does not promise to be
@@ -330,6 +467,7 @@ static inline uint64_t
 hk_address_command_addr(struct hk_device *dev, uint64_t address,
                         VkAddressCommandFlagsKHR flags, bool read_only)
 {
+   hk_device_memory_note_qcopy_gpu_bound_addr(dev, address);
    uint64_t offset_B = 0;
    const struct hk_buffer *buffer =
       read_only ? hk_address_command_buffer(dev, address, flags, &offset_B)

@@ -55,6 +55,9 @@ agx_create_stream_output_target(struct pipe_context *pctx,
       return NULL;
    }
    *offset_map = 0;
+#ifdef _WIN32
+   agx_bo_mark_cpu_written(offset_rsrc->bo, 0, sizeof(uint32_t));
+#endif
    BITSET_SET(offset_rsrc->data_valid, 0);
    agx_valid_buffer_range_add(offset_rsrc, 0, 4);
 

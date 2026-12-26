@@ -220,7 +220,7 @@ check_r11g11b10_eot_class(const struct agx_device *dev)
    if (own_class) {
       assert(pbe == PIPE_FORMAT_R11G11B10_FLOAT);
       assert(key == PIPE_FORMAT_R10G10B10A2_UNORM);
-   } else if (agx_chip_g17_m5(dev->chip)) {
+   } else if (agx_rg11b10_tile_is_packed_float(dev->chip)) {
       assert(pbe == PIPE_FORMAT_R11G11B10_FLOAT);
       assert(key == PIPE_FORMAT_R11G11B10_FLOAT);
    } else {
@@ -552,11 +552,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
    dev->sampled_images.max_alloc = heap_entries;
    dev->sampled_images.next_desc = 1;
    dev->sampled_images.map = heap;
-   dev->sampled_images.free_table = calloc(heap_entries, sizeof(uint32_t));
-   dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   assert(dev->sampled_images.free_table &&
-          dev->sampled_images.replay_free_table);
+   dev->sampled_images.available.word_count = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.available.words =
+      calloc(dev->sampled_images.available.word_count,
+             sizeof(*dev->sampled_images.available.words));
+   assert(dev->sampled_images.available.words);
 
    VkDevice device = hk_device_to_handle(dev);
    const bool nocompress = (dev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
@@ -590,7 +590,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &arr, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11_mip_array);
+      const bool expect_arr =
+         expect_r11_mip_array ||
+         (!nocompress &&
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &arr));
+      assert(layout->compressed == expect_arr);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -684,9 +688,6 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
                .dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY,
                .layout = AGX_LAYOUT_GPU,
                .channels = AGX_CHANNELS_R11G11B10,
-               .width = layout->width_px,
-               .height = layout->height_px,
-               .depth = 7,
                .address = base_addr + ail_get_layer_offset_B(layout, 5),
                .first_level = l,
                .last_level = l,
@@ -698,6 +699,9 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
                   5u * layout->compression_layer_stride_B,
                .page_aligned_layers = layout->page_aligned_layers,
             };
+            dcfg.width = layout->width_px;
+            dcfg.height = layout->height_px;
+            dcfg.depth = 7;
             hk_agx3_decompress_texture_format(10, AGX_CHANNELS_R11G11B10,
                                               &dcfg);
             assert(dcfg.type == AGX_TEXTURE_TYPE_FLOAT);
@@ -737,7 +741,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11_mip_array);
+      const bool expect_cube =
+         expect_r11_mip_array ||
+         (!nocompress &&
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube));
+      assert(layout->compressed == expect_cube);
 
       if (expect_r11_mip_array) {
          assert(layout->page_aligned_layers);
@@ -803,8 +811,12 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       };
       VkImage image = VK_NULL_HANDLE;
       assert(hk_CreateImage(device, &mut, NULL, &image) == VK_SUCCESS);
+      const bool expect_mut =
+         expect_r11_mip_array ||
+         (!nocompress &&
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &mut));
       assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-             expect_r11_mip_array);
+             expect_mut);
       hk_DestroyImage(device, image, NULL);
 
       fmt_list.viewFormatCount = ARRAY_SIZE(r11_and_r32u);
@@ -819,24 +831,77 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       hk_DestroyImage(device, image, NULL);
    }
 
-   /* 4. Negative controls on all chips (including G17C):
-    *  - Non-R11 mipmapped layered storage images stay uncompressed
-    *  - Fallback 3D storage images stay uncompressed
-    *  - Sub-page R11 mipmapped arrays stay uncompressed
-    *  - Layers > HK_M5_STORE_MAX_SLICES stay uncompressed
-    *  - Gen10 compressed 3D PBE remains single-level only. */
+   /* 4. Non-B10G11R11 mipmapped layered storage stays uncompressed on Gen10
+    * (avoiding partial-tile storage-PBE contention and power-of-two slab
+    * overflow on compute-written mipmapped arrays), while single-level 3D
+    * storage volumes stay uncompressed across all Gen10 chips (non-storage 3D
+    * color targets retain hk_m5_color_compression_eligible()). */
    {
-      static const VkFormat non_r11_formats[] = {
+      static const VkFormat mip_array_formats[] = {
+         VK_FORMAT_R8_UNORM,
+         VK_FORMAT_R16_SFLOAT,
          VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R8G8B8A8_SRGB,
+         VK_FORMAT_B8G8R8A8_UNORM,
+         VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+         VK_FORMAT_R32_SFLOAT,
+         VK_FORMAT_R16G16_SFLOAT,
          VK_FORMAT_R16G16B16A16_SFLOAT,
-         VK_FORMAT_R32G32B32A32_SFLOAT,
+         VK_FORMAT_R32G32_SFLOAT,
       };
-      for (unsigned i = 0; i < ARRAY_SIZE(non_r11_formats); ++i) {
+      for (unsigned i = 0; i < ARRAY_SIZE(mip_array_formats); ++i) {
+         const VkFormat fmt = mip_array_formats[i];
+         /* Keep base layer >= 16 KiB AIL_PAGESIZE even for 1-byte R8. */
+         const uint32_t dim = fmt == VK_FORMAT_R8_UNORM ? 256 : 128;
+         const VkFormat srgb_pair[] = {
+            VK_FORMAT_R8G8B8A8_SRGB,
+            VK_FORMAT_R8G8B8A8_UNORM,
+         };
+         const VkImageFormatListCreateInfo srgb_list = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = ARRAY_SIZE(srgb_pair),
+            .pViewFormats = srgb_pair,
+         };
+         const bool is_srgb = fmt == VK_FORMAT_R8G8B8A8_SRGB;
          VkImageCreateInfo other = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = is_srgb ? &srgb_list : NULL,
+            .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                     (is_srgb ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                 VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+                              : 0),
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = fmt,
+            .extent = { dim, dim, 1 },
+            .mipLevels = 6,
+            .arrayLayers = 6,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         VkImage image = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &other, NULL, &image) == VK_SUCCESS);
+         struct hk_image *hk_img = hk_image_from_handle(image);
+         const struct ail_layout *layout = &hk_img->planes[0].layout;
+         const bool expect_g17p_storage_rt =
+            !nocompress &&
+            hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &other);
+         assert(layout->compressed == expect_g17p_storage_rt);
+         hk_DestroyImage(device, image, NULL);
+      }
+
+      /* 16-byte mipmapped layered storage stays uncompressed on all Gen10
+       * chips (layered M5 storage is restricted to 1-8 byte texels). */
+      {
+         VkImageCreateInfo wide = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
             .imageType = VK_IMAGE_TYPE_2D,
-            .format = non_r11_formats[i],
+            .format = VK_FORMAT_R32G32B32A32_SFLOAT,
             .extent = { 128, 128, 1 },
             .mipLevels = 6,
             .arrayLayers = 6,
@@ -847,30 +912,229 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
                      VK_IMAGE_USAGE_SAMPLED_BIT,
          };
          VkImage image = VK_NULL_HANDLE;
-         assert(hk_CreateImage(device, &other, NULL, &image) == VK_SUCCESS);
+         assert(hk_CreateImage(device, &wide, NULL, &image) == VK_SUCCESS);
          const bool expect_g17p_storage_rt =
-            !nocompress && hk_g17p_storage_rt_compress_enabled() &&
-            hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &other);
+            !nocompress &&
+            hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &wide);
          assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
                 expect_g17p_storage_rt);
          hk_DestroyImage(device, image, NULL);
       }
 
-      VkImageCreateInfo vol = {
+      /* Negative atomic/mutable/format checks for mipmapped 2D-array storage
+       * on G17S/G17C: must always fail closed. */
+      {
+         static const VkFormat bad_mip_formats[] = {
+            VK_FORMAT_R32_UINT,
+            VK_FORMAT_R32_SINT,
+            VK_FORMAT_R16_UNORM,
+            VK_FORMAT_R16_UINT,
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(bad_mip_formats); ++i) {
+            VkImageCreateInfo bad = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+               .imageType = VK_IMAGE_TYPE_2D,
+               .format = bad_mip_formats[i],
+               .extent = { 128, 128, 1 },
+               .mipLevels = 4,
+               .arrayLayers = 4,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+               .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            VkImage image = VK_NULL_HANDLE;
+            assert(hk_CreateImage(device, &bad, NULL, &image) == VK_SUCCESS);
+            assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+            hk_DestroyImage(device, image, NULL);
+         }
+
+         /* R8 storage-only (no COLOR_ATTACHMENT_BIT), mutable R32_SFLOAT,
+          * R32_SFLOAT with float atomics, and R32G32_UINT aliased to R64_UINT
+          * must all stay uncompressed. */
+         VkImageCreateInfo r8_so = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8_UNORM,
+            .extent = { 256, 256, 1 },
+            .mipLevels = 4,
+            .arrayLayers = 4,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         };
+         VkImage image = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &r8_so, NULL, &image) == VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+
+         VkImageCreateInfo r32f_mut = r8_so;
+         r32f_mut.format = VK_FORMAT_R32_SFLOAT;
+         r32f_mut.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+         assert(hk_CreateImage(device, &r32f_mut, NULL, &image) == VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+
+         dev->vk.enabled_features.shaderImageFloat32AtomicAdd = true;
+         r32f_mut.flags = 0;
+         assert(hk_CreateImage(device, &r32f_mut, NULL, &image) == VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+         dev->vk.enabled_features.shaderImageFloat32AtomicAdd = false;
+
+         const VkFormat r64_alias_list[] = {
+            VK_FORMAT_R32G32_UINT,
+            VK_FORMAT_R64_UINT,
+         };
+         const VkImageFormatListCreateInfo r64_list = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = ARRAY_SIZE(r64_alias_list),
+            .pViewFormats = r64_alias_list,
+         };
+         VkImageCreateInfo r32g32_mut = r8_so;
+         r32g32_mut.format = VK_FORMAT_R32G32_UINT;
+         r32g32_mut.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+         r32g32_mut.pNext = &r64_list;
+         assert(hk_CreateImage(device, &r32g32_mut, NULL, &image) ==
+                VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+
+         r32g32_mut.pNext = NULL;
+         assert(hk_CreateImage(device, &r32g32_mut, NULL, &image) ==
+                VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+      }
+
+      /* 5. 3D storage volumes stay uncompressed across all Gen10 chips
+       * (avoiding partial-tile PBE contention, trilinear 2-slice decode
+       * amplification, and power-of-two slab inflation), while non-storage 3D
+       * color targets keep hk_m5_color_compression_eligible(). */
+      static const VkFormat vol_formats[] = {
+         VK_FORMAT_R8_UNORM,
+         VK_FORMAT_R16_SFLOAT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+         VK_FORMAT_R32_SFLOAT,
+         VK_FORMAT_R16G16_SFLOAT,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R32G32_SFLOAT,
+      };
+      const uint32_t vol_depths[] = { 1, 8 };
+      for (unsigned fi = 0; fi < ARRAY_SIZE(vol_formats); ++fi) {
+         for (unsigned di = 0; di < ARRAY_SIZE(vol_depths); ++di) {
+            const VkFormat fmt = vol_formats[fi];
+            const uint32_t depth = vol_depths[di];
+            VkImageCreateInfo vol3d = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+               .flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
+                        VK_IMAGE_CREATE_ALIAS_BIT,
+               .imageType = VK_IMAGE_TYPE_3D,
+               .format = fmt,
+               .extent = { 64, 64, depth },
+               .mipLevels = 1,
+               .arrayLayers = 1,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+               .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            };
+            VkImage image = VK_NULL_HANDLE;
+            assert(hk_CreateImage(device, &vol3d, NULL, &image) == VK_SUCCESS);
+            assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+            hk_DestroyImage(device, image, NULL);
+
+            /* Removing STORAGE_BIT restores non-storage 3D color compression. */
+            VkImageCreateInfo vol3d_rt = vol3d;
+            vol3d_rt.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+            assert(hk_CreateImage(device, &vol3d_rt, NULL, &image) ==
+                   VK_SUCCESS);
+            const bool expect_3d_rt =
+               !nocompress &&
+               (hk_m5_color_compression_eligible(dev->dev.chip, 0, &vol3d_rt) ||
+                hk_hal200_compression_eligible(dev->dev.chip,
+                                               dev->dev.params.chip_id, 0,
+                                               &vol3d_rt,
+                                               dev->dev.params.features));
+            assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+                   expect_3d_rt);
+            hk_DestroyImage(device, image, NULL);
+         }
+      }
+
+      /* Negative 3D storage controls: mipLevels > 1, B10G11R11, 16-byte
+       * RGBA32F, depth > HK_M5_STORE_MAX_SLICES, HOST_TRANSFER_BIT_EXT,
+       * R32_UINT, R32_SINT, R32_SFLOAT + mutable/float atomics, R32G32_UINT +
+       * mutable, R8 storage-only, R16_UNORM, external memory, disjoint, and
+       * <16x16. */
+      const VkImageCreateInfo vol_base = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
          .imageType = VK_IMAGE_TYPE_3D,
-         .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-         .extent = { 128, 128, 6 },
-         .mipLevels = 6,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = { 64, 64, 8 },
+         .mipLevels = 1,
          .arrayLayers = 1,
          .samples = VK_SAMPLE_COUNT_1_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL,
          .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
       };
+      VkExternalMemoryImageCreateInfo vol_ext = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      const VkFormat vol_r64_fmts[] = {
+         VK_FORMAT_R32G32_UINT,
+         VK_FORMAT_R64_UINT,
+      };
+      const VkImageFormatListCreateInfo vol_r64_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = ARRAY_SIZE(vol_r64_fmts),
+         .pViewFormats = vol_r64_fmts,
+      };
+      for (unsigned k = 0; k < 14; ++k) {
+         VkImageCreateInfo neg3d = vol_base;
+         switch (k) {
+         case 0: neg3d.mipLevels = 2; break;
+         case 1: neg3d.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32; break;
+         case 2: neg3d.format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+         case 3: neg3d.extent.depth = HK_M5_STORE_MAX_SLICES + 1; break;
+         case 4: neg3d.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT; break;
+         case 5: neg3d.format = VK_FORMAT_R32_UINT; break;
+         case 6: neg3d.format = VK_FORMAT_R32_SINT; break;
+         case 7:
+            neg3d.format = VK_FORMAT_R32_SFLOAT;
+            neg3d.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            break;
+         case 8:
+            neg3d.format = VK_FORMAT_R32G32_UINT;
+            neg3d.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            neg3d.pNext = &vol_r64_list;
+            break;
+         case 9: neg3d.format = VK_FORMAT_R8_UNORM; break;
+         case 10: neg3d.format = VK_FORMAT_R16_UNORM; break;
+         case 11: neg3d.pNext = &vol_ext; break;
+         case 12: neg3d.flags = VK_IMAGE_CREATE_DISJOINT_BIT; break;
+         case 13: neg3d.extent.width = 8; break;
+         }
+         VkImage image = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &neg3d, NULL, &image) == VK_SUCCESS);
+         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         hk_DestroyImage(device, image, NULL);
+      }
+
+      dev->vk.enabled_features.shaderImageFloat32Atomics = true;
+      VkImageCreateInfo vol_r32f = vol_base;
+      vol_r32f.format = VK_FORMAT_R32_SFLOAT;
       VkImage image = VK_NULL_HANDLE;
-      assert(hk_CreateImage(device, &vol, NULL, &image) == VK_SUCCESS);
+      assert(hk_CreateImage(device, &vol_r32f, NULL, &image) == VK_SUCCESS);
       assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
       hk_DestroyImage(device, image, NULL);
+      dev->vk.enabled_features.shaderImageFloat32Atomics = false;
 
       VkImageCreateInfo subpage = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -903,10 +1167,6 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          .swizzle_g = AGX_CHANNEL_G,
          .swizzle_b = AGX_CHANNEL_B,
          .swizzle_a = AGX_CHANNEL_A,
-         .width = 128,
-         .height = 128,
-         .layers = 6,
-         .levels = 6,
          .level = 1,
          .unk_mipmapped = true,
          .buffer = base_addr,
@@ -915,12 +1175,16 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          .extended = true,
          .acceleration_buffer = base_addr + 0x100000,
       };
+      pbe_3d_mip.width = 128;
+      pbe_3d_mip.height = 128;
+      pbe_3d_mip.layers = 6;
+      pbe_3d_mip.levels = 6;
       struct hk_native_pbe_descriptor packed = {0};
       assert(!hk_pack_native_pbe(10, &packed, &pbe_3d_mip));
    }
 
-   free(dev->sampled_images.free_table);
-   free(dev->sampled_images.replay_free_table);
+   free(dev->sampled_images.available.words);
+   free(dev->sampled_images.replay.words);
    simple_mtx_destroy(&dev->sampled_images.mutex);
    free(heap);
    vk_object_base_finish(&dev->vk.base);
@@ -948,13 +1212,11 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkDevice device = hk_device_to_handle(dev);
 
    const bool expect_m5 = hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
-   const bool expect_r11 =
-      expect_m5 && agx_rg11b10_tile_is_packed_float(dev->dev.chip);
 
    /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
-    * (single-level, page-aligned layers) compress on M5 (packed-float R11
-    * tiles) and stay plain on HAL200 and G18G; RGBA16F storage cubemaps
-    * compress across all Gen10 / HAL300 parts (M5 and G18G). */
+    * (single-level, page-aligned layers) and RGBA16F storage cubemaps
+    * compress across all Gen10 / HAL300 parts (M5 and G18G) and stay plain
+    * on HAL200. */
    const uint32_t cube_sizes[] = { 512, 128 };
    for (unsigned i = 0; i < ARRAY_SIZE(cube_sizes); ++i) {
       VkImageCreateInfo cube = {
@@ -978,8 +1240,11 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
+      const bool expect_r11 =
+         expect_m5 ||
+         hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube);
       assert(layout->compressed == expect_r11);
-      if (expect_r11) {
+      if (expect_m5) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);
          assert(layout->compression_layer_stride_B > 0);
@@ -1003,10 +1268,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .swizzle_g = AGX_CHANNEL_G,
             .swizzle_b = AGX_CHANNEL_B,
             .swizzle_a = AGX_CHANNEL_A,
-            .width = layout->width_px,
-            .height = layout->height_px,
-            .layers = 6,
-            .levels = 1,
             .level = 0,
             .buffer = UINT64_C(0x4000100000),
             .page_aligned_layers = layout->page_aligned_layers,
@@ -1015,6 +1276,9 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .acceleration_buffer =
                UINT64_C(0x4000100000) + layout->metadata_offset_B,
          };
+         pbe.width = layout->width_px;
+         pbe.height = layout->height_px;
+         pbe.layers = 6;
          struct hk_native_pbe_descriptor packed = {0};
          assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
                                    &packed, &pbe));
@@ -1030,8 +1294,7 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       layout = &hk_img->planes[0].layout;
       const bool expect_rgba16f =
          expect_m5 ||
-         (hk_g17p_storage_rt_compress_enabled() &&
-          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube));
+         hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube);
       assert(layout->compressed == expect_rgba16f);
       if (expect_m5) {
          assert(layout->page_aligned_layers);
@@ -1055,10 +1318,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .swizzle_g = AGX_CHANNEL_G,
             .swizzle_b = AGX_CHANNEL_B,
             .swizzle_a = AGX_CHANNEL_A,
-            .width = layout->width_px,
-            .height = layout->height_px,
-            .layers = 6,
-            .levels = 1,
             .level = 0,
             .buffer = UINT64_C(0x4000100000),
             .page_aligned_layers = layout->page_aligned_layers,
@@ -1067,6 +1326,9 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .acceleration_buffer =
                UINT64_C(0x4000100000) + layout->metadata_offset_B,
          };
+         pbe.width = layout->width_px;
+         pbe.height = layout->height_px;
+         pbe.layers = 6;
          struct hk_native_pbe_descriptor packed = {0};
          assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
                                    &packed, &pbe));
@@ -1075,13 +1337,13 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    }
 
    /* Negative contracts for layered M5 storage compression:
-    *  1. mipLevels > 1 with arrayLayers > 1 (single-level only on 3D-lowered
-    *     M5 parts; qualified only for B10G11R11_UFLOAT_PACK32 on parts with
-    *     agx_chip_m5_layer_operand())
+    *  1. mipLevels > 1 with arrayLayers > 1 (qualified only for
+    *     B10G11R11_UFLOAT_PACK32 on parts with agx_chip_m5_layer_operand();
+    *     other formats and 3D-lowered M5 parts stay single-level only)
     *  2. arrayLayers > HK_M5_STORE_MAX_SLICES (2048)
     *  3. 16-byte formats (R32G32B32A32_SFLOAT)
     *  4. Sub-page layers (< AIL_PAGESIZE, where 2D array uses compact 2 KiB stride) */
-   const bool expect_native_r11_mips =
+   const bool expect_native_layered_mips =
       expect_m5 && agx_chip_m5_layer_operand(dev->dev.chip);
    VkImageCreateInfo neg = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1099,16 +1361,14 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkImage image = VK_NULL_HANDLE;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    const bool expect_agx3b_storage_rt_r11 =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (expect_native_r11_mips || expect_agx3b_storage_rt_r11));
+          (expect_native_layered_mips || expect_agx3b_storage_rt_r11));
    hk_DestroyImage(device, image, NULL);
 
    neg.format = VK_FORMAT_R16G16B16A16_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    const bool expect_g17p_storage_rt =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
           expect_g17p_storage_rt);
@@ -1120,24 +1380,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    neg.arrayLayers = HK_M5_STORE_MAX_SLICES + 1;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    neg.arrayLayers = 6;
    neg.format = VK_FORMAT_R32G32B32A32_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    neg.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    neg.extent = (VkExtent3D){ 32, 32, 1 }; /* 4096 B < 16384 B AIL_PAGESIZE */
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    /* M5 R32_SFLOAT storage image compression must turn off whenever any
@@ -1169,6 +1426,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    dev->vk.enabled_features.sparseImageFloat32AtomicAdd = false;
    dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = false;
 
+   /* Of the 16-bit single-channel storage images, only R16_SFLOAT is
+    * compressed (hk_m5_storage_compression_eligible()). */
+   static const VkFormat r16_formats[] = {
+      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+      VK_FORMAT_R16_UINT,   VK_FORMAT_R16_SINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r16_formats); ++i) {
+      VkImageCreateInfo r16 = r32f;
+      r16.format = r16_formats[i];
+      assert(hk_CreateImage(device, &r16, NULL, &image) == VK_SUCCESS);
+      assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+             (expect_m5 && r16.format == VK_FORMAT_R16_SFLOAT));
+      hk_DestroyImage(device, image, NULL);
+   }
+
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
    pdev->vk.instance = NULL;
@@ -1194,7 +1466,9 @@ check_msaa_stencil_usage(struct hk_device *dev)
    };
 
    /* Internal sampling for resolves must not qualify only the stencil plane
-    * for compression. A separate stencil usage can still opt out of sampling.
+    * for compression. Plane 0 (D32 -> R32_UINT) compresses across non-sampled
+    * transfer usage subsets too, while plane 1 stays plain without declared
+    * sampling (and is always kept plain whenever plane 0 is plain).
     */
    const VkImageStencilUsageCreateInfo stencil = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
@@ -1204,8 +1478,8 @@ check_msaa_stencil_usage(struct hk_device *dev)
       VkSampleCountFlagBits samples;
       bool sampled, separate, depth_compressed, stencil_compressed;
    } cases[] = {
-      { VK_SAMPLE_COUNT_4_BIT, false, false, false, false },
-      { VK_SAMPLE_COUNT_2_BIT, false, false, false, false },
+      { VK_SAMPLE_COUNT_4_BIT, false, false, true,  false },
+      { VK_SAMPLE_COUNT_2_BIT, false, false, true,  false },
       { VK_SAMPLE_COUNT_4_BIT, true,  false, true,  true  },
       { VK_SAMPLE_COUNT_4_BIT, true,  true,  true,  false },
       { VK_SAMPLE_COUNT_1_BIT, false, false, true,  true  },
@@ -1225,6 +1499,105 @@ check_msaa_stencil_usage(struct hk_device *dev)
       assert(img->planes[1].layout.compressed == cases[i].stencil_compressed);
       if (info.samples > 1)
          assert(img->vk.stencil_usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* Depth-plain + stencil-compressed is forbidden by HAL300 MSAA ZLS even
+    * when separate stencilUsage omits the depth-disqualifying usage. */
+   const VkImageStencilUsageCreateInfo stencil_only_sampled = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+      .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImageCreateInfo depth_plain_info = info;
+   depth_plain_info.samples = VK_SAMPLE_COUNT_4_BIT;
+   depth_plain_info.pNext = &stencil_only_sampled;
+   depth_plain_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &depth_plain_info, NULL, &image) ==
+             VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 2);
+      assert(!img->planes[0].layout.compressed);
+      assert(!img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* Real-world vkd3d-proton / zink MSAA depth creation flags + format list
+    * + feedback-loop usage compress plane 0 (and plane 1 without TRANSFER_DST). */
+   const VkFormat ds_list_fmts[] = { VK_FORMAT_D32_SFLOAT_S8_UINT };
+   const VkImageFormatListCreateInfo ds_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = ARRAY_SIZE(ds_list_fmts),
+      .pViewFormats = ds_list_fmts,
+   };
+   VkImageCreateInfo real_msaa_ds = info;
+   real_msaa_ds.samples = VK_SAMPLE_COUNT_4_BIT;
+   real_msaa_ds.pNext = &ds_list;
+   real_msaa_ds.flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+   real_msaa_ds.usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &real_msaa_ds, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->planes[0].layout.compressed);
+      assert(img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+   real_msaa_ds.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &real_msaa_ds, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->planes[0].layout.compressed);
+      assert(!img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* HAL300 1x D16_UNORM_S8_UINT (both planes, including mutable format list)
+    * and standalone S8_UINT compress including with feedback-loop usage. */
+   const VkFormat d16s8_list_fmts[] = { VK_FORMAT_D16_UNORM_S8_UINT };
+   const VkImageFormatListCreateInfo d16s8_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = ARRAY_SIZE(d16s8_list_fmts),
+      .pViewFormats = d16s8_list_fmts,
+   };
+   VkImageCreateInfo d16s8 = info;
+   d16s8.format = VK_FORMAT_D16_UNORM_S8_UINT;
+   d16s8.samples = VK_SAMPLE_COUNT_1_BIT;
+   d16s8.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   d16s8.pNext = &d16s8_list;
+   d16s8.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &d16s8, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 2);
+      assert(img->planes[0].layout.compressed);
+      assert(img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+   VkImageCreateInfo s8 = d16s8;
+   s8.format = VK_FORMAT_S8_UINT;
+   s8.flags = 0;
+   s8.pNext = NULL;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &s8, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 1);
+      assert(img->planes[0].layout.compressed);
       hk_DestroyImage(device, image, NULL);
    }
 }
@@ -1587,6 +1960,234 @@ check_image_creation(struct hk_physical_device *pdev)
    free(dev);
 }
 
+static void
+check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
+{
+   struct hk_instance instance = {0};
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   assert(dev);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->dev.chip = AGX_CHIP_G17S;
+   pdev->vk.instance = &instance.vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev.chip = pdev->dev.chip;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+   const uint32_t heap_entries = 64;
+   struct hk_native_texture_descriptor *heap =
+      calloc(heap_entries, sizeof(*heap));
+   assert(heap);
+   simple_mtx_init(&dev->sampled_images.mutex, mtx_plain);
+   dev->sampled_images.desc_size = sizeof(*heap);
+   dev->sampled_images.alloc = heap_entries;
+   dev->sampled_images.max_alloc = heap_entries;
+   dev->sampled_images.next_desc = 1;
+   dev->sampled_images.map = heap;
+   dev->sampled_images.available.word_count = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.available.words =
+      calloc(dev->sampled_images.available.word_count,
+             sizeof(*dev->sampled_images.available.words));
+   assert(dev->sampled_images.available.words);
+
+   VkDevice device = hk_device_to_handle(dev);
+   const uint64_t base_addr = UINT64_C(0x4000100000);
+
+   /* Helper lambda-equivalent via inline blocks: live slots = next_desc - 1 - free_count */
+#define HEAP_LIVE()                                                            \
+   ((dev->sampled_images.next_desc - 1u) - dev->sampled_images.available.count)
+
+   /* 1. SAMPLED | TRANSFER_DST texture: 1 heap slot (SAMPLED only, no EMRT/PBE). */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+      assert(!img->app_attachment);
+
+      VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      VkImageView vh = VK_NULL_HANDLE;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      struct hk_image_view *v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].sampled_heap_index != 0);
+      assert(v->planes[0].emrt_read_heap_index == 0);
+      assert(v->planes[0].storage_heap_index == 0);
+      assert(v->planes[0].input_heap_index == 0);
+      assert(!v->planes[0].eot_pbe_valid);
+      assert(!v->planes[0].layered_eot_pbe_valid);
+      assert(!v->planes[0].emrt_pbe_valid);
+      assert(!v->planes[0].storage_pbe_valid);
+      assert(HEAP_LIVE() == 1);
+      hk_DestroyImageView(device, vh, NULL);
+      assert(HEAP_LIVE() == 0);
+
+      /* Driver-internal COLOR_ATTACHMENT view on the same TRANSFER_DST image
+       * still packs EOT PBE for meta clears/blits with 0 heap slots. */
+      VkImageViewUsageCreateInfo meta_u = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      vi.pNext = &meta_u;
+      vi.flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].eot_pbe_valid);
+      assert(v->planes[0].layered_eot_pbe_valid);
+      assert(!v->planes[0].emrt_pbe_valid);
+      assert(v->planes[0].sampled_heap_index == 0);
+      assert(v->planes[0].emrt_read_heap_index == 0);
+      assert(HEAP_LIVE() == 0);
+      hk_DestroyImageView(device, vh, NULL);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   /* 2. COLOR_ATTACHMENT-only view: 1 heap slot (EMRT_READ only, no SAMPLED). */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+      assert(img->app_attachment);
+
+      VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      VkImageView vh = VK_NULL_HANDLE;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      struct hk_image_view *v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].sampled_heap_index == 0);
+      assert(v->planes[0].emrt_read_heap_index != 0);
+      assert(v->planes[0].eot_pbe_valid);
+      assert(v->planes[0].layered_eot_pbe_valid);
+      assert(v->planes[0].emrt_pbe_valid);
+      assert(!v->planes[0].storage_pbe_valid);
+      assert(HEAP_LIVE() == 1);
+      hk_DestroyImageView(device, vh, NULL);
+      assert(HEAP_LIVE() == 0);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   /* 3. STORAGE | TRANSFER_DST view: 1 heap slot (STORAGE only, no SAMPLED/EMRT). */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+
+      VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      VkImageView vh = VK_NULL_HANDLE;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      struct hk_image_view *v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].sampled_heap_index == 0);
+      assert(v->planes[0].storage_heap_index != 0);
+      assert(v->planes[0].emrt_read_heap_index == 0);
+      assert(v->planes[0].storage_pbe_valid);
+      assert(!v->planes[0].eot_pbe_valid);
+      assert(!v->planes[0].emrt_pbe_valid);
+      assert(HEAP_LIVE() == 1);
+      hk_DestroyImageView(device, vh, NULL);
+      assert(HEAP_LIVE() == 0);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   /* 4. DEPTH_STENCIL_ATTACHMENT-only view: 0 heap slots. */
+   {
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .extent = {256, 256, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = base_addr;
+
+      VkImageViewCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+      };
+      VkImageView vh = VK_NULL_HANDLE;
+      assert(hk_CreateImageView(device, &vi, NULL, &vh) == VK_SUCCESS);
+      struct hk_image_view *v = hk_image_view_from_handle(vh);
+      assert(v->planes[0].sampled_heap_index == 0);
+      assert(v->planes[0].storage_heap_index == 0);
+      assert(v->planes[0].emrt_read_heap_index == 0);
+      assert(HEAP_LIVE() == 0);
+      hk_DestroyImageView(device, vh, NULL);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+#undef HEAP_LIVE
+
+   free(dev->sampled_images.available.words);
+   free(dev->sampled_images.replay.words);
+   free(heap);
+   simple_mtx_destroy(&dev->sampled_images.mutex);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   pdev->vk.instance = NULL;
+   free(dev);
+}
+
 int
 main(void)
 {
@@ -1774,6 +2375,8 @@ main(void)
       free(dev);
    }
    pdev->dev.params.features = 0;
+
+   check_image_view_usage_gated_descs(pdev);
 
    free(pdev);
    return 0;

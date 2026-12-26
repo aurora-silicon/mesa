@@ -745,4 +745,105 @@ TEST(nir_constant_expressions_test, float_to_int_range)
    }
 }
 
+TEST_F(nir_core_test, agx_intrinsics_divergence)
+{
+   nir_def *u32 = nir_imm_int(b, 1);
+   nir_def *u16 = nir_imm_intN_t(b, 1, 16);
+   nir_def *d32 = nir_load_subgroup_invocation(b);
+   nir_def *d16 = nir_u2u16(b, d32);
+
+   nir_def *uvs = nir_load_uvs_index_agx(b);
+   nir_def *smp_u = nir_load_sampler_handle_agx(b, u32);
+   nir_def *smp_d = nir_load_sampler_handle_agx(b, d32);
+   nir_def *tex_w_u = nir_load_texture_descriptor_word_agx(b, u32);
+   nir_def *tex_w_d = nir_load_texture_descriptor_word_agx(b, d32);
+   nir_def *img_w_u = nir_load_image_descriptor_word_agx(b, u32);
+   nir_def *img_w_d = nir_load_image_descriptor_word_agx(b, d32);
+   nir_def *img_bs_u = nir_load_image_block_size_agx(b, u32);
+   nir_def *img_bs_d = nir_load_image_block_size_agx(b, d32);
+   nir_def *vbo_u = nir_load_vbo_stride_agx(b, u32);
+   nir_def *vbo_d = nir_load_vbo_stride_agx(b, d32);
+   nir_def *stip_u = nir_load_polygon_stipple_agx(b, u32);
+   nir_def *stip_d = nir_load_polygon_stipple_agx(b, d32);
+   nir_def *border_u = nir_hk_border_sampler_agx(b, u16, u16, u16);
+   nir_def *border_d0 = nir_hk_border_sampler_agx(b, d16, u16, u16);
+   nir_def *border_d1 = nir_hk_border_sampler_agx(b, u16, d16, u16);
+   nir_def *border_d2 = nir_hk_border_sampler_agx(b, u16, u16, d16);
+
+   nir_divergence_analysis(b->shader);
+
+   EXPECT_FALSE(uvs->divergent);
+   EXPECT_FALSE(smp_u->divergent);
+   EXPECT_TRUE(smp_d->divergent);
+   EXPECT_FALSE(tex_w_u->divergent);
+   EXPECT_TRUE(tex_w_d->divergent);
+   EXPECT_FALSE(img_w_u->divergent);
+   EXPECT_TRUE(img_w_d->divergent);
+   EXPECT_FALSE(img_bs_u->divergent);
+   EXPECT_TRUE(img_bs_d->divergent);
+   EXPECT_FALSE(vbo_u->divergent);
+   EXPECT_TRUE(vbo_d->divergent);
+   EXPECT_FALSE(stip_u->divergent);
+   EXPECT_TRUE(stip_d->divergent);
+   EXPECT_FALSE(border_u->divergent);
+   EXPECT_TRUE(border_d0->divergent);
+   EXPECT_TRUE(border_d1->divergent);
+   EXPECT_TRUE(border_d2->divergent);
+}
+
+TEST_F(nir_core_test, intrinsic_hash_normalizes_is_speculated)
+{
+   nir_def *addr = nir_undef(b, 1, 64);
+   const gl_access_qualifier base =
+      (gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER);
+   const gl_access_qualifier spec =
+      (gl_access_qualifier)(base | ACCESS_IS_SPECULATED);
+
+   auto make_load = [&](gl_access_qualifier access) {
+      nir_def *d = nir_load_global_constant(b, 4, 32, addr);
+      nir_intrinsic_instr *intrin = nir_def_as_intrinsic(d);
+      nir_intrinsic_set_access(intrin, access);
+      nir_intrinsic_set_align_mul(intrin, 16);
+      return &intrin->instr;
+   };
+
+   for (bool spec_first : {false, true}) {
+      SCOPED_TRACE(spec_first ? "speculated first" : "non-speculated first");
+      nir_instr *ia = make_load(spec_first ? spec : base);
+      nir_instr *ic = make_load(spec_first ? base : spec);
+      nir_instr *idiff =
+         make_load((gl_access_qualifier)(base | ACCESS_COHERENT));
+
+      EXPECT_TRUE(nir_instrs_equal(ia, ic));
+      EXPECT_TRUE(nir_instrs_equal(ic, ia));
+      EXPECT_FALSE(nir_instrs_equal(ia, idiff));
+      EXPECT_FALSE(nir_instrs_equal(ic, idiff));
+
+      struct set instrs;
+      nir_instr_set_init(&instrs, nullptr);
+      uint32_t hash_a = instrs.key_hash_function(ia);
+      EXPECT_EQ(hash_a, instrs.key_hash_function(ic));
+
+      EXPECT_EQ(nir_instr_set_add_or_rewrite(&instrs, ia, nullptr, nullptr, nullptr),
+                nullptr);
+      EXPECT_EQ(nir_instr_set_add_or_rewrite(&instrs, ic, nullptr, nullptr, nullptr),
+                ia);
+      EXPECT_NE(nir_intrinsic_access(nir_instr_as_intrinsic(ia)) &
+                   ACCESS_IS_SPECULATED,
+                0u);
+      /* Hash must remain stable after rewrite_matched_instr propagates
+       * ACCESS_IS_SPECULATED onto the matched entry. */
+      EXPECT_EQ(instrs.key_hash_function(ia), hash_a);
+      EXPECT_EQ(nir_instr_set_add_or_rewrite(&instrs, idiff, nullptr, nullptr, nullptr),
+                nullptr);
+      /* Subsequent lookup and removal must still locate ia by its hash. */
+      nir_instr *ic2 = make_load(base);
+      EXPECT_EQ(nir_instr_set_add_or_rewrite(&instrs, ic2, nullptr, nullptr, nullptr),
+                ia);
+      nir_instr_set_remove(&instrs, ia);
+      nir_instr_set_fini(&instrs);
+   }
+   nir_validate_shader(b->shader, "normalized is_speculated intrinsic hash");
+}
+
 }

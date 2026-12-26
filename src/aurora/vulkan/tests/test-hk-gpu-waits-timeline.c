@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/hash_table.h"
+#include "vk_drm_syncobj.h"
 #include "hk_device.h"
 #include "hk_gpu_waits.h"
 #include "hk_physical_device.h"
@@ -29,6 +31,41 @@ static unsigned failures = 0;
       }                                                                        \
    } while (0)
 
+static VkResult mock_signal_result = VK_SUCCESS;
+static uint64_t mock_query_done = 0;
+static int mock_query_ret = 0;
+static unsigned mock_query_calls = 0;
+static void (*mock_query_hook)(void *ctx) = NULL;
+static void *mock_query_hook_ctx = NULL;
+
+void
+vk_drm_syncobj_finish(struct vk_device *vk, struct vk_sync *sync)
+{
+   (void)vk;
+   (void)sync;
+}
+
+int
+drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                uint32_t handle_count)
+{
+   (void)fd;
+   (void)handles;
+   mock_query_calls++;
+   if (mock_query_hook) {
+      void (*hook)(void *) = mock_query_hook;
+      void *ctx = mock_query_hook_ctx;
+      mock_query_hook = NULL;
+      mock_query_hook_ctx = NULL;
+      hook(ctx);
+   }
+   if (mock_query_ret != 0)
+      return mock_query_ret;
+   for (uint32_t i = 0; i < handle_count; ++i)
+      points[i] = mock_query_done;
+   return 0;
+}
+
 static VkResult
 mock_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
 {
@@ -43,14 +80,14 @@ mock_finish(struct vk_device *vk, struct vk_sync *sync)
 static VkResult
 mock_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
 {
-   return VK_SUCCESS;
+   return mock_signal_result;
 }
 
 static VkResult
 mock_signal_many(struct vk_device *vk, uint32_t count,
                  const struct vk_sync_signal *signals)
 {
-   return VK_SUCCESS;
+   return mock_signal_result;
 }
 
 static VkResult
@@ -560,6 +597,64 @@ test_destroy(void)
 }
 
 static void
+test_timeline_collisions(void)
+{
+   struct fixture *f = new_fixture();
+   /* Force three distinct payloads into one probe chain regardless of
+    * allocator alignment or address randomization. */
+   struct vk_sync candidates[2 * HK_GPU_WAIT_TIMELINES + 1] = {0};
+   struct vk_sync *first[HK_GPU_WAIT_TIMELINES] = {0};
+   struct vk_sync *second[HK_GPU_WAIT_TIMELINES] = {0};
+   struct vk_sync *a = NULL, *b = NULL, *c = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(candidates); ++i) {
+      struct vk_sync *sync = &candidates[i];
+      const unsigned home = _mesa_hash_pointer(sync) % HK_GPU_WAIT_TIMELINES;
+      if (!first[home]) {
+         first[home] = sync;
+      } else if (!second[home]) {
+         second[home] = sync;
+      } else {
+         a = first[home];
+         b = second[home];
+         c = sync;
+         break;
+      }
+   }
+   if (!c)
+      abort();
+
+   init_timeline(f, a, 0);
+   init_timeline(f, b, 0);
+   init_timeline(f, c, 0);
+   signal_ok(f, &f->q1, 3, a, 1);
+   signal_ok(f, &f->q1, 5, b, 1);
+   signal_ok(f, &f->q1, 7, c, 1);
+
+   /* Move the last record twice while its next signal is in flight. */
+   const struct vk_sync_signal signal = {.sync = c, .signal_value = 2};
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   hk_gpu_waits_forget_destroyed(&f->dev, b, NULL);
+   hk_gpu_waits_forget_destroyed(&f->dev, a, NULL);
+   const unsigned bucket = _mesa_hash_pointer(c) % HK_GPU_WAIT_TIMELINES;
+   T("the survivor moves back to its home slot",
+     f->dev.gpu_waits.timelines[bucket].sync == c);
+   uint64_t cdm = 0, max_value = 0;
+   T("removed payloads cannot take a colliding record",
+     !take(f, &f->q1, a, 1, NULL) && !take(f, &f->q1, b, 1, NULL));
+   T("relocation preserves the earlier signal and pending GPU watermark",
+     take(f, &f->q1, c, 1, &cdm) && cdm == 7 &&
+     hk_gpu_waits_timeline_gpu_max(&f->dev, c, &max_value) && max_value == 2);
+   init_timeline(f, b, 0);
+   f->q1.sync.submitted[HK_SYNC_CDM] = 9;
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &signal, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("the reservation follows its sync through removal and address reuse",
+     take(f, &f->q1, c, 2, &cdm) && cdm == 9 &&
+     !take(f, &f->q1, b, 1, NULL));
+   free_fixture(f);
+}
+
+static void
 test_untracked(void)
 {
    struct fixture *f = new_fixture();
@@ -591,17 +686,34 @@ test_untracked(void)
      take(f, &f->q1, &many[0], 1, &cdm) && cdm == 10);
    T("the new timeline is tracked",
      take(f, &f->q1, &many[HK_GPU_WAIT_TIMELINES], 1, &cdm) && cdm == 99);
+   /* Delete from a full table after LRU replacement, then punch holes
+    * throughout it. Every survivor must still resolve to its own floor. */
+   for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; i += 2)
+      hk_gpu_waits_forget_destroyed(&f->dev, &many[i], NULL);
+   for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i) {
+      const bool found = take(f, &f->q1, &many[i], 1, &cdm);
+      T("sparse survivors after eviction",
+        (i > 1 && (i & 1)) ? (found && cdm == 10 + i) : !found);
+   }
+   T("the replacement survives deletion from a full table",
+     take(f, &f->q1, &many[HK_GPU_WAIT_TIMELINES], 1, &cdm) && cdm == 99);
    free(many);
 
-   /* Without exact prior ordinals the tracker is off: no entries. */
+   /* Without exact priors GPU provenance still tracks timeline signals. */
    struct fixture *g = new_fixture();
    g->dev.dev.params.features = 0;
    hk_gpu_waits_finish(&g->dev);
    hk_gpu_waits_init(&g->dev);
    struct vk_sync off;
    init_timeline(g, &off, 0);
-   signal_ok(g, &g->q1, 2, &off, 1);
+   submit_signal(g, &g->q1, 0, 2, &off, 1,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
    T("without exact priors nothing is lowered", !take(g, &g->q1, &off, 1, NULL));
+   const unsigned bucket = _mesa_hash_pointer(&off) % HK_GPU_WAIT_TIMELINES;
+   T("GPU provenance is independent of ordinal lowering",
+     g->dev.gpu_waits.timelines[bucket].sync == &off &&
+     g->dev.gpu_waits.timelines[bucket].gpu_only_value == 1);
    free_fixture(g);
    free_fixture(f);
 }
@@ -761,6 +873,332 @@ test_between_begin_and_end(void)
    free_fixture(f);
 }
 
+struct toctou_ctx {
+   struct fixture *f;
+   struct vk_sync *sync;
+   uint64_t value;
+};
+
+static void
+hook_taint_value(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   const struct vk_sync_signal s = {.sync = ctx->sync, .signal_value = ctx->value};
+   hk_gpu_waits_taint_signals(&ctx->f->dev, 1, &s);
+}
+
+static void
+hook_host_signal(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   ctx->f->type->signal(&ctx->f->dev.vk, ctx->sync, ctx->value);
+}
+
+static void
+hook_destroy(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   hk_gpu_waits_forget_destroyed(&ctx->f->dev, ctx->sync, NULL);
+}
+
+static void
+init_drm_timeline(struct fixture *f, struct vk_drm_syncobj *obj,
+                  uint64_t initial)
+{
+   memset(obj, 0, sizeof(*obj));
+   obj->base.type = f->type;
+   obj->base.flags = VK_SYNC_IS_TIMELINE;
+   obj->syncobj = 7;
+   if (f->type->init(&f->dev.vk, &obj->base, initial) != VK_SUCCESS)
+      abort();
+}
+
+static void
+test_gpu_provenance_host_signal_and_toctou(void)
+{
+   struct fixture *f = new_fixture();
+   /* Make the mock sync type identify as a drm_syncobj so
+    * hk_gpu_waits_is_gpu_submitted() exercises the drmSyncobjQuery() path. */
+   f->pdev.syncobj_base_type.finish = vk_drm_syncobj_finish;
+   f->pdev.syncobj_sync_type.finish = vk_drm_syncobj_finish;
+
+   /* 1. Failed host vkSignalSemaphore() must not clear gpu_only_ext_value. */
+   struct vk_drm_syncobj failed_sig;
+   init_drm_timeline(f, &failed_sig, 0);
+   submit_signal(f, &f->q1, 0, 1, &failed_sig.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL /* !PURE_GPU_INTERNAL */, VK_SUCCESS);
+   mock_signal_result = VK_ERROR_DEVICE_LOST;
+   T("failed host signal returns error",
+     f->type->signal(&f->dev.vk, &failed_sig.base, 10) == VK_ERROR_DEVICE_LOST);
+   mock_signal_result = VK_SUCCESS;
+   submit_signal(f, &f->q1, 0, 2, &failed_sig.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 4;
+   mock_query_ret = 0;
+   mock_query_calls = 0;
+   T("failed host signal preserves external watermark",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &failed_sig.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 2. Failed host signal_many() must not clear gpu_only_ext_value either. */
+   struct vk_drm_syncobj failed_many;
+   init_drm_timeline(f, &failed_many, 0);
+   submit_signal(f, &f->q1, 0, 3, &failed_many.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   mock_signal_result = VK_ERROR_DEVICE_LOST;
+   const struct vk_sync_signal many_sig = {
+      .sync = &failed_many.base, .signal_value = 10,
+   };
+   T("failed host signal_many returns error",
+     f->type->signal_many(&f->dev.vk, 1, &many_sig) == VK_ERROR_DEVICE_LOST);
+   mock_signal_result = VK_SUCCESS;
+   submit_signal(f, &f->q1, 0, 4, &failed_many.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 4;
+   mock_query_calls = 0;
+   T("failed host signal_many preserves external watermark",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &failed_many.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 3. Host signal to an earlier point while a non-pure-GPU submit is
+    *    between begin_submit and end_submit drops the reservation; the
+    *    dropped in-flight submit's value must still be tracked in
+    *    gpu_only_ext_value rather than silently lost. */
+   struct vk_drm_syncobj inflight;
+   init_drm_timeline(f, &inflight, 0);
+   const struct vk_sync_signal s10 = {.sync = &inflight.base, .signal_value = 10};
+   const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &s10);
+   T("host signal to earlier value 5 succeeds",
+     f->type->signal(&f->dev.vk, &inflight.base, 5) == VK_SUCCESS);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, tok, 1, &s10, VK_SUCCESS,
+                           0 /* !PURE_GPU_INTERNAL */, 0);
+   submit_signal(f, &f->q1, 0, 5, &inflight.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 5;
+   mock_query_calls = 0;
+   T("in-flight non-pure submit unreserved by earlier host signal stays tainted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &inflight.base, 12) &&
+     mock_query_calls == 1);
+   /* Once the host observes point 10 complete, gpu_only_ext_value clears. */
+   mock_query_done = 10;
+   mock_query_calls = 0;
+   T("in-flight external watermark clears once completed",
+     hk_gpu_waits_is_gpu_submitted(&f->dev, &inflight.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 4a. TOCTOU during drmSyncobjQuery(): concurrent taint raises
+    *     gpu_only_ext_value above done -> must return false and keep taint. */
+   struct vk_drm_syncobj race_taint;
+   init_drm_timeline(f, &race_taint, 0);
+   submit_signal(f, &f->q1, 0, 6, &race_taint.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 7, &race_taint.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   struct toctou_ctx ctx = {.f = f, .sync = &race_taint.base, .value = 10};
+   mock_query_done = 5;
+   mock_query_hook = hook_taint_value;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent taint above done rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_taint.base, 12));
+   mock_query_done = 9;
+   mock_query_calls = 0;
+   T("TOCTOU: concurrent taint above done was not cleared",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_taint.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 4b. TOCTOU during drmSyncobjQuery(): concurrent permanent taint (0). */
+   struct vk_drm_syncobj race_perm;
+   init_drm_timeline(f, &race_perm, 0);
+   submit_signal(f, &f->q1, 0, 8, &race_perm.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 9, &race_perm.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_perm.base, .value = 0};
+   mock_query_done = 5;
+   mock_query_hook = hook_taint_value;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent permanent taint rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_perm.base, 12));
+
+   /* 4c. TOCTOU during drmSyncobjQuery(): concurrent host signal resets
+    *     gpu_only_value to 0 -> must return false. */
+   struct vk_drm_syncobj race_host;
+   init_drm_timeline(f, &race_host, 0);
+   submit_signal(f, &f->q1, 0, 10, &race_host.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 11, &race_host.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_host.base, .value = 6};
+   mock_query_done = 5;
+   mock_query_hook = hook_host_signal;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent host signal rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_host.base, 12));
+
+   /* 4d. TOCTOU during drmSyncobjQuery(): concurrent destroy drops tl. */
+   struct vk_drm_syncobj race_drop;
+   init_drm_timeline(f, &race_drop, 0);
+   submit_signal(f, &f->q1, 0, 12, &race_drop.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 13, &race_drop.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_drop.base, .value = 0};
+   mock_query_done = 5;
+   mock_query_hook = hook_destroy;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent destroy rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_drop.base, 12));
+
+   free_fixture(f);
+}
+
+static void
+test_batched_classify_and_take(void)
+{
+   struct fixture *f = new_fixture();
+   f->pdev.syncobj_base_type.finish = vk_drm_syncobj_finish;
+   f->pdev.syncobj_sync_type.finish = vk_drm_syncobj_finish;
+   f->dev.gpu_waits.done_enabled = true;
+
+   struct vk_drm_syncobj tl_pure, tl_ext_cleared, tl_ext_pending, tl_host,
+      tl_tainted;
+   struct vk_sync bin_same = {.type = f->type};
+   struct vk_sync bin_other = {.type = f->type};
+   init_drm_timeline(f, &tl_pure, 0);
+   init_drm_timeline(f, &tl_ext_cleared, 0);
+   init_drm_timeline(f, &tl_ext_pending, 0);
+   init_drm_timeline(f, &tl_host, 0);
+   init_drm_timeline(f, &tl_tainted, 0);
+   T("init bin_same", f->type->init(&f->dev.vk, &bin_same, 0) == VK_SUCCESS);
+   T("init bin_other", f->type->init(&f->dev.vk, &bin_other, 0) == VK_SUCCESS);
+
+   /* tl_pure: pure GPU-internal signal at value 4 on q1 (VDM=10, CDM=20). */
+   submit_signal(f, &f->q1, 10, 20, &tl_pure.base, 4,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_ext_cleared: external at 3, then pure GPU at 8 -> cleared when query
+    * reports done >= 3. */
+   submit_signal(f, &f->q1, 11, 21, &tl_ext_cleared.base, 3,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 12, 22, &tl_ext_cleared.base, 8,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_ext_pending: external at 9, pure GPU at 12 -> NOT cleared when query
+    * reports done == 5 (< 9). */
+   submit_signal(f, &f->q1, 13, 23, &tl_ext_pending.base, 9,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 14, 24, &tl_ext_pending.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_host: host-signalled with no GPU signal -> not gpu_submitted, but
+    * gpu_max remains known (0) so private host-signal fast-paths still work. */
+   T("host signal tl_host",
+     f->type->signal(&f->dev.vk, &tl_host.base, 5) == VK_SUCCESS);
+
+   /* tl_tainted: permanently tainted -> neither gpu_submitted nor gpu_max. */
+   submit_signal(f, &f->q1, 15, 25, &tl_tainted.base, 3,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   const struct vk_sync_signal taint_sig = {
+      .sync = &tl_tainted.base, .signal_value = 0,
+   };
+   hk_gpu_waits_taint_signals(&f->dev, 1, &taint_sig);
+
+   /* bin_same on q1 (VDM=30, CDM=40, point=1) pure GPU-internal; bin_other on
+    * q2 (VDM=50, CDM=60, point=2) non-pure. Non-zero queue_point is required
+    * for binary done-tag publication. */
+   {
+      f->q1.sync.submitted[HK_SYNC_VDM] = 30;
+      f->q1.sync.submitted[HK_SYNC_CDM] = 40;
+      const struct vk_sync_signal sig = {.sync = &bin_same, .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(
+         &f->dev, &f->q1, tok, 1, &sig, VK_SUCCESS,
+         HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL, 1);
+   }
+   {
+      f->q2.sync.submitted[HK_SYNC_VDM] = 50;
+      f->q2.sync.submitted[HK_SYNC_CDM] = 60;
+      const struct vk_sync_signal sig = {.sync = &bin_other, .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(&f->dev, &f->q2, tok, 1, &sig, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL, 2);
+   }
+
+   struct vk_sync_wait waits[7] = {
+      {.sync = &tl_pure.base, .wait_value = 4},
+      {.sync = &tl_ext_cleared.base, .wait_value = 8},
+      {.sync = &tl_ext_pending.base, .wait_value = 12},
+      {.sync = &tl_host.base, .wait_value = 5},
+      {.sync = &bin_same, .wait_value = 0},
+      {.sync = &bin_other, .wait_value = 0},
+      {.sync = &tl_tainted.base, .wait_value = 3},
+   };
+   struct hk_gpu_wait_class cls[7];
+   mock_query_done = 5;
+   mock_query_ret = 0;
+   mock_query_calls = 0;
+   mock_query_hook = NULL;
+   hk_gpu_waits_classify_waits(&f->dev, ARRAY_SIZE(waits), waits, cls);
+
+   T("batch classify: both pending timelines resolved in 1 drmSyncobjQuery",
+     mock_query_calls == 1);
+   T("batch classify: tl_pure is gpu_submitted with gpu_max=4",
+     (cls[0].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[0].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[0].gpu_max == 4);
+   T("batch classify: tl_ext_cleared cleared by query (done=5 >= 3)",
+     (cls[1].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[1].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[1].gpu_max == 8);
+   T("batch classify: tl_ext_pending stays external (done=5 < 9)",
+     !(cls[2].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[2].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[2].gpu_max == 12);
+   T("batch classify: tl_host is not gpu_submitted and keeps gpu_max=0",
+     !(cls[3].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[3].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[3].gpu_max == 0);
+   T("batch classify: bin_same is binary_gpu_only",
+     (cls[4].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) != 0);
+   T("batch classify: bin_other (non-pure) is not gpu_submitted",
+     (cls[5].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) == 0);
+   T("batch classify: tl_tainted has no gpu_submitted and no gpu_max",
+     cls[6].flags == 0);
+
+   /* Batched take on q1: skip index 0 (e.g. superseded duplicate timeline),
+    * take indices 1, 2, 6 (same-queue timelines), skip index 3 (host-only),
+    * take index 4 (same-queue binary VDM=30/CDM=40, consumes tag), do not take
+    * index 5 (other queue binary, still consumes tag). */
+   const bool skip[7] = {true, false, false, false, false, false, false};
+   bool taken[7] = {0};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0, 0};
+   hk_gpu_waits_take_batch(&f->dev, &f->q1, ARRAY_SIZE(waits), waits, skip,
+                           floor, taken);
+   T("batch take: skipped entry stays untaken", !taken[0]);
+   T("batch take: same-queue timelines and binary taken, host/other not",
+     taken[1] && taken[2] && !taken[3] && taken[4] && !taken[5] && taken[6]);
+   T("batch take: floor raised to max of taken waits (30, 40)",
+     floor[HK_SYNC_VDM] == 30 && floor[HK_SYNC_CDM] == 40);
+   /* Consumed binary tags must not trigger a second time. */
+   uint64_t floor2[HK_SYNC_NUM_SQ] = {0, 0};
+   T("batch take: binary tags consumed on both queues",
+     !hk_gpu_waits_take(&f->dev, &f->q1, &bin_same, 0, floor2) &&
+        !hk_gpu_waits_take(&f->dev, &f->q2, &bin_other, 0, floor2));
+
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -774,9 +1212,12 @@ main(void)
    test_import_export();
    test_payload_changes();
    test_destroy();
+   test_timeline_collisions();
    test_untracked();
    test_binary_unchanged();
    test_between_begin_and_end();
+   test_gpu_provenance_host_signal_and_toctou();
+   test_batched_classify_and_take();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

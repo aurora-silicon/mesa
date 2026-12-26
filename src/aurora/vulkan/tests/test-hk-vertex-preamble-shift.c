@@ -54,7 +54,7 @@ gather_loads(nir_shader *nir, struct preamble_loads *loads)
 /* An API vertex shader with one native ray query, lowered for the graphics
  * stage as hk_lower_nir() does, plus one vertex-ABI preamble load. */
 static nir_shader *
-build_query_vs(bool instances)
+build_query_vs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "VS native query");
@@ -88,15 +88,16 @@ build_query_vs(bool instances)
 
    /* hk_gen1_ray_query_layout() for an API vertex shader on G17P. */
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
-      .bvh_uniform = 96,
-      .status_uniform = 128,
-      .context_uniform = 160,
-      .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .payload_uniform = 12,
+      .bvh_uniform = 16,
+      .status_uniform = 24,
+      .context_uniform = 20,
+      .as_table_uniform = 32,
+      .savebase_uniform = 8,
+      .request_uniform = 4,
+      .intersect_context_uniform = HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM,
+      .launch_header = 0x210000,
+      .candidates = true,
       .fragment_shader = true,
       .graphics_stage = true,
       .compute_kernel = true,
@@ -120,9 +121,9 @@ build_query_vs(bool instances)
 }
 
 static bool
-check_shift(bool instances)
+check_shift(void)
 {
-   nir_shader *nir = build_query_vs(instances);
+   nir_shader *nir = build_query_vs();
    CHECK(nir);
 
    struct preamble_loads before, after;
@@ -136,13 +137,13 @@ check_shift(bool instances)
          CHECK(before.base[i] == VERTEX_ABI_HALF);
          ++abi_loads;
       }
-      context |= before.base[i] == 160;
+      context |= before.base[i] == 20;
    }
    /* The query reads its context, BVH and payload state from the preamble. */
    CHECK(query_loads >= 3 && context && abi_loads == 1);
 
-   /* Unguarded, the shift moves the query state: the context at 160 lands on
-    * the heap pointers at 168. This is the configuration that failed. */
+   /* Unguarded, the shift moves the query state out of its fixed slots.
+    * This is the configuration that failed. */
    nir_shader *unguarded = nir_shader_clone(NULL, nir);
    CHECK(hk_nir_shift_vertex_preamble(unguarded, HEAP_POINTER_HALFS, false));
    CHECK(gather_loads(unguarded, &after));
@@ -165,8 +166,7 @@ check_shift(bool instances)
    }
 
    ralloc_free(nir);
-   printf("VS query preamble shift: instances=%u query_loads=%u PASS\n",
-          instances, query_loads);
+   printf("VS query preamble shift: query_loads=%u PASS\n", query_loads);
    return true;
 }
 
@@ -198,8 +198,7 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    bool valid = check_query_free();
-   valid &= check_shift(false);
-   valid &= check_shift(true);
+   valid &= check_shift();
    glsl_type_singleton_decref();
    return valid ? 0 : 1;
 }

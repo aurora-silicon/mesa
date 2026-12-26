@@ -25,6 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "agx3c_legacy_scale.h"
 #include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
@@ -51,16 +52,6 @@ finite(float x)
    return !isnan(x) && !isinf(x);
 }
 float
-origin_down(float x)
-{
-   uint bits = floatBitsToUint(x);
-   uint upper_bits = bits >> 16;
-   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
-      ++upper_bits;
-   return uintBitsToFloat(upper_bits << 16);
-}
-
-float
 step(uint exponent)
 {
    return uintBitsToFloat(exponent << 23);
@@ -84,6 +75,13 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
        * Compare in world coordinates to avoid a divide in the retry. */
       while (e < 255u && extent > 127.0 * step(e))
          ++e;
+      /* The extent can round down onto that boundary, with the top grid
+       * line below the maximum. The next step always has room for it. */
+      if (e < 255u) {
+         precise float top = base[a] + 127.0 * step(e);
+         if (top < hi[a])
+            ++e;
+      }
       if (e == 255u)
          return false;
       exponent[a] = e;
@@ -145,12 +143,6 @@ store96(uint64_t address, uvec3 value)
    DEREF(REF(uvec3)(address)) = value;
 }
 
-void
-store128(uint64_t address, uvec4 value)
-{
-   DEREF(REF(uvec4)(address)) = value;
-}
-
 uvec3
 quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
 {
@@ -179,7 +171,8 @@ quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
  * exponent. Clears `ok` when the bounds do not fit. */
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
-          vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
+          uint aabb_kind, vec3 base, uvec3 exponent, vec3 lo, vec3 hi,
+          inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
@@ -187,11 +180,11 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    uint word = 0u;
    uint high = 0u;
    /* Word0 bits 5..7 select record stride (class 5 = 64B triangle, class 7 =
-    * 128B instance, class 4 = 48B AABB). Non-QTB leaves have slot capacity 0
-    * and must use indexed lane mode (bit 0); count mode rejects capacity 0
-    * and breaks multi-AABB clusters. */
+    * 128B instance, class 4 = 48B AABB). On M5, non-QTB AABB leaves use
+    * indexed lane mode (0x81); on AGX3D (G18G / M6), hardware requires
+    * count mode (0x80) and skips 0x81 leaves. */
    if (t == 0)
-      word = (instances ? 0xe1u : aabbs ? 0x81u : 0xa0u) |
+      word = (instances ? 0xe1u : aabbs ? aabb_kind : 0xa0u) |
              (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
       word = floatBitsToUint(base[t - 1u]) >> 16;
@@ -215,8 +208,9 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
          word |= (t << 16) | (1u << 20);
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) / s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) / s), 0.0, 127.0));
+         float inv_s = m5_root_inv_step(exponent[a]);
+         uint qlo = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
+         uint qhi = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
          precise float rlo = base[a] + float(qlo) * s;
          precise float rhi = base[a] + float(qhi) * s;
          while (rlo > lo[a] && qlo > 0u) {
@@ -330,7 +324,9 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
     * 128-byte instance record. */
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
-   store128(record + 112ul, uvec4(0u));
+   /* The SBT word again, inline: any-hit and closest-hit dispatch read it for
+    * every candidate and hit, without following the transform offset. */
+   store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* The transform, then the instance's SBT word at 48 and the application's
     * reference at LIBAGX_M5_AS_TRANSFORM_REFERENCE_B (56). */
    uint64_t transform_address = output_bvh + transform;
@@ -370,6 +366,7 @@ main()
    args.status = task.status;
    args.counts = 0ul;
    args.leaf_bound = 0u;
+   args.flags = batch.flags;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -484,10 +481,15 @@ main()
                   my_bad |= HK_AGX3_LEAF_NONFINITE;
             my_vertices[v] = p[v];
          }
-         my_lo = min(min(my_vertices[0], my_vertices[1]),
-                     min(my_vertices[2], my_vertices[3]));
-         my_hi = max(max(my_vertices[0], my_vertices[1]),
-                     max(my_vertices[2], my_vertices[3]));
+         REF(vk_ir_node) ir = REF(vk_ir_node)(child_ir);
+         my_lo = DEREF(ir).aabb.min;
+         my_hi = DEREF(ir).aabb.max;
+         for (uint a = 0; a < 3; ++a) {
+            if (!finite(my_lo[a]) || !finite(my_hi[a]))
+               my_bad |= HK_AGX3_LEAF_NONFINITE;
+            if (my_lo[a] > my_hi[a])
+               my_bad |= HK_AGX3_LEAF_RANGE;
+         }
 #else
          REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
          uint geometry_flags = DEREF(src).geometry_id_and_flags;
@@ -503,8 +505,14 @@ main()
                   my_bad |= HK_AGX3_LEAF_NONFINITE;
             }
          }
-         my_lo = min(my_vertices[0], min(my_vertices[1], my_vertices[2]));
-         my_hi = max(my_vertices[0], max(my_vertices[1], my_vertices[2]));
+         my_lo = DEREF(src).base.aabb.min;
+         my_hi = DEREF(src).base.aabb.max;
+         for (uint a = 0; a < 3; ++a) {
+            if (!finite(my_lo[a]) || !finite(my_hi[a]))
+               my_bad |= HK_AGX3_LEAF_NONFINITE;
+            if (my_lo[a] > my_hi[a])
+               my_bad |= HK_AGX3_LEAF_RANGE;
+         }
 #endif
       }
    }
@@ -512,30 +520,51 @@ main()
    /* Reductions over each QTB block's four lanes (children 0-3 and 4-7; a node
     * of four or fewer has one block), then combine the two quads with a single
     * XOR-4 shuffle to form the 8-lane node reduction. Every lane takes part,
-    * in uniform control flow. */
+    * in uniform control flow. QTB covers the full record vertices while the
+    * root word uses the IR node's clipped bounds. */
    uint quad_bad = subgroupClusteredOr(my_bad, 4u);
    uint loaded_bad = quad_bad | subgroupShuffleXor(quad_bad, 4u);
-   vec3 block_lo = subgroupClusteredMin(my_lo, 4u);
-   vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
-   vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
-   vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
+   vec3 v_lo = vec3(INFINITY), v_hi = vec3(-INFINITY);
+   if (mine && leaf) {
+#ifdef HK_AGX3_LEAF_PAIRS
+      v_lo = min(min(my_vertices[0], my_vertices[1]),
+                 min(my_vertices[2], my_vertices[3]));
+      v_hi = max(max(my_vertices[0], my_vertices[1]),
+                 max(my_vertices[2], my_vertices[3]));
+#else
+      v_lo = min(my_vertices[0], min(my_vertices[1], my_vertices[2]));
+      v_hi = max(my_vertices[0], max(my_vertices[1], my_vertices[2]));
+#endif
+   }
+   vec3 block_lo = subgroupClusteredMin(v_lo, 4u);
+   vec3 block_hi = subgroupClusteredMax(v_hi, 4u);
    uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
 
-   /* Fit the root word and QTB header before any lane writes its output. */
-   vec3 base, qbase = vec3(0);
-   uvec3 exponent, qexp = uvec3(0);
+   /* Fit the QTB header before reducing the clipped root bounds so block_lo
+    * and block_hi die before fit_root() and root_word(). */
+   vec3 qbase = vec3(0);
+   uvec3 qexp = uvec3(0);
+   if (live && loaded_bad == 0u && leaf && lane < count) {
+      /* A QTB block that does not fit fails the node even when its root
+       * does not. */
+      if (!fit_qtb(block_lo, block_hi, qbase, qexp))
+         my_bad |= HK_AGX3_LEAF_RANGE;
+   }
+   vec3 quad_lo = subgroupClusteredMin(my_lo, 4u);
+   vec3 quad_hi = subgroupClusteredMax(my_hi, 4u);
+   vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
+   vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+
+   vec3 base;
+   uvec3 exponent;
    uint64_t my_root = 0ul;
+   uint aabb_kind =
+      (args.flags & HK_M5_LEAF_FLAG_G18_AABB) != 0u ? 0x80u : 0x81u;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
       if (ok)
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
-                             base, exponent, my_lo, my_hi, ok);
-      if (leaf && lane < count) {
-         /* A QTB block that does not fit fails the node even when its root
-          * does not. */
-         bool qtb_ok = fit_qtb(block_lo, block_hi, qbase, qexp);
-         ok = ok && qtb_ok;
-      }
+                             aabb_kind, base, exponent, my_lo, my_hi, ok);
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
    }

@@ -4821,10 +4821,9 @@ zink_set_sample_locations(struct pipe_context *pctx, size_t size, const uint8_t 
 }
 
 static void
-zink_flush_internal(struct pipe_context *pctx,
-                    struct pipe_fence_handle **pfence,
-                    unsigned flags,
-                    bool no_sync_flush)
+zink_flush(struct pipe_context *pctx,
+           struct pipe_fence_handle **pfence,
+           unsigned flags)
 {
    struct zink_context *ctx = zink_context(pctx);
    bool deferred = flags & PIPE_FLUSH_DEFERRED;
@@ -4968,25 +4967,9 @@ zink_flush_internal(struct pipe_context *pctx,
       }
    }
    if (bs) {
-      if (!(flags & (PIPE_FLUSH_DEFERRED | PIPE_FLUSH_ASYNC)) && !no_sync_flush)
+      if (!(flags & (PIPE_FLUSH_DEFERRED | PIPE_FLUSH_ASYNC)))
          sync_flush(ctx, bs);
    }
-}
-
-static void
-zink_flush(struct pipe_context *pctx,
-           struct pipe_fence_handle **pfence,
-           unsigned flags)
-{
-   zink_flush_internal(pctx, pfence, flags, false);
-}
-
-/* G6 r7 (H, Windows d3d10umd): a flush that returns once the batch is queued to zink's submit thread (the
- * fence's zink_fence_wait_flushed tells when it was submitted) instead of waiting for the submit itself */
-void
-zink_flush_nosync(struct pipe_context *pctx, struct pipe_fence_handle **pfence)
-{
-   zink_flush_internal(pctx, pfence, 0, zink_screen(pctx->screen)->threaded_submit);
 }
 
 void

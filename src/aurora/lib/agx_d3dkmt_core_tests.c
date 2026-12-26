@@ -825,6 +825,173 @@ test_binary_sync_epoch(void)
 }
 
 static void
+test_shared_binary_sync_move(void)
+{
+   struct agx_d3dkmt_sync_table t;
+   agx_d3dkmt_sync_table_init(&t);
+
+   volatile uint64_t shared_fence = 0;
+   volatile uint64_t shared_fence_b = 0;
+   volatile uint64_t priv_fence_1 = 0;
+   volatile uint64_t priv_fence_2 = 0;
+   volatile uint64_t priv_fence_3 = 0;
+
+   const agx_kmt_handle k_shared = 0x50000001u;
+   const agx_kmt_handle k_shared_b = 0x50000002u;
+   const agx_kmt_handle k_priv_1 = 0x40000101u;
+   const agx_kmt_handle k_priv_2 = 0x40000102u;
+   const agx_kmt_handle k_priv_3 = 0x40000103u;
+
+   struct agx_d3dkmt_sync_move_result res;
+
+   /* FM1: Invalid / missing handles fail closed without mutating anything. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(NULL, 1, 2, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 1, 2, false, NULL),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 0, 1, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 1, 2, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+
+   uint32_t h_shared = agx_d3dkmt_sync_table_add(&t, k_shared, &shared_fence, 0);
+   uint32_t h_tmp1 = agx_d3dkmt_sync_table_add(&t, k_priv_1, &priv_fence_1, 0);
+   CHECK(h_shared != 0 && h_tmp1 != 0);
+
+   struct agx_d3dkmt_sync *s_shared = agx_d3dkmt_sync_table_get(&t, h_shared);
+   s_shared->shared = true;
+   s_shared->last_request = 1;
+   s_shared->submitted = 1;
+   s_shared->last_signal_ctx = 0x1234u;
+   s_shared->last_signal_val = 1;
+
+   /* FM2: Forward move from shared binary semaphore into private temporary
+    * aliases dst onto k_shared at epoch 0 (wait=1), resets src to base=1,
+    * clears last_signal_ctx, and retires dst's old private kmt for pooling. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, k_priv_1);
+   CHECK(res.retired_cpu_va == &priv_fence_1);
+   CHECK(!res.retired_shared);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_priv_1));
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   struct agx_d3dkmt_sync *s_tmp1 = agx_d3dkmt_sync_table_get(&t, h_tmp1);
+   s_shared = agx_d3dkmt_sync_table_get(&t, h_shared);
+   CHECK_EQ(s_tmp1->kmt, k_shared);
+   CHECK(s_tmp1->cpu_va == &shared_fence);
+   CHECK(s_tmp1->shared);
+   CHECK_EQ(s_tmp1->base, 0);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(s_tmp1->last_request, 1);
+   CHECK_EQ(s_tmp1->submitted, 1);
+   CHECK_EQ(s_tmp1->last_signal_ctx, 0);
+   CHECK_EQ(s_shared->kmt, k_shared);
+   CHECK_EQ(s_shared->base, 1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 2);
+   bool skip = true;
+   CHECK_EQ(agx_d3dkmt_binary_signal_value(s_shared, &skip), 2);
+   CHECK(!skip);
+
+   /* FM6: Restore move on submit rejection (dst = shared_sem, src = tmp1)
+    * recognizes matching kmt, restores base=0 without transfer or retire. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_shared, h_tmp1, true, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared->kmt, k_shared);
+   CHECK_EQ(s_shared->base, 0);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 1);
+   CHECK_EQ(s_tmp1->base, 1);
+
+   /* Removing the restored temporary must leave k_shared live in h_shared. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_tmp1), k_shared);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* FM3: Cross-process signal ahead of local last_request: dst waits on 1
+    * (already satisfied by *cpu_va == 5), src resets past 5 to base=5. */
+   shared_fence = 5;
+   s_shared->last_request = 0;
+   s_shared->submitted = 0;
+   h_tmp1 = agx_d3dkmt_sync_table_add(&t, k_priv_1, &priv_fence_1, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   s_tmp1 = agx_d3dkmt_sync_table_get(&t, h_tmp1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(s_shared->base, 5);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 6);
+
+   /* FM4: Re-signaling src after move targets 6; moving into tmp2 leaves tmp1
+    * at wait=1, tmp2 at wait=6, and src reset at base=6. */
+   s_shared->last_request = 6;
+   s_shared->submitted = 6;
+   uint32_t h_tmp2 = agx_d3dkmt_sync_table_add(&t, k_priv_2, &priv_fence_2, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp2, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(res.retired_kmt, k_priv_2);
+   struct agx_d3dkmt_sync *s_tmp2 = agx_d3dkmt_sync_table_get(&t, h_tmp2);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp2), 6);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM7: Move between two distinct shared syncobjs requests GPU transfer and
+    * preserves dst's kernel handle untouched. */
+   uint32_t h_shared_b =
+      agx_d3dkmt_sync_table_add(&t, k_shared_b, &shared_fence_b, 0);
+   struct agx_d3dkmt_sync *s_shared_b =
+      agx_d3dkmt_sync_table_get(&t, h_shared_b);
+   s_shared_b->shared = true;
+   CHECK_EQ(
+      agx_d3dkmt_sync_table_move_binary(&t, h_shared_b, h_shared, true, &res),
+      AGX_D3DKMT_OK);
+   CHECK(res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared_b->kmt, k_shared_b);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM8: Self-move is a clean no-op. */
+   CHECK_EQ(
+      agx_d3dkmt_sync_table_move_binary(&t, h_shared, h_shared, true, &res),
+      AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM5 & FM9: Destroying src while aliases exist keeps k_shared alive;
+    * overwriting an alias while another alias exists does not retire k_shared;
+    * overwriting the LAST alias retires k_shared with retired_shared=true. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_shared), k_shared);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* FM10: Unsignaled shared binary syncobj still advances src->base past wait. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared_b, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0); /* h_tmp2 still holds k_shared */
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(agx_d3dkmt_sync_table_get(&t, h_tmp1)), 1);
+   CHECK_EQ(agx_d3dkmt_sync_table_get(&t, h_shared_b)->base, 1);
+
+   /* Now h_tmp2 is the sole remaining holder of k_shared: overwriting h_tmp2
+    * must retire k_shared with retired_shared == true (never pooled). */
+   uint32_t h_tmp3 = agx_d3dkmt_sync_table_add(&t, k_priv_3, &priv_fence_3, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp2, h_tmp3, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(res.retired_kmt, k_shared);
+   CHECK(res.retired_shared);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* Removing the last holder of k_shared_b releases it too. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_shared_b), k_shared_b);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared_b));
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_tmp1), k_shared_b);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared_b));
+
+   agx_d3dkmt_sync_table_finish(&t);
+}
+
+static void
 test_sync_current_takes_the_max(void)
 {
    struct agx_d3dkmt_sync s;
@@ -1722,7 +1889,7 @@ test_vm_status_refused_then_signalled(void)
                       AGX_D3DKMT_G17_SUPPORTED_FEATURES));
    }
    CHECK_EQ(agx_d3dkmt_published_features(UINT64_MAX, true),
-            soft_faults | AGX_D3DKMT_G17_SUPPORTED_FEATURES);
+            AGX_D3DKMT_SUPPORTED_FEATURES | AGX_D3DKMT_G17_SUPPORTED_FEATURES);
    CHECK_EQ(agx_d3dkmt_published_features(soft_faults | mirror, true),
             soft_faults);
 
@@ -1853,6 +2020,291 @@ test_vm_status_refused_then_signalled(void)
          sizeof(struct agx_d3dkmt_allocation_info));
 }
 
+static void
+test_adapter_identity_and_pdev_selection(void)
+{
+   /* FM1: Zeroed/incomplete identities must never falsely match. */
+   struct agx_d3dkmt_adapter_desc zero_desc = {0};
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&zero_desc, 0, 0, 0, 0));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(NULL, 0x6031u, 15u, 'C', 0x10u));
+
+   struct agx_d3dkmt_adapter_desc m3_max = {
+      .luid = {.LowPart = 0x1111u, .HighPart = 0},
+      .chip_id = 0x6031u,
+      .gpu_generation = 15u,
+      .gpu_variant = 'C',
+      .gpu_revision = 0x10u,
+   };
+   CHECK(agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'C', 0x10u));
+   /* FM2: Partial matches (variant/revision/gen/chip mismatch) must reject. */
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'S', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 15u, 'C', 0x20u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 16u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6030u, 15u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0u, 15u, 'C', 0x10u));
+   CHECK(!agx_d3dkmt_adapter_identity_matches(&m3_max, 0x6031u, 0u, 'C', 0x10u));
+
+   /* FM3/FM4/FM5/FM6: D3D12 pds[8] selection prefers d3dkmt, matches full
+    * identity across 8 slots, and fails closed when has_identity matches none. */
+   struct agx_d3dkmt_pdev_candidate cands[8] = {
+      {.is_d3dkmt = false, .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'S', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'C', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6050u, .gpu_generation = 17u, .gpu_variant = 'C', .gpu_revision = 0x10u},
+      {.is_d3dkmt = true,  .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .chip_id = 0x6031u, .gpu_generation = 15u, .gpu_variant = 'C', .gpu_revision = 0x10u},
+      {.is_d3dkmt = true,  .chip_id = 0x8132u, .gpu_generation = 16u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+   };
+
+   /* FM3: Same identity in slot 0 (non-d3dkmt) and slot 4 (d3dkmt) -> pick slot 4! */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8152u, 18u, 'G', 0x00u), 4);
+   /* If only non-d3dkmt matches full identity, still select it. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 2, true, 0x8152u, 18u, 'G', 0x00u), 0);
+
+   /* FM2: Same chip_id (0x6050) distinguished by variant and revision. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'S', 0x00u), 1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x00u), 2);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x10u), 3);
+
+   /* FM6: Candidates past old 4-slot cap (slots 5, 6, 7). */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8142u, 17u, 'G', 0x00u), 5);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6031u, 15u, 'C', 0x10u), 6);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x8132u, 16u, 'G', 0x00u), 7);
+
+   /* FM4: has_identity == true with no match -> fail closed (-1), never pds[0]! */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6020u, 14u, 'S', 0x10u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0x6050u, 17u, 'C', 0x20u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, true, 0u, 0u, 0u, 0u), -1);
+
+   /* FM5: has_identity == false -> prefer first d3dkmt (slot 1), else slot 0. */
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 8, false, 0u, 0u, 0u, 0u), 1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 1, false, 0u, 0u, 0u, 0u), 0);
+   CHECK_EQ(agx_d3dkmt_select_pdev(cands, 0, false, 0u, 0u, 0u, 0u), -1);
+   CHECK_EQ(agx_d3dkmt_select_pdev(NULL, 4, false, 0u, 0u, 0u, 0u), -1);
+}
+
+static void
+test_d3d11_gpuva_bits_per_gen(void)
+{
+   /* FM7: Unknown/missing identity fails safe to 36 bits. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(false, 17u), 36u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 0u), 36u);
+   /* FM8: 39-bit G13/G14 adapters get 36 bits per resource. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 13u), 36u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 14u), 36u);
+   /* FM9: 42-bit AGX3+ adapters (G15..G18) get 39 bits per resource. */
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 15u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 16u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 17u), 39u);
+   CHECK_EQ(agx_d3dkmt_d3d11_gpuva_bits(true, 18u), 39u);
+}
+
+static void
+test_d3d12_mesh_and_dxr_gating(void)
+{
+   const uint64_t f_mesh_out = AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT;
+   const uint64_t f_rres_v2 = AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2;
+   const uint64_t f_task_mesh = AGX_D3DKMT_G17_FEATURE_TASK_MESH_STORAGE;
+   const uint64_t f_all = f_mesh_out | f_rres_v2 | f_task_mesh;
+
+   /* FM10: Missing identity must fail closed regardless of passed gen/features. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(false, 15u, 'C', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(false, 0u, 0u, f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(false, true, 15u, 'C'));
+
+   /* FM11: AGX2 (G13/G14) never supports mesh or DXR. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 13u, 'G', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 14u, 'S', f_all));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 13u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 14u, 'S'));
+
+   /* FM12: Native G15 (G15G/G15S/G15C) supports mesh; DXR only when env is on.
+    * Non-native G15P / G15D are refused. */
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'G', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'S', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'C', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'P', f_all));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 15u, 'D', f_all));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'C'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 15u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'P'));
+
+   /* FM13: G16 requires RENDER_MESH_OUTPUT; DXR admitted pre-device for G/S/C
+    * (refined post-device from Borealis RT extensions). */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_mesh_out));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'S', f_mesh_out));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'C', f_mesh_out));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 16u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'P'));
+
+   /* FM14: G17P requires RENDER_MESH_OUTPUT; M5 (G17G/S/C/D) requires BOTH
+    * RENDER_RESOURCES_V2 and TASK_MESH_STORAGE. Cross-gen DXR admitted
+    * pre-device for G17P and M5 (G/S/C/D), refined post-device by Borealis. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', 0u));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', f_mesh_out));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_mesh_out));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_rres_v2));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'S', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'C', f_rres_v2 | f_task_mesh));
+   CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'D', f_rres_v2 | f_task_mesh));
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'A', f_all));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'P'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'C'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'D'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'A'));
+
+   /* FM15: G18+ (M6) keeps mesh gated off until AGX3D native mesh lowering
+    * lands in Borealis; DXR is admitted pre-device for G/S/C/D. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 18u, 'G', f_all));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 18u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'A'));
+}
+
+static void
+test_d3d12_sample_positions_gating(void)
+{
+   const uint64_t f_sl = AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS;
+   const uint64_t f_other_g18 =
+      AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH |
+      AGX_D3DKMT_G17_FEATURE_G18_NATIVE_TILE_SAMPLES |
+      AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |
+      AGX_D3DKMT_G17_FEATURE_G18_LAYERED_MSAA_48B |
+      AGX_D3DKMT_G17_FEATURE_G18_PARTIAL_DEPTH_STORE |
+      AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+
+   /* FM16: Missing or zeroed adapter identity fails closed. */
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(false, 15u, f_sl));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(false, 18u, f_sl));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 0u, f_sl));
+
+   /* FM17: Pre-G18 adapters (G13..G17) unconditionally support Tier 1 even
+    * when G18_SAMPLE_LOCATIONS is clear. */
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 13u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 14u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 15u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 16u, 0u));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 17u, 0u));
+
+   /* FM18: G18+ (M6) without G18_SAMPLE_LOCATIONS stays gated off even if
+    * every other G18 feature bit is advertised. */
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, 0u));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, f_other_g18));
+   CHECK(!agx_d3dkmt_d3d12_sample_positions_supported(true, 19u, f_other_g18));
+
+   /* FM19: G18+ with G18_SAMPLE_LOCATIONS advertises Tier 1. */
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 18u, f_sl));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 18u,
+                                                     f_other_g18 | f_sl));
+   CHECK(agx_d3dkmt_d3d12_sample_positions_supported(true, 19u, f_sl));
+}
+
+static void
+test_write_watch_and_granular_sync(void)
+{
+   /* Native WDDM WriteWatch admission rules. */
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      64u * 1024u, AGX_D3DKMT_BO_WRITEBACK, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      256u * 1024u, AGX_D3DKMT_BO_WRITEBACK, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      512u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      1024u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(agx_d3dkmt_bo_wants_write_watch(
+      256u * 1024u * 1024u, 0u, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   /* Shared, shareable, primary, non-CPU-map, explicit-sync, readonly, exec,
+    * no-ambient-read, GPU-cached, or external allocations must opt out. */
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_SHARED, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_SHAREABLE,
+      AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_PRIMARY, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_NO_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_READONLY,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXEC, AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_GPU_CACHED,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXTERNAL_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_WRITEBACK | AGX_D3DKMT_BO_EXTERNAL_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+
+   /* Granular shadow-sync submit flag selection & legacy fallback. */
+   CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, false) == 0u);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, false, false) == 0u);
+   CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, true) ==
+         AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, false, true) ==
+         AGXW_SUBMIT_SYNC_WC_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, false, true, false) ==
+         AGXW_SUBMIT_SYNC_WB_SHADOWS);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, true, false, false) ==
+         AGXW_SUBMIT_SYNC_EXPLICIT_ONLY);
+   CHECK(agx_d3dkmt_submit_sync_flags(true, true, false, true) ==
+         (AGXW_SUBMIT_SYNC_EXPLICIT_ONLY | AGXW_SUBMIT_SYNC_WC_SHADOWS));
+
+   /* 4 KiB -> 16 KiB UAT coalescing (unsorted, same-UAT-page dedup,
+    * adjacent UAT merge, out-of-bounds ignore, capacity fold). */
+   const uintptr_t base = (uintptr_t)0x10000000u;
+   void *addrs[] = {
+      (void *)(base + 0x25000u), /* UAT page 0x24000..0x28000 */
+      (void *)(base + 0x1000u),  /* UAT page 0x00000..0x04000 */
+      (void *)(base + 0x3000u),  /* same UAT page 0x00000..0x04000 */
+      (void *)(base + 0x4000u),  /* adjacent UAT page 0x04000..0x08000 -> merge! */
+      (void *)(base - 0x1000u),  /* below base: ignored */
+      (void *)(base + 0x40000u), /* at bo_size: ignored */
+   };
+   struct agx_d3dkmt_ww_span spans[4];
+   size_t n = agx_d3dkmt_coalesce_write_watch_pages(
+      base, 0x40000u, 4096u, addrs, sizeof(addrs) / sizeof(addrs[0]), spans, 4u);
+   CHECK(n == 2u);
+   CHECK(spans[0].offset == 0x0u && spans[0].length == 0x8000u);
+   CHECK(spans[1].offset == 0x24000u && spans[1].length == 0x4000u);
+
+   /* Capacity fold: 3 disjoint UAT spans into cap=2 folds tail conservatively. */
+   void *addrs2[] = {
+      (void *)(base + 0x00000u),
+      (void *)(base + 0x10000u),
+      (void *)(base + 0x30000u),
+   };
+   n = agx_d3dkmt_coalesce_write_watch_pages(
+      base, 0x40000u, 4096u, addrs2, 3u, spans, 2u);
+   CHECK(n == 2u);
+   CHECK(spans[0].offset == 0x0u && spans[0].length == 0x4000u);
+   CHECK(spans[1].offset == 0x10000u && spans[1].length == 0x24000u);
+}
+
 int
 main(void)
 {
@@ -1869,6 +2321,7 @@ main(void)
    test_va_split_carveout();
    test_bind_sizing_and_overflow();
    test_binary_sync_epoch();
+   test_shared_binary_sync_move();
    test_sync_current_takes_the_max();
    test_timeout_conversion();
    test_first_signaled();
@@ -1884,6 +2337,11 @@ main(void)
    test_contract_blobs_we_emit();
    test_import_size_is_kmd_bounded();
    test_vm_status_refused_then_signalled();
+   test_adapter_identity_and_pdev_selection();
+   test_d3d11_gpuva_bits_per_gen();
+   test_d3d12_mesh_and_dxr_gating();
+   test_d3d12_sample_positions_gating();
+   test_write_watch_and_granular_sync();
 
    if (failures) {
       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,

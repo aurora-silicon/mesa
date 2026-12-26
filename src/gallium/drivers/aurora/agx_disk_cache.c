@@ -244,13 +244,13 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    if (size > (size_t)(blob->end - blob->current))
       goto fail;
 
-   /* Graphics mains are fast-linked from their CPU copy, and G17P's native
-    * compute Ioto program is built from the shader bytes at dispatch time.
+   /* Graphics mains are fast-linked from their CPU copy, and AGX3 native
+    * compute Ioto programs are built from the shader bytes at dispatch time.
     * Every variant keeps the copy while its upload may still be retried. */
    const bool keep_binary = uncompiled->type == MESA_SHADER_VERTEX ||
                             uncompiled->type == MESA_SHADER_TESS_EVAL ||
                             uncompiled->type == MESA_SHADER_FRAGMENT ||
-                            agx_chip_agx3bc_path(screen->dev.chip);
+                            agx_chip_agx3_path(screen->dev.chip);
 
    if (size) {
       binary->b.binary = malloc(size);
@@ -433,20 +433,14 @@ agx_disk_cache_init(struct agx_screen *screen)
    if (!screen)
       return;
 
-   /* G18G keeps j873's persistent cache off: its compiler A/B gate
-    * (agx_get_fs_structure_flags()) selects code paths that must never share
-    * persistent shader entries. */
-   if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS) ||
-       agx_chip_is_agx3d(screen->dev.chip))
+   if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS))
       return;
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);
 
-   /* The cache identity is the build plus the kernel's feature bits, as for
-    * Borealis's pipelineCacheUUID: a shader compiled under one kernel's
-    * features (G15 compute preambles need
-    * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) is never served on a kernel
-    * without them, e.g. after booting back to an older kernel.
+   /* The cache identity is the build, chip/encoding contract, compiler
+    * structure flags (agx_get_fs_structure_flags()), and kernel feature bits,
+    * uniformly across M1-M6 (G13-G18), as for Borealis's pipelineCacheUUID.
     */
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
@@ -466,14 +460,25 @@ agx_disk_cache_init(struct agx_screen *screen)
    _mesa_blake3_update(&ctx, id_sha1, build_id_length(note));
 #endif
    const uint64_t features = screen->dev.params.features;
+   const uint32_t chip = (uint32_t)screen->dev.chip;
+   const uint32_t gpu_gen = screen->dev.params.gpu_generation;
+   const uint32_t gpu_var = screen->dev.params.gpu_variant;
+   const uint32_t gpu_rev = screen->dev.params.gpu_revision;
+   const uint32_t fs_struct_flags = agx_get_fs_structure_flags();
    _mesa_blake3_update(&ctx, &features, sizeof(features));
+   _mesa_blake3_update(&ctx, &chip, sizeof(chip));
+   _mesa_blake3_update(&ctx, &gpu_gen, sizeof(gpu_gen));
+   _mesa_blake3_update(&ctx, &gpu_var, sizeof(gpu_var));
+   _mesa_blake3_update(&ctx, &gpu_rev, sizeof(gpu_rev));
+   _mesa_blake3_update(&ctx, &fs_struct_flags, sizeof(fs_struct_flags));
    blake3_hash id;
    _mesa_blake3_final(&ctx, id);
 
    char timestamp[BLAKE3_HEX_LEN];
    _mesa_blake3_format(timestamp, id);
 
-   uint64_t driver_flags = screen->dev.debug;
+   uint64_t driver_flags =
+      ((uint64_t)fs_struct_flags << 32) | (uint64_t)screen->dev.debug;
    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
 #endif
 }

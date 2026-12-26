@@ -100,6 +100,7 @@ struct agx_d3dkmt_ctx {
    uint16_t defer_cdm_cmds;
    uint32_t defer_flags;
    bool defer_flushing;
+   bool defer_include_ambient_reads;
    struct agx_primary_write_set defer_primary_writes;
    struct agx_primary_write_set defer_primary_reads;
    struct agx_cpu_read_range defer_cpu_reads[AGXW_MAX_READ_RANGES_PER_SUBMIT];
@@ -230,9 +231,11 @@ struct agx_d3dkmt_winsys {
     * device that negotiated the primary-write contract; nothing is logged and
     * nothing changes on any other device. Counters are updated atomically. */
    bool v6_log;
+   bool granular_shadow_sync; /* KMD advertises AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC */
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
+   uint32_t shader_readable_primary_count; /* live AGX_BO_PRIMARY BOs with SHADER_READABLE */
 
    /* Cached live BO interval snapshots protected by dev->bo_map_lock, keyed
     * by dev->bo_table_gen so steady-state submits avoid scanning 0..max_handle. */
@@ -241,6 +244,9 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_primaries;
    uint32_t cached_primary_count;
    uint32_t cached_primary_cap;
+   struct agxw_submit_read_range *cached_shader_readable_primaries;
+   uint32_t cached_shader_readable_primary_count;
+   uint32_t cached_shader_readable_primary_cap;
    struct agx_d3dkmt_cached_wb {
       uint64_t gpu_va;
       uint64_t length;
@@ -255,14 +261,14 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
-   /* Pre-coalesced ambient WB+WC read_ranges snapshot built once per
-    * bo_table_gen (valid when bo_cache_valid && wb_track_cap == 0). */
+   /* Pre-coalesced ambient WC read_ranges snapshot built once per
+    * bo_table_gen (independent of wb_track: ambient WB BOs are appended
+    * per-submit first so direct-mapped WB pages always receive EL1 DC CVAC). */
    bool cached_ambient_valid;
    struct agxw_submit_read_range
       cached_ambient_ranges[AGXW_MAX_READ_RANGES_PER_SUBMIT];
    uint32_t cached_ambient_count;
    uint64_t cached_ambient_pages;
-   uint32_t cached_ambient_dropped_wb;
    uint32_t cached_ambient_dropped_wc;
    uint64_t cached_ambient_wc_pages;
    uint32_t cached_ambient_named;
@@ -279,48 +285,45 @@ struct agx_d3dkmt_winsys {
       uint64_t bo_end;
       uint64_t gen;
       bool explicit_sync;
+      bool is_writeback;
    } explicit_dirty[AGX_D3DKMT_EXPLICIT_DIRTY_MAX];
    uint32_t explicit_dirty_count;
    uint64_t explicit_dirty_gen;
    uint64_t explicit_dirty_submitted_gen;
+   /* Freeze watermark for d3dkmt_mark_va_cpu_written_chunk() dedup/merge while
+    * D3DKMTInvalidateCache cleans direct-WB pages during read-set build; never
+    * read by drains or commits to skip dirty entries. */
+   uint64_t explicit_dirty_clean_freeze_gen;
    uint64_t explicit_dirty_retired_gen;
-   uint64_t explicit_dirty_overflow_gen;
+   uint64_t explicit_dirty_overflow_explicit_gen;
+   uint64_t explicit_dirty_overflow_wb_gen;
+   uint64_t explicit_dirty_overflow_wb_direct_gen;
+   uint64_t explicit_dirty_overflow_wc_gen;
    uint64_t ws_instance_id;
    uint64_t explicit_dirty_cache_epoch;
 
-   /* Non-blocking empty-submit bridge: offloads wait-then-CPU-signal for
-    * empty VkQueueSubmits (such as WSI present fence plumbing) onto one
-    * per-winsys worker thread so vkQueuePresentKHR never stalls the main
-    * thread waiting for in-flight GPU work. */
-#define AGX_D3DKMT_ASYNC_EMPTY_CAP 256u
-#define AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS 8u
+   /* Native WDDM WriteWatch (D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch) mapped
+    * BO tracker. Lock order: dev->bo_map_lock -> ws->ww_lock ->
+    * ws->explicit_dirty_lock (never reversed). */
+   simple_mtx_t ww_lock;
+   struct agx_d3dkmt_ww_entry {
+      struct agx_bo *bo;
+      uint32_t handle;
+      agx_kmt_handle uapi_handle;
+      void *map;
+      size_t size;
+      uint64_t bo_va;
+      uint64_t bo_end;
+      bool is_wb;
+   } *ww_entries;
+   uint32_t ww_count;
+   uint32_t ww_cap;
+   uint32_t ww_active_count; /* atomic mirror of ww_count for lockless fast skip */
+   void **ww_addrs;
+   size_t ww_addrs_cap;
+
+   /* Max output syncobjs accepted by agx_d3dkmt_async_empty_submit(). */
 #define AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS 8u
-#define AGX_D3DKMT_ASYNC_PIN_CAP 512u
-   struct agx_d3dkmt_async_empty_job {
-      uint32_t n_wait;
-      uint32_t n_sig;
-      agx_kmt_handle wait_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
-      const volatile uint64_t *wait_cpu[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
-      uint64_t wait_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
-      agx_kmt_handle sig_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-      const volatile uint64_t *sig_cpu[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-      uint64_t sig_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-   } async_empty_ring[AGX_D3DKMT_ASYNC_EMPTY_CAP];
-   SRWLOCK async_empty_lock; /* leaf lock (never acquires ws->lock) */
-   CONDITION_VARIABLE async_empty_cv;
-   CONDITION_VARIABLE async_empty_idle_cv;
-   HANDLE async_empty_thread;
-   uint32_t async_empty_head;
-   uint32_t async_empty_count;
-   uint32_t async_empty_inflight;
-   bool async_empty_stop;
-   /* Pinned kmt handles referenced by in-flight async empty jobs (ws->lock). */
-   struct {
-      agx_kmt_handle kmt;
-      uint32_t refs;
-      bool retired;
-   } async_kmt_pins[AGX_D3DKMT_ASYNC_PIN_CAP];
-   uint32_t async_kmt_pin_count;
 };
 
 /* First-of-kind refusal lines of the version-6 path. */
@@ -432,9 +435,6 @@ agx_d3dkmt_hcontext_has_deferred_locked(const struct agx_d3dkmt_winsys *ws,
    }
    return false;
 }
-
-/* Tear down the async empty-submit worker before destroying contexts/syncs. */
-void agx_d3dkmt_async_empty_shutdown(struct agx_d3dkmt_winsys *ws);
 
 /* Map an NTSTATUS onto the errno a drmIoctl() caller would have seen, and
  * store it in errno. Returns -1 so call sites can `return

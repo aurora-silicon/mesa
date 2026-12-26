@@ -1827,6 +1827,18 @@ create_buffer(struct zink_screen *screen, struct zink_resource_object *obj,
                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
    else if (templ->usage == PIPE_USAGE_IMMUTABLE)
       alloc_info->flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#ifdef _WIN32
+   else if (templ->usage == PIPE_USAGE_DEFAULT &&
+            zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS &&
+            !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                              PIPE_RESOURCE_FLAG_MAP_COHERENT |
+                              PIPE_RESOURCE_FLAG_SPARSE)) &&
+            !(templ->bind & (PIPE_BIND_SHARED | ZINK_BIND_DESCRIPTOR)))
+      /* On non-coherent WDDM UMA, static DEFAULT buffers (e.g. GL_STATIC_DRAW
+       * CAD VBOs/IBOs) stay out of host-visible WC slabs so fragmented UMA
+       * submits do not shadow-copy untouched vertex pools every frame. */
+      alloc_info->flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#endif
    else
       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
@@ -2483,9 +2495,11 @@ resource_create(struct pipe_screen *pscreen,
       templ2.bind |= PIPE_BIND_SHADER_IMAGE;
 
 #ifdef HAVE_LIBDRM
-   if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
-      struct winsys_handle handle;
+   /* whandle points at this for the rest of the function */
+   struct winsys_handle scanout_handle;
+   int scanout_fd = -1;
 
+   if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
       assert(screen->info.have_EXT_image_drm_format_modifier);
 
       /* Only LINEAR is considered the appropriate modifier for scaning out
@@ -2504,17 +2518,25 @@ resource_create(struct pipe_screen *pscreen,
          goto fail;
 
       res->ro_scanout =
-         renderonly_scanout_for_resource(&templ2, screen->ro, &handle);
+         renderonly_scanout_for_resource(&templ2, screen->ro, &scanout_handle);
 
       if (!res->ro_scanout)
          goto fail;
-      assert(handle.type == WINSYS_HANDLE_TYPE_FD);
-      assert(handle.modifier == DRM_FORMAT_MOD_LINEAR);
-      whandle = &handle;
+      assert(scanout_handle.type == WINSYS_HANDLE_TYPE_FD);
+      assert(scanout_handle.modifier == DRM_FORMAT_MOD_LINEAR);
+      scanout_fd = scanout_handle.handle;
+      whandle = &scanout_handle;
    }
 #endif
 
    res->obj = resource_object_create(screen, &templ2, whandle, &linear, res->modifiers, res->modifiers_count, loader_private, user_mem);
+#ifdef HAVE_LIBDRM
+   /* The import has its own duplicate. Left open, this one would keep the
+    * scanout buffer allocated after the resource is destroyed.
+    */
+   if (scanout_fd >= 0)
+      close(scanout_fd);
+#endif
    if (!res->obj)
       goto fail;
 
@@ -2603,6 +2625,8 @@ resource_create(struct pipe_screen *pscreen,
 
    if (!res->obj->host_visible) {
       res->base.b.flags |= PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY;
+      if (res->obj->is_buffer)
+         res->base.b.flags |= PIPE_RESOURCE_FLAG_UNMAPPABLE;
       res->base.allow_cpu_storage = false;
    }
    if (res->obj->is_buffer) {
@@ -3372,6 +3396,7 @@ zink_buffer_map(struct pipe_context *pctx,
     */
    bool force_staging = res->base.b.clientptr_heap &&
                         !(usage & (PIPE_MAP_CLIENT_POINTER | PIPE_MAP_SHORT_LIVED));
+   bool staging_copied = false;
 
    /* If a buffer in VRAM is too large and the range is discarded, don't
     * map it directly. This makes sure that the buffer stays in VRAM.
@@ -3483,8 +3508,11 @@ overwrite:
                goto fail;
             ctx = screen->copy_context;
          }
-         if (usage & PIPE_MAP_READ)
+         if ((usage & PIPE_MAP_READ) ||
+             !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE))) {
             zink_copy_buffer(ctx, staging_res, res, trans->offset, box->x, box->width, false);
+            staging_copied = true;
+         }
          res = staging_res;
          usage &= ~PIPE_MAP_UNSYNCHRONIZED;
       }
@@ -3492,7 +3520,7 @@ overwrite:
 
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (usage & PIPE_MAP_WRITE) {
-         if (!(usage & PIPE_MAP_READ)) {
+         if (!(usage & PIPE_MAP_READ) && !staging_copied) {
             zink_resource_usage_try_wait(ctx, res, ZINK_RESOURCE_ACCESS_RW);
             if (zink_resource_has_unflushed_usage(res))
                goto overwrite;
@@ -3929,7 +3957,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -3967,7 +3995,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -4051,8 +4079,10 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height &&
-                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth)
+                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth) {
+               b[i] = *box;
                goto out;
+            }
 
             break;
          }

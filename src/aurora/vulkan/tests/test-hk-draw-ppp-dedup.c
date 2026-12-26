@@ -18,6 +18,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
+#include "aurora/lib/agx_uvs.h"
 #include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
 #include "hk_buffer.h"
@@ -43,6 +44,18 @@ static unsigned checks;
       }                                                                        \
    } while (0)
 
+/* Compare two packed HAL300 graphics cores member by member. The struct has
+ * a byte of tail padding after lengths[], which neither the packer nor a
+ * struct copy defines, so a whole-struct memcmp() can fail on equal cores. */
+static bool
+hal300_core_equal(const struct agx_ppp_hal300_graphics_core *a,
+                  const struct agx_ppp_hal300_graphics_core *b)
+{
+   return memcmp(a->bytes, b->bytes, sizeof(a->bytes)) == 0 &&
+          memcmp(a->offsets, b->offsets, sizeof(a->offsets)) == 0 &&
+          memcmp(a->lengths, b->lengths, sizeof(a->lengths)) == 0;
+}
+
 struct test_fixture {
    struct hk_physical_device pdev;
    struct hk_device dev;
@@ -52,7 +65,7 @@ struct test_fixture {
    uint8_t stream[0x2000];
    uint8_t main_pool[0x10000];
    uint8_t root_pool[0x10000];
-   uint8_t usc_pool[0x4000];
+   uint8_t usc_pool[0x8000];
 };
 
 static void
@@ -76,6 +89,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool cpu_cached)
    f->cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    list_inithead(&f->cmd.control_streams);
    list_inithead(&f->cmd.uploader.main.bos);
+   list_inithead(&f->cmd.uploader.streams.bos);
    list_inithead(&f->cmd.uploader.root.bos);
    list_inithead(&f->cmd.uploader.usc.bos);
    list_inithead(&f->cmd.vdm_allocations);
@@ -186,15 +200,17 @@ test_vdm_vertex_state_dedup_and_invalidation(void)
 
       /* Real VDM chunk link via hk_ensure_cs_has_space() must invalidate
        * latched VDM vertex state (and native AGX3 g17p_bind_tail.valid) when
-       * enough space exists in main uploader for a 64 KiB continuation chunk. */
+       * enough space exists in streams uploader for a 64 KiB continuation chunk. */
       if (chips[c] == AGX_CHIP_G17P || chips[c] == AGX_CHIP_G17S ||
           chips[c] == AGX_CHIP_G13G) {
          uint8_t *big_pool = calloc(1, 0x30000);
          CHECK(big_pool != NULL);
-         f->cmd.uploader.main.map = big_pool;
-         f->cmd.uploader.main.base = chips[c] == AGX_CHIP_G17S ? AGX_M5_DRIVER_BASE + 0x100000 : UINT64_C(0x40000000);
-         f->cmd.uploader.main.capacity = 0x30000;
-         f->cmd.uploader.main.offset = 0;
+         f->cmd.uploader.streams.map = big_pool;
+         f->cmd.uploader.streams.base =
+            chips[c] == AGX_CHIP_G17S ? AGX_M5_DRIVER_BASE + 0x100000
+                                      : UINT64_C(0x40000000);
+         f->cmd.uploader.streams.capacity = 0x30000;
+         f->cmd.uploader.streams.offset = 0;
          struct hk_vdm_allocation vdm_alias = {
             .addr = UINT64_C(0x40000000),
             .size = 0x30000,
@@ -298,25 +314,33 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    CHECK(!hk_ppp_record_cache_lookup(&f->cmd, cull_rec.bytes, cull_rec.length,
                                      &cull_va));
 
-   /* 4-entry M5 pack memo keeps 4 alternating materials hot with 0 misses. */
-   for (unsigned i = 0; i < 4; ++i) {
+   /* 16-entry hash-indexed M5 pack memo keeps alternating materials hot and
+    * patches fragment_program in place when only the FS VA changes. */
+   for (unsigned i = 0; i < 5; ++i) {
       CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) == NULL);
       hk_m5_ppp_pack_memo_insert(&f->cmd, &fields[i], &cores[i]);
    }
    for (unsigned pass = 0; pass < 3; ++pass) {
-      for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned i = 0; i < 5; ++i) {
          const struct agx_ppp_hal300_graphics_core *hit =
             hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
          CHECK(hit != NULL);
-         CHECK(memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+         CHECK(hal300_core_equal(hit, &cores[i]));
       }
    }
 
-   /* 5th distinct material evicts slot 0 while keeping slots 1..3 warm. */
-   hk_m5_ppp_pack_memo_insert(&f->cmd, &fields[4], &cores[4]);
-   CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[0]) == NULL);
-   for (unsigned i = 1; i <= 4; ++i)
-      CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) != NULL);
+   /* Changing only fragment_program hits the normalized memo entry and
+    * produces the exact same bytes as a fresh full pack. */
+   struct agx_ppp_hal300_graphics_fields repatched_f = fields[0];
+   repatched_f.fragment_program = UINT64_C(0x100024600);
+   struct agx_ppp_hal300_graphics_core expected_repatched, got_repatched;
+   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &repatched_f,
+                                           &expected_repatched));
+   CHECK(hk_m5_ppp_pack_memo_get_or_pack(&f->cmd, AGX_CHIP_G17S, &repatched_f,
+                                         &got_repatched));
+   CHECK(hal300_core_equal(&got_repatched, &expected_repatched));
+   /* The memo hit really patched the program pair. */
+   CHECK(!hal300_core_equal(&got_repatched, &cores[0]));
 
    /* Command-buffer reset clears BO-backed PPP record cache while keeping the
     * pure-function M5 pack memo warm across resets. */
@@ -328,11 +352,10 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    f->cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
    hk_reset_cmd_buffer_quiesced(&f->cmd, 0, true);
    CHECK(!f->cmd.used_ppp_record_cache);
-   CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[0]) == NULL);
-   for (unsigned i = 1; i <= 4; ++i) {
+   for (unsigned i = 0; i < 5; ++i) {
       const struct agx_ppp_hal300_graphics_core *hit =
          hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
-      CHECK(hit != NULL && memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+      CHECK(hit != NULL && hal300_core_equal(hit, &cores[i]));
    }
 
    /* Manual validity-mask clear drops all pack-memo entries. */
@@ -342,6 +365,142 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
 
    fixture_fini(f);
    free(f);
+   return 0;
+}
+
+#define VARYING_TEST_BINDINGS 40u
+
+/* Link count smooth user varyings, except that flat ones are flat. */
+static uint32_t
+link_varying_table(enum agx_chip chip, unsigned count, uint64_t flat,
+                   uint32_t table[1 + VARYING_TEST_BINDINGS])
+{
+   static struct agx_varyings_fs fs;
+   struct agx_varyings_vs vs = {0};
+   memset(&fs, 0, sizeof(fs));
+   assert(count && count <= VARYING_TEST_BINDINGS);
+   fs.nr_bindings = count;
+   fs.nr_cf = count;
+   for (unsigned i = 0; i < count; ++i) {
+      const gl_varying_slot slot = VARYING_SLOT_VAR0 + i / 4;
+      vs.slots[slot] = 4 + (i / 4) * 4;
+      fs.bindings[i] = (struct agx_cf_binding){
+         .cf_base = i,
+         .slot = slot,
+         .offset = i % 4,
+         .count = 1,
+         .smooth = !(flat & BITFIELD64_BIT(i)),
+         .perspective = !(flat & BITFIELD64_BIT(i)),
+      };
+   }
+
+   bool primitive_id = true;
+   agx_link_varyings_vs_fs(table, &vs, count, &fs, 0, 0, &primitive_id);
+   assert(!primitive_id);
+   if (agx_chip_uses_shade_model_5(chip))
+      agx_cf_bindings_select_perspective(table, &fs);
+   return AGX_CF_BINDING_HEADER_LENGTH + count * AGX_CF_BINDING_LENGTH;
+}
+
+/* Shader pairs with the same varying table share it in a command buffer, so
+ * that the PPP state that holds its address is packed and uploaded once. */
+static int
+test_varying_table_sharing(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct test_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f != NULL);
+      fixture_init(f, chips[c], true);
+      struct hk_cmd_buffer *cmd = &f->cmd;
+      const uint32_t align_B = chips[c] == AGX_CHIP_G13G ? 16 : 64;
+      uint32_t a[1 + VARYING_TEST_BINDINGS], b[1 + VARYING_TEST_BINDINGS];
+      uint32_t again[1 + VARYING_TEST_BINDINGS];
+
+      const uint32_t a_B = link_varying_table(chips[c], 6, 0, a);
+      const uint32_t b_B =
+         link_varying_table(chips[c], 6, BITFIELD64_BIT(5), b);
+      CHECK(a_B == b_B && memcmp(a, b, a_B) != 0);
+
+#define UPLOADED(addr) (f->usc_pool + ((addr) - cmd->uploader.usc.base))
+      const uint64_t a_va = hk_cmd_upload_varying_table(cmd, a, a_B, align_B);
+      const uint64_t b_va = hk_cmd_upload_varying_table(cmd, b, b_B, align_B);
+      CHECK(a_va && b_va && a_va != b_va);
+      CHECK(a_va % align_B == 0 && b_va % align_B == 0);
+      const uint32_t offset = cmd->uploader.usc.offset;
+      for (unsigned i = 0; i < 4; ++i) {
+         /* Another shader pair that links to the same bytes. */
+         CHECK(link_varying_table(chips[c], 6, i & 1 ? BITFIELD64_BIT(5) : 0,
+                                  again) == a_B);
+         CHECK(hk_cmd_upload_varying_table(cmd, again, a_B, align_B) ==
+               (i & 1 ? b_va : a_va));
+      }
+      CHECK(cmd->uploader.usc.offset == offset);
+      CHECK(!memcmp(UPLOADED(a_va), a, a_B));
+      CHECK(!memcmp(UPLOADED(b_va), b, b_B));
+
+      /* A table that is the start of another one is not that one. */
+      const uint64_t prefix_va =
+         hk_cmd_upload_varying_table(cmd, a, a_B - 4, align_B);
+      CHECK(prefix_va && prefix_va != a_va);
+
+      /* More tables than entries: each address still has its own bytes. */
+      uint64_t addrs[2 * HK_VARYING_TABLE_CACHE_SIZE];
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         for (unsigned i = 0; i < ARRAY_SIZE(addrs); ++i) {
+            const uint32_t size_B = link_varying_table(chips[c], 7, i, again);
+            addrs[i] = hk_cmd_upload_varying_table(cmd, again, size_B, align_B);
+            CHECK(addrs[i] && !memcmp(UPLOADED(addrs[i]), again, size_B));
+         }
+         for (unsigned i = 0; i < ARRAY_SIZE(addrs); ++i) {
+            const uint32_t size_B = link_varying_table(chips[c], 7, i, again);
+            CHECK(!memcmp(UPLOADED(addrs[i]), again, size_B));
+         }
+      }
+
+      /* A table too long to keep is uploaded each time. */
+      const uint32_t long_B =
+         link_varying_table(chips[c], VARYING_TEST_BINDINGS, 0, again);
+      CHECK(long_B > HK_VARYING_TABLE_MAX_BYTES);
+      const uint64_t long_va =
+         hk_cmd_upload_varying_table(cmd, again, long_B, align_B);
+      const uint64_t long_va2 =
+         hk_cmd_upload_varying_table(cmd, again, long_B, align_B);
+      CHECK(long_va && long_va2 && long_va != long_va2);
+      CHECK(!memcmp(UPLOADED(long_va), again, long_B));
+      CHECK(!memcmp(UPLOADED(long_va2), again, long_B));
+#undef UPLOADED
+
+      /* The tables go back to the pool with the command buffer's memory. */
+      CHECK(cmd->used_varying_table_cache);
+      list_delinit(&f->cs.node);
+      list_inithead(&cmd->alias_link);
+      cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+      cmd->vk.dynamic_graphics_state.ms.sample_locations =
+         &cmd->state.gfx._dynamic_sl;
+      cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+      hk_reset_cmd_buffer_quiesced(cmd, 0, true);
+      CHECK(!cmd->used_varying_table_cache);
+      CHECK(cmd->varying_table_cache_valid_mask == 0);
+      f->cmd.uploader.usc.map = f->usc_pool;
+      f->cmd.uploader.usc.base = UINT64_C(0x30000000);
+      f->cmd.uploader.usc.capacity = sizeof(f->usc_pool);
+      f->cmd.uploader.usc.offset = 0;
+      const uint64_t post_reset_va =
+         hk_cmd_upload_varying_table(cmd, a, a_B, align_B);
+      CHECK(post_reset_va == UINT64_C(0x30000000));
+      CHECK(cmd->used_varying_table_cache);
+
+      fixture_fini(f);
+      free(f);
+   }
+
    return 0;
 }
 
@@ -492,21 +651,24 @@ test_push_constants_and_cache_reset_invalidation(void)
    CHECK(!f->cmd.state.gfx.g17p_draw_id_host_valid);
    CHECK(hk_cs_should_emit_agx3_vdm_vs(&f->cs, vdm, sizeof(vdm)));
 
-   /* After secondary-CB invalidation (host_valid == false), the first upload
-    * publishes fresh host memory; subsequent alternating draws hit the
-    * 16-entry per-recording cache again with 0 new pool bytes. */
+   /* Rebinding after a secondary restores both host copies from immutable
+    * uploads in this recording, without advancing the pool. */
    const uint32_t off_before = f->cmd.uploader.main.offset;
    hk_cmd_upload_draw_params(&f->cmd, 42, 7);
    hk_cmd_upload_draw_id(&f->cmd, 3);
-   const uint64_t dp_va2 = f->cmd.state.gfx.draw_params;
-   const uint64_t id_va2 = f->cmd.state.gfx.draw_id_ptr;
-   CHECK(dp_va2 != dp_va && id_va2 != id_va);
-   CHECK(f->cmd.uploader.main.offset > off_before);
+   CHECK(f->cmd.state.gfx.draw_params == dp_va);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_host_valid);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_value[0] == 42);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_value[1] == 7);
+   CHECK(f->cmd.state.gfx.draw_id_ptr == id_va);
+   CHECK(f->cmd.state.gfx.g17p_draw_id_host_valid);
+   CHECK(f->cmd.state.gfx.g17p_draw_id_value == 3);
+   CHECK(f->cmd.uploader.main.offset == off_before);
 
    hk_cmd_upload_draw_params(&f->cmd, 99, 1);
    const uint32_t off_after_alt = f->cmd.uploader.main.offset;
    hk_cmd_upload_draw_params(&f->cmd, 42, 7);
-   CHECK(f->cmd.state.gfx.draw_params == dp_va2);
+   CHECK(f->cmd.state.gfx.draw_params == dp_va);
    CHECK(f->cmd.uploader.main.offset == off_after_alt);
 
    fixture_fini(f);
@@ -1039,6 +1201,9 @@ test_g17p_primary_face_and_blend_const_dirty(void)
    };
    f->cmd.state.gfx.render.g17p_rt0_layout_supported = true;
    f->cmd.vk.dynamic_graphics_state.cb.attachment_count = 1;
+   f->cmd.vk.dynamic_graphics_state.cb.color_write_enables = 0x1;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].blend_enable = true;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
    f->cmd.vk.dynamic_graphics_state.cb.attachments[0].src_color_blend_factor =
       VK_BLEND_FACTOR_CONSTANT_COLOR;
 
@@ -1112,6 +1277,8 @@ main(void)
    if (test_vdm_vertex_state_dedup_and_invalidation() != 0)
       return 1;
    if (test_ppp_record_upload_cache_and_m5_pack_memo() != 0)
+      return 1;
+   if (test_varying_table_sharing() != 0)
       return 1;
    if (test_draw_params_draw_id_and_group_count_caches() != 0)
       return 1;

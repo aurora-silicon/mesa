@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * The spiller reloads a value by repeating its arithmetic together with one
@@ -44,11 +45,11 @@ class SpillRepeatPair : public testing::Test {
       return agx_dfdx(b, u(i));
    }
 
-   /* Spill to 16 halves: k = 24 less the 8 kept for memory swaps */
+   /* Spill to 16 halves of values */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       agx_compute_liveness(b->shader);
       EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    }
@@ -800,8 +801,78 @@ TEST_F(SpillRepeatPair, JoinEdgeComputesValueAgain)
    EXPECT_EQ(left_ffma, 1u);
 }
 
-/* Before AGX3 nothing is repeated, pairs included */
-TEST_F(SpillRepeatPair, Agx2IsFilled)
+/* Two halves live through a busy loop. Only a shared split may be
+ * reconstructed with a single read on the exit path. */
+class SpillWord : public SpillRepeatPair, public testing::WithParamInterface<bool> {};
+
+TEST_P(SpillWord, JoinWordOnLoopExit)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(header, exit);
+   agx_block_add_successor(body, header);
+
+   b->cursor = agx_after_block(entry);
+   auto split_word = [&](unsigned offset) {
+      agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(b, word, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(offset), AGX_FORMAT_I32, 1, 0,
+                                      false);
+      ld->memory_can_reorder = true;
+      return agx_split(b, 2, word);
+   };
+   bool same = GetParam();
+   agx_instr *sp = split_word(0);
+   agx_index lo = sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+   if (!same) {
+      sp->dest[1] = agx_null();
+      sp = split_word(4);
+      sp->dest[0] = agx_null();
+   }
+   agx_index hi = sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+   agx_unit_test(b, lo);
+   agx_unit_test(b, hi);
+
+   b->cursor = agx_after_block(body);
+   agx_index values[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+      values[i] = leaf(4 + i);
+   for (agx_index value : values)
+      agx_unit_test(b, value);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, hi);
+   agx_unit_test(b, lo);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 32);
+   agx_compute_liveness(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 40u);
+   EXPECT_EQ(count().stores, 0u);
+   EXPECT_EQ(count().fills, 0u);
+
+   unsigned loads = 0, splits = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      loads += I->op == AGX_OPCODE_DEVICE_LOAD;
+      if (I->op == AGX_OPCODE_SPLIT) {
+         ++splits;
+         EXPECT_EQ(!agx_is_null(I->dest[0]) && !agx_is_null(I->dest[1]), same);
+      }
+   }
+   EXPECT_EQ(loads, same ? 1u : 2u);
+   EXPECT_EQ(splits, same ? 1u : 2u);
+}
+
+INSTANTIATE_TEST_SUITE_P(Spill, SpillWord, testing::Bool());
+
+/* AGX2 now repeats cheap pure ALU chains instead of spilling them to scratch */
+TEST_F(SpillRepeatPair, Agx2RepeatsPureAluPair)
 {
    key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    key.dev.chip = AGX_CHIP_G14G;
@@ -816,8 +887,8 @@ TEST_F(SpillRepeatPair, Agx2IsFilled)
    spill();
 
    counts n = count();
-   EXPECT_EQ(n.stores, 1u);
-   EXPECT_EQ(n.fills, 1u);
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
 }
 
 TEST_F(SpillRepeatPair, RepeatsHalfFloatAndExtract)
@@ -1068,9 +1139,10 @@ TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadBeforeNonRepeatableOnAgx3)
    EXPECT_EQ(loads, 2u);
 }
 
-TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
+TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadOnAgx2)
 {
-   /* AGX2 preserves baseline next-use eviction order. */
+   /* AGX2 evicts source-free read-only device_loads outside loops instead of
+    * spilling non-repeatable values to scratch. */
    key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    key.dev.chip = AGX_CHIP_G13G;
 
@@ -1079,6 +1151,107 @@ TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
                                       agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
                                       false);
    ld->memory_can_reorder = true;
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   agx_unit_test(b, rload);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, rload);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         loads++;
+         EXPECT_EQ(I->memory_byte_offset, 0);
+      }
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+TEST_F(SpillRepeatPair, Agx2RepeatSplitVectorLoadAdjustsImmediateIndex)
+{
+   /* Reloading component 2 of a split vec4 immediate-indexed DEVICE_LOAD on
+    * AGX2 must fold the component offset into src[1] (with shift=0 and
+    * memory_byte_offset=0), never emitting a non-zero memory_byte_offset. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_index idx = agx_abs(agx_immediate(3));
+   agx_instr *ld = agx_device_load_to(b, vec, agx_uniform(0, AGX_SIZE_64), idx,
+                                      AGX_FORMAT_I32, 0xf, 1, false);
+   ld->memory_can_reorder = true;
+
+   agx_instr *sp = agx_split(b, 4, vec);
+   agx_index lanes[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      lanes[c] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[c] = lanes[c];
+   }
+
+   /* Keep lane 2 live across pressure; consume other lanes immediately so only
+    * lane 2 needs eviction and reload. */
+   agx_unit_test(b, lanes[0]);
+   agx_unit_test(b, lanes[1]);
+   agx_unit_test(b, lanes[3]);
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, lanes[2]);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   bool saw_scalar_reload = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         EXPECT_EQ(I->memory_byte_offset, 0);
+         if (I->mask == 1) {
+            saw_scalar_reload = true;
+            EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_TRUE(I->src[1].abs);
+            EXPECT_EQ(I->shift, 0u);
+            /* (3 << 1) + 2 == 8 */
+            EXPECT_EQ(I->src[1].value, 8u);
+         }
+      }
+   }
+   EXPECT_TRUE(saw_scalar_reload);
+}
+
+TEST_F(SpillRepeatPair, Agx2RejectsNonZeroByteOffsetRepeatLoad)
+{
+   /* AGX2 DEVICE_LOAD has no memory_byte_offset field; loads carrying one must
+    * not be accepted by can_remat_load() / remat_load_offset(). */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   ld->memory_byte_offset = 4;
 
    agx_index q[7];
    for (unsigned i = 0; i < 7; ++i)
@@ -2725,7 +2898,7 @@ TEST_F(SpillRepeatPair, ShareFactorWithBiasedChannels)
 
    /* Isolate the cross-loop rewrite from local eviction decisions. */
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    unsigned adds = 0, products = 0;
    agx_foreach_instr_in_block(exit, I) {
       if (I->op == AGX_OPCODE_FADD) {
@@ -2782,7 +2955,7 @@ TEST_F(SpillRepeatPair, ShareFactorWithImmediateBias)
    agx_unit_test(b, agx_fmul(b, d0, d1));
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    unsigned adds = 0, products = 0;
    agx_foreach_instr_in_block(exit, I) {
       if (I->op == AGX_OPCODE_FADD) {
@@ -2830,7 +3003,7 @@ TEST_F(SpillRepeatPair, ReleaseFloat3Padding)
     * four scalar triples plus one padded triple and its three lanes.
     */
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 48, false);
+   agx_test_spill(b->shader, 40);
    ASSERT_FALSE(b->shader->ra_failed);
    EXPECT_EQ(count().stores, 0u);
    EXPECT_EQ(count().fills, 0u);
@@ -2879,7 +3052,7 @@ TEST_F(SpillRepeatPair, KeepSharedAndIndexedTriples)
    }
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 64, false);
+   agx_test_spill(b->shader, 56);
    ASSERT_FALSE(b->shader->ra_failed);
    unsigned loads = 0, splits = 0;
    bool used = false;
@@ -2920,7 +3093,7 @@ TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
       }
    }
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 64, false);
+   agx_test_spill(b->shader, 56);
    ASSERT_FALSE(b->shader->ra_failed);
    unsigned loads = 0, splits = 0;
    bool used = false;
@@ -2940,8 +3113,7 @@ TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
 
 TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
 {
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->stage = MESA_SHADER_FRAGMENT;
    b->shader->any_cf = true;
 
@@ -2996,7 +3168,7 @@ TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
          agx_unit_test(b, ch);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    ASSERT_FALSE(b->shader->ra_failed);
 
    unsigned adds = 0, products = 0, loads = 0, splits = 0;
@@ -3127,7 +3299,7 @@ TEST_F(SpillRepeatPair, InLoopCoherentOrOrderedLoadNotRematted)
       agx_stop(lb);
 
       agx_compute_liveness(lb->shader);
-      agx_spill(lb->shader, 24, false);
+      agx_test_spill(lb->shader, 16);
       ASSERT_FALSE(lb->shader->ra_failed);
 
       unsigned loop_loads = 0, loop_fills = 0;
@@ -3228,7 +3400,7 @@ TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
       agx_stop(lb);
 
       agx_compute_liveness(lb->shader);
-      agx_spill(lb->shader, 24, false);
+      agx_test_spill(lb->shader, 16);
       ASSERT_FALSE(lb->shader->ra_failed);
 
       unsigned loop_loads = 0, loop_fills = 0;
@@ -3295,7 +3467,7 @@ TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
       agx_stop(tb);
 
       agx_compute_liveness(tb->shader);
-      agx_spill(tb->shader, 36, false);
+      agx_test_spill(tb->shader, 28);
       ASSERT_FALSE(tb->shader->ra_failed);
 
       unsigned stores = 0, fills = 0;
@@ -3314,4 +3486,172 @@ TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
       }
       ralloc_free(tmem);
    }
+}
+
+TEST_F(SpillRepeatPair, Agx3bRepeatsFp16FmaBitfieldAndIntlInSpillingLoop)
+{
+   /* Verify that 1-cycle binary/FMA/fp16/bitfield/intl ALU ops with 2 live
+    * register sources are evicted as cheap repeats and recomputed with zero
+    * scratch spills even inside an actively spilling loop on AGX3B (G15S/G16G)
+    * and AGX3C (G17S). */
+   enum op_case {
+      CASE_HADD,
+      CASE_HMUL,
+      CASE_FFMA,
+      CASE_IMAD,
+      CASE_INTL,
+      CASE_COUNT,
+   };
+
+   for (unsigned enc_i = 0; enc_i < 2; ++enc_i) {
+      const bool is_agx3b = (enc_i == 0);
+      for (unsigned c = 0; c < CASE_COUNT; ++c) {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding =
+            is_agx3b ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = is_agx3b ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+         key.has_scratch = true;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->any_cf = true;
+
+         agx_block *entry = b->cursor.block;
+         agx_block *hdr = agx_test_block(b->shader);
+         agx_block *exit_blk = agx_test_block(b->shader);
+         hdr->loop_header = true;
+         agx_block_add_successor(entry, hdr);
+         agx_block_add_successor(hdr, hdr);
+         agx_block_add_successor(hdr, exit_blk);
+
+         b->cursor = agx_after_block(entry);
+         agx_index a32 = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+         agx_index b32 = agx_dfdx(b, agx_uniform(2, AGX_SIZE_32));
+         agx_index a16 = agx_dfdx(b, agx_uniform(4, AGX_SIZE_16));
+         agx_index b16 = agx_dfdx(b, agx_uniform(5, AGX_SIZE_16));
+         agx_index keep[5];
+         for (unsigned i = 0; i < 5; ++i)
+            keep[i] = agx_dfdx(b, agx_uniform(8 + 2 * i, AGX_SIZE_32));
+
+         b->cursor = agx_after_block(hdr);
+         agx_index derived = agx_null();
+         switch (c) {
+         case CASE_HADD:
+            derived = agx_hadd(b, a16, b16);
+            break;
+         case CASE_HMUL:
+            derived = agx_hmul(b, a16, b16);
+            break;
+         case CASE_FFMA:
+            derived = agx_ffma(b, a32, b32, agx_uniform(20, AGX_SIZE_32));
+            break;
+         case CASE_IMAD:
+            derived = agx_imad(b, a32, b32, agx_uniform(22, AGX_SIZE_32), 0);
+            break;
+         case CASE_INTL:
+            derived = agx_intl(b, a32, b32);
+            break;
+         default:
+            UNREACHABLE("case");
+         }
+
+         /* Keep operands live with closer next uses than `derived`, and force
+          * one eviction under k = 28 (20 usable halves after 8 reserved). */
+         agx_index spike[4];
+         for (unsigned i = 0; i < 4; ++i)
+            spike[i] = agx_dfdx(b, agx_uniform(30 + 2 * i, AGX_SIZE_32));
+         if (c == CASE_HADD || c == CASE_HMUL) {
+            agx_unit_test(b, a16);
+            agx_unit_test(b, b16);
+         } else {
+            agx_unit_test(b, a32);
+            agx_unit_test(b, b32);
+         }
+         for (unsigned i = 0; i < 4; ++i)
+            agx_unit_test(b, spike[i]);
+         for (unsigned i = 0; i < 5; ++i)
+            agx_unit_test(b, keep[i]);
+         agx_unit_test(b, derived);
+
+         b->cursor = agx_after_block(exit_blk);
+         agx_stop(b);
+
+         agx_compute_liveness(b->shader);
+         const unsigned k = (c == CASE_HADD || c == CASE_HMUL) ? 20u : 22u;
+         agx_test_spill(b->shader, k);
+         ASSERT_FALSE(b->shader->ra_failed);
+
+         unsigned derived_stores = 0, derived_fills = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+               derived_stores++;
+            if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+               derived_fills++;
+         }
+         /* With binary ALU repeating in spilling loops, `derived` is evicted
+          * before any non-repeatable live register and recomputed cleanly. */
+         EXPECT_EQ(derived_stores, 0u) << "enc=" << enc_i << " case=" << c;
+         EXPECT_EQ(derived_fills, 0u) << "enc=" << enc_i << " case=" << c;
+         ralloc_free(mem);
+      }
+   }
+}
+
+TEST_F(SpillRepeatPair, Agx3bComputeJoinsRepeatedPackedHalves)
+{
+   /* Verify join_repeat_halves() runs on AGX3B compute shaders so opposite
+    * 16-bit halves repeated from the same packed 32-bit device_load share one
+    * load instead of issuing two separate reloads. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *orig_load = agx_device_load_to(b, word, base, agx_immediate(0),
+                                             AGX_FORMAT_I32, 1, 0, false);
+   orig_load->memory_can_reorder = true;
+
+   agx_instr *sp = agx_split(b, 2, word);
+   agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+   agx_index hi = agx_temp(b->shader, AGX_SIZE_16);
+   sp->dest[0] = lo;
+   sp->dest[1] = hi;
+
+   /* Force both halves to be evicted before their uses. */
+   agx_index live[12];
+   for (unsigned i = 0; i < 12; ++i)
+      live[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+   for (unsigned i = 0; i < 12; ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_unit_test(b, lo);
+   agx_unit_test(b, hi);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 28);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned loads = 0, stores = 0, fills = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+         stores++;
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         fills++;
+   }
+   EXPECT_EQ(stores, 0u);
+   EXPECT_EQ(fills, 0u);
+   /* Original load is dead once both halves repeat, and join_repeat_halves()
+    * collapses the two adjacent half reloads back into a single device_load. */
+   EXPECT_EQ(loads, 1u);
+   ralloc_free(mem);
 }

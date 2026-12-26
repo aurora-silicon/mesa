@@ -665,6 +665,24 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY ((1ULL) << 58)
 
 /*
+ * DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES: render commands accept
+ * DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES ((1ULL) << 59)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE: G18: render commands with
+ * DRM_ASAHI_RENDER_G18_RESOURCES are accepted across all valid HAL400 render
+ * envelopes (1x/2x/4x samples, layers >= 1, 16x16/32x16/32x32 utiles, tile
+ * storage up to 128 KiB for 1x or 96 KiB for MSAA), rather than only the
+ * narrow single-sample, single-layer, 32x32, <= 8 B/sample envelope. Always
+ * paired with DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE ((1ULL) << 60)
+
+/*
  * DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED: J813 Windows kernel, a private
  * reservation of that driver line (its contract names the same bit
  * AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED): GPU-written timestamps are
@@ -1782,6 +1800,16 @@ enum drm_asahi_render_flags {
 	 * Requires DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT.
 	 */
 	DRM_ASAHI_RENDER_MESH_OUTPUT = (1U << 26),
+
+	/**
+	 * @DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES: If the tiler heap runs out and
+	 * the hardware splits the render, the first segment also processes the
+	 * tiles that have no geometry yet: it clears or loads every attachment
+	 * there and stores all of them. A render that isn't split ignores the
+	 * flag. DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES doesn't include it.
+	 * Requires DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES.
+	 */
+	DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES = (1U << 27),
 };
 
 /**

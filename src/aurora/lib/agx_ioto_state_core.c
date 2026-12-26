@@ -58,12 +58,6 @@ agx_ioto_state_fields_at_most(const struct agx_ioto_state *state,
 }
 
 static bool
-agx_ioto_state_is_zero(const struct agx_ioto_state *state)
-{
-   return agx_ioto_state_fields_zero_except(state, 0);
-}
-
-static bool
 agx_ioto_state_validate_speclm(enum agx_ioto_state_encoding encoding,
                                const struct agx_ioto_state *state)
 {
@@ -451,21 +445,11 @@ agx_ioto_state_tail_pack(enum agx_chip chip,
    struct agx_ioto_state_tail_output staged = {0};
    size_t offset = 0;
 
-   switch (tail->type) {
-   case AGX_IOTO_STATE_TAIL_TYPE0:
-      if (!agx_ioto_state_pack_speclm(
-             chip, &tail->speclm, staged.bytes + offset,
-             sizeof(staged.bytes) - offset))
-         return false;
-      offset += AGX_IOTO_SPECLM_SIZE;
-      break;
-   case AGX_IOTO_STATE_TAIL_TYPE1:
-      if (!agx_ioto_state_is_zero(&tail->speclm))
-         return false;
-      break;
-   default:
+   if (!agx_ioto_state_pack_speclm(chip, &tail->speclm,
+                                    staged.bytes + offset,
+                                    sizeof(staged.bytes) - offset))
       return false;
-   }
+   offset += AGX_IOTO_SPECLM_SIZE;
 
    if (!agx_ioto_state_pack_ldshdr(chip, &tail->ldshdr,
                                     staged.bytes + offset,
@@ -481,33 +465,6 @@ agx_ioto_state_tail_pack(enum agx_chip chip,
 
    staged.length = offset;
    *output = staged;
-   return true;
-}
-
-bool
-agx_ioto_g17s_minimal_compute_tail_build(
-   uint64_t shader_va, struct agx_ioto_state_tail *tail)
-{
-   if (!tail)
-      return false;
-
-   struct agx_ioto_state_tail staged = {
-      .type = AGX_IOTO_STATE_TAIL_TYPE0,
-   };
-   staged.speclm.f[0] = 3;
-   staged.speclm.f[1] = 165;
-   staged.ldshdr.f[0] = shader_va;
-   staged.ldshdr.f[5] = 3;
-   staged.ldshdr.f[6] = 107;
-   staged.ldshdr.f[23] = 1;
-   staged.spectpr.f[0] = 3;
-   staged.spectpr.f[1] = 166;
-
-   struct agx_ioto_state_tail_output packed;
-   if (!agx_ioto_state_tail_pack(AGX_CHIP_G17S, &staged, &packed))
-      return false;
-
-   *tail = staged;
    return true;
 }
 
@@ -554,9 +511,7 @@ agx_ioto_g17p_runtime_compute_tail_build(
       return false;
    }
 
-   struct agx_ioto_state_tail tail = {
-      .type = AGX_IOTO_STATE_TAIL_TYPE0,
-   };
+   struct agx_ioto_state_tail tail = {0};
    tail.ldshdr.f[0] = shader_va;
    tail.ldshdr.f[1] = ldshdr_f1;
    tail.ldshdr.f[23] = 1;

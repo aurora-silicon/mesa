@@ -18,6 +18,9 @@ _Static_assert(offsetof(D3DDDI_DEVICECALLBACKS, pfnDeallocate2Cb) == 46 * sizeof
                "D3DDDI_DEVICECALLBACKS layout must match agxw_ddi_devicecallbacks");
 _Static_assert(sizeof(struct aurora_gpu_bridge_v4) == (sizeof(void *) == 8 ? 64 : 36),
                "aurora_gpu_bridge_v4 size must match AuroraGpuBridge v4");
+_Static_assert(offsetof(D3D11DDI_CORELAYER_DEVICECALLBACKS, pfnPerformAmortizedProcessingCb) ==
+               offsetof(D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS, pfnPerformAmortizedProcessingCb),
+               "pfnPerformAmortizedProcessingCb offset must match across D3D11 and WDDM 2.0");
 
 /* =========================================================================
  * Driver-Key Admission Gate & Diagnostics Log
@@ -398,12 +401,44 @@ aurora_flush_and_wait(struct aurora_device *dev)
    }
 }
 
+/* Signal d3d11.dll's immediate-context amortized processing hook so the
+ * runtime drains deferred object destructions (e.g., unbound UAVs/views and
+ * their backing textures) on WDDM 2.0+ / D3D11 (where pfnPresentCb /
+ * pfnSubmitCommandCb no longer trigger amortized processing automatically).
+ * MUST ONLY be invoked from immediate-context DDI calls with NO locks held. */
+void
+aurora_perform_amortized_processing(struct aurora_device *dev)
+{
+   if (!dev || !dev->hRTCoreLayer.handle)
+      return;
+   dev->amortized_ops = 0u;
+   PFND3D11DDI_PERFORM_AMORTIZED_PROCESSING_CB cb =
+      dev->wddm20_um_callbacks
+         ? dev->wddm20_um_callbacks->pfnPerformAmortizedProcessingCb
+         : (dev->um_callbacks
+               ? dev->um_callbacks->pfnPerformAmortizedProcessingCb
+               : NULL);
+   if (cb)
+      cb(dev->hRTCoreLayer);
+}
+
 /* =========================================================================
  * Stable In-Process Bridge Pool (process-lifetime storage for alive/in_flight)
  * ========================================================================= */
 #define AURORA_MAX_BRIDGE_SLOTS 32
 static SRWLOCK g_bridge_pool_lock = SRWLOCK_INIT;
 static struct aurora_bridge_slot g_bridge_pool[AURORA_MAX_BRIDGE_SLOTS];
+
+bool
+aurora_device_has_registered_render_ctx(struct aurora_device *dev)
+{
+   if (!dev || !dev->bridge_slot)
+      return false;
+   AcquireSRWLockShared(&g_bridge_pool_lock);
+   bool has = (dev->bridge_slot->render_hctx != NULL);
+   ReleaseSRWLockShared(&g_bridge_pool_lock);
+   return has;
+}
 
 static HANDLE
 aurora_device_render_hctx(struct aurora_device *dev)
@@ -719,7 +754,7 @@ aurora_ReleaseResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
 }
 
 #define AURORA_DEFINE_SHADER_WITH_IFACES(ST, STAGE, BIND)                 \
-static void APIENTRY aurora_##ST##SetShaderWithIfaces(                    \
+void APIENTRY aurora_##ST##SetShaderWithIfaces(                           \
    D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,                    \
    UINT NumClassInstances, const UINT *pInterfaceIds,                     \
    const D3D11DDIARG_POINTERDATA *pPointerData)                           \
@@ -869,6 +904,7 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
    aurora_unlock(dev);
    if (dev->locks_init) {
       DeleteCriticalSection(&dev->lock);
+      DeleteCriticalSection(&dev->shader_lock);
       DeleteCriticalSection(&dev->km_ctx_lock);
       dev->locks_init = false;
    }
@@ -884,7 +920,7 @@ aurora_DestroyDevice(D3D10DDI_HDEVICE hDevice)
 #pragma GCC diagnostic ignored "-Wcast-function-type"
 
 static void
-fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
+fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
 {
    p->pfnDefaultConstantBufferUpdateSubresourceUP = aurora_ResourceUpdateSubresourceUP;
    p->pfnVsSetConstantBuffers                     = aurora_VsSetConstantBuffers10;
@@ -995,6 +1031,7 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
 
    p->pfnDrawIndexedInstancedIndirect             = aurora_DrawIndexedInstancedIndirect;
    p->pfnDrawInstancedIndirect                    = aurora_DrawInstancedIndirect;
+   p->pfnCommandListExecute                       = aurora_CommandListExecute;
    p->pfnHsSetShaderResources                     = aurora_HsSetShaderResources;
    p->pfnHsSetShader                              = aurora_HsSetShader;
    p->pfnHsSetSamplers                            = aurora_HsSetSamplers;
@@ -1005,6 +1042,14 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
    p->pfnDsSetConstantBuffers                     = aurora_DsSetConstantBuffers10;
    p->pfnCreateHullShader                         = (PFND3D11DDI_CREATEHULLSHADER)aurora_CreateHullShader;
    p->pfnCreateDomainShader                       = (PFND3D11DDI_CREATEDOMAINSHADER)aurora_CreateDomainShader;
+   p->pfnCheckDeferredContextHandleSizes          = aurora_CheckDeferredContextHandleSizes;
+   p->pfnCalcDeferredContextHandleSize            = aurora_CalcDeferredContextHandleSize;
+   p->pfnCalcPrivateDeferredContextSize           = aurora_CalcPrivateDeferredContextSize;
+   p->pfnCreateDeferredContext                    = aurora_CreateDeferredContext;
+   p->pfnAbandonCommandList                       = aurora_IcAbandonCommandList;
+   p->pfnCalcPrivateCommandListSize               = aurora_CalcPrivateCommandListSize;
+   p->pfnCreateCommandList                        = aurora_CreateCommandList;
+   p->pfnDestroyCommandList                       = aurora_DestroyCommandList;
    p->pfnCalcPrivateTessellationShaderSize        = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)aurora_CalcPrivateTessShaderSize;
    p->pfnPsSetShaderWithIfaces                    = aurora_PsSetShaderWithIfaces;
    p->pfnVsSetShaderWithIfaces                    = aurora_VsSetShaderWithIfaces;
@@ -1027,12 +1072,18 @@ fill_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p)
    p->pfnDispatchIndirect                         = aurora_DispatchIndirect;
    p->pfnSetResourceMinLOD                        = aurora_SetResourceMinLOD;
    p->pfnCopyStructureCount                       = aurora_CopyStructureCount;
+   if (has_build2) {
+      p->pfnRecycleCommandList                    = aurora_RecycleCommandList;
+      p->pfnRecycleCreateCommandList              = aurora_RecycleCreateCommandList;
+      p->pfnRecycleCreateDeferredContext          = aurora_RecycleCreateDeferredContext;
+      p->pfnRecycleDestroyCommandList             = aurora_RecycleDestroyCommandList;
+   }
 }
 
 static void
 fill_d3d11_1_funcs(D3D11_1DDI_DEVICEFUNCS *p)
 {
-   fill_d3d11_funcs((D3D11DDI_DEVICEFUNCS *)p);
+   fill_d3d11_funcs((D3D11DDI_DEVICEFUNCS *)p, true);
    p->pfnDefaultConstantBufferUpdateSubresourceUP = aurora_ResourceUpdateSubresourceUP_11_1;
    p->pfnVsSetConstantBuffers                     = aurora_VsSetConstantBuffers11_1;
    p->pfnPsSetConstantBuffers                     = aurora_PsSetConstantBuffers11_1;
@@ -1143,9 +1194,12 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    aurora_log("CreateDevice: iface=0x%08x ver=0x%08x flags=0x%08x",
               pArgs->Interface, pArgs->Version, pArgs->Flags);
 
+   bool has_build2 = (pArgs->Interface != D3D11_0_DDI_INTERFACE_VERSION) ||
+                     (((pArgs->Version >> 16) & 0xffffu) >= 2u);
+
    switch (pArgs->Interface) {
    case D3D11_0_DDI_INTERFACE_VERSION:
-      fill_d3d11_funcs(pArgs->p11DeviceFuncs);
+      fill_d3d11_funcs(pArgs->p11DeviceFuncs, has_build2);
       break;
    case D3D11_1_DDI_INTERFACE_VERSION:
       fill_d3d11_1_funcs(pArgs->p11_1DeviceFuncs);
@@ -1171,6 +1225,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    dev->hRTDevice = pArgs->hRTDevice;
    dev->hRTCoreLayer = pArgs->hRTCoreLayer;
    dev->interface_version = pArgs->Interface;
+   dev->has_cl_build2 = has_build2;
    dev->kt_callbacks = *pArgs->pKTCallbacks;
    dev->um_callbacks = pArgs->p11UMCallbacks;
    if (pArgs->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
@@ -1186,12 +1241,13 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
                      wstr_basename_ieq(img, len, "dwm.exe"));
    }
 
-   /* Find the Apple AGX WDDM adapter LUID via D3DKMT. */
-   struct agx_kmt_luid luids[4];
-   uint32_t luid_count = 0;
-   if (!agx_d3dkmt_enumerate_adapters(luids, ARRAY_SIZE(luids), &luid_count) ||
-       luid_count == 0) {
-      aurora_log("CreateDevice: agx_d3dkmt_enumerate_adapters found 0 adapters");
+   /* Find the matching Apple AGX WDDM adapter LUID via D3DKMT. */
+   struct agx_d3dkmt_adapter_desc adapters[8];
+   uint32_t adapter_count = 0;
+   if (!agx_d3dkmt_enumerate_adapters_ex(adapters, ARRAY_SIZE(adapters),
+                                         &adapter_count) ||
+       adapter_count == 0) {
+      aurora_log("CreateDevice: agx_d3dkmt_enumerate_adapters_ex found 0 adapters");
       return DXGI_ERROR_UNSUPPORTED;
    }
 
@@ -1206,16 +1262,39 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    }
 
    dev->screen = NULL;
-   uint32_t try_count = luid_count < ARRAY_SIZE(luids) ? luid_count : (uint32_t)ARRAY_SIZE(luids);
+   uint32_t try_count = adapter_count < ARRAY_SIZE(adapters)
+                           ? adapter_count
+                           : (uint32_t)ARRAY_SIZE(adapters);
+   uint32_t matched_count = 0;
    for (uint32_t i = 0; i < try_count && !dev->screen; ++i) {
-      dev->screen = agx_screen_create_d3dkmt(&luids[i], &dev->bridge_slot->bridge);
+      if (adapter->identity_valid &&
+          !agx_d3dkmt_adapter_identity_matches(
+             &adapters[i], adapter->identity.chip_id,
+             adapter->identity.gpu_generation,
+             adapter->identity.gpu_variant,
+             adapter->identity.gpu_revision))
+         continue;
+      matched_count++;
+      dev->screen =
+         agx_screen_create_d3dkmt(&adapters[i].luid, &dev->bridge_slot->bridge);
    }
    if (!dev->screen) {
-      aurora_log("CreateDevice: agx_screen_create_d3dkmt failed");
+      if (adapter->identity_valid && matched_count == 0) {
+         aurora_log_err("CreateDevice: no D3DKMT adapter matches runtime "
+                        "identity chip=0x%04x gen=%u var=0x%02x rev=0x%02x",
+                        adapter->identity.chip_id,
+                        adapter->identity.gpu_generation,
+                        adapter->identity.gpu_variant,
+                        adapter->identity.gpu_revision);
+      } else {
+         aurora_log("CreateDevice: agx_screen_create_d3dkmt failed");
+      }
       aurora_bridge_slot_release(dev->bridge_slot);
       dev->bridge_slot = NULL;
       glsl_type_singleton_decref();
-      return E_FAIL;
+      return (adapter->identity_valid && matched_count == 0)
+                ? DXGI_ERROR_UNSUPPORTED
+                : E_FAIL;
    }
 
    /* Before the first context: the context prewarms its batch BOs into the
@@ -1247,6 +1326,7 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    }
 
    InitializeCriticalSection(&dev->lock);
+   InitializeCriticalSection(&dev->shader_lock);
    InitializeCriticalSection(&dev->km_ctx_lock);
    dev->locks_init = true;
 
@@ -1352,54 +1432,97 @@ aurora_GetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT32 *puEntries,
 static HRESULT APIENTRY
 aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
 {
-   (void)hAdapter;
+   struct aurora_adapter *adapter =
+      (struct aurora_adapter *)hAdapter.pDrvPrivate;
+   const bool has_identity = adapter && adapter->identity_valid;
+   const uint32_t gpu_gen = has_identity ? adapter->identity.gpu_generation : 0u;
+
    if (!pArgs || !pArgs->pData || !pArgs->DataSize)
       return S_OK;
    ZeroMemory(pArgs->pData, pArgs->DataSize);
 
    switch (pArgs->Type) {
    case D3D11DDICAPS_THREADING: {
-      D3D11DDI_THREADING_CAPS *c = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-      c->Caps = D3D11DDICAPS_FREETHREADED;
+      if (pArgs->DataSize >= sizeof(D3D11DDI_THREADING_CAPS)) {
+         D3D11DDI_THREADING_CAPS *c = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
+         c->Caps = D3D11DDICAPS_FREETHREADED |
+                   D3D11DDICAPS_COMMANDLISTS_BUILD_2;
+      }
       break;
    }
    case D3D11DDICAPS_SHADER: {
-      D3D11DDI_SHADER_CAPS *c = (D3D11DDI_SHADER_CAPS *)pArgs->pData;
-      c->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
-                D3D11DDICAPS_SHADER_DOUBLES |
-                D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
-                D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS |
-                D3D11DDICAPS_SHADER_ROVS;
+      if (pArgs->DataSize >= sizeof(D3D11DDI_SHADER_CAPS)) {
+         D3D11DDI_SHADER_CAPS *c = (D3D11DDI_SHADER_CAPS *)pArgs->pData;
+         c->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
+                   D3D11DDICAPS_SHADER_DOUBLES |
+                   D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
+                   D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS |
+                   D3D11DDICAPS_SHADER_ROVS;
+      }
       break;
    }
    case D3D11_1DDICAPS_D3D11_OPTIONS: {
-      D3D11_1DDI_D3D11_OPTIONS_DATA *c = (D3D11_1DDI_D3D11_OPTIONS_DATA *)pArgs->pData;
-      c->OutputMergerLogicOp = TRUE;
-      c->AssignDebugBinarySupport = FALSE;
+      if (pArgs->DataSize >= sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) {
+         D3D11_1DDI_D3D11_OPTIONS_DATA *c =
+            (D3D11_1DDI_D3D11_OPTIONS_DATA *)pArgs->pData;
+         c->OutputMergerLogicOp = TRUE;
+         c->AssignDebugBinarySupport = FALSE;
+      }
+      break;
+   }
+   case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: {
+      if (pArgs->DataSize >= sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1)) {
+         D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 *c =
+            (D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 *)pArgs->pData;
+         /* Tiled resource DDI entry points are currently no-op stubs; report
+          * no tiled resource tier so apps do not issue dropped tile maps. */
+         c->TiledResourcesSupportFlags = 0u;
+      }
+      break;
+   }
+   case D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: {
+      if (pArgs->DataSize >= sizeof(D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA)) {
+         D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA *c =
+            (D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA *)pArgs->pData;
+         c->ConservativeRasterizationTier =
+            D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED;
+      }
       break;
    }
    case D3D11_1DDICAPS_ARCHITECTURE_INFO: {
-      D3D11_1DDI_ARCHITECTURE_INFO_DATA *c = (D3D11_1DDI_ARCHITECTURE_INFO_DATA *)pArgs->pData;
-      c->TileBasedDeferredRenderer = TRUE;
+      if (pArgs->DataSize >= sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA)) {
+         D3D11_1DDI_ARCHITECTURE_INFO_DATA *c =
+            (D3D11_1DDI_ARCHITECTURE_INFO_DATA *)pArgs->pData;
+         c->TileBasedDeferredRenderer = TRUE;
+      }
       break;
    }
    case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT: {
-      D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *c =
-         (D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *)pArgs->pData;
-      c->PixelShaderMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
-      c->AllOtherStagesMinPrecision = D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+      if (pArgs->DataSize >= sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) {
+         D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *c =
+            (D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *)pArgs->pData;
+         /* G18G forces AGX_DBG_NO16 (caps->fp16 = false) in agx_pipe.c. */
+         const UINT min_prec = (has_identity && gpu_gen >= 18u)
+                                  ? 0u
+                                  : D3D11_DDI_SHADER_MIN_PRECISION_16_BIT;
+         c->PixelShaderMinPrecision = min_prec;
+         c->AllOtherStagesMinPrecision = min_prec;
+      }
       break;
    }
    case D3D11DDICAPS_3DPIPELINESUPPORT: {
-      D3D11DDI_3DPIPELINESUPPORT_CAPS *c = (D3D11DDI_3DPIPELINESUPPORT_CAPS *)pArgs->pData;
-      c->Caps =
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+      if (pArgs->DataSize >= sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) {
+         D3D11DDI_3DPIPELINESUPPORT_CAPS *c =
+            (D3D11DDI_3DPIPELINESUPPORT_CAPS *)pArgs->pData;
+         c->Caps =
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+      }
       break;
    }
    case D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: {
@@ -1423,7 +1546,8 @@ aurora_GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS *pArgs)
       if (pArgs->DataSize >= sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) {
          D3DWDDM2_0DDI_GPUVA_CAPS_DATA *c =
             (D3DWDDM2_0DDI_GPUVA_CAPS_DATA *)pArgs->pData;
-         c->MaxGPUVirtualAddressBitsPerResource = 39u;
+         c->MaxGPUVirtualAddressBitsPerResource =
+            agx_d3dkmt_d3d11_gpuva_bits(has_identity, gpu_gen);
       }
       break;
    }

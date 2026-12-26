@@ -19,6 +19,35 @@ instr_is_async(agx_instr *I)
    return agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD;
 }
 
+/*
+ * Read-only sampled/fetched textures and non-aliasing global/image loads write
+ * only private registers and cannot race with threadgroup memory, so they may
+ * stay in flight across a bare threadgroup_barrier until their destination
+ * registers are consumed (or a memory_barrier/block exit is reached).
+ */
+static bool
+async_can_cross_tg_barrier(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+      return true;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return I->memory_can_reorder;
+   default:
+      return false;
+   }
+}
+
+static bool
+async_is_tex_op(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
 struct slot {
    /* Set of registers this slot is currently writing */
    BITSET_DECLARE(writes, AGX_NUM_REGS);
@@ -28,13 +57,11 @@ struct slot {
     */
    uint8_t nr_pending;
 
-   /* Whether a threadgroup barrier must wait for this slot. Read-only
-    * non-aliasing device loads write only private registers and cannot race
-    * with threadgroup memory, so they may stay in flight across a
-    * threadgroup_barrier until their destination registers are consumed (or a
-    * memory_barrier/block exit is reached).
-    */
+   /* Whether a threadgroup barrier must wait for this slot. */
    bool drain_on_tg_barrier;
+
+   /* Whether any pending op on this slot is a higher-latency texture/image op. */
+   bool has_tex;
 };
 
 /*
@@ -65,17 +92,23 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
  * long blocks with many independent async loads.
  */
 static unsigned *
-compute_first_use_positions(agx_block *block, unsigned *count_out)
+compute_first_use_positions(agx_block *block, unsigned *stack_buf,
+                            unsigned stack_cap, unsigned *count_out)
 {
    unsigned n = 0;
-   agx_foreach_instr_in_block(block, I)
+   bool has_async = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_is_async(I))
+         has_async = true;
       n++;
+   }
 
    *count_out = n;
-   if (!n)
+   if (!n || !has_async)
       return NULL;
 
-   unsigned *first_use = malloc(n * sizeof(unsigned));
+   unsigned *first_use =
+      n <= stack_cap ? stack_buf : malloc(n * sizeof(unsigned));
    if (!first_use)
       return NULL;
 
@@ -103,8 +136,7 @@ compute_first_use_positions(agx_block *block, unsigned *count_out)
       }
 
       if (instr_is_async(I)) {
-         bool crosses_tg =
-            (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_can_reorder);
+         bool crosses_tg = async_can_cross_tg_barrier(I);
          unsigned u = crosses_tg ? next_mem_barrier
                                  : MIN2(next_mem_barrier, next_tg_barrier);
          agx_foreach_dest(I, d) {
@@ -147,68 +179,88 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
    struct slot slots[2] = {0};
    unsigned slot_min_use[2] = {UINT_MAX, UINT_MAX};
    const bool smart_waits =
-      ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-      agx_chip_is_agx2(ctx->key->dev.chip);
+      (ctx->stage == MESA_SHADER_COMPUTE ||
+       ctx->stage == MESA_SHADER_FRAGMENT ||
+       ctx->stage == MESA_SHADER_VERTEX) &&
+      ctx->key && agx_chip_is_agx2(ctx->key->dev.chip);
    unsigned block_len = 0;
+   unsigned stack_first_use[512];
    unsigned *first_use =
-      smart_waits ? compute_first_use_positions(block, &block_len) : NULL;
+      smart_waits
+         ? compute_first_use_positions(block, stack_first_use,
+                                       ARRAY_SIZE(stack_first_use), &block_len)
+         : NULL;
    unsigned pos = 0;
 
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
 
-      /* Check for read-after-write */
-      agx_foreach_src(I, s) {
-         if (I->src[s].type != AGX_INDEX_REGISTER)
-            continue;
+      if (slots[0].nr_pending || slots[1].nr_pending) {
+         /* Check for read-after-write */
+         agx_foreach_src(I, s) {
+            if (I->src[s].type != AGX_INDEX_REGISTER)
+               continue;
 
-         unsigned nr_read = agx_index_size_16(I->src[s]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value, nr_read))
-               wait_mask |= BITSET_BIT(slot);
+            unsigned nr_read = agx_index_size_16(I->src[s]);
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending &&
+                   BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value,
+                                     nr_read))
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
-      }
 
-      /* Check for write-after-write */
-      agx_foreach_dest(I, d) {
-         if (I->dest[d].type != AGX_INDEX_REGISTER)
-            continue;
+         /* Check for write-after-write */
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type != AGX_INDEX_REGISTER)
+               continue;
 
-         unsigned nr_writes = agx_index_size_16(I->dest[d]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
-                                  nr_writes))
-               wait_mask |= BITSET_BIT(slot);
+            unsigned nr_writes = agx_index_size_16(I->dest[d]);
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending &&
+                   BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
+                                     nr_writes))
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
-      }
 
-      /* Check for barriers */
-      if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
-               wait_mask |= BITSET_BIT(slot);
-         }
-      } else if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-            if (slots[slot].nr_pending)
-               wait_mask |= BITSET_BIT(slot);
+         /* Check for barriers */
+         if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
+                  wait_mask |= BITSET_BIT(slot);
+            }
+         } else if (I->op == AGX_OPCODE_MEMORY_BARRIER) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending)
+                  wait_mask |= BITSET_BIT(slot);
+            }
          }
       }
 
       unsigned my_use = UINT_MAX;
       /* Try to assign a slot */
       if (instr_is_async(I)) {
+         const bool my_drain_on_tg = !async_can_cross_tg_barrier(I);
+         const unsigned p0 = (wait_mask & 1u) ? 0u : slots[0].nr_pending;
+         const unsigned p1 = (wait_mask & 2u) ? 0u : slots[1].nr_pending;
+         const bool d0_tg = p0 ? slots[0].drain_on_tg_barrier : false;
+         const bool d1_tg = p1 ? slots[1].drain_on_tg_barrier : false;
+
          if (!smart_waits) {
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-               if (slots[slot].nr_pending == 0) {
-                  I->scoreboard = slot;
-                  break;
-               }
+            if (p0 == 0 && p1 == 0) {
+               I->scoreboard = 0;
+            } else if (p0 == 0 || p1 == 0) {
+               I->scoreboard = (p0 == 0) ? 0u : 1u;
+            } else if (d0_tg != d1_tg &&
+                       ((d0_tg == my_drain_on_tg && p0 < AGX_MAX_PENDING) ||
+                        (d1_tg == my_drain_on_tg && p1 < AGX_MAX_PENDING))) {
+               I->scoreboard = (d0_tg == my_drain_on_tg) ? 0u : 1u;
+            } else {
+               I->scoreboard = (p0 <= p1) ? 0u : 1u;
             }
          } else {
             my_use = (first_use && pos < block_len) ? first_use[pos] : block_len;
-            unsigned p0 = (wait_mask & 1u) ? 0u : slots[0].nr_pending;
-            unsigned p1 = (wait_mask & 2u) ? 0u : slots[1].nr_pending;
             unsigned u0 = p0 ? slot_min_use[0] : UINT_MAX;
             unsigned u1 = p1 ? slot_min_use[1] : UINT_MAX;
 
@@ -219,6 +271,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                unsigned busy_s = 1u - free_s;
                unsigned bp = busy_s ? p1 : p0;
                unsigned bu = busy_s ? u1 : u0;
+               bool bd_tg = busy_s ? d1_tg : d0_tg;
                unsigned diff = (my_use > bu) ? (my_use - bu) : (bu - my_use);
                bool upcoming_far = false;
                unsigned look = 0;
@@ -237,7 +290,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                      }
                   }
                }
-               if (bp < AGX_MAX_PENDING && diff <= 48 && upcoming_far)
+               if (bp < AGX_MAX_PENDING && bd_tg == my_drain_on_tg &&
+                   diff <= 48 && upcoming_far)
                   I->scoreboard = busy_s;
                else
                   I->scoreboard = free_s;
@@ -246,13 +300,38 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                   I->scoreboard = 1;
                } else if (p1 >= AGX_MAX_PENDING && p0 < AGX_MAX_PENDING) {
                   I->scoreboard = 0;
+               } else if (p0 >= AGX_MAX_PENDING && p1 >= AGX_MAX_PENDING) {
+                  /* Both slots are full so this issue forces a wait; drain the
+                   * slot with the earliest consumer so far-use ops stay in
+                   * flight. */
+                  I->scoreboard = (u0 <= u1) ? 0u : 1u;
+               } else if (d0_tg != d1_tg) {
+                  I->scoreboard = (d0_tg == my_drain_on_tg) ? 0u : 1u;
                } else {
-                  unsigned d0 = (my_use > u0) ? (my_use - u0) : (u0 - my_use);
-                  unsigned d1 = (my_use > u1) ? (my_use - u1) : (u1 - my_use);
-                  if (d0 < d1)
+                  const bool my_tex = async_is_tex_op(I);
+                  const bool t0 = slots[0].has_tex;
+                  const bool t1 = slots[1].has_tex;
+                  /* Adding a newly issued op to a slot whose earliest consumer
+                   * is before my_use pulls that earlier consumer's wait onto
+                   * the new op. Penalize pulling earlier consumers (especially
+                   * onto slower texture/image ops) while preserving far-use
+                   * clustering. */
+                  const uint64_t pull0 =
+                     (my_use > u0) ? (uint64_t)(my_use - u0) * 2u +
+                                        ((my_tex && !t0) ? 16u : 0u)
+                                   : (uint64_t)(u0 - my_use) +
+                                        ((!my_tex && t0) ? 16u : 0u);
+                  const uint64_t pull1 =
+                     (my_use > u1) ? (uint64_t)(my_use - u1) * 2u +
+                                        ((my_tex && !t1) ? 16u : 0u)
+                                   : (uint64_t)(u1 - my_use) +
+                                        ((!my_tex && t1) ? 16u : 0u);
+                  if (pull0 < pull1)
                      I->scoreboard = 0;
-                  else if (d1 < d0)
+                  else if (pull1 < pull0)
                      I->scoreboard = 1;
+                  else if (u0 != u1)
+                     I->scoreboard = (u0 > u1) ? 0 : 1;
                   else
                      I->scoreboard = (p0 <= p1) ? 0 : 1;
                }
@@ -274,6 +353,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
          slots[slot].drain_on_tg_barrier = false;
+         slots[slot].has_tex = false;
          slot_min_use[slot] = UINT_MAX;
       }
 
@@ -288,8 +368,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                              agx_index_size_16(I->dest[d]));
          }
 
-         if (I->op != AGX_OPCODE_DEVICE_LOAD || !I->memory_can_reorder)
+         if (!async_can_cross_tg_barrier(I))
             slots[I->scoreboard].drain_on_tg_barrier = true;
+         if (async_is_tex_op(I))
+            slots[I->scoreboard].has_tex = true;
 
          slots[I->scoreboard].nr_pending++;
          if (smart_waits && my_use < slot_min_use[I->scoreboard])
@@ -299,7 +381,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
       pos++;
    }
 
-   free(first_use);
+   if (first_use != stack_first_use)
+      free(first_use);
 
    /* If there are outstanding messages, wait for them. An ordinary shader's
     * exit block does not need a wait because nothing executes afterward.

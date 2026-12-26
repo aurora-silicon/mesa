@@ -171,13 +171,27 @@ agx_nir_lower_fma_rte(nir_shader *shader, enum agx_chip chip)
    return nir_shader_lower_instructions(shader, filter, lower, NULL);
 }
 
-/* What nir_opt_algebraic does to ffma_weak without
- * nir_float_muladd_support_keep_weak_ffma: a contractable one is split so it
- * can be optimized and fused again later, the others become ffma. */
+/* Lower ffma_weak once agx_nir_lower_fma_rte() has run.
+ *
+ * 16-bit ffma_weak (GLSL.std.450 Fma / DXIL FMad) becomes native single-round
+ * ffma (hfma) directly instead of splitting to fmul + fadd, because CSE with a
+ * sibling fmul(a, b) prevents late re-fusion and breaks fused 16-bit FMA
+ * precision expected by DXIL SM 6.2 workloads.
+ *
+ * 32-bit ffma_weak keeps nir_opt_algebraic's contractable split so it can be
+ * optimized and re-fused later, while non-contractable ones become ffma. */
 static bool
 lower_weak(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
-   if (alu->op != nir_op_ffma_weak || alu->def.bit_size != 32)
+   if (alu->op != nir_op_ffma_weak)
+      return false;
+
+   if (alu->def.bit_size == 16) {
+      alu->op = nir_op_ffma;
+      return true;
+   }
+
+   if (alu->def.bit_size != 32)
       return false;
 
    if (nir_alu_instr_no_contract(alu)) {

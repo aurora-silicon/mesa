@@ -1288,6 +1288,16 @@ vk_layout_to_stage_access(VkImageLayout lay, bool is_src,
       ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       break;
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      break;
    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
       st = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
@@ -1769,7 +1779,9 @@ flush_pending_uav_barrier_for_compute(struct aurora_d3d12_cmdlist *cmd)
       .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT,
    };
    VkDependencyInfo dep = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -2119,6 +2131,8 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
    memset(&depth_att, 0, sizeof(depth_att));
    memset(&stencil_att, 0, sizeof(stencil_att));
    bool bind_depth = false, bind_stencil = false;
+   bool dsv_ro_d = false, dsv_ro_s = false;
+   VkImageLayout dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
    uint32_t dsv_w = 0, dsv_h = 0, dsv_layers = 1;
    struct aurora_d3d12_resource *dsv_res =
       cmd->has_dsv ? aurora_d3d12_res_ref_live(cmd->dsv.res_ref) : NULL;
@@ -2132,14 +2146,30 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
          h = dsv_h;
          layers = dsv_layers;
       }
+      bool has_s = res_has_stencil_vk(dsv_res);
+      dsv_ro_d = (cmd->dsv.dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_DEPTH) != 0;
+      dsv_ro_s = has_s &&
+                 ((cmd->dsv.dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_STENCIL) != 0);
+      if (dsv_ro_d && (!has_s || dsv_ro_s))
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+      else if (dsv_ro_d && has_s && !dsv_ro_s)
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+      else if (!dsv_ro_d && has_s && dsv_ro_s)
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+      else
+         dsv_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
       depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
       depth_att.imageView = cmd->dsv.vk_image_view;
-      depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      depth_att.imageLayout = dsv_layout;
       depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-      depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      depth_att.storeOp = dsv_ro_d ? VK_ATTACHMENT_STORE_OP_NONE
+                                   : VK_ATTACHMENT_STORE_OP_STORE;
       bind_depth = true;
-      if (res_has_stencil_vk(dsv_res)) {
+      if (has_s) {
          stencil_att = depth_att;
+         stencil_att.storeOp = dsv_ro_s ? VK_ATTACHMENT_STORE_OP_NONE
+                                        : VK_ATTACHMENT_STORE_OP_STORE;
          bind_stencil = true;
       }
    }
@@ -2169,7 +2199,9 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
                }
             } else if (bind_depth &&
                        depth_att.imageView == p->desc.vk_image_view &&
-                       dsv_w == w && dsv_h == h && dsv_layers == layers) {
+                       dsv_w == w && dsv_h == h && dsv_layers == layers &&
+                       (!p->clear_depth || !dsv_ro_d) &&
+                       (!p->clear_stencil || !dsv_ro_s)) {
                if (p->clear_depth) {
                   depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                   depth_att.clearValue.depthStencil.depth = p->depth;
@@ -2195,8 +2227,7 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
          transition_image(cmd, rt_res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
    }
    if (dsv_res && cmd->dsv.vk_image_view) {
-      transition_image(cmd, dsv_res,
-                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+      transition_image(cmd, dsv_res, dsv_layout);
    }
 
    /* Attachmentless (UAV-only) rendering: derive renderArea from viewports/scissors */
@@ -3504,6 +3535,35 @@ flush_graphics_state_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       dirty &= ~AURORA_GFX_DIRTY_SAMPLE_LOC;
    }
 
+   if (dirty & AURORA_GFX_DIRTY_CONS_RAST) {
+      if (dev->vk_caps.ext_conservative_rasterization &&
+          dev->vk_caps.eds3_conservative_rasterization_mode &&
+          dev->vkt->CmdSetConservativeRasterizationModeEXT) {
+         VkConservativeRasterizationModeEXT mode =
+            (cmd->pso->rast &&
+             cmd->pso->rast->desc.ConservativeRasterizationMode ==
+                D3D12DDI_CONSERVATIVE_RASTERIZATION_MODE_ON)
+               ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
+               : VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+         dev->vkt->CmdSetConservativeRasterizationModeEXT(cmd->vk_cmd, mode);
+      }
+      dirty &= ~AURORA_GFX_DIRTY_CONS_RAST;
+   }
+
+   if (dirty & AURORA_GFX_DIRTY_DEPTH_BOUNDS) {
+      if (dev->vk_caps.depth_bounds) {
+         VkBool32 enable =
+            (cmd->pso->ds && cmd->pso->ds->desc.DepthBoundsTestEnable)
+               ? VK_TRUE : VK_FALSE;
+         if (dev->vkt->CmdSetDepthBoundsTestEnable)
+            dev->vkt->CmdSetDepthBoundsTestEnable(cmd->vk_cmd, enable);
+         if (dev->vkt->CmdSetDepthBounds)
+            dev->vkt->CmdSetDepthBounds(cmd->vk_cmd, cmd->depth_bounds_min,
+                                        cmd->depth_bounds_max);
+      }
+      dirty &= ~AURORA_GFX_DIRTY_DEPTH_BOUNDS;
+   }
+
    if (!cmd->pso->is_mesh) {
       if (dirty & AURORA_GFX_DIRTY_TOPO) {
          bool is_strip = false;
@@ -3939,6 +3999,8 @@ reset_cmdlist_state(struct aurora_d3d12_cmdlist *cmd)
    cmd->is_present_cmd = false;
    cmd->used_bindless_count = 0;
    memset(cmd->bound_dsets, 0, sizeof(cmd->bound_dsets));
+   cmd->depth_bounds_min = 0.0f;
+   cmd->depth_bounds_max = 1.0f;
    cmd->gfx_dirty = AURORA_GFX_DIRTY_ALL;
    cmd->vb_dirty_mask = ~0u;
    cmd->last_vb_layout_slots = 0;
@@ -4715,6 +4777,13 @@ aurora_d3d12_CopyTextureRegion(
          w = (uint32_t)(pSrcBox->Right - pSrcBox->Left);
          h = (uint32_t)(pSrcBox->Bottom - pSrcBox->Top);
          d = (uint32_t)(pSrcBox->Back - pSrcBox->Front);
+         uint32_t smw = mip_dim(src->desc.Width, smip);
+         uint32_t smh = mip_dim(src->desc.Height, smip);
+         uint32_t smd = (src->desc.ResourceType == D3D12DDI_RT_TEXTURE3D)
+                           ? mip_dim(src->desc.DepthOrArraySize, smip) : 1u;
+         if ((uint32_t)sx < smw && w > smw - (uint32_t)sx) w = smw - (uint32_t)sx;
+         if ((uint32_t)sy < smh && h > smh - (uint32_t)sy) h = smh - (uint32_t)sy;
+         if ((uint32_t)sz < smd && d > smd - (uint32_t)sz) d = smd - (uint32_t)sz;
       }
 
       if (saspect == daspect) {
@@ -6387,6 +6456,7 @@ aurora_d3d12_Dispatch(D3D12DDI_HCOMMANDLIST hCmd, UINT X, UINT Y, UINT Z)
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
    flush_pending_uav_barrier_for_compute(cmd);
    cmd->dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                   cmd->pso->vk_pipeline);
@@ -6982,6 +7052,363 @@ execute_indirect_state_cpu(D3D12DDI_HCOMMANDLIST hCmd,
    return true;
 }
 
+static bool
+execute_indirect_state_dgc(struct aurora_d3d12_cmdlist *cmd,
+                           struct aurora_d3d12_cmd_sig *sig,
+                           D3D12DDI_INDIRECT_ARGUMENT_TYPE op_type,
+                           uint32_t op_off, UINT MaxCount,
+                           struct aurora_d3d12_resource *arg_res,
+                           uint64_t arg_off,
+                           struct aurora_d3d12_resource *cnt_res,
+                           uint64_t cnt_off, bool has_cnt)
+{
+   struct aurora_d3d12_device *dev = cmd->dev;
+   if (!dev || !dev->hk_ready || !dev->vkt ||
+       !dev->vk_caps.ext_device_generated_commands ||
+       !dev->vkt->CreateIndirectCommandsLayoutEXT ||
+       !dev->vkt->CmdExecuteGeneratedCommandsEXT)
+      return false;
+
+   const bool is_compute = (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH);
+   const bool is_mesh = (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH);
+   if (op_type != D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW &&
+       op_type != D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED &&
+       op_type != D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH &&
+       op_type != D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+      return false;
+
+   if (!cmd->pso || !cmd->pso->vk_pipeline || !cmd->pso->vk_layout)
+      return false;
+   if (is_compute != cmd->pso->is_compute)
+      return false;
+   if (!is_compute && (is_mesh != cmd->pso->is_mesh))
+      return false;
+   if (is_mesh && !dev->vk_caps.ext_mesh_shader)
+      return false;
+   /* Borealis sets deviceGeneratedCommandsTransformFeedback = false. */
+   if (!is_compute && (cmd->xfb_active || (cmd->so_mask && cmd->pso->so_source)))
+      return false;
+
+   struct aurora_d3d12_rootsig *rs = is_compute ? cmd->cs_rs : cmd->gfx_rs;
+   if (!rs)
+      rs = cmd->pso->rootsig;
+   if (!rs)
+      return false;
+
+   uint32_t op_bytes = 0;
+   VkIndirectCommandsTokenTypeEXT action_tok = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT;
+   switch (op_type) {
+   case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW:
+      op_bytes = 16u;
+      action_tok = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT;
+      break;
+   case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+      op_bytes = 20u;
+      action_tok = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT;
+      break;
+   case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+      op_bytes = 12u;
+      action_tok = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT;
+      break;
+   case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+      op_bytes = 12u;
+      action_tok = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT;
+      break;
+   default:
+      return false;
+   }
+
+   const uint32_t min_rec_bytes = op_off + op_bytes;
+   const uint32_t stride =
+      sig->byte_stride >= min_rec_bytes ? sig->byte_stride : min_rec_bytes;
+   if ((stride & 3u) != 0u || stride == 0u ||
+       (dev->vk_caps.dgc_max_stride && stride > dev->vk_caps.dgc_max_stride))
+      return false;
+   if (sig->num_args == 0u ||
+       (dev->vk_caps.dgc_max_tokens && sig->num_args > dev->vk_caps.dgc_max_tokens) ||
+       sig->num_args > 128u)
+      return false;
+
+   VkShaderStageFlags dgc_stages = 0;
+   VkShaderStageFlags pc_stages = 0;
+   if (is_compute) {
+      dgc_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+      pc_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+   } else if (is_mesh) {
+      dgc_stages = (VK_SHADER_STAGE_TASK_BIT_EXT |
+                    VK_SHADER_STAGE_MESH_BIT_EXT |
+                    VK_SHADER_STAGE_FRAGMENT_BIT) &
+                   dev->vk_caps.dgc_supported_stages;
+      pc_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                  VK_SHADER_STAGE_TASK_BIT_EXT |
+                  VK_SHADER_STAGE_MESH_BIT_EXT;
+   } else {
+      dgc_stages = VK_SHADER_STAGE_ALL_GRAPHICS &
+                   dev->vk_caps.dgc_supported_stages;
+      pc_stages = VK_SHADER_STAGE_ALL_GRAPHICS;
+   }
+   if (dgc_stages == 0)
+      return false;
+
+   VkIndirectCommandsLayoutTokenEXT tokens[128];
+   VkIndirectCommandsPushConstantTokenEXT pc_toks[128];
+   VkIndirectCommandsVertexBufferTokenEXT vb_toks[128];
+   VkIndirectCommandsIndexBufferTokenEXT ib_toks[128];
+   uint32_t num_tokens = 0;
+   uint32_t pos = 0;
+   bool has_vb_or_ib = false;
+
+   for (uint32_t i = 0; i < sig->num_args; i++) {
+      const D3D12DDI_INDIRECT_ARGUMENT_DESC *a = &sig->args[i];
+      if ((pos & 3u) != 0u ||
+          (dev->vk_caps.dgc_max_token_offset &&
+           pos > dev->vk_caps.dgc_max_token_offset))
+         return false;
+
+      VkIndirectCommandsLayoutTokenEXT tok;
+      memset(&tok, 0, sizeof(tok));
+      tok.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT;
+      tok.offset = pos;
+
+      switch (a->Type) {
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
+         uint32_t p = a->Constant.RootParameterIndex;
+         uint32_t dst_off = a->Constant.DestOffsetIn32BitValues;
+         uint32_t n = a->Constant.Num32BitValuesToSet;
+         if (p >= rs->num_params ||
+             rs->params[p].type != D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ||
+             n == 0u)
+            return false;
+         uint32_t dst_byte = (rs->params[p].push_offset_dwords + dst_off) * 4u;
+         uint32_t sz_byte = n * 4u;
+         if (dst_byte + sz_byte > HK_MAX_PUSH_SIZE ||
+             dst_byte + sz_byte > cmd->pso->push_constant_bytes)
+            return false;
+         pc_toks[num_tokens] = (VkIndirectCommandsPushConstantTokenEXT){
+            .updateRange = {
+               .stageFlags = pc_stages,
+               .offset = dst_byte,
+               .size = sz_byte,
+            },
+         };
+         tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
+         tok.data.pPushConstant = &pc_toks[num_tokens];
+         pos += sz_byte;
+         break;
+      }
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+         if (is_compute || is_mesh || a->VertexBuffer.Slot >= AURORA_D3D12_MAX_VBS)
+            return false;
+         vb_toks[num_tokens] = (VkIndirectCommandsVertexBufferTokenEXT){
+            .vertexBindingUnit = a->VertexBuffer.Slot,
+         };
+         tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT;
+         tok.data.pVertexBuffer = &vb_toks[num_tokens];
+         has_vb_or_ib = true;
+         pos += 16u;
+         break;
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+         if (is_compute || is_mesh ||
+             !(dev->vk_caps.dgc_input_modes &
+               VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT))
+            return false;
+         ib_toks[num_tokens] = (VkIndirectCommandsIndexBufferTokenEXT){
+            .mode = VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
+         };
+         tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT;
+         tok.data.pIndexBuffer = &ib_toks[num_tokens];
+         has_vb_or_ib = true;
+         pos += 16u;
+         break;
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW:
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+      case D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+         if (a->Type != op_type)
+            return false;
+         tok.type = action_tok;
+         pos += op_bytes;
+         break;
+      default:
+         /* Root CBV/SRV/UAV tokens have no Vulkan DGC equivalent. */
+         return false;
+      }
+      tokens[num_tokens++] = tok;
+   }
+
+   uint64_t arg_base_va = arg_res->gpu_va;
+   if (arg_base_va == 0 && arg_res->vk_buffer && dev->vkt->GetBufferDeviceAddress) {
+      VkBufferDeviceAddressInfo bdai = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = arg_res->vk_buffer,
+      };
+      arg_base_va = dev->vkt->GetBufferDeviceAddress(dev->vk_device, &bdai);
+   }
+   uint64_t arg_va = arg_base_va + arg_off;
+   if (arg_base_va == 0 || (arg_va & 3u) != 0u)
+      return false;
+
+   uint64_t cnt_va = 0;
+   if (has_cnt) {
+      uint64_t cnt_base_va = cnt_res->gpu_va;
+      if (cnt_base_va == 0 && cnt_res->vk_buffer && dev->vkt->GetBufferDeviceAddress) {
+         VkBufferDeviceAddressInfo bdai = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = cnt_res->vk_buffer,
+         };
+         cnt_base_va = dev->vkt->GetBufferDeviceAddress(dev->vk_device, &bdai);
+      }
+      cnt_va = cnt_base_va + cnt_off;
+      if (cnt_base_va == 0 || (cnt_va & 3u) != 0u)
+         return false;
+   }
+
+   uint32_t max_cnt = MaxCount;
+   if (arg_res->vk_buffer_size > arg_off) {
+      uint64_t avail = arg_res->vk_buffer_size - arg_off;
+      uint64_t fit = avail >= min_rec_bytes
+         ? 1u + (avail - min_rec_bytes) / (uint64_t)stride : 0u;
+      if (fit < max_cnt)
+         max_cnt = (uint32_t)fit;
+   } else {
+      max_cnt = 0;
+   }
+   if (dev->vk_caps.dgc_max_sequences && max_cnt > dev->vk_caps.dgc_max_sequences)
+      max_cnt = dev->vk_caps.dgc_max_sequences;
+
+   if (max_cnt == 0) {
+      clear_indirect_modified_state(cmd, sig, is_compute);
+      return true;
+   }
+
+   /* Look up or create cached VkIndirectCommandsLayoutEXT on this signature. */
+   VkIndirectCommandsLayoutEXT dgc_layout = VK_NULL_HANDLE;
+   AcquireSRWLockShared(&sig->dgc_lock);
+   for (uint32_t i = 0; i < sig->dgc_cache_count; i++) {
+      const struct aurora_d3d12_dgc_cache_entry *e = &sig->dgc_cache[i];
+      if (e->vk_layout == cmd->pso->vk_layout && e->stages == dgc_stages &&
+          e->pc_stages == pc_stages && e->stride == stride) {
+         dgc_layout = e->layout;
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&sig->dgc_lock);
+
+   if (!dgc_layout) {
+      VkIndirectCommandsLayoutCreateInfoEXT lci = {
+         .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+         .flags = VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT,
+         .shaderStages = dgc_stages,
+         .indirectStride = stride,
+         .pipelineLayout = cmd->pso->vk_layout,
+         .tokenCount = num_tokens,
+         .pTokens = tokens,
+      };
+      VkResult vr = dev->vkt->CreateIndirectCommandsLayoutEXT(
+         dev->vk_device, &lci, NULL, &dgc_layout);
+      if (vr != VK_SUCCESS || !dgc_layout)
+         return false;
+
+      AcquireSRWLockExclusive(&sig->dgc_lock);
+      VkIndirectCommandsLayoutEXT existing = VK_NULL_HANDLE;
+      for (uint32_t i = 0; i < sig->dgc_cache_count; i++) {
+         const struct aurora_d3d12_dgc_cache_entry *e = &sig->dgc_cache[i];
+         if (e->vk_layout == cmd->pso->vk_layout && e->stages == dgc_stages &&
+             e->pc_stages == pc_stages && e->stride == stride) {
+            existing = e->layout;
+            break;
+         }
+      }
+      if (existing) {
+         ReleaseSRWLockExclusive(&sig->dgc_lock);
+         dev->vkt->DestroyIndirectCommandsLayoutEXT(dev->vk_device, dgc_layout, NULL);
+         dgc_layout = existing;
+      } else {
+         if (sig->dgc_cache_count == sig->dgc_cache_cap) {
+            uint32_t ncap = sig->dgc_cache_cap ? sig->dgc_cache_cap * 2u : 8u;
+            if (ncap <= sig->dgc_cache_cap ||
+                (size_t)ncap > SIZE_MAX / sizeof(*sig->dgc_cache)) {
+               ReleaseSRWLockExclusive(&sig->dgc_lock);
+               dev->vkt->DestroyIndirectCommandsLayoutEXT(
+                  dev->vk_device, dgc_layout, NULL);
+               return false;
+            }
+            struct aurora_d3d12_dgc_cache_entry *narr =
+               (struct aurora_d3d12_dgc_cache_entry *)realloc(
+                  sig->dgc_cache, (size_t)ncap * sizeof(*narr));
+            if (!narr) {
+               ReleaseSRWLockExclusive(&sig->dgc_lock);
+               dev->vkt->DestroyIndirectCommandsLayoutEXT(
+                  dev->vk_device, dgc_layout, NULL);
+               return false;
+            }
+            sig->dgc_cache = narr;
+            sig->dgc_cache_cap = ncap;
+         }
+         sig->dgc_cache[sig->dgc_cache_count++] = (struct aurora_d3d12_dgc_cache_entry){
+            .vk_layout = cmd->pso->vk_layout,
+            .stages = dgc_stages,
+            .pc_stages = pc_stages,
+            .stride = stride,
+            .layout = dgc_layout,
+         };
+         ReleaseSRWLockExclusive(&sig->dgc_lock);
+      }
+   }
+
+   VkGeneratedCommandsInfoEXT gci = {
+      .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+      .shaderStages = dgc_stages,
+      .indirectExecutionSet = VK_NULL_HANDLE,
+      .indirectCommandsLayout = dgc_layout,
+      .indirectAddress = arg_va,
+      .indirectAddressSize = (uint64_t)(max_cnt - 1u) * stride + min_rec_bytes,
+      .preprocessAddress = 0,
+      .preprocessSize = 0,
+      .maxSequenceCount = max_cnt,
+      .sequenceCountAddress = has_cnt ? cnt_va : 0u,
+      .maxDrawCount = 1u,
+   };
+
+   if (is_compute) {
+      end_render_pass_if_active(cmd);
+      flush_pending_clears(cmd);
+      flush_pending_uav_barrier_for_compute(cmd);
+      dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                cmd->pso->vk_pipeline);
+      flush_bindings_and_push_constants(cmd, true);
+      dev->vkt->CmdExecuteGeneratedCommandsEXT(cmd->vk_cmd, VK_FALSE, &gci);
+      cmd->pending_compute_uav_write = true;
+   } else {
+      uint32_t vm = 0;
+      if (!cmd_resolve_view_mask(cmd, &vm)) {
+         clear_indirect_modified_state(cmd, sig, false);
+         return true;
+      }
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
+      if (cmd->pso->vi_multi_pass) {
+         for (uint32_t vi = 0; vi < cmd->pso->view_instance_count; vi++) {
+            flush_graphics_state_vi(cmd, (int)vi);
+            dev->vkt->CmdExecuteGeneratedCommandsEXT(cmd->vk_cmd, VK_FALSE, &gci);
+         }
+      } else {
+         flush_graphics_state(cmd);
+         dev->vkt->CmdExecuteGeneratedCommandsEXT(cmd->vk_cmd, VK_FALSE, &gci);
+      }
+      if (has_vb_or_ib) {
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_IB;
+         cmd->vb_dirty_mask = ~0u;
+      }
+   }
+
+   cmd->has_commands = true;
+   clear_indirect_modified_state(cmd, sig, is_compute);
+   return true;
+}
+
 static VOID APIENTRY
 aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
                              D3D12DDI_HCOMMANDSIGNATURE hSig,
@@ -7156,10 +7583,14 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
          }
       }
 
+      if (execute_indirect_state_dgc(cmd, sig, op_type, op_off, MaxCount,
+                                     arg_res, arg_off, cnt_res, cnt_off, has_cnt))
+         return;
+
       static volatile LONG warned_gpu_dgc;
       if (InterlockedExchange(&warned_gpu_dgc, 1) == 0)
          aurora_d3d12_log("ExecuteIndirect: GPU-written state-changing indirect "
-                          "buffer not supported without DGC; skipping (op=%d args=%u stride=%u)",
+                          "buffer uses tokens unsupported by DGC; skipping (op=%d args=%u stride=%u)",
                           (int)op_type, sig->num_args, sig->byte_stride);
       const bool is_compute_op =
          (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
@@ -7217,6 +7648,7 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       if (!cmd->pso || !cmd->pso->is_compute || !cmd->pso->vk_pipeline)
          return;
       end_render_pass_if_active(cmd);
+      flush_pending_clears(cmd);
       flush_pending_uav_barrier_for_compute(cmd);
       /* Vulkan has no DispatchIndirectCount: honor the count buffer by
        * zeroing the commands past it in a copy of the arguments. */
@@ -7877,7 +8309,23 @@ aurora_d3d12_BeginRenderPass_0053(
       struct aurora_d3d12_resource *ds_res =
          d->res_ref ? aurora_d3d12_res_ref_live(d->res_ref) : NULL;
       if (ds_res && d->vk_image_view) {
-         transition_image(cmd, ds_res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+         bool has_s = res_has_stencil_vk(ds_res);
+         bool ro_d = (d->dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_DEPTH) != 0 &&
+                     pDS->DepthBeginningAccess.Type !=
+                        D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR;
+         bool ro_s = has_s &&
+                     (d->dsv_flags & D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_STENCIL) != 0 &&
+                     pDS->StencilBeginningAccess.Type !=
+                        D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR;
+         VkImageLayout ds_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+         if (ro_d && (!has_s || ro_s))
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+         else if (ro_d && has_s && !ro_s)
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+         else if (!ro_d && has_s && ro_s)
+            ds_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+
+         transition_image(cmd, ds_res, ds_layout);
          if (w == 0) {
             w = mip_dim(ds_res->desc.Width, d->mip_slice);
             h = mip_dim(ds_res->desc.Height, d->mip_slice);
@@ -7885,7 +8333,7 @@ aurora_d3d12_BeginRenderPass_0053(
          }
          d_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
          d_att.imageView = d->vk_image_view;
-         d_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+         d_att.imageLayout = ds_layout;
          d_att.loadOp = (pDS->DepthBeginningAccess.Type ==
                          D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR)
                            ? VK_ATTACHMENT_LOAD_OP_CLEAR
@@ -7893,12 +8341,14 @@ aurora_d3d12_BeginRenderPass_0053(
                               D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_PRESERVE
                                  ? VK_ATTACHMENT_LOAD_OP_LOAD
                                  : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-         d_att.storeOp = (pDS->DepthEndingAccess.Type ==
-                          D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE ||
-                          pDS->DepthEndingAccess.Type ==
-                          D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
-                            ? VK_ATTACHMENT_STORE_OP_STORE
-                            : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         d_att.storeOp = ro_d
+                            ? VK_ATTACHMENT_STORE_OP_NONE
+                            : ((pDS->DepthEndingAccess.Type ==
+                                D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE ||
+                                pDS->DepthEndingAccess.Type ==
+                                D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
+                                  ? VK_ATTACHMENT_STORE_OP_STORE
+                                  : VK_ATTACHMENT_STORE_OP_DONT_CARE);
          if (pDS->DepthEndingAccess.Type ==
              D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE)
             push_rp_resolve(cmd, &pDS->DepthEndingAccess.Resolve);
@@ -7907,7 +8357,7 @@ aurora_d3d12_BeginRenderPass_0053(
          bind_d = (pDS->DepthBeginningAccess.Type !=
                    D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS);
 
-         if (res_has_stencil_vk(ds_res) &&
+         if (has_s &&
              pDS->StencilBeginningAccess.Type !=
                 D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS) {
             s_att = d_att;
@@ -7918,10 +8368,12 @@ aurora_d3d12_BeginRenderPass_0053(
                                  D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_PRESERVE
                                     ? VK_ATTACHMENT_LOAD_OP_LOAD
                                     : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-            s_att.storeOp = (pDS->StencilEndingAccess.Type ==
-                             D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE)
-                               ? VK_ATTACHMENT_STORE_OP_STORE
-                               : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            s_att.storeOp = ro_s
+                               ? VK_ATTACHMENT_STORE_OP_NONE
+                               : ((pDS->StencilEndingAccess.Type ==
+                                   D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_PRESERVE)
+                                     ? VK_ATTACHMENT_STORE_OP_STORE
+                                     : VK_ATTACHMENT_STORE_OP_DONT_CARE);
             s_att.clearValue.depthStencil.stencil =
                pDS->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil;
             bind_s = true;
@@ -8017,6 +8469,16 @@ aurora_d3d12_BeginRenderPass_0043(
                                      D3D12DDI_RENDER_PASS_FLAG_0053_NONE);
 }
 
+static bool
+present_cmd_has_pending_work(const struct aurora_d3d12_cmdlist *cmd)
+{
+   return cmd && cmd->vk_cmd &&
+          (cmd->has_commands || cmd->in_render_pass ||
+           cmd->num_pending_clears > 0 ||
+           cmd->uav_bar_src_for_compute != 0 ||
+           cmd->uav_bar_src_for_gfx != 0);
+}
+
 static VOID APIENTRY
 aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
                           D3D12DDI_HCOMMANDQUEUE hQueue,
@@ -8040,7 +8502,7 @@ aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->hSrcAllocation = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8053,7 +8515,6 @@ aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -8085,7 +8546,7 @@ aurora_d3d12_Present_0028(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->hSrcAllocation = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8098,7 +8559,6 @@ aurora_d3d12_Present_0028(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -8136,7 +8596,7 @@ aurora_d3d12_Present_0051(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->BroadcastSrcAllocation[0] = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8149,7 +8609,6 @@ aurora_d3d12_Present_0051(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -8178,7 +8637,8 @@ aurora_d3d12_SetPipelineState(D3D12DDI_HCOMMANDLIST hCmd,
       cmd->pso = pso;
       cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
                         AURORA_GFX_DIRTY_DS_MASKS | AURORA_GFX_DIRTY_TOPO |
-                        AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART;
+                        AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART |
+                        AURORA_GFX_DIRTY_CONS_RAST | AURORA_GFX_DIRTY_DEPTH_BOUNDS;
    }
 }
 
@@ -8668,7 +9128,8 @@ aurora_d3d12_OMSetRenderTargets(
          same_targets = false;
    }
    if (same_targets && new_has_dsv &&
-       new_dsv.vk_image_view != cmd->dsv.vk_image_view)
+       (new_dsv.vk_image_view != cmd->dsv.vk_image_view ||
+        new_dsv.dsv_flags != cmd->dsv.dsv_flags))
       same_targets = false;
    if (same_targets)
       return;
@@ -8720,7 +9181,8 @@ aurora_d3d12_ExecuteBundle(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HCOMMANDLIST hB)
             dst->pso = op->pso.pso;
             dst->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
                               AURORA_GFX_DIRTY_DS_MASKS | AURORA_GFX_DIRTY_TOPO |
-                              AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART;
+                              AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART |
+                              AURORA_GFX_DIRTY_CONS_RAST | AURORA_GFX_DIRTY_DEPTH_BOUNDS;
          }
          break;
       case AURORA_BOP_SET_PSO1:
@@ -9192,7 +9654,15 @@ aurora_d3d12_SetMarker(D3D12DDI_HCOMMANDLIST hCmd, UINT64 Val)
 
 static VOID APIENTRY
 aurora_d3d12_OMSetDepthBounds(D3D12DDI_HCOMMANDLIST hCmd, FLOAT Min, FLOAT Max)
-{ (void)hCmd; (void)Min; (void)Max; }
+{
+   struct aurora_d3d12_cmdlist *cmd =
+      (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
+   if (!cmd)
+      return;
+   cmd->depth_bounds_min = Min;
+   cmd->depth_bounds_max = Max;
+   cmd->gfx_dirty |= AURORA_GFX_DIRTY_DEPTH_BOUNDS;
+}
 
 static VOID APIENTRY
 aurora_d3d12_SetProtectedResourceSession_0030(

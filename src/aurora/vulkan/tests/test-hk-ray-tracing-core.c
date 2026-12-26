@@ -4,11 +4,12 @@
  *
  * Host unit tests for hk_ray_tracing_core launch group decomposition and the
  * 2D 8x4 / 1D 32x1 invocation-id mapping shared with hk_ray_tracing_pipeline.c
- * and libagx/draws.cl across direct and indirect dispatch paths.
+ * and libagx/trace_rays.h across direct and indirect dispatch paths.
  */
 
 #undef NDEBUG
 #include "hk_ray_tracing_core.h"
+#include "aurora/libagx/trace_rays.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -19,113 +20,73 @@
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
 
-/* Exact mirror of libagx_trace_rays_group_count() in src/aurora/libagx/draws.cl
- * used by libagx_trace_rays_indirect_setup, libagx_trace_rays_select_setup,
- * and libagx_trace_rays_select_launch. */
+/* The block must be the one that the grid helper of an indirect dispatch
+ * publishes for the same group counts (hk_build_g17p_grid_helper()): each
+ * count times the workgroup size, in 32 bits, and the size. A trace that is
+ * empty on an axis has no threads on it either way. */
 static void
-indirect_group_count(uint32_t width, uint32_t height, uint32_t depth,
-                     uint32_t local_size_x_log2,
-                     VkDispatchIndirectCommand *out)
+check_geometry(uint32_t w, uint32_t h, uint32_t d)
 {
-   if (local_size_x_log2 == 6u && height > 1u) {
-      out->x = (width >> 3u) + ((width & 7u) ? 1u : 0u);
-      out->y = (height >> 3u) + ((height & 7u) ? 1u : 0u);
-      out->z = depth;
-      return;
+   const uint32_t local[3] = {
+      HK_RT_WORKGROUP_SIZE_X,
+      HK_RT_WORKGROUP_SIZE_Y,
+      HK_RT_WORKGROUP_SIZE_Z,
+   };
+   uint32_t groups[3], geometry[6];
+   hk_rt_launch_group_count(w, h, d, groups);
+   libagx_trace_rays_write_geometry(geometry,
+                                    libagx_trace_rays_group_count(w, h), d);
+   for (unsigned i = 0; i < 3; ++i) {
+      assert(geometry[i] == groups[i] * local[i]);
+      assert(geometry[3 + i] == local[i]);
    }
-   if (local_size_x_log2 == 5u && height > 1u) {
-      out->x = (width >> 3u) + ((width & 7u) ? 1u : 0u);
-      out->y = (height >> 2u) + ((height & 3u) ? 1u : 0u);
-      out->z = depth;
-      return;
-   }
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
-   out->x = (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u);
-   out->y = height;
-   out->z = depth;
-}
-
-/* Host model of libagx_trace_rays_select_setup() for multi-kernel indirect
- * dispatch: only the kernel matching `selected_handle` receives the tiled
- * group count; every other kernel receives (0, 0, 0). */
-static void
-indirect_select_setup(uint32_t width, uint32_t height, uint32_t depth,
-                      uint32_t local_size_x_log2,
-                      const uint32_t *handles, uint32_t kernel_count,
-                      uint32_t selected_handle,
-                      VkDispatchIndirectCommand *out_groups)
-{
-   VkDispatchIndirectCommand groups;
-   indirect_group_count(width, height, depth, local_size_x_log2, &groups);
-   for (uint32_t k = 0; k < kernel_count; ++k) {
-      const bool run = handles[k] == selected_handle;
-      out_groups[k] = (VkDispatchIndirectCommand){
-         .x = run ? groups.x : 0u,
-         .y = run ? groups.y : 0u,
-         .z = run ? groups.z : 0u,
-      };
-   }
-}
-
-static void
-check_groups_wg(uint32_t w, uint32_t h, uint32_t d, uint32_t wg_log2,
-                uint32_t exp_x, uint32_t exp_y, uint32_t exp_z)
-{
-   uint32_t out[3] = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
-   hk_rt_launch_group_count_for_wg(w, h, d, wg_log2, out);
-   assert(out[0] == exp_x);
-   assert(out[1] == exp_y);
-   assert(out[2] == exp_z);
-
-   /* Indirect single-kernel setup must produce the identical grid. */
-   VkDispatchIndirectCommand ind = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
-   indirect_group_count(w, h, d, wg_log2, &ind);
-   assert(ind.x == exp_x);
-   assert(ind.y == exp_y);
-   assert(ind.z == exp_z);
-
-   /* Multi-kernel indirect select setup must route the exact grid only to the
-    * selected raygen kernel. */
-   const uint32_t handles[3] = {11u, 22u, 33u};
-   VkDispatchIndirectCommand sel[3];
-   indirect_select_setup(w, h, d, wg_log2, handles, 3, handles[1], sel);
-   assert(sel[0].x == 0 && sel[0].y == 0 && sel[0].z == 0);
-   assert(sel[1].x == exp_x && sel[1].y == exp_y && sel[1].z == exp_z);
-   assert(sel[2].x == 0 && sel[2].y == 0 && sel[2].z == 0);
+   if (!w || !h || !d)
+      assert(!geometry[0] || !geometry[1] || !geometry[2]);
 }
 
 static void
 check_groups(uint32_t w, uint32_t h, uint32_t d,
              uint32_t exp_x, uint32_t exp_y, uint32_t exp_z)
 {
-   check_groups_wg(w, h, d, HK_RT_WORKGROUP_SIZE_X_32_LOG2,
-                   exp_x, exp_y, exp_z);
+   uint32_t out[3] = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
+   hk_rt_launch_group_count(w, h, d, out);
+   assert(out[0] == exp_x);
+   assert(out[1] == exp_y);
+   assert(out[2] == exp_z);
+
+   /* The indirect kernels must produce the identical grid. */
+   const uint2 ind = libagx_trace_rays_group_count(w, h);
+   assert(ind.x == exp_x);
+   assert(ind.y == exp_y);
+
+   /* Multi-kernel indirect select setup must route the exact grid only to the
+    * selected raygen kernel. */
+   const uint32_t handles[3] = {11u, 22u, 33u};
+   VkDispatchIndirectCommand sel[3];
+   libagx_trace_rays_write_groups(sel, handles, 3, handles[1], ind, d);
+   assert(sel[0].x == 0 && sel[0].y == 0 && sel[0].z == 0);
+   assert(sel[1].x == exp_x && sel[1].y == exp_y && sel[1].z == exp_z);
+   assert(sel[2].x == 0 && sel[2].y == 0 && sel[2].z == 0);
+
+   check_geometry(w, h, d);
 }
 
 /* Verify that every (x, y, z) in [0, w) x [0, h) x [0, d) is visited exactly
- * once by the shader's 2D tile or 1D strip mapping over the threadgroup grid
- * produced by both direct hk_rt_launch_group_count_for_wg() and indirect
- * libagx_trace_rays_group_count(), for both 64-lane and 32-lane workgroups. */
+ * once by the shader's 2D 8x4 tile or 1D 32x1 strip mapping over the
+ * threadgroup grid produced by both direct hk_rt_launch_group_count() and
+ * indirect libagx_trace_rays_group_count(). */
 static void
-check_bijection_wg(uint32_t w, uint32_t h, uint32_t d, uint32_t wg_log2)
+check_bijection(uint32_t w, uint32_t h, uint32_t d)
 {
-   const bool wg_64 = wg_log2 == HK_RT_WORKGROUP_SIZE_X_64_LOG2;
-   const uint32_t wg_x = 1u << wg_log2;
-   const uint32_t tx_log2 =
-      wg_64 ? HK_RT_TILE_2D_X_64_LOG2 : HK_RT_TILE_2D_X_32_LOG2;
-   const uint32_t ty_log2 =
-      wg_64 ? HK_RT_TILE_2D_Y_64_LOG2 : HK_RT_TILE_2D_Y_32_LOG2;
-
    uint32_t groups[3];
-   hk_rt_launch_group_count_for_wg(w, h, d, wg_log2, groups);
+   hk_rt_launch_group_count(w, h, d, groups);
 
-   VkDispatchIndirectCommand ind;
-   indirect_group_count(w, h, d, wg_log2, &ind);
-   assert(ind.x == groups[0] && ind.y == groups[1] && ind.z == groups[2]);
+   const uint2 ind = libagx_trace_rays_group_count(w, h);
+   assert(ind.x == groups[0] && ind.y == groups[1] && d == groups[2]);
 
    const size_t total = (size_t)w * (size_t)h * (size_t)d;
    const size_t launched = (size_t)groups[0] * (size_t)groups[1] *
-                           (size_t)groups[2] * wg_x;
+                           (size_t)groups[2] * HK_RT_WORKGROUP_SIZE_X;
    assert(launched >= total);
 
    uint8_t *seen = calloc(total ? total : 1, 1);
@@ -136,12 +97,14 @@ check_bijection_wg(uint32_t w, uint32_t h, uint32_t d, uint32_t wg_log2)
    for (uint32_t gz = 0; gz < groups[2]; ++gz) {
       for (uint32_t gy = 0; gy < groups[1]; ++gy) {
          for (uint32_t gx = 0; gx < groups[0]; ++gx) {
-            for (uint32_t lid = 0; lid < wg_x; ++lid) {
+            for (uint32_t lid = 0; lid < HK_RT_WORKGROUP_SIZE_X; ++lid) {
                const uint32_t x = tile_2d
-                  ? ((gx << tx_log2) + (lid & ((1u << tx_log2) - 1)))
-                  : ((gx << wg_log2) + lid);
+                  ? ((gx << HK_RT_TILE_2D_X_LOG2) +
+                     (lid & (HK_RT_TILE_2D_X - 1)))
+                  : ((gx << HK_RT_WORKGROUP_SIZE_X_LOG2) + lid);
                const uint32_t y = tile_2d
-                  ? ((gy << ty_log2) + (lid >> tx_log2))
+                  ? ((gy << HK_RT_TILE_2D_Y_LOG2) +
+                     (lid >> HK_RT_TILE_2D_X_LOG2))
                   : gy;
                const uint32_t z = gz;
 
@@ -166,13 +129,6 @@ check_bijection_wg(uint32_t w, uint32_t h, uint32_t d, uint32_t wg_log2)
       assert(seen[i] == 1);
 
    free(seen);
-}
-
-static void
-check_bijection(uint32_t w, uint32_t h, uint32_t d)
-{
-   check_bijection_wg(w, h, d, HK_RT_WORKGROUP_SIZE_X_32_LOG2);
-   check_bijection_wg(w, h, d, HK_RT_WORKGROUP_SIZE_X_64_LOG2);
 }
 
 /* Group indices and slot stages, as creation and the binary/cache loader
@@ -397,6 +353,21 @@ check_pipeline_stack_callables(void)
 }
 
 static void
+check_pipeline_stack_intersection(void)
+{
+   /* The any-hit frame starts at the next multiple of 16 bytes above the
+    * intersection shader's. */
+   const struct hk_rt_stack_sizes sizes = {
+      .raygen = 8,
+      .any_hit = 36,
+      .closest_hit = 96,
+      .intersection = 52,
+   };
+   assert(hk_rt_pipeline_stack_size(&sizes, 1, false) == 8 + 64 + 36);
+   assert(hk_rt_pipeline_stack_size(&sizes, 2, false) == 8 + 64 + 36 + 96);
+}
+
+static void
 check_cont_stack_overflow(void)
 {
    uint32_t max_frame = 0;
@@ -452,6 +423,38 @@ check_cont_null_max_frame(void)
    assert(without_ptr == with_ptr);
 }
 
+/* The ranges must select for every handle what a search through the entries
+ * does, and never need more ranges than runs of equal targets. */
+static void
+check_handle_ranges(const uint32_t (*entries)[2], uint32_t count,
+                    uint32_t expected)
+{
+   struct hk_rt_handle_range r[16];
+   assert(count <= 16);
+   for (uint32_t i = 0; i < count; ++i)
+      r[i] = (struct hk_rt_handle_range){.first = entries[i][0],
+                                         .target = entries[i][1]};
+   const uint32_t n = hk_rt_merge_handle_ranges(r, count);
+   assert(n == expected);
+   for (uint32_t i = 0; i < n; ++i) {
+      assert(r[i].first <= r[i].last);
+      assert(!i || r[i - 1].last < r[i].first);
+   }
+   for (uint32_t i = 0; i < 3 * count; ++i) {
+      const uint32_t handle = entries[i / 3][0] + i % 3 - 1;
+      uint32_t want = UINT32_MAX, got = UINT32_MAX;
+      for (uint32_t j = count; j-- > 0;)
+         want = entries[j][0] == handle ? entries[j][1] : want;
+      for (uint32_t j = 0; j < n; ++j)
+         got = handle >= r[j].first && handle <= r[j].last ? r[j].target : got;
+      assert(got == want);
+   }
+}
+
+#define CHECK_RANGES(expected, ...)                                            \
+   check_handle_ranges((const uint32_t[][2]){__VA_ARGS__},                     \
+                       sizeof((const uint32_t[][2]){__VA_ARGS__}) / 8, expected)
+
 static void
 check_total_scratch_overflow(void)
 {
@@ -489,6 +492,8 @@ main(int argc, char **argv)
          check_pipeline_stack_overflow();
       else if (!strcmp(argv[1], "--check-pipeline-stack-callables"))
          check_pipeline_stack_callables();
+      else if (!strcmp(argv[1], "--check-pipeline-stack-intersection"))
+         check_pipeline_stack_intersection();
       else if (!strcmp(argv[1], "--check-cont-stack-overflow"))
          check_cont_stack_overflow();
       else if (!strcmp(argv[1], "--check-cont-null-max-frame"))
@@ -508,6 +513,7 @@ main(int argc, char **argv)
    check_rebase_overflow();
    check_pipeline_stack_overflow();
    check_pipeline_stack_callables();
+   check_pipeline_stack_intersection();
    check_cont_stack_overflow();
    check_cont_null_max_frame();
    check_total_scratch_overflow();
@@ -579,22 +585,19 @@ main(int argc, char **argv)
    check_bijection(17, 9, 3);
    check_bijection(64, 36, 2);
 
-   /* 64-lane 8x8 2D / 64x1 1D launch group counts (default HK_RT_WG_64=1). */
-   check_groups_wg(0, 0, 0, 6, 0, 0, 0);
-   check_groups_wg(0, 1080, 1, 6, 0, 135, 1);
-   check_groups_wg(1920, 0, 1, 6, 30, 0, 1);
-   check_groups_wg(1920, 1080, 0, 6, 240, 135, 0);
-   check_groups_wg(1, 1, 1, 6, 1, 1, 1);
-   check_groups_wg(64, 1, 1, 6, 1, 1, 1);
-   check_groups_wg(65, 1, 1, 6, 2, 1, 1);
-   check_groups_wg(8, 8, 1, 6, 1, 1, 1);
-   check_groups_wg(9, 9, 2, 6, 2, 2, 2);
-   check_groups_wg(1920, 1080, 1, 6, 240, 135, 1);
-   check_groups_wg(2560, 1440, 1, 6, 320, 180, 1);
-   check_groups_wg(0xffffffffu, 1, 1, 6, 0x04000000u, 1, 1);
-   check_groups_wg(0xffffffffu, 0xffffffffu, 1, 6, 0x20000000u, 0x20000000u, 1);
-   check_bijection_wg(17, 9, 2, 6);
-   check_bijection_wg(65, 1, 3, 6);
+   assert(hk_rt_merge_handle_ranges(NULL, 0) == 0);
+   CHECK_RANGES(1, {7, 0});
+   /* One shader for all groups, in any order. */
+   CHECK_RANGES(1, {5, 2}, {6, 2}, {7, 2}, {8, 2});
+   CHECK_RANGES(1, {8, 2}, {5, 2}, {7, 2}, {6, 2});
+   /* Handles in between belong to other groups. */
+   CHECK_RANGES(2, {5, 2}, {6, 2}, {8, 2});
+   CHECK_RANGES(4, {5, 0}, {6, 1}, {7, 0}, {8, 1});
+   CHECK_RANGES(3, {9, 1}, {4, 0}, {5, 0}, {6, 1}, {7, 1});
+   /* Repeated handles mean the first group. */
+   CHECK_RANGES(1, {5, 3}, {5, 4}, {5, 5});
+   CHECK_RANGES(3, {4, 1}, {5, 3}, {6, 1}, {5, 1});
+   CHECK_RANGES(2, {0xffffffffu, 0}, {0xfffffffeu, 0}, {1, 0});
 
    printf("HK_RAY_TRACING_CORE_PASS\n");
    return 0;

@@ -12,9 +12,8 @@
  * All offsets are relative to the first byte after vk_ir_header. */
 struct hk_agx3_as_layout {
    uint32_t nodes, jobs, envelope, state, node_status, envelope_status;
-   /* An update's dispatches of inner jobs, one per depth (see
-    * HK_AGX3_REFIT_LEVELS). */
-   uint32_t refit_levels;
+   /* An update's indirect launch geometries (see HK_AGX3_REFIT_GRID_COUNT). */
+   uint32_t refit_grids;
    uint32_t encode_bytes, node_bound, slot_bound;
    uint64_t as_bytes;
 };
@@ -45,17 +44,18 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
    const uint64_t state = envelope + 48;
    /* GEN1 keeps the indirect encode arguments after the plan state. */
    const uint64_t status = state + hk_agx3_as_plan_tail(format);
-   const uint64_t refit_levels = (status + nodes * 4 + 4 + 7) & ~UINT64_C(7);
-   /* GEN1's current refit uses per-level dispatches. The M5 backend keeps
-    * its independent IR-topology refit and needs no level-dispatch tail. */
-   const uint64_t end = refit_levels +
-      (format == HK_AGX3_AS_FORMAT_GEN1 ? 16 * 12 : 0);
+   const uint64_t refit_grids = (status + nodes * 4 + 4 + 7) & ~UINT64_C(7);
+   /* GEN1's refit launches its encode, propagate and level passes from
+    * 24-byte geometries that prepare writes here. The M5 backend keeps its
+    * independent IR-topology refit and needs no such tail. */
+   const uint64_t end = refit_grids +
+      (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0);
    if (nodes > UINT32_MAX / 8 || slots > UINT32_MAX || end > UINT32_MAX)
       return false;
    *out = (struct hk_agx3_as_layout){
       .nodes = 0, .jobs = jobs, .envelope = envelope, .state = state,
       .node_status = status, .envelope_status = status + nodes * 4,
-      .refit_levels = refit_levels,
+      .refit_grids = refit_grids,
       .encode_bytes = end, .node_bound = nodes, .slot_bound = slots,
       .as_bytes = slots * HK_AGX3_AS_SLOT_B + 184 + metadata +
                   (alignment == HK_AGX3_GEN1_IMAGE_ALIGN ? 0 : alignment - 1),
@@ -64,7 +64,9 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
 }
 /* The nonempty envelope publishes readiness at native AS byte0xa0. Empty
  * metadata clears that word and publishes NaN bounds so parent builders
- * discard references to empty BLAS. This is not a hardware empty-node ABI. */
+ * discard references to empty BLAS. This is not a hardware empty-node ABI.
+ * So does an envelope for bounds too wide for the nodes to encode, but with
+ * the size and offsets of the nonempty image. */
 static inline bool
 hk_agx3_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 {
@@ -146,6 +148,20 @@ hk_agx3_refit_prepare_threads(uint32_t leaf_bound, uint32_t node_bound,
    return (uint32_t)((threads + group - 1) & ~(group - 1));
 }
 
+/* Whether an update that generated IR leaves must order them before prepare.
+ *
+ * The leaf pass writes the IR leaves, the header's active leaf count and the
+ * leaf ids, which share the start of the encode scratch with prepare's arrival
+ * counters. A fused update has no counters, launch geometries or envelope job
+ * for prepare to write, and its refit state lies past the ids, so prepare
+ * neither reads nor overwrites anything of the leaf pass. The barrier behind
+ * prepare orders the leaves before the encoder that reads them. */
+static inline bool
+hk_agx3_refit_orders_leaves_before_prepare(uint32_t leaf_node_count)
+{
+   return !hk_agx3_refit_fused_all(leaf_node_count);
+}
+
 static inline uint32_t
 hk_agx3_refit_direct_leaf_invocations(uint32_t leaf_node_count)
 {
@@ -155,9 +171,11 @@ hk_agx3_refit_direct_leaf_invocations(uint32_t leaf_node_count)
    return groups * HK_AGX3_GEN1_NODE_GROUP_LANES;
 }
 
-/* Single-geometry, in-place small/medium triangle updates load vertices
- * directly inside the leaf-job encoder, skipping prepare, triangle placement
- * scratch writes/reads, and the intermediate barrier. */
+/* Single-geometry, in-place triangle updates load vertices directly inside the
+ * leaf-job encoder, skipping triangle placement's scratch writes and reads and
+ * the barrier between them. The encoder reads the retained jobs through the
+ * structure's metadata, so nothing it needs comes from prepare either: a fused
+ * update skips prepare, a larger one runs it beside the encoder. */
 static inline bool
 hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
                                     uint32_t geometry_count,
@@ -165,13 +183,11 @@ hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
                                     uint32_t leaf_node_count)
 {
    return skips_leaves && in_place && geometry_count == 1u &&
-          leaf_node_count > 0u && primitive_count == leaf_node_count &&
-          hk_agx3_refit_fused_all(leaf_node_count);
+          leaf_node_count > 0u && primitive_count == leaf_node_count;
 }
 
-/* Multi-geometry in-place small/medium triangle updates can also skip prepare
- * and triangle placement when encoded via the batched direct triangle pass
- * using a geometry descriptor table. */
+/* Multi-geometry in-place triangle updates can do the same when encoded via the
+ * batched direct triangle pass using a geometry descriptor table. */
 static inline bool
 hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
                                           uint32_t non_empty_geometries,
@@ -179,18 +195,28 @@ hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
                                           uint32_t leaf_node_count)
 {
    return skips_leaves && in_place && non_empty_geometries >= 1u &&
-          leaf_node_count > 0u && total_primitives == leaf_node_count &&
-          hk_agx3_refit_fused_all(leaf_node_count);
+          leaf_node_count > 0u && total_primitives == leaf_node_count;
 }
 
-/* Use the batched direct triangle encoder whenever multiple direct updates are
- * present or a single direct update cannot use the single-geometry fast path
- * (e.g. multiple raw geometries, even if only one is non-empty). */
+/* Direct in-place triangle updates (agx3_direct_refit.comp) encode leaves,
+ * climb all inner levels via retained self-resetting arrival counters, and
+ * write the envelope in one dispatch, so they never need prepare, propagate,
+ * inner, or refit_top. Non-direct updates still run prepare. */
 static inline bool
-hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
-                                bool any_non_single_direct)
+hk_agx3_refit_needs_prepare(bool direct_leaf, uint32_t leaf_node_count)
 {
-   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
+   (void)leaf_node_count;
+   return !direct_leaf;
+}
+
+/* Size every multi-BLAS or multi-workgroup direct-refit batch exactly on the
+ * GPU from retained leaf_jobs, avoiding up to 8x over-dispatch from worst-case
+ * leaf_node_count bounds. A single tiny BLAS (<= 4 triangles, 1 workgroup)
+ * dispatches directly with zero grid pass and zero barrier. */
+static inline bool
+hk_agx3_refit_uses_direct_grid(uint32_t direct_count, uint64_t total_groups)
+{
+   return direct_count > 1u || (direct_count == 1u && total_groups > 1u);
 }
 
 /* Fused small-build planning dispatches node encoding directly with a host

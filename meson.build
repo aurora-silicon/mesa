@@ -795,7 +795,8 @@ endif
 dep_libdrm_amdgpu = null_dep
 dep_libdrm_intel = null_dep
 
-_drm_ver = '2.4.109'
+# Borealis uses drmSyncobjEventfd().
+_drm_ver = with_aurora_vk ? '2.4.116' : '2.4.109'
 
 _libdrm_checks = {
   'intel': {
@@ -916,13 +917,6 @@ with_gallium_mediafoundation_test = get_option('gallium-mediafoundation-test')
 if with_gallium_mediafoundation_test
   if not with_gallium_mediafoundation
     error('The mediafoundation test requires mediafoundation.')
-  endif
-endif
-
-with_gallium_st_d3d10umd =  get_option('gallium-d3d10umd')
-if with_gallium_st_d3d10umd
-  if not with_gallium_swrast
-    error('The d3d10umd state tracker requires gallium softpipe/llvmpipe.')
   endif
 endif
 
@@ -1099,7 +1093,6 @@ with_gfx_compute = [
   with_gallium_va and with_video_encode,
   with_gallium_mediafoundation and with_video_encode,
   with_gallium_aurora and get_option('aurora-d3d11-winddk-dir') != '',
-  with_gallium_st_d3d10umd,
 ].contains(true)
 if with_gfx_compute
   pre_args += '-DHAVE_GFX_COMPUTE'

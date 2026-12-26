@@ -6,6 +6,9 @@
  * preflight (before DRM queue replacement or synchronization state changes)
  * so host OOM on >28 waits stays retryable, and that split submissions reuse
  * that storage for per-chunk pinned completion syncobjs without allocating.
+ *
+ * The same recorded submissions show what a compute command without a launch
+ * carries on G18, whose kernel can refuse one that does not describe itself.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -13,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 
 #include "aurora/lib/agx_bo.h"
@@ -87,23 +91,34 @@ __wrap_malloc(size_t size)
 static struct {
    struct agx_bo bo;
    struct agx_va va;
-} fake_bos[16];
+} fake_bos[32];
 static unsigned num_fake_bos;
+static uint64_t fake_next_va;
+static bool fail_bo_create;
+static unsigned fail_bo_create_hits;
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
                      enum agx_bo_flags flags, const char *label)
 {
-   (void)alignment;
    (void)label;
+   if (fail_bo_create) {
+      fail_bo_create_hits++;
+      return NULL;
+   }
    CHECK(num_fake_bos < ARRAY_SIZE(fake_bos));
    unsigned i = num_fake_bos++;
    size = ALIGN_POT(MAX2(size, 4096), 4096);
+   const uint64_t align = MAX2((uint64_t)alignment, UINT64_C(0x100000));
+   if (!fake_next_va)
+      fake_next_va = dev->shader_base + UINT64_C(0x100000);
+   uint64_t addr = ALIGN_POT(fake_next_va, align);
+   fake_next_va = addr + ALIGN_POT(size, UINT64_C(0x100000));
    void *map = NULL;
    CHECK(posix_memalign(&map, 4096, size) == 0);
    memset(map, 0, size);
    fake_bos[i].va = (struct agx_va){
-      .addr = dev->shader_base + (uint64_t)(i + 1) * UINT64_C(0x100000),
+      .addr = addr,
       .size_B = size,
    };
    fake_bos[i].bo = (struct agx_bo){
@@ -172,6 +187,8 @@ __wrap_drmSyncobjTimelineSignal(int fd, const uint32_t *handles,
 }
 
 static int mock_timeline_wait_ret;
+static unsigned timeline_wait_calls;
+static uint64_t last_timeline_wait_point;
 
 int
 __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
@@ -180,11 +197,12 @@ __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
 {
    (void)fd;
    (void)handles;
-   (void)points;
-   (void)num_handles;
    (void)timeout_nsec;
    (void)flags;
    (void)first_signaled;
+   timeline_wait_calls++;
+   if (num_handles > 0 && points)
+      last_timeline_wait_point = points[0];
    return mock_timeline_wait_ret;
 }
 
@@ -277,6 +295,7 @@ struct recorded_submit {
    uint32_t in_sync_count;
    uint32_t out_sync_count;
    uint32_t cmdbuf_size;
+   uint8_t cmdbuf[1024];
    struct drm_asahi_sync syncs[64];
 };
 
@@ -322,6 +341,10 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    r->in_sync_count = submit->in_sync_count;
    r->out_sync_count = submit->out_sync_count;
    r->cmdbuf_size = submit->cmdbuf_size;
+   if (submit->cmdbuf_size <= sizeof(r->cmdbuf)) {
+      memcpy(r->cmdbuf, (const void *)(uintptr_t)submit->cmdbuf,
+             submit->cmdbuf_size);
+   }
    const unsigned total = submit->in_sync_count + submit->out_sync_count;
    CHECK(total <= ARRAY_SIZE(r->syncs));
    if (total) {
@@ -354,6 +377,11 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint64_t features)
 {
    memset(f, 0, sizeof(*f));
    num_fake_bos = 0;
+   fake_next_va = 0;
+   fail_bo_create = false;
+   fail_bo_create_hits = 0;
+   timeline_wait_calls = 0;
+   last_timeline_wait_point = 0;
    recorded_count = 0;
    queue_create_calls = 0;
    queue_destroy_calls = 0;
@@ -514,7 +542,7 @@ test_preflight_sync_oom_preserves_retryable_state(void)
    /* Enable render ray-query queue replacement so we prove the sync-array
     * allocation happens BEFORE hk_queue_ensure_drm_for_submit() can replace
     * the kernel queue or reset queue->sync ordering state. */
-   f.dev.gen1_native_fragment_rq = true;
+   f.dev.gen1_native_rq = true;
 
    struct vk_command_pool pool = {.queue_family_index = 0};
    struct hk_cmd_buffer cmd;
@@ -778,11 +806,231 @@ test_submit_refusal_restores_sync_state(void)
    printf("submit refusal restores sync state: PASS\n");
 }
 
+static VkResult
+fake_check_status(struct vk_device *vk_dev)
+{
+   (void)vk_dev;
+   return VK_SUCCESS;
+}
+
+static void
+test_preflight_scratch_oom_preserves_retryable_state(bool use_summary)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G13G,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+   f.dev.dev.params.num_clusters_total = 1;
+   f.dev.dev.params.num_cores_per_cluster = 1;
+   f.dev.dev.params.core_masks[0] = 1;
+   f.dev.dev.debug = AGX_DBG_SYNC;
+   f.dev.vk.check_status = fake_check_status;
+
+   struct agx_precompiled_shader helper = {.ptr = UINT64_C(0x2000)};
+   f.dev.bg_eot.precomp[LIBAGX_HELPER] = &helper;
+
+   simple_mtx_init(&f.dev.scratch.lock, mtx_plain);
+   agx_scratch_init(&f.dev.dev, &f.dev.scratch.vs);
+   agx_scratch_init(&f.dev.dev, &f.dev.scratch.fs);
+   agx_scratch_init(&f.dev.dev, &f.dev.scratch.cs);
+   f.dev.scratch.vs.defer_free = true;
+   f.dev.scratch.fs.defer_free = true;
+   f.dev.scratch.cs.defer_free = true;
+
+   /* Populate all three AGX2 scratch stages, then idle-trim them away so the
+    * next spilling submission must re-materialize during preflight. */
+   CHECK(hk_device_alloc_scratch(&f.dev, MESA_SHADER_VERTEX, 8));
+   CHECK(hk_device_alloc_scratch(&f.dev, MESA_SHADER_FRAGMENT, 8));
+   CHECK(hk_device_alloc_scratch(&f.dev, MESA_SHADER_COMPUTE, 8));
+   CHECK(hk_device_trim_scratch_idle(&f.dev, 1, 0) > 0);
+   CHECK(!f.dev.scratch.vs.buf && !f.dev.scratch.fs.buf && !f.dev.scratch.cs.buf);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer vdm_cmd, cdm_cmd;
+   struct hk_cs vdm_cs, cdm_cs;
+   uint8_t cdm_buf[8192];
+   init_vdm_cmd(&f.dev, &pool, &vdm_cmd, &vdm_cs, false);
+   init_packable_cdm_cmd(&f.dev, &pool, &cdm_cmd, &cdm_cs, cdm_buf, sizeof(cdm_buf));
+   vdm_cs.cr.zls_width = 64;
+   vdm_cs.cr.zls_height = 64;
+   vdm_cs.scratch.vs.main = true;
+   vdm_cs.scratch.fs.main = true;
+   cdm_cs.scratch.cs.main = true;
+   if (use_summary) {
+      hk_cmd_buffer_finalize_submit_flags(&vdm_cmd);
+      hk_cmd_buffer_finalize_submit_flags(&cdm_cmd);
+      CHECK((vdm_cmd.submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) != 0);
+      CHECK(vdm_cmd.submit_summary.has_vs_scratch);
+      CHECK(vdm_cmd.submit_summary.has_fs_scratch);
+      CHECK((cdm_cmd.submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) != 0);
+      CHECK(cdm_cmd.submit_summary.has_cs_scratch);
+   }
+
+   struct vk_command_buffer *cmds[2] = {&vdm_cmd.vk, &cdm_cmd.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 2,
+      .command_buffers = cmds,
+   };
+
+   /* Inject BO allocation OOM during preflight scratch re-materialization. */
+   fail_bo_create = true;
+   VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+   CHECK(fail_bo_create_hits > 0);
+   CHECK(res == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+
+   /* Queue, timeline, and sync state must remain untouched; under AGX_DBG_SYNC
+    * the wait must target the already-submitted point (10), never 11. */
+   CHECK(recorded_count == 0);
+   CHECK(queue_create_calls == 0);
+   CHECK(queue_destroy_calls == 0);
+   CHECK(f.queue->drm.timeline_value == 10);
+   CHECK(timeline_wait_calls == 1);
+   CHECK(last_timeline_wait_point == 10);
+   CHECK(f.queue->sync.submitted[HK_SYNC_VDM] == 5);
+   CHECK(f.queue->sync.submitted[HK_SYNC_CDM] == 3);
+   CHECK(f.queue->gpu_wait_generation == 4);
+
+   /* Clearing OOM lets the exact same submission retry cleanly. */
+   fail_bo_create = false;
+   res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+   CHECK(res == VK_SUCCESS);
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+   CHECK(f.dev.scratch.vs.buf != NULL);
+   CHECK(f.dev.scratch.fs.buf != NULL);
+   CHECK(f.dev.scratch.cs.buf != NULL);
+   CHECK(recorded_count == 1);
+   CHECK(f.queue->drm.timeline_value == 11);
+   CHECK(last_timeline_wait_point == 11);
+
+   vk_object_base_finish(&cdm_cmd.vk.base);
+   vk_object_base_finish(&vdm_cmd.vk.base);
+   agx_scratch_fini(&f.dev.scratch.vs);
+   agx_scratch_fini(&f.dev.scratch.fs);
+   agx_scratch_fini(&f.dev.scratch.cs);
+   simple_mtx_destroy(&f.dev.scratch.lock);
+   fixture_finish(&f);
+   printf("preflight scratch OOM (%s): PASS\n",
+          use_summary ? "summary" : "stream-walk");
+}
+
+/* The only hardware command of a recorded submission, which must be compute. */
+static const struct drm_asahi_cmd_header *
+only_compute_command(const struct recorded_submit *r)
+{
+   const struct drm_asahi_cmd_header *found = NULL;
+   CHECK(r->cmdbuf_size <= sizeof(r->cmdbuf));
+   for (size_t at = 0; at < r->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(r->cmdbuf + at);
+      CHECK(h->cmd_type != DRM_ASAHI_CMD_RENDER);
+      if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         CHECK(!found);
+         found = h;
+      }
+      at += sizeof(*h) + h->size;
+   }
+   CHECK(found);
+   return found;
+}
+
+enum no_launch_command {
+   /* The flush queue_submit_recordings() appends for a command buffer that
+    * holds only a barrier to host reads. */
+   DEFERRED_HOST_FLUSH,
+   /* A recorded stream that holds only a flush. */
+   RECORDED_FLUSH,
+   /* A recorded stream with a launch whose resources are not known. */
+   UNDESCRIBED_LAUNCH,
+};
+
+/* After a small resource-described dispatch the G18 kernel keeps a pool
+ * smaller than the one it assumes for a compute command without a
+ * description, and refuses such a command with ENOTSUPP. */
+static void
+run_no_launch_case(const char *name, enum no_launch_command which,
+                   uint64_t extra_features, bool described)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G18G,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS | extra_features);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   uint8_t stream[64 + HK_PACK_CDM_TERMINATE_MAX + HK_CS_SPACE_PADDING];
+   init_packable_cdm_cmd(&f.dev, &pool, &cmd, &cs, stream, sizeof(stream));
+   if (which == DEFERRED_HOST_FLUSH) {
+      list_inithead(&cmd.control_streams);
+      cmd.sync.host_flush_kinds = HK_SYNC_COMPUTE;
+      /* The queue's latest compute work, which the flush has to follow. */
+      f.queue->sync.last_absolute[ffs(HK_SYNC_COMPUTE) - 1][HK_SYNC_CDM] =
+         f.queue->sync.submitted[HK_SYNC_CDM];
+   } else if (which == RECORDED_FLUSH) {
+      cs.stats.cmds = cs.stats.calls = 0;
+      cs.stats.flushes = 1;
+      cs.pack_dispatches = 0;
+      cs.pack_threads = cs.pack_static_work = 0;
+   }
+
+   struct vk_command_buffer *cmds[1] = {&cmd.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cmds,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 1);
+
+   const struct drm_asahi_cmd_header *h = only_compute_command(&recorded[0]);
+   const struct drm_asahi_cmd_compute_with_prior *base = (const void *)(h + 1);
+   CHECK(!!(base->legacy.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) ==
+         described);
+   CHECK(base->legacy.cdm_ctrl_stream_end > base->legacy.cdm_ctrl_stream_base);
+   if (which == DEFERRED_HOST_FLUSH) {
+      /* It still waits for the three compute commands before it. */
+      CHECK(base->legacy.cdm_ctrl_stream_base ==
+            f.queue->host_flush_bo->va->addr);
+      CHECK(base->prior_cdm == 3 && base->prior_vdm == 0);
+   }
+   if (described) {
+      const struct drm_asahi_cmd_compute_g18 *g18 = (const void *)(h + 1);
+      const struct drm_asahi_g18_compute_resources least = {
+         .version = 2,
+         .flags = 1,
+         .registers_16 = 1,
+         .local_size = {1, 1, 1},
+      };
+      CHECK(h->size == sizeof(*g18));
+      CHECK(!memcmp(&g18->resources, &least, sizeof(least)));
+   } else {
+      CHECK(h->size == sizeof(*base));
+   }
+
+   vk_object_base_finish(&cmd.vk.base);
+   fixture_finish(&f);
+   printf("no-launch command (%s): PASS\n", name);
+}
+
+static void
+test_no_launch_commands_describe_g18_resources(void)
+{
+   const uint64_t res = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   run_no_launch_case("host flush, no feature", DEFERRED_HOST_FLUSH, 0, false);
+   run_no_launch_case("host flush", DEFERRED_HOST_FLUSH, res, true);
+   run_no_launch_case("recorded flush, no feature", RECORDED_FLUSH, 0, false);
+   run_no_launch_case("recorded flush", RECORDED_FLUSH, res, true);
+   /* A launch must not claim the demand of a command without one. */
+   run_no_launch_case("undescribed launch", UNDESCRIBED_LAUNCH, res, false);
+}
+
 int
 main(void)
 {
    test_preflight_sync_oom_preserves_retryable_state();
+   test_preflight_scratch_oom_preserves_retryable_state(false);
+   test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
+   test_no_launch_commands_describe_g18_resources();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
     *    chunk 1 (neither in nor out -> pending only),

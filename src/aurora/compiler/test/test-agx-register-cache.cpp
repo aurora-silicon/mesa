@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 #include "util/lut.h"
+#include "util/u_dynarray.h"
+#include "agx3_pack.h"
 #include "agx_test.h"
 
 /* Register cache hints (agx_opt_register_cache). On AGX3 a last-use hint
@@ -321,7 +323,8 @@ TEST(DivergentLastUse, FollowsTheInstructionSet)
 
    for (const auto &c : cases) {
       Shader s(c.encoding);
-      s.key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
       agx_builder *b = s.b;
       agx_block *entry = agx_start_block(b->shader);
       agx_block *then_ = agx_test_block(b->shader);
@@ -490,28 +493,56 @@ TEST(RegisterCache, Agx3bRemovesRedundantPhysicalCopiesAllStages)
    EXPECT_EQ(pmoves, 2u);
 }
 
-TEST(RegisterCache, Agx3cComputeKeepsRedundantPhysicalCopies)
+TEST(RegisterCache, G18gRemovesRedundantPhysicalCopiesAllStages)
 {
-   Shader s(AGX_ISA_ENCODING_AGX3C);
-   agx_builder *b = s.b;
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   agx_block *entry = agx_start_block(b->shader);
-   b->cursor = agx_after_block(entry);
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+         SCOPED_TRACE(stage);
+         Shader s(AGX_ISA_ENCODING_AGX3C);
+         agx_device_key_set_target(&s.key.dev, chip);
+         agx_builder *b = s.b;
+         b->shader->stage = stage;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
 
-   agx_mov_imm_to(b, reg(0), 7);
-   agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
-   agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_unit_test(b, reg(4));
+         agx_mov_imm_to(b, reg(0), 7);
+         agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+         agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
+         agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+         agx_unit_test(b, reg(4));
 
-   agx_opt_register_cache(b->shader);
+         agx_opt_register_cache(b->shader);
 
-   unsigned movs = 0;
-   agx_foreach_instr_in_block(entry, I) {
-      if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
-         movs++;
+         unsigned movs = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+               movs++;
+         }
+         const bool expected_removed =
+            chip == AGX_CHIP_G18G || stage == MESA_SHADER_FRAGMENT;
+         EXPECT_EQ(movs, expected_removed ? 1u : 2u);
+      }
+
+      /* Preambles remain skipped on AGX3C (M5 and G18G). */
+      Shader preamble(AGX_ISA_ENCODING_AGX3C);
+      agx_device_key_set_target(&preamble.key.dev, chip);
+      preamble.b->shader->is_preamble = true;
+      agx_block *pb = agx_start_block(preamble.b->shader);
+      preamble.b->cursor = agx_after_block(pb);
+      agx_mov_imm_to(preamble.b, reg(0), 9);
+      agx_bitop_to(preamble.b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(preamble.b, reg(8), reg(4), reg(0), 0);
+      agx_bitop_to(preamble.b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+      agx_unit_test(preamble.b, reg(4));
+      agx_opt_register_cache(preamble.b->shader);
+      unsigned pmoves = 0;
+      agx_foreach_instr_in_block(pb, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            pmoves++;
+      }
+      EXPECT_EQ(pmoves, 2u);
    }
-   EXPECT_EQ(movs, 2u);
 }
 
 TEST(RegisterCache, Agx3bCubeSampleInvalidatesPhysicalCopyCache)
@@ -582,4 +613,940 @@ TEST(RegisterCache, Agx3bBoundsCacheWindowInLongBlock)
 
    EXPECT_FALSE(cold_def->dest[0].cache);
    EXPECT_TRUE(hot_def->dest[0].cache);
+}
+
+TEST(RegisterCache, Agx2RemovesRedundantPhysicalCopiesAllStages)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      mesa_shader_stage stage;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_VERTEX},
+   };
+
+   for (const auto &c : cases) {
+      Shader s(c.enc);
+      agx_builder *b = s.b;
+      b->shader->stage = c.stage;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Back-to-back identical MOV_IMM and BITOP(UTIL_LUT2(a)) copies should
+       * each collapse to a single instruction without extending live ranges. */
+      agx_mov_imm_to(b, reg(0), 0x4242);
+      agx_bitop_to(b, reg(6), reg(4), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(8), reg(0), reg(6), 0);
+      agx_mov_imm_to(b, reg(0), 0x4242);
+      agx_bitop_to(b, reg(6), reg(4), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), reg(0), 0);
+      agx_iadd_to(b, reg(12), reg(10), reg(6), 0);
+      agx_unit_test(b, reg(12));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned mov_imms = 0, movs = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x4242)
+            mov_imms++;
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            movs++;
+      }
+      EXPECT_EQ(mov_imms, 1u);
+      EXPECT_EQ(movs, 1u);
+   }
+}
+
+TEST(RegisterCache, Agx2CachesLoopCompareCounterAcrossBackEdge)
+{
+   Shader s(AGX_ISA_ENCODING_AGX2);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *pre = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(pre, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit);
+
+   b->cursor = agx_after_block(pre);
+   agx_mov_imm_to(b, reg(0), 0);
+   agx_mov_imm_to(b, reg(2), 16);
+
+   b->cursor = agx_after_block(hdr);
+   agx_iadd_to(b, reg(0), reg(0), agx_immediate(1), 0);
+   agx_instr *cmp =
+      agx_while_icmp(b, reg(0), reg(2), 1, AGX_ICOND_ULT, false, exit);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, reg(0));
+   agx_stop(b);
+
+   agx_opt_register_cache(b->shader);
+
+   EXPECT_TRUE(cmp->src[0].cache);
+   EXPECT_FALSE(cmp->src[0].discard);
+}
+
+TEST(RegisterCache, StaticTpsSpillFillForwardingAndRedundantElimination)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      mesa_shader_stage stage;
+      bool pack_agx3;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE, true},
+      {AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX, true},
+      {AGX_ISA_ENCODING_AGX3C, MESA_SHADER_FRAGMENT, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.enc);
+      SCOPED_TRACE(c.stage);
+      Shader s(c.enc);
+      agx_builder *b = s.b;
+      b->shader->stage = c.stage;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* 32-bit spill store, redundant duplicate store, redundant self-load,
+       * and fill into another live register (forwarded to BITOP copy). */
+      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_instr *first_use = agx_iadd_to(b, reg(6), reg(4), reg(2), 0);
+      agx_stack_load_to(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(10), reg(8), reg(6), 0);
+
+      /* Live-in TPS slot: first load stays, self-load & re-spill are removed,
+       * and load to a second register forwards to a physical register copy. */
+      agx_stack_load_to(b, reg(12), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(12), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(14), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(12), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(16), reg(14), reg(10), 0);
+
+      /* 16-bit half spill/fill forwarding. */
+      const agx_index h20 = agx_register(20, AGX_SIZE_16);
+      const agx_index h21 = agx_register(21, AGX_SIZE_16);
+      agx_stack_store(b, h20, agx_immediate(80), AGX_FORMAT_I16, 1);
+      agx_stack_load_to(b, h21, agx_immediate(80), AGX_FORMAT_I16, 1);
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned stores = 0, loads = 0, reg_copies = 0;
+      agx_instr *copy_from_r4 = NULL;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE)
+            stores++;
+         else if (I->op == AGX_OPCODE_STACK_LOAD)
+            loads++;
+         else if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a) &&
+                  I->src[0].type == AGX_INDEX_REGISTER) {
+            reg_copies++;
+            if (I->dest[0].value == 8 && I->src[0].value == 4)
+               copy_from_r4 = I;
+         }
+      }
+
+      /* Expect 2 stores (32-bit @32, 16-bit @80), 1 live-in load (@64), and
+       * 3 forwarded physical copies (r8<-r4, r14<-r12, h21<-h20). */
+      EXPECT_EQ(stores, 2u);
+      EXPECT_EQ(loads, 1u);
+      EXPECT_EQ(reg_copies, 3u);
+      ASSERT_NE(copy_from_r4, nullptr);
+      /* Register-cache liveness recomputation must keep r4 live until the
+       * forwarded copy, then discard it there. */
+      EXPECT_FALSE(first_use->src[0].discard);
+      EXPECT_TRUE(copy_from_r4->src[0].discard);
+
+      if (c.pack_agx3) {
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << "AGX3 pack failed: " << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 0u);
+         util_dynarray_fini(&bin);
+      }
+   }
+}
+
+TEST(RegisterCache, StaticTpsForwardsImmediatesAndUniformsAcrossClobbersAndTexture)
+{
+   Shader s(AGX_ISA_ENCODING_AGX3B);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = false;
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   /* Store immediate, uniform, and dynamic register values to TPS. */
+   agx_mov_imm_to(b, reg(4), 0x3f800000);
+   agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+   agx_bitop_to(b, reg(6), agx_uniform(10, AGX_SIZE_32), agx_zero(),
+                UTIL_LUT2(a));
+   agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+
+   agx_iadd_to(b, reg(12), reg(0), reg(2), 0);
+   agx_stack_store(b, reg(12), agx_immediate(48), AGX_FORMAT_I32, 1);
+
+   /* Clobber r4 and r6, then issue a cube texture sample (which resets GPR
+    * value tracking because packing can clobber undeclared GPRs, while TPS
+    * contents remain intact). */
+   agx_iadd_to(b, reg(4), reg(0), reg(0), 0);
+   agx_iadd_to(b, reg(6), reg(2), reg(2), 0);
+   agx_texture_sample_to(b, agx_register(20, AGX_SIZE_16),
+                         agx_register(24, AGX_SIZE_32), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_immediate(0),
+                         agx_null(), AGX_DIM_CUBE, AGX_LOD_MODE_AUTO_LOD, 0xf,
+                         false, false, false, AGX_GATHER_NONE, false);
+
+   /* Reloads of immediate and uniform slots forward even across clobbers and
+    * texture samples; reload of the dynamic slot must stay a STACK_LOAD. */
+   agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(10), agx_immediate(40), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(14), agx_immediate(48), AGX_FORMAT_I32, 1);
+   agx_iadd_to(b, reg(16), reg(8), reg(10), 0);
+   agx_iadd_to(b, reg(18), reg(16), reg(14), 0);
+   agx_stop(b);
+
+   agx_opt_register_cache(b->shader);
+
+   unsigned loads = 0;
+   bool saw_imm_forward = false;
+   bool saw_uni_forward = false;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_STACK_LOAD) {
+         loads++;
+         EXPECT_EQ(I->dest[0].value, 14u);
+      } else if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 8 &&
+                 I->imm == 0x3f800000) {
+         saw_imm_forward = true;
+      } else if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a) &&
+                 I->dest[0].value == 10 &&
+                 I->src[0].type == AGX_INDEX_UNIFORM && I->src[0].value == 10) {
+         saw_uni_forward = true;
+      }
+   }
+
+   EXPECT_EQ(loads, 1u);
+   EXPECT_TRUE(saw_imm_forward);
+   EXPECT_TRUE(saw_uni_forward);
+
+   /* Verify forwarded MOV_IMM and uniform copies pack cleanly on AGX3B. */
+   {
+      Shader p(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *pb = p.b;
+      pb->shader->stage = MESA_SHADER_COMPUTE;
+      pb->shader->any_cf = false;
+      agx_block *blk = agx_start_block(pb->shader);
+      pb->cursor = agx_after_block(blk);
+
+      agx_mov_imm_to(pb, reg(4), 0x3f800000);
+      agx_stack_store(pb, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_bitop_to(pb, reg(6), agx_uniform(10, AGX_SIZE_32), agx_zero(),
+                   UTIL_LUT2(a));
+      agx_stack_store(pb, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_iadd_to(pb, reg(4), reg(0), reg(2), 0);
+      agx_iadd_to(pb, reg(6), reg(0), reg(2), 0);
+      agx_stack_load_to(pb, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(pb, reg(10), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_iadd_to(pb, reg(12), reg(8), reg(10), 0);
+      agx_stop(pb);
+
+      agx_opt_register_cache(pb->shader);
+
+      unsigned rem_loads = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            rem_loads++;
+      }
+      EXPECT_EQ(rem_loads, 0u);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(pb->shader, &bin))
+         << "AGX3B pack failed after imm/uni TPS forward: "
+         << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
+{
+   /* 1. Partial 16-bit overwrite of upper half invalidates 32-bit forwarding. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, agx_register(6, AGX_SIZE_16), agx_immediate(34),
+                      AGX_FORMAT_I16, 1);
+      agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_unit_test(b, reg(8));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned loads = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            loads++;
+      }
+      EXPECT_EQ(loads, 1u);
+   }
+
+   /* 2. Dynamic STACK_STORE and STACK_ADJUST invalidate TPS tracking. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_mov_imm_to(b, reg(4), 0x1234);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(6), reg(2), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+      agx_mov_imm_to(b, reg(8), 0x5678);
+      agx_stack_store(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_stack_adjust(b, 16);
+      agx_stack_load_to(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_unit_test(b, reg(4));
+      agx_unit_test(b, reg(8));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned loads = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            loads++;
+      }
+      EXPECT_EQ(loads, 2u);
+   }
+
+   /* 3. DEVICE_LOAD preserves unrelated GPRs & TPS, invalidates its own dest. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_iadd_to(b, reg(6), reg(0), reg(4), 0);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_device_load_to(b, reg(6), agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, false);
+      /* r4 survived DEVICE_LOAD -> forwards to copy; r6 was overwritten -> stays load. */
+      agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(10), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_unit_test(b, reg(8));
+      agx_unit_test(b, reg(10));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned loads = 0;
+      bool forwarded_r4 = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+            EXPECT_EQ(I->dest[0].value, 10u);
+         } else if (I->op == AGX_OPCODE_BITOP &&
+                    I->truth_table == UTIL_LUT2(a) &&
+                    I->dest[0].value == 8 && I->src[0].value == 4) {
+            forwarded_r4 = true;
+         }
+      }
+      EXPECT_EQ(loads, 1u);
+      EXPECT_TRUE(forwarded_r4);
+   }
+
+   /* 4. Preambles and non-G18G AGX3C compute keep static TPS ops untouched;
+    *    non-preamble G18G compute eliminates redundant self-loads. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool is_preamble = (mode == 0);
+      const bool is_g18g = (mode == 2);
+      Shader s(is_preamble ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C);
+      if (is_g18g)
+         agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = is_preamble;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_mov_imm_to(b, reg(4), 0x4242);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_unit_test(b, reg(4));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned loads = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            loads++;
+      }
+      EXPECT_EQ(loads, is_g18g ? 0u : 1u);
+   }
+
+   /* 5. AGX2 inserts scoreboard waits before agx_opt_register_cache(). Back-to-
+    *    back live-in loads of the same TPS offset into disjoint registers must
+    *    stay separate STACK_LOADs so no synchronous copy reads before WAIT. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX2);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_stack_load_to(b, reg(12), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(14), agx_immediate(64), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(16), reg(14), reg(10), 0);
+      agx_iadd_to(b, reg(18), reg(12), reg(16), 0);
+      agx_stop(b);
+
+      agx_insert_waits(b->shader);
+      agx_opt_register_cache(b->shader);
+
+      unsigned loads = 0, copies = 0, waits = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            loads++;
+         else if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            copies++;
+         else if (I->op == AGX_OPCODE_WAIT)
+            waits++;
+      }
+      EXPECT_EQ(loads, 2u);
+      EXPECT_EQ(copies, 0u);
+      EXPECT_GE(waits, 1u);
+   }
+}
+
+TEST(RegisterCache, BitopAndIaddPhysicalCopyAndImmediateTracking)
+{
+   /* 1. BITOP identities, immediate/const LUT2, UTIL_LUT2(b), live-in self-copy,
+    *    IADD-by-zero/imm folding, and TPS immediate forwarding from BITOP. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Live-in self-copies removed. */
+      agx_bitop_to(b, reg(0), reg(0), agx_immediate(0), UTIL_LUT2(a | b));
+      agx_iadd_to(b, reg(0), reg(0), agx_immediate(0), 0);
+
+      /* UTIL_LUT2(b) copy + duplicate removed. */
+      agx_bitop_to(b, reg(2), agx_immediate(0), reg(0), UTIL_LUT2(b));
+      agx_bitop_to(b, reg(2), reg(0), agx_immediate(0), UTIL_LUT2(a));
+
+      /* Constant zero via a ^ a -> redundant mov_imm 0 removed + TPS forwards to MOV_IMM. */
+      agx_bitop_to(b, reg(4), reg(0), reg(0), UTIL_LUT2(a ^ b));
+      agx_mov_imm_to(b, reg(4), 0);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_mov_imm_to(b, reg(4), 99);
+      agx_stack_load_to(b, reg(6), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+      /* Known-immediate IADD + BITOP folding -> redundant mov_imm removed. */
+      agx_bitop_to(b, reg(8), agx_immediate(0x10), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), agx_immediate(5), 0);
+      agx_mov_imm_to(b, reg(10), 0x15);
+
+      /* Partial-half zero tracking: bitop.32 r12, r0, #0xff, a & b clears high half r13h. */
+      agx_bitop_to(b, reg(12), reg(0), agx_immediate(0xff), UTIL_LUT2(a & b));
+      agx_mov_imm_to(b, agx_register(13, AGX_SIZE_16), 0);
+
+      agx_unit_test(b, reg(2));
+      agx_unit_test(b, reg(6));
+      agx_unit_test(b, reg(10));
+      agx_unit_test(b, reg(12));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned live_in_self_ops = 0;
+      unsigned r2_copies = 0;
+      unsigned r4_mov0 = 0;
+      unsigned stack_loads = 0;
+      bool r6_forwarded_imm0 = false;
+      unsigned r10_mov15 = 0;
+      unsigned r13h_mov0 = 0;
+
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->nr_dests == 1 && I->dest[0].value == 0)
+            live_in_self_ops++;
+         if (I->op == AGX_OPCODE_BITOP && I->dest[0].value == 2)
+            r2_copies++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 4 && I->imm == 0)
+            r4_mov0++;
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            stack_loads++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 6 && I->imm == 0)
+            r6_forwarded_imm0 = true;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 10 && I->imm == 0x15)
+            r10_mov15++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 13 &&
+             I->dest[0].size == AGX_SIZE_16 && I->imm == 0)
+            r13h_mov0++;
+      }
+
+      EXPECT_EQ(live_in_self_ops, 0u);
+      EXPECT_EQ(r2_copies, 1u);
+      EXPECT_EQ(r4_mov0, 0u);
+      EXPECT_EQ(stack_loads, 0u);
+      EXPECT_TRUE(r6_forwarded_imm0);
+      EXPECT_EQ(r10_mov15, 0u);
+      EXPECT_EQ(r13h_mov0, 0u);
+   }
+
+   /* 2. Negative controls: tex_staged copies and shifted/negated/widening IADDs
+    *    must never be eliminated. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_mov_imm_to(b, reg(4), 0x77);
+      agx_instr *staged = agx_mov_imm_to(b, reg(4), 0x77);
+      staged->agx3_tex_coord_stage = true;
+      staged->agx3_tex_coord_start = true;
+
+      /* Shifted IADD by 0 is (r0 << 1), NOT a no-op. */
+      agx_iadd_to(b, reg(0), reg(0), agx_immediate(0), 1);
+      /* Widening 16->32 IADD by 0 is NOT a 32-bit self-copy. */
+      agx_iadd_to(b, reg(2), agx_register(2, AGX_SIZE_16), agx_immediate(0), 0);
+      /* Negated src0 (-r6 + 0) is NOT a no-op. */
+      agx_iadd_to(b, reg(6), agx_neg(reg(6)), agx_immediate(0), 0);
+
+      agx_unit_test(b, reg(0));
+      agx_unit_test(b, reg(2));
+      agx_unit_test(b, reg(4));
+      agx_unit_test(b, reg(6));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned mov77 = 0, iadds = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 4 && I->imm == 0x77)
+            mov77++;
+         if (I->op == AGX_OPCODE_IADD)
+            iadds++;
+      }
+      EXPECT_EQ(mov77, 2u);
+      EXPECT_EQ(iadds, 3u);
+   }
+}
+
+/* Single-block divergent loop (h == l) with a self-edge and a direct exit
+ * edge h -> h + 1: threads that exit on an earlier iteration wait at exit
+ * with r0 live while remaining threads keep iterating and overwrite r0. */
+TEST(DivergentLastUse, SingleBlockLoopKeepsExitRegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+      loop->loop_header = true;
+      loop->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1);
+      agx_mov_imm_to(b, reg(2), 7);
+
+      b->cursor = agx_after_block(loop);
+      agx_instr *acc = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+      agx_mov_imm_to(b, reg(6), 3);
+      agx_instr *tmp = agx_iadd_to(b, reg(8), reg(6), reg(2), 0);
+      agx_unit_test(b, reg(8));
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      /* Exited threads wait at exit with r0 live: do not release r0. */
+      EXPECT_FALSE(acc->src[0].discard);
+      /* r6 is purely local to the loop and dead at exit: still released. */
+      EXPECT_TRUE(tmp->src[0].discard);
+   }
+}
+
+/* Multi-block bottom-tested divergent loop whose latch block exits directly
+ * to the immediately following exit block (l -> l + 1): every block in the
+ * loop must keep exit-live registers in its inactive set. */
+TEST(DivergentLastUse, BottomTestedMultiBlockLoopKeepsExitRegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, latch);
+      agx_block_add_successor(latch, header);
+      agx_block_add_successor(latch, exit);
+      header->loop_header = true;
+      header->cf_divergent = latch->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1);
+      agx_mov_imm_to(b, reg(2), 7);
+
+      b->cursor = agx_after_block(header);
+      agx_instr *hdr_read = agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_iadd_to(b, reg(0), reg(4), reg(2), 0);
+
+      b->cursor = agx_after_block(latch);
+      agx_instr *latch_acc = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      EXPECT_FALSE(hdr_read->src[0].discard);
+      EXPECT_FALSE(latch_acc->src[0].discard);
+   }
+}
+
+/* Nested divergent loops with distinct inner and outer exits plus dead
+ * temporaries and a post-inner-loop use before the outer backedge:
+ * - r0 (live at outer exit) must stay protected across both loops.
+ * - r2 (live at inner exit / outer_latch, overwritten in outer_hdr, dead at
+ *   outer exit) must stay protected inside the inner loop, yet still release
+ *   its last-use hint in outer_latch after inner-loop reconvergence.
+ * - r6 (dead temporary in inner loop) and r10 (dead temporary in outer_latch)
+ *   must both retain last-use discard hints on AGX3B and AGX3C. */
+TEST(DivergentLastUse, NestedLoopsDistinctExitsPreserveDeadTempHints)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer_hdr = agx_test_block(b->shader);
+      agx_block *inner = agx_test_block(b->shader);
+      agx_block *outer_latch = agx_test_block(b->shader);
+      agx_block *outer_exit = agx_test_block(b->shader);
+
+      agx_block_add_successor(entry, outer_hdr);
+      agx_block_add_successor(outer_hdr, inner);
+      agx_block_add_successor(inner, inner);
+      agx_block_add_successor(inner, outer_latch);
+      agx_block_add_successor(outer_latch, outer_hdr);
+      agx_block_add_successor(outer_latch, outer_exit);
+      outer_hdr->loop_header = true;
+      inner->loop_header = true;
+      outer_hdr->cf_divergent = inner->cf_divergent =
+         outer_latch->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1); /* outer exit value */
+      agx_mov_imm_to(b, reg(4), 7); /* loop-invariant stride */
+
+      b->cursor = agx_after_block(outer_hdr);
+      agx_mov_imm_to(b, reg(2), 2); /* inner exit value, redefined each outer iter */
+
+      b->cursor = agx_after_block(inner);
+      agx_instr *inner_r2 = agx_iadd_to(b, reg(2), reg(2), reg(4), 0);
+      agx_mov_imm_to(b, reg(6), 3); /* dead temporary in inner loop */
+      agx_instr *inner_tmp = agx_iadd_to(b, reg(8), reg(6), reg(4), 0);
+      agx_unit_test(b, reg(8));
+
+      b->cursor = agx_after_block(outer_latch);
+      /* Last use of r2 after inner loop reconverges, before outer backedge. */
+      agx_instr *latch_combine = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+      agx_mov_imm_to(b, reg(10), 5); /* dead temporary in outer latch */
+      agx_instr *latch_tmp = agx_iadd_to(b, reg(12), reg(10), reg(4), 0);
+      agx_unit_test(b, reg(12));
+
+      b->cursor = agx_after_block(outer_exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      /* Inner-exit value r2 is live for exited inner-loop lanes: protected. */
+      EXPECT_FALSE(inner_r2->src[0].discard);
+      /* Outer-exit value r0 is live for exited outer-loop lanes: protected. */
+      EXPECT_FALSE(latch_combine->src[0].discard);
+      /* After inner-loop reconvergence, r2 is dead at outer_exit and redefined
+       * at outer_hdr: its last-use hint in outer_latch is preserved. */
+      EXPECT_TRUE(latch_combine->src[1].discard);
+      /* Temporaries dead at both exits keep their last-use discard hints. */
+      EXPECT_TRUE(inner_tmp->src[0].discard);
+      EXPECT_TRUE(latch_tmp->src[0].discard);
+   }
+}
+
+/* On AGX2, agx_lower_pseudo() runs before agx_opt_register_cache() and turns
+ * nest==1 BREAK_IF_{I,F}CMP into WHILE_{I,F}CMP. Preserving target lets
+ * post-RA liveness see exit-live registers at the lowered compare. */
+TEST(RegisterCache, LoweredAgx2WhileKeepsFusedBreakExitValue)
+{
+   Shader s(AGX_ISA_ENCODING_AGX2);
+   agx_builder *b = s.b;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *then_ = agx_test_block(b->shader);
+   agx_block *else_ = agx_test_block(b->shader);
+   agx_block *after = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, then_);
+   agx_block_add_successor(header, else_);
+   agx_block_add_successor(then_, exit);
+   agx_block_add_successor(else_, after);
+   agx_block_add_successor(after, header);
+   header->loop_header = true;
+
+   b->cursor = agx_after_block(entry);
+   agx_mov_imm_to(b, reg(2), 0);
+   b->cursor = agx_after_block(header);
+   agx_iadd_to(b, reg(0), reg(2), reg(2), 0);
+   b->cursor = agx_after_block(after);
+   agx_break_if_icmp(b, reg(0), agx_immediate(9), 1, false, AGX_ICOND_UEQ,
+                     exit);
+   agx_iadd_to(b, reg(2), reg(2), agx_immediate(1), 0);
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, reg(0));
+
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+
+   agx_instr *whl = NULL;
+   agx_foreach_instr_in_block(after, I) {
+      if (I->op == AGX_OPCODE_WHILE_ICMP) {
+         whl = I;
+         break;
+      }
+   }
+   ASSERT_NE(whl, nullptr);
+   EXPECT_EQ(whl->target, exit);
+   EXPECT_FALSE(whl->src[0].discard);
+}
+
+TEST(RegisterCache, StaticTpsEliminatesOverwrittenDeadStores)
+{
+   struct Case {
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   };
+   const Case cases[] = {
+      {AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+      {AGX_CHIP_G18G, MESA_SHADER_FRAGMENT},
+      {AGX_CHIP_G18G, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G18G, MESA_SHADER_VERTEX},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+
+      /* 1. Direct 32-bit overwrite, forwarded-load-then-overwrite, split-half
+       *    full overwrite, and wide overwrite of two half stores all delete
+       *    their dead earlier STACK_STORE(s). */
+      {
+         Shader s;
+         agx_device_key_set_target(&s.key.dev, c.chip);
+         agx_builder *b = s.b;
+         b->shader->stage = c.stage;
+         b->shader->any_cf = false;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
+
+         /* Direct 32-bit overwrite @32: first store dies. */
+         agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+         agx_iadd_to(b, reg(6), reg(4), reg(2), 0);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(6), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+         /* Forwarded load does not mark store read -> later overwrite @40 kills
+          * the first store. */
+         agx_stack_store(b, reg(4), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_load_to(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+
+         /* Two 16-bit stores covering both halves of @48 kill earlier 32-bit
+          * store @48. */
+         agx_stack_store(b, reg(4), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, agx_register(10, AGX_SIZE_16), agx_immediate(48),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, agx_register(11, AGX_SIZE_16), agx_immediate(50),
+                         AGX_FORMAT_I16, 1);
+
+         /* One 32-bit store @56 kills both earlier 16-bit stores @56/@58. */
+         agx_stack_store(b, agx_register(12, AGX_SIZE_16), agx_immediate(56),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, agx_register(13, AGX_SIZE_16), agx_immediate(58),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, reg(6), agx_immediate(56), AGX_FORMAT_I32, 1);
+
+         agx_iadd_to(b, reg(14), reg(8), reg(6), 0);
+         agx_stop(b);
+
+         agx_opt_register_cache(b->shader);
+
+         unsigned stores = 0, loads = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_STACK_STORE)
+               stores++;
+            else if (I->op == AGX_OPCODE_STACK_LOAD)
+               loads++;
+         }
+
+         /* Surviving stores: @32 (1), @40 (1), @48+@50 (2), @56 (1) = 5. */
+         EXPECT_EQ(stores, 5u);
+         EXPECT_EQ(loads, 0u);
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << "AGX3 pack failed: " << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 0u);
+         util_dynarray_fini(&bin);
+      }
+
+      /* 2. Negative cases: surviving STACK_LOAD, partial 16-bit overwrite, and
+       *    dynamic STACK_STORE hazard all preserve the earlier store. */
+      {
+         Shader s;
+         agx_device_key_set_target(&s.key.dev, c.chip);
+         agx_builder *b = s.b;
+         b->shader->stage = c.stage;
+         b->shader->any_cf = false;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
+
+         /* Clobber r4 so STACK_LOAD @32 survives and marks first store read. */
+         agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_iadd_to(b, reg(4), reg(2), reg(2), 0);
+         agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+         /* Partial 16-bit overwrite leaves low half live -> both survive. */
+         agx_stack_store(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, agx_register(10, AGX_SIZE_16), agx_immediate(42),
+                         AGX_FORMAT_I16, 1);
+
+         /* Dynamic STACK_STORE resets TPS epoch -> both static stores survive. */
+         agx_stack_store(b, reg(8), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), reg(2), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_unit_test(b, reg(8));
+
+         agx_opt_register_cache(b->shader);
+
+         unsigned static_stores = 0, loads = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_STACK_STORE &&
+                I->src[1].type == AGX_INDEX_IMMEDIATE)
+               static_stores++;
+            else if (I->op == AGX_OPCODE_STACK_LOAD)
+               loads++;
+         }
+         EXPECT_EQ(static_stores, 6u);
+         EXPECT_EQ(loads, 1u);
+      }
+   }
+}
+
+TEST(RegisterCache, StaticTpsPreservedAcrossDfdxAndBarriers)
+{
+   struct Case {
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   };
+   const Case cases[] = {
+      {AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, c.chip);
+      agx_builder *b = s.b;
+      b->shader->stage = c.stage;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Store immediate @32, overwritten dynamic value @40, and dynamic value
+       * @48 whose GPR r16 will lose tracking across dfdx/barriers. */
+      agx_mov_imm_to(b, reg(4), 0x3f800000u);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(6), reg(0), reg(2), 0);
+      agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(16), reg(0), reg(6), 0);
+      agx_stack_store(b, reg(16), agx_immediate(48), AGX_FORMAT_I32, 1);
+
+      /* Provably TPS-disjoint coverage/derivative/barrier ops preserve TPS
+       * contents while conservatively resetting GPR tracking. */
+      agx_dfdx_to(b, reg(12), reg(0));
+      agx_dfdy_to(b, reg(14), reg(2));
+      agx_threadgroup_barrier(b);
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_THREADGROUP);
+
+      /* @32 forwards to MOV_IMM, @40 overwrite deletes dead earlier store,
+       * and @48 stays a STACK_LOAD because GPR epoch was reset. */
+      agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(12), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(18), agx_immediate(48), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(20), reg(8), reg(18), 0);
+      agx_unit_test(b, reg(20));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned stores = 0, loads = 0;
+      bool saw_imm_forward = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            stores++;
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+            EXPECT_EQ(I->dest[0].value, 18u);
+         } else if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 8 &&
+                    I->imm == 0x3f800000u) {
+            saw_imm_forward = true;
+         }
+      }
+
+      /* @32 (1), surviving overwrite @40 (1), @48 (1) = 3 stores; @48 = 1 load. */
+      EXPECT_EQ(stores, 3u);
+      EXPECT_EQ(loads, 1u);
+      EXPECT_TRUE(saw_imm_forward);
+   }
 }

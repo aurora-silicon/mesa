@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "agx_abi.h"
@@ -51,11 +52,16 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
     * Preserve the previous tile value while executing the other side effects.
     */
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
-   key->sample_loop_mrt = agx_chip_is_agx3d(chip) && key->nr_samples > 1;
+   /* A tile load returns one value however many samples its mask names, so a
+    * preserving load/store pair for the whole pixel gives every covered sample
+    * the colour of one. Go sample by sample wherever a colour is preserved,
+    * unless one covered sample of one target is enough
+    * (agx_nir_lower_tilebuffer.c). */
+   key->sample_loop_mrt = key->preserve_zero_mask && key->nr_samples > 1;
    /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
     * function belongs around blending; alpha remains linear. R11G11B10 is
-    * explicitly packed into one raw tile word, with a matching R32_UINT store
-    * PBE. */
+    * explicitly packed into one raw tile word, and the end-of-tile PBE stores
+    * that word in the format's own class (agx_rt0_pbe_format()). */
    key->lower_srgb = agx_chip_is_agx3d(chip);
    key->lower_r11g11b10 = agx_chip_is_agx3d(chip);
    key->ms_whole_sample = agx_chip_is_agx3d(chip);
@@ -241,6 +247,13 @@ agx3_container_size(const struct agx_device *dev, size_t code_size)
           AGX3_CONTAINER_CONST_PROG + ALIGN_POT(code_size, 64);
 }
 
+static const uint8_t agx3_nop_06_64[64] = {
+   0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+};
+
 /* The container's leading block: dword 0x340, 0x0006 filler, two helper
  * tables. Identical in both captured Apple code images, so it is a fixed
  * prologue rather than anything workload-specific. */
@@ -250,14 +263,13 @@ agx3_build_container_lead(uint8_t *image, enum agx_chip chip,
 {
    const unsigned slots = agx_chip_usc_helper_table_slots(chip, cores_per_cluster);
 
-   memset(image, 0, AGX3_CONTAINER_LEAD);
    agx_store_le32(image, AGX3_CONTAINER_LEAD);
-   for (size_t offset = 0x40; offset < AGX3_CONTAINER_LEAD; offset += 2) {
-      image[offset] = 0x06;
-      image[offset + 1] = 0x00;
-   }
-   agx3_fill_helper_table(image, 0x100, slots);
-   agx3_fill_helper_table(image, 0x200, slots);
+   memset(image + 4, 0, 0x40u - 4u);
+   for (size_t offset = 0x40u; offset < 0x200u; offset += 64u)
+      memcpy(image + offset, agx3_nop_06_64, 64u);
+   agx3_fill_helper_table(image, 0x100u, slots);
+   memcpy(image + 0x200u, image + 0x100u, 0x100u);
+   memcpy(image + 0x300u, agx3_nop_06_64, 0x40u);
 }
 
 /* The USC window's base page: the container lead, then zeroes, so the zero
@@ -291,7 +303,10 @@ agx3_build_container(const struct agx_device *dev, uint8_t *image,
 {
    const bool m5 = agx_chip_g17_m5(dev->chip);
    const size_t lead_size = agx3_container_lead_size(dev);
-   memset(image, 0, agx3_container_size(dev, code_size));
+   const size_t aligned_code = ALIGN_POT(code_size, 64);
+   const size_t entry_rel =
+      lead_size + AGX3_CONTAINER_BLOCK_HDR + AGX3_CONTAINER_CONST_PROG;
+
    if (agx_chip_is_agx3d(dev->chip)) {
       if (!agx3_build_g18g_container_lead(image, lead_size))
          return false;
@@ -303,15 +318,18 @@ agx3_build_container(const struct agx_device *dev, uint8_t *image,
       agx3_build_container_lead(image, dev->chip, dev->params.num_cores_per_cluster);
    }
    agx_store_le32(image + lead_size,
-                 AGX3_CONTAINER_BLOCK_HDR + AGX3_CONTAINER_CONST_PROG +
-                    ALIGN_POT(code_size, 64));
+                  AGX3_CONTAINER_BLOCK_HDR + AGX3_CONTAINER_CONST_PROG +
+                     aligned_code);
+   memset(image + lead_size + 4, 0, AGX3_CONTAINER_BLOCK_HDR - 4);
    uint8_t *constant = image + lead_size + AGX3_CONTAINER_BLOCK_HDR;
    if (agx_chip_is_agx3d(dev->chip)) {
       agx3_build_container_stop_program_agx3d(constant);
-      return true;
+   } else {
+      agx3_build_container_constant_program(constant, fragment || m5,
+                                            sampled_fragment && !m5);
    }
-   agx3_build_container_constant_program(constant, fragment || m5,
-                                         sampled_fragment && !m5);
+   if (aligned_code > code_size)
+      memset(image + entry_rel + code_size, 0, aligned_code - code_size);
    return true;
 }
 
@@ -475,6 +493,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    unsigned nr_gprs = 0, scratch_size = 0, agx3_spectpr_scratch_size = 0;
    unsigned staging_halfs = 0;
    unsigned colour_classes = 0;
+   bool interlock = false;
    bool staging_known = true;
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
@@ -516,7 +535,15 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
           ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
          return false;
       colour_classes |= part->info.agx3_colour_link.colour_classes;
+      interlock |= part->info.agx3_colour_link.interlock;
    }
+
+   /* The state loader releases every class pair the program does not name
+    * before the program starts. An interlock waits for pair 0, which would no
+    * longer hold back later fragments, so name it beside the colour
+    * partitions. Zero (no colour store) already keeps pair 0. */
+   if (interlock && colour_classes)
+      colour_classes |= BITFIELD_BIT(0);
 
    if (colour_fused)
       size = sizeof(fused_colour);
@@ -540,55 +567,50 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       linked->g17p_compiler_d = staging_halfs * 2;
    }
 
+   /* Validate fragment coefficient binding counts before allocating an
+    * executable BO so malformed parts fail closed without touching memory. */
+   if (fragment) {
+      const struct agx_varyings_fs *main_vary = &main->info.varyings.fs;
+      const struct agx_varyings_fs *prolog_vary =
+         prolog ? &prolog->info.varyings.fs : NULL;
+      if (main_vary->nr_bindings > ARRAY_SIZE(linked->cf.bindings) ||
+          (prolog_vary &&
+           prolog_vary->nr_bindings >
+              ARRAY_SIZE(linked->cf.bindings) - main_vary->nr_bindings)) {
+         fprintf(stderr, "agx_fast_link: coefficient bindings overflow the list\n");
+         return false;
+      }
+   }
+
    const bool container = agx3_uses_code_container(dev);
+   const size_t entry_rel =
+      container ? agx3_container_lead_size(dev) + AGX3_CONTAINER_BLOCK_HDR +
+                     AGX3_CONTAINER_CONST_PROG
+                : 0;
    const size_t alloc_size = container ? agx3_container_size(dev, size) : size;
 
-   uint32_t code_offset = 0;
-   linked->bo = dev->code_alloc
-                   ? dev->code_alloc(dev, alloc_size, &code_offset)
-                   : agx_bo_create(
-                        dev, alloc_size, 0,
-                        AGX_BO_EXEC | AGX_BO_LOW_VA |
-                           (dev->primary_write_contract
-                               ? AGX_BO_EXPLICIT_CPU_SYNC
-                               : 0),
-                        "Linked executable");
-   linked->size = size;
-   linked->entry_offset =
-      code_offset + (container ? agx3_container_lead_size(dev) +
-                                  AGX3_CONTAINER_BLOCK_HDR + AGX3_CONTAINER_CONST_PROG : 0);
-   if (!linked->bo) {
+   /* Assemble the container and run all read-modify-write relocations and
+    * marker checks in cacheable CPU memory before allocating the executable BO,
+    * avoiding uncached reads from write-combining GPU memory and leaking no
+    * executable allocation on validation failures. */
+   uint8_t stack_buf[4096];
+   uint8_t *staged =
+      alloc_size <= sizeof(stack_buf) ? stack_buf : malloc(alloc_size);
+   if (!staged) {
       fprintf(stderr,
-              "agx_fast_link: executable low-VA allocation of %zu bytes "
-              "failed (shader base 0x%" PRIx64 ")\n",
-              size, dev->shader_base);
+              "agx_fast_link: host staging allocation of %zu bytes failed\n",
+              alloc_size);
       return false;
    }
+   uint8_t *staged_code = staged + entry_rel;
 
-   uint8_t *container_map = agx_bo_map(linked->bo);
-   if (container_map)
-      container_map += code_offset;
-   uint8_t *linked_map =
-      container_map ? container_map + (linked->entry_offset - code_offset)
-                    : NULL;
-   if (!linked_map) {
-      fprintf(stderr,
-              "agx_fast_link: executable BO mapping failed (size %zu, "
-              "VA 0x%" PRIx64 ", handle %u)\n",
-              size, linked->bo->va ? linked->bo->va->addr : 0,
-              (unsigned)linked->bo->handle);
-      agx_bo_unreference(dev, linked->bo);
-      linked->bo = NULL;
-      return false;
-   }
-
-   if (container && !agx3_build_container(dev, container_map, size, fragment,
+   if (container && !agx3_build_container(dev, staged, size, fragment,
                                           fragment && sampled_fragment))
       goto invalid_start_marker;
 
    size_t offset = 0;
    if (colour_fused) {
-      memcpy(linked_map, fused_colour, sizeof(fused_colour));
+      memcpy(staged_code, fused_colour, sizeof(fused_colour));
       offset = sizeof(fused_colour);
    }
 
@@ -599,16 +621,18 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    if (prolog) {
       part_offset[0] = offset;
       size_t sz = prolog->info.main_size;
-      memcpy(linked_map + offset, prolog->binary, sz);
+      const uint8_t *prolog_code =
+         (const uint8_t *)prolog->binary + prolog->info.main_offset;
+      memcpy(staged_code + offset, prolog_code, sz);
       if (agx_chip_native_agx3(dev->chip) && fragment &&
-          !agx3_fltnorm_relocate_start(linked_map + offset, sz,
+          !agx3_fltnorm_relocate_start(staged_code + offset, sz,
                                        prolog->info.agx3_fltnorm_start, offset))
          goto invalid_start_marker;
       offset += sz;
    }
 
    if (nr_samples_shaded) {
-      memcpy(linked_map + offset, sample_loop_header,
+      memcpy(staged_code + offset, sample_loop_header,
              sizeof(sample_loop_header));
       offset += sizeof(sample_loop_header);
    }
@@ -626,21 +650,18 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       const uint8_t *part_code = (const uint8_t *)part->binary + part->info.main_offset;
       if (drop_entry[i]) {
          const unsigned gate = part->info.agx3_colour_link.entry_offset;
-         memcpy(linked_map + offset, part_code, gate);
-         memcpy(linked_map + offset + gate, part_code + gate + AGX3_PIXEL_MAX_LENGTH,
+         memcpy(staged_code + offset, part_code, gate);
+         memcpy(staged_code + offset + gate, part_code + gate + AGX3_PIXEL_MAX_LENGTH,
                 sz - gate - AGX3_PIXEL_MAX_LENGTH);
          sz -= AGX3_PIXEL_MAX_LENGTH;
       } else {
-         memcpy(linked_map + offset, part_code, sz);
+         memcpy(staged_code + offset, part_code, sz);
          if (part == main && part->info.agx3_uvs_reloc_count &&
-             !agx3_relocate_main_uvs(dev, part, linked_map + offset, sz,
-                                     uvs_map)) {
-            agx_bo_unreference(dev, linked->bo);
-            linked->bo = NULL;
-            return false;
-         }
+             !agx3_relocate_main_uvs(dev, part, staged_code + offset, sz,
+                                     uvs_map))
+            goto fail_cleanup;
          if (nop_entry[i]) {
-            uint8_t *gate = linked_map + offset +
+            uint8_t *gate = staged_code + offset +
                             part->info.agx3_colour_link.entry_offset;
             const uint8_t nop_lo = agx_chip_is_agx3d(dev->chip) ? 0x08 : 0x06;
             for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
@@ -673,12 +694,12 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
              !agx3_pixel_wait(enc, 8, link->rt_query_wait_mask,
                              after, &after_len) || before_len != after_len ||
              before_len != AGX3_PIXEL_MAX_LENGTH ||
-             memcmp(linked_map + offset + at, before, before_len))
+             memcmp(staged_code + offset + at, before, before_len))
             goto invalid_start_marker;
-         memcpy(linked_map + offset + at, after, after_len);
+         memcpy(staged_code + offset + at, after, after_len);
       }
       if (agx_chip_native_agx3(dev->chip) && fragment &&
-          !agx3_fltnorm_relocate_start(linked_map + offset, sz,
+          !agx3_fltnorm_relocate_start(staged_code + offset, sz,
                                        part->info.agx3_fltnorm_start, offset))
          goto invalid_start_marker;
 
@@ -704,11 +725,11 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       *target = branch_offs;
 
       /* Copy in the patched footer */
-      memcpy(linked_map + offset, footer, sizeof(footer));
+      memcpy(staged_code + offset, footer, sizeof(footer));
       offset += sizeof(footer);
    } else if (nr_samples_shaded) {
       /* Just end after the first sample, no need to loop for a single sample */
-      memcpy(linked_map + offset, stop, sizeof(stop));
+      memcpy(staged_code + offset, stop, sizeof(stop));
       offset += sizeof(stop);
    }
 
@@ -748,16 +769,63 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
              gate_len == AGX3_PIXEL_MAX_LENGTH &&
              unreleased_len == AGX3_PIXEL_MAX_LENGTH &&
              release_len == AGX3_PIXEL_MAX_LENGTH &&
-             !memcmp(linked_map + gate_at, gate, gate_len) &&
-             !memcmp(linked_map + release_at, release, release_len)) {
-            memcpy(linked_map + gate_at, unreleased, unreleased_len);
+             !memcmp(staged_code + gate_at, gate, gate_len) &&
+             !memcmp(staged_code + release_at, release, release_len)) {
+            memcpy(staged_code + gate_at, unreleased, unreleased_len);
             for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
-               linked_map[release_at + h] = 0x06;
-               linked_map[release_at + h + 1] = 0x00;
+               staged_code[release_at + h] = 0x06;
+               staged_code[release_at + h + 1] = 0x00;
             }
          }
          break;
       }
+   }
+
+   uint32_t code_offset = 0;
+   linked->size = size;
+   if (dev->code_upload) {
+      linked->bo = dev->code_upload(dev, staged, alloc_size, &code_offset);
+      linked->entry_offset = code_offset + entry_rel;
+      if (!linked->bo) {
+         fprintf(stderr,
+                 "agx_fast_link: executable low-VA upload of %zu bytes "
+                 "failed (shader base 0x%" PRIx64 ")\n",
+                 size, dev->shader_base);
+         goto fail_cleanup;
+      }
+   } else {
+      linked->bo = dev->code_alloc
+                      ? dev->code_alloc(dev, alloc_size, &code_offset)
+                      : agx_bo_create(
+                           dev, alloc_size, 0,
+                           AGX_BO_EXEC | AGX_BO_LOW_VA |
+                              (dev->primary_write_contract
+                                  ? AGX_BO_EXPLICIT_CPU_SYNC
+                                  : 0),
+                           "Linked executable");
+      linked->entry_offset = code_offset + entry_rel;
+      if (!linked->bo) {
+         fprintf(stderr,
+                 "agx_fast_link: executable low-VA allocation of %zu bytes "
+                 "failed (shader base 0x%" PRIx64 ")\n",
+                 size, dev->shader_base);
+         goto fail_cleanup;
+      }
+
+      uint8_t *container_map = agx_bo_map(linked->bo);
+      if (!container_map) {
+         fprintf(stderr,
+                 "agx_fast_link: executable BO mapping failed (size %zu, "
+                 "VA 0x%" PRIx64 ", handle %u)\n",
+                 size, linked->bo->va ? linked->bo->va->addr : 0,
+                 (unsigned)linked->bo->handle);
+         agx_bo_unreference(dev, linked->bo);
+         linked->bo = NULL;
+         goto fail_cleanup;
+      }
+
+      agx_bo_assert_range(linked->bo, code_offset, alloc_size);
+      memcpy(container_map + code_offset, staged, alloc_size);
    }
 
    linked->scratch_size = scratch_size;
@@ -765,12 +833,33 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    linked->nr_gprs = nr_gprs;
    linked->g17p_colour_classes = colour_classes;
 
-   agx_bo_assert_range(linked->bo, code_offset, alloc_size);
 #ifdef _WIN32
    /* Drain this core's WC store buffer to PoC before publishing the linked
     * shader executable across threads to the GPU's USC instruction fetch. */
    agx_bo_sync_for_device(linked->bo, code_offset, alloc_size);
 #endif
+
+   if (fragment) {
+      /* Merge the CF binding lists from the prolog to handle cull distance
+       * before packing USC_SHADER so loads_varyings reflects the merged list. */
+      memcpy(&linked->cf, &main->info.varyings.fs,
+             sizeof(struct agx_varyings_fs));
+
+      const struct agx_varyings_fs *prolog_vary =
+         prolog ? &prolog->info.varyings.fs : NULL;
+
+      if (prolog_vary && prolog_vary->nr_bindings) {
+         assert(!prolog_vary->reads_z);
+         assert(!prolog_vary->reads_barycentrics);
+         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, prolog_vary->nr_cf);
+
+         memcpy(linked->cf.bindings + linked->cf.nr_bindings,
+                prolog_vary->bindings,
+                sizeof(struct agx_cf_binding) * prolog_vary->nr_bindings);
+
+         linked->cf.nr_bindings += prolog_vary->nr_bindings;
+      }
+   }
 
    agx_pack(&linked->shader, USC_SHADER, cfg) {
       cfg.code = agx_usc_addr(dev, linked->bo->va->addr + linked->entry_offset);
@@ -830,36 +919,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
             cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
       }
 
-      /* Merge the CF binding lists from the prolog to handle cull distance */
-      memcpy(&linked->cf, &main->info.varyings.fs,
-             sizeof(struct agx_varyings_fs));
-
-      struct agx_varyings_fs *prolog_vary =
-         prolog ? &prolog->info.varyings.fs : NULL;
-
-      /* The number of coefficient registers bounds both lists for parts the
-       * compiler built; refuse, in every build, parts that break that. */
-      if (linked->cf.nr_bindings > ARRAY_SIZE(linked->cf.bindings) ||
-          (prolog_vary &&
-           prolog_vary->nr_bindings >
-              ARRAY_SIZE(linked->cf.bindings) - linked->cf.nr_bindings))
-         goto invalid_bindings;
-
-      if (prolog_vary && prolog_vary->nr_bindings) {
-         assert(!prolog_vary->reads_z);
-         assert(!prolog_vary->reads_barycentrics);
-         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, prolog_vary->nr_cf);
-
-         memcpy(linked->cf.bindings + linked->cf.nr_bindings,
-                prolog_vary->bindings,
-                sizeof(struct agx_cf_binding) * prolog_vary->nr_bindings);
-
-         linked->cf.nr_bindings += prolog_vary->nr_bindings;
-      }
-
-      linked->cf.reads_barycentrics &=
-         agx_chip_clipped_barycentrics(dev->chip);
-
       agx_pack(&linked->osel, OUTPUT_SELECT, cfg) {
          cfg.varyings = linked->cf.nr_bindings > 0;
          cfg.frag_coord_z = linked->cf.reads_z;
@@ -872,21 +931,18 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
        agx_chip_agx3_path(dev->chip)) {
       fprintf(stderr, "AGX3 linked: fragment=%u size=%zu hex=", fragment, size);
       for (size_t i = 0; i < size; ++i)
-         fprintf(stderr, "%02x", linked_map[i]);
+         fprintf(stderr, "%02x", staged_code[i]);
       fprintf(stderr, "\n");
    }
 
+   if (staged != stack_buf)
+      free(staged);
    return true;
 
 invalid_start_marker:
    fprintf(stderr, "agx_fast_link: invalid G17P part-start FLTNORM marker\n");
-   agx_bo_unreference(dev, linked->bo);
-   linked->bo = NULL;
-   return false;
-
-invalid_bindings:
-   fprintf(stderr, "agx_fast_link: coefficient bindings overflow the list\n");
-   agx_bo_unreference(dev, linked->bo);
-   linked->bo = NULL;
+fail_cleanup:
+   if (staged != stack_buf)
+      free(staged);
    return false;
 }

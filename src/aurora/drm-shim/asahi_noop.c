@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -196,6 +197,7 @@ static const struct drm_asahi_params_global params_g16s_as = {
  * shader and command-stream paths can be exercised without hardware.
  * ASAHI_SHIM_RENDER_RAY_QUERY=1 adds the render ray query feature of kernels
  * that admit them, which G17P ray tracing pipelines need (shim_features()).
+ * ASAHI_SHIM_INDEPENDENT_QUEUES=1 adds the independent queues of current ones.
  */
 static const struct drm_asahi_params_global params_g17p = {
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS |
@@ -278,6 +280,12 @@ static const struct drm_asahi_params_global params_g16g = SHIM_T8132_PARAMS(0);
  * bit so Borealis exposes G16G native mesh shaders without hardware. */
 static const struct drm_asahi_params_global params_g16g_mesh =
    SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT);
+
+/* ASAHI_SHIM_CHIP=g16g-usc-inval: T8132 on a kernel that lets the VDM
+ * invalidate the USC instruction cache, as current ones do, so Borealis builds
+ * the vertex programs of indirect multi-draws on the GPU. */
+static const struct drm_asahi_params_global params_g16g_usc_inval =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE);
 
 /* ASAHI_SHIM_CHIP=g16g-rt: T8132 with the ray-query, bounded AS-build, and
  * mesh-output features G17P's kernel reports. The g16 kernel advertises
@@ -437,30 +445,50 @@ static const struct drm_asahi_params_global params_g17d = {
  * Select with ASAHI_SHIM_CHIP=g17s-kernel; submissions then pass the M5
  * submission gate (asahi_agx3c_submit_gate.c), which refuses what that kernel
  * refuses. */
+#define M5_KERNEL_FEATURES                                                     \
+   (DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |                                \
+    DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                                   \
+    DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                                      \
+    DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |                              \
+    DRM_ASAHI_FEATURE_FEW_PRIMITIVES |                                         \
+    DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |                                     \
+    DRM_ASAHI_FEATURE_RENDER_RESOURCES |                                       \
+    DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |                                    \
+    DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |                                      \
+    DRM_ASAHI_FEATURE_SPARSE_TILES |                                           \
+    DRM_ASAHI_FEATURE_COMPUTE_MATRIX |                                         \
+    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |                                   \
+    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |                                  \
+    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |                               \
+    DRM_ASAHI_FEATURE_TASK_MESH_STORAGE |                                      \
+    DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |                              \
+    DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION)
+
 static const struct drm_asahi_params_global params_g17s_kernel = {
-   .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
-               DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
-               DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
-               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
-               DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
-               DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
-               DRM_ASAHI_FEATURE_RENDER_RESOURCES |
-               DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |
-               DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
-               DRM_ASAHI_FEATURE_SPARSE_TILES |
-               DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
-               DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
-               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
-               DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
-               DRM_ASAHI_FEATURE_TASK_MESH_STORAGE |
-               DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
-               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION,
+   .features = M5_KERNEL_FEATURES,
    .gpu_generation = 17, .gpu_variant = 'S', .gpu_revision = 17,
    .chip_id = 0x6050, .num_dies = 1, .num_clusters_total = 2,
    .num_cores_per_cluster = 10, .core_masks = {0x3ff, 0x3ff},
    .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
    .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
    .max_attachments = 16, .max_frequency_khz = 1620000,
+   .command_timestamp_frequency_hz = 1000000000,
+   .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+};
+
+/* The M5 Ultra identity of params_g17d with the M5 kernel command set's features
+ * (ASAHI_SHIM_CHIP=g17d-kernel), so that a two-die, eight-cluster client's
+ * submissions pass the M5 submission gate too. The features are those of the
+ * M5 Pro profile, not a recording of an M5 Ultra. */
+static const struct drm_asahi_params_global params_g17d_kernel = {
+   .features = M5_KERNEL_FEATURES,
+   .gpu_generation = 17, .gpu_variant = 'D', .gpu_revision = 0,
+   .chip_id = 0x6050, .num_dies = 2, .num_clusters_total = 8,
+   .num_cores_per_cluster = 10,
+   .core_masks = {0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff},
+   .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
+   .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
+   .max_attachments = 16, .max_frequency_khz = 1500000,
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
 };
@@ -569,6 +597,8 @@ shim_params(void)
       return &params_g17s_task;
    if (chip && !strcmp(chip, "g17s-kernel"))
       return &params_g17s_kernel;
+   if (chip && !strcmp(chip, "g17d-kernel"))
+      return &params_g17d_kernel;
 
    if (chip && !strcmp(chip, "g13x"))
       return &params_g13x;
@@ -598,6 +628,8 @@ shim_params(void)
       return &params_g16g;
    if (chip && !strcmp(chip, "g16g-mesh"))
       return &params_g16g_mesh;
+   if (chip && !strcmp(chip, "g16g-usc-inval"))
+      return &params_g16g_usc_inval;
    if (chip && !strcmp(chip, "g16g-rt"))
       return &params_g16g_rt;
    if (chip && !strcmp(chip, "g17s"))
@@ -1105,6 +1137,25 @@ remove_mappings(int fd, uint64_t address, uint64_t size)
    }
 }
 
+/* The kernel unmaps an object when its handle closes, and agx_bo_free() relies
+ * on that. A mapping left behind would hold the BO's memory until another BO is
+ * bound at its address through the same fd number, which may never happen. */
+static void
+asahi_bo_close(struct shim_bo *bo)
+{
+   simple_mtx_lock(&shim_mapping_lock);
+   for (size_t i = 0; i < shim_mappings.count;) {
+      if (shim_mappings.entries[i].bo != bo) {
+         ++i;
+         continue;
+      }
+
+      shim_mappings.entries[i] = shim_mappings.entries[--shim_mappings.count];
+      drm_shim_bo_put(bo);
+   }
+   simple_mtx_unlock(&shim_mapping_lock);
+}
+
 static bool
 add_mapping(int fd, const struct drm_asahi_gem_bind_op *op)
 {
@@ -1490,6 +1541,16 @@ asahi_ioctl_gem_create(int fd, unsigned long request, void *arg)
       return -1;
    }
 
+   /* The memory may have been another BO's. The kernel's is always zero. */
+   if (fallocate(shim_device.mem_fd,
+                 FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                 (off_t)bo->base.mem_addr, (off_t)create->size)) {
+      const int err = errno;
+      drm_shim_bo_put(&bo->base);
+      errno = err;
+      return -1;
+   }
+
    assert(UINT64_MAX - asahi.next_offset > create->size);
    bo->offset = asahi.next_offset;
    bo->gem_flags = create->flags;
@@ -1626,6 +1687,9 @@ shim_features(void)
     * pipelines need; the shim executes nothing either way. */
    if (shim_env_on("ASAHI_SHIM_RENDER_RAY_QUERY"))
       features |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (shim_params() == &params_g17p &&
+       shim_env_on("ASAHI_SHIM_INDEPENDENT_QUEUES"))
+      features |= DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES;
    /* An M5 kernel without the compressed multisample ZLS opt-in, as the
     * M5 Max (J775c) kernel reports its features: its render validation, and
     * so the M5 submission gate, then refuses a single-layer multisample
@@ -1649,6 +1713,9 @@ shim_features(void)
        * scratch paths; the shim executes nothing either way. */
       if (shim_env_on("ASAHI_SHIM_G18_GRAPHICS_SCRATCH"))
          features |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+      if (shim_env_on("ASAHI_SHIM_G18_GRAPHICS_SCRATCH_WIDE"))
+         features |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+                     DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
       /* Replays a kernel that accepts DRM_ASAHI_COMPUTE_G18_RESOURCES. */
       if (shim_env_on("ASAHI_SHIM_G18_COMPUTE_RESOURCES"))
          features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
@@ -1727,7 +1794,8 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
          gp->size = sizeof(limits);
          return 0;
       }
-      if (shim_g17_runtime() && shim_params() != &params_g17p) {
+      if (shim_g17_runtime() &&
+          (shim_features() & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES)) {
          if (gp->size < sizeof(queue_limits_g17)) {
             errno = EINVAL;
             return -1;
@@ -1793,6 +1861,11 @@ asahi_ioctl_vm_bind_unlocked(int fd, unsigned long request, void *arg)
                                                              bind->stride);
       uint64_t start = op->addr;
       uint64_t end = start + op->range;
+
+      /* DRM_ASAHI_BIND_CACHED: as on a GPU where the kernel cannot take such
+       * a mapping down. Drivers try it to find out, so it is no error. */
+      if (op->flags & (1u << 5))
+         return -EOPNOTSUPP;
 
       if (!op->range) {
          fprintf(stderr, "shim: gem_bind: zero-sized range at %#llx\n",
@@ -2227,8 +2300,9 @@ g15g_zls_submit_gate(const struct drm_asahi_submit *submit)
 
 /* M5 submission gate totals. ASAHI_SHIM_M5_GATE=1 applies the gate to any
  * M5 identity, =warn reports refusals and accepts the submission, =0 turns
- * it off for g17s-kernel. ASAHI_SHIM_M5_EXPECT_VALID makes a refusal fail
- * the run at exit, so a client that carries on after an EINVAL cannot pass. */
+ * it off for g17s-kernel and g17d-kernel. ASAHI_SHIM_M5_EXPECT_VALID makes a
+ * refusal fail the run at exit, so a client that carries on after an EINVAL
+ * cannot pass. */
 static struct asahi_m5_gate_stats m5_gate_stats;
 static unsigned m5_gate_submits, m5_gate_refused;
 
@@ -2238,7 +2312,8 @@ shim_m5_gate(void)
    const char *gate = getenv("ASAHI_SHIM_M5_GATE");
    if (gate)
       return strcmp(gate, "0") != 0;
-   return shim_params() == &params_g17s_kernel;
+   return shim_params() == &params_g17s_kernel ||
+          shim_params() == &params_g17d_kernel;
 }
 
 static void __attribute__((destructor))
@@ -2552,6 +2627,7 @@ drm_shim_driver_init(void)
    shim_device.driver_name = "asahi";
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
+   shim_device.driver_bo_close = asahi_bo_close;
    aurora_shim_init();
 
    /* libdrm tells the bus from this link; without it drmGetDevices2() skips

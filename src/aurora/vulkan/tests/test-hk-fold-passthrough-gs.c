@@ -10,8 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_device.h"
@@ -26,7 +24,9 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "poly/nir/poly_nir.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "vk_graphics_state.h"
 
 #define CHECK(x)                                                               \
@@ -423,6 +423,174 @@ test_nir_positive_cases(void)
       ralloc_free(vb.shader);
       ralloc_free(gb.shader);
    }
+
+   /* 7. User varying instance-uniform broadcast + per-vertex scalar ALU:
+    *    VS writes VAR0.xy (per-vertex UV) and VAR1.x (instance_id +
+    *    base_vertex, instance-uniform). GS emits VAR2.xy = in[v].VAR0.xy *
+    *    0.5 + 0.5, VAR2.z = in[0].VAR1.x & 7, VAR2.w = in[0].VAR1.x, and
+    *    LAYER = in[0].VAR1.x. Folds even with static_first_provoking == false. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "var expr vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *pos = nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                              nir_imm_float(&vb, 1.0f));
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *uv = nir_vec2(&vb, fvid, nir_fmul_imm(&vb, fvid, 2.0f));
+      nir_store_output(&vb, uv, nir_imm_int(&vb, 0), .base = 1,
+                       .write_mask = 0x3, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                        .num_slots = 1});
+      nir_def *slice =
+         nir_iadd(&vb, nir_load_instance_id(&vb), nir_load_base_vertex(&vb));
+      nir_store_output(&vb, slice, nir_imm_int(&vb, 0), .base = 2,
+                       .write_mask = 0x1, .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "var expr gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *gp = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *in_uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_def *in_slice = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_def *scaled_uv =
+            nir_fadd_imm(&gb, nir_fmul_imm(&gb, in_uv, 0.5f), 0.5f);
+         nir_def *masked = nir_iand_imm(&gb, in_slice, 7);
+         nir_def *out_var2 = nir_vec4(&gb, nir_channel(&gb, scaled_uv, 0),
+                                      nir_channel(&gb, scaled_uv, 1), masked,
+                                      in_slice);
+         nir_store_output(&gb, gp, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, out_var2, nir_imm_int(&gb, 0), .base = 1,
+                          .write_mask = 0xf, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_store_output(&gb, in_slice, nir_imm_int(&gb, 0), .base = 2,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, false));
+      CHECK(vb.shader->info.outputs_written ==
+            (VARYING_BIT_POS | VARYING_BIT_VAR(2) | VARYING_BIT_LAYER));
+      CHECK(!nir_writes_slot(vb.shader, VARYING_SLOT_VAR0));
+      CHECK(!nir_writes_slot(vb.shader, VARYING_SLOT_VAR1));
+      CHECK(nir_writes_slot(vb.shader, VARYING_SLOT_VAR2));
+      CHECK(nir_writes_slot(vb.shader, VARYING_SLOT_LAYER));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 8. 16-bit narrowing ALU on user varying + load_first_vertex() + UBO
+    *    load_deref instance-uniform layer. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "f16 ubo deref vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *pos = nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                              nir_imm_float(&vb, 1.0f));
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *uv = nir_vec2(&vb, fvid, nir_fadd_imm(&vb, fvid, 1.0f));
+      nir_store_output(&vb, uv, nir_imm_int(&vb, 0), .base = 1,
+                       .write_mask = 0x3, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                        .num_slots = 1});
+      nir_def *idx = nir_vulkan_resource_index(
+         &vb, 2, 32, nir_imm_int(&vb, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &vb, 2, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *ubo_deref =
+         nir_build_deref_cast(&vb, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+      nir_def *slice =
+         nir_iadd(&vb, nir_load_first_vertex(&vb), nir_load_deref(&vb, ubo_deref));
+      nir_store_output(&vb, slice, nir_imm_int(&vb, 0), .base = 2,
+                       .write_mask = 0x1, .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "f16 ubo deref gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *gp = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *in_uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_def *in_slice = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&gb, gp, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, nir_f2f16(&gb, in_uv), nir_imm_int(&gb, 0),
+                          .base = 1, .write_mask = 0x3,
+                          .src_type = nir_type_float16,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1,
+                                           .medium_precision = true});
+         nir_store_output(&gb, in_slice, nir_imm_int(&gb, 0), .base = 2,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, false));
+      CHECK(vb.shader->info.outputs_written ==
+            (VARYING_BIT_POS | VARYING_BIT_VAR(2) | VARYING_BIT_LAYER));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
 }
 
 static void
@@ -734,6 +902,246 @@ test_nir_negative_cases(void)
       ralloc_free(vs);
       ralloc_free(gs);
    }
+
+   /* 12. Non-uniform in[0] broadcast to a user varying MUST NOT fold even when
+    *     static_first_provoking_tri_list is true (FS may smooth-interpolate). */
+   {
+      nir_shader *vs = build_lowered_vs(false, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "nonunif var0 broadcast gs");
+      b.shader->info.internal = false;
+      b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      b.shader->info.gs.vertices_in = 3;
+      b.shader->info.gs.vertices_out = 3;
+      b.shader->info.gs.invocations = 1;
+      b.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &b, 4, 32, nir_imm_int(&b, v), nir_imm_int(&b, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *nonunif = nir_load_per_vertex_input(
+            &b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&b, nonunif, nir_imm_int(&b, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&b, .stream_id = 0);
+      }
+      nir_end_primitive(&b, .stream_id = 0);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, b.shader, true));
+      ralloc_free(vs);
+      ralloc_free(b.shader);
+   }
+
+   /* 13. Swapped vertex order (in[2 - v]) on a user varying must NOT fold. */
+   {
+      nir_shader *vs = build_lowered_vs(false, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "swap user var gs");
+      b.shader->info.internal = false;
+      b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      b.shader->info.gs.vertices_in = 3;
+      b.shader->info.gs.vertices_out = 3;
+      b.shader->info.gs.invocations = 1;
+      b.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &b, 4, 32, nir_imm_int(&b, v), nir_imm_int(&b, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *swapped = nir_load_per_vertex_input(
+            &b, 1, 32, nir_imm_int(&b, 2 - v), nir_imm_int(&b, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&b, swapped, nir_imm_int(&b, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&b, .stream_id = 0);
+      }
+      nir_end_primitive(&b, .stream_id = 0);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, b.shader, true));
+      ralloc_free(vs);
+      ralloc_free(b.shader);
+   }
+
+   /* 14. Mutating a fixed identity slot (PSIZ + 1.0) must NOT fold. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_store_output(&vb,
+                       nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                                nir_imm_float(&vb, 1.0f)),
+                       nir_imm_int(&vb, 0), .base = 0, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_store_output(&vb, nir_imm_float(&vb, 2.0f), nir_imm_int(&vb, 0),
+                       .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_PSIZ,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "mutate psiz gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
+      gb.shader->info.gs.vertices_in = 1;
+      gb.shader->info.gs.vertices_out = 1;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      nir_def *pos = nir_load_per_vertex_input(
+         &gb, 4, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_def *psiz = nir_load_per_vertex_input(
+         &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 1,
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_PSIZ, .num_slots = 1});
+      nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_store_output(&gb, nir_fadd_imm(&gb, psiz, 1.0f), nir_imm_int(&gb, 0),
+                       .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_PSIZ,
+                                        .num_slots = 1});
+      nir_emit_vertex(&gb, .stream_id = 0);
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, true));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 15. Mutable SSBO load_deref must NOT be treated as instance-uniform. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "ssbo deref vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_store_output(&vb,
+                       nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                                nir_imm_float(&vb, 1.0f)),
+                       nir_imm_int(&vb, 0), .base = 0, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *idx = nir_vulkan_resource_index(
+         &vb, 2, 32, nir_imm_int(&vb, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &vb, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo_deref =
+         nir_build_deref_cast(&vb, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_store_output(&vb, nir_load_deref(&vb, ssbo_deref),
+                       nir_imm_int(&vb, 0), .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "ssbo deref gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *ssbo_val = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, ssbo_val, nir_imm_int(&gb, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, true));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 16. Mismatched float_controls_execution_mode must NOT fold float ALU
+    *     on user varyings. */
+   {
+      nir_shader *vs = build_lowered_vs(true, false);
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "fc mismatch gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, nir_fmul_imm(&gb, uv, 0.5f), nir_imm_int(&gb, 0),
+                          .base = 1, .write_mask = 0x3,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, gb.shader, true));
+      ralloc_free(vs);
+      ralloc_free(gb.shader);
+   }
 }
 
 /* End-to-end compile fixture (modeled on test-hk-line-stipple-twins.c). */
@@ -955,125 +1363,115 @@ round_trip_shader(struct fixture *f, struct hk_api_shader *shader)
    return container_of(deser, struct hk_api_shader, vk);
 }
 
-/* Run HK_FOLD_PASSTHROUGH_GS=0 in a forked child before the parent ever reads
- * the cached static toggle, verifying both that hk_hash_graphics_state changes
- * and that folding is disabled cleanly during E2E compilation. */
-static void
-test_e2e_disabled_override(enum agx_chip chip, blake3_hash h_disabled_out)
+/* A vertex or evaluation shader with user outputs of several sizes. */
+static nir_shader *
+build_sized_outputs(mesa_shader_stage stage)
 {
-   int pipefd[2];
-   CHECK(pipe(pipefd) == 0);
-   fflush(stdout);
-   fflush(stderr);
+   nir_builder b =
+      nir_builder_init_simple_shader(stage, &agx_nir_options, "sized outputs");
+   b.shader->info.internal = false;
 
-   pid_t pid = fork();
-   CHECK(pid >= 0);
+   nir_def *value;
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+      b.shader->info.tess.tcs_vertices_out = 3;
+      b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+      value = nir_channel(&b, nir_load_tess_coord(&b), 0);
+   } else {
+      value = nir_u2f32(&b, nir_load_vertex_id(&b));
+   }
 
-   if (pid == 0) {
-      close(pipefd[0]);
-      CHECK(setenv("HK_FOLD_PASSTHROUGH_GS", "0", 1) == 0);
+   const struct {
+      unsigned location, component;
+      const struct glsl_type *type;
+   } outputs[] = {
+      {VARYING_SLOT_POS, 0, glsl_vec4_type()},
+      {VARYING_SLOT_VAR0, 0, glsl_vec4_type()},
+      {VARYING_SLOT_VAR1, 0, glsl_vec_type(3)},
+      {VARYING_SLOT_VAR2, 1, glsl_vec2_type()},
+      {VARYING_SLOT_VAR3, 0, glsl_float_type()},
+      /* Only one of these two is written, but which is not known here. */
+      {VARYING_SLOT_VAR4, 0, glsl_array_type(glsl_vec_type(3), 2, 0)},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(outputs); ++i) {
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
+                                              outputs[i].type, NULL);
+      var->data.location = outputs[i].location;
+      var->data.location_frac = outputs[i].component;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      if (glsl_type_is_array(outputs[i].type)) {
+         deref = nir_build_deref_array(
+            &b, deref, nir_iand_imm(&b, nir_f2u32(&b, value), 1));
+      }
+      const unsigned comps = glsl_get_vector_elements(deref->type);
+      nir_store_deref(&b, deref,
+                      nir_replicate(&b, nir_fadd_imm(&b, value, i + 1), comps),
+                      BITFIELD_MASK(comps));
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
 
+/* The software variant of the last vertex stage records how many components it
+ * writes of each output, for the geometry shaders that the driver adds after it
+ * (issue #3770). */
+static void
+test_output_components(enum agx_chip chip)
+{
+   static const uint8_t expected[] = {4, 3, 3, 1, 3, 3};
+   static const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX,
+                                              MESA_SHADER_TESS_EVAL};
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
       struct fixture f;
       fixture_init(&f, chip);
 
-      struct vk_input_assembly_state ia = {
-         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-      };
-      struct vk_rasterization_state rs_first = {
-         .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
-      };
-      struct vk_multisample_state ms = {
-         .rasterization_samples = 1,
-      };
-      struct vk_render_pass_state rp = {
-         .color_attachment_count = 1,
-         .color_attachment_formats = {VK_FORMAT_R16G16B16A16_SFLOAT},
-      };
-      struct vk_multiview_state mv = {
-         .view_mask = 0,
-      };
-      struct vk_color_blend_state cb = {
-         .attachment_count = 1,
-         .attachments = {{.write_mask = 0xf}},
-      };
-      struct vk_color_attachment_location_state cal = {
-         .color_map = {0},
-      };
-      struct vk_graphics_pipeline_state state = {
-         .ia = &ia,
-         .rs = &rs_first,
-         .ms = &ms,
-         .rp = &rp,
-         .mv = &mv,
-         .cb = &cb,
-         .cal = &cal,
-      };
+      /* The runtime preprocesses every shader before it compiles it. That
+       * also removes the run-time index into the output array. */
+      nir_shader *nir = build_sized_outputs(stages[i]);
+      hk_device_shader_ops.preprocess_nir(&f.pdev->vk, nir,
+                                          &vk_robustness_disabled);
 
-      blake3_hash h_disabled;
-      hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
-                                      &f.dev->vk.enabled_features,
-                                      VK_SHADER_STAGE_VERTEX_BIT |
-                                         VK_SHADER_STAGE_GEOMETRY_BIT,
-                                      h_disabled);
-      CHECK(write(pipefd[1], h_disabled, sizeof(h_disabled)) ==
-            (ssize_t)sizeof(h_disabled));
-      close(pipefd[1]);
-
-      struct vk_shader_compile_info infos[3] = {
-         {
-            .stage = MESA_SHADER_VERTEX,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_GEOMETRY_BIT,
-            .nir = build_deref_vs(true),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_GEOMETRY,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .nir = build_deref_gs(false),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_FRAGMENT,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = 0,
-            .nir = build_deref_fs(),
-            .robustness = &vk_robustness_disabled,
-         },
+      struct vk_shader_compile_info info = {
+         .stage = stages[i],
+         .next_stage_mask =
+            VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .nir = nir,
+         .robustness = &vk_robustness_disabled,
       };
-      struct vk_shader *out[3] = {NULL};
-      VkResult res = hk_device_shader_ops.compile(
-         &f.dev->vk, 3, infos, &state, &f.dev->vk.enabled_features,
-         &f.dev->vk.alloc, out);
-      CHECK(res == VK_SUCCESS);
+      struct vk_shader *out = NULL;
+      VkResult res = hk_device_shader_ops.compile(&f.dev->vk, 1, &info, NULL,
+                                                  &f.dev->vk.enabled_features,
+                                                  &f.dev->vk.alloc, &out);
+      CHECK(res == VK_SUCCESS && out);
 
-      struct hk_api_shader *vs = container_of(out[0], struct hk_api_shader, vk);
-      struct hk_api_shader *gs = container_of(out[1], struct hk_api_shader, vk);
-      CHECK(!gs->folded_passthrough_gs);
-      CHECK(gs->variants[HK_GS_VARIANT_RAST].compiled);
-      CHECK(gs->variants[HK_GS_VARIANT_MAIN].compiled);
-      CHECK(vs->variants[HK_VS_VARIANT_SW].compiled);
-
-      for (unsigned i = 0; i < 3; ++i)
-         vk_shader_destroy(&f.dev->vk, out[i], &f.dev->vk.alloc);
-
+      struct hk_api_shader *shader =
+         container_of(out, struct hk_api_shader, vk);
+      struct hk_api_shader *loaded = round_trip_shader(&f, shader);
+      const struct hk_api_shader *both[] = {shader, loaded};
+      for (unsigned j = 0; j < ARRAY_SIZE(both); ++j) {
+         const struct hk_shader *sw = &both[j]->variants[HK_VS_VARIANT_SW];
+         const uint8_t *comps = sw->info.output_components;
+         CHECK(sw->compiled && comps[VARYING_SLOT_POS] == 4);
+         for (unsigned var = 0; var < 32; ++var) {
+            const unsigned slot = VARYING_SLOT_VAR0 + var;
+            const unsigned want =
+               var < ARRAY_SIZE(expected) ? expected[var] : 0;
+            if (comps[slot] != want) {
+               fprintf(stderr, "chip %u stage %u copy %u output %u: %u\n", chip,
+                       stages[i], j, var, comps[slot]);
+            }
+            CHECK(comps[slot] == want);
+            CHECK(!!(sw->b.info.outputs & BITFIELD64_BIT(slot)) == (want != 0));
+         }
+      }
+      vk_shader_destroy(&f.dev->vk, &loaded->vk, &f.dev->vk.alloc);
+      vk_shader_destroy(&f.dev->vk, out, &f.dev->vk.alloc);
       fixture_fini(&f);
-      _exit(0);
    }
-
-   close(pipefd[1]);
-   CHECK(read(pipefd[0], h_disabled_out, sizeof(blake3_hash)) ==
-         (ssize_t)sizeof(blake3_hash));
-   close(pipefd[0]);
-
-   int status = 0;
-   CHECK(waitpid(pid, &status, 0) == pid);
-   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void
-test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
+test_e2e_compile_and_bind(enum agx_chip chip)
 {
    struct fixture f;
    fixture_init(&f, chip);
@@ -1114,18 +1512,15 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
       .cal = &cal,
    };
 
-   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX,
-    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology, and
-    * HK_FOLD_PASSTHROUGH_GS=1 vs HK_FOLD_PASSTHROUGH_GS=0 when VS+GS are
-    * compiled together. */
-   unsetenv("HK_FOLD_PASSTHROUGH_GS");
+   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX and
+    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology when
+    * VS+GS are compiled together. */
    blake3_hash h_first, h_last, h_strip, h_fan, h_dyn_topo;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
                                    VK_SHADER_STAGE_VERTEX_BIT |
                                       VK_SHADER_STAGE_GEOMETRY_BIT,
                                    h_first);
-   CHECK(memcmp(h_first, h_disabled, sizeof(h_first)) != 0);
    state.rs = &rs_last;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
@@ -1161,7 +1556,7 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    CHECK(memcmp(h_first, h_dyn_topo, sizeof(h_first)) != 0);
    BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
-   /* 1. Positive E2E fold with HK_FOLD_PASSTHROUGH_GS enabled (default). */
+   /* 1. Positive E2E fold. */
    {
       struct vk_shader_compile_info infos[3] = {
          {
@@ -1550,6 +1945,224 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    fixture_fini(&f);
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/* A single in-memory slot, independent of the user's system cache. Return its
+ * contents even for the wrong key to exercise rejection of misplaced records.
+ */
+static struct {
+   cache_key key;
+   void *data;
+   size_t size;
+   unsigned gets, puts;
+} cache_slot;
+
+void __wrap_disk_cache_compute_key(struct disk_cache *, const void *, size_t,
+                                   cache_key);
+void *__wrap_disk_cache_get(struct disk_cache *, const cache_key, size_t *);
+void __wrap_disk_cache_put(struct disk_cache *, const cache_key, const void *,
+                           size_t, struct cache_item_metadata *);
+
+void
+__wrap_disk_cache_compute_key(struct disk_cache *cache, const void *data,
+                              size_t size, cache_key key)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(size >= sizeof(cache_key));
+   memcpy(key, data, sizeof(cache_key));
+}
+
+void *
+__wrap_disk_cache_get(struct disk_cache *cache, const cache_key key,
+                      size_t *size)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   ++cache_slot.gets;
+   memcpy(cache_slot.key, key, sizeof(cache_key));
+   if (!cache_slot.data)
+      return NULL;
+
+   void *copy = malloc(cache_slot.size);
+   CHECK(copy);
+   *size = cache_slot.size;
+   memcpy(copy, cache_slot.data, cache_slot.size);
+   return copy;
+}
+
+void
+__wrap_disk_cache_put(struct disk_cache *cache, const cache_key key,
+                      const void *data, size_t size,
+                      struct cache_item_metadata *metadata)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(!memcmp(key, cache_slot.key, sizeof(cache_key)));
+   ++cache_slot.puts;
+   free(cache_slot.data);
+   cache_slot.data = malloc(size);
+   CHECK(cache_slot.data);
+   memcpy(cache_slot.data, data, size);
+   cache_slot.size = size;
+}
+
+static void
+test_generated_gs_keys(void)
+{
+   const size_t size = poly_passthrough_gs_key_size(1);
+   struct poly_passthrough_gs_key *gs = calloc(1, size);
+   uint8_t *first = malloc(1 + size);
+   uint8_t *next = malloc(1 + size);
+   CHECK(gs && first && next);
+   gs->prim = MESA_PRIM_TRIANGLES;
+   gs->xfb_info.output_count = 1;
+   const size_t n = hk_meta_gs_pack_key(first, HK_META_GS_NATIVE, gs);
+   CHECK(n <= size + 1);
+
+   /* Poison only padding between the XFB buffer index and offset. */
+   nir_xfb_output_info *out = &gs->xfb_info.outputs[0];
+   memset((uint8_t *)out + sizeof(out->buffer), 0xa5,
+          offsetof(nir_xfb_output_info, offset) - sizeof(out->buffer));
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(!memcmp(first, next, n));
+
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_CONSERVATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_LINES;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_TRIANGLES;
+   gs->primitive_id = true;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->primitive_id = false;
+   out->offset = 4;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   out->offset = 0;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(!memcmp(first, next, n));
+
+   /* The size of any output makes another shader (issue #3770). */
+   for (unsigned slot = 0; slot < NUM_TOTAL_VARYING_SLOTS; ++slot) {
+      gs->output_components[slot] = 3;
+      CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+      CHECK(memcmp(first, next, n));
+      gs->output_components[slot] = 0;
+   }
+   free(next);
+   free(first);
+   free(gs);
+}
+
+static void
+test_generated_gs_cache(void)
+{
+   struct poly_passthrough_gs_key gs = {
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0),
+   };
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      gs.output_components[i] = 4;
+      gs.output_types[i] = nir_type_uint32;
+   }
+
+   /* Each iteration has a fresh device and kernel table. The cache wrapper
+    * deliberately hands back the previous entry even when the key changes.
+    */
+   enum {
+      COLD,
+      WARM,
+      CORRUPT,
+      SHORT,
+      TRUNCATED,
+      TRAILING,
+      WRONG_STAGE,
+      OTHER_SHADER,
+      OTHER_FEATURES,
+      CONSERVATIVE,
+      CONSERVATIVE_HIT,
+      STIPPLE,
+      STIPPLE_HIT,
+      NO_CACHE,
+      DISABLED,
+   };
+   enum hk_meta_gs_kind kind = HK_META_GS_NATIVE;
+   for (unsigned i = COLD; i <= DISABLED; ++i) {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17S);
+      CHECK(hk_init_internal_shaders(&f.dev->kernels) == VK_SUCCESS);
+      if (i != NO_CACHE)
+         f.pdev->vk.disk_cache = (struct disk_cache *)&cache_slot;
+      CHECK(setenv("MESA_SHADER_CACHE_DISABLE",
+                   i == DISABLED ? "true" : "false", 1) == 0);
+      f.dev->vk.enabled_features.depthClipControl = i >= OTHER_FEATURES;
+
+      uint8_t *data = cache_slot.data;
+      if (i == CORRUPT)
+         data[cache_slot.size / 2] ^= 1;
+      if (i == SHORT)
+         cache_slot.size = 1;
+      if (i == TRUNCATED) {
+         /* Exercise a short read inside the shader deserializer too. */
+         cache_slot.size--;
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         hk_meta_gs_digest(cache_slot.key, data, payload, data + payload);
+      }
+      if (i == TRAILING) {
+         /* Valid digest, extra byte after the shader: reject after upload. */
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         data = realloc(data, ++cache_slot.size);
+         CHECK(data);
+         cache_slot.data = data;
+         data[payload] = 0;
+         hk_meta_gs_digest(cache_slot.key, data, payload + 1,
+                           data + payload + 1);
+      }
+      if (i == WRONG_STAGE)
+         data[0] = MESA_SHADER_COMPUTE;
+      if (i == OTHER_SHADER)
+         gs.outputs |= VARYING_BIT_VAR(1);
+      if (i == CONSERVATIVE)
+         kind = HK_META_GS_CONSERVATIVE;
+      if (i == STIPPLE) {
+         gs.prim = MESA_PRIM_LINES;
+         kind = HK_META_GS_LINE_STIPPLE;
+      }
+
+      cache_key previous;
+      memcpy(previous, cache_slot.key, sizeof(previous));
+      cache_slot.gets = cache_slot.puts = 0;
+      VkResult result;
+      struct hk_api_shader *s = hk_meta_shader(f.dev, kind, &gs, &result);
+      CHECK(result == VK_SUCCESS && s && s->is_passthrough);
+      CHECK(s->vk.stage == MESA_SHADER_GEOMETRY && !s->folded_passthrough_gs);
+      CHECK(hk_meta_shader(f.dev, kind, &gs, &result) == s);
+      CHECK(result == VK_SUCCESS);
+      const bool hit = i == WARM || i == CONSERVATIVE_HIT || i == STIPPLE_HIT;
+      const bool enabled = i != NO_CACHE && i != DISABLED;
+      CHECK(cache_slot.gets == enabled);
+      CHECK(cache_slot.puts == (!hit && enabled));
+      if (i != COLD && enabled) {
+         const bool changed = i == OTHER_SHADER || i == OTHER_FEATURES ||
+                              i == CONSERVATIVE || i == STIPPLE;
+         CHECK((memcmp(previous, cache_slot.key, sizeof(previous)) != 0) ==
+               changed);
+      }
+      if (hit) {
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(s->vk.ops->serialize(&f.dev->vk, &s->vk, &blob));
+         CHECK(!blob.out_of_memory);
+         CHECK(blob.size + sizeof(blake3_hash) == cache_slot.size);
+         CHECK(!memcmp(blob.data, cache_slot.data, blob.size));
+         blob_finish(&blob);
+      }
+      hk_destroy_internal_shaders(f.dev, &f.dev->kernels, false);
+      fixture_fini(&f);
+   }
+   free(cache_slot.data);
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+}
+#endif
+
 int
 main(void)
 {
@@ -1558,15 +2171,16 @@ main(void)
    test_nir_positive_cases();
    test_nir_negative_cases();
 
-   /* Collect HK_FOLD_PASSTHROUGH_GS=0 hashes and verify disabled compilation in
-    * forked children before the parent caches the env toggle in a static. */
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G14G};
-   blake3_hash h_disabled[ARRAY_SIZE(chips)];
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_disabled_override(chips[i], h_disabled[i]);
+      test_e2e_compile_and_bind(chips[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
+      test_output_components(chips[i]);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_compile_and_bind(chips[i], h_disabled[i]);
+#ifdef ENABLE_SHADER_CACHE
+   test_generated_gs_keys();
+   test_generated_gs_cache();
+#endif
 
    glsl_type_singleton_decref();
    printf("PASS: hk_fold_passthrough_gs\n");

@@ -29,6 +29,8 @@ pass(agx_context *ctx)
       },                                                                       \
       pass)
 
+#define NEGCASE(instr) INSTRUCTION_CASE(instr, instr, pass)
+
 class RepairSSA : public testing::Test {
  protected:
    RepairSSA()
@@ -152,7 +154,7 @@ TEST_F(RepairSSA, RemovesTrivialJoinPhi)
                                                  : AGX_ISA_ENCODING_AGX2;
       key.dev.chip = chip;
 
-      CASE({
+      NEGCASE({
          b->shader->key = &key;
          agx_block *A = agx_start_block(b->shader);
          agx_block *B = agx_test_block(b->shader);
@@ -207,5 +209,17 @@ TEST_F(RepairSSA, ManyDefsGrowMap)
       }
       for (unsigned i = 0; i < N; ++i)
          agx_unit_test(b, x[i]);
+   });
+}
+
+TEST_F(RepairSSA, SingleBlockAndPhiFreeFastPaths)
+{
+   CASE({
+      agx_block *A = agx_start_block(b->shader);
+      b->cursor = agx_after_block(A);
+      agx_index x = agx_mov_imm(b, 32, 0x42);
+      agx_index y = agx_iadd(b, x, agx_immediate(1), 0);
+      agx_unit_test(b, y);
+      (void)repaired;
    });
 }

@@ -2424,12 +2424,13 @@ find_modifier_props(const struct zink_modifier_props *props, uint64_t modifier)
 }
 #endif
 
-/* P010 and P030 have no Vulkan format here, so DRI imports them as one R16
- * and one R16G16 image (dri2_yuv_dma_buf_supported()). Their modifier list
- * is empty, which leaves non-linear dma-bufs of them unimportable. List
- * DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane formats take it,
- * with LINEAR first for P010 when both take that too. Drivers without the
- * Interchange modifier keep the empty list.
+/* NV12, P010, and P030 have no Vulkan YCbCr import path here, so DRI imports
+ * them as lowered plane images (dri2_yuv_dma_buf_supported()): R8 + R8G8 for
+ * 8-bit NV12 (AX12) and R16 + R16G16 for 10-bit P010/P030 (AX03). Their
+ * modifier list is empty, which leaves non-linear dma-bufs of them
+ * unimportable. List DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane
+ * formats take it, with LINEAR first for NV12 and P010 when both take that
+ * too. Drivers without the Interchange modifier keep the empty list.
  *
  * Runs once at screen creation, before the screen is published, so the
  * tables are immutable afterwards and never replaced under a reader.
@@ -2441,15 +2442,19 @@ init_lowered_yuv_modifier_props(struct zink_screen *screen,
 #ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
    return false;
 #else
-   assert(pformat == PIPE_FORMAT_P010 || pformat == PIPE_FORMAT_P030);
+   assert(pformat == PIPE_FORMAT_NV12 || pformat == PIPE_FORMAT_P010 ||
+          pformat == PIPE_FORMAT_P030);
    assert(!screen->format_props_init[pformat]);
    if (!screen->info.have_EXT_image_drm_format_modifier)
       return false;
 
+   const bool is_8bit = pformat == PIPE_FORMAT_NV12;
    const struct zink_modifier_props *y =
-      zink_get_modifier_props(screen, PIPE_FORMAT_R16_UNORM);
+      zink_get_modifier_props(screen, is_8bit ? PIPE_FORMAT_R8_UNORM
+                                              : PIPE_FORMAT_R16_UNORM);
    const struct zink_modifier_props *uv =
-      zink_get_modifier_props(screen, PIPE_FORMAT_R16G16_UNORM);
+      zink_get_modifier_props(screen, is_8bit ? PIPE_FORMAT_R8G8_UNORM
+                                              : PIPE_FORMAT_R16G16_UNORM);
    const uint64_t mods[] = {DRM_FORMAT_MOD_LINEAR,
                             DRM_FORMAT_MOD_APPLE_INTERCHANGE};
    VkDrmFormatModifierPropertiesEXT out[ARRAY_SIZE(mods)];
@@ -2457,11 +2462,11 @@ init_lowered_yuv_modifier_props(struct zink_screen *screen,
    bool interchange = false;
 
    for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
-      /* LINEAR only for P010: the R16/RG16 lowering reads a 16-bit
-       * container, which linear P030 (three 10-bit samples in 32 bits) is
-       * not. Interchange P030 is decoded to P010 samples by the driver.
+      /* LINEAR for NV12 and P010, not P030: the R16/RG16 lowering reads a
+       * 16-bit container, which linear P030 (three 10-bit samples in 32 bits)
+       * is not. Interchange P030 is decoded to P010 samples by the driver.
        */
-      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat != PIPE_FORMAT_P010)
+      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat == PIPE_FORMAT_P030)
          continue;
       const VkDrmFormatModifierPropertiesEXT *py = find_modifier_props(y, mods[i]);
       const VkDrmFormatModifierPropertiesEXT *puv = find_modifier_props(uv, mods[i]);
@@ -2665,6 +2670,7 @@ static void
 populate_format_props(struct zink_screen *screen)
 {
    zink_init_format_props(screen, PIPE_FORMAT_A8_UNORM);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_NV12);
    init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P010);
    init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P030);
    check_vertex_formats(screen);
@@ -3489,30 +3495,6 @@ init_driver_workarounds(struct zink_screen *screen)
    if (screen->info.props.limits.maxBoundDescriptorSets < ZINK_DESCRIPTOR_ALL_TYPES ||
        zink_debug & (ZINK_DEBUG_COMPACT | ZINK_DEBUG_NOSHOBJ))
       screen->info.have_EXT_shader_object = false;
-   /* G6 track H: G18_ZINK_OFF=<name,...> stops zink from using these
-    * extensions (the device keeps them), for bisecting Windows D3D10/11 UMD paths */
-   {
-      const char *off = os_get_option("G18_ZINK_OFF");
-      if (off) {
-#define G18_OFF(n, f) if (strstr(off, n)) { screen->info.f = false; mesa_logw("G18_ZINK_OFF: %s off", n); }
-         G18_OFF("vids", have_EXT_vertex_input_dynamic_state)
-         G18_OFF("multidraw", have_EXT_multi_draw)
-         G18_OFF("eds1", have_EXT_extended_dynamic_state)
-         G18_OFF("eds2", have_EXT_extended_dynamic_state2)
-         G18_OFF("eds3", have_EXT_extended_dynamic_state3)
-         G18_OFF("cwe", have_EXT_color_write_enable)
-         G18_OFF("dcc", have_EXT_depth_clip_control)
-         G18_OFF("dce", have_EXT_depth_clip_enable)
-         G18_OFF("pv", have_EXT_provoking_vertex)
-         G18_OFF("lrast", have_EXT_line_rasterization)
-         G18_OFF("ptlr", have_EXT_primitive_topology_list_restart)
-         G18_OFF("gpl", have_EXT_graphics_pipeline_library)
-         G18_OFF("dbuf", have_EXT_descriptor_buffer)
-         G18_OFF("afl", have_EXT_attachment_feedback_loop_dynamic_state)
-         G18_OFF("dlocal", have_KHR_dynamic_rendering_local_read)
-#undef G18_OFF
-      }
-   }
    /* EDS2 is only used with EDS1 */
    if (!screen->info.have_EXT_extended_dynamic_state) {
       screen->info.have_EXT_extended_dynamic_state2 = false;
@@ -4179,32 +4161,17 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    u_trace_state_init();
 
-   /* ZINK_VULKAN_ICD=<driver library>: load a Vulkan ICD directly (no loader), through its
-    * vk_icdGetInstanceProcAddr; vkGetDeviceProcAddr is resolved once the instance exists. */
-   const char *icd_path = os_get_option("ZINK_VULKAN_ICD");
-   bool direct_icd = icd_path && *icd_path;
-   screen->loader_lib = util_dl_open(direct_icd ? icd_path : VK_LIBNAME);
+   screen->loader_lib = util_dl_open(VK_LIBNAME);
    if (!screen->loader_lib) {
       if (!screen->driver_name_is_inferred)
-         mesa_loge("ZINK: failed to load %s", direct_icd ? icd_path : VK_LIBNAME);
+         mesa_loge("ZINK: failed to load "VK_LIBNAME);
       goto fail;
    }
 
-   if (direct_icd) {
-      typedef VkResult (VKAPI_PTR *negotiate_fn)(uint32_t *);
-      negotiate_fn negotiate = (negotiate_fn)
-         util_dl_get_proc_address(screen->loader_lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
-      uint32_t icd_version = 5;
-      if (negotiate)
-         negotiate(&icd_version);
-      screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vk_icdGetInstanceProcAddr");
-      screen->vk_GetDeviceProcAddr = NULL;
-   } else {
-      screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
-      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
-   }
+   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
    if (!screen->vk_GetInstanceProcAddr ||
-       (!direct_icd && !screen->vk_GetDeviceProcAddr)) {
+       !screen->vk_GetDeviceProcAddr) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to get proc address");
       goto fail;
@@ -4240,15 +4207,6 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->instance = instance;
    screen->instance_info = &instance_info;
    simple_mtx_unlock(&instance_lock);
-
-   if (!screen->vk_GetDeviceProcAddr) {
-      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)
-         screen->vk_GetInstanceProcAddr(screen->instance, "vkGetDeviceProcAddr");
-      if (!screen->vk_GetDeviceProcAddr) {
-         mesa_loge("ZINK: no vkGetDeviceProcAddr from the ICD");
-         goto fail;
-      }
-   }
 
    if (zink_debug & ZINK_DEBUG_VALIDATION) {
       if (!screen->instance_info->have_layer_KHRONOS_validation &&

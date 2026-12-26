@@ -7,9 +7,9 @@
 
 #include "aurora/lib/agx_abi.h"
 #include "agx_nir.h"
-#include "agx_debug.h"
 #include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
 #include "util/hash_table.h"
 #include "util/set.h"
 #include "util/stack_array.h"
@@ -101,29 +101,32 @@ store_matrix(nir_builder *b, nir_src dst, nir_def *value)
    nir_build_store_deref(b, dst.ssa, value, .write_mask = BITFIELD_MASK(value->num_components));
 }
 
+/* Whether the matrix is an A or B operand of a 16x16 GEMM with elements of one
+ * of the bit sizes in `sizes` (a mask: 8, 16 or 8 | 16).
+ */
 static bool
-k_relabel_candidate(struct glsl_cmat_description desc)
+k_relabel_candidate(struct glsl_cmat_description desc, unsigned sizes)
 {
    return (desc.use == GLSL_CMAT_USE_A || desc.use == GLSL_CMAT_USE_B) &&
           desc.rows == 16 && desc.cols == 16 && desc.scope == SCOPE_SUBGROUP &&
-          glsl_base_type_bit_size(desc.element_type) == 16;
+          (glsl_base_type_bit_size(desc.element_type) & sizes);
 }
 
-/* Whether K is relabelled in the 16x16 16-bit A and B operands
+/* The element sizes K is relabelled for in the 16x16 A and B operands
  * (k_relabel_candidate()) of the shader agx_nir_lower_cmat() is lowering,
- * which k_relabel_legal() decides, and whether its B operands also take the
+ * which k_relabel_legal() decides, and those whose B operands also take the
  * transpose_b layout (b_transposed()). Set only while that shader is lowered;
  * every other pass sees the usual layouts.
  */
 static _Thread_local struct {
-   bool active;
-   bool b_transposed;
+   unsigned sizes;
+   unsigned b_transposed;
 } cmatk;
 
 static bool
 k_relabelled(struct glsl_cmat_description desc)
 {
-   return cmatk.active && k_relabel_candidate(desc);
+   return k_relabel_candidate(desc, cmatk.sizes);
 }
 
 /* Whether the shader being lowered targets hardware without the 16x16 GEMM,
@@ -148,8 +151,8 @@ layout_from_table(struct glsl_cmat_description desc)
 static bool
 b_transposed(struct glsl_cmat_description desc)
 {
-   return cmatk.b_transposed && k_relabelled(desc) &&
-          desc.use == GLSL_CMAT_USE_B;
+   return desc.use == GLSL_CMAT_USE_B &&
+          k_relabel_candidate(desc, cmatk.b_transposed);
 }
 
 struct cmat_layout;
@@ -242,7 +245,8 @@ static const struct cmat_layout layout_16 = {
  * as it was. Bits 1, 2, 0 and 3 of K become bits 0, 1, 2 and 3, which puts a
  * lane's four K at four consecutive places: a row of a row-major A, a column
  * of a column-major B with transpose_b (layout_16_btk) and a row of a
- * row-major B without it (layout_16_bk) are each one four-element load.
+ * row-major B without it (layout_16_bk) are each one four-element load. For
+ * 8-bit elements that load is also one 32-bit word of the operand registers.
  */
 static const struct cmat_layout layout_16_ak = {
    3, {COL(0), COL(1), ROW(0)}, {COL(3), ROW(1), ROW(2), COL(2), ROW(3)},
@@ -535,6 +539,71 @@ matrix_rows_aligned(nir_shader *nir, nir_intrinsic_instr *intr, unsigned bytes)
    return true;
 }
 
+/* Whether def * scale is known to be a multiple of `bytes`, a power of two. */
+static bool
+known_multiple(nir_num_lsb_cache *cache, nir_def *def, unsigned scale,
+               unsigned bytes)
+{
+   return nir_def_num_lsb_zero_cached(cache, nir_get_scalar(def, 0)) +
+             ffs(scale) - 1 >= util_logbase2(bytes);
+}
+
+/* The shared variable without an explicit layout that holds the matrix `ptr`
+ * points to, if its rows (columns), `stride` pointer elements apart, all start
+ * a known multiple of `bytes` into it, or NULL. For that the pointer must be
+ * reached from the variable through arrays alone, by a multiple of `bytes` at
+ * each step. The arrays have no strides yet: elements are going to be packed,
+ * as hk's shared_var_info() lays them out.
+ */
+static nir_variable *
+shared_rows_variable(nir_deref_instr *ptr, nir_def *stride, unsigned bytes)
+{
+   if (!glsl_type_is_vector_or_scalar(ptr->type))
+      return NULL;
+   nir_num_lsb_cache cache = {0};
+   bool aligned = known_multiple(
+      &cache, stride,
+      glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8,
+      bytes);
+   while (aligned && (ptr->deref_type == nir_deref_type_array ||
+                      ptr->deref_type == nir_deref_type_ptr_as_array)) {
+      unsigned size, align;
+      glsl_get_natural_size_align_bytes(ptr->type, &size, &align);
+      aligned = known_multiple(&cache, ptr->arr.index.ssa,
+                               ALIGN_POT(size, align), bytes);
+      ptr = nir_deref_instr_parent(ptr);
+   }
+   nir_num_lsb_cache_fini(&cache);
+   return aligned && ptr->deref_type == nir_deref_type_var ? ptr->var : NULL;
+}
+
+/* The alignment of the runs of `width` elements a matrix is loaded or stored
+ * in, which start a multiple of their length into a row (column).
+ * coopMatLoad's pointer and stride are aligned to 16 bytes, so each run is
+ * aligned to its size, but where a shared variable without an explicit layout
+ * and the arrays in it start is up to the driver. There a run has the
+ * alignment of its elements, unless it is known to start a multiple of its
+ * size, or of the four bytes the widest access needs, into the variable, which
+ * is then aligned to match.
+ */
+static unsigned
+matrix_run_alignment(nir_shader *nir, nir_intrinsic_instr *intr,
+                     unsigned elem_bytes, unsigned width)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_cmat_store;
+   nir_deref_instr *ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
+   if (!nir_deref_mode_may_be(ptr, nir_var_mem_shared) ||
+       nir->info.shared_memory_explicit_layout)
+      return width * elem_bytes;
+   const unsigned bytes = MIN2(width * elem_bytes, 4);
+   nir_variable *var = bytes > elem_bytes
+      ? shared_rows_variable(ptr, intr->src[2].ssa, bytes) : NULL;
+   if (!var)
+      return elem_bytes;
+   var->data.alignment = MAX2(var->data.alignment, bytes);
+   return bytes;
+}
+
 static nir_deref_instr *
 matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
               bool robust_ssbo)
@@ -603,35 +672,41 @@ layout_run(const struct cmat_layout *l, bool row_major, unsigned *width,
 }
 
 static bool
-type_has_k_candidate(const struct glsl_type *type)
+type_has_k_candidate(const struct glsl_type *type, unsigned sizes)
 {
    type = glsl_without_array(type);
    if (glsl_type_is_struct(type)) {
       for (unsigned i = 0; i < glsl_get_length(type); ++i) {
-         if (type_has_k_candidate(glsl_get_struct_field(type, i)))
+         if (type_has_k_candidate(glsl_get_struct_field(type, i), sizes))
             return true;
       }
       return false;
    }
    return glsl_type_is_cmat(type) &&
-          k_relabel_candidate(*glsl_get_cmat_description(type));
+          k_relabel_candidate(*glsl_get_cmat_description(type), sizes);
 }
+
+struct k_candidate_search {
+   unsigned sizes;
+   bool found;
+};
 
 static bool
 src_has_k_candidate(nir_src *src, void *data)
 {
+   struct k_candidate_search *search = data;
    if (nir_src_is_deref(*src) &&
-       type_has_k_candidate(nir_src_as_deref(*src)->type)) {
-      *(bool *)data = true;
+       type_has_k_candidate(nir_src_as_deref(*src)->type, search->sizes)) {
+      search->found = true;
       return false;
    }
    return true;
 }
 
 /*
- * Whether K may be relabelled in the 16x16 16-bit A and B operands of a
- * shader (k_relabelled()), and whether its B operands are then better in the
- * transpose_b layout (*b_bt).
+ * Whether K may be relabelled in the 16x16 A and B operands of a shader with
+ * elements of the bit sizes in `sizes` (k_relabelled()), and for which of the
+ * sizes the B operands are then better in the transpose_b layout (*b_bt).
  *
  * A relabelling of K is a renaming of the bits of K in the layouts, so every
  * access that goes through matrix_layout() still finds each element where it
@@ -645,21 +720,23 @@ src_has_k_candidate(nir_src *src, void *data)
  * and every product has both operands candidates or neither.
  *
  * B takes the transpose_b layout, where a column is four consecutive K like
- * a row of A, where all of its loads are column-major; otherwise the usual
- * layout, where a row is four consecutive N.
+ * a row of A, where all loads of its element size are column-major; otherwise
+ * the usual layout, where a row is four consecutive N. Which of the two B
+ * takes does not change A's.
  */
 static bool
-k_relabel_legal(nir_shader *nir, bool *b_bt)
+k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_bt)
 {
-   bool any = false, b_col = false, b_row = false;
+   bool any = false;
+   unsigned b_col = 0, b_row = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            bool touches = false;
+            struct k_candidate_search search = {.sizes = sizes};
             if (instr->type == nir_instr_type_deref)
                continue;
-            nir_foreach_src(instr, src_has_k_candidate, &touches);
-            if (!touches)
+            nir_foreach_src(instr, src_has_k_candidate, &search);
+            if (!search.found)
                continue;
             any = true;
             if (instr->type != nir_instr_type_intrinsic)
@@ -669,17 +746,18 @@ k_relabel_legal(nir_shader *nir, bool *b_bt)
             case nir_intrinsic_cmat_load: {
                struct glsl_cmat_description d = matrix_desc(intr->src[0]);
                if (d.use == GLSL_CMAT_USE_B) {
+                  unsigned size = glsl_base_type_bit_size(d.element_type);
                   if (nir_intrinsic_matrix_layout(intr) ==
                       GLSL_MATRIX_LAYOUT_COLUMN_MAJOR)
-                     b_col = true;
+                     b_col |= size;
                   else
-                     b_row = true;
+                     b_row |= size;
                }
                break;
             }
             case nir_intrinsic_cmat_muladd:
-               if (k_relabel_candidate(matrix_desc(intr->src[1])) !=
-                   k_relabel_candidate(matrix_desc(intr->src[2])))
+               if (k_relabel_candidate(matrix_desc(intr->src[1]), sizes) !=
+                   k_relabel_candidate(matrix_desc(intr->src[2]), sizes))
                   return false;
                break;
             case nir_intrinsic_cmat_construct:
@@ -698,7 +776,7 @@ k_relabel_legal(nir_shader *nir, bool *b_bt)
          }
       }
    }
-   *b_bt = b_col && !b_row;
+   *b_bt = b_col & ~b_row;
    return any;
 }
 
@@ -872,14 +950,25 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          break;
       }
 
+      const unsigned run_align = matrix_run_alignment(
+         b->shader, intr, glsl_base_type_bit_size(desc.element_type) / 8, width);
+      /* Four INT8 elements are loaded as the word they are: that is how the
+       * GEMM takes its operands (pack_8x8_to_2x32), so where they are in order
+       * the unpacking folds away against the packing. FP8 ones are widened one
+       * by one instead.
+       */
+      const bool word = !store && width == 4 && run_align == 4 &&
+                        (desc.element_type == GLSL_TYPE_INT8 ||
+                         desc.element_type == GLSL_TYPE_UINT8);
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
          nir_deref_instr *ptr = matrix_memory(b, intr, i, ssbo_robust);
          if (width > 1) {
-            unsigned align = width * glsl_base_type_bit_size(desc.element_type) / 8;
             ptr = nir_build_deref_cast_with_alignment(b, &ptr->def, ptr->modes,
-               glsl_vector_type(desc.element_type, width), 0, align, 0);
+               word ? glsl_uint_type()
+                    : glsl_vector_type(desc.element_type, width),
+               0, run_align, 0);
          }
          if (store) {
             nir_def *channels[4];
@@ -888,6 +977,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             nir_store_deref(b, ptr, nir_vec(b, channels, width), ~0);
          } else {
             nir_def *loaded = nir_load_deref(b, ptr);
+            if (word)
+               loaded = nir_unpack_32_4x8(b, loaded);
             for (unsigned j = 0; j < width; ++j)
                values[i + j * component_step] = nir_channel(b, loaded, j);
          }
@@ -924,7 +1015,9 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             b, a, bb, c,
             .src_type = input == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
             .src_type2 = input_b == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
-            .saturate = nir_intrinsic_saturate(intr));
+            .saturate = nir_intrinsic_saturate(intr) |
+                        (b_transposed(matrix_desc(intr->src[2]))
+                            ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0));
          store_matrix(b, intr->src[0], value);
          break;
       }
@@ -1097,11 +1190,17 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
-   bool b_bt = false;
    tiled16 = !gemm16;
-   cmatk.active = gemm16 && !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
-                  k_relabel_legal(nir, &b_bt);
-   cmatk.b_transposed = cmatk.active && b_bt;
+   /* Every candidate if possible, else those of one element size: matrices of
+    * the other size that need the usual layout do not hold these back. */
+   static const uint8_t k_sizes[] = {8 | 16, 16, 8};
+   for (unsigned i = 0; gemm16 && !cmatk.sizes && i < ARRAY_SIZE(k_sizes); ++i) {
+      unsigned b_bt;
+      if (k_relabel_legal(nir, k_sizes[i], &b_bt)) {
+         cmatk.sizes = k_sizes[i];
+         cmatk.b_transposed = b_bt;
+      }
+   }
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
       var->type = remap_matrix_type(types, var->type);
@@ -1116,8 +1215,8 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       }
       nir_progress(true, impl, nir_metadata_control_flow);
    }
-   cmatk.active = false;
-   cmatk.b_transposed = false;
+   cmatk.sizes = 0;
+   cmatk.b_transposed = 0;
    tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
@@ -1729,9 +1828,13 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
    struct set *live = _mesa_pointer_set_create(NULL);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_cmat_call &&
-             nir_instr_as_cmat_call(instr)->callee)
-            _mesa_set_add(live, nir_instr_as_cmat_call(instr)->callee);
+         if (instr->type == nir_instr_type_cmat_call) {
+            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+            if (call->callee)
+               _mesa_set_add(live, call->callee);
+            if (call->decode_vec_fn)
+               _mesa_set_add(live, call->decode_vec_fn);
+         }
       }
    }
    nir_foreach_function_safe(func, nir) {
@@ -1894,10 +1997,12 @@ coords_inside(nir_builder *b, nir_def *c, unsigned lo, unsigned hi,
 }
 
 /* The deref of `count` elements at element index idx of the tensor. A byte
- * offset in memory other than global is 32 bits wide: where the elements'
+ * offset in 32-bit non-global memory is 32 bits wide: where the elements'
  * end in the binding (with the offset of the tensor's pointer in it) passes
  * 2^32, idx is replaced by one past any binding (nir_cap_tensor_index), so
- * that they do not wrap into the binding.
+ * that they do not wrap into the binding. 64-bit pointers (global memory and
+ * 64-bit-indexed storage buffers) widen the offset to 64 bits and do not wrap
+ * at 2^32.
  */
 static nir_deref_instr *
 tensor_elements(nir_builder *b, nir_deref_instr *ptr,
@@ -1905,7 +2010,7 @@ tensor_elements(nir_builder *b, nir_deref_instr *ptr,
                 unsigned count)
 {
    unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
-   if (!nir_deref_mode_is(ptr, nir_var_mem_global))
+   if (!nir_deref_mode_is(ptr, nir_var_mem_global) && ptr->def.bit_size == 32)
       idx = nir_cap_tensor_index(b, ptr, idx, bytes, count);
    nir_deref_instr *d =
       nir_build_deref_cast(b, &ptr->def, ptr->modes,
@@ -2061,7 +2166,7 @@ struct tensor_items {
    unsigned count, per_piece;
    unsigned dy[TENSOR_MAX_ELEMENTS], dx[TENSOR_MAX_ELEMENTS];
    unsigned min_dx, max_dx, max_dy;
-   nir_def *y0, *x0;
+   nir_def *y0, *x0, *x_even;
    /* An A operand's lane holds every other column from an odd or an even
     * one: 1 if x0 is the odd one, for loads that begin at the even one.
     */
@@ -2119,6 +2224,19 @@ tensor_items(nir_builder *b, struct nir_calc_tensor_info *info,
                      fast->transposed ? row : col);
    it->parity = !tiled16 && a && !fast->transposed && desc.rows == 16
                    ? nir_iand_imm(b, c0, 1) : NULL;
+   if (it->parity) {
+      nir_def *col_even =
+         pieces > 1
+            ? nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 5),
+                           64 * group)
+            : nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 3),
+                           fast->col_offset);
+      if (wg_col_off)
+         col_even = nir_iadd(b, col_even, wg_col_off);
+      it->x_even = nir_iadd(b, nir_channel(b, info->offsets, 1), col_even);
+   } else {
+      it->x_even = it->x0;
+   }
 }
 
 /* A run: the lane's unread elements of one tensor row within four columns of
@@ -2532,11 +2650,16 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
                nir_deref_instr *ptr, nir_def *idx, nir_def **block,
                nir_def **at)
 {
+   unsigned stride = fn->cmat_decode_stride;
+   if (!stride && param)
+      stride = glsl_get_explicit_size(param->type, true);
+
    nir_def *block_ptr;
-   if (param) {
+   if (stride) {
+      const struct glsl_type *type =
+         param ? param->type : glsl_uint8_t_type();
       nir_deref_instr *d = nir_build_deref_cast(
-         b, &ptr->def, ptr->modes, param->type,
-         glsl_get_explicit_size(param->type, true));
+         b, &ptr->def, ptr->modes, type, stride);
       d = nir_build_deref_ptr_as_array(b, d, nir_u2uN(b, idx, ptr->def.bit_size));
       block_ptr = &d->def;
    } else {
@@ -2558,6 +2681,388 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
    return nir_load_deref(b, out_deref);
 }
 
+struct decode_vec_group {
+   unsigned dy;
+   unsigned start_dx;
+   unsigned members[8];
+};
+
+/* Partition the lane's elements into groups covered by DecodeVectorFunc of
+ * width vec_width along the tensor's inner dimension. Without parity, each
+ * group is vec_width consecutive columns; with parity (A operands on 16x16
+ * GEMM where lanes l and l^8 hold interleaved even/odd columns), each lane's
+ * group is vec_width even-strided columns paired with l^8 over 2*vec_width
+ * consecutive columns. Returns 0 if the lane's elements do not partition so.
+ */
+static unsigned
+build_decode_vec_groups(const struct tensor_items *it, unsigned vec_width,
+                        struct decode_vec_group *groups)
+{
+   if (it->parity && vec_width != 2 && vec_width != 4)
+      return 0;
+   if (it->count % vec_width != 0)
+      return 0;
+
+   unsigned step = it->parity ? 2 : 1;
+   unsigned span = step * vec_width;
+   uint32_t done = 0;
+   unsigned count = 0;
+
+   for (unsigned first = 0; first < it->count; ++first) {
+      if (done & BITFIELD_BIT(first))
+         continue;
+
+      unsigned dy = it->dy[first];
+      unsigned start = it->dx[first];
+      for (unsigned i = first + 1; i < it->count; ++i) {
+         if (!(done & BITFIELD_BIT(i)) && it->dy[i] == dy)
+            start = MIN2(start, it->dx[i]);
+      }
+      if ((start - it->min_dx) % span != 0)
+         return 0;
+
+      struct decode_vec_group *g = &groups[count++];
+      g->dy = dy;
+      g->start_dx = start;
+      for (unsigned k = 0; k < vec_width; ++k) {
+         unsigned want = start + k * step;
+         bool found = false;
+         for (unsigned i = first; i < it->count; ++i) {
+            if (!(done & BITFIELD_BIT(i)) && it->dy[i] == dy &&
+                it->dx[i] == want) {
+               done |= BITFIELD_BIT(i);
+               g->members[k] = i;
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            return 0;
+      }
+   }
+   return count;
+}
+
+static void
+decode_vec_group_emit(nir_builder *b, nir_function *vec_fn,
+                      nir_deref_instr *vec_param, nir_deref_instr *ptr,
+                      const struct tensor_items *it, unsigned vec_width,
+                      const struct decode_vec_group *g, nir_def *idx,
+                      nir_def *by, nir_def *bx, nir_def *ay, nir_def *ix,
+                      nir_def **out_vals)
+{
+   nir_def *block[2] = {by, bx};
+   nir_def *ax = nir_iadd_imm(b, ix, g->start_dx - it->min_dx);
+   if (it->parity)
+      ax = nir_iadd(b, ax, nir_ishl_imm(b, it->parity, util_logbase2(vec_width)));
+   nir_def *at[2] = {ay, ax};
+   nir_def *v = decode_element(b, vec_fn, vec_param, ptr, idx, block, at);
+
+   if (!it->parity) {
+      for (unsigned k = 0; k < vec_width; ++k)
+         out_vals[g->members[k]] = nir_channel(b, v, k);
+      return;
+   }
+
+   /* Even lane (l) decoded [g .. g+V-1] and odd lane (l^8) decoded
+    * [g+V .. g+2V-1]. Exchange the interleaved half so l holds even offsets
+    * and l^8 holds odd offsets.
+    */
+   unsigned half = vec_width / 2;
+   nir_def *is_odd = nir_ine_imm(b, it->parity, 0);
+   nir_def *keep[2], *send[2], *recv[2];
+   for (unsigned k = 0; k < half; ++k) {
+      nir_def *ev = nir_channel(b, v, 2 * k);
+      nir_def *od = nir_channel(b, v, 2 * k + 1);
+      keep[k] = nir_bcsel(b, is_odd, od, ev);
+      send[k] = nir_bcsel(b, is_odd, ev, od);
+   }
+   shuffle_xor_values(b, send, recv, half, 8);
+   for (unsigned k = 0; k < half; ++k) {
+      out_vals[g->members[k]] = nir_bcsel(b, is_odd, recv[k], keep[k]);
+      out_vals[g->members[half + k]] = nir_bcsel(b, is_odd, keep[k], recv[k]);
+   }
+}
+
+static bool
+eval_const_u32(nir_def *def, unsigned comp, uint32_t *out, unsigned depth)
+{
+   if (depth >= 8 || def->bit_size != 32)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      *out = nir_instr_as_load_const(instr)->value[comp].u32;
+      return true;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov)
+         return eval_const_u32(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                               out, depth + 1);
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+          alu->op == nir_op_vec4)
+         return eval_const_u32(alu->src[comp].src.ssa, alu->src[comp].swizzle[0],
+                               out, depth + 1);
+   }
+   return false;
+}
+
+/* Sound lower bound on trailing zero bits of component `comp` of a 32-bit
+ * NIR value (guaranteed divisible by 2^ret mod 2^32). Walks arithmetic and
+ * loop phis (via greatest fixed point on monotone trailing-zero-preserving
+ * ops) so statically aligned tile/block offsets fold away scalar fallbacks.
+ */
+static unsigned
+known_zero_low_bits_rec(nir_def *def, unsigned comp, nir_def **vis,
+                        unsigned nvis, unsigned depth)
+{
+   if (def->bit_size != 32 || depth >= 16)
+      return 0;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      uint32_t v = nir_instr_as_load_const(instr)->value[comp].u32;
+      return v ? (unsigned)(ffs(v) - 1) : 32;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      if (comp != 0 || def->num_components != 1)
+         return 0;
+      for (unsigned i = 0; i < nvis; ++i) {
+         if (vis[i] == def)
+            return 32;
+      }
+      if (nvis >= 16)
+         return 0;
+      vis[nvis] = def;
+      unsigned tz = 32;
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         tz = MIN2(tz, known_zero_low_bits_rec(src->src.ssa, 0, vis, nvis + 1,
+                                               depth + 1));
+         if (tz == 0)
+            break;
+      }
+      return tz;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      return known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                     alu->src[0].swizzle[comp], vis, nvis,
+                                     depth + 1);
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      return known_zero_low_bits_rec(alu->src[comp].src.ssa,
+                                     alu->src[comp].swizzle[0], vis, nvis,
+                                     depth + 1);
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior:
+   case nir_op_ixor: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a == 0)
+         return 0;
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(a, b);
+   }
+   case nir_op_iand: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a > 0 && nir_src_is_const(alu->src[1].src)) {
+         uint32_t m = nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[comp]);
+         uint32_t low = a >= 32 ? ~0u : BITFIELD_MASK(a);
+         if ((m & ~low) == 0)
+            return 32;
+      }
+      if (b > 0 && nir_src_is_const(alu->src[0].src)) {
+         uint32_t m = nir_src_comp_as_uint(alu->src[0].src, alu->src[0].swizzle[comp]);
+         uint32_t low = b >= 32 ? ~0u : BITFIELD_MASK(b);
+         if ((m & ~low) == 0)
+            return 32;
+      }
+      return MAX2(a, b);
+   }
+   case nir_op_ishl: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (nir_src_is_const(alu->src[1].src)) {
+         unsigned s = nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[comp]) & 31;
+         return MIN2(32u, a + s);
+      }
+      return a;
+   }
+   case nir_op_umod: {
+      uint32_t m = 0;
+      if (eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &m, 0) &&
+          util_is_power_of_two_nonzero(m)) {
+         unsigned b_bits = util_logbase2(m);
+         unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                              alu->src[0].swizzle[comp], vis,
+                                              nvis, depth + 1);
+         return a >= b_bits ? 32u : a;
+      }
+      return 0;
+   }
+   case nir_op_imul: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(32u, a + b);
+   }
+   case nir_op_bcsel: {
+      unsigned a = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a == 0)
+         return 0;
+      unsigned b = known_zero_low_bits_rec(alu->src[2].src.ssa,
+                                           alu->src[2].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(a, b);
+   }
+   default:
+      return 0;
+   }
+}
+
+static unsigned
+known_zero_low_bits(nir_def *def)
+{
+   nir_def *vis[16];
+   return known_zero_low_bits_rec(def, 0, vis, 0, 0);
+}
+
+static bool
+match_div_pow2(nir_def *def, unsigned comp, nir_def **base_out,
+               unsigned *shift_out)
+{
+   if (def->bit_size != 32)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_mov)
+      return match_div_pow2(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                            base_out, shift_out);
+   uint32_t c = 0;
+   if (alu->op == nir_op_udiv &&
+       alu->src[0].src.ssa->num_components == 1 &&
+       eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &c, 0) &&
+       util_is_power_of_two_nonzero(c)) {
+      *base_out = alu->src[0].src.ssa;
+      *shift_out = util_logbase2(c);
+      return true;
+   }
+   if (alu->op == nir_op_ushr &&
+       alu->src[0].src.ssa->num_components == 1 &&
+       eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &c, 0) &&
+       c < 32) {
+      *base_out = alu->src[0].src.ssa;
+      *shift_out = c;
+      return true;
+   }
+   return false;
+}
+
+static bool
+match_add_const(nir_def *sum, nir_def *target, uint32_t *delta_out)
+{
+   nir_instr *instr = nir_def_instr(sum);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_iadd)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (alu->src[i].src.ssa == target &&
+          eval_const_u32(alu->src[1 - i].src.ssa, alu->src[1 - i].swizzle[0],
+                         delta_out, 0))
+         return true;
+   }
+   return false;
+}
+
+/* Fold same-block checks `udiv(x, 2^B) == udiv(x + delta, 2^B)` and
+ * zero-masked low-bit checks `iand(v, mask)` when `known_zero_low_bits`
+ * proves them constant, so dead scalar decode fallbacks are eliminated
+ * before decode functions are inlined.
+ */
+static bool
+fold_cmat_block_checks(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      if (!impl->function->is_entrypoint) {
+         nir_no_progress(impl);
+         continue;
+      }
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.num_components != 1)
+               continue;
+            if (alu->op == nir_op_iand && alu->def.bit_size == 32) {
+               if (known_zero_low_bits(&alu->def) == 32) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_replace(&alu->def, nir_imm_int(&b, 0));
+                  impl_progress = true;
+               }
+               continue;
+            }
+            if (alu->op != nir_op_ieq)
+               continue;
+            nir_def *a_base = NULL, *b_base = NULL;
+            unsigned a_shift = 0, b_shift = 0;
+            if (!match_div_pow2(alu->src[0].src.ssa, alu->src[0].swizzle[0],
+                                &a_base, &a_shift) ||
+                !match_div_pow2(alu->src[1].src.ssa, alu->src[1].swizzle[0],
+                                &b_base, &b_shift) ||
+                a_shift != b_shift || a_shift == 0)
+               continue;
+            nir_def *x = NULL;
+            uint32_t delta = 0;
+            if (match_add_const(b_base, a_base, &delta))
+               x = a_base;
+            else if (match_add_const(a_base, b_base, &delta))
+               x = b_base;
+            else
+               continue;
+            unsigned gran = MIN2(known_zero_low_bits(x), a_shift);
+            if ((uint64_t)delta < (1ull << gran)) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&alu->def, nir_imm_true(&b));
+               impl_progress = true;
+            }
+         }
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 /* The common case with a decode function: each element's block found
  * directly from its tensor coordinates, with no branch around its call.
  * When the lane's elements are inside the tensor and those of each tensor
@@ -2565,7 +3070,9 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
  * the decode function's loads of the block, and of what it finds by the
  * block's coordinates (a scale, say), are the same loads, which the optimizer
  * merges when the memory is read-only: with K paired, the eight elements of
- * a lane's column of a 64-deep group are one block of eight. Otherwise each
+ * a lane's column of a 64-deep group are one block of eight. When a vector
+ * decode function is supplied and the lane's elements partition into aligned
+ * vector groups, decode each group with one vector call. Otherwise each
  * element is clamped as the layout says and finds its own block.
  */
 static void
@@ -2575,27 +3082,112 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                    nir_def **values)
 {
    nir_function *fn = info->decode_fnptr;
-   nir_deref_instr *param = decode_block_deref(fn->impl);
+   nir_deref_instr *param =
+      fn->cmat_decode_stride ? NULL : decode_block_deref(fn->impl);
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
    bool checked = info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
    nir_def *bs0 = nir_channel(b, info->block_sizes, 0);
    nir_def *bs1 = nir_channel(b, info->block_sizes, 1);
    nir_def *stride1 = nir_channel(b, info->strides, 1);
 
-   nir_def *x_first = nir_iadd_imm(b, it->x0, it->min_dx);
-   nir_def *x_last = nir_iadd_imm(b, it->x0, it->max_dx);
-   nir_def *bx = nir_udiv(b, x_first, bs1);
-   nir_def *shared = nir_ieq(b, bx, nir_udiv(b, x_last, bs1));
-   if (checked) {
-      shared = nir_iand(b, shared,
-                        coords_inside(b, it->y0, 0, it->max_dy, fast->dim0));
-      shared = nir_iand(b, shared,
-                        coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
+   nir_function *vec_fn = info->decode_vec_fnptr;
+   unsigned vec_width = 0;
+   struct decode_vec_group groups[TENSOR_MAX_ELEMENTS / 2];
+   unsigned num_groups = 0;
+   if (vec_fn) {
+      const struct glsl_type *vtype = glsl_get_bare_type(vec_fn->params[0].type);
+      unsigned vw = glsl_get_vector_elements(vtype);
+      if (vw >= 2 && vw <= 8 && util_is_power_of_two_nonzero(vw) &&
+          glsl_base_type_bit_size(glsl_get_base_type(vtype)) == bits) {
+         num_groups = build_decode_vec_groups(it, vw, groups);
+         if (num_groups)
+            vec_width = vw;
+      }
    }
 
    nir_def *shared_values[TENSOR_MAX_ELEMENTS], *own_values[TENSOR_MAX_ELEMENTS];
-   nir_if *nif = nir_push_if(b, shared);
-   {
+   nir_if *nif;
+   if (num_groups) {
+      nir_deref_instr *vec_param =
+         vec_fn->cmat_decode_stride ? NULL : decode_block_deref(vec_fn->impl);
+      nir_def *x_base = it->x_even;
+      unsigned lo_dx = it->min_dx;
+      unsigned hi_dx = it->parity ? (it->max_dx | 1u) : it->max_dx;
+      nir_def *x_first = lo_dx ? nir_iadd_imm(b, x_base, lo_dx) : x_base;
+      nir_def *x_last = nir_iadd_imm(b, x_first, hi_dx - lo_dx);
+      nir_def *bx = nir_udiv(b, x_first, bs1);
+      nir_def *ix = nir_umod(b, x_first, bs1);
+      nir_def *vec_ok = nir_iand(
+         b, nir_ieq(b, bx, nir_udiv(b, x_last, bs1)),
+         nir_iand(b, nir_ieq_imm(b, nir_iand_imm(b, bs1, vec_width - 1), 0),
+                  nir_ieq_imm(b, nir_iand_imm(b, ix, vec_width - 1), 0)));
+      if (checked) {
+         vec_ok = nir_iand(b, vec_ok,
+                           coords_inside(b, x_base, lo_dx, hi_dx, fast->dim1));
+      }
+
+      nif = nir_push_if(b, vec_ok);
+      uint32_t row_done = 0;
+      for (unsigned gi = 0; gi < num_groups; ++gi) {
+         if (row_done & BITFIELD_BIT(gi))
+            continue;
+         unsigned dy = groups[gi].dy;
+         nir_def *y = nir_iadd_imm(b, it->y0, dy);
+         nir_def *skip = NULL;
+         if (checked) {
+            nir_def *in_y = coord_inside(b, y, fast->dim0);
+            y = nir_bcsel(b, in_y, y,
+                          clamp_coord(b, info->clamp_mode, y, fast->dim0));
+            skip = clamp_skip(b, info, in_y, fast->dim0, fast->dim1);
+         }
+         nir_def *by = nir_udiv(b, y, bs0);
+         nir_def *ay = nir_umod(b, y, bs0);
+         nir_def *idx = nir_iadd(b, nir_imul(b, by, fast->stride),
+                                 nir_imul(b, bx, stride1));
+         if (skip) {
+            nir_def *skipped = clamp_skip_value(b, info, bits);
+            nir_def *row_vals[TENSOR_MAX_ELEMENTS] = {NULL};
+            nir_if *call_if = nir_push_if(b, nir_inot(b, skip));
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               row_done |= BITFIELD_BIT(gj);
+               decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
+                                     &groups[gj], idx, by, bx, ay, ix, row_vals);
+            }
+            nir_pop_if(b, call_if);
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               for (unsigned k = 0; k < vec_width; ++k) {
+                  unsigned m = groups[gj].members[k];
+                  shared_values[m] = nir_if_phi(b, row_vals[m], skipped);
+               }
+            }
+         } else {
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               row_done |= BITFIELD_BIT(gj);
+               decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
+                                     &groups[gj], idx, by, bx, ay, ix,
+                                     shared_values);
+            }
+         }
+      }
+   } else {
+      nir_def *x_first = it->min_dx ? nir_iadd_imm(b, it->x0, it->min_dx) : it->x0;
+      nir_def *x_last = nir_iadd_imm(b, x_first, it->max_dx - it->min_dx);
+      nir_def *bx = nir_udiv(b, x_first, bs1);
+      nir_def *shared = nir_ieq(b, bx, nir_udiv(b, x_last, bs1));
+      if (checked) {
+         shared = nir_iand(b, shared,
+                           coords_inside(b, it->y0, 0, it->max_dy, fast->dim0));
+         shared = nir_iand(b, shared,
+                           coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
+      }
+
+      nif = nir_push_if(b, shared);
       nir_def *ix = nir_umod(b, x_first, bs1);
       for (unsigned i = 0; i < it->count; ++i) {
          nir_def *y = nir_iadd_imm(b, it->y0, it->dy[i]);
@@ -2831,9 +3423,11 @@ function_is_called(nir_shader *nir, nir_function *func)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_cmat_call &&
-                nir_instr_as_cmat_call(instr)->callee == func)
-               return true;
+            if (instr->type == nir_instr_type_cmat_call) {
+               nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+               if (call->callee == func || call->decode_vec_fn == func)
+                  return true;
+            }
          }
       }
    }
@@ -2847,7 +3441,7 @@ static bool
 same_tensor_load(nir_cmat_call_instr *a, nir_cmat_call_instr *b)
 {
    if (a->op != nir_cmat_call_op_tensor_load || b->op != a->op ||
-       a->callee != b->callee)
+       a->callee != b->callee || a->decode_vec_fn != b->decode_vec_fn)
       return false;
    for (unsigned i = 1; i <= 3; ++i) {
       if (a->params[i].ssa != b->params[i].ssa)
@@ -2977,6 +3571,18 @@ agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
       return nir_no_progress(impl);
 
    nir_progress(true, impl, nir_metadata_none);
+
+   /* Lower tensor layout/view temporaries to SSA and fold statically-known
+    * layout/block-alignment guards so dead scalar decode fallbacks and
+    * generic paths are dropped before decode functions are inlined.
+    */
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   bool folded = false;
+   NIR_PASS(folded, nir, fold_cmat_block_checks);
+   if (folded)
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
 
    /* Inline the decode functions' calls, then drop the functions no
     * cooperative matrix call refers to any more.

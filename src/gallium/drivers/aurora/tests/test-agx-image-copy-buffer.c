@@ -202,22 +202,14 @@ check_shim_paths(void)
       struct pipe_resource *pbo = screen->resource_create(screen, &buf_templ);
       CHECK(pbo != NULL);
 
-      /* A18 Pro stages compressed uploads through a render blit. The other
-       * native AGX3B test chip still uses an imageblock compute dispatch. */
-      const bool staging = dev->params.chip_id == AGX_CHIP_ID_A18_PRO;
+      /* Compressed uploads use an imageblock compute dispatch. */
       struct pipe_box full = {.width = 256, .height = 256, .depth = 1};
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 256 * 4, 0, 0, &full);
       struct agx_batch *writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
       CHECK(writer != NULL);
-      uint8_t *cdm_after_full = NULL;
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-         pctx->flush(pctx, NULL, 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         cdm_after_full = writer->cdm.current;
-         CHECK(cdm_after_full > (uint8_t *)agx_bo_map(writer->cdm.bo));
-      }
+      CHECK(agx_batch_is_compute(writer));
+      uint8_t *cdm_after_full = writer->cdm.current;
+      CHECK(cdm_after_full > (uint8_t *)agx_bo_map(writer->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex), 0));
 
       /* Partial unaligned sub-rect upload into valid compressed texture */
@@ -225,13 +217,9 @@ check_shim_paths(void)
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 45 * 4, 0, 0, &partial);
       writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
       CHECK(writer != NULL);
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         CHECK(!writer->native_rejected);
-         CHECK(writer->cdm.current > cdm_after_full);
-      }
+      CHECK(agx_batch_is_compute(writer));
+      CHECK(!writer->native_rejected);
+      CHECK(writer->cdm.current > cdm_after_full);
       CHECK(agx_resource_valid(agx_resource(tex), 0));
       CHECK(agx_resource(tex)->layout.compressed);
       pctx->flush(pctx, NULL, 0);
@@ -245,13 +233,9 @@ check_shim_paths(void)
       pctx->image_copy_buffer(pctx, tex_r8, pbo, 0, 256, 0, 0, &full);
       writer = agx_writer_get(ctx, agx_resource(tex_r8)->bo->handle);
       CHECK(writer != NULL);
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         CHECK(!writer->native_rejected);
-         CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
-      }
+      CHECK(agx_batch_is_compute(writer));
+      CHECK(!writer->native_rejected);
+      CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex_r8), 0));
       pctx->flush(pctx, NULL, 0);
       pipe_resource_reference(&tex_r8, NULL);
@@ -283,6 +267,52 @@ check_shim_paths(void)
       pipe_resource_reference(&tex3d, NULL);
       pipe_resource_reference(&pbo, NULL);
       pipe_resource_reference(&tex, NULL);
+   } else if (agx_chip_g17_m5(dev->chip)) {
+      CHECK(pctx->image_copy_buffer != NULL);
+      CHECK(screen->shader_caps[MESA_SHADER_VERTEX].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+      CHECK(screen->shader_caps[MESA_SHADER_FRAGMENT].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+      CHECK(screen->shader_caps[MESA_SHADER_COMPUTE].max_texture_samplers ==
+            PIPE_MAX_SAMPLERS);
+
+      struct pipe_resource buf_templ = {
+         .target = PIPE_BUFFER,
+         .format = PIPE_FORMAT_R8_UNORM,
+         .width0 = 64 * 64 * 2 * 4,
+         .height0 = 1,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *pbo = screen->resource_create(screen, &buf_templ);
+      CHECK(pbo != NULL);
+
+      struct pipe_resource tex3d_templ = {
+         .target = PIPE_TEXTURE_3D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 2,
+         .array_size = 1,
+         .last_level = 0,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE,
+      };
+      struct pipe_resource *tex3d = screen->resource_create(screen, &tex3d_templ);
+      CHECK(tex3d != NULL);
+      CHECK(agx_resource(tex3d)->layout.tiling == AIL_TILING_GPU);
+      CHECK(!agx_resource(tex3d)->layout.compressed);
+      struct pipe_box box3d = {.width = 64, .height = 64, .depth = 2};
+      pctx->image_copy_buffer(pctx, tex3d, pbo, 0, 64 * 4, 64 * 64 * 4, 0, &box3d);
+      CHECK(ctx->batch != NULL && agx_batch_is_compute(ctx->batch));
+      CHECK(!ctx->batch->native_rejected);
+      CHECK(ctx->batch->cdm.current >
+            (uint8_t *)agx_bo_map(ctx->batch->cdm.bo));
+      CHECK(agx_resource_valid(agx_resource(tex3d), 0));
+
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&tex3d, NULL);
+      pipe_resource_reference(&pbo, NULL);
    }
 
    pctx->destroy(pctx);
@@ -1212,15 +1242,8 @@ check_blit_plan_aliasing_and_resolve_bounds(void)
    wrap_info.dst.box.width = 64;
    CHECK(agx_g17p_direct_resolve_blit_shape(&wrap_info, true));
 
-   /* 3. NULL guards on agx_g17p_compressed_mip_chain_allowed(), agx_blit(),
-    * agx_blit_render(), and agx_generate_mipmap(). */
-   struct agx_device *fake_dev = calloc(1, sizeof(*fake_dev));
-   CHECK(fake_dev != NULL);
-   fake_dev->chip = AGX_CHIP_G17P;
-   CHECK(!agx_g17p_compressed_mip_chain_allowed(NULL, &single));
-   CHECK(!agx_g17p_compressed_mip_chain_allowed(fake_dev, NULL));
-   free(fake_dev);
-
+   /* 3. NULL guards on agx_blit(), agx_blit_render(), and
+    * agx_generate_mipmap(). */
    agx_blit(NULL, NULL);
    agx_blit_render(NULL, NULL);
    CHECK(!agx_generate_mipmap(NULL, NULL, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, 0));

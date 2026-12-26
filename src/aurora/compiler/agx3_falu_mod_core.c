@@ -254,12 +254,13 @@ agx3_falu_mul_imm_runtime(uint16_t dest, uint16_t src0, uint8_t minifloat,
 static bool
 add_immediate(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                      bool half, uint8_t immediate, bool src_abs, bool src_neg,
-                     bool saturate, const struct agx3_falu_runtime *runtime,
+                     bool saturate, bool rtz,
+                     const struct agx3_falu_runtime *runtime,
                      uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
 {
    const bool agx3c = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = agx3c ? 8 : 6;
-   if ((!b(enc) && !agx3c) || !runtime || !out || !len ||
+   if ((!b(enc) && !agx3c) || !runtime || !out || !len || (rtz && !half) ||
        dest >= 256 || (!half && (dest & 1)) || src >= 256 || (src & 1) ||
        runtime->wait_mask >= (1u << slots) ||
        (runtime->cache[0] && runtime->discard[0]))
@@ -268,9 +269,14 @@ add_immediate(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       KV(9, 2), KV(10, half ? 1 : 2), KV(25, 2), KV(26, 2), KV(42, 1), KV(43, 2),
    };
    /* G17S cvt_f2h, r_mrt and tx_cube_sample witness this narrowing
-    * operation, with f50=3/f51=48 and an eight-slot wait bank. The native
-    * r_fragcoord variants set f15=1; its meaning is not established here
-    * and that variant is not modeled by this API.
+    * operation, with f50=3/f51=48 and an eight-slot wait bank. Field 15 is
+    * the rounding of the narrowing: 0 rounds to nearest even, 1 rounds
+    * toward zero. Measured with this encoder on AGX3B hardware (G15S and
+    * G16G): with only field 15 cleared, the toward-zero cases of suite3d
+    * formats_rgba16float store 0.6 as 0x38cd (nearest even) instead of
+    * 0x38cc (toward zero), and nothing else changes. AGX3C takes the same
+    * field in its longest form. Only the longest f32add form leaves field 15
+    * free (10 bytes on AGX3B, 12 on AGX3C), so `rtz` selects that form.
     * Saturating narrowing remains separate from the full-width add. */
    const struct agx3_field_kv base_c[] = {
       KV(9, 2), KV(10, half ? 1 : 2), KV(25, 2), KV(26, 2), KV(42, 1), KV(43, 2),
@@ -282,6 +288,8 @@ add_immediate(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       KV(30, src_abs), KV(31, src_neg),
    };
    unsigned n = 9;
+   if (rtz)
+      ov[n++] = (struct agx3_field_kv)KV(15, 1);
    for (unsigned i = 0; i < slots; ++i)
       ov[n++] = (struct agx3_field_kv)KV(52 + i,
                                        (runtime->wait_mask >> i) & 1);
@@ -304,7 +312,17 @@ agx3_falu_narrow_f32(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                      uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
 {
    return add_immediate(enc, dest, src, true, 0x80, false, false, saturate,
-                         runtime, out, len);
+                         false, runtime, out, len);
+}
+
+bool
+agx3_falu_narrow_f32_rtz(enum agx_isa_encoding enc, uint16_t dest,
+                         uint16_t src, bool saturate,
+                         const struct agx3_falu_runtime *runtime,
+                         uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
+{
+   return add_immediate(enc, dest, src, true, 0x80, false, false, saturate,
+                         true, runtime, out, len);
 }
 
 bool
@@ -314,7 +332,7 @@ agx3_falu_add_imm_m5(uint16_t dest, uint16_t src, uint8_t immediate,
                      uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
 {
    return add_immediate(AGX_ISA_ENCODING_AGX3C, dest, src, false, immediate,
-                         src_abs, src_neg, saturate, runtime, out, len);
+                         src_abs, src_neg, saturate, false, runtime, out, len);
 }
 
 /* Half of a minifloat minus a register: f32add with a 16-bit destination,
@@ -551,7 +569,7 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
          return false;
    const struct agx3_field_kv base[] = {
       KV(9,2), KV(10,2), KV(25,2), KV(26,2), KV(42,2), KV(43,2),
-      KV(59,1), KV(60,2), KV(77,2), KV(91,2), KV(102,1),
+      KV(59,1), KV(60,2), KV(77,2), KV(91,2),
       KV(95,3), KV(96,55),
    };
    struct agx3_field_kv ov[32] = {
@@ -564,14 +582,14 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
       KV(14,m->saturate),
    };
    unsigned n = 17;
-   /* G17G preserves the operand/modifier fields, but its long endpoint
-    * carries eight dependency slots. Override the G17P template's f102
-    * too, so a specimen's slot-6 wait cannot leak into the instruction. */
+   /* f97 + slot are the dependency waits. The template holds none of them:
+    * Apple's specimens consume a load on slot 6, and carrying their f102
+    * would make every FMA wait for whatever slot 6 has in flight. */
    for (unsigned i = 0; i < (m5 ? 8 : 6); ++i)
-      if (m5 || m->saturate || (runtime->wait_mask & (1u << i)))
-         ov[n++] = (struct agx3_field_kv)KV(97+i, !!(runtime->wait_mask & (1u << i)));
+      if (runtime->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(97+i, 1);
    for (unsigned ep = 0; ep <= (m5 ? 7 : 5); ++ep) {
-      if (agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,m5 ? 13 : 11,ov,n,out,len))
+      if (agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,m5 ? 12 : 10,ov,n,out,len))
          return true;
    }
    return false;
@@ -826,5 +844,5 @@ agx3_falu_add_imm_narrow_m5(uint16_t dest, uint16_t src, uint8_t immediate,
                          uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
 {
    return add_immediate(AGX_ISA_ENCODING_AGX3C, dest, src, true, immediate,
-                        src_abs, src_neg, saturate, runtime, out, len);
+                        src_abs, src_neg, saturate, false, runtime, out, len);
 }

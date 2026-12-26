@@ -278,41 +278,13 @@ instr_is_safe_readonly(nir_instr *instr)
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
-      if ((info->flags & (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP)) ||
-          !(info->flags & NIR_INTRINSIC_CAN_ELIMINATE))
+      if (!(info->flags & NIR_INTRINSIC_CAN_ELIMINATE))
          return false;
       if (nir_intrinsic_has_access(intr) &&
           (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
          return false;
-      switch (intr->intrinsic) {
-      case nir_intrinsic_load_active_subgroup_invocation_agx:
-      case nir_intrinsic_load_active_subgroup_count_agx:
-      case nir_intrinsic_quad_ballot_agx:
-      case nir_intrinsic_is_helper_invocation:
-      case nir_intrinsic_load_helper_invocation:
-      case nir_intrinsic_demote_samples:
-      case nir_intrinsic_intersect_ray_agx:
-      case nir_intrinsic_continue_ray_agx:
-      case nir_intrinsic_load_scs_uniform_agx:
-      case nir_intrinsic_store_scs_uniform_agx:
-      case nir_intrinsic_mesh_payload_entry_barrier_agx:
-      case nir_intrinsic_object_payload_exit_barrier_agx:
-      case nir_intrinsic_fence_mesh_uvb_agx:
-      case nir_intrinsic_barrier:
-      case nir_intrinsic_terminate:
-      case nir_intrinsic_terminate_if:
-      case nir_intrinsic_demote:
-      case nir_intrinsic_demote_if:
-      case nir_intrinsic_ddx:
-      case nir_intrinsic_ddy:
-      case nir_intrinsic_ddx_fine:
-      case nir_intrinsic_ddy_fine:
-      case nir_intrinsic_ddx_coarse:
-      case nir_intrinsic_ddy_coarse:
-         return false;
-      default:
-         return info->has_dest && nir_intrinsic_can_reorder(intr);
-      }
+      /* Nothing that depends on other lanes can be reordered. */
+      return info->has_dest && nir_intrinsic_can_reorder(intr);
    }
    return false;
 }
@@ -1685,6 +1657,26 @@ collect_loops_outer_first(struct exec_list *list, struct util_dynarray *loops)
    }
 }
 
+static bool
+cf_list_has_nested_loop(struct exec_list *cf_list, unsigned loop_depth)
+{
+   foreach_list_typed(nir_cf_node, cf, node, cf_list) {
+      if (cf->type == nir_cf_node_loop) {
+         if (loop_depth >= 1)
+            return true;
+         if (cf_list_has_nested_loop(&nir_cf_node_as_loop(cf)->body,
+                                     loop_depth + 1))
+            return true;
+      } else if (cf->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         if (cf_list_has_nested_loop(&nif->then_list, loop_depth) ||
+             cf_list_has_nested_loop(&nif->else_list, loop_depth))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_unroll_and_jam(nir_shader *shader, unsigned factor, unsigned *widest)
 {
@@ -1692,6 +1684,11 @@ agx_nir_unroll_and_jam(nir_shader *shader, unsigned factor, unsigned *widest)
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_nested_loop(&impl->body, 0)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       bool impl_progress = false;
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance);
@@ -1895,21 +1892,23 @@ emit_balanced_fadd_tree(nir_builder *b, nir_def **vals, unsigned n)
 static bool
 opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
 {
-   struct util_dynarray chains;
-   util_dynarray_init(&chains, NULL);
-   struct set *visited = _mesa_pointer_set_create(NULL);
+   struct util_dynarray chains = UTIL_DYNARRAY_INIT;
+   struct set *visited = NULL;
 
    nir_foreach_instr_reverse(instr, block) {
       if (instr->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (_mesa_set_search(visited, alu))
+      if (visited && _mesa_set_search(visited, alu))
          continue;
 
       nir_scalar prev;
       nir_def *a, *b;
       if (!is_absdiff_add(alu, block, &prev, &a, &b))
          continue;
+
+      if (!visited)
+         visited = _mesa_pointer_set_create(NULL);
 
       struct sad_chain ch = {.end = alu};
       nir_alu_instr *cur = alu;
@@ -1936,7 +1935,8 @@ opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
       if (ch.len >= 4)
          util_dynarray_append(&chains, ch);
    }
-   _mesa_set_destroy(visited, NULL);
+   if (visited)
+      _mesa_set_destroy(visited, NULL);
 
    if (util_dynarray_num_elements(&chains, struct sad_chain) == 0) {
       util_dynarray_fini(&chains);
