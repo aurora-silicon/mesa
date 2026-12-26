@@ -5368,6 +5368,191 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
    return scheduled;
 }
 
+static bool
+ilp_try_sample_windows_at_cap(agx_context *ctx, agx_block *block, void *memctx,
+                              bool native_uniforms, unsigned alu_latency,
+                              signed peak, signed ra_peak, signed cap,
+                              signed max_growth, const uint8_t *sample_sizes,
+                              bool allow_zero_growth,
+                              struct sched_dag_state *dag_state)
+{
+   signed sample_growth = 0;
+   if (cap > ra_peak) {
+      /* When sample_sizes coalesces vec4 texture splits (frag_step_ra_size16),
+       * raw peak can exceed ra_peak by the coalesced split width; allow raw
+       * slack for that split delta while cap still strictly enforces
+       * ra_after <= cap. */
+      const signed split_slack = MAX2(peak - ra_peak, 0);
+      sample_growth = MIN2((cap - ra_peak) + split_slack, max_growth);
+   } else if (!allow_zero_growth) {
+      return false;
+   }
+
+   /* Measure block live-in RA demand so high-live-in blocks back off fwd_cap
+    * cleanly instead of over-stuffing in-block temporaries past cap and
+    * rejecting the entire block. */
+   signed live_in_ra = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+      if (v < ctx->alloc)
+         live_in_ra += sample_sizes[v];
+   }
+   signed fwd_caps[3];
+   unsigned nr_fwds = 0;
+   fwd_caps[nr_fwds++] = AGX_ILP_FS_SAMPLE_HALVES;
+   const signed room = cap - live_in_ra;
+   if (room < AGX_ILP_FS_SAMPLE_HALVES - 8) {
+      const signed tight = CLAMP(room, 24, AGX_ILP_FS_SAMPLE_HALVES - 16);
+      if (tight < fwd_caps[nr_fwds - 1])
+         fwd_caps[nr_fwds++] = tight;
+   }
+   if (fwd_caps[nr_fwds - 1] > 24)
+      fwd_caps[nr_fwds++] = 24;
+
+   static const unsigned sample_windows[] = {
+      AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
+   };
+   for (unsigned fi = 0; fi < nr_fwds; ++fi) {
+      for (unsigned w = 0; w < ARRAY_SIZE(sample_windows); ++w) {
+         if (ilp_schedule_block(
+                ctx, block, memctx, native_uniforms, alu_latency,
+                16 * alu_latency, sample_growth, cap, sample_sizes, false, true,
+                fwd_caps[fi], sample_windows[w], false, false, true, false,
+                false, false, false, false, false, true, false, dag_state)) {
+            block->no_hoist_tex = true;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Schedule straight-line dynamic-caching AGX3B/AGX3C compute sample blocks
+ * with a bounded in-flight sample window ({6, 4, 3, 2}, loads_in_flight = true)
+ * under strict modeled RA demand. Try the shader's current occupancy tier
+ * first when enough headroom exists for multi-sample overlap, step up
+ * occupancy tiers minimally up to the effective ceiling only if needed, and
+ * fall back to zero-growth sub-peak batching last. Setting block->no_hoist_tex
+ * on success prevents later uncapped agx_hoist_loads() from re-inflating live
+ * sample count past the window. */
+static bool
+ilp_schedule_bounded_compute_samples(
+   agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
+   unsigned alu_latency, bool small_samples, signed program_peak, signed peak,
+   signed program_ra_peak, signed program_step_ra_peak, unsigned sample_halves,
+   unsigned budget, unsigned load_budget, const uint8_t *ra_size16,
+   const uint8_t *frag_step_ra_size16, bool *sampled_cap_ready,
+   unsigned *sampled_cap_cached, unsigned *sampled_cap_level_cached,
+   struct sched_dag_state *dag_state)
+{
+   const uint8_t *sample_sizes =
+      frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+   const signed ra_peak =
+      ilp_block_ra_demand(ctx, block, sample_sizes, memctx);
+   if (ra_peak <= 0)
+      return false;
+
+   const signed prog_ra =
+      (sample_sizes == frag_step_ra_size16 && program_step_ra_peak > 0)
+         ? program_step_ra_peak
+         : program_ra_peak;
+
+   if (!*sampled_cap_ready) {
+      *sampled_cap_level_cached = ctx->sampled_cap_level;
+      *sampled_cap_cached =
+         agx_sampled_compute_cap_for_ctx(ctx, sampled_cap_level_cached);
+      *sampled_cap_ready = true;
+   }
+
+   signed eff_ceil =
+      (load_budget < budget && load_budget > 4)
+         ? (signed)load_budget - 4
+         : (signed)budget - AGX_ILP_M5_OCCUPANCY_MARGIN;
+   if (*sampled_cap_cached > 4 &&
+       *sampled_cap_level_cached == AGX_SAMPLED_CAP_DENSE) {
+      eff_ceil = MIN2(eff_ceil, (signed)*sampled_cap_cached - 4);
+   }
+   if (ctx->occupancy_remat_cap > 4)
+      eff_ceil = MIN2(eff_ceil, (signed)ctx->occupancy_remat_cap - 4);
+
+   const signed max_s_growth =
+      (signed)(MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+               AGX_ILP_FS_SAMPLE_SLACK);
+
+   /* Step 1: Stay inside the shader's current occupancy tier (or explicit
+    * occupancy_remat_cap) when enough RA headroom exists for overlap. */
+   const signed file_halves =
+      (signed)(load_budget < budget ? load_budget : budget);
+   signed step_cap = 0;
+   if (ctx->occupancy_remat_cap > 4) {
+      step_cap = eff_ceil;
+   } else if (prog_ra >= 0 && eff_ceil > 0) {
+      const signed clamped_prog = MIN2(prog_ra, file_halves);
+      const signed step_top =
+         MIN2((signed)agx_occupancy_for_register_count(clamped_prog)
+                 .max_registers,
+              file_halves);
+      const signed margin =
+         (prog_ra > file_halves || step_top >= (signed)budget)
+            ? AGX_ILP_M5_OCCUPANCY_MARGIN
+            : 4;
+      if (step_top > margin)
+         step_cap = MIN2(step_top - margin, eff_ceil);
+   }
+
+   const bool can_step_up =
+      !small_samples && ctx->occupancy_remat_cap == 0 &&
+      eff_ceil - ra_peak >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
+
+   if (step_cap > ra_peak) {
+      if (ilp_try_sample_windows_at_cap(
+             ctx, block, memctx, native_uniforms, alu_latency, peak, ra_peak,
+             step_cap, max_s_growth, sample_sizes, false, dag_state))
+         return true;
+   }
+
+   /* Step 2: Only if no >= 2-sample in-flight window fit inside the current
+    * tier and no explicit remat cap or small-sample restriction forbids tier
+    * expansion, step up one occupancy tier at a time up to eff_ceil so
+    * multi-tap shaders never drop 2-4 tiers unnecessarily. */
+   if (can_step_up) {
+      signed cur_top = (signed)agx_occupancy_for_register_count(
+                          MIN2(MAX2(prog_ra, ra_peak), 256))
+                          .max_registers;
+      while (cur_top < 256) {
+         const signed next_top =
+            (signed)agx_occupancy_for_register_count(cur_top + 1).max_registers;
+         if (next_top <= cur_top)
+            break;
+         const signed margin =
+            next_top >= (signed)budget ? AGX_ILP_M5_OCCUPANCY_MARGIN : 4;
+         const signed tier_cap = MIN2(next_top - margin, eff_ceil);
+         if (tier_cap > ra_peak) {
+            if (ilp_try_sample_windows_at_cap(
+                   ctx, block, memctx, native_uniforms, alu_latency, peak,
+                   ra_peak, tier_cap, max_s_growth, sample_sizes, false,
+                   dag_state))
+               return true;
+         }
+         if (tier_cap >= eff_ceil)
+            break;
+         cur_top = next_top;
+      }
+   }
+
+   /* Step 3: Last-resort zero-growth sub-peak batching strictly inside the
+    * block's existing modeled RA peak. */
+   if (program_peak <= (signed)budget && ra_peak <= (signed)budget - 4 &&
+       (ctx->occupancy_remat_cap == 0 ||
+        ra_peak <= (signed)ctx->occupancy_remat_cap)) {
+      if (ilp_try_sample_windows_at_cap(
+             ctx, block, memctx, native_uniforms, alu_latency, peak, ra_peak,
+             ra_peak, 0, sample_sizes, true, dag_state))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 ilp_schedule_agx3_frag_dense_sample_block(
    agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
@@ -6847,9 +7032,21 @@ agx_ilp_schedule(agx_context *ctx)
                          !copy && samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
                         (agx3b_compute && !copy && !ctx->ra_budget_cut &&
                          samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
+                         agx3_cs_step_ra_cap > 0 && ra_size16) ||
+                        (m5_compute && !ctx->key->dev.emit_agx3d && !copy &&
+                         !loads && !ctx->ra_budget_cut &&
+                         !(ctx->out && ctx->out->uses_ray_traversal) &&
+                         samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
+               const bool agx3_bounded_compute_samples =
+                  (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+                  dynamic && !in_loop[block->index] && !copy && !loads &&
+                  !ctx->ra_budget_cut &&
+                  !(ctx->out && ctx->out->uses_ray_traversal) &&
+                  samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16 != NULL;
                bool scheduled = false;
-               if (!agx3_small_compute_samples && (!dynamic || growth > 0)) {
+               if (!agx3_small_compute_samples &&
+                   !agx3_bounded_compute_samples && (!dynamic || growth > 0)) {
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
                      16 * alu_latency, growth, 0, NULL, false, true,
@@ -6872,7 +7069,15 @@ agx_ilp_schedule(agx_context *ctx)
                         sample_halves, loads, dense_ra_sizes,
                         &compute_file_budget, &dag_state);
                   }
-                  if (!scheduled && dynamic) {
+                  if (!scheduled && agx3_bounded_compute_samples) {
+                     scheduled = ilp_schedule_bounded_compute_samples(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        agx3_small_compute_samples, program_peak, peak,
+                        program_ra_peak, program_step_ra_peak, sample_halves,
+                        budget, load_budget, ra_size16, frag_step_ra_size16,
+                        &sampled_cap_ready, &sampled_cap_cached,
+                        &sampled_cap_level_cached, &dag_state);
+                  } else if (!scheduled && dynamic) {
                      /* When hoisting all samples together exceeds the growth
                       * slack (or for 2-3 sample AGX3B/M5 compute blocks), fall
                       * back to a bounded in-flight sample window inside the

@@ -1152,6 +1152,7 @@ if with_tests
          'test/test-select-shifted-half.cpp',
          'test/test-lane-function-shuffle.cpp',
          'test/test-agx3c-copy-schedule.cpp',
+         'test/test-agx3-compute-inflight-samples.cpp',
          'test/test-agx3c-frag-sample-schedule.cpp',
          'test/test-agx3b-frag-dense-sample-schedule.cpp',
          'test/test-agx-tile-read-schedule.cpp',
