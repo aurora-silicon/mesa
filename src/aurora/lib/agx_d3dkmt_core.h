@@ -437,6 +437,7 @@ struct agx_d3dkmt_sync {
    uint64_t last_signal_val;       /* raw value queued by last_signal_ctx */
    uint64_t foreign_signal_val;    /* highest raw value queued by a different ctx */
    uint32_t waiter_count;          /* active CPU waiters (under ws->lock) */
+   bool shared;                    /* true if shared/imported or aliased to a shared fence */
    /* CONTRACT.md SS6.3: guaranteed non-NULL by the miniport. Kept optional
     * here so the degradation is explicit rather than a crash if it ever
     * isn't. */
@@ -464,6 +465,39 @@ agx_d3dkmt_sync_table_get(struct agx_d3dkmt_sync_table *t, uint32_t handle);
 /* Removes `handle`, returning the D3DKMT fence handle (0 if not live). */
 agx_kmt_handle agx_d3dkmt_sync_table_remove(struct agx_d3dkmt_sync_table *t,
                                             uint32_t handle);
+
+/* Returns true if any live slot in `t` still references `kmt`. Used when
+ * removing or replacing a shared/aliased syncobj so the underlying monitored
+ * fence is only destroyed once the last alias is gone. */
+bool agx_d3dkmt_sync_table_kmt_in_use(const struct agx_d3dkmt_sync_table *t,
+                                      agx_kmt_handle kmt);
+
+struct agx_d3dkmt_sync_move_result {
+   /* Displaced kernel fence handle with no remaining live aliases in the sync
+    * table; caller must recycle (when !retired_shared && retired_cpu_va) or
+    * destroy it. Zero when nothing was displaced or the old kmt is still
+    * referenced by another live slot. */
+   agx_kmt_handle retired_kmt;
+   const volatile uint64_t *retired_cpu_va;
+   uint64_t retired_min_ready;
+   bool retired_shared;
+   /* True when dst is a distinct shared syncobj (dst_is_shared &&
+    * dst->kmt != src->kmt) whose kernel fence cannot be replaced; caller must
+    * transfer src's binary payload into dst and reset src instead. */
+   bool need_transfer;
+};
+
+/* Move the current binary payload from `src_handle` into `dst_handle` and
+ * reset `src_handle` without sync_file export/import. When moving from a
+ * shared binary semaphore into a temporary (`!dst_is_shared`), aliases `dst`
+ * onto `src`'s monitored fence at `src`'s current binary epoch; when restoring
+ * back to the same shared semaphore (`dst->kmt == src->kmt`), restores `dst`'s
+ * epoch cleanly with zero kernel calls. */
+int agx_d3dkmt_sync_table_move_binary(struct agx_d3dkmt_sync_table *t,
+                                      uint32_t dst_handle,
+                                      uint32_t src_handle,
+                                      bool dst_is_shared,
+                                      struct agx_d3dkmt_sync_move_result *res);
 
 /* Current fence watermark for signalling/reset decisions: max of the kernel's
  * CPU-visible fence and the last value we requested. */

@@ -70,6 +70,7 @@
 #include <windows.h>
 #include "aurora/lib/agx_bridge_vma.h"
 #include "aurora/lib/agx_device_d3dkmt.h"
+#include "vk_fence.h"
 #endif
 
 static int
@@ -1212,6 +1213,131 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
    VkResult status = vk_device_check_status(&dev->vk);
    return status == VK_SUCCESS ? result : status;
 }
+
+#ifdef _WIN32
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateFence(VkDevice _device, const VkFenceCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkFence *pFence)
+{
+   const VkExportFenceCreateInfo *export =
+      vk_find_struct_const(pCreateInfo->pNext, EXPORT_FENCE_CREATE_INFO);
+   const VkExternalFenceHandleTypeFlags handle_types =
+      export ? export->handleTypes : 0;
+
+   if (handle_types == 0)
+      return vk_common_CreateFence(_device, pCreateInfo, pAllocator, pFence);
+
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   if (handle_types & ~VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Unsupported external fence handle types: 0x%x",
+                       handle_types);
+   }
+
+   const struct vk_sync_type *sync_type =
+      &hk_device_physical(dev)->syncobj_sync_type;
+   if (!sync_type->export_win32_handle || !sync_type->import_win32_handle) {
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Win32 external fence handles unavailable on this device");
+   }
+
+   size_t size = offsetof(struct vk_fence, permanent) + sync_type->size;
+   struct vk_fence *fence =
+      vk_object_zalloc(&dev->vk, pAllocator, size, VK_OBJECT_TYPE_FENCE);
+   if (fence == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const bool signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+   VkResult result = vk_sync_init(&dev->vk, &fence->permanent, sync_type,
+                                  VK_SYNC_IS_SHAREABLE, signaled ? 1 : 0);
+   if (result != VK_SUCCESS) {
+      vk_object_free(&dev->vk, pAllocator, fence);
+      return result;
+   }
+
+   const VkExportFenceWin32HandleInfoKHR *export_win32 =
+      vk_find_struct_const(pCreateInfo->pNext, EXPORT_FENCE_WIN32_HANDLE_INFO_KHR);
+   if (export_win32) {
+      result = vk_sync_set_win32_export_params(&dev->vk, &fence->permanent,
+                                               export_win32->pAttributes,
+                                               export_win32->dwAccess,
+                                               export_win32->name);
+      if (result != VK_SUCCESS) {
+         vk_sync_finish(&dev->vk, &fence->permanent);
+         vk_object_free(&dev->vk, pAllocator, fence);
+         return result;
+      }
+   }
+
+   *pFence = vk_fence_to_handle(fence);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_ImportFenceWin32HandleKHR(
+   VkDevice _device,
+   const VkImportFenceWin32HandleInfoKHR *pImportFenceWin32HandleInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pImportFenceWin32HandleInfo->fence);
+
+   if (pImportFenceWin32HandleInfo->handleType !=
+       VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   struct vk_sync *temporary = NULL;
+   struct vk_sync *sync = NULL;
+   if (pImportFenceWin32HandleInfo->flags & VK_FENCE_IMPORT_TEMPORARY_BIT) {
+      const struct vk_sync_type *sync_type =
+         &hk_device_physical(dev)->syncobj_sync_type;
+      VkResult result = vk_sync_create(&dev->vk, sync_type, 0, 0, &temporary);
+      if (result != VK_SUCCESS)
+         return result;
+      sync = temporary;
+   } else {
+      sync = &fence->permanent;
+   }
+
+   VkResult result = vk_sync_import_win32_handle(
+      &dev->vk, sync, pImportFenceWin32HandleInfo->handle,
+      pImportFenceWin32HandleInfo->name);
+   if (result != VK_SUCCESS) {
+      if (temporary != NULL)
+         vk_sync_destroy(&dev->vk, temporary);
+      return result;
+   }
+
+   if (temporary != NULL) {
+      vk_fence_reset_temporary(&dev->vk, fence);
+      fence->temporary = temporary;
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetFenceWin32HandleKHR(
+   VkDevice _device, const VkFenceGetWin32HandleInfoKHR *pGetWin32HandleInfo,
+   HANDLE *pHandle)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pGetWin32HandleInfo->fence);
+
+   if (pGetWin32HandleInfo->handleType !=
+       VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   struct vk_sync *sync = vk_fence_get_active_sync(fence);
+   VkResult result = vk_sync_export_win32_handle(&dev->vk, sync, pHandle);
+   if (result != VK_SUCCESS)
+      return result;
+
+   vk_fence_reset_temporary(&dev->vk, fence);
+   return VK_SUCCESS;
+}
+#endif /* _WIN32 */
 
 /* Windows builds run on the unified WDDM D3DKMT winsys across M1-M6. */
 bool

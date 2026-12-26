@@ -6121,7 +6121,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             const bool foreign_done =
                s->foreign_signal_val == 0 ||
                (s->cpu_va != NULL && *s->cpu_va >= s->foreign_signal_val);
-            if (s->last_signal_ctx == dctx->hContext &&
+            if (!s->shared && s->last_signal_ctx == dctx->hContext &&
                 wval <= s->last_signal_val && foreign_done) {
                elided_self_wait = true;
                continue;
@@ -6592,7 +6592,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       const bool foreign_done =
          s->foreign_signal_val == 0 ||
          (s->cpu_va != NULL && *s->cpu_va >= s->foreign_signal_val);
-      if (s->last_signal_ctx == ctx->hContext &&
+      if (!s->shared && s->last_signal_ctx == ctx->hContext &&
           wval <= s->last_signal_val && foreign_done) {
          elided_self_wait = true;
          continue;
