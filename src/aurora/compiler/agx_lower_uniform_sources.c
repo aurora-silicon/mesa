@@ -352,13 +352,14 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
          return src_index == 0 && is_64 && memory_base;
       return false;
    case AGX_OPCODE_ST_VARY:
-      /* G17P's vertex output store reads a 16-bit index from the uniform
-       * file (agx3_vary_uvsw_uniform_index) and can stage an aligned 32-bit
+      /* AGX3B/AGX3C vertex output stores read a 16-bit index from the uniform
+       * file (agx3_vary_uvsw_uniform_index) and stage an aligned 32-bit
        * uniform value directly via agx3_stage_copy_uniform(). */
-      if (encoding != AGX_ISA_ENCODING_AGX3B)
+      if (encoding != AGX_ISA_ENCODING_AGX3B &&
+          encoding != AGX_ISA_ENCODING_AGX3C)
          return false;
       if (src_index == 0)
-         return size == AGX_SIZE_16;
+         return size == AGX_SIZE_16 && value < 512;
       return src_index == 1 && size == AGX_SIZE_32 && !(value & 1) &&
              value < 512;
    case AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3:
@@ -2609,13 +2610,17 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_channels(I->src[0]) != 1 || I->src[s].abs ||
                I->src[s].neg || I->src[s].memory)));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
+         const bool is_pub_tex =
+            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+            I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
          const bool copy_st_vary_uniform =
-            ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-              I->op == AGX_OPCODE_ST_VARY && s == 1) ||
-             ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+            (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-              I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) &&
-            ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+              I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+             is_pub_tex) &&
+            ((is_pub_tex &&
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
               ctx->key->dev.emit_agx3d) ||
              ctx->is_preamble || I->src[s].abs || I->src[s].neg ||
              I->src[s].memory || agx_channels(I->src[s]) != 1);

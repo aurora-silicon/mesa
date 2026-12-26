@@ -5212,8 +5212,14 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_ST_VARY, 1, 0,
                                           AGX_SIZE_16));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_ST_VARY, 1, 0,
+                                         AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
-                                          AGX_OPCODE_ST_VARY, 1, 0,
+                                          AGX_OPCODE_ST_VARY, 1, 1,
+                                          AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                          AGX_OPCODE_ST_VARY, 1, 512,
                                           AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2,
                                           AGX_OPCODE_ST_VARY, 1, 0,
@@ -5253,7 +5259,7 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    EXPECT_NE(odd_u->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_NE(oob_u->src[1].type, AGX_INDEX_UNIFORM);
 
-   /* AGX3C must still materialize ST_VARY src[1] uniforms to GPRs. */
+   /* AGX3C also retains aligned ST_VARY src[1] uniforms for direct staging. */
    agx_shader_key m5_key = {};
    m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    m5_key.dev.chip = AGX_CHIP_G17G;
@@ -5262,8 +5268,12 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    b_m5->shader->stage = MESA_SHADER_VERTEX;
    agx_instr *m5_st =
       agx_st_vary(b_m5, agx_immediate(0), agx_uniform(12, AGX_SIZE_32));
+   agx_instr *m5_neg =
+      agx_st_vary(b_m5, agx_immediate(1), agx_neg(agx_uniform(14, AGX_SIZE_32)));
    agx_lower_uniform_sources(b_m5->shader);
-   EXPECT_NE(m5_st->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_st->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_st->src[1].value, 12u);
+   EXPECT_NE(m5_neg->src[1].type, AGX_INDEX_UNIFORM);
 
    ralloc_free(mem);
 }

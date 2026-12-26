@@ -117,7 +117,8 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
-         } else if ((enc == AGX_ISA_ENCODING_AGX3B &&
+         } else if (((enc == AGX_ISA_ENCODING_AGX3B ||
+                      enc == AGX_ISA_ENCODING_AGX3C) &&
                      I->op == AGX_OPCODE_ST_VARY && s == 1) ||
                     ((enc == AGX_ISA_ENCODING_AGX3B ||
                       enc == AGX_ISA_ENCODING_AGX3C) &&
