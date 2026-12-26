@@ -26478,11 +26478,13 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
                            MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
               state->rs->provoking_vertex ==
                  VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
-         hk_vs_link_key_build(dev, hw, true, prim, flatshade_first, false,
-                              AGX_INDEX_SIZE_U32, false, vi, vi_strides, NULL,
-                              vi_robustness, &key);
-         hk_uvs_fs_masks(hw, fs, &key.uvs_flat, &key.uvs_linear);
-         hk_prelink_fast_linked(dev, hw, &key);
+         for (struct hk_shader *s = hw; s; s = s->single_instance_variant) {
+            hk_vs_link_key_build(dev, s, true, prim, flatshade_first, false,
+                                 AGX_INDEX_SIZE_U32, false, vi, vi_strides,
+                                 NULL, vi_robustness, &key);
+            hk_uvs_fs_masks(s, fs, &key.uvs_flat, &key.uvs_linear);
+            hk_prelink_fast_linked(dev, s, &key);
+         }
       }
    }
 
@@ -39434,6 +39436,151 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    *can_merge_runs_out = true;
 }
 
+static void
+hk_agx3_note_extra_vs_render_resources(struct hk_cmd_buffer *cmd,
+                                       struct hk_cs *cs,
+                                       struct hk_shader *si_vs,
+                                       struct hk_linked_shader *linked_si_vs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_reserve_scratch(cmd, cs, si_vs);
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      const uint32_t vertex = MAX2(linked_si_vs->b.scratch_size,
+                                   linked_si_vs->b.agx3_spectpr_scratch_size);
+      const uint32_t secondary =
+         hk_m5_vertex_secondary_storage(&linked_si_vs->b);
+      cs->m5_vertex_tps |= vertex != 0 || si_vs->b.info.scratch_size ||
+                           si_vs->b.info.preamble_scratch_size;
+      hk_m5_note_render_stage_resource(dev, cs, false, vertex, secondary);
+   } else if (agx_chip_is_agx3d(dev->dev.chip)) {
+      const uint32_t raw_scratch =
+         MAX2(linked_si_vs->b.scratch_size,
+              linked_si_vs->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch = raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      hk_g18_note_render_stage_resources(
+         &cs->g18_render_resources, false, linked_si_vs->b.nr_gprs, scratch,
+         DIV_ROUND_UP(linked_si_vs->b.g17p_compiler_d, 2u));
+   }
+}
+
+static bool
+hk_agx3_pack_static_main_vdm_state_update(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *hw_vs,
+   enum agx_vdm_state_update_draw_path draw_path, bool rasterization_enabled,
+   uint8_t main_upd_bytes_out[AGX_VDM_STATE_UPDATE_LENGTH],
+   uint32_t *main_pipe_raw_tmpl_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (!cs->agx3_vdm_vs_emitted_valid ||
+       cs->agx3_vdm_vs_emitted_len != AGX_VDM_STATE_UPDATE_LENGTH)
+      return false;
+
+   const struct agx_vdm_state_update_program_info *program =
+      hk_hw_vs_vdm_state_update(hw_vs, gfx->g17p_hoisted_preamble_va != 0);
+   if (!program)
+      return false;
+
+   uint64_t main_pipe = 0;
+   uint32_t unpacked_tmpl = 0;
+   if (!agx_vdm_state_vertex_pipeline_pair_unpack(
+          dev->dev.chip, cs->agx3_vdm_vs_emitted + 8, 8, &main_pipe,
+          &unpacked_tmpl) ||
+       main_pipe == 0 || (main_pipe & 0x3fu) != 0 ||
+       main_pipe >= (UINT64_C(1) << 48))
+      return false;
+
+   const uint32_t expected_tmpl =
+      program->template_info.raw_state_load_count_18 << 3;
+   if (unpacked_tmpl != expected_tmpl)
+      return false;
+
+   struct agx_vdm_state_update_draw_info upd_info = {
+      .source_layout = hk_agx3_vdm_live_source_layout(
+         program, cs->agx3_active_context_selector_valid, true),
+      .draw_path = draw_path,
+      .rasterization_enabled = rasterization_enabled,
+      .raw_provoking_selector = gfx->provoking,
+      .template_info = program->template_info,
+   };
+   upd_info.template_info.pipeline = main_pipe;
+   upd_info.template_info.raw_vs_output_flag_6 = gfx->generate_primitive_id;
+   upd_info.template_info.raw_vs_output_count_1_extra =
+      gfx->generate_primitive_id;
+   upd_info.template_info.raw_active_context_selector =
+      cs->agx3_raw_active_context_selector;
+
+   struct agx_vdm_state_update upd;
+   if (!hk_agx3_encode_vdm_state_update_draw(dev->dev.chip, &upd_info, &upd) ||
+       upd.length != AGX_VDM_STATE_UPDATE_LENGTH ||
+       memcmp(cs->agx3_vdm_vs_emitted, upd.bytes,
+              AGX_VDM_STATE_UPDATE_LENGTH) != 0)
+      return false;
+
+   memcpy(main_upd_bytes_out, upd.bytes, AGX_VDM_STATE_UPDATE_LENGTH);
+   *main_pipe_raw_tmpl_out = expected_tmpl;
+   return true;
+}
+
+static bool
+hk_agx3_pack_si_vdm_state_update(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *si_vs,
+   const uint8_t main_upd_bytes[AGX_VDM_STATE_UPDATE_LENGTH],
+   enum agx_vdm_state_update_draw_path draw_path, bool rasterization_enabled,
+   uint32_t *si_word1_out, uint32_t *si_pipe_raw_tmpl_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct agx_vdm_state_update_program_info *program =
+      hk_hw_vs_vdm_state_update(si_vs, false);
+   if (!program)
+      return false;
+
+   const uint64_t dummy_pipe = 0x40;
+   struct agx_vdm_state_update_draw_info upd_info = {
+      .source_layout = hk_agx3_vdm_live_source_layout(
+         program, cs->agx3_active_context_selector_valid, true),
+      .draw_path = draw_path,
+      .rasterization_enabled = rasterization_enabled,
+      .raw_provoking_selector = gfx->provoking,
+      .template_info = program->template_info,
+   };
+   upd_info.template_info.pipeline = dummy_pipe;
+   upd_info.template_info.raw_vs_output_flag_6 = gfx->generate_primitive_id;
+   upd_info.template_info.raw_vs_output_count_1_extra =
+      gfx->generate_primitive_id;
+   upd_info.template_info.raw_active_context_selector =
+      cs->agx3_raw_active_context_selector;
+
+   struct agx_vdm_state_update si_upd;
+   if (!hk_agx3_encode_vdm_state_update_draw(dev->dev.chip, &upd_info,
+                                             &si_upd) ||
+       si_upd.length != AGX_VDM_STATE_UPDATE_LENGTH)
+      return false;
+
+   /* GPU builders patch only word 1 (TI IPR count) and words 2..3 (vertex
+    * pipeline VA + TI spill template). Words 0 and 4..6 must match the main
+    * VDM_STATE_UPDATE record byte-for-byte. */
+   if (memcmp(main_upd_bytes, si_upd.bytes, 4) != 0 ||
+       memcmp(main_upd_bytes + 16, si_upd.bytes + 16, 12) != 0)
+      return false;
+
+   const uint32_t si_raw_tmpl =
+      program->template_info.raw_state_load_count_18 << 3;
+   struct agx_vdm_state_vertex_pipeline_pair expected_pair;
+   if (!agx_vdm_state_vertex_pipeline_pair_pack(
+          dev->dev.chip, dummy_pipe, si_raw_tmpl, &expected_pair) ||
+       memcmp(si_upd.bytes + 8, expected_pair.bytes,
+              sizeof(expected_pair.bytes)) != 0)
+      return false;
+
+   memcpy(si_word1_out, si_upd.bytes + 4, sizeof(uint32_t));
+   *si_pipe_raw_tmpl_out = si_raw_tmpl;
+   return true;
+}
+
 /* Build records first_record..first_record + max_draw_count - 1 of a
  * multi-draw. `in` is the first of them; the count at count_addr is the whole
  * draw's. */
@@ -39581,6 +39728,19 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    struct agx_bo *sub_ioto_bo = NULL;
    struct hk_linked_shader *linked_hw_vs = NULL;
 
+   struct hk_shader *si_vs = NULL;
+   struct hk_linked_shader *linked_si_vs = NULL;
+   bool si_active = false;
+   uint32_t si_vdm_word1 = 0;
+   uint32_t si_pipe_raw_tmpl = 0;
+   uint64_t si_static_prog_va = 0;
+   uint64_t si_ioto_template_gpu = 0;
+   uint32_t si_ioto_copy_dwords = 0;
+   uint32_t si_ioto_stride_B = 0;
+   struct libagx_indirect_ioto_reloc si_relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
+   uint32_t si_reloc_count = 0;
+   uint64_t vs_si_desc_gpu = 0;
+
    uint64_t coalesced_cmds_gpu = 0;
    uint64_t ioto_out_gpu = 0;
    uint64_t draw_ids_gpu = 0;
@@ -39600,6 +39760,32 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (require_coalesce && !coalesce)
       goto fallback;
 
+   const enum agx_vdm_state_update_draw_path draw_path =
+      first_draw.indexed ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
+                         : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED;
+   const bool rasterization_enabled = hk_native_vertex_template_enabled(
+      hk_rast_discard(cmd), hw_vs->info.writes_external_memory,
+      hk_g17p_xfb_vertex_side_effects(cmd, hw_vs));
+
+   if (hw_vs && hw_vs == sw_vs &&
+       hw_vs == &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW] &&
+       hw_vs->single_instance_variant &&
+       hw_vs->single_instance_variant->compiled) {
+      struct hk_fast_link_key_vs si_key;
+      hk_fill_fast_link_key_vs(cmd, hw_vs->single_instance_variant,
+                               hw_vs->single_instance_variant,
+                               first_draw.indexed, first_draw.index_size,
+                               first_draw.restart, &si_key);
+      linked_si_vs =
+         hk_get_fast_linked(dev, hw_vs->single_instance_variant, &si_key);
+      if (linked_si_vs && !linked_si_vs->sw_indexing && linked_si_vs->b.bo &&
+          linked_si_vs->b.bo->va) {
+         si_vs = hw_vs->single_instance_variant;
+      } else {
+         linked_si_vs = NULL;
+      }
+   }
+
    if (republishes) {
       /* GPU-written Ioto programs live in EXEC memory that may be recycled
        * across renders, so the render-start VDM barrier must invalidate the
@@ -39609,12 +39795,6 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          goto fallback;
 
       linked_hw_vs = hk_linked_hw_vs(cmd, hw_vs, sw_vs, linked_vs);
-      const enum agx_vdm_state_update_draw_path draw_path =
-         first_draw.indexed ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
-                            : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED;
-      const bool rasterization_enabled = hk_native_vertex_template_enabled(
-         hk_rast_discard(cmd), hw_vs->info.writes_external_memory,
-         hk_g17p_xfb_vertex_side_effects(cmd, hw_vs));
       const struct hk_g17p_vdm_update_key *memo =
          &gfx->g17p_vdm_update_memo.key;
       if (!linked_hw_vs || !gfx->g17p_vdm_update_memo.valid ||
@@ -39645,6 +39825,42 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       memcpy(vdm_tmpl + vdm_pos, upd->bytes, upd->length);
       vdm_pipeline_word_off = 2u;
       vdm_pos += upd->length;
+
+      if (si_vs && !hk_agx3_pack_si_vdm_state_update(
+                      cmd, cs, si_vs, vdm_tmpl, draw_path,
+                      rasterization_enabled, &si_vdm_word1,
+                      &si_pipe_raw_tmpl)) {
+         si_vs = NULL;
+         linked_si_vs = NULL;
+      }
+   } else if (si_vs) {
+      uint8_t main_upd_bytes[AGX_VDM_STATE_UPDATE_LENGTH];
+      uint32_t main_static_tmpl = 0;
+      if (vdm_pos + AGX_VDM_STATE_UPDATE_LENGTH <= sizeof(vdm_tmpl) &&
+          hk_agx3_pack_static_main_vdm_state_update(
+             cmd, cs, hw_vs, draw_path, rasterization_enabled, main_upd_bytes,
+             &main_static_tmpl) &&
+          hk_agx3_pack_si_vdm_state_update(
+             cmd, cs, si_vs, main_upd_bytes, draw_path, rasterization_enabled,
+             &si_vdm_word1, &si_pipe_raw_tmpl) &&
+          hk_agx3_indirect_ioto_prepare_variant(
+             cmd, si_vs, linked_si_vs, in, stride, param_offset_B, 0,
+             max_draw_count, false, &si_static_prog_va, &si_ioto_template_gpu,
+             &si_ioto_copy_dwords, &si_ioto_stride_B, si_relocs,
+             &si_reloc_count) &&
+          si_static_prog_va != 0 && si_ioto_copy_dwords == 0) {
+         memcpy(vdm_tmpl + vdm_pos, main_upd_bytes,
+                AGX_VDM_STATE_UPDATE_LENGTH);
+         vdm_pipeline_word_off = 2u;
+         vdm_pipeline_raw_template = main_static_tmpl;
+         vdm_pos += AGX_VDM_STATE_UPDATE_LENGTH;
+         si_active = true;
+      } else if (vk_command_buffer_has_error(&cmd->vk)) {
+         goto fallback_err;
+      } else {
+         si_vs = NULL;
+         linked_si_vs = NULL;
+      }
    }
 
    const uint32_t body_off = vdm_pos;
@@ -39745,6 +39961,24 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
              max_draw_count, &ioto_template_gpu, &ioto_copy_dwords,
              &ioto_stride_B, relocs, &reloc_count))
          goto fallback;
+
+      if (si_vs) {
+         if (hk_agx3_indirect_ioto_prepare_variant(
+                cmd, si_vs, linked_si_vs, coalesce ? coalesced_cmds_gpu : in,
+                coalesce ? cmd_size : stride, param_offset_B, draw_ids_gpu,
+                max_draw_count, true, &si_static_prog_va,
+                &si_ioto_template_gpu, &si_ioto_copy_dwords, &si_ioto_stride_B,
+                si_relocs, &si_reloc_count)) {
+            si_active = true;
+            if (!si_static_prog_va)
+               ioto_stride_B = MAX2(ioto_stride_B, si_ioto_stride_B);
+         } else if (vk_command_buffer_has_error(&cmd->vk)) {
+            goto fallback_err;
+         } else {
+            si_vs = NULL;
+            linked_si_vs = NULL;
+         }
+      }
       why = "vertex program memory";
 
       total_ioto_B = (size_t)max_draw_count * ioto_stride_B;
@@ -39927,6 +40161,22 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (!vdm_template_gpu)
       goto fallback;
 
+   if (si_active) {
+      struct libagx_indirect_vs_si_desc si_desc = {
+         .ioto_template = si_ioto_template_gpu,
+         .static_prog_va = si_static_prog_va,
+         .ioto_copy_dwords = si_ioto_copy_dwords,
+         .reloc_count = si_reloc_count,
+         .vdm_word1 = si_vdm_word1,
+         .vdm_pipeline_raw_template = si_pipe_raw_tmpl,
+      };
+      if (si_reloc_count)
+         memcpy(si_desc.relocs, si_relocs, si_reloc_count * sizeof(si_relocs[0]));
+      vs_si_desc_gpu = hk_pool_upload(cmd, &si_desc, sizeof(si_desc), 8);
+      if (!vs_si_desc_gpu)
+         goto fallback;
+   }
+
    for (uint32_t s = 0; s < num_slices; ++s) {
       const uint32_t draw_base = slices[s].draw_base;
       const uint64_t slice_return_compact =
@@ -39946,6 +40196,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
                ? (draw_ids_gpu + (uint64_t)draw_base * sizeof(uint32_t))
                : 0,
          .predicate_buffer = predicate_addr,
+         .vs_si_desc = vs_si_desc_gpu,
          .max_draw_count = slices[s].draws,
          .in_stride_B = stride,
          .vdm_record_dwords = vdm_record_dwords,
@@ -40033,6 +40284,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
                                                sizeof(uint32_t));
    }
    hk_m5_note_render_resources(cmd, cs);
+   if (si_active)
+      hk_agx3_note_extra_vs_render_resources(cmd, cs, si_vs, linked_si_vs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
       hk_frame_anatomy_note_vs(cs, hw_vs);
@@ -40081,13 +40334,14 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (overlap && cmd->current_cs.pre_gfx)
       cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
-   if (republishes) {
+   if (republishes || si_active) {
       /* The GPU-built sub-stream ends on the last draw's vertex program rather
        * than draw 0's; clear host draw-ID/loader caches so a subsequent draw
        * in the same render pass cannot reuse draw 0's state. */
       gfx->g17p_draw_id_host_valid = false;
       gfx->g17p_ioto[0].loader_program = 0;
       gfx->g17p_ioto[0].history_count = 0;
+      hk_agx3_direct_draw_fast_drop(gfx);
    }
    return true;
 
@@ -41928,6 +42182,34 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
                                 &vs_dynamic, &vs_needs_roots))
       goto fallback;
 
+   struct hk_shader *si_vs = NULL;
+   struct hk_linked_shader *linked_si_vs = NULL;
+   bool si_vs_dynamic = false;
+   bool si_vs_needs_roots = false;
+   if (hw_vs == sw_vs &&
+       hw_vs == &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW] &&
+       hw_vs->single_instance_variant &&
+       hw_vs->single_instance_variant->compiled) {
+      struct hk_fast_link_key_vs si_key;
+      hk_fill_fast_link_key_vs(cmd, hw_vs->single_instance_variant,
+                               hw_vs->single_instance_variant,
+                               first_draw.indexed, first_draw.index_size,
+                               first_draw.restart, &si_key);
+      linked_si_vs =
+         hk_get_fast_linked(dev, hw_vs->single_instance_variant, &si_key);
+      if (linked_si_vs && !linked_si_vs->sw_indexing && linked_si_vs->b.bo &&
+          linked_si_vs->b.bo->va &&
+          hk_agx3_dgc_stage_probe(cmd, hw_vs->single_instance_variant,
+                                  linked_si_vs, &stage_in, &si_vs_dynamic,
+                                  &si_vs_needs_roots)) {
+         si_vs = hw_vs->single_instance_variant;
+      } else {
+         linked_si_vs = NULL;
+         si_vs_dynamic = false;
+         si_vs_needs_roots = false;
+      }
+   }
+
    bool fs_dynamic = false;
    bool fs_needs_roots = false;
    if (!hk_fs_ignores_generated_tokens(cmd, eff_fs) ||
@@ -41941,10 +42223,17 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    }
 
    const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
-   const bool need_roots = vs_needs_roots || fs_needs_roots;
-   if ((need_roots || (fs_dynamic && fs_late_lazy)) &&
-       (!gfx->root || !gfx->root_cpu || !gfx->root_size ||
-        (gfx->root & 7u) != 0 || (gfx->root_size & 3u) != 0))
+   const bool roots_usable = gfx->root && gfx->root_cpu && gfx->root_size &&
+                             (gfx->root & 7u) == 0 &&
+                             (gfx->root_size & 3u) == 0;
+   if (si_vs && si_vs_needs_roots && !roots_usable) {
+      si_vs = NULL;
+      linked_si_vs = NULL;
+      si_vs_dynamic = false;
+      si_vs_needs_roots = false;
+   }
+   const bool need_roots = vs_needs_roots || si_vs_needs_roots || fs_needs_roots;
+   if ((need_roots || (fs_dynamic && fs_late_lazy)) && !roots_usable)
       goto fallback;
 
    /* Build per-sequence VDM template: [VS State Update] [FS PPP Update] [Draw] */
@@ -41952,19 +42241,23 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    uint32_t vdm_pos = 0;
    uint32_t vdm_vs_pipe_word_off = UINT32_MAX;
    uint32_t vdm_vs_pipe_raw_tmpl = 0;
+   uint32_t si_vdm_word1 = 0;
+   uint32_t si_pipe_raw_tmpl = 0;
+   uint64_t si_vs_static_prog_va = 0;
    uint32_t vdm_fs_ppp_word_off = UINT32_MAX;
    uint32_t fs_ppp_words[7] = {0};
    uint32_t fs_ppp_dwords = 0;
    uint32_t fs_ppp_pipe_raw_tmpl = 0;
    struct agx_ppp_hal200_fragment_fields fs_hal200_fields = {0};
 
+   const enum agx_vdm_state_update_draw_path draw_path =
+      first_draw.indexed ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
+                         : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED;
+   const bool rasterization_enabled = hk_native_vertex_template_enabled(
+      hk_rast_discard(cmd), hw_vs->info.writes_external_memory,
+      hk_g17p_xfb_vertex_side_effects(cmd, hw_vs));
+
    if (vs_dynamic) {
-      const enum agx_vdm_state_update_draw_path draw_path =
-         first_draw.indexed ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
-                            : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED;
-      const bool rasterization_enabled = hk_native_vertex_template_enabled(
-         hk_rast_discard(cmd), hw_vs->info.writes_external_memory,
-         hk_g17p_xfb_vertex_side_effects(cmd, hw_vs));
       const struct agx_vdm_state_update_program_info *program =
          hk_hw_vs_vdm_state_update(hw_vs, false);
       if (!program)
@@ -42021,6 +42314,56 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
       vdm_vs_pipe_word_off = vdm_pos / 4u + 2u;
       memcpy(vdm_tmpl + vdm_pos, upd.bytes, upd.length);
       vdm_pos += upd.length;
+
+      if (si_vs) {
+         bool si_vdm_ok = hk_agx3_pack_si_vdm_state_update(
+            cmd, cs, si_vs, vdm_tmpl, draw_path, rasterization_enabled,
+            &si_vdm_word1, &si_pipe_raw_tmpl);
+         if (si_vdm_ok && !si_vs_dynamic) {
+            if (!hk_agx3_publish_static_vs_ioto(cmd, si_vs, linked_si_vs,
+                                                &si_vs_static_prog_va)) {
+               if (vk_command_buffer_has_error(&cmd->vk))
+                  goto fallback_err;
+               si_vdm_ok = false;
+            }
+         }
+         if (!si_vdm_ok) {
+            si_vs = NULL;
+            linked_si_vs = NULL;
+            si_vs_dynamic = false;
+            si_vs_static_prog_va = 0;
+         }
+      }
+   } else if (si_vs) {
+      uint8_t main_upd_bytes[AGX_VDM_STATE_UPDATE_LENGTH];
+      uint32_t main_static_tmpl = 0;
+      bool si_vdm_ok =
+         vdm_pos + AGX_VDM_STATE_UPDATE_LENGTH <= sizeof(vdm_tmpl) &&
+         hk_agx3_pack_static_main_vdm_state_update(
+            cmd, cs, hw_vs, draw_path, rasterization_enabled, main_upd_bytes,
+            &main_static_tmpl) &&
+         hk_agx3_pack_si_vdm_state_update(cmd, cs, si_vs, main_upd_bytes,
+                                          draw_path, rasterization_enabled,
+                                          &si_vdm_word1, &si_pipe_raw_tmpl);
+      if (si_vdm_ok && !si_vs_dynamic) {
+         if (!hk_agx3_publish_static_vs_ioto(cmd, si_vs, linked_si_vs,
+                                             &si_vs_static_prog_va)) {
+            if (vk_command_buffer_has_error(&cmd->vk))
+               goto fallback_err;
+            si_vdm_ok = false;
+         }
+      }
+      if (si_vdm_ok) {
+         vdm_vs_pipe_word_off = vdm_pos / 4u + 2u;
+         vdm_vs_pipe_raw_tmpl = main_static_tmpl;
+         memcpy(vdm_tmpl + vdm_pos, main_upd_bytes,
+                AGX_VDM_STATE_UPDATE_LENGTH);
+         vdm_pos += AGX_VDM_STATE_UPDATE_LENGTH;
+      } else {
+         si_vs = NULL;
+         linked_si_vs = NULL;
+         si_vs_dynamic = false;
+      }
    }
 
    if (fs_dynamic) {
@@ -42178,6 +42521,36 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          goto fallback;
    }
 
+   struct libagx_dgc_ioto_reloc si_vs_relocs[LIBAGX_DGC_IOTO_MAX_RELOCS];
+   struct hk_agx3_dgc_ioto_stage_out si_vs_out = {.relocs = si_vs_relocs};
+   bool si_active = false;
+   if (si_vs) {
+      if (si_vs_dynamic) {
+         stage_in.roots_out = si_vs_needs_roots ? roots_out_gpu : 0;
+         stage_in.root_stride_B = si_vs_needs_roots ? root_stride_B : 0;
+         if (hk_agx3_dgc_ioto_prepare(cmd, si_vs, linked_si_vs, &stage_in,
+                                      &si_vs_out)) {
+            si_active = true;
+         } else if (vk_command_buffer_has_error(&cmd->vk)) {
+            goto fallback_err;
+         } else {
+            si_vs = NULL;
+            linked_si_vs = NULL;
+            si_vs_dynamic = false;
+         }
+      } else if (si_vs_static_prog_va) {
+         si_active = true;
+      } else if (hk_agx3_publish_static_vs_ioto(cmd, si_vs, linked_si_vs,
+                                                &si_vs_static_prog_va)) {
+         si_active = true;
+      } else if (vk_command_buffer_has_error(&cmd->vk)) {
+         goto fallback_err;
+      } else {
+         si_vs = NULL;
+         linked_si_vs = NULL;
+      }
+   }
+
    struct libagx_dgc_ioto_reloc fs_relocs[LIBAGX_DGC_IOTO_MAX_RELOCS];
    struct hk_agx3_dgc_ioto_stage_out fs_out = {.relocs = fs_relocs};
    if (fs_dynamic) {
@@ -42187,8 +42560,12 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          goto fallback;
    }
 
+   const bool any_vs_ioto = vs_dynamic || (si_active && si_vs_dynamic);
+   const uint32_t vs_ioto_stride_B =
+      MAX2(vs_dynamic ? vs_out.ioto_stride_B : 0u,
+           (si_active && si_vs_dynamic) ? si_vs_out.ioto_stride_B : 0u);
    const size_t vs_ioto_bytes =
-      vs_dynamic ? (size_t)count * vs_out.ioto_stride_B : 0;
+      any_vs_ioto ? (size_t)count * vs_ioto_stride_B : 0;
    const size_t fs_ioto_bytes =
       fs_dynamic ? (size_t)count * fs_out.ioto_stride_B : 0;
    const size_t total_ioto_B = vs_ioto_bytes + fs_ioto_bytes;
@@ -42241,7 +42618,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
           ioto_base_gpu >= va_limit || total_ioto_B > va_limit - ioto_base_gpu)
          goto fallback;
 
-      if (vs_dynamic)
+      if (any_vs_ioto)
          vs_ioto_out_gpu = ioto_base_gpu;
       if (fs_dynamic)
          fs_ioto_out_gpu = ioto_base_gpu + vs_ioto_bytes;
@@ -42349,6 +42726,25 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
       memcpy(dgc_desc_ptr.cpu, &dgc_desc, sizeof(dgc_desc));
    }
 
+   uint64_t vs_si_desc_gpu = 0;
+   if (si_active) {
+      struct libagx_dgc_vs_si_desc si_desc = {
+         .ioto_template = si_vs_dynamic ? si_vs_out.ioto_template_gpu : 0,
+         .static_prog_va = si_vs_dynamic ? 0 : si_vs_static_prog_va,
+         .ioto_copy_dwords = si_vs_dynamic ? si_vs_out.ioto_copy_dwords : 0,
+         .reloc_count = si_vs_dynamic ? si_vs_out.reloc_count : 0,
+         .vdm_word1 = si_vdm_word1,
+         .vdm_pipe_raw_tmpl = si_pipe_raw_tmpl,
+      };
+      if (si_vs_dynamic && si_vs_out.reloc_count) {
+         memcpy(si_desc.relocs, si_vs_relocs,
+                si_vs_out.reloc_count * sizeof(si_vs_relocs[0]));
+      }
+      vs_si_desc_gpu = hk_pool_upload(cmd, &si_desc, sizeof(si_desc), 8);
+      if (!vs_si_desc_gpu)
+         goto fallback;
+   }
+
    for (uint32_t s = 0; s < num_slices; ++s) {
       const uint32_t seq_base = slices[s].seq_base;
       const uint64_t slice_return_compact =
@@ -42395,15 +42791,16 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          .roots_out =
             need_roots ? (roots_out_gpu + (uint64_t)seq_base * root_stride_B)
                        : 0,
-         .vs_ioto_out = vs_dynamic
+         .vs_ioto_out = any_vs_ioto
                            ? (vs_ioto_out_gpu +
-                              (uint64_t)seq_base * vs_out.ioto_stride_B)
+                              (uint64_t)seq_base * vs_ioto_stride_B)
                            : 0,
          .vs_ioto_template = vs_dynamic ? vs_out.ioto_template_gpu : 0,
          .fs_ppp_out = slices[s].fs_ppp_gpu,
          .fs_ppp_compact = slices[s].fs_ppp_compact,
          .fs_desc = fs_desc_ptr.gpu,
          .predicate_buffer = predicate_addr,
+         .vs_si_desc = vs_si_desc_gpu,
          .max_count = slices[s].seqs,
          .seq_offset = seq_base,
          .in_stride_B = stride,
@@ -42413,7 +42810,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          .base_root_size_B = need_roots ? gfx->root_size : 0,
          .root_stride_B = root_stride_B,
          .vs_ioto_copy_dwords = vs_dynamic ? vs_out.ioto_copy_dwords : 0,
-         .vs_ioto_stride_B = vs_dynamic ? vs_out.ioto_stride_B : 0,
+         .vs_ioto_stride_B = any_vs_ioto ? vs_ioto_stride_B : 0,
          .vs_reloc_count = vs_dynamic ? vs_out.reloc_count : 0,
          .vdm_record_dwords = vdm_record_dwords,
          .vdm_vs_pipe_word_off = vdm_vs_pipe_word_off,
@@ -42456,7 +42853,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    hk_cs_invalidate_vdm_vertex_state(cs);
    if (g17p)
       cs->g17p_bind_tail.valid = false;
-   if (hal300 && (vs_dynamic || fs_dynamic))
+   if (hal300 && (vs_dynamic || si_active || fs_dynamic))
       cs->m5_ppp_emitted_valid = false;
    cs->g17p_primitive_bound = UINT64_MAX;
 
@@ -42489,6 +42886,8 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
                                                sizeof(uint32_t));
    }
    hk_m5_note_render_resources(cmd, cs);
+   if (si_active)
+      hk_agx3_note_extra_vs_render_resources(cmd, cs, si_vs, linked_si_vs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, fs);
       hk_frame_anatomy_note_vs(cs, hw_vs);
@@ -42558,10 +42957,11 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    if (unlikely(has_vb) && cmd->current_cs.pre_gfx)
       hk_cs_note_bda_access(cmd, cmd->current_cs.pre_gfx, false);
 
-   if (vs_dynamic) {
+   if (vs_dynamic || si_active) {
       gfx->g17p_draw_id_host_valid = false;
       gfx->g17p_ioto[0].loader_program = 0;
       gfx->g17p_ioto[0].history_count = 0;
+      hk_agx3_direct_draw_fast_drop(gfx);
    }
    if (fs_dynamic) {
       gfx->g17p_ioto[1].loader_program = 0;

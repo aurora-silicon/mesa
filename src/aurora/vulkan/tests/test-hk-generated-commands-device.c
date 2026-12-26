@@ -1025,13 +1025,25 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
 
    uint8_t *vs_ioto_host = NULL;
    if (orig.vs_ioto_out) {
-      CHECK(orig.vs_ioto_template != 0 && orig.vs_ioto_copy_dwords > 0 &&
-            orig.vs_ioto_stride_B > 0 && (orig.vs_ioto_stride_B & 0x3fu) == 0);
-      sim.vs_ioto_template = (uintptr_t)cpu_address(
-         cmd, orig.vs_ioto_template, orig.vs_ioto_copy_dwords * 4u);
+      CHECK(orig.vs_ioto_stride_B > 0 && (orig.vs_ioto_stride_B & 0x3fu) == 0);
+      if (orig.vs_ioto_template && orig.vs_ioto_copy_dwords) {
+         sim.vs_ioto_template = (uintptr_t)cpu_address(
+            cmd, orig.vs_ioto_template, orig.vs_ioto_copy_dwords * 4u);
+      }
       vs_ioto_host =
          alloc_aligned_zero(64, (size_t)orig.max_count * orig.vs_ioto_stride_B);
       sim.vs_ioto_out = (uintptr_t)vs_ioto_host;
+   }
+
+   struct libagx_dgc_vs_si_desc vs_si_sim = {0};
+   if (orig.vs_si_desc) {
+      memcpy(&vs_si_sim, cpu_address(cmd, orig.vs_si_desc, sizeof(vs_si_sim)),
+             sizeof(vs_si_sim));
+      if (vs_si_sim.ioto_template && vs_si_sim.ioto_copy_dwords) {
+         vs_si_sim.ioto_template = (uintptr_t)cpu_address(
+            cmd, vs_si_sim.ioto_template, vs_si_sim.ioto_copy_dwords * 4u);
+      }
+      sim.vs_si_desc = (uintptr_t)&vs_si_sim;
    }
 
    struct libagx_dgc_fs_desc fs_orig = {0}, fs_sim = {0};

@@ -1316,6 +1316,468 @@ test_gpu_vdm_builder_raw32(void)
    }
 }
 
+static void
+apply_indirect_relocs_expected(uint8_t *dst, const uint8_t *tmpl,
+                               uint32_t len_B,
+                               const struct libagx_indirect_ioto_reloc *relocs,
+                               uint32_t reloc_count, uint64_t params_va,
+                               uint64_t draw_id_va)
+{
+   memcpy(dst, tmpl, len_B);
+   for (uint32_t r = 0; r < reloc_count; ++r) {
+      const struct libagx_indirect_ioto_reloc *rel = &relocs[r];
+      const uint64_t val =
+         (rel->kind == 0u ? params_va : draw_id_va) + rel->delta;
+      const uint32_t lo = (uint32_t)val;
+      const uint32_t hi = (uint32_t)(val >> 32);
+      if (rel->short_mask == LIBAGX_INDIRECT_IOTO_RELOC_RAW32) {
+         memcpy(dst + rel->offset, &lo, sizeof(lo));
+      } else {
+         const uint64_t lo_w =
+            rel->dest_lo | agx_ioto_load_ldimm_long_immediate(lo);
+         memcpy(dst + rel->offset, &lo_w, sizeof(lo_w));
+         if (rel->short_mask & 2u) {
+            const uint16_t hi_w = (uint16_t)(rel->dest_hi | (hi << 9));
+            memcpy(dst + rel->offset + 8u, &hi_w, sizeof(hi_w));
+         } else {
+            const uint64_t hi_w =
+               rel->dest_hi | agx_ioto_load_ldimm_long_immediate(hi);
+            memcpy(dst + rel->offset + 8u, &hi_w, sizeof(hi_w));
+         }
+      }
+   }
+}
+
+static void
+test_gpu_vdm_single_instance(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+   };
+   const uint32_t main_word1 = 0x11223344u;
+   const uint32_t si_word1 = 0x55667788u;
+   const uint32_t main_raw_tmpl = 3u << 3;
+   const uint32_t si_raw_tmpl = 5u << 3;
+   const uint64_t main_static_va = UINT64_C(0x1000040000);
+   const uint64_t si_static_va = UINT64_C(0x1000080040);
+   const uint64_t index_va = UINT64_C(0x1500002000);
+   const uint64_t return_compact = UINT64_C(0x0012345678);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      const enum agx_chip chip = chips[ci];
+      const bool raw32 = chip == AGX_CHIP_G18G;
+
+      /* 1. Non-coalesced: dynamic/dynamic, static/static, dynamic/static,
+       *    indexed & non-indexed, with & without DrawIndirectCount. */
+      for (unsigned mode = 0; mode < 3u; ++mode) {
+         const bool main_dyn = mode != 1u;
+         const bool si_dyn = mode == 0u;
+         if (raw32 && (main_dyn || si_dyn))
+            continue;
+
+         for (unsigned indexed = 0; indexed < 2u; ++indexed) {
+            const uint32_t in_stride = indexed ? 20u : 16u;
+            const uint32_t param_off = indexed ? 12u : 8u;
+            uint32_t in_cmds_idx[6][5] = {
+               {6u, 0u, 0u, 0u, 0u},   /* instanceCount == 0 -> main */
+               {6u, 1u, 0u, 4u, 7u},   /* instanceCount == 1, firstInst=7 -> si */
+               {6u, 2u, 6u, 0u, 11u},  /* instanceCount == 2 -> main */
+               {9u, 1u, 12u, 2u, 42u}, /* instanceCount == 1, firstInst=42 -> si */
+               {3u, 5u, 21u, 0u, 3u},  /* instanceCount == 5 -> main */
+               {6u, 1u, 24u, 8u, 99u}, /* instanceCount == 1, firstInst=99 -> si */
+            };
+            uint32_t in_cmds_ni[6][4];
+            for (unsigned d = 0; d < 6u; ++d) {
+               in_cmds_ni[d][0] = in_cmds_idx[d][0];
+               in_cmds_ni[d][1] = in_cmds_idx[d][1];
+               in_cmds_ni[d][2] = d * 3u;
+               in_cmds_ni[d][3] = in_cmds_idx[d][4];
+            }
+            const uintptr_t in_buf_addr =
+               indexed ? (uintptr_t)in_cmds_idx : (uintptr_t)in_cmds_ni;
+
+            uint8_t vdm_tmpl[160] __attribute__((aligned(16)));
+            memset(vdm_tmpl, 0, sizeof(vdm_tmpl));
+            struct agx_vdm_state_vertex_pipeline_pair pair;
+            CHECK(agx_vdm_state_vertex_pipeline_pair_pack(
+               chip, main_static_va, main_raw_tmpl, &pair));
+            for (unsigned i = 0; i < AGX_VDM_STATE_UPDATE_LENGTH; ++i)
+               vdm_tmpl[i] = (uint8_t)(0xa0u + i);
+            memcpy(vdm_tmpl + 4, &main_word1, sizeof(main_word1));
+            memcpy(vdm_tmpl + 8, pair.bytes, sizeof(pair.bytes));
+            uint32_t pos = AGX_VDM_STATE_UPDATE_LENGTH;
+            const uint32_t body_off = pos;
+
+            if (indexed) {
+               struct agx_vdm_index_list_indirect_indexed pkt;
+               const struct agx_vdm_index_list_indirect_indexed_info info = {
+                  .primitive = AGX_PRIMITIVE_TRIANGLES,
+                  .restart_enable = false,
+                  .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+                  .index_buffer = index_va,
+                  .indirect_buffer = in_buf_addr,
+               };
+               CHECK(agx_vdm_index_list_indirect_indexed_pack(
+                  agx_vdm_index_list_record_chip(chip), &info, &pkt));
+               memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+               pos += pkt.length;
+            } else {
+               struct agx_vdm_index_list_indirect_nonindexed pkt;
+               const struct agx_vdm_index_list_indirect_nonindexed_info info = {
+                  .primitive = AGX_PRIMITIVE_TRIANGLES,
+                  .indirect_buffer = in_buf_addr,
+               };
+               CHECK(agx_vdm_index_list_indirect_nonindexed_pack(
+                  agx_vdm_index_list_record_chip(chip), &info, &pkt));
+               memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+               pos += pkt.length;
+            }
+            const uint32_t vdm_record_dwords = pos / 4u;
+            const uint32_t vdm_indirect_word_off =
+               body_off / 4u + (indexed ? 4u : 1u);
+
+            uint8_t main_ioto[80] __attribute__((aligned(16)));
+            uint8_t si_ioto[96] __attribute__((aligned(16)));
+            memset(main_ioto, 0x33, sizeof(main_ioto));
+            memset(si_ioto, 0x77, sizeof(si_ioto));
+            const uint32_t main_len = 64u;
+            const uint32_t si_len = 80u;
+            const uint32_t ioto_stride_B = 128u;
+
+            struct libagx_indirect_vs_si_desc si_desc = {
+               .static_prog_va = si_dyn ? 0u : si_static_va,
+               .ioto_template = si_dyn ? (uintptr_t)si_ioto : 0u,
+               .vdm_word1 = si_word1,
+               .vdm_pipeline_raw_template = si_raw_tmpl,
+               .ioto_copy_dwords = si_dyn ? si_len / 4u : 0u,
+               .reloc_count = si_dyn ? 2u : 0u,
+               .relocs = {
+                  {
+                     .dest_lo = agx_ioto_load_ldimm_long_dest(8),
+                     .dest_hi = agx_ioto_load_ldimm_long_dest(10),
+                     .delta = 4u,
+                     .offset = 16u,
+                     .kind = 0u,
+                     .short_mask = 0u,
+                  },
+                  {
+                     .dest_lo = agx_ioto_load_ldimm_long_dest(12),
+                     .dest_hi = agx_ioto_load_ldimm_long_dest(14),
+                     .delta = 0u,
+                     .offset = 48u,
+                     .kind = 1u,
+                     .short_mask = 0u,
+                  },
+               },
+            };
+
+            const uint32_t run_counts[] = {0u, 3u, 6u, 10u};
+            for (unsigned rc_i = 0; rc_i < ARRAY_SIZE(run_counts); ++rc_i) {
+               uint32_t count_val = run_counts[rc_i];
+               const bool with_count = rc_i != 2u;
+               const uint32_t draw_id_base = 100u;
+               const uint32_t expected_count =
+                  with_count ? MIN2(count_val, 6u) : 6u;
+               if (with_count)
+                  count_val += draw_id_base;
+
+               uint32_t sub_vdm[8 * 40] __attribute__((aligned(16)));
+               uint8_t ioto_out[8 * 128] __attribute__((aligned(64)));
+               uint32_t draw_ids[8] __attribute__((aligned(16)));
+               memset(sub_vdm, 0xaa, sizeof(sub_vdm));
+               memset(ioto_out, 0xcc, sizeof(ioto_out));
+               memset(draw_ids, 0xee, sizeof(draw_ids));
+
+               struct libagx_indirect_vdm_desc desc = {
+                  .sub_vdm = (uintptr_t)sub_vdm,
+                  .vdm_template = (uintptr_t)vdm_tmpl,
+                  .in_buffer = in_buf_addr,
+                  .count_buffer = with_count ? (uintptr_t)&count_val : 0u,
+                  .return_link_compact = return_compact,
+                  .ioto_out = (main_dyn || si_dyn) ? (uintptr_t)ioto_out : 0u,
+                  .ioto_template = main_dyn ? (uintptr_t)main_ioto : 0u,
+                  .draw_ids_out =
+                     (main_dyn || si_dyn) ? (uintptr_t)draw_ids : 0u,
+                  .vs_si_desc = (uintptr_t)&si_desc,
+                  .max_draw_count = 6u,
+                  .in_stride_B = in_stride,
+                  .vdm_record_dwords = vdm_record_dwords,
+                  .vdm_indirect_word_off = vdm_indirect_word_off,
+                  .vdm_pipeline_word_off = 2u,
+                  .vdm_pipeline_raw_template = main_raw_tmpl,
+                  .param_offset_B = param_off,
+                  .ioto_copy_dwords = main_dyn ? main_len / 4u : 0u,
+                  .ioto_stride_B = ioto_stride_B,
+                  .reloc_count = main_dyn ? 2u : 0u,
+                  .draw_id_base = draw_id_base,
+                  .relocs = {
+                     {
+                        .dest_lo = agx_ioto_load_ldimm_long_dest(4),
+                        .dest_hi = agx_ioto_load_ldimm_long_dest(6),
+                        .delta = 0u,
+                        .offset = 8u,
+                        .kind = 0u,
+                        .short_mask = 0u,
+                     },
+                     {
+                        .dest_lo = agx_ioto_load_ldimm_long_dest(10),
+                        .dest_hi = agx_ioto_load_ldimm_long_dest(12),
+                        .delta = 0u,
+                        .offset = 32u,
+                        .kind = 1u,
+                        .short_mask = 0u,
+                     },
+                  },
+               };
+
+               for (uint32_t tid = 0;
+                    tid < (6u + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW; ++tid)
+                  libagx_build_indirect_vdm_sublane(&desc, tid);
+
+               for (uint32_t i = 0; i < expected_count; ++i) {
+                  const bool is_si = in_cmds_idx[i][1] == 1u;
+                  const uint32_t *rec = &sub_vdm[i * vdm_record_dwords];
+                  CHECK(rec[1] == (is_si ? si_word1 : main_word1));
+
+                  uint64_t decoded_prog = 0;
+                  uint32_t decoded_tmpl = 0;
+                  CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+                     chip, &rec[2], 8u, &decoded_prog, &decoded_tmpl));
+                  CHECK(decoded_tmpl == (is_si ? si_raw_tmpl : main_raw_tmpl));
+
+                  const uint64_t draw_va =
+                     in_buf_addr + (uint64_t)i * in_stride;
+                  const uint64_t params_va = draw_va + param_off;
+                  const uint64_t draw_id_va = (uintptr_t)&draw_ids[i];
+
+                  if (is_si) {
+                     if (si_dyn) {
+                        CHECK(decoded_prog ==
+                              (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+                        uint8_t exp[96];
+                        apply_indirect_relocs_expected(
+                           exp, si_ioto, si_len, si_desc.relocs,
+                           si_desc.reloc_count, params_va, draw_id_va);
+                        CHECK(!memcmp(ioto_out + i * ioto_stride_B, exp,
+                                      si_len));
+                     } else {
+                        CHECK(decoded_prog == si_static_va);
+                     }
+                  } else {
+                     if (main_dyn) {
+                        CHECK(decoded_prog ==
+                              (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+                        uint8_t exp[80];
+                        apply_indirect_relocs_expected(
+                           exp, main_ioto, main_len, desc.relocs,
+                           desc.reloc_count, params_va, draw_id_va);
+                        CHECK(!memcmp(ioto_out + i * ioto_stride_B, exp,
+                                      main_len));
+                     } else {
+                        CHECK(decoded_prog == main_static_va);
+                     }
+                  }
+               }
+
+               const uint8_t *term =
+                  (const uint8_t *)&sub_vdm[expected_count * vdm_record_dwords];
+               uint64_t decoded_target = 0;
+               CHECK(agx_vdm_stream_link_core_unpack(chip, term, 8u,
+                                                     &decoded_target));
+               CHECK(decoded_target == return_compact);
+            }
+         }
+      }
+
+      /* 2. Coalesced path: unmerged instanceCount == 1 uses si_vs, while a
+       *    merged 1 + 1 -> 2 run (s < e) MUST fall back to main! */
+      for (unsigned dyn = 0; dyn < 2u; ++dyn) {
+         if (raw32 && dyn)
+            continue;
+         uint32_t in_cmds[7][5] = {
+            {0u, 1u, 0u, 0u, 0u},   /* empty (indexCount == 0) */
+            {6u, 0u, 0u, 0u, 1u},   /* empty (instanceCount == 0) */
+            {6u, 1u, 0u, 0u, 7u},   /* live 0: unmerged 1 -> SI! */
+            {6u, 1u, 0u, 0u, 20u},  /* live 1a: merges with 1b -> 2 -> MAIN! */
+            {6u, 1u, 0u, 0u, 21u},  /* live 1b */
+            {9u, 3u, 6u, 2u, 40u},  /* live 2: instanceCount == 3 -> MAIN! */
+            {12u, 1u, 15u, 4u, 99u},/* live 3: unmerged 1 -> SI! */
+         };
+         uint8_t vdm_tmpl[160] __attribute__((aligned(16)));
+         memset(vdm_tmpl, 0, sizeof(vdm_tmpl));
+         struct agx_vdm_state_vertex_pipeline_pair pair;
+         CHECK(agx_vdm_state_vertex_pipeline_pair_pack(
+            chip, main_static_va, main_raw_tmpl, &pair));
+         for (unsigned i = 0; i < AGX_VDM_STATE_UPDATE_LENGTH; ++i)
+            vdm_tmpl[i] = (uint8_t)(0xa0u + i);
+         memcpy(vdm_tmpl + 4, &main_word1, sizeof(main_word1));
+         memcpy(vdm_tmpl + 8, pair.bytes, sizeof(pair.bytes));
+         struct agx_vdm_index_list_indirect_indexed pkt;
+         const struct agx_vdm_index_list_indirect_indexed_info info = {
+            .primitive = AGX_PRIMITIVE_TRIANGLES,
+            .restart_enable = false,
+            .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+            .index_buffer = index_va,
+            .indirect_buffer = (uintptr_t)in_cmds,
+         };
+         CHECK(agx_vdm_index_list_indirect_indexed_pack(
+            agx_vdm_index_list_record_chip(chip), &info, &pkt));
+         memcpy(vdm_tmpl + AGX_VDM_STATE_UPDATE_LENGTH, pkt.bytes, pkt.length);
+         const uint32_t pos = AGX_VDM_STATE_UPDATE_LENGTH + pkt.length;
+         const uint32_t vdm_record_dwords = pos / 4u;
+         const uint32_t vdm_indirect_word_off =
+            AGX_VDM_STATE_UPDATE_LENGTH / 4u + 4u;
+
+         uint8_t main_ioto[64] __attribute__((aligned(16)));
+         uint8_t si_ioto[80] __attribute__((aligned(16)));
+         memset(main_ioto, 0x22, sizeof(main_ioto));
+         memset(si_ioto, 0x88, sizeof(si_ioto));
+         const uint32_t ioto_stride_B = 128u;
+
+         struct libagx_indirect_vs_si_desc si_desc = {
+            .static_prog_va = dyn ? 0u : si_static_va,
+            .ioto_template = dyn ? (uintptr_t)si_ioto : 0u,
+            .vdm_word1 = si_word1,
+            .vdm_pipeline_raw_template = si_raw_tmpl,
+            .ioto_copy_dwords = dyn ? sizeof(si_ioto) / 4u : 0u,
+            .reloc_count = dyn ? 1u : 0u,
+            .relocs = {
+               {
+                  .dest_lo = agx_ioto_load_ldimm_long_dest(8),
+                  .dest_hi = agx_ioto_load_ldimm_long_dest(10),
+                  .delta = 4u,
+                  .offset = 16u,
+                  .kind = 0u,
+                  .short_mask = 0u,
+               },
+            },
+         };
+
+         uint32_t out_cmds[7][5];
+         uint32_t sub_vdm[8 * 40] __attribute__((aligned(16)));
+         uint8_t ioto_out[8 * 128] __attribute__((aligned(64)));
+         memset(out_cmds, 0xdd, sizeof(out_cmds));
+         memset(sub_vdm, 0xaa, sizeof(sub_vdm));
+         memset(ioto_out, 0xcc, sizeof(ioto_out));
+
+         const uint32_t chunk_stride =
+            (uint32_t)ALIGN_POT(7u * pos + AGX_VDM_STREAM_LINK_CORE_LENGTH, 16u);
+         struct libagx_indirect_vdm_coalesce_desc cdesc = {
+            .base = {
+               .sub_vdm = (uintptr_t)sub_vdm,
+               .vdm_template = (uintptr_t)vdm_tmpl,
+               .in_buffer = (uintptr_t)in_cmds,
+               .return_link_compact = return_compact,
+               .ioto_out = dyn ? (uintptr_t)ioto_out : 0u,
+               .ioto_template = dyn ? (uintptr_t)main_ioto : 0u,
+               .vs_si_desc = (uintptr_t)&si_desc,
+               .max_draw_count = 7u,
+               .in_stride_B = 20u,
+               .vdm_record_dwords = vdm_record_dwords,
+               .vdm_indirect_word_off = vdm_indirect_word_off,
+               .vdm_pipeline_word_off = 2u,
+               .vdm_pipeline_raw_template = main_raw_tmpl,
+               .param_offset_B = 12u,
+               .ioto_copy_dwords = dyn ? sizeof(main_ioto) / 4u : 0u,
+               .ioto_stride_B = ioto_stride_B,
+               .reloc_count = dyn ? 1u : 0u,
+               .relocs = {
+                  {
+                     .dest_lo = agx_ioto_load_ldimm_long_dest(4),
+                     .dest_hi = agx_ioto_load_ldimm_long_dest(6),
+                     .delta = 0u,
+                     .offset = 8u,
+                     .kind = 0u,
+                     .short_mask = 0u,
+                  },
+               },
+            },
+            .coalesced_cmds_out = (uintptr_t)out_cmds,
+            .sub_vdm_compact = UINT64_C(0x0040000000),
+            .chunk_vdm_stride_B = chunk_stride,
+            .indexed = LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED |
+                       LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE,
+         };
+
+         struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+         uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+         uint16_t sh_s[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+         uint16_t sh_e[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+         uint32_t nne = 0u;
+         for (uint32_t l = 0; l < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++l) {
+            struct libagx_indirect_cmd_u32 c = {0};
+            if (libagx_indirect_vdm_coalesce_chunk_load(&cdesc, 0, l, 7u, &c)) {
+               sh_cmd[nne] = c;
+               sh_orig_lid[nne] = (uint16_t)l;
+               nne++;
+            }
+         }
+         CHECK(nne == 5u);
+         /* Emit 4 runs: [0..0] (1), [1..2] (1+1 -> 2!), [3..3] (3), [4..4] (1). */
+         sh_s[0] = 0u; sh_e[0] = 0u;
+         sh_s[1] = 1u; sh_e[1] = 2u;
+         sh_s[2] = 3u; sh_e[2] = 3u;
+         sh_s[3] = 4u; sh_e[3] = 4u;
+         for (uint32_t l = 0; l < LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE; ++l) {
+            libagx_indirect_vdm_coalesce_chunk_emit(&cdesc, 0, l, 7u, 4u,
+                                                    sh_cmd, sh_orig_lid, sh_s,
+                                                    sh_e);
+         }
+
+         const bool expect_si[4] = {true, false, false, true};
+         const uint32_t expect_ic[4] = {1u, 2u, 3u, 1u};
+         const uint32_t expect_fi[4] = {7u, 20u, 40u, 99u};
+         for (uint32_t i = 0; i < 4u; ++i) {
+            CHECK(out_cmds[i][1] == expect_ic[i]);
+            CHECK(out_cmds[i][4] == expect_fi[i]);
+            const uint32_t *rec = &sub_vdm[i * vdm_record_dwords];
+            CHECK(rec[1] == (expect_si[i] ? si_word1 : main_word1));
+
+            uint64_t decoded_prog = 0;
+            uint32_t decoded_tmpl = 0;
+            CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+               chip, &rec[2], 8u, &decoded_prog, &decoded_tmpl));
+            CHECK(decoded_tmpl == (expect_si[i] ? si_raw_tmpl : main_raw_tmpl));
+
+            const uint64_t params_va = (uintptr_t)out_cmds[i] + 12u;
+            if (expect_si[i]) {
+               if (dyn) {
+                  CHECK(decoded_prog ==
+                        (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+                  uint8_t exp[80];
+                  apply_indirect_relocs_expected(exp, si_ioto, sizeof(si_ioto),
+                                                 si_desc.relocs,
+                                                 si_desc.reloc_count, params_va,
+                                                 0u);
+                  CHECK(!memcmp(ioto_out + i * ioto_stride_B, exp,
+                                sizeof(si_ioto)));
+               } else {
+                  CHECK(decoded_prog == si_static_va);
+               }
+            } else {
+               if (dyn) {
+                  CHECK(decoded_prog ==
+                        (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+                  uint8_t exp[64];
+                  apply_indirect_relocs_expected(
+                     exp, main_ioto, sizeof(main_ioto), cdesc.base.relocs,
+                     cdesc.base.reloc_count, params_va, 0u);
+                  CHECK(!memcmp(ioto_out + i * ioto_stride_B, exp,
+                                sizeof(main_ioto)));
+               } else {
+                  CHECK(decoded_prog == main_static_va);
+               }
+            }
+         }
+         const uint8_t *cterm =
+            (const uint8_t *)&sub_vdm[4u * vdm_record_dwords];
+         uint64_t ctgt = 0;
+         CHECK(agx_vdm_stream_link_core_unpack(chip, cterm, 8u, &ctgt));
+         CHECK(ctgt == return_compact);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -1324,6 +1786,7 @@ main(void)
    test_gpu_vdm_coalescer();
    test_gpu_vdm_builder_conditional();
    test_gpu_vdm_builder_raw32();
+   test_gpu_vdm_single_instance();
 
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17S};
    const uint32_t counts[] = {0u, 1u, 3u, 8u, 20u};

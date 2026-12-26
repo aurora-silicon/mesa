@@ -322,6 +322,26 @@ static_assert(sizeof(struct libagx_dgc_fs_desc) ==
                  96 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
               "DGC FS descriptor host/device ABI");
 
+struct libagx_dgc_vs_si_desc {
+   /* Single-instance VS Ioto template (0 when static_prog_va is used). */
+   uint64_t ioto_template;
+   /* Pre-published static single-instance VS Ioto program VA (0 when dynamic). */
+   uint64_t static_prog_va;
+   /* VDM State Update word 1 (bytes 4..7, vs_off - 1) for the single-instance
+    * vertex shader's constant program state load count. */
+   uint32_t vdm_word1;
+   /* Raw VDM State Update pipeline template bits (bytes 8..11) for the
+    * single-instance vertex shader. */
+   uint32_t vdm_pipe_raw_tmpl;
+   /* Dwords to copy from ioto_template into vs_ioto_out (0 when static). */
+   uint32_t ioto_copy_dwords;
+   uint32_t reloc_count;
+   struct libagx_dgc_ioto_reloc relocs[LIBAGX_DGC_IOTO_MAX_RELOCS];
+};
+static_assert(sizeof(struct libagx_dgc_vs_si_desc) ==
+                 32 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
+              "DGC single-instance VS descriptor host/device ABI");
+
 struct libagx_dgc_vdm_desc {
    uint64_t sub_vdm;
    uint64_t vdm_template;
@@ -333,7 +353,7 @@ struct libagx_dgc_vdm_desc {
    /* Shared per-sequence GPU-local root tables (0 in direct-push mode). */
    uint64_t base_root;
    uint64_t roots_out;
-   /* Per-sequence VS Ioto programs (0 when VS has no dynamic ranges). */
+   /* Per-sequence VS Ioto programs (0 when neither main nor SI VS is dynamic). */
    uint64_t vs_ioto_out;
    uint64_t vs_ioto_template;
    /* Per-sequence FS PPP output buffer in VDM_GPU slab (0 when FS is static)
@@ -344,6 +364,8 @@ struct libagx_dgc_vdm_desc {
     * aligned so submit-time FS lazy-twin patching replaces it atomically. */
    uint64_t fs_desc;
    uint64_t predicate_buffer;
+   /* Pointer to struct libagx_dgc_vs_si_desc (0 when absent). */
+   uint64_t vs_si_desc;
 
    uint32_t max_count;
    uint32_t seq_offset;
@@ -372,7 +394,7 @@ struct libagx_dgc_vdm_desc {
 static_assert((offsetof(struct libagx_dgc_vdm_desc, fs_desc) & 7u) == 0,
               "fs_desc must be 8-byte aligned for atomic lazy-twin patch");
 static_assert(sizeof(struct libagx_dgc_vdm_desc) ==
-                 184 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
+                 192 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
               "DGC VDM descriptor host/device ABI");
 
 struct libagx_dgc_vdm_wg {
@@ -658,6 +680,10 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
    CONST uint32_t *seq_ptr = (CONST uint32_t *)(uintptr_t)seq_va;
    const uint64_t draw_va = seq_va + desc->action_offset_B;
    const uint64_t params_va = draw_va + desc->param_offset_B;
+   CONST struct libagx_dgc_vs_si_desc *vs_si =
+      (desc->vs_si_desc && ((CONST uint32_t *)(uintptr_t)draw_va)[1] == 1u)
+         ? (CONST struct libagx_dgc_vs_si_desc *)(uintptr_t)desc->vs_si_desc
+         : (CONST struct libagx_dgc_vs_si_desc *)0;
 
    uint64_t seq_root = 0u;
    if (desc->roots_out) {
@@ -668,7 +694,17 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
    }
 
    uint64_t vs_prog_va = 0u;
-   if (desc->vs_ioto_out) {
+   if (vs_si) {
+      if (vs_si->ioto_copy_dwords && desc->vs_ioto_out) {
+         vs_prog_va =
+            desc->vs_ioto_out + (uint64_t)seq * desc->vs_ioto_stride_B;
+         libagx_dgc_copy_and_reloc_ioto(
+            vs_prog_va, vs_si->ioto_template, vs_si->ioto_copy_dwords,
+            vs_si->relocs, vs_si->reloc_count, params_va, seq_root, seq_va);
+      } else {
+         vs_prog_va = vs_si->static_prog_va;
+      }
+   } else if (desc->vs_ioto_out && desc->vs_ioto_copy_dwords) {
       vs_prog_va = desc->vs_ioto_out + (uint64_t)seq * desc->vs_ioto_stride_B;
       libagx_dgc_copy_and_reloc_ioto(
          vs_prog_va, desc->vs_ioto_template, desc->vs_ioto_copy_dwords,
@@ -725,10 +761,13 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
    libagx_dgc_copy_dwords_v4(vdm_out, vdm_src, vdm_dwords);
 
    const uint32_t vs_off = desc->vdm_vs_pipe_word_off;
-   if (vs_off != 0xffffffffu && vs_off < vdm_dwords) {
+   if (vs_off != 0xffffffffu && vs_off < vdm_dwords && vs_prog_va != 0u) {
+      if (vs_si && vs_off > 0u)
+         vdm_out[vs_off - 1u] = vs_si->vdm_word1;
+      const uint32_t vs_raw_tmpl =
+         vs_si ? vs_si->vdm_pipe_raw_tmpl : desc->vdm_vs_pipe_raw_tmpl;
       const uint32_t vs_w0 =
-         desc->vdm_vs_pipe_raw_tmpl |
-         (uint32_t)(((vs_prog_va >> 38) & 0x3ffu) << 22);
+         vs_raw_tmpl | (uint32_t)(((vs_prog_va >> 38) & 0x3ffu) << 22);
       const uint32_t vs_w1 = (uint32_t)(vs_prog_va >> 6);
       if (vs_off + 1u < vdm_dwords)
          libagx_dgc_store_u32x2(vdm_out + vs_off, vs_w0, vs_w1);

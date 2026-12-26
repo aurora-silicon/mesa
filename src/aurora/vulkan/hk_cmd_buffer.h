@@ -10886,6 +10886,27 @@ bool hk_agx3_indirect_ioto_prepare(
    uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
    uint32_t *reloc_count);
 
+/* Publish one static AGX3 vertex Ioto program for an alternate vertex variant
+ * (such as the single-instance fast-path variant) without modifying the active
+ * stage's launcher cache or setting a command-buffer error on refusal. */
+bool hk_agx3_publish_static_vs_ioto(struct hk_cmd_buffer *cmd,
+                                    struct hk_shader *s,
+                                    struct hk_linked_shader *linked,
+                                    uint64_t *prog_va_out);
+
+/* Prepare either a static Ioto program or a GPU-patchable Ioto template for an
+ * alternate vertex shader variant (e.g., single-instance specialization) used
+ * alongside the primary VS inside indirect GPU VDM builders. Never relies on
+ * gfx->g17p_ioto[0] and never sets a command-buffer error on refusal. */
+bool hk_agx3_indirect_ioto_prepare_variant(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, uint64_t in_va, uint32_t stride_B,
+   uint32_t param_offset_B, uint64_t draw_ids_va, uint32_t max_draw_count,
+   bool allow_dynamic, uint64_t *static_prog_va_out,
+   uint64_t *ioto_template_gpu, uint32_t *ioto_copy_dwords,
+   uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
+   uint32_t *reloc_count);
+
 struct hk_agx3_dgc_ioto_stage_in {
    const struct libagx_dgc_desc *dgc_desc;
    uint64_t push_dwords;

@@ -12540,6 +12540,12 @@ hk_agx3_dgc_build_ioto_template(
       agx3d_ioto_apply_range_patch((uint8_t *)tmpl.cpu, &ce->patch,
                                    first_addrs);
 
+      if (cmd) {
+         hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+         if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+            hk_cmd_buffer_retain_bo(cmd, s->bo);
+      }
+
       out->ioto_template_gpu = tmpl.gpu;
       out->ioto_copy_dwords = copy_B / 4u;
       out->ioto_stride_B = ALIGN_POT(ce->len, AGX_IOTO_PROGRAM_ALIGNMENT);
@@ -12616,6 +12622,12 @@ hk_agx3_dgc_build_ioto_template(
          .kind = plan->kind[rel->range],
          .short_mask = rel->short_mask,
       };
+   }
+
+   if (cmd) {
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
    }
 
    out->ioto_template_gpu = tmpl.gpu;
@@ -13210,6 +13222,373 @@ hk_g18g_upload_graphics_program_ranges(
    }
    memcpy(reservation.map, program.bytes, program.length);
    return hk_cmd_publish_ioto_program(cmd, &reservation, program.length);
+}
+
+static bool
+hk_agx3_publish_static_vs_ioto_ranges(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct agx3_ioto_uniform_range *ranges, const uint8_t *sources,
+   size_t range_count, uint64_t *prog_va_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint64_t va_limit = UINT64_C(1) << 48;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      const uint64_t prog = hk_g18g_upload_graphics_program_ranges(
+         cmd, dev, s, linked, ranges, range_count, false, false);
+      if (!prog || (prog & 0x3fu) != 0 || prog >= va_limit)
+         return false;
+      *prog_va_out = prog;
+      return true;
+   }
+
+   const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
+   const struct agx_ioto_g17p_imageblock imageblock = {
+      .sample_size_B = tib->sample_size_B,
+      .nr_samples = tib->nr_samples,
+      .tile_size_px = tib->tile_size,
+   };
+   const bool has_constant_program = s->b.info.has_preamble;
+   const struct hk_ioto_gfx_loader *l = NULL;
+   unsigned shapes = 0;
+
+   for (struct hk_ioto_gfx_loader *it = p_atomic_read(&linked->g17p_gfx_loaders);
+        it; it = it->next) {
+      if (!hk_ioto_gfx_loader_matches(it, s, &imageblock, ranges, range_count,
+                                      has_constant_program, 0))
+         continue;
+      if (hk_ioto_gfx_loader_fits(it, ranges)) {
+         l = it;
+         break;
+      }
+      ++shapes;
+   }
+
+   if (!l) {
+      struct hk_agx3_g17p_graphics_program_desc desc;
+      if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges,
+                                              range_count, &desc))
+         return false;
+
+      uint64_t independent_mask =
+         shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0;
+      if (independent_mask != ~UINT64_C(0) && sources &&
+          range_count <= HK_IOTO_PATCH_MAX_RANGES) {
+         for (unsigned i = 0; i < range_count; ++i) {
+            if (sources[i] == HK_IOTO_RANGE_SOURCE_INDEXED)
+               independent_mask |= BITFIELD64_BIT(i);
+         }
+      }
+      struct hk_ioto_gfx_loader *created =
+         hk_ioto_gfx_loader_create(dev, s, &desc, independent_mask);
+      if (!created)
+         return false;
+
+      while (true) {
+         struct hk_ioto_gfx_loader *head =
+            p_atomic_read(&linked->g17p_gfx_loaders);
+         created->next = head;
+         if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+             head)
+            break;
+      }
+      if (!hk_ioto_gfx_loader_fits(created, ranges))
+         return false;
+      l = created;
+   }
+
+   const uint64_t prog = hk_ioto_gfx_loader_emit(cmd, l, ranges);
+   if (!prog || (prog & 0x3fu) != 0 || prog >= va_limit)
+      return false;
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+   *prog_va_out = prog;
+   return true;
+}
+
+bool
+hk_agx3_publish_static_vs_ioto(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                               struct hk_linked_shader *linked,
+                               uint64_t *prog_va_out)
+{
+   *prog_va_out = 0;
+   s = hk_linked_shader_source(s, linked);
+   if (!s || !linked || s->info.stage != MESA_SHADER_VERTEX ||
+       s->info.agx3_gen1_fragment_rq)
+      return false;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint64_t saved_hoisted = gfx->g17p_hoisted_preamble_va;
+   gfx->g17p_hoisted_preamble_va = 0;
+
+   bool ok = false;
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t range_count = 0;
+   if (hk_g17p_basic_graphics_program_supported(cmd, s, linked) &&
+       hk_g17p_graphics_uniform_ranges(cmd, s, linked, gfx->root, ranges,
+                                       &range_count, sources)) {
+      bool valid = true;
+      for (size_t i = 0; i < range_count; ++i) {
+         if (sources[i] == HK_IOTO_RANGE_SOURCE_PREAMBLE_OUT) {
+            valid = false;
+            break;
+         }
+      }
+      if (valid) {
+         ok = hk_agx3_publish_static_vs_ioto_ranges(
+            cmd, s, linked, ranges, sources, range_count, prog_va_out);
+      }
+   }
+
+   gfx->g17p_hoisted_preamble_va = saved_hoisted;
+   return ok;
+}
+
+static bool
+hk_agx3_indirect_variant_loader_fits(
+   const struct hk_ioto_gfx_loader *l, const uint8_t *sources,
+   uint64_t dyn_mask, size_t range_count,
+   const struct agx3_ioto_uniform_range *first,
+   const struct agx3_ioto_uniform_range *last)
+{
+   if (!l || l->length == 0 || l->length > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+      return false;
+
+   if (!hk_ioto_gfx_loader_fits(l, first) ||
+       !hk_ioto_gfx_loader_fits(l, last))
+      return false;
+
+   /* Dynamic ranges must never share a base register with another range (even
+    * when max_draw_count == 1). */
+   if (l->shared && dyn_mask) {
+      const uint8_t *leaders = hk_ioto_gfx_loader_leaders(l);
+      for (size_t i = 0; i < range_count; ++i) {
+         if (dyn_mask & BITFIELD64_BIT(i)) {
+            if (leaders[i] != i)
+               return false;
+         } else if (dyn_mask & BITFIELD64_BIT(leaders[i])) {
+            return false;
+         }
+      }
+   }
+
+   const struct hk_ioto_patch_reloc *relocs = hk_ioto_gfx_loader_relocs(l);
+   unsigned varying = 0;
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_ioto_patch_reloc *rel = &relocs[r];
+      const uint8_t src = sources[rel->range];
+      if (src != HK_IOTO_RANGE_SOURCE_DRAW_PARAMS &&
+          src != HK_IOTO_RANGE_SOURCE_DRAW_ID)
+         continue;
+
+      if ((rel->offset & 1u) != 0)
+         return false;
+
+      const uint64_t base_first = first[rel->range].address + rel->delta;
+      const uint64_t base_last = last[rel->range].address + rel->delta;
+      if (base_last < base_first)
+         return false;
+
+      if ((rel->short_mask & 1u) && (base_first >> 32) != (base_last >> 32))
+         return false;
+
+      if (++varying > LIBAGX_INDIRECT_VDM_MAX_RELOCS)
+         return false;
+   }
+
+   return true;
+}
+
+bool
+hk_agx3_indirect_ioto_prepare_variant(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, uint64_t in_va, uint32_t stride_B,
+   uint32_t param_offset_B, uint64_t draw_ids_va, uint32_t max_draw_count,
+   bool allow_dynamic, uint64_t *static_prog_va_out,
+   uint64_t *ioto_template_gpu, uint32_t *ioto_copy_dwords,
+   uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
+   uint32_t *reloc_count)
+{
+   *static_prog_va_out = 0;
+   *ioto_template_gpu = 0;
+   *ioto_copy_dwords = 0;
+   *ioto_stride_B = 0;
+   *reloc_count = 0;
+
+   s = hk_linked_shader_source(s, linked);
+   if (!max_draw_count || !s || !linked || s->info.stage != MESA_SHADER_VERTEX ||
+       s->info.agx3_gen1_fragment_rq)
+      return false;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint64_t saved_hoisted = gfx->g17p_hoisted_preamble_va;
+   gfx->g17p_hoisted_preamble_va = 0;
+
+   bool ok = false;
+   struct agx3_ioto_uniform_range first[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_ioto_uniform_range last[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t range_count = 0;
+   if (!hk_g17p_basic_graphics_program_supported(cmd, s, linked) ||
+       !hk_g17p_graphics_uniform_ranges(cmd, s, linked, gfx->root, first,
+                                        &range_count, sources))
+      goto out;
+
+   memcpy(last, first, range_count * sizeof(first[0]));
+
+   const uint64_t last_idx = max_draw_count - 1;
+   uint64_t dyn_mask = 0;
+   bool has_dyn = false;
+   for (size_t i = 0; i < range_count; ++i) {
+      if (sources[i] == HK_IOTO_RANGE_SOURCE_PREAMBLE_OUT)
+         goto out;
+      if (sources[i] == HK_IOTO_RANGE_SOURCE_DRAW_PARAMS) {
+         first[i].address = in_va + param_offset_B;
+         last[i].address = in_va + last_idx * stride_B + param_offset_B;
+         if (last[i].address < first[i].address)
+            goto out;
+         dyn_mask |= BITFIELD64_BIT(i);
+         has_dyn = true;
+      } else if (sources[i] == HK_IOTO_RANGE_SOURCE_DRAW_ID) {
+         if (!draw_ids_va)
+            goto out;
+         first[i].address = draw_ids_va;
+         last[i].address = draw_ids_va + last_idx * sizeof(uint32_t);
+         if (last[i].address < first[i].address)
+            goto out;
+         dyn_mask |= BITFIELD64_BIT(i);
+         has_dyn = true;
+      }
+   }
+
+   if (!has_dyn) {
+      ok = hk_agx3_publish_static_vs_ioto_ranges(
+         cmd, s, linked, first, sources, range_count, static_prog_va_out);
+      goto out;
+   }
+
+   if (!allow_dynamic)
+      goto out;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      ok = hk_agx3d_indirect_ioto_prepare(
+         cmd, s, linked, in_va, stride_B, param_offset_B, draw_ids_va,
+         max_draw_count, ioto_template_gpu, ioto_copy_dwords, ioto_stride_B,
+         relocs, reloc_count);
+      if (ok) {
+         hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+         if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+            hk_cmd_buffer_retain_bo(cmd, s->bo);
+      }
+      goto out;
+   }
+
+   const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
+   const struct agx_ioto_g17p_imageblock imageblock = {
+      .sample_size_B = tib->sample_size_B,
+      .nr_samples = tib->nr_samples,
+      .tile_size_px = tib->tile_size,
+   };
+   const bool has_constant_program = s->b.info.has_preamble;
+
+   const struct hk_ioto_gfx_loader *l = NULL;
+   unsigned shapes = 0;
+   for (struct hk_ioto_gfx_loader *it = p_atomic_read(&linked->g17p_gfx_loaders);
+        it; it = it->next) {
+      if (!hk_ioto_gfx_loader_matches(it, s, &imageblock, first, range_count,
+                                      has_constant_program, 0))
+         continue;
+      if (hk_agx3_indirect_variant_loader_fits(it, sources, dyn_mask,
+                                               range_count, first, last)) {
+         l = it;
+         break;
+      }
+      ++shapes;
+   }
+
+   if (!l) {
+      struct hk_agx3_g17p_graphics_program_desc desc;
+      if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, first,
+                                              range_count, &desc))
+         goto out;
+
+      uint64_t ind_mask =
+         shapes >= HK_IOTO_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : dyn_mask;
+      if (ind_mask != ~UINT64_C(0)) {
+         for (size_t i = 0; i < range_count; ++i) {
+            if (sources[i] == HK_IOTO_RANGE_SOURCE_INDEXED)
+               ind_mask |= BITFIELD64_BIT(i);
+         }
+         if (!ind_mask)
+            ind_mask = ~UINT64_C(0);
+      }
+      struct hk_ioto_gfx_loader *created =
+         hk_ioto_gfx_loader_create(dev, s, &desc, ind_mask);
+      if (!created)
+         goto out;
+
+      while (true) {
+         struct hk_ioto_gfx_loader *head =
+            p_atomic_read(&linked->g17p_gfx_loaders);
+         created->next = head;
+         if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+             head)
+            break;
+      }
+
+      if (!hk_agx3_indirect_variant_loader_fits(created, sources, dyn_mask,
+                                                range_count, first, last))
+         goto out;
+      l = created;
+   }
+
+   const uint32_t copy_B = ALIGN_POT(l->length, 16);
+   struct agx_ptr tmpl = hk_pool_alloc(cmd, copy_B, 16);
+   if (!tmpl.cpu)
+      goto out;
+
+   if (copy_B > l->length)
+      memset((uint8_t *)tmpl.cpu + l->length, 0, copy_B - l->length);
+   memcpy(tmpl.cpu, hk_ioto_gfx_loader_bytes(l), l->length);
+   hk_ioto_gfx_loader_apply(l, first, tmpl.cpu);
+
+   const struct hk_ioto_patch_reloc *plan_relocs = hk_ioto_gfx_loader_relocs(l);
+   uint32_t nrelocs = 0;
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_ioto_patch_reloc *rel = &plan_relocs[r];
+      const uint8_t src = sources[rel->range];
+      if (src != HK_IOTO_RANGE_SOURCE_DRAW_PARAMS &&
+          src != HK_IOTO_RANGE_SOURCE_DRAW_ID)
+         continue;
+      assert(nrelocs < LIBAGX_INDIRECT_VDM_MAX_RELOCS);
+      relocs[nrelocs++] = (struct libagx_indirect_ioto_reloc){
+         .dest_lo = rel->dest[0],
+         .dest_hi = rel->dest[1],
+         .delta = rel->delta,
+         .offset = rel->offset,
+         .kind = src == HK_IOTO_RANGE_SOURCE_DRAW_PARAMS ? 0u : 1u,
+         .short_mask = rel->short_mask,
+      };
+   }
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+
+   *ioto_template_gpu = tmpl.gpu;
+   *ioto_copy_dwords = copy_B / 4u;
+   *ioto_stride_B = ALIGN_POT(l->length, AGX_IOTO_PROGRAM_ALIGNMENT);
+   *reloc_count = nrelocs;
+   ok = true;
+
+out:
+   gfx->g17p_hoisted_preamble_va = saved_hoisted;
+   return ok;
 }
 
 static ATTRIBUTE_NOINLINE uint64_t

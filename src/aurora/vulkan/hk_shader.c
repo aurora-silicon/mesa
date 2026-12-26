@@ -22,6 +22,7 @@
 #include "hk_nir_lower_gs.h"
 #include "hk_nir_fold_passthrough_gs.h"
 #include "hk_nir_vertex_preamble.h"
+#include "hk_nir_vs_single_instance.h"
 #include "hk_nir_root_size.h"
 #include "hk_nir_single_instance.h"
 #include "hk_nir_lower_tes_rq.h"
@@ -20425,6 +20426,147 @@ hk_compile_first_fan_variant(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+/* Whether `variant` can stand in for hardware vertex shader `main` in a draw
+ * of one instance: everything draw setup and pipeline state derive from the
+ * shader besides its code, constant program, uniforms and registers matches or
+ * is a subset of `main`. */
+static bool
+hk_single_instance_variant_matches(const struct hk_shader *main,
+                                   const struct hk_shader *variant)
+{
+   return main->compiled && variant->compiled &&
+          main->info.stage == MESA_SHADER_VERTEX &&
+          variant->info.stage == MESA_SHADER_VERTEX &&
+          main->b.info.stage == MESA_SHADER_VERTEX &&
+          variant->b.info.stage == MESA_SHADER_VERTEX &&
+          !variant->info.vs.has_single_instance_variant &&
+          !variant->single_instance_variant &&
+          memcmp(&main->info.uvs, &variant->info.uvs,
+                 sizeof(main->info.uvs)) == 0 &&
+          main->b.info.outputs == variant->b.info.outputs &&
+          main->b.info.nonzero_viewport == variant->b.info.nonzero_viewport &&
+          main->b.info.writes_layer_viewport ==
+             variant->b.info.writes_layer_viewport &&
+          main->info.clip_distance_array_size ==
+             variant->info.clip_distance_array_size &&
+          main->info.cull_distance_array_size ==
+             variant->info.cull_distance_array_size &&
+          main->info.vs.use_prolog == variant->info.vs.use_prolog &&
+          main->info.vs.attribs_read == variant->info.vs.attribs_read &&
+          BITSET_EQUAL(main->info.vs.attrib_components_read,
+                       variant->info.vs.attrib_components_read) &&
+          main->info.writes_external_memory ==
+             variant->info.writes_external_memory &&
+          variant->info.set_count <= main->info.set_count &&
+          (!variant->info.agx3_uses_root || main->info.agx3_uses_root) &&
+          (variant->info.agx3_root_reads & ~main->info.agx3_root_reads) == 0 &&
+          (variant->info.agx3_dynbuf_reads & ~main->info.agx3_dynbuf_reads) ==
+             0 &&
+          (variant->info.agx3_push_read_dwords &
+           ~main->info.agx3_push_read_dwords) == 0 &&
+          (!variant->info.reads_images || main->info.reads_images) &&
+          (!variant->info.reads_texel_buffers ||
+           main->info.reads_texel_buffers) &&
+          (!variant->info.writes_texel_buffers ||
+           main->info.writes_texel_buffers) &&
+          (!variant->info.writes_images || main->info.writes_images) &&
+          (!variant->info.reads_storage_images ||
+           main->info.reads_storage_images) &&
+          (!variant->info.g18_unlowered_image ||
+           main->info.g18_unlowered_image) &&
+          (!variant->info.agx3_gen1_fragment_rq ||
+           main->info.agx3_gen1_fragment_rq) &&
+          (!variant->b.info.uses_ray_traversal ||
+           main->b.info.uses_ray_traversal) &&
+          (!variant->info.agx3_combined_sampler_valid ||
+           main->info.agx3_combined_sampler_valid) &&
+          (!variant->info.agx3_txf_texture_valid ||
+           main->info.agx3_txf_texture_valid) &&
+          (!variant->info.agx3_storage_image_valid ||
+           main->info.agx3_storage_image_valid) &&
+          (!variant->info.agx3_sampled_storage_valid ||
+           main->info.agx3_sampled_storage_valid) &&
+          (!variant->info.agx3_indexed_sampler_valid ||
+           main->info.agx3_indexed_sampler_valid) &&
+          (!variant->info.agx3_g18_tables_valid ||
+           main->info.agx3_g18_tables_valid) &&
+          variant->agx3_vdm_state_update.source_layout ==
+             main->agx3_vdm_state_update.source_layout &&
+          variant->info.vs.use_prolog == main->info.vs.use_prolog &&
+          (variant->info.vs.attribs_read & ~main->info.vs.attribs_read) == 0 &&
+          (!variant->b.info.uses_draw_id || main->b.info.uses_draw_id) &&
+          (!variant->b.info.uses_base_param || main->b.info.uses_base_param) &&
+          variant->b.info.scratch_size <= main->b.info.scratch_size &&
+          variant->b.info.agx3_spectpr_scratch_size <=
+             main->b.info.agx3_spectpr_scratch_size &&
+          /* The root is sized and uploaded for the main shader
+           * (hk_gfx_root_descriptor_size()). */
+          hk_shader_root_size(variant) <= hk_shader_root_size(main);
+}
+
+/* Whether each vertex eliminates memory or texture loads with `variant`
+ * without adding instructions or losing occupancy. Requiring a real load
+ * reduction ensures single-instance switching is only paid for when constant
+ * program hoisting moves per-instance fetches out of the vertex body. */
+static bool
+hk_single_instance_variant_pays(const struct hk_shader *main,
+                                const struct hk_shader *variant)
+{
+   const struct agx_shader_info *m = &main->b.info, *v = &variant->b.info;
+
+   return v->stats.instrs <= m->stats.instrs &&
+          v->device_loads <= m->device_loads &&
+          v->stats.texture_operations <= m->stats.texture_operations &&
+          v->stats.threads >= m->stats.threads &&
+          (v->device_loads < m->device_loads ||
+           v->stats.texture_operations < m->stats.texture_operations);
+}
+
+/* Compile the single-instance form of hardware vertex shader `main`, and keep
+ * it when it is compatible and cheaper per vertex. `main` remains valid for
+ * any instance count, so declining the variant is never an error. Consumes
+ * `nir`; `info` holds the fields initialized on `main->info` before compiling
+ * `main`. */
+static void
+hk_compile_single_instance_variant(
+   struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+   nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
+   const struct vk_pipeline_robustness_state *rs, const union hk_key *key,
+   enum hk_feature_key features, struct hk_shader *main,
+   const struct hk_shader_info *info, unsigned set_count,
+   uint8_t static_set_mask)
+{
+   struct hk_shader *variant = calloc(1, sizeof(*variant));
+   if (!variant || !hk_nir_vs_fold_single_instance(nir)) {
+      ralloc_free(nir);
+      free(variant);
+      return;
+   }
+
+   variant->info = *info;
+   const VkResult result =
+      hk_compile_nir_impl(dev, pAllocator, nir, shader_flags, rs, key, features,
+                          variant, MESA_SHADER_VERTEX, true, NULL, set_count,
+                          static_set_mask, false, false, false);
+   if (result != VK_SUCCESS ||
+       hk_vertex_scratch_needs_compute(&dev->dev, variant) ||
+       !hk_single_instance_variant_matches(main, variant) ||
+       !hk_single_instance_variant_pays(main, variant)) {
+      hk_shader_destroy(dev, variant, true);
+      free(variant);
+      return;
+   }
+
+   /* Single-instance constant programs depend on per-draw base_instance and
+    * are never hoisted into a shared batch preamble compute dispatch. */
+   free(variant->preamble_nir);
+   variant->preamble_nir = NULL;
+   variant->preamble_nir_size = 0;
+
+   main->single_instance_variant = variant;
+   main->info.vs.has_single_instance_variant = true;
+}
+
 static VkResult
 hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                   nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -20463,10 +20605,43 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
        !key->fs.static_non_first_fan)
       fan_nir = nir_shader_clone(NULL, nir);
 
+   /* A hardware vertex shader that loads per-instance constants can move those
+    * loads into the constant program for indirect and DGC draws whose runtime
+    * instanceCount is 1. Skip cloning when the device cannot form a vertex
+    * constant program for this shader. */
+   nir_shader *single_nir = NULL;
+   struct hk_shader_info single_info;
+   const bool allow_vs_cprog =
+      hk_allow_vs_cprog(dev->dev.chip,
+                        agx_dev_native_graphics_preamble(&dev->dev),
+                        dev->dev.params.features, hw, sw_stage,
+                        shader->info.agx3_gen1_fragment_rq);
+   const bool may_vs_cprog =
+      allow_vs_cprog ||
+      hk_m5_vs_cprog_beside_main_tps(dev->dev.chip, dev->dev.params.features,
+                                     hw, sw_stage,
+                                     shader->info.agx3_gen1_fragment_rq);
+   if (sw_stage == MESA_SHADER_VERTEX && hw && !fast_compile &&
+       !nir->info.internal && !(xfb_info && xfb_info->output_count) &&
+       agx_chip_has_record(dev->dev.chip, AGX_RECORD_VDM_STREAM_LINK) &&
+       may_vs_cprog && hk_nir_vs_wants_single_instance(nir, true)) {
+      single_nir = nir_shader_clone(NULL, nir);
+      single_info = shader->info;
+   }
+
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
                                         true, fast_compile, false);
+   if (single_nir && result == VK_SUCCESS &&
+       (allow_vs_cprog || shader->b.info.has_preamble ||
+        shader->b.info.scratch_size != 0))
+      hk_compile_single_instance_variant(dev, pAllocator, single_nir,
+                                         shader_flags, rs, key, features,
+                                         shader, &single_info, set_count,
+                                         static_set_mask);
+   else
+      ralloc_free(single_nir);
    if (fan_nir && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
       result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
@@ -20543,6 +20718,26 @@ hk_first_fan_variant_sync(struct hk_shader *main)
    variant->info.reads_global_memory = main->info.reads_global_memory;
 }
 
+/* Propagate post-compile API facts set on a hardware vertex shader to its
+ * single-instance variant. */
+static void
+hk_single_instance_variant_sync(struct hk_shader *main)
+{
+   struct hk_shader *variant = main->single_instance_variant;
+   if (!variant)
+      return;
+
+   variant->info.reads_external_memory = main->info.reads_external_memory;
+   variant->info.reads_ubo = main->info.reads_ubo;
+   variant->info.reads_global_memory = main->info.reads_global_memory;
+   variant->info.single_instance_zero = main->info.single_instance_zero;
+   variant->info.vs.covers_clip_square = main->info.vs.covers_clip_square;
+   variant->info.vs.covers_clip_mask = main->info.vs.covers_clip_mask;
+   variant->info.vs.covers_clip_winding = main->info.vs.covers_clip_winding;
+   variant->info.vs.position = main->info.vs.position;
+   variant->info.vs.note = main->info.vs.note;
+}
+
 static void
 hk_fs_finalize_reads_external(struct hk_shader *shader,
                               bool api_reads_external_memory,
@@ -20583,6 +20778,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
     * links nothing itself. */
    *s = *api;
    s->first_fan_variant = NULL;
+   s->single_instance_variant = NULL;
    s->b = *part;
    part->binary = NULL;
    s->code_ptr = s->b.binary;
@@ -20768,6 +20964,11 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       hk_shader_destroy(dev, s->first_fan_variant, true);
       free(s->first_fan_variant);
       s->first_fan_variant = NULL;
+   }
+   if (s->single_instance_variant) {
+      hk_shader_destroy(dev, s->single_instance_variant, true);
+      free(s->single_instance_variant);
+      s->single_instance_variant = NULL;
    }
 }
 
@@ -27341,6 +27542,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   vk_to_hk_descriptor_set_layout(info->set_layouts[ubo->set]),
                   ubo->binding);
          }
+         hk_single_instance_variant_sync(shader);
          if (hw && may_need_compute && !sw_variant) {
             sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
             if (!sw_variant) {
@@ -31191,19 +31393,22 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
                          struct hk_shader *shader, bool absent,
                          bool cache_candidate, bool skip_upload);
 
+/* Whether a shader carries an auxiliary draw variant: a fragment shader's
+ * first-provoking-fan form or a hardware vertex shader's single-instance form. */
 static bool
-hk_needs_first_fan_variant(const struct hk_shader_info *info)
+hk_has_draw_variant(const struct hk_shader_info *info)
 {
-   return info->stage == MESA_SHADER_FRAGMENT &&
-          info->fs.needs_first_fan_variant;
+   return (info->stage == MESA_SHADER_FRAGMENT &&
+           info->fs.needs_first_fan_variant) ||
+          (info->stage == MESA_SHADER_VERTEX &&
+           info->vs.has_single_instance_variant);
 }
 
-/* Read what hk_shader_serialize() writes for shader->first_fan_variant. A
- * shell deserialized without upload (skip) is never drawn: skip it. */
+/* Read what hk_shader_serialize() writes for that variant. A shell
+ * deserialized without upload (skip) is never drawn: skip it. */
 static VkResult
-hk_deserialize_first_fan_variant(struct hk_device *dev,
-                                 struct blob_reader *blob,
-                                 struct hk_shader *shader, bool skip)
+hk_deserialize_draw_variant(struct hk_device *dev, struct blob_reader *blob,
+                            struct hk_shader *shader, bool skip)
 {
    const uint32_t size = blob_read_uint32(blob);
    const void *payload = size ? blob_read_bytes(blob, size) : NULL;
@@ -31211,8 +31416,7 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    if (skip)
       return VK_SUCCESS;
-   if ((size != 0) != (shader->compiled &&
-                       hk_needs_first_fan_variant(&shader->info)))
+   if ((size != 0) != (shader->compiled && hk_has_draw_variant(&shader->info)))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    if (!size)
       return VK_SUCCESS;
@@ -31226,7 +31430,10 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
    VkResult result =
       hk_deserialize_shader_ex(dev, &sub, variant, false, false, false);
    const uint32_t mono_size = result == VK_SUCCESS ? blob_read_uint32(&sub) : 0;
-   if (result == VK_SUCCESS && mono_size) {
+   const bool vertex = shader->info.stage == MESA_SHADER_VERTEX;
+   if (result == VK_SUCCESS && vertex && mono_size != 0) {
+      result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   } else if (result == VK_SUCCESS && mono_size) {
       const void *mono_nir = blob_read_bytes(&sub, mono_size);
       const void *mono_key =
          blob_read_bytes(&sub, sizeof(variant->g17p_mono_key));
@@ -31245,7 +31452,9 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
    }
    if (result == VK_SUCCESS &&
        (sub.overrun || sub.current != sub.end ||
-        !hk_first_fan_variant_matches(shader, variant)))
+        !(vertex ? (!hk_vertex_scratch_needs_compute(&dev->dev, variant) &&
+                    hk_single_instance_variant_matches(shader, variant))
+                 : hk_first_fan_variant_matches(shader, variant))))
       result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    if (result != VK_SUCCESS) {
       hk_shader_destroy(dev, variant, true);
@@ -31253,7 +31462,10 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
       return result;
    }
 
-   shader->first_fan_variant = variant;
+   if (vertex)
+      shader->single_instance_variant = variant;
+   else
+      shader->first_fan_variant = variant;
    return VK_SUCCESS;
 }
 
@@ -31300,8 +31512,8 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
                        info.uvs.relocatable || info.set_count != *fs2cs_sets)))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    /* A binary-cache template shares its payload with every clone; a shader
-    * with a first-provoking-fan form owns that form itself. */
-   if (cache_candidate && hk_needs_first_fan_variant(&info))
+    * with an auxiliary draw variant owns that variant itself. */
+   if (cache_candidate && hk_has_draw_variant(&info))
       return VK_NOT_READY;
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
@@ -31390,7 +31602,7 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
       shader->agx3_vdm_state_update = agx3_vdm_state_update;
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = 0;
-      return hk_deserialize_first_fan_variant(dev, blob, shader, false);
+      return hk_deserialize_draw_variant(dev, blob, shader, false);
    }
 
    if (skip_upload) {
@@ -31408,7 +31620,7 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = code_size;
       shader->compiled = true;
-      return hk_deserialize_first_fan_variant(dev, blob, shader, true);
+      return hk_deserialize_draw_variant(dev, blob, shader, true);
    }
 
    VkResult result = hk_init_link_ht(shader, info.stage);
@@ -31460,7 +31672,7 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
    if (result != VK_SUCCESS)
       return vk_error(dev, result);
    shader->compiled = true;
-   return hk_deserialize_first_fan_variant(dev, blob, shader, false);
+   return hk_deserialize_draw_variant(dev, blob, shader, false);
 }
 
 static VkResult
@@ -33108,8 +33320,8 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
          continue;
       if (shader->bo || shader->only_linked || !hk_shader_has_link_ht(shader))
          return false;
-      /* Clones would share the first-provoking-fan form it owns. */
-      if (shader->first_fan_variant)
+      /* Clones would share the auxiliary draw variant it owns. */
+      if (shader->first_fan_variant || shader->single_instance_variant)
          return false;
    }
 
@@ -33284,7 +33496,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       const struct hk_shader *src = &src_obj->variants[i];
 
       /* hk_shader_binary_payload_cacheable() keeps owned forms out. */
-      assert(!src->first_fan_variant);
+      assert(!src->first_fan_variant && !src->single_instance_variant);
       *dst = *src;
       memset(&dst->linked, 0, sizeof(dst->linked));
       dst->only_linked = NULL;
@@ -33561,24 +33773,29 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    blob_write_bytes(blob, shader->code_ptr, shader->code_size);
    blob_write_bytes(blob, shader->data_ptr, shader->data_size);
 
-   /* A fragment main's first-provoking-fan form, size-prefixed (0: none),
-    * with the inline-blend NIR its fast-link rebuilds from, so a shader from
-    * a cache or a binary draws fans exactly like a freshly compiled one. */
-   const struct hk_shader *fan = shader->first_fan_variant;
-   if (!fan) {
+   /* Auxiliary draw variant (hk_has_draw_variant()), size-prefixed (0: none),
+    * with the inline-blend NIR a fragment variant's fast-link rebuilds from,
+    * so a shader from a cache or binary behaves identically to a freshly
+    * compiled one. */
+   const struct hk_shader *variant = shader->first_fan_variant
+                                        ? shader->first_fan_variant
+                                        : shader->single_instance_variant;
+   if (!variant) {
       blob_write_uint32(blob, 0);
       return;
    }
 
    struct blob sub;
    blob_init(&sub);
-   hk_shader_serialize(vk_dev, fan, &sub);
-   const uint32_t mono_size = fan->g17p_mono_nir ? fan->g17p_mono_nir_size : 0;
+   hk_shader_serialize(vk_dev, variant, &sub);
+   const uint32_t mono_size =
+      variant->g17p_mono_nir ? variant->g17p_mono_nir_size : 0;
    blob_write_uint32(&sub, mono_size);
    if (mono_size) {
-      blob_write_bytes(&sub, fan->g17p_mono_nir, mono_size);
-      blob_write_bytes(&sub, &fan->g17p_mono_key, sizeof(fan->g17p_mono_key));
-      blob_write_uint8(&sub, fan->g17p_mono_preoptimized ? 1 : 0);
+      blob_write_bytes(&sub, variant->g17p_mono_nir, mono_size);
+      blob_write_bytes(&sub, &variant->g17p_mono_key,
+                       sizeof(variant->g17p_mono_key));
+      blob_write_uint8(&sub, variant->g17p_mono_preoptimized ? 1 : 0);
    }
    if (sub.out_of_memory || sub.size > UINT32_MAX) {
       blob->out_of_memory = true;

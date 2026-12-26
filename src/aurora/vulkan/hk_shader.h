@@ -216,6 +216,9 @@ struct hk_shader_info {
           * contiguous firstInstance can then coalesce into one instanced draw
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
+         /* This hardware vertex shader has a
+          * hk_shader::single_instance_variant compiled with instance ID 0. */
+         bool has_single_instance_variant;
          /* Detailed clip-space coverage shapes, independence flags and
           * per-shape clip-space winding (struct hk_vs_cover_info). */
          uint8_t covers_clip_mask;
@@ -563,6 +566,13 @@ struct hk_shader {
     * vertex provoking bind instead (hk_bound_fs()). Owned, serialized with
     * this shader. */
    struct hk_shader *first_fan_variant;
+   /* Hardware vertex shader that reads the instance ID: the same shader
+    * compiled with instance ID folded to zero for single-instance draws
+    * (instanceCount == 1), hoisting per-instance loads into the vertex
+    * constant program. NULL if absent or unprofitable
+    * (info.vs.has_single_instance_variant). Owned, serialized with this
+    * shader. */
+   struct hk_shader *single_instance_variant;
    /* Root table prefix a compute shader (or native HAL200 graphics shader)
     * reads (whole table for other stages, zero when unmeasured); serialized
     * after hk_shader_info. */
