@@ -599,16 +599,30 @@ TEST_F(HoistLoads, NotAboveDerivative)
    });
 }
 
-TEST_F(HoistLoads, NotAboveVertexOutput)
+TEST_F(HoistLoads, AboveVertexOutput)
 {
-   NEGCASE({
-      b->shader->key = &m5_key;
-      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
-      agx_st_vary(b, agx_immediate(4), x);
-      agx_index v = load(b, off, false);
-      agx_unit_test(b, v);
-   });
+   /* ST_VARY writes only to dedicated UVS vertex-output storage and cannot
+    * alias global/texture/local memory, so non-coherent loads and their pure
+    * address chains may hoist across it. */
+   CASE(
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_unit_test(b, v);
+      },
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_unit_test(b, v);
+      });
 }
 
 TEST_F(HoistLoads, NotAboveStoreToOtherBase)

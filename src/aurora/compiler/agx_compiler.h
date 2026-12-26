@@ -1941,6 +1941,9 @@ unsigned agx3_frag_dense_tier_limit(enum agx_isa_encoding encoding,
 bool agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
                                        const struct agx_shader_info *cand,
                                        unsigned tier_limit);
+bool agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
+                                         const struct agx_shader_info *cand,
+                                         unsigned tier_limit);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
