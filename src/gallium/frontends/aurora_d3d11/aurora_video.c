@@ -16,7 +16,8 @@
  *     updates, backward probability adaptation, multi-tile, segmentation,
  *     dynamic resolution reference scaling, temporal MV)
  *   - AV1 Main profile 4:2:0, 8-bit (DXGI_FORMAT_NV12) and 10-bit
- *     (DXGI_FORMAT_P010), without super-resolution and film grain synthesis
+ *     (DXGI_FORMAT_P010); AVD has no film grain synthesis, so the CPU adds the
+ *     grain to the copy the application gets
  *
  * When \\.\AppleAvd is unavailable or not ready, truthfully reports zero
  * hardware video profiles so callers cleanly fall back to software decode.
@@ -24,6 +25,7 @@
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
 #include "aurora_video_av1.h"
+#include "aurora_video_av1_grain.h"
 #include "aurora_video_vp9.h"
 #include "aurora/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
@@ -182,6 +184,9 @@ struct aurora_av1_state {
    struct aurora_av1_frame frame;
    /* What each surface's picture hands to later ones, by surface index. */
    struct aurora_av1_picture pictures[AVD_MAX_SURFACES];
+   /* The shown picture with its film grain, then the synthesis' own memory. */
+   uint8_t *grain;
+   size_t grain_size;
 };
 
 struct aurora_video_decoder {
@@ -3226,6 +3231,42 @@ avd_av1_surface_fits(uint32_t w, uint32_t h, uint32_t bit_depth)
    return avd_surface_layout(w, h, bit_depth, extra).total <= AURORA_AVD_MAX_BUF_BYTES;
 }
 
+/* Points shown at a copy of the decoded picture with the frame's film grain.
+ * The decoded picture itself stays as it is: later frames predict from it. */
+static bool
+avd_av1_add_film_grain(struct aurora_av1_state *st, const struct aurora_avd_surface_slot *slot,
+                       struct aurora_avd_surface_slot *shown)
+{
+   const struct aurora_av1_frame *frame = &st->frame;
+   const size_t planes = (size_t)(slot->uv_off + slot->uv_off / 2u);
+   const size_t size = planes + aurora_av1_grain_work_size(frame->upscaled_w);
+
+   if (st->grain_size < size) {
+      free(st->grain);
+      st->grain = malloc(size);
+      st->grain_size = st->grain ? size : 0u;
+      if (!st->grain)
+         return false;
+   }
+
+   *shown = *slot;
+   shown->dma.cpu = st->grain;
+   shown->y_off = 0u;
+
+   const struct aurora_av1_grain_image src = {
+      .y = slot->dma.cpu + slot->y_off,
+      .uv = slot->dma.cpu + slot->uv_off,
+      .pitch = slot->bpl,
+   };
+   const struct aurora_av1_grain_image dst = {
+      .y = shown->dma.cpu + shown->y_off,
+      .uv = shown->dma.cpu + shown->uv_off,
+      .pitch = shown->bpl,
+   };
+   return aurora_av1_apply_grain(&frame->pic, frame->bit_depth, frame->upscaled_w,
+                                 frame->coded_h, &src, &dst, st->grain + planes);
+}
+
 static HRESULT
 avd_decode_av1_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
@@ -3352,7 +3393,16 @@ avd_decode_av1_frame(struct aurora_device *dev, struct aurora_video_decoder *dec
    dec->last_field_pic_flag = 0u;
    dec->last_status = 0u;
    dec->frames_submitted++;
-   avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
+
+   const struct aurora_avd_surface_slot *shown = dst;
+   struct aurora_avd_surface_slot grainy;
+   if (frame->pic.film_grain.apply_grain) {
+      if (avd_av1_add_film_grain(st, dst, &grainy))
+         shown = &grainy;
+      else
+         aurora_log_err("AVD AV1 film grain left out: bad parameters or no memory");
+   }
+   avd_copy_surface_to_output_view(dev, shown, dec->cur_view);
    return S_OK;
 }
 
@@ -3724,6 +3774,8 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    free(dec->slc_buf);
    free(dec->submit_in);
    free(dec->vp9);
+   if (dec->av1)
+      free(dec->av1->grain);
    free(dec->av1);
    if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
       CloseHandle(dec->avd_handle);
