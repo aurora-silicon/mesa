@@ -2696,6 +2696,31 @@ agx_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
 }
 
 static void
+agx_blitter_clear_depth_stencil(struct agx_context *ctx,
+                                struct pipe_surface *dst, unsigned clear_flags,
+                                double depth, unsigned stencil, unsigned dstx,
+                                unsigned dsty, unsigned width, unsigned height)
+{
+   struct pipe_context *pctx = &ctx->base;
+   void *saved_rast = ctx->rast;
+
+   agx_blitter_save(ctx, ctx->blitter,
+                    ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
+                       ASAHI_DISABLE_RENDER_COND);
+
+   /* u_blitter uses clip_halfz = 0 with viewport scale_z = 1, translate_z = 0,
+    * so the vertex shader remaps z via (z + 1) * 0.5 and agx_viewport_words()
+    * undoes it via * 2 - 1. Adding 1.0f discards the bottom mantissa bits of
+    * small Z24 values (e.g. 0x1c1d1e -> 0x1c1d1d). Force a clip_halfz = 1
+    * rasterizer state during the blitter draw so z passes through unchanged. */
+   ctx->force_clear_ds_rast = true;
+   util_blitter_clear_depth_stencil(ctx->blitter, dst, clear_flags, depth,
+                                    stencil, dstx, dsty, width, height);
+   ctx->force_clear_ds_rast = false;
+   pctx->bind_rasterizer_state(pctx, saved_rast);
+}
+
+static void
 agx_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *dst,
                         unsigned clear_flags, double depth, unsigned stencil,
                         unsigned dstx, unsigned dsty, unsigned width,
@@ -2742,21 +2767,14 @@ agx_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *dst,
            ++layer) {
          layer_dst.first_layer = layer;
          layer_dst.last_layer = layer;
-         agx_blitter_save(ctx, ctx->blitter,
-                          ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
-                             ASAHI_DISABLE_RENDER_COND);
-         util_blitter_clear_depth_stencil(ctx->blitter, &layer_dst, clear_flags,
-                                          depth, stencil, dstx, dsty, width,
-                                          height);
+         agx_blitter_clear_depth_stencil(ctx, &layer_dst, clear_flags, depth,
+                                         stencil, dstx, dsty, width, height);
       }
       return;
    }
 
-   agx_blitter_save(ctx, ctx->blitter,
-                    ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
-                       ASAHI_DISABLE_RENDER_COND);
-   util_blitter_clear_depth_stencil(ctx->blitter, dst, clear_flags, depth,
-                                    stencil, dstx, dsty, width, height);
+   agx_blitter_clear_depth_stencil(ctx, dst, clear_flags, depth, stencil, dstx,
+                                   dsty, width, height);
 }
 
 static bool
@@ -4104,6 +4122,12 @@ agx_destroy_context(struct pipe_context *pctx)
    if (pctx->stream_uploader)
       u_upload_destroy(pctx->stream_uploader);
 
+   if (ctx->clear_ds_rast) {
+      if (ctx->rast == ctx->clear_ds_rast)
+         pctx->bind_rasterizer_state(pctx, NULL);
+      pctx->delete_rasterizer_state(pctx, ctx->clear_ds_rast);
+   }
+
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
 
@@ -4510,6 +4534,18 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_init_meta_shaders(ctx);
 
    ctx->blitter = util_blitter_create(pctx);
+   {
+      struct pipe_rasterizer_state rs = {
+         .cull_face = PIPE_FACE_NONE,
+         .half_pixel_center = 1,
+         .bottom_edge_rule = 1,
+         .flatshade = 1,
+         .depth_clip_near = 1,
+         .depth_clip_far = 1,
+         .clip_halfz = 1,
+      };
+      ctx->clear_ds_rast = pctx->create_rasterizer_state(pctx, &rs);
+   }
    ctx->compute_blitter.blit_cs = asahi_blit_key_table_create(ctx);
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */

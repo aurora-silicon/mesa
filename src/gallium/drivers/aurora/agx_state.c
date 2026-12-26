@@ -644,6 +644,9 @@ static void
 agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (unlikely(ctx->force_clear_ds_rast) && cso && ctx->clear_ds_rast)
+      cso = ctx->clear_ds_rast;
+
    struct agx_rasterizer *so = cso;
 
    if (ctx->rast == so)

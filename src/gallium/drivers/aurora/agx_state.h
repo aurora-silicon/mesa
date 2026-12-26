@@ -1519,6 +1519,8 @@ struct agx_context {
    } tess_split;
 
    struct blitter_context *blitter;
+   void *clear_ds_rast;
+   bool force_clear_ds_rast;
    struct asahi_blitter compute_blitter;
 
    /* A multisample resolve the application asked for that has not run yet, see
