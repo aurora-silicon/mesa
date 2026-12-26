@@ -3,7 +3,7 @@
  * Tests real Gears VS/PS bytecode, textured ClearType dual-source PS,
  * control flow (if/else/loop/switch/discard/early-retc), and CS with
  * raw UAV + TGSM + atomics + sync against nir_validate_shader() and
- * agx_compile_shader_nir(AGX_CHIP_G17G / AGX3C).
+ * agx_compile_shader_nir across G17G (AGX3C), G15S (AGX3B), and G18G (AGX3D).
  */
 #include <assert.h>
 #include <stdio.h>
@@ -146,13 +146,11 @@ check_agx_compile_for_chip(nir_shader *nir, const char *label,
    nir_validate_shader(clone, label);
 
    struct agx_shader_key key = {
-      .dev = {
-         .chip = chip,
-         .encoding = encoding,
-      },
       .reserved_preamble = 8,
       .fs.nr_samples = 1,
    };
+   agx_device_key_set_target(&key.dev, chip);
+   CHECK(agx_chip_isa_encoding(chip) == encoding);
    struct agx_shader_part out = {0};
    bool ok = agx_compile_shader_nir(clone, &key, &out);
    if (!ok || out.info.binary_size == 0) {
@@ -174,6 +172,8 @@ check_agx_g17g_compile(nir_shader *nir, const char *label)
                               "G17G (AGX3C)");
    check_agx_compile_for_chip(nir, label, AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B,
                               "G15S (AGX3B)");
+   check_agx_compile_for_chip(nir, label, AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3D,
+                              "G18G (AGX3D)");
 }
 
 static void
@@ -386,8 +386,8 @@ test_compute_uav_tgsm(void)
    CHECK(cs->info.workgroup_size[0] == 8 && cs->info.workgroup_size[1] == 8 && cs->info.workgroup_size[2] == 1);
    CHECK(cs->info.shared_size == 256);
    CHECK(info.uav_raw_or_struct_mask == 1u);
-   printf("PASS: compute_cs -> NIR validated (wg=8x8x1, tgsm=%u B, uav_raw=0x%x)\n",
-          cs->info.shared_size, info.uav_raw_or_struct_mask);
+   printf("PASS: compute_cs -> NIR validated (wg=8x8x1, tgsm=%u B, uav_raw=0x%llx)\n",
+          cs->info.shared_size, (unsigned long long)info.uav_raw_or_struct_mask);
    ralloc_free(cs);
 }
 
@@ -733,6 +733,6 @@ main(void)
    test_domain_tri();
    test_geometry_emit_cut();
    glsl_type_singleton_decref();
-   printf("ALL SM5-TO-NIR + AGX G17G/G15S HOST TESTS PASSED!\n");
+   printf("ALL SM5-TO-NIR + AGX G17G/G15S/G18G HOST TESTS PASSED!\n");
    return 0;
 }

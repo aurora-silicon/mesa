@@ -335,6 +335,12 @@ static_assert(AGX_D3DKMT_G17_FEATURE_WHOLE_ATTACHMENT_RENDERS ==
 static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES ==
                  DRM_ASAHI_FEATURE_COMPUTE_RESOURCES,
               "G17 COMPUTE_RESOURCES feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH ==
+                 DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH,
+              "G17 G18_GRAPHICS_SCRATCH feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_NATIVE_TILE_SAMPLES ==
+                 DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES,
+              "G17 G18_NATIVE_TILE_SAMPLES feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION ==
                  DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION,
               "G17 COMPUTE_VISIBLE_COMPLETION feature bit");
@@ -350,6 +356,9 @@ static_assert(AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K ==
 static_assert(AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH ==
                  DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH,
               "G17 SCHEDULED_VERTEX_SCRATCH feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES ==
+                 DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES,
+              "G17 G18_COMPUTE_RESOURCES feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS ==
                  DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
               "G17 G18_SAMPLE_LOCATIONS feature bit");
@@ -6996,7 +7005,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
     * d3dkmt_reserve() refuses both a failed reservation and a moved base.
     */
    if (ws->m5_guard_required !=
-       (agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G)) {
+       (agx_chip_g17_m5(dev->chip) || agx_chip_is_agx3d(dev->chip))) {
       d3dkmt_log_flushed("D3DKMT: G17 guard decision disagrees with the chip\n");
       errno = EINVAL;
       return -1;
@@ -7040,7 +7049,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
    }
 
    if (agx_chip_native_agx3(dev->chip) ||
-       agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G) {
+       agx_chip_g17_m5(dev->chip) || agx_chip_is_agx3d(dev->chip)) {
       struct agx_d3dkmt_vm_plan plan;
       const bool native_agx3 = agx_chip_native_agx3(dev->chip);
       const bool is_g15g = (dev->chip == AGX_CHIP_G15G);
@@ -7917,7 +7926,7 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    const enum agx_chip opened_chip = agx_chip_from_params(params);
    const bool is_agx3_42bit = (params->gpu_generation >= 15u);
    ws->m5_guard_required =
-      agx_chip_g17_m5(opened_chip) || opened_chip == AGX_CHIP_G18G;
+      agx_chip_g17_m5(opened_chip) || agx_chip_is_agx3d(opened_chip);
    /* Runtime-bridge mode requires a unified v6 adapter (42-bit AGX3+ or
     * 39-bit G13/G14 implementing the v6 primary-write contract). */
    if ((rt_bridge != NULL || agx_d3dkmt_bridge_enabled()) &&

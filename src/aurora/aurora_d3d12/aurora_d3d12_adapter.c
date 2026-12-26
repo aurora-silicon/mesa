@@ -1802,6 +1802,28 @@ aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter)
    return ok;
 }
 
+static bool
+aurora_d3d12_sample_positions_supported(
+   const struct aurora_d3d12_adapter *adapter)
+{
+   if (!adapter ||
+       !agx_d3dkmt_d3d12_sample_positions_supported(
+          adapter->has_identity, adapter->identity.gpu_generation,
+          adapter->identity.features))
+      return false;
+
+   bool ok = true;
+   AcquireSRWLockShared(&g_dev_table_lock);
+   for (uint32_t i = 0; i < AURORA_MAX_DEVICES; i++) {
+      const struct aurora_d3d12_device *dev = g_dev_table[i];
+      if (dev && dev->adapter == adapter && dev->hk_ready &&
+          !dev->vk_caps.ext_sample_locations)
+         ok = false;
+   }
+   ReleaseSRWLockShared(&g_dev_table_lock);
+   return ok;
+}
+
 static D3D12DDI_3DPIPELINELEVEL
 aurora_d3d12_max_feature_level(void)
 {
@@ -1984,8 +2006,13 @@ aurora_d3d12_GetCaps(
       o.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
       /* Truthful: Honeykrisp does NOT support depthBounds */
       o.DepthBoundsTestSupported = FALSE;
-      /* Honeykrisp reports maxSampleLocationGridSize = {1, 1} (Tier 1; Tier 2 requires 2x2) */
-      o.ProgrammableSamplePositionsTier = D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+      /* Honeykrisp reports maxSampleLocationGridSize = {1, 1} (Tier 1; Tier 2
+       * requires 2x2). On G18+ (AGX3D), sample locations stay gated off unless
+       * the kernel advertises G18_SAMPLE_LOCATIONS. */
+      o.ProgrammableSamplePositionsTier =
+         aurora_d3d12_sample_positions_supported(adapter)
+            ? D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1
+            : D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
       o.CopyQueueTimestampQueriesSupported = TRUE;
       o.WriteBufferImmediateQueueFlags =
          D3D12DDI_COMMAND_QUEUE_FLAG_3D |
