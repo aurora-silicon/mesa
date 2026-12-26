@@ -55,12 +55,14 @@
 struct hk_ioto_patch_reloc {
    /* AGX3B/C: agx_ioto_load_ldimm_long_dest() of the low and high halves.
     * AGX3D:   dest[0] is the byte offset of the high half's verbatim imm. */
-   uint64_t dest[2];
+   uint32_t dest[2];
    uint32_t delta;
    uint16_t offset;
    uint8_t range;
    uint8_t short_mask;
 };
+static_assert(sizeof(struct hk_ioto_patch_reloc) == 16,
+              "hk_ioto_patch_reloc should stay 16 bytes for cache density");
 
 struct hk_ioto_patch_plan {
    uint64_t address[HK_IOTO_PATCH_MAX_RANGES];
@@ -293,16 +295,17 @@ hk_ioto_patch_plan_fits(const struct hk_ioto_patch_plan *plan,
 }
 
 static inline void
-hk_ioto_patch_ldimm_long(uint8_t *restrict out, uint64_t dest,
+hk_ioto_patch_ldimm_long(uint8_t *restrict out, uint32_t dest,
                          uint32_t immediate)
 {
    const uint64_t word =
-      util_cpu_to_le64(dest | agx_ioto_load_ldimm_long_immediate(immediate));
+      util_cpu_to_le64((uint64_t)dest |
+                       agx_ioto_load_ldimm_long_immediate(immediate));
    memcpy(out, &word, sizeof(word));
 }
 
 static inline void
-hk_ioto_patch_ldimm(uint8_t *restrict out, bool is_short, uint64_t dest,
+hk_ioto_patch_ldimm(uint8_t *restrict out, bool is_short, uint32_t dest,
                     uint32_t immediate)
 {
    if (is_short) {
@@ -314,7 +317,7 @@ hk_ioto_patch_ldimm(uint8_t *restrict out, bool is_short, uint64_t dest,
 
 static inline void
 hk_ioto_patch_inline_u32(uint8_t *restrict dst, bool is_agx3d, uint16_t offset,
-                         uint64_t dest, uint32_t immediate)
+                         uint32_t dest, uint32_t immediate)
 {
    if (unlikely(is_agx3d)) {
       const uint32_t le = util_cpu_to_le32(immediate);
@@ -326,7 +329,7 @@ hk_ioto_patch_inline_u32(uint8_t *restrict dst, bool is_agx3d, uint16_t offset,
 
 static inline void
 hk_ioto_patch_reloc_apply(uint8_t *restrict bytes, uint16_t offset,
-                          uint8_t short_mask, uint64_t dest0, uint64_t dest1,
+                          uint8_t short_mask, uint32_t dest0, uint32_t dest1,
                           uint64_t base)
 {
    const uint32_t lo = (uint32_t)base;
@@ -383,6 +386,21 @@ hk_ioto_patch_relocs_apply_short_hi(
       uint8_t *out = bytes + rel->offset;
       hk_ioto_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
       out[9] = (uint8_t)(base >> 32);
+   }
+}
+
+static inline void
+hk_ioto_patch_relocs_apply_long(
+   const struct hk_ioto_patch_reloc *restrict rels, unsigned reloc_count,
+   const struct agx3_ioto_uniform_range *restrict ranges,
+   uint8_t *restrict bytes)
+{
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_ioto_patch_reloc *rel = &rels[r];
+      const uint64_t base = ranges[rel->range].address + rel->delta;
+      uint8_t *out = bytes + rel->offset;
+      hk_ioto_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
+      hk_ioto_patch_ldimm_long(out + 8, rel->dest[1], (uint32_t)(base >> 32));
    }
 }
 

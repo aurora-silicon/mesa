@@ -521,6 +521,166 @@ test_compute_full_root_skips_draw_gap(void)
    fixture_fini(&f);
 }
 
+static void
+test_root_upload_8_entry_lru_and_invalidation(void)
+{
+   struct root_upload_fixture f;
+   fixture_init(&f, 0x77);
+   f.dev.dev.debug |= AGX_DBG_VERIFY;
+
+   struct hk_descriptor_state *desc = &f.cmd.state.gfx.descriptors;
+   const uint32_t push_size = (uint32_t)hk_root_descriptor_offset(push) + 32u;
+   set_gfx_root_size(&f, push_size);
+   desc->root.sets[0] = UINT64_C(0x100000);
+
+   /* 1. Upload 8 distinct push-constant roots (simulating hk_push_constants_raw
+    * advancing both generation and root_value_gen). */
+   uint64_t gpus[9] = {0};
+   for (unsigned i = 0; i < 8; ++i) {
+      const uint32_t val = 0x1000u + i;
+      memcpy(desc->root.push, &val, sizeof(val));
+      desc->generation++;
+      desc->root_value_gen++;
+      gpus[i] =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpus[i] != 0);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(gpus[i] != gpus[j]);
+   }
+   CHECK(f.cmd.state.upload_stats.root_uploads == 8);
+   CHECK(f.cmd.state.upload_stats.root_reuses == 0);
+   CHECK(desc->root_history_count == HK_ROOT_UPLOAD_HISTORY_SLOTS);
+
+   /* 2. Revisit all 8 roots twice in alternating order: every call hits the
+    * 8-entry LRU with 0 new uploads, updates uploaded_root_generation, and
+    * preserves AGX_DBG_VERIFY shadow parity. */
+   for (unsigned iter = 0; iter < 2; ++iter) {
+      for (unsigned i = 0; i < 8; ++i) {
+         const uint32_t val = 0x1000u + i;
+         memcpy(desc->root.push, &val, sizeof(val));
+         desc->generation++;
+         desc->root_value_gen++;
+         f.cmd.state.gfx.root_fragment_snapshot_cpu = NULL;
+         const uint64_t gpu =
+            hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+         CHECK(gpu == gpus[i]);
+         CHECK(desc->uploaded_root_generation == desc->generation);
+         CHECK(f.cmd.state.gfx.root_fragment_snapshot_cpu ==
+               desc->uploaded_root.cpu);
+      }
+   }
+   CHECK(f.cmd.state.upload_stats.root_uploads == 8);
+   CHECK(f.cmd.state.upload_stats.root_reuses == 16);
+
+   /* 3. A 9th distinct push root evicts LRU (gpus[0]); gpus[1..7] remain. */
+   {
+      const uint32_t val = 0x1008u;
+      memcpy(desc->root.push, &val, sizeof(val));
+      desc->generation++;
+      desc->root_value_gen++;
+      gpus[8] =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpus[8] != 0);
+      CHECK(f.cmd.state.upload_stats.root_uploads == 9);
+
+      for (unsigned i = 1; i <= 8; ++i) {
+         const uint32_t v = 0x1000u + i;
+         memcpy(desc->root.push, &v, sizeof(v));
+         desc->generation++;
+         desc->root_value_gen++;
+         CHECK(hk_cmd_buffer_upload_root(
+                  &f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) == gpus[i]);
+      }
+      CHECK(f.cmd.state.upload_stats.root_uploads == 9);
+      /* Evicted gpus[0] re-uploads fresh. */
+      const uint32_t v0 = 0x1000u;
+      memcpy(desc->root.push, &v0, sizeof(v0));
+      desc->generation++;
+      desc->root_value_gen++;
+      const uint64_t gpu0_new =
+         hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gpu0_new != 0 && gpu0_new != gpus[0]);
+      CHECK(f.cmd.state.upload_stats.root_uploads == 10);
+   }
+
+   /* 4. Mixed-size contraction reuse from root_history[]. */
+   const uint32_t large_size = sizeof(struct hk_root_descriptor_table);
+   set_gfx_root_size(&f, large_size);
+   const uint32_t val_a = 0x2000u, val_b = 0x2001u;
+   memcpy(desc->root.push, &val_a, sizeof(val_a));
+   desc->generation++;
+   desc->root_value_gen++;
+   const uint64_t gpu_large_a =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(desc->uploaded_root_size == large_size);
+
+   set_gfx_root_size(&f, push_size);
+   memcpy(desc->root.push, &val_b, sizeof(val_b));
+   desc->generation++;
+   desc->root_value_gen++;
+   const uint64_t gpu_small_b =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gpu_small_b != gpu_large_a && desc->uploaded_root_size == push_size);
+
+   /* Small request matching large_a hits large_a in history and keeps large_size. */
+   memcpy(desc->root.push, &val_a, sizeof(val_a));
+   desc->generation++;
+   desc->root_value_gen++;
+   CHECK(hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) ==
+         gpu_large_a);
+   CHECK(desc->uploaded_root_size == large_size);
+   CHECK(f.cmd.state.gfx.root_size == large_size);
+
+   /* 5. Invalidation: non_dynbuf_generation++, manual generation++ (without
+    * root_value_gen++), and hk_descriptor_state_invalidate_uploaded_root() all
+    * drop history immediately and force fresh uploads. */
+   const uint64_t uploads_before_inval = f.cmd.state.upload_stats.root_uploads;
+   desc->non_dynbuf_generation++;
+   const uint64_t after_non_dynbuf =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(after_non_dynbuf != gpu_large_a);
+   CHECK(f.cmd.state.upload_stats.root_uploads == uploads_before_inval + 1);
+   CHECK(desc->root_history_count == 0);
+
+   desc->generation++; /* manual generation bump without root_value_gen */
+   const uint64_t after_manual_gen =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(after_manual_gen != after_non_dynbuf);
+   CHECK(f.cmd.state.upload_stats.root_uploads == uploads_before_inval + 2);
+
+   hk_descriptor_state_invalidate_uploaded_root(desc);
+   CHECK(desc->root_history_count == 0 && desc->uploaded_root.gpu == 0);
+   const uint64_t after_explicit_inval =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(after_explicit_inval != after_manual_gen);
+
+   /* 6. Compute alternating push-constant roots also reuse from 8-entry LRU. */
+   struct hk_descriptor_state *cs_desc = &f.cmd.state.cs.descriptors;
+   f.cs_shader.root_descriptor_size = push_size;
+   cs_desc->root.sets[0] = UINT64_C(0x300000);
+   uint64_t cs_gpus[4] = {0};
+   for (unsigned i = 0; i < 4; ++i) {
+      const uint32_t v = 0x5000u + i;
+      memcpy(cs_desc->root.push, &v, sizeof(v));
+      cs_desc->generation++;
+      cs_desc->root_value_gen++;
+      cs_gpus[i] = hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+      CHECK(cs_gpus[i] != 0);
+   }
+   const uint64_t cs_uploads_before = f.cmd.state.upload_stats.root_uploads;
+   for (unsigned i = 0; i < 4; ++i) {
+      const uint32_t v = 0x5000u + i;
+      memcpy(cs_desc->root.push, &v, sizeof(v));
+      cs_desc->generation++;
+      cs_desc->root_value_gen++;
+      CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) ==
+            cs_gpus[i]);
+   }
+   CHECK(f.cmd.state.upload_stats.root_uploads == cs_uploads_before);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -528,6 +688,7 @@ main(void)
    test_relaxed_reuse_smaller_root_size();
    test_trimmed_dynamic_buffer_sizes_and_g16_host_unif();
    test_compute_full_root_skips_draw_gap();
+   test_root_upload_8_entry_lru_and_invalidation();
    printf("hk root upload: PASS\n");
    return 0;
 }

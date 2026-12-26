@@ -2632,6 +2632,87 @@ test_vs_image_reads_desc_rebind_and_sync(void)
    printf("PASS test_vs_image_reads_desc_rebind_and_sync\n");
 }
 
+static void
+test_sets_slice_dedup_cache_and_header_bypass_loader(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   bind_initial_and_arm(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* Verify root_sets_only FS launch stays on simple_sources fast loop! */
+   bool found_fs_launch = false;
+   for (unsigned s = 0; s < HK_IOTO_LAUNCH_SLOTS; ++s) {
+      if ((gfx->g17p_launch_valid_mask[1] & BITFIELD64_BIT(s)) &&
+          gfx->g17p_launch[1][s].root_sets_only) {
+         CHECK(gfx->g17p_launch[1][s].simple_sources);
+         found_fs_launch = true;
+      }
+   }
+   CHECK(found_fs_launch);
+
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
+
+   /* 1st rebind to set1_b: populates slot 0 of agx3_sets_slice cache. */
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(gfx->agx3_sets_slice_count == 1);
+   const uint64_t fs_prog_b = f.cs.g17p_bind_tail.fs_program;
+
+   /* 2nd rebind back to set1_a: populates slot 1 of agx3_sets_slice cache. */
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(gfx->agx3_sets_slice_count == 2);
+   const uint64_t fs_prog_a = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog_a != fs_prog_b);
+
+   /* Subsequent alternating rebinds (set1_b <-> set1_a) must hit BOTH the
+    * sets_slice dedup cache (zero main uploader growth) AND the FS Ioto cache
+    * (zero Ioto arena growth and identical FS program VAs)! */
+   const uint32_t main_before = cmd->uploader.main.offset;
+   const uint32_t ioto_before = cmd->ioto.cursor;
+   for (unsigned iter = 0; iter < 4; ++iter) {
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_b);
+
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_a);
+   }
+   CHECK(cmd->uploader.main.offset == main_before);
+   CHECK(cmd->ioto.cursor == ioto_before);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(gfx->agx3_sets_slice_count == 2);
+
+   /* Graphics state invalidation clears the sets_slice dedup cache cleanly. */
+   hk_cmd_invalidate_graphics_state(cmd);
+   CHECK(gfx->agx3_sets_slice_count == 0);
+   CHECK(gfx->agx3_sets_slice_next == 0);
+
+   fixture_fini(&f);
+   printf("PASS test_sets_slice_dedup_cache_and_header_bypass_loader\n");
+}
+
 int
 main(void)
 {
@@ -2650,5 +2731,6 @@ main(void)
    test_descbuf_noop_does_not_split_m5_pass_merge();
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
+   test_sets_slice_dedup_cache_and_header_bypass_loader();
    return 0;
 }

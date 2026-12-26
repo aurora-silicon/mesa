@@ -892,6 +892,16 @@ enum hk_root_dirty_bits {
    HK_ROOT_DIRTY_BLEND_CONST = BITFIELD_BIT(5),
 };
 
+#define HK_ROOT_UPLOAD_HISTORY_SLOTS 7u
+
+struct hk_root_upload_history_entry {
+   struct agx_ptr ptr;
+   uint32_t size;
+   uint32_t hash;
+   uint8_t dynamic_buffer_end;
+   bool cpu_cached;
+};
+
 struct hk_descriptor_state {
    /* How root differs from the last uploaded root: read and written only
     * through hk_root_dirty() and the other hk_root_*() helpers below. */
@@ -915,6 +925,12 @@ struct hk_descriptor_state {
     * and set contents), so root-bypass launches can prove in O(1) that no
     * non-dynbuf descriptor state visible to the fragment stage moved. */
    uint64_t non_dynbuf_generation;
+   /* Advances alongside generation ONLY on in-root value mutations (push
+    * constants and pure dynamic-offset updates), so
+    * hk_descriptor_root_inval_gen() stays constant across value alternations
+    * while still invalidating on set binds, set_updated, meta restores, or
+    * manual generation bumps. */
+   uint64_t root_value_gen;
    uint64_t identity_copy4_push_mask;
    struct hk_root_descriptor_table root;
    /* Immutable command-buffer storage; reset with descriptor state. Only the
@@ -924,6 +940,13 @@ struct hk_descriptor_state {
    uint64_t uploaded_root_generation;
    uint8_t uploaded_dynamic_buffer_end;
    bool uploaded_root_cpu_cached;
+   uint64_t uploaded_root_inval_gen;
+   uint32_t uploaded_root_hash;
+   bool uploaded_root_hash_valid;
+   uint8_t root_history_count;
+   uint8_t root_history_order[HK_ROOT_UPLOAD_HISTORY_SLOTS];
+   struct hk_root_upload_history_entry
+      root_history[HK_ROOT_UPLOAD_HISTORY_SLOTS];
 
    /* One past the highest root.dynamic_buffers entry any bind wrote. Later
     * entries are unread by every bound layout and stay out of uploads. */
@@ -1122,6 +1145,56 @@ hk_descriptor_state_reset(struct hk_descriptor_state *desc, bool compute_only)
          memset(desc->root.dynamic_buffers, 0, dyn_bytes);
    }
    memset((char *)desc + tail_off, 0, sizeof(*desc) - tail_off);
+}
+
+static inline uint64_t
+hk_descriptor_root_inval_gen(const struct hk_descriptor_state *desc)
+{
+   return (desc->generation - desc->root_value_gen) +
+          desc->non_dynbuf_generation;
+}
+
+static inline void
+hk_descriptor_state_invalidate_uploaded_root(struct hk_descriptor_state *desc)
+{
+   desc->uploaded_root = (struct agx_ptr){0};
+   desc->uploaded_root_size = 0;
+   desc->uploaded_root_hash = 0;
+   desc->uploaded_root_hash_valid = false;
+   desc->root_history_count = 0;
+}
+
+static inline void
+hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
+{
+   uint8_t *dst = dst_v;
+   const uint8_t *src = src_v;
+   uint32_t off = 0;
+
+   while (off + 16 <= size) {
+      uint64_t a, b;
+      memcpy(&a, src + off, 8);
+      memcpy(&b, src + off + 8, 8);
+      memcpy(dst + off, &a, 8);
+      memcpy(dst + off + 8, &b, 8);
+      off += 16;
+   }
+   if (off + 8 <= size) {
+      uint64_t a;
+      memcpy(&a, src + off, 8);
+      memcpy(dst + off, &a, 8);
+      off += 8;
+   }
+   if (off + 4 <= size) {
+      uint32_t a;
+      memcpy(&a, src + off, 4);
+      memcpy(dst + off, &a, 4);
+      off += 4;
+   }
+   while (off < size) {
+      dst[off] = src[off];
+      off++;
+   }
 }
 
 /* Whether root differs from the last uploaded root. */
@@ -1994,7 +2067,7 @@ struct hk_ioto_launch {
    uint64_t offset[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 };
 
-#define HK_IOTO_HISTORY_SLOTS 3u
+#define HK_IOTO_HISTORY_SLOTS 7u
 
 struct hk_ioto_history_entry {
    const struct hk_ioto_gfx_loader *loader;
@@ -2040,7 +2113,7 @@ struct hk_graphics_ioto_cache_entry {
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint32_t inline_draw_params[2];
 
-   /* 3-entry LRU history of recently emitted programs (4 entries total with
+   /* 7-entry LRU history of recently emitted programs (8 entries total with
     * the MRU primary fields above) so alternating draws reuse programs already
     * in cmd->ioto without re-emitting or re-patching. */
    struct hk_ioto_history_entry history[HK_IOTO_HISTORY_SLOTS];
@@ -2074,7 +2147,7 @@ struct hk_g17p_vdm_update_key {
  * (hk_agx3_direct_draw_fast). Every static relocation is already applied to
  * the template bytes; each push-dirty draw patches these LDIMM pairs. */
 struct hk_agx3_push_ioto_reloc {
-   uint64_t dest[2];
+   uint32_t dest[2];
    uint32_t delta;
    uint16_t offset;
    uint8_t short_mask;
@@ -2089,7 +2162,7 @@ struct hk_agx3_push_range_sync {
  * template (hk_agx3_direct_draw_fast). Patches an LDIMM pair from
  * dynbuf_ranges[dynbuf_idx] when HK_ROOT_DIRTY_DYNBUF is set. */
 struct hk_agx3_dynbuf_ioto_reloc {
-   uint64_t dest[2];
+   uint32_t dest[2];
    uint32_t delta;
    uint16_t offset;
    uint8_t dynbuf_idx;
@@ -2250,11 +2323,11 @@ struct hk_agx3_direct_draw_fast {
    /* Cold template and relocation tables placed after hot scalar guards. */
    struct hk_agx3_push_ioto_reloc push_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_push_range_sync push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint32_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
-   uint64_t draw_params_inline_dest[2];
+   uint32_t draw_params_inline_dest[2];
    uint16_t draw_params_inline_offset[2];
    struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_IOTO_PATCH_MAX_RELOCS];
@@ -2702,6 +2775,20 @@ struct hk_graphics_state {
       /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
       uint64_t zero_flat;
    } fast_link_fs;
+
+#define HK_AGX3_SETS_SLICE_CACHE_SLOTS 8u
+   /* 8-entry deduplication ring for narrow [root, sets[]] header slices
+    * uploaded by hk_agx3_fast_desc_rebind_programs(). Reusing an immutable
+    * slice VA lets alternating descriptor rebinds hit the VS/FS Ioto caches.
+    * Guarded by agx3_sets_slice_count (cleared on reset/invalidation). */
+   uint8_t agx3_sets_slice_count;
+   uint8_t agx3_sets_slice_next;
+   struct {
+      uint64_t va;
+      uint64_t root;
+      uint64_t sets[HK_MAX_SETS];
+      uint8_t bytes;
+   } agx3_sets_slice[HK_AGX3_SETS_SLICE_CACHE_SLOTS];
 
    /* Saved VkRenderingInfo for a pass-merge continuation with speculative
     * deferred colour attachments (guarded by render.deferred_color_mask). */
@@ -5653,7 +5740,7 @@ struct hk_g17p_cs_tex_cache {
  * desc->root.sets[set] + span_offset_B (or AGX_ZERO_PAGE_ADDRESS when unbound)
  * when non_push_generation advances. */
 struct hk_agx3_set_ioto_reloc {
-   uint64_t dest[2];
+   uint32_t dest[2];
    uint32_t span_offset_B;
    uint32_t delta;
    uint16_t offset;
@@ -10808,7 +10895,7 @@ uint64_t hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd,
                                          struct hk_linked_shader *linked);
 
 struct hk_agx3_multi_draw_ioto_reloc {
-   uint64_t dest[2];
+   uint32_t dest[2];
    uint32_t delta;
    uint16_t offset;
    uint8_t short_mask;
