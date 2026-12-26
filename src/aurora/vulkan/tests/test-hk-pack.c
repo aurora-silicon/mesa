@@ -781,6 +781,13 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G17P;
    T("G17P: HAL200 strong flush boundary (alias-scoped at pack time)",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   T("G17P without visible completion (firmware 26.6.2): host waits",
+     !hk_cdm_visible_completion(dev));
+   dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   T("G17P with visible completion (firmware 27.2)",
+     hk_cdm_visible_completion(dev) &&
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION);
+   dev->dev.params.features = 0;
    dev->dev.chip = AGX_CHIP_G15G;
    T("G15G: strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);

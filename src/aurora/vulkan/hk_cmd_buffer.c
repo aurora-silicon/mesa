@@ -3626,7 +3626,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           */
          if (hk_cdm_visible_completion(dev)) {
             if (cs->current == cs->weak_barrier_end ||
-                (agx_chip_is_agx3d(dev->dev.chip) &&
+                (!agx_chip_g17_m5(dev->dev.chip) &&
                  cs->current == cs->strong_flush_end &&
                  cs->current != cs->memory_flush_end))
                hk_cdm_visibility_flush(dev, cs, true);

@@ -3505,7 +3505,7 @@ rpack_pre_cs_chip_boundary(const struct hk_device *dev,
       return true;
    }
 
-   if (agx_chip_is_agx3d(dev->dev.chip) && hk_cdm_visible_completion(dev)) {
+   if (hk_cdm_visible_completion(dev)) {
       if (visible_completion_out)
          *visible_completion_out = true;
       return true;

@@ -1079,14 +1079,14 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
 
 /* Whether a compute command whose stream ends with the strong memory-scoped
  * flush says so (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION), so the kernel can
- * let another queue's kick wait for its completion in firmware. */
+ * let another queue's kick wait for its completion in firmware. The kernel
+ * advertises this per chip and firmware, for example on G17P with firmware
+ * 27.2 but not with 26.6.2, so do not test the chip here. */
 static inline bool
 hk_cdm_visible_completion(const struct hk_device *dev)
 {
-   return (agx_chip_g17_m5(dev->dev.chip) ||
-           agx_chip_is_agx3d(dev->dev.chip)) &&
-          (dev->dev.params.features &
-           DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   return dev->dev.params.features &
+          DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
 }
 
 /* Writes the patch sites of every executable command buffer that has
