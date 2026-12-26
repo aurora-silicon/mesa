@@ -13971,15 +13971,21 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
       return false;
    const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
    /* A nonzero minifloat compares against a full register. The selected
-    * pair is either two words (fseli32), or that same register and the
-    * minifloat (fself32). Keep the uniform and half domains unchanged.
+    * pair may be 32-bit registers, uniforms, or 8-bit immediates (fseli32
+    * for integer immediates, fself32 when fcmpsel_minifloat_select is set).
     */
+   const bool sel_ok =
+      (agx3_vary_reg32(I->src[2]) || agx3_m5_fsel_uniform(I->src[2], false) ||
+       (agx3_plain_immediate(I->src[2]) && !I->src[2].abs && !I->src[2].neg &&
+        I->src[2].value <= UINT8_MAX)) &&
+      (agx3_vary_reg32(I->src[3]) || agx3_m5_fsel_uniform(I->src[3], false) ||
+       (agx3_plain_immediate(I->src[3]) && !I->src[3].abs && !I->src[3].neg &&
+        I->src[3].value <= UINT8_MAX));
    const bool float_threshold =
-      !ssa && !dest_16 && agx3_fcond_witnessed_select(I->fcond) &&
-      ((agx3_vary_reg32(I->src[2]) && agx3_vary_reg32(I->src[3])) ||
-       (I->fcmpsel_minifloat_select &&
-        agx_is_equiv(I->src[0], I->src[2]) &&
-        agx_is_equiv(I->src[1], I->src[3])));
+      !ssa && !dest_16 &&
+      (agx3_fcond_witnessed_select(I->fcond) ||
+       I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
+      sel_ok;
    bool any_uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
@@ -14052,10 +14058,13 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
     * comparison's minifloat encoding (for example a depth clamp).
     * A fused boolean bit-mask select must retain its raw bits. */
    const bool tied_float =
-      (agx_is_equiv(I->src[0], I->src[2]) &&
-       agx_is_equiv(I->src[1], I->src[3])) ||
-      (agx_is_equiv(I->src[0], I->src[3]) &&
-       agx_is_equiv(I->src[1], I->src[2]));
+      (I->fcmpsel_minifloat_select ||
+       ((I->src[2].type != AGX_INDEX_IMMEDIATE || I->src[2].value == 0) &&
+        (I->src[3].type != AGX_INDEX_IMMEDIATE || I->src[3].value == 0))) &&
+      ((agx_is_equiv(I->src[0], I->src[2]) &&
+        agx_is_equiv(I->src[1], I->src[3])) ||
+       (agx_is_equiv(I->src[0], I->src[3]) &&
+        agx_is_equiv(I->src[1], I->src[2])));
    const agx_index ops[4] = {cmp[0], cmp[1], sel[0], sel[1]};
    uint16_t value[4];
    enum agx3_alu_hint hint[4];
@@ -14150,10 +14159,13 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
       condition = agx3_fcond_reverse(condition);
    const agx_index sel[2] = {I->src[swap ? 3 : 2], I->src[swap ? 2 : 3]};
    const bool tied_float =
-      (agx_is_equiv(I->src[0], I->src[2]) &&
-       agx_is_equiv(I->src[1], I->src[3])) ||
-      (agx_is_equiv(I->src[0], I->src[3]) &&
-       agx_is_equiv(I->src[1], I->src[2]));
+      (I->fcmpsel_minifloat_select ||
+       ((I->src[2].type != AGX_INDEX_IMMEDIATE || I->src[2].value == 0) &&
+        (I->src[3].type != AGX_INDEX_IMMEDIATE || I->src[3].value == 0))) &&
+      ((agx_is_equiv(I->src[0], I->src[2]) &&
+        agx_is_equiv(I->src[1], I->src[3])) ||
+       (agx_is_equiv(I->src[0], I->src[3]) &&
+        agx_is_equiv(I->src[1], I->src[2])));
    const agx_index ops[4] = {cmp[0], cmp[1], sel[0], sel[1]};
    uint16_t value[4];
    enum agx3_alu_hint hint[4];

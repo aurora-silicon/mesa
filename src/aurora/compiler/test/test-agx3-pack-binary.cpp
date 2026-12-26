@@ -34517,3 +34517,143 @@ TEST_F(AGX3PackBinary, OptimizerFoldsComplementedImmediateBitops)
       EXPECT_EQ(saw_xnor_imm, 1u);
    }
 }
+
+
+TEST_F(AGX3PackBinary, ExtendedFselMinifloatComparandFoldsAndEncodes)
+{
+   /* 1. Optimizer folds single-use nonzero minifloat comparands into FCMP
+    * (16/32-bit), FCMPSEL with immediate/uniform/16-bit select arms, and
+    * preserves multi-use constants for extended forms to avoid byte bloat. */
+   for (bool emit_agx3d : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = emit_agx3d;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h = agx_preload(b, agx_register(4, AGX_SIZE_16));
+
+      agx_index k_fcmp16 = agx_mov_imm(b, 32, 0x3f800000u /* 1.0f */);
+      agx_index c16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmp_to(b, c16, x, k_fcmp16, AGX_FCOND_LT, false);
+
+      agx_index k_fcmp32 = agx_mov_imm(b, 32, 0x3f000000u /* 0.5f */);
+      agx_index c32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fcmp_to(b, c32, x, k_fcmp32, AGX_FCOND_GE, false);
+
+      agx_index k_sel_imm = agx_mov_imm(b, 32, 0x40000000u /* 2.0f */);
+      agx_index s_imm = agx_fcmpsel(b, x, k_sel_imm, y, agx_immediate(1),
+                                    AGX_FCOND_GT);
+
+      agx_index k_sel_uni = agx_mov_imm(b, 32, 0xbf800000u /* -1.0f */);
+      agx_index s_uni = agx_fcmpsel(b, x, k_sel_uni, y,
+                                    agx_uniform(4, AGX_SIZE_32), AGX_FCOND_LE);
+
+      agx_index k_sel16 = agx_mov_imm(b, 32, 0x3e800000u /* 0.25f */);
+      agx_index s16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmpsel_to(b, s16, x, k_sel16, h, agx_immediate(7), AGX_FCOND_LTN);
+
+      /* Constant also used by a non-foldable consumer (e.g., integer select
+       * value) must NOT fold so we do not duplicate/widen while keeping ldimm. */
+      agx_index k_kept = agx_mov_imm(b, 32, 0x40800000u /* 4.0f */);
+      agx_index m0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmp_to(b, m0, x, k_kept, AGX_FCOND_LT, false);
+      agx_index m1 = agx_iadd(b, y, k_kept, 0);
+
+      agx_unit_test(b, c16);
+      agx_unit_test(b, c32);
+      agx_unit_test(b, s_imm);
+      agx_unit_test(b, s_uni);
+      agx_unit_test(b, s16);
+      agx_unit_test(b, m0);
+      agx_unit_test(b, m1);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_opt_agx3_fsel_immediates(b->shader));
+      agx_dce(b->shader, true);
+
+      unsigned folded_fcmp = 0, folded_fcmpsel = 0, kept_mov_imm = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM) {
+            kept_mov_imm++;
+            EXPECT_EQ(I->imm, 0x40800000u);
+         } else if (I->op == AGX_OPCODE_FCMP &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            folded_fcmp++;
+         } else if (I->op == AGX_OPCODE_FCMPSEL &&
+                    I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            folded_fcmpsel++;
+         }
+      }
+      EXPECT_EQ(folded_fcmp, 2u);
+      EXPECT_EQ(folded_fcmpsel, 3u);
+      EXPECT_EQ(kept_mov_imm, 1u);
+   }
+
+   /* 2. Pack + AGX3D transcode roundtrip for extended minifloat comparands,
+    * including integer-48 (0x30) vs minifloat-1.0 (0x30) non-tied guard. */
+   for (bool emit_agx3d : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = emit_agx3d;
+      b->shader->max_reg = 32;
+
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index h = agx_register(4, AGX_SIZE_16);
+
+      /* Lowered FCMP -> FCMPSEL(r0, 1.0f, #1, #0) at 16-bit and 32-bit. */
+      agx_fcmpsel_to(b, agx_register(6, AGX_SIZE_16), x, agx_immediate_f(1.0f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, agx_register(8, AGX_SIZE_32), x, agx_immediate_f(0.5f),
+                     agx_immediate(1), agx_immediate(0), AGX_FCOND_GE);
+      /* 32-bit register + nonzero integer imm8, and reg + uniform. */
+      agx_fcmpsel_to(b, agx_register(10, AGX_SIZE_32), x, agx_immediate_f(2.0f),
+                     y, agx_immediate(5), AGX_FCOND_GT);
+      agx_fcmpsel_to(b, agx_register(12, AGX_SIZE_32), x,
+                     agx_immediate_f(-1.0f), y, agx_uniform(4, AGX_SIZE_32),
+                     AGX_FCOND_LE);
+      /* 16-bit dest with reg16 + imm8 and LTN. */
+      agx_fcmpsel_to(b, agx_register(14, AGX_SIZE_16), x,
+                     agx_immediate_f(0.25f), h, agx_immediate(7),
+                     AGX_FCOND_LTN);
+      /* Critical guard: comparand minifloat 0x30 (1.0f) with raw integer 48
+       * (0x30) in sel[1] and fcmpsel_minifloat_select==false MUST encode as
+       * fseli32 (not fself32). */
+      agx_fcmpsel_to(b, agx_register(16, AGX_SIZE_32), x, agx_immediate_f(1.0f),
+                     x, agx_immediate(0x30), AGX_FCOND_LT);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      if (emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      const size_t code_size = bin.size;
+      const agx3_table *tab = emit_agx3d ? &agx3d_table : &agx3c_table;
+      unsigned saw_fseli16 = 0, saw_fseli32 = 0, saw_fself32 = 0;
+      for (size_t at = 0; at < code_size;) {
+         const signed len =
+            emit_agx3d ? agx3d_instr_length(code + at, code_size - at, NULL)
+                       : agx3c_instr_length(code + at, code_size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(tab, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = tab->forms[form].mnemonic;
+            if (mn == AGX3_MN_fseli16 && f[40] == 1)
+               saw_fseli16++;
+            else if (mn == AGX3_MN_fseli32 && f[40] == 1)
+               saw_fseli32++;
+            else if (mn == AGX3_MN_fself32)
+               saw_fself32++;
+         }
+         at += len;
+      }
+      EXPECT_EQ(saw_fseli16, 2u);
+      EXPECT_EQ(saw_fseli32, 4u);
+      EXPECT_EQ(saw_fself32, 0u);
+      util_dynarray_fini(&bin);
+   }
+}

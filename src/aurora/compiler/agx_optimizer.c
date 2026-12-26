@@ -1016,23 +1016,96 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
  * min/max selects interpret the same constant in both pairs as a float.
  */
 static bool
-agx3_can_fold_fsel_threshold(const agx_instr *I)
+agx3_can_fold_fsel_threshold(const agx_context *ctx, const agx_instr *I)
 {
-   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
-       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
-       agx_channels(I->dest[0]) != 1 || I->saturate)
+   if (I->nr_dests != 1 || agx_channels(I->dest[0]) != 1 || I->saturate)
       return false;
 
-   agx_foreach_src(I, s) {
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   if (I->op == AGX_OPCODE_FCMP) {
+      if (!agx3c || I->nr_srcs != 2 ||
+          (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+         return false;
+
+      for (unsigned s = 0; s < 2; ++s) {
+         const agx_index x = I->src[s];
+         if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+             x.memory || x.abs || x.neg || agx_channels(x) != 1)
+            return false;
+      }
+
+      if (I->src[0].value == I->src[1].value)
+         return false;
+
+      return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+             I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+             I->fcond == AGX_FCOND_GE || I->fcond == AGX_FCOND_LTN ||
+             I->fcond == AGX_FCOND_GTN;
+   }
+
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
+      return false;
+
+   const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
+   if (dest_16 && (!agx3c || I->fcmpsel_minifloat_select))
+      return false;
+   if (!dest_16 && I->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
       const agx_index x = I->src[s];
       if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
           x.memory || x.abs || x.neg || agx_channels(x) != 1)
          return false;
    }
 
+   if (I->src[0].value == I->src[1].value)
+      return false;
+
+   if (!agx3c) {
+      for (unsigned s = 2; s < 4; ++s) {
+         const agx_index x = I->src[s];
+         if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+             x.memory || x.abs || x.neg || agx_channels(x) != 1)
+            return false;
+      }
+
+      return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+             I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+             I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I);
+   }
+
+   /* AGX3C / AGX3D fseli32, fself32, and fseli16 all encode an 8-bit
+    * minifloat comparand against a 32-bit register alongside register, 8-bit
+    * immediate, or (for 32-bit dest) uniform selected operands. */
+   for (unsigned s = 2; s < 4; ++s) {
+      const agx_index x = I->src[s];
+      if (x.memory || x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+      if (x.type == AGX_INDEX_IMMEDIATE) {
+         if (x.value > UINT8_MAX)
+            return false;
+      } else if (x.type == AGX_INDEX_NORMAL) {
+         if (x.size != I->dest[0].size)
+            return false;
+      } else if (x.type == AGX_INDEX_UNIFORM) {
+         if (dest_16 || x.size != AGX_SIZE_32 || (x.value & 1) ||
+             x.value >= 512)
+            return false;
+      } else {
+         return false;
+      }
+   }
+
+   if (I->fcmpsel_minifloat_select &&
+       I->src[2].type == AGX_INDEX_IMMEDIATE &&
+       I->src[3].type == AGX_INDEX_IMMEDIATE)
+      return false;
+
    return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
           I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
-          I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I);
+          I->fcond == AGX_FCOND_GE || I->fcond == AGX_FCOND_LTN ||
+          I->fcond == AGX_FCOND_GTN;
 }
 
 bool
@@ -1052,7 +1125,7 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
          if (isnormal(k) && agx_minifloat_exact(k))
             has_imm32 = true;
       }
-      if (!has_fsel && agx3_can_fold_fsel_threshold(I))
+      if (!has_fsel && agx3_can_fold_fsel_threshold(ctx, I))
          has_fsel = true;
       if (has_fsel && has_imm32)
          break;
@@ -1082,8 +1155,9 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
           I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1)
          constants[I->dest[0].value].bits = I->imm;
 
-      const bool fold = agx3_can_fold_fsel_threshold(I);
-      const bool tied = fold && agx_fcmpsel_is_tied_minmax(I);
+      const bool fold = agx3_can_fold_fsel_threshold(ctx, I);
+      const bool tied =
+         fold && I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I);
       agx_foreach_ssa_src(I, s) {
          if (!fold || (!tied && s >= 2))
             constants[I->src[s].value].keep = true;
@@ -1092,10 +1166,11 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
 
    bool progress = false;
    agx_foreach_instr_global(ctx, I) {
-      if (!agx3_can_fold_fsel_threshold(I))
+      if (!agx3_can_fold_fsel_threshold(ctx, I))
          continue;
 
-      const bool tied = agx_fcmpsel_is_tied_minmax(I);
+      const bool tied =
+         I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I);
       for (unsigned s = 0; s < 2; ++s) {
          const struct threshold c = constants[I->src[s].value];
          const float k = uif(c.bits);
@@ -1117,11 +1192,12 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
                I->fcond = I->fcond == AGX_FCOND_GTN ? AGX_FCOND_GT
                                                      : AGX_FCOND_LT;
+            I->fcmpsel_minifloat_select = true;
          } else {
-            /* Ordered comparisons select raw payloads. */
+            /* Ordered comparisons select raw payloads (or preserve any
+             * already-folded minifloat select operand). */
             I->src[s] = imm;
          }
-         I->fcmpsel_minifloat_select = tied;
          progress = true;
          break;
       }
