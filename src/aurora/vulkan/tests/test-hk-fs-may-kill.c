@@ -2129,6 +2129,333 @@ check_cover_shadow_reclaim_and_retirement(struct hk_cmd_buffer *cmd)
       simple_mtx_destroy(&dst_mem.shader_reach.lock);
       simple_mtx_destroy(&src_mem.shader_reach.lock);
       CHECK(!dev->cover_shadow_bytes);
+      queues[0].drm.signalled_value = 0;
+   }
+
+   /* 8. Retained command buffers (shadow refs > 1) must not bypass the 8 MiB
+    * device budget, starve the small-copy reserve, or get drained from
+    * cover_shadows while freeing nothing. */
+   {
+      const uint32_t copy_size = 128 * 1024;
+      const uint32_t charge = sizeof(struct hk_cover_shadow) + copy_size;
+      const uint32_t large_limit = HK_COVER_DEVICE_BUDGET - 512 * 1024;
+      uint8_t *src_bytes = calloc(1, copy_size);
+      uint8_t other_hv_bytes[256] = {0};
+      CHECK(src_bytes);
+      memcpy(src_bytes, quad72, sizeof(quad72));
+
+      struct hk_device_memory src_mem = {
+         .vk.size = copy_size, .cover_size = copy_size, .copy_map = src_bytes,
+      };
+      simple_mtx_init(&src_mem.shader_reach.lock, mtx_plain);
+      struct hk_buffer src = {
+         .vk.size = copy_size, .va_bind_mem = &src_mem,
+         .va_bind_tracked = true, .vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      };
+
+      /* 8a: 80 disjoint 128 KiB uploads into one private allocation with every
+       * recording CB retained (refs == 2). Must stay within budget, leave the
+       * retained shadows intact, and keep small copies into other memory alive. */
+      {
+         const unsigned num_uploads = 80;
+         const uint64_t slab_bytes = (uint64_t)num_uploads * copy_size;
+         struct hk_cmd_buffer *kept_cmds =
+            calloc(num_uploads, sizeof(*kept_cmds));
+         CHECK(kept_cmds);
+         struct hk_device_memory dst_mem = {
+            .vk.size = slab_bytes, .cover_size = slab_bytes,
+            .cover_private = true, .cover_notes = true,
+         };
+         struct hk_device_memory other_mem = {
+            .vk.size = sizeof(other_hv_bytes),
+            .cover_size = sizeof(other_hv_bytes),
+            .cover_private = false, .cover_mapped = true,
+            .copy_map = other_hv_bytes, .cover_notes = true,
+         };
+         simple_mtx_init(&dst_mem.shader_reach.lock, mtx_plain);
+         simple_mtx_init(&other_mem.shader_reach.lock, mtx_plain);
+         struct hk_buffer dst = {
+            .vk.size = slab_bytes, .va_bind_mem = &dst_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         };
+         struct hk_buffer other_dst = {
+            .vk.size = sizeof(other_hv_bytes), .va_bind_mem = &other_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         };
+
+         unsigned accepted = 0;
+         uint32_t peak_bytes = 0;
+         for (unsigned i = 0; i < num_uploads; ++i) {
+            kept_cmds[i].vk.base.device = cmd->vk.base.device;
+            const VkBufferCopy2 r = {
+               .dstOffset = (uint64_t)i * copy_size, .size = copy_size,
+            };
+            hk_cover_note_copy(&kept_cmds[i], &src, &dst, &r);
+            peak_bytes = MAX2(peak_bytes, dev->cover_shadow_bytes);
+            CHECK(dev->cover_shadow_bytes <= large_limit);
+            if (kept_cmds[i].cover_copies.size) {
+               accepted++;
+               struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+               hk_cover_prepare_copies(&kept_cmds[i], 0, true, &pending,
+                                       &claimed, &queues[0]);
+               CHECK(pending && claimed);
+               const uint64_t pt = i + 1;
+               hk_cover_finish_copies(pending, claimed, true, pt);
+               hk_queue_note_signalled(&queues[0], pt);
+            }
+         }
+         CHECK(accepted == HK_COVER_SHADOW_BUDGET / copy_size);
+         CHECK(peak_bytes == accepted * charge);
+         CHECK(!dst_mem.cover_retired_ranges.size);
+         unsigned live = 0;
+         for (struct hk_cover_shadow *s = dst_mem.cover_shadows; s; s = s->next)
+            live++;
+         CHECK(live == accepted);
+
+         /* Small 72 B quad VB copy into a separate host-visible allocation must
+          * still succeed cleanly. */
+         const VkBufferCopy2 small_r = {.dstOffset = 0, .size = sizeof(quad72)};
+         hk_cover_note_copy(cmd, &src, &other_dst, &small_r);
+         CHECK(!hk_cover_range_miss(&other_mem, 0, sizeof(quad72)));
+         struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+         hk_cover_prepare_copies(cmd, 0, true, &pending, &claimed, &queues[0]);
+         CHECK(pending && claimed);
+         struct hk_cover_draw small_draw = {
+            .vertex = {&other_mem, 0, sizeof(quad72)}, .stride = 12,
+            .width = 12, .components = 3, .format = VK_FORMAT_R32G32B32_SFLOAT,
+            .count = 6, .shape = HK_VS_COVER_QUAD6_LIST, .copy_count = 1,
+            .program.output = {0, 1, 2, 3},
+         };
+         struct hk_cover_order order = {
+            .pending = pending, .queue = &queues[0], .cmd_index = 0,
+         };
+         CHECK(!hk_cover_evaluate_ordered(&small_draw, order));
+         hk_cover_finish_copies(pending, claimed, true, num_uploads + 1);
+         hk_queue_note_signalled(&queues[0], num_uploads + 1);
+         hk_cover_clear_cmd_copies(cmd);
+
+         for (unsigned i = 0; i < num_uploads; ++i) {
+            hk_cover_clear_cmd_copies(&kept_cmds[i]);
+            util_dynarray_fini(&kept_cmds[i].cover_copies);
+         }
+         free(kept_cmds);
+         while (dst_mem.cover_shadows) {
+            struct hk_cover_shadow *s = dst_mem.cover_shadows;
+            dst_mem.cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         while (other_mem.cover_shadows) {
+            struct hk_cover_shadow *s = other_mem.cover_shadows;
+            other_mem.cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         util_dynarray_fini(&dst_mem.cover_retired_ranges);
+         util_dynarray_fini(&dst_mem.cover_writes);
+         util_dynarray_fini(&other_mem.cover_retired_ranges);
+         util_dynarray_fini(&other_mem.cover_writes);
+         simple_mtx_destroy(&dst_mem.shader_reach.lock);
+         simple_mtx_destroy(&other_mem.shader_reach.lock);
+         CHECK(!dev->cover_shadow_bytes);
+         queues[0].drm.signalled_value = 0;
+      }
+
+      /* 8b: Saturate the 8 MiB device-wide budget across separate private
+       * allocations, with the final 128 KiB shadow alone on target_mem and
+       * retained by other_cmd (refs == 2, so per-memory budget is not hit and
+       * device-budget eviction runs directly). */
+      {
+         const unsigned fill_count = large_limit / charge;
+         CHECK(fill_count >= 2);
+         const unsigned filler_count = fill_count - 1;
+         const unsigned filler_mems = (filler_count + 1) / 2;
+         struct hk_device_memory *fill_mem =
+            calloc(filler_mems, sizeof(*fill_mem));
+         struct hk_buffer *fill_buf = calloc(filler_mems, sizeof(*fill_buf));
+         CHECK(fill_mem && fill_buf);
+         for (unsigned m = 0; m < filler_mems; ++m) {
+            fill_mem[m].vk.size = fill_mem[m].cover_size = 2 * copy_size;
+            fill_mem[m].cover_private = true;
+            simple_mtx_init(&fill_mem[m].shader_reach.lock, mtx_plain);
+            fill_buf[m].vk.size = 2 * copy_size;
+            fill_buf[m].va_bind_mem = &fill_mem[m];
+            fill_buf[m].va_bind_tracked = true;
+            fill_buf[m].vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+         }
+         uint64_t pt = 0;
+         for (unsigned i = 0; i < filler_count; ++i) {
+            const VkBufferCopy2 r = {
+               .dstOffset = (uint64_t)(i & 1) * copy_size, .size = copy_size,
+            };
+            hk_cover_note_copy(cmd, &src, &fill_buf[i / 2], &r);
+            CHECK(cmd->cover_copies.size);
+            struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+            hk_cover_prepare_copies(cmd, 0, true, &pending, &claimed,
+                                    &queues[0]);
+            CHECK(pending && claimed);
+            hk_cover_finish_copies(pending, claimed, true, ++pt);
+            hk_queue_note_signalled(&queues[0], pt);
+            hk_cover_clear_cmd_copies(cmd);
+         }
+
+         const uint64_t target_size = 16 * (uint64_t)copy_size;
+         struct hk_device_memory target_mem = {
+            .vk.size = target_size, .cover_size = target_size,
+            .cover_private = true, .cover_notes = true,
+         };
+         struct hk_device_memory other_mem = {
+            .vk.size = sizeof(other_hv_bytes),
+            .cover_size = sizeof(other_hv_bytes),
+            .cover_private = false, .cover_mapped = true,
+            .copy_map = other_hv_bytes, .cover_notes = true,
+         };
+         simple_mtx_init(&target_mem.shader_reach.lock, mtx_plain);
+         simple_mtx_init(&other_mem.shader_reach.lock, mtx_plain);
+         struct hk_buffer target_dst = {
+            .vk.size = target_size, .va_bind_mem = &target_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         };
+         struct hk_buffer other_dst = {
+            .vk.size = sizeof(other_hv_bytes), .va_bind_mem = &other_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         };
+
+         /* Place the final 128 KiB shadow on target_mem via other_cmd and keep
+          * other_cmd alive so refs == 2 (list + CB). */
+         const VkBufferCopy2 r0 = {.dstOffset = 0, .size = copy_size};
+         hk_cover_note_copy(other_cmd, &src, &target_dst, &r0);
+         CHECK(other_cmd->cover_copies.size);
+         struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+         hk_cover_prepare_copies(other_cmd, 0, true, &pending, &claimed,
+                                 &queues[0]);
+         CHECK(pending && claimed);
+         hk_cover_finish_copies(pending, claimed, true, ++pt);
+         hk_queue_note_signalled(&queues[0], pt);
+         CHECK(dev->cover_shadow_bytes == fill_count * charge);
+         CHECK(dev->cover_shadow_bytes > large_limit - charge);
+         struct hk_cover_shadow *retained = target_mem.cover_shadows;
+         CHECK(retained && !retained->next && p_atomic_read(&retained->refs) == 2);
+
+         /* Repeated 128 KiB copies into target_mem at the device-budget limit
+          * MUST be refused with "device_budget", MUST NOT grow cover_shadow_bytes
+          * past the limit, and MUST NOT evict the retained shadow. */
+         for (unsigned k = 1; k <= 10; ++k) {
+            const VkBufferCopy2 rk = {
+               .dstOffset = (uint64_t)k * copy_size, .size = copy_size,
+            };
+            hk_cover_note_copy(cmd, &src, &target_dst, &rk);
+            CHECK(!cmd->cover_copies.size);
+            CHECK(dev->cover_shadow_bytes == fill_count * charge);
+            CHECK(dev->cover_shadow_bytes <= large_limit);
+            struct hk_cover_copy_note note =
+               hk_cover_copy_detail(&target_mem, rk.dstOffset, copy_size);
+            CHECK(note.reason && !strcmp(note.reason, "device_budget"));
+            CHECK(target_mem.cover_shadows == retained && !retained->next);
+            CHECK(!target_mem.cover_retired_ranges.size);
+         }
+
+         /* Small-copy reserve must remain intact for 72 B copies into another
+          * allocation even at the large-copy device budget ceiling. */
+         const VkBufferCopy2 small_r = {.dstOffset = 0, .size = sizeof(quad72)};
+         hk_cover_note_copy(cmd, &src, &other_dst, &small_r);
+         CHECK(cmd->cover_copies.size);
+         CHECK(!hk_cover_range_miss(&other_mem, 0, sizeof(quad72)));
+         pending = claimed = NULL;
+         hk_cover_prepare_copies(cmd, 0, true, &pending, &claimed, &queues[0]);
+         CHECK(pending && claimed);
+         hk_cover_finish_copies(pending, claimed, true, ++pt);
+         hk_queue_note_signalled(&queues[0], pt);
+         hk_cover_clear_cmd_copies(cmd);
+         while (other_mem.cover_shadows) {
+            struct hk_cover_shadow *s = other_mem.cover_shadows;
+            other_mem.cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         CHECK(dev->cover_shadow_bytes == fill_count * charge);
+
+         /* Release the recording CB (refs 2 -> 1), then hold an active copy-src
+          * reader ref (refs 1 -> 2 without marking used_by_cover): a 128 KiB
+          * copy must still refuse without evicting the active shadow. */
+         hk_cover_clear_cmd_copies(other_cmd);
+         CHECK(target_mem.cover_shadows == retained &&
+               p_atomic_read(&retained->refs) == 1);
+         uint32_t avail = 0;
+         struct hk_cover_shadow *reader_ref = NULL;
+         const uint8_t *mapped = hk_cover_resolve_ref(
+            (struct hk_cover_input){&target_mem, 0, sizeof(quad72)}, &avail,
+            (struct hk_cover_order){.queue = &queues[0]}, NULL, true,
+            &reader_ref);
+         CHECK(mapped && reader_ref == retained && avail == sizeof(quad72) &&
+               !memcmp(mapped, quad72, sizeof(quad72)));
+         CHECK(p_atomic_read(&retained->refs) == 2);
+
+         const VkBufferCopy2 r_reader = {
+            .dstOffset = 11 * (uint64_t)copy_size, .size = copy_size,
+         };
+         hk_cover_note_copy(cmd, &src, &target_dst, &r_reader);
+         CHECK(!cmd->cover_copies.size);
+         CHECK(dev->cover_shadow_bytes == fill_count * charge);
+         CHECK(target_mem.cover_shadows == retained && !retained->next);
+         hk_cover_shadow_unref(reader_ref);
+         CHECK(p_atomic_read(&retained->refs) == 1);
+
+         /* Once the sole remaining ref is target_mem.cover_shadows, a fresh
+          * 128 KiB copy evicts the retired shadow, frees its bytes immediately,
+          * and succeeds without exceeding the budget. */
+         const uint64_t fresh_off = 12 * (uint64_t)copy_size;
+         const VkBufferCopy2 r_fresh = {
+            .dstOffset = fresh_off, .size = copy_size,
+         };
+         hk_cover_note_copy(cmd, &src, &target_dst, &r_fresh);
+         CHECK(cmd->cover_copies.size);
+         CHECK(!hk_cover_range_miss(&target_mem, fresh_off, copy_size));
+         CHECK(target_mem.cover_shadows &&
+               target_mem.cover_shadows->offset == fresh_off &&
+               !target_mem.cover_shadows->next);
+         CHECK(target_mem.cover_retired_ranges.size > 0);
+         CHECK(dev->cover_shadow_bytes == fill_count * charge);
+         CHECK(dev->cover_shadow_bytes <= large_limit);
+         hk_cover_clear_cmd_copies(cmd);
+
+         while (target_mem.cover_shadows) {
+            struct hk_cover_shadow *s = target_mem.cover_shadows;
+            target_mem.cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         for (unsigned m = 0; m < filler_mems; ++m) {
+            while (fill_mem[m].cover_shadows) {
+               struct hk_cover_shadow *s = fill_mem[m].cover_shadows;
+               fill_mem[m].cover_shadows = s->next;
+               hk_cover_shadow_unref(s);
+            }
+            util_dynarray_fini(&fill_mem[m].cover_retired_ranges);
+            util_dynarray_fini(&fill_mem[m].cover_writes);
+            simple_mtx_destroy(&fill_mem[m].shader_reach.lock);
+         }
+         free(fill_mem);
+         free(fill_buf);
+         util_dynarray_fini(&target_mem.cover_retired_ranges);
+         util_dynarray_fini(&target_mem.cover_writes);
+         util_dynarray_fini(&other_mem.cover_retired_ranges);
+         util_dynarray_fini(&other_mem.cover_writes);
+         simple_mtx_destroy(&target_mem.shader_reach.lock);
+         simple_mtx_destroy(&other_mem.shader_reach.lock);
+         CHECK(!dev->cover_shadow_bytes);
+         queues[0].drm.signalled_value = 0;
+      }
+
+      util_dynarray_fini(&src_mem.cover_retired_ranges);
+      util_dynarray_fini(&src_mem.cover_writes);
+      simple_mtx_destroy(&src_mem.shader_reach.lock);
+      free(src_bytes);
    }
 
    hk_cover_clear_cmd_copies(cmd);

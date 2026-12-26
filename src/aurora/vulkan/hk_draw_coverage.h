@@ -184,8 +184,10 @@ hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
    }
 }
 
-/* Evict the oldest hardware-retired shadow matching the requested tier from a
- * private allocation. Call with mem->shader_reach.lock held. */
+/* Evict the oldest hardware-retired shadow whose sole remaining reference is
+ * mem->cover_shadows from a private allocation. Call with
+ * mem->shader_reach.lock held so no new reader can acquire a reference while
+ * refs == 1 is observed and unlinking immediately frees the shadow bytes. */
 static inline bool
 hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
                           bool want_small, bool allow_used,
@@ -195,7 +197,8 @@ hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
    for (struct hk_cover_shadow **pp = &mem->cover_shadows; *pp;
         pp = &(*pp)->next) {
       struct hk_cover_shadow *s = *pp;
-      if (!s->claimed || !hk_cover_shadow_writer_retired(s))
+      if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
+          p_atomic_read(&s->refs) != 1)
          continue;
       const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
       if (match_tier && s_small != want_small)
@@ -336,9 +339,8 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       simple_mtx_unlock(&mem->shader_reach.lock);
       return "device_budget";
    }
-   uint32_t used;
-   do {
-      used = p_atomic_read(&dev->cover_shadow_bytes);
+   for (;;) {
+      const uint32_t used = p_atomic_read(&dev->cover_shadow_bytes);
       if (used > limit - charge) {
          if (mem->cover_private &&
              hk_cover_evict_one_locked(mem, false, false, false, NULL))
@@ -346,7 +348,9 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
          simple_mtx_unlock(&mem->shader_reach.lock);
          return "device_budget";
       }
-   } while (p_atomic_cmpxchg(&dev->cover_shadow_bytes, used, used + charge) != used);
+      if (p_atomic_cmpxchg(&dev->cover_shadow_bytes, used, used + charge) == used)
+         break;
+   }
 
    struct hk_cover_shadow *shadow = calloc(1, charge);
    struct hk_cover_copy *copy = shadow ?
