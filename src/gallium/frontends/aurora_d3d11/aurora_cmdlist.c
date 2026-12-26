@@ -81,7 +81,7 @@ enum aurora_cl_op {
 };
 
 struct aurora_cl_cmd_hdr {
-   uint32_t op;
+   _Alignas(8) uint32_t op;
    uint32_t size; /* total aligned record size in bytes, including this header */
 };
 
@@ -89,7 +89,7 @@ struct aurora_cl_chunk {
    struct aurora_cl_chunk *next;
    size_t used;
    size_t capacity;
-   uint8_t data[];
+   _Alignas(8) uint8_t data[];
 };
 
 struct aurora_cl_data_blk {
