@@ -1356,8 +1356,8 @@ agx_d3dkmt_submit_sync_flags(bool granular_supported, bool overflow_explicit,
 static int
 d3dkmt_ww_cmp_ptr(const void *a, const void *b)
 {
-   uintptr_t pa = *(const uintptr_t *)a;
-   uintptr_t pb = *(const uintptr_t *)b;
+   uintptr_t pa = (uintptr_t)(*(void *const *)a);
+   uintptr_t pb = (uintptr_t)(*(void *const *)b);
    return (pa > pb) - (pa < pb);
 }
 

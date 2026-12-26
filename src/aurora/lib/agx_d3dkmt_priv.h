@@ -306,6 +306,8 @@ struct agx_d3dkmt_winsys {
       uint32_t handle;
       void *map;
       size_t size;
+      uint64_t bo_va;
+      uint64_t bo_end;
       bool initialized;
       bool is_wb;
    } *ww_entries;
