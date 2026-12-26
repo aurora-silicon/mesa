@@ -1205,6 +1205,10 @@ bool agx3_alu_sqrt_step_mod(enum agx_isa_encoding enc, uint16_t dest,
 struct agx3_fsel32_gpu1_desc {
    uint16_t dest;
    bool dest_cache;
+   /* Write directly to a sampler/image staging bank half (f9=5, f5=dest,
+    * f12=stage_slot in 1..8) instead of a GPR (`fseli32`/`fself32` only). */
+   bool stage_dest;
+   uint8_t stage_slot;
 
    uint16_t cmp0; /* 32-bit register, first comparand */
    bool cmp0_16;

@@ -33018,3 +33018,111 @@ TEST_F(AGX3PackBinary, WaitingUniformMovesAndSrsqrtCarryDirectWaitsOnAgx3)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, FcmpselInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool g18g : {false, true}) {
+      for (bool is_write : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "g18g=" << g18g << " is_write=" << is_write);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         /* Producer 0: tied fmin (fself32) staged directly into slot. */
+         agx_instr *p0 = agx_fcmpsel_to(
+            b, agx_null(), agx_register(0, AGX_SIZE_32),
+            agx_register(2, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+            agx_register(2, AGX_SIZE_32), AGX_FCOND_LTN);
+         p0->dest[0].size = AGX_SIZE_32;
+         p0->agx3_tex_coord_stage = true;
+         p0->agx3_inline_stage = true;
+         p0->agx3_tex_coord_start = true;
+         p0->agx3_tex_coord_component = 0;
+
+         if (is_write) {
+            agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                           AGX3_SPLIT_WRITE_SRCS);
+            w->dim = AGX_DIM_2D;
+            w->format = AGX_FORMAT_I8;
+            w->agx3_split_write_data = true;
+            w->agx3_split_write_coords = true;
+            w->agx3_inline_stage = true;
+            w->src[0] = agx_null();
+            w->src[1] = agx_register(10, AGX_SIZE_32);
+            w->src[2] = agx_immediate(0);
+            w->src[3] = agx_uniform(20, AGX_SIZE_64);
+            w->src[4] = agx_uniform(24, AGX_SIZE_32);
+            w->src[5] = agx_register(4, AGX_SIZE_32);
+            w->src[6] = agx_register(6, AGX_SIZE_32);
+            w->src[7] = agx_register(8, AGX_SIZE_32);
+            w->src[8] = agx_immediate32(0);
+            w->src[9] = agx_null();
+            agx_builder_insert(&b->cursor, w);
+         } else {
+            /* Producer 1: general compare-select (fseli32) for Y coord. */
+            agx_instr *p1 = agx_fcmpsel_to(
+               b, agx_null(), agx_register(4, AGX_SIZE_32),
+               agx_register(6, AGX_SIZE_32), agx_register(8, AGX_SIZE_32),
+               agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
+            p1->dest[0].size = AGX_SIZE_32;
+            p1->agx3_tex_coord_stage = true;
+            p1->agx3_inline_stage = true;
+            p1->agx3_tex_coord_component = 1;
+
+            agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+            s->dest[0] = agx_register(20, AGX_SIZE_32);
+            s->dest[0].channels_m1 = 3;
+            s->src[0] = agx_null();
+            s->src[1] = agx_immediate(0);
+            s->src[2] = agx_immediate(0);
+            s->src[3] = agx_uniform(8, AGX_SIZE_64);
+            s->src[4] = agx_uniform(12, AGX_SIZE_64);
+            s->src[5] = agx_null();
+            s->src[6] = agx_null();
+            s->src[7] = agx_null();
+            s->dim = AGX_DIM_2D;
+            s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+            s->mask = 0xf;
+            s->agx3_split_coords = true;
+            s->agx3_inline_stage = true;
+            agx_builder_insert(&b->cursor, s);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         agx3_native_stats = {};
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            unsigned staged_fsel = 0;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if ((agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                                AGX3_MN_fself32, f) >= 0 ||
+                    agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                                AGX3_MN_fseli32, f) >= 0) &&
+                   f[9] == 5 && f[12] >= 1) {
+                  staged_fsel++;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_EQ(staged_fsel, is_write ? 1u : 2u);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}

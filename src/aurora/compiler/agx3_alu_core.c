@@ -6861,6 +6861,8 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (!d || !out || !len || d->dest >= 256 || (d->dest & 1) ||
+       (d->stage_dest && (d->dest_cache || d->stage_slot < 1 || d->stage_slot > 8)) ||
+       (!d->stage_dest && d->stage_slot) ||
        (d->wait_mask & ~0xffu) || (d->cmp1_16 && d->cmp1_immediate) ||
        (d->condition != 0 && d->condition != 1 && d->condition != 2 &&
         d->condition != 5 && d->condition != 6 &&
@@ -6982,15 +6984,16 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    for (unsigned i = 0; i < 4; ++i)
       kind[i] = uniform[i] ? 3 : imm[i] ? 1 : 2;
    const struct agx3_field_kv base[] = {
-      {9, 2}, {10, 2}, {23 + o2, kind[0]},
+      {9, d->stage_dest ? 5 : 2}, {10, 2}, {23 + o2, kind[0]},
       {24 + o2, d->cmp0_16 ? 1 : 2},
       {40 + o2, kind[1]}, {41 + o2, d->cmp1_16 ? 1 : 2},
       {57 + o2, kind[2]}, {58 + o2, 2},
       {71 + o5, kind[3]}, {72 + o5, 2},
-      {76 + o8, 3}, {77 + o8, fself ? 74 : 76},
+      {76 + o8, d->stage_dest ? 1 : 3}, {77 + o8, fself ? 74 : 76},
    };
-   struct agx3_field_kv fields[23] = {
-      {2, d->dest}, {11, d->dest_cache},
+   struct agx3_field_kv fields[24] = {
+      {d->stage_dest ? 5 : 2, d->dest},
+      {d->stage_dest ? 12 : 11, d->stage_dest ? d->stage_slot : d->dest_cache},
       {15 + kind[0] - 1 + o2, src[0]},
       {32 + kind[1] - 1 + o2, src[1]},
       {49 + kind[2] - 1 + o2, src[2]},
@@ -7000,6 +7003,8 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    const uint16_t cache[] = {25 + o2, 42 + o2, 59 + o2, 73 + o5};
    const uint16_t discard[] = {27 + o2, 44 + o2, 61 + o2, 75 + o5};
    unsigned n = 7;
+   if (d->stage_dest)
+      fields[n++] = (struct agx3_field_kv){13, 0};
    for (unsigned i = 0; i < 4; ++i) {
       fields[n++] = (struct agx3_field_kv){
          cache[i], hints[i] == AGX3_ALU_HINT_CACHE};
@@ -7009,6 +7014,13 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    for (unsigned i = 0; i < 8; ++i) {
       fields[n++] = (struct agx3_field_kv){
          78 + o8 + i, !!(d->wait_mask & (1u << i))};
+   }
+   /* Staged destinations (f9=5) use the shortest endpoint holding the slot
+    * (ep0..3 admit slot 1; ep4 admits all slots 1..8). */
+   if (d->stage_dest) {
+      return agx3_bind_compose_shortest(
+         AGX_ISA_ENCODING_AGX3C, fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, 0,
+         7, base, 12, fields, n, out, len);
    }
    /* G17G's second NClamp operation is the compact six-byte tied fmin,
     * with the slot-one wait in ep0. Other general selects retain ep4. */
@@ -7231,6 +7243,7 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (!d || !out || !len || d->dest >= 256 || (d->wait_mask & ~0xffu) ||
+       d->stage_dest || d->stage_slot ||
        d->cmp0_uniform || d->cmp1_uniform || d->sel_uniform[0] ||
        d->sel_uniform[1] ||
        (d->condition != 0 && d->condition != 1 && d->condition != 2 &&
