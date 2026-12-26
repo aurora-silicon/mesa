@@ -608,7 +608,8 @@ fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
 {
    return api && api->late_desc_lazy_twin &&
           (api->border_source || api->minmax_source || api->min_lod_source ||
-           api->lod_bias_source || api->long_texel_source);
+           api->lod_bias_source || api->long_texel_source ||
+           api->store_window_source);
 }
 
 unsigned
@@ -689,6 +690,12 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
         gfx->long_texel_trigger_mask) &&
        (hk_api_shader_needs_long_texel_twin_relaxed(pdev, vs_api) ||
         hk_api_shader_needs_long_texel_twin_relaxed(pdev, fs_api))) ||
+      (unlikely(gfx->store_window_free_stages & vs_fs_mask) &&
+       (hk_store_window_effective_mask(
+           hk_physical_device_store_window_mask_relaxed(pdev)) &
+        gfx->store_window_unemulated_mask) &&
+       (hk_api_shader_needs_store_window_twin_relaxed(pdev, vs_api) ||
+        hk_api_shader_needs_store_window_twin_relaxed(pdev, fs_api))) ||
       vs_need_minmax || fs_need_minmax || vs_need_border || fs_need_border;
    if (!needs_promote && unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
        (hk_physical_device_min_lod_mask_relaxed(pdev) &
@@ -3138,6 +3145,14 @@ fs2cs_record_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *target_cs,
       (fs_api->late_desc_lazy_twin && fs_api->long_texel_source)
          ? fs_api->long_texel_trigger_mask
          : 0;
+   const uint8_t vs_store_window =
+      vs_api->late_desc_lazy_twin
+         ? hk_api_shader_store_window_unemulated_mask(vs_api)
+         : 0;
+   const uint8_t fs_store_window =
+      fs_api->late_desc_lazy_twin
+         ? hk_api_shader_store_window_unemulated_mask(fs_api)
+         : 0;
    struct hk_lazy_twin_site site = {
       .kind = HK_LAZY_TWIN_SITE_FS2CS,
       .cs = target_cs,
@@ -3150,6 +3165,8 @@ fs2cs_record_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *target_cs,
          (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
       .lod_bias_trigger_mask = vs_lod_bias | fs_lod_bias,
       .long_texel_trigger_mask = vs_long_texel | fs_long_texel,
+      .store_window_unemulated_mask =
+         vs_store_window | fs_store_window,
       .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
       .root_gpu = p->root_alloc.gpu,
       .root_cpu = p->root_alloc.cpu,

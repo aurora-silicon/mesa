@@ -671,6 +671,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       layers = 1;
 
    struct AGX_PBE cfg = {AGX_PBE_header};
+   uint32_t store_window_bit = 0;
    if (atomic_sw_out)
       *atomic_sw_out = 0;
    {
@@ -736,6 +737,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             layout->tilesize_el[level].width_el,
             layout->tilesize_el[level].height_el, layers, store_window_out);
       }
+      if (window_rows)
+         store_window_bit = HK_STORE_WINDOW_TILED;
+      else if (store_2d)
+         store_window_bit = HK_STORE_WINDOW_2D;
 
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
@@ -973,8 +978,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 
    /* A window record must never describe a PBE that did not pack. */
    const bool packed = hk_pack_native_pbe(generation, out, &cfg);
-   if (!packed && store_window_out)
+   if (!packed && store_window_out) {
       memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
+   } else if (packed && unlikely(store_window_bit)) {
+      hk_note_store_window(hk_device_physical(dev), store_window_bit);
+   }
    return packed;
 }
 

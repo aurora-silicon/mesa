@@ -218,10 +218,18 @@ struct hk_physical_device {
 #define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
 
+   /* Set once hk_image_view packs a one-layer compressed 2D_ARRAY storage view
+    * (HK_STORE_WINDOW_2D) or a >HK_M5_STORE_MAX_SLICES linear store window
+    * (HK_STORE_WINDOW_TILED) on M5 chips without native layer operands
+    * (G17G/G17D; G17S/G17C use native layer operands). Layered storage-image
+    * shaders start with zero store-window
+    * lowering and promote lazily (NONE -> 2D_ONLY -> FULL) on first use. */
+   uint32_t store_window;
+
    /* Which of min_lod_emulation_mask, sparse_bda_residency,
-    * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
-    * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
-    * a disk cache. */
+    * lod_bias_emulation, long_texel_buffer and store_window earlier runs of
+    * this program set. Unlike vk.disk_cache, it does not depend on the driver
+    * build. NULL without a disk cache. */
    struct disk_cache *hints_disk_cache;
 };
 
@@ -271,6 +279,9 @@ void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
+void hk_store_window_recall(struct hk_physical_device *pdev);
+void hk_store_window_remember(struct hk_physical_device *pdev);
+void hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits);
 
 void hk_get_device_properties(const struct agx_device *dev,
                               const struct hk_instance *instance,

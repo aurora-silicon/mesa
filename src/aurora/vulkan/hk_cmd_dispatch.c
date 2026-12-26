@@ -795,6 +795,17 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (shader->store_window_source &&
+       hk_api_shader_needs_store_window_twin(phys, shader)) {
+      struct hk_api_shader *twin = hk_store_window_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    if (shader->min_lod_source && hk_api_shader_needs_min_lod_twin(phys, shader)) {
       struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
       if (twin) {
@@ -880,6 +891,8 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
               hk_api_shader_needs_lod_bias_twin_relaxed(phys, shader)) ||
              (shader->long_texel_source &&
               hk_api_shader_needs_long_texel_twin_relaxed(phys, shader)) ||
+             (shader->store_window_source &&
+              hk_api_shader_needs_store_window_twin_relaxed(phys, shader)) ||
              (shader->min_lod_source &&
               hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
              hk_cs_needs_minmax_twin_relaxed(phys, &cmd->state.cs, shader) ||
@@ -4761,7 +4774,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     cmd->state.cs.shader->minmax_source ||
                     cmd->state.cs.shader->min_lod_source ||
                     cmd->state.cs.shader->lod_bias_source ||
-                    cmd->state.cs.shader->long_texel_source) &&
+                    cmd->state.cs.shader->long_texel_source ||
+                    cmd->state.cs.shader->store_window_source) &&
                    s == hk_only_variant(cmd->state.cs.shader))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
@@ -4773,6 +4787,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -4862,7 +4878,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  cmd->state.cs.shader->minmax_source ||
                  cmd->state.cs.shader->min_lod_source ||
                  cmd->state.cs.shader->lod_bias_source ||
-                 cmd->state.cs.shader->long_texel_source) &&
+                 cmd->state.cs.shader->long_texel_source ||
+                 cmd->state.cs.shader->store_window_source) &&
                 s == hk_only_variant(cmd->state.cs.shader))) {
       struct hk_api_shader *api = cmd->state.cs.shader;
       struct hk_lazy_twin_site site = {
@@ -4875,6 +4892,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root,
@@ -5822,6 +5841,8 @@ hk_g17p_indirect_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
       .long_texel_trigger_mask =
          api->long_texel_source ? api->long_texel_trigger_mask : 0,
+      .store_window_unemulated_mask =
+         hk_api_shader_store_window_unemulated_mask(api),
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -6305,7 +6326,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            cmd->state.cs.shader->minmax_set_mask)) ||
        cmd->state.cs.shader->min_lod_source ||
        cmd->state.cs.shader->lod_bias_source ||
-       cmd->state.cs.shader->long_texel_source) &&
+       cmd->state.cs.shader->long_texel_source ||
+       cmd->state.cs.shader->store_window_source) &&
       s == hk_only_variant(cmd->state.cs.shader);
    const bool inline_indirect_groups =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
@@ -6475,6 +6497,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -6622,6 +6646,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
             .root_gpu = root_ptr,
@@ -7625,7 +7651,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            cmd->state.cs.shader->minmax_source ||
                            cmd->state.cs.shader->min_lod_source ||
                            cmd->state.cs.shader->lod_bias_source ||
-                           cmd->state.cs.shader->long_texel_source) &&
+                           cmd->state.cs.shader->long_texel_source ||
+                           cmd->state.cs.shader->store_window_source) &&
                           s == hk_only_variant(cmd->state.cs.shader))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
@@ -7638,6 +7665,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
             .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+            .store_window_unemulated_mask =
+               hk_api_shader_store_window_unemulated_mask(api),
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -10159,7 +10188,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
         hk_descriptor_state_may_need_late_minmax(&cmd->state.cs.descriptors,
                                                  api->minmax_set_mask)) ||
        api->min_lod_source || api->lod_bias_source ||
-       api->long_texel_source) &&
+       api->long_texel_source || api->store_window_source) &&
       s == hk_only_variant(api);
    /* The kernels that stand in for a recognized shader are chosen by the push
     * constants it would read. */
@@ -10398,6 +10427,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = desc->uploaded_root.gpu,
@@ -10590,7 +10621,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                   api->minmax_source != NULL ||
                                   api->border_source != NULL ||
                                   api->lod_bias_source != NULL ||
-                                  api->long_texel_source != NULL;
+                                  api->long_texel_source != NULL ||
+                                  api->store_window_source != NULL;
          fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
          fast->instrs = s->b.info.stats.instrs;
          fast->has_loops = s->b.info.has_loops;
@@ -11582,6 +11614,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
            hk_api_shader_needs_lod_bias_twin_relaxed(pdev, api)) ||
           (api->long_texel_source &&
            hk_api_shader_needs_long_texel_twin_relaxed(pdev, api)) ||
+          (api->store_window_source &&
+           hk_api_shader_needs_store_window_twin_relaxed(pdev, api)) ||
           hk_api_shader_needs_min_lod_twin_relaxed(pdev, api) ||
           hk_cs_needs_minmax_twin_relaxed(pdev, &cmd->state.cs, api) ||
           hk_cs_needs_border_twin_relaxed(pdev, &cmd->state.cs, api))
@@ -11754,7 +11788,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                  fast->api_shader->minmax_source ||
                  fast->api_shader->min_lod_source ||
                  fast->api_shader->lod_bias_source ||
-                 fast->api_shader->long_texel_source))) {
+                 fast->api_shader->long_texel_source ||
+                 fast->api_shader->store_window_source))) {
       const struct hk_api_shader *api = fast->api_shader;
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_lazy_twin_site site = {
@@ -11766,6 +11801,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
          .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
+         .store_window_unemulated_mask =
+            hk_api_shader_store_window_unemulated_mask(api),
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = fast->last_root_ptr,
@@ -11895,7 +11932,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
               desc, cmd->state.cs.shader->minmax_set_mask)) ||
           cmd->state.cs.shader->min_lod_source ||
           cmd->state.cs.shader->lod_bias_source ||
-          cmd->state.cs.shader->long_texel_source)) &&
+          cmd->state.cs.shader->long_texel_source ||
+          cmd->state.cs.shader->store_window_source)) &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
         cmd->state.cs.shader->compute_opt) &&
@@ -11967,6 +12005,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
       !api->sparse_bda_source && !api->lod_bias_source &&
       !(api->long_texel_source && api->late_desc_lazy_twin) &&
+      !(api->store_window_source && api->late_desc_lazy_twin) &&
+      !hk_api_shader_needs_store_window_twin(pdev, api) &&
       !hk_api_shader_needs_min_lod_twin(pdev, api) &&
       !api->border_source &&
       !api->minmax_source &&
