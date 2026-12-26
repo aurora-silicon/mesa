@@ -293,6 +293,7 @@ struct agx_d3dkmt_winsys {
    uint64_t explicit_dirty_retired_gen;
    uint64_t explicit_dirty_overflow_explicit_gen;
    uint64_t explicit_dirty_overflow_wb_gen;
+   uint64_t explicit_dirty_overflow_wb_direct_gen;
    uint64_t explicit_dirty_overflow_wc_gen;
    uint64_t ws_instance_id;
    uint64_t explicit_dirty_cache_epoch;
@@ -304,11 +305,11 @@ struct agx_d3dkmt_winsys {
    struct agx_d3dkmt_ww_entry {
       struct agx_bo *bo;
       uint32_t handle;
+      agx_kmt_handle uapi_handle;
       void *map;
       size_t size;
       uint64_t bo_va;
       uint64_t bo_end;
-      bool initialized;
       bool is_wb;
    } *ww_entries;
    uint32_t ww_count;
