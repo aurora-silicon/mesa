@@ -547,6 +547,30 @@ m5_fcmpsel_normal_f32(uint64_t val)
    return exp != 0 && exp != 0x7f800000u;
 }
 
+/* agx_opt_agx3_fsel_immediates() folds plain 32-bit normal exact minifloat
+ * thresholds into zero-cost inline immediates after the late round. Do not
+ * turn those into uniform reads in late non-loop FCMPSEL promotion. */
+static bool
+m5_fcmpsel_prefer_inline_minifloat(const agx_instr *I, unsigned s, uint64_t val)
+{
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || I->nr_dests != 1 ||
+       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+       I->saturate || s >= 2)
+      return false;
+   if (!(I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+         I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+         I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I)))
+      return false;
+   agx_foreach_src(I, k) {
+      const agx_index x = I->src[k];
+      if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 || x.memory ||
+          x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+   }
+   const float f = uif((uint32_t)val);
+   return isnormal(f) && agx_minifloat_exact(f);
+}
+
 static bool
 m5_fcmpsel_mask_encodes(const agx_context *ctx, const agx_instr *I,
                         unsigned mask, const unsigned uniforms[4])
@@ -1307,44 +1331,14 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
 }
 
 static bool
-m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
-                       const BITSET_WORD *is_immediate, const uint64_t *values,
-                       int32_t *ssa_to_entry, unsigned probe_uniform,
-                       uint32_t weight, struct const_table *constants)
+m5_isel_record_uses(const agx_context *ctx, const agx_instr *I,
+                    const BITSET_WORD *is_immediate, const uint64_t *values,
+                    int32_t *ssa_to_entry, unsigned probe_uniform,
+                    uint32_t weight, struct const_table *constants)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->is_preamble ||
-       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
+       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
       return false;
-
-   if (agx_fcmpsel_is_tied_minmax(I)) {
-      const bool imm0 = I->src[0].type == AGX_INDEX_NORMAL &&
-                        BITSET_TEST(is_immediate, I->src[0].value);
-      const bool imm1 = I->src[1].type == AGX_INDEX_NORMAL &&
-                        BITSET_TEST(is_immediate, I->src[1].value);
-      if (imm1 && !imm0) {
-         unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
-         if (m5_fcmpsel_mask_encodes(ctx, I, 0xa, uniforms)) {
-            record_ssa_use(constants, ssa_to_entry, values, I->src[1].value,
-                           I->src[1].size, weight);
-            return true;
-         }
-      } else if (imm0 && !imm1 && I->src[0].size == AGX_SIZE_32 &&
-                 !I->src[0].abs && !I->src[0].neg &&
-                 I->src[1].type == AGX_INDEX_NORMAL &&
-                 m5_fcmpsel_normal_f32(values[I->src[0].value])) {
-         agx_instr swapped = *I;
-         agx_index ssrc[4] = {I->src[1], I->src[0], I->src[3], I->src[2]};
-         swapped.src = ssrc;
-         unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
-         if (m5_fcmpsel_mask_encodes(ctx, &swapped, 0xa, uniforms)) {
-            record_ssa_use(constants, ssa_to_entry, values, I->src[0].value,
-                           I->src[0].size, weight);
-            return true;
-         }
-      }
-      return false;
-   }
 
    unsigned avail = 0;
    unsigned uniforms[4] = {probe_uniform, probe_uniform, probe_uniform,
@@ -1353,22 +1347,137 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
       if (BITSET_TEST(is_immediate, I->src[s].value))
          avail |= 1u << s;
    }
-   unsigned best = m5_fcmpsel_best_mask(ctx, I, avail, uniforms);
-   if (best) {
-      u_foreach_bit(s, best) {
-         record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
-                        I->src[s].size, weight);
+   unsigned best = m5_isel_best_mask(ctx, I, avail, uniforms, NULL, NULL);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                     I->src[s].size, weight);
+   }
+   return true;
+}
+
+static bool
+m5_isel_apply_uniforms(const agx_context *ctx, agx_instr *I,
+                       const BITSET_WORD *is_immediate, const uint64_t *values,
+                       int32_t *ssa_to_entry, struct const_table *constants)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
+       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4)
+      return false;
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {0};
+   agx_foreach_ssa_src(I, s) {
+      if (!BITSET_TEST(is_immediate, I->src[s].value))
+         continue;
+      struct constant_info *info =
+         lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
+      if (const_info_valid_for_size(info, I->src[s].size)) {
+         avail |= 1u << s;
+         uniforms[s] = info->uniform;
       }
+   }
+   bool swap_cmp = false;
+   enum agx_icond rev = I->icond;
+   unsigned best = m5_isel_best_mask(ctx, I, avail, uniforms, &swap_cmp, &rev);
+   if (!best)
+      return false;
+
+   u_foreach_bit(s, best) {
+      agx_replace_src(I, s, agx_uniform(uniforms[s], I->src[s].size));
+   }
+   if (swap_cmp) {
+      agx_index tmp = I->src[0];
+      I->src[0] = I->src[1];
+      I->src[1] = tmp;
+      I->icond = rev;
+   }
+   return true;
+}
+
+static unsigned
+m5_fcmpsel_candidate_mask(const agx_context *ctx, const agx_instr *I,
+                          const BITSET_WORD *is_immediate,
+                          const uint64_t *values, unsigned probe_uniform,
+                          bool skip_minifloat)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->is_preamble ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
+      return 0;
+
+   if (agx_fcmpsel_is_tied_minmax(I)) {
+      const bool imm0 = I->src[0].type == AGX_INDEX_NORMAL &&
+                        BITSET_TEST(is_immediate, I->src[0].value);
+      const bool imm1 = I->src[1].type == AGX_INDEX_NORMAL &&
+                        BITSET_TEST(is_immediate, I->src[1].value);
+      if (imm1 && !imm0) {
+         if (skip_minifloat &&
+             m5_fcmpsel_prefer_inline_minifloat(I, 1, values[I->src[1].value]))
+            return 0;
+         unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
+         return m5_fcmpsel_mask_encodes(ctx, I, 0xa, uniforms) ? 0xa : 0;
+      } else if (imm0 && !imm1 && I->src[0].size == AGX_SIZE_32 &&
+                 !I->src[0].abs && !I->src[0].neg &&
+                 I->src[1].type == AGX_INDEX_NORMAL &&
+                 m5_fcmpsel_normal_f32(values[I->src[0].value])) {
+         if (skip_minifloat &&
+             m5_fcmpsel_prefer_inline_minifloat(I, 0, values[I->src[0].value]))
+            return 0;
+         agx_instr swapped = *I;
+         agx_index ssrc[4] = {I->src[1], I->src[0], I->src[3], I->src[2]};
+         swapped.src = ssrc;
+         unsigned uniforms[4] = {0, probe_uniform, 0, probe_uniform};
+         return m5_fcmpsel_mask_encodes(ctx, &swapped, 0xa, uniforms) ? 0x5 : 0;
+      }
+      return 0;
+   }
+
+   unsigned avail = 0;
+   unsigned uniforms[4] = {probe_uniform, probe_uniform, probe_uniform,
+                           probe_uniform};
+   agx_foreach_ssa_src(I, s) {
+      if (BITSET_TEST(is_immediate, I->src[s].value) &&
+          !(skip_minifloat &&
+            m5_fcmpsel_prefer_inline_minifloat(I, s, values[I->src[s].value])))
+         avail |= 1u << s;
+   }
+   return m5_fcmpsel_best_mask(ctx, I, avail, uniforms);
+}
+
+static bool
+m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
+                       const BITSET_WORD *is_immediate, const uint64_t *values,
+                       int32_t *ssa_to_entry, unsigned probe_uniform,
+                       bool skip_minifloat, uint32_t weight,
+                       struct const_table *constants)
+{
+   unsigned best = m5_fcmpsel_candidate_mask(ctx, I, is_immediate, values,
+                                             probe_uniform, skip_minifloat);
+   if (!best)
+      return false;
+
+   if (agx_fcmpsel_is_tied_minmax(I)) {
+      const unsigned s = (best == 0xa) ? 1 : 0;
+      record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                     I->src[s].size, weight);
       return true;
    }
-   return false;
+
+   u_foreach_bit(s, best) {
+      record_ssa_use(constants, ssa_to_entry, values, I->src[s].value,
+                     I->src[s].size, weight);
+   }
+   return true;
 }
 
 static bool
 m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                           const BITSET_WORD *is_immediate,
                           const uint64_t *values, int32_t *ssa_to_entry,
-                          struct const_table *constants)
+                          bool skip_minifloat, struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->is_preamble ||
@@ -1381,6 +1490,9 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
       const bool imm1 = I->src[1].type == AGX_INDEX_NORMAL &&
                         BITSET_TEST(is_immediate, I->src[1].value);
       if (imm1 && !imm0) {
+         if (skip_minifloat &&
+             m5_fcmpsel_prefer_inline_minifloat(I, 1, values[I->src[1].value]))
+            return false;
          struct constant_info *info =
             lookup_ssa_const(constants, ssa_to_entry, values, I->src[1].value);
          if (const_info_valid_for_size(info, I->src[1].size) &&
@@ -1398,6 +1510,9 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                  !I->src[0].abs && !I->src[0].neg &&
                  I->src[1].type == AGX_INDEX_NORMAL &&
                  m5_fcmpsel_normal_f32(values[I->src[0].value])) {
+         if (skip_minifloat &&
+             m5_fcmpsel_prefer_inline_minifloat(I, 0, values[I->src[0].value]))
+            return false;
          struct constant_info *info =
             lookup_ssa_const(constants, ssa_to_entry, values, I->src[0].value);
          if (const_info_valid_for_size(info, I->src[0].size) &&
@@ -1427,6 +1542,9 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
    unsigned uniforms[4] = {0};
    agx_foreach_ssa_src(I, s) {
       if (!BITSET_TEST(is_immediate, I->src[s].value))
+         continue;
+      if (skip_minifloat &&
+          m5_fcmpsel_prefer_inline_minifloat(I, s, values[I->src[s].value]))
          continue;
       struct constant_info *info =
          lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
@@ -1702,10 +1820,13 @@ pass(agx_context *ctx, bool late_m5_float)
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
-            if (block_in_loop &&
-                m5_fcmpsel_record_uses(ctx, I, fcmpsel_imm, values,
-                                       ssa_to_entry, probe_uniform, weight,
-                                       &constants))
+            if (m5_isel_record_uses(ctx, I, is_immediate, values, ssa_to_entry,
+                                    probe_uniform, weight, &constants))
+               continue;
+            if (m5_fcmpsel_record_uses(
+                   ctx, I, block_in_loop ? fcmpsel_imm : is_immediate, values,
+                   ssa_to_entry, probe_uniform, !block_in_loop, weight,
+                   &constants))
                continue;
             if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
                                               ssa_to_entry, probe_uniform,
@@ -1744,42 +1865,20 @@ pass(agx_context *ctx, bool late_m5_float)
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
-            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !ctx->is_preamble &&
-                I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4 &&
-                probe_uniform < 512) {
-               unsigned avail = 0;
-               unsigned uniforms[4] = {probe_uniform, probe_uniform,
-                                       probe_uniform, probe_uniform};
-               agx_foreach_ssa_src(I, s) {
-                  if (BITSET_TEST(is_immediate, I->src[s].value))
-                     avail |= 1u << s;
-               }
-               unsigned best =
-                  m5_isel_best_mask(ctx, I, avail, uniforms, NULL, NULL);
-               if (best) {
-                  u_foreach_bit(s, best) {
-                     record_ssa_use(&constants, ssa_to_entry, values,
-                                    I->src[s].value, I->src[s].size, weight);
-                  }
-                  mark_ordinary_only(&constants, I, is_immediate, ssa_to_entry);
-                  continue;
-               }
-            }
-            /* Ordinary-round FCMPSEL promotion stays disabled for G18G compute
+            if (m5_isel_record_uses(ctx, I, is_immediate, values, ssa_to_entry,
+                                    probe_uniform, weight, &constants))
+               continue;
+            /* Ordinary-round FCMPSEL promotion stays disabled for AGX3D compute
              * so FCMPSEL constants do not displace <256 float/int uniform slots
-             * before agx_lower_uniform_sources; G18G compute promotes loop
-             * FCMPSEL constants in the late round below instead. */
+             * before agx_lower_uniform_sources; AGX3D compute promotes them in
+             * the late round instead (keeping loop-body FCMPSELs restricted to
+             * loop-defined immediates). */
             if (!(ctx->key->dev.emit_agx3d &&
                   ctx->stage == MESA_SHADER_COMPUTE) &&
                 m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
-                                       ssa_to_entry, probe_uniform, weight,
-                                       &constants)) {
-               /* The late round only does this in loops. */
-               if (!block_in_loop)
-                  mark_ordinary_only(&constants, I, is_immediate, ssa_to_entry);
+                                       ssa_to_entry, probe_uniform, false,
+                                       weight, &constants))
                continue;
-            }
             if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
                                               ssa_to_entry, probe_uniform,
                                               max_uniforms, block_in_loop,
@@ -2057,9 +2156,12 @@ pass(agx_context *ctx, bool late_m5_float)
             if (agx3b_isel_apply_uniforms(ctx, I, is_immediate, values,
                                           ssa_to_entry, &constants))
                continue;
-            if (block_in_loop &&
-                m5_fcmpsel_apply_uniforms(ctx, I, fcmpsel_imm, values,
-                                          ssa_to_entry, &constants))
+            if (m5_isel_apply_uniforms(ctx, I, is_immediate, values,
+                                       ssa_to_entry, &constants))
+               continue;
+            if (m5_fcmpsel_apply_uniforms(
+                   ctx, I, block_in_loop ? fcmpsel_imm : is_immediate, values,
+                   ssa_to_entry, !block_in_loop, &constants))
                continue;
             if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
                                                  ssa_to_entry, max_uniforms,
@@ -2144,43 +2246,13 @@ pass(agx_context *ctx, bool late_m5_float)
                }
             }
          }
-         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !ctx->is_preamble &&
-             I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4) {
-            unsigned avail = 0;
-            unsigned uniforms[4] = {0};
-            agx_foreach_ssa_src(I, s) {
-               if (!BITSET_TEST(is_immediate, I->src[s].value))
-                  continue;
-               struct constant_info *info = lookup_ssa_const(
-                  &constants, ssa_to_entry, values, I->src[s].value);
-               if (const_info_valid_for_size(info, I->src[s].size)) {
-                  avail |= 1u << s;
-                  uniforms[s] = info->uniform;
-               }
-            }
-            bool swap_cmp = false;
-            enum agx_icond rev = I->icond;
-            unsigned best =
-               m5_isel_best_mask(ctx, I, avail, uniforms, &swap_cmp, &rev);
-            if (best) {
-               u_foreach_bit(s, best) {
-                  agx_replace_src(I, s,
-                                  agx_uniform(uniforms[s], I->src[s].size));
-               }
-               if (swap_cmp) {
-                  agx_index tmp = I->src[0];
-                  I->src[0] = I->src[1];
-                  I->src[1] = tmp;
-                  I->icond = rev;
-               }
-               continue;
-            }
-         }
+         if (m5_isel_apply_uniforms(ctx, I, is_immediate, values, ssa_to_entry,
+                                    &constants))
+            continue;
          if (!(ctx->key->dev.emit_agx3d &&
                ctx->stage == MESA_SHADER_COMPUTE) &&
              m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
-                                       ssa_to_entry, &constants))
+                                       ssa_to_entry, false, &constants))
             continue;
          if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
                                               ssa_to_entry, max_uniforms,
