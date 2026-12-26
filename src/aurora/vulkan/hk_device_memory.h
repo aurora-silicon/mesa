@@ -21,6 +21,7 @@ struct hk_buffer;
 struct hk_device;
 struct hk_image;
 struct hk_image_plane;
+struct hk_queue;
 
 /* What a shader can write in a memory object through a binding it is given:
  * the BO byte ranges of the buffers and storage images bound there. A range
@@ -67,20 +68,28 @@ enum hk_cover_write_cause {
 };
 
 /* Immutable upload snapshots and write-only markers owned by the allocation.
- * A submit holds a temporary reference because the application can free
- * the memory as soon as the kernel signals completion. */
-#define HK_COVER_COPY_MAX (256 * 1024)
-#define HK_COVER_DEVICE_BUDGET (2 * 1024 * 1024)
-#define HK_COVER_SHADOW_BUDGET (256 * 1024)
+ * A submit, command buffer copy list, or active reader holds a temporary
+ * reference because the allocation may reclaim or free shadows at any time. */
+#define HK_COVER_COPY_MAX            (256 * 1024)
+#define HK_COVER_SMALL_COPY_MAX      256
+#define HK_COVER_DEVICE_BUDGET       (8 * 1024 * 1024)
+#define HK_COVER_SHADOW_BUDGET       (256 * 1024)
+#define HK_COVER_SMALL_SHADOW_BUDGET (128 * 1024)
+#define HK_COVER_LARGE_SHADOW_MAX    64
+#define HK_COVER_SMALL_SHADOW_MAX    1024
 struct hk_cover_shadow {
-   struct hk_cover_shadow *next, *submit_next;
+   struct hk_cover_shadow *next, *submit_next, *claim_next;
    struct hk_device *dev;
-   const struct hk_queue *writer; /* Under shader_reach.lock. */
+   struct hk_queue *writer; /* Under shader_reach.lock. */
    uint64_t offset;
+   uint64_t writer_point; /* Released before finished; 0 if unknown/untracked. */
    uint32_t size, refs;
    bool claimed, ready, transient;
+   bool finished; /* Atomic. True once the claiming submit returned VK_SUCCESS. */
+   bool abandoned; /* Atomic. True once the recording CB released its ref. */
+   bool used_by_cover; /* Atomic. Hint to prefer evicting unused uploads first. */
    bool marker; /* Ordered transfer with no known bytes. */
-   bool rewritten; /* Only the writing queue may consume a replacement. */
+   bool rewritten; /* Only the writing queue may consume until retired. */
    bool invalid; /* Sticky under shader_reach.lock, even before publication. */
    uint32_t cmd_index, copy_index; /* Only read on the preparing queue. */
    uint8_t data[];
@@ -174,7 +183,12 @@ struct hk_device_memory {
    bool cover_notes;
    /* Sorted, disjoint byte intervals under shader_reach.lock. */
    struct util_dynarray cover_writes;
-   struct hk_cover_shadow *cover_shadows; /* Same lock, append only. */
+   /* Coalesced sorted byte intervals of hardware-retired shadows reclaimed
+    * from cover_shadows (same lock). Prevents host-visible allocations from
+    * falling through to a stale CPU mapping and preserves rewritten tracking
+    * for reclaimed ranges. */
+   struct util_dynarray cover_retired_ranges;
+   struct hk_cover_shadow *cover_shadows; /* Same lock. */
    bool cover_transient; /* Atomic. Host-visible copy destinations in this BO. */
    bool cover_private; /* Only a shadow can supply bytes, never a CPU map. */
    const char *cover_reject; /* Immutable after insertion in cover_inputs. */
@@ -338,6 +352,12 @@ void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
+bool hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,
+                                         uint64_t offset, uint64_t size);
+bool hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
+                                        uint64_t offset, uint64_t size);
+bool hk_cover_retired_range_overlaps_locked(const struct hk_device_memory *mem,
+                                            uint64_t offset, uint64_t size);
 void hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr,
                                uint64_t size, bool tail,
                                bool require_mmap_independent,

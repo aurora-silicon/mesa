@@ -1758,18 +1758,24 @@ hk_queue_select_fused_copy_vdms(
                struct hk_cover_order ubo_order = order;
                ubo_order.copy_count = fc->ubo_copy_count;
                uint32_t avail = 0;
-               const uint8_t *ubo_bytes = hk_cover_resolve(
-                  fc->ubo_input, &avail, ubo_order, NULL, false);
+               struct hk_cover_shadow *ubo_shadow = NULL;
+               const uint8_t *ubo_bytes = hk_cover_resolve_ref(
+                  fc->ubo_input, &avail, ubo_order, NULL, false, &ubo_shadow);
                if (!ubo_bytes || avail < fc->ubo_input.size) {
+                  if (ubo_shadow)
+                     hk_cover_shadow_unref(ubo_shadow);
                   if (unlikely(dev->cover_notes))
                      hk_frame_anatomy_note(dev,
                                            "dual-store submit miss: ubo_resolve");
                   continue;
                }
-               if (!hk_fs_copy_eval_affine_1to1(
-                      fc->scale, fc->bias, fc->pixel_origin_int,
-                      fc->ubo_min_offset, ubo_bytes, fc->ubo_input.size,
-                      fc->width, fc->height)) {
+               const bool affine_ok = hk_fs_copy_eval_affine_1to1(
+                  fc->scale, fc->bias, fc->pixel_origin_int,
+                  fc->ubo_min_offset, ubo_bytes, fc->ubo_input.size,
+                  fc->width, fc->height);
+               if (ubo_shadow)
+                  hk_cover_shadow_unref(ubo_shadow);
+               if (!affine_ok) {
                   if (unlikely(dev->cover_notes))
                      hk_frame_anatomy_note(dev,
                                            "dual-store submit miss: eval_affine_ubo");
@@ -3612,6 +3618,28 @@ hk_queue_maybe_in_flight(struct hk_device *dev, struct hk_queue *queue,
       return true;
    hk_queue_note_signalled(queue, done);
    return done < point;
+}
+
+/* Non-blocking check for whether work on `queue` up to `point` has retired in
+ * hardware. Returns false if `point == 0` or retirement cannot be proven
+ * without an ioctl. */
+bool
+hk_queue_timeline_point_retired(struct hk_device *dev, struct hk_queue *queue,
+                                uint64_t point)
+{
+   if (!queue || !point)
+      return false;
+
+   const uint64_t signalled = p_atomic_read_u64(&queue->drm.signalled_value);
+   if (signalled >= point)
+      return true;
+
+   uint64_t done = 0;
+   if (!dev || !hk_queue_peek_done(dev, queue, signalled, &done))
+      return false;
+
+   hk_queue_note_signalled(queue, done);
+   return done >= point;
 }
 
 /* Whether the next submission's compute work, on kernel queue `sib_target` of
@@ -19280,10 +19308,12 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_inputs_ready = cover && ready;
    queue->clear_bindings_ready = !check_bindings || ready;
    struct hk_cover_shadow *pending_copies = NULL;
+   struct hk_cover_shadow *claimed_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
          hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
-                                 i, queue->cover_inputs_ready, &pending_copies, queue);
+                                 i, queue->cover_inputs_ready, &pending_copies,
+                                 &claimed_copies, queue);
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
@@ -19303,7 +19333,11 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
-   hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
+   const uint64_t cover_submit_point =
+      result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
+         ? queue->drm.timeline_value : 0;
+   hk_cover_finish_copies(pending_copies, claimed_copies, result == VK_SUCCESS,
+                          cover_submit_point);
    queue->cover_inputs_ready = false;
    queue->clear_bindings_ready = false;
    queue->waits_classified_active = false;

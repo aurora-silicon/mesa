@@ -927,6 +927,9 @@ unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
                                        unsigned *reset_count_out,
                                        unsigned *same_submit_fb_out);
 
+bool hk_queue_timeline_point_retired(struct hk_device *dev,
+                                     struct hk_queue *queue, uint64_t point);
+
 bool hk_queue_has_pending_external_wait(struct hk_device *dev,
                                         struct hk_queue *queue);
 bool hk_queue_has_pending_host_wait(struct hk_device *dev,

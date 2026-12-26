@@ -42,6 +42,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
@@ -1800,7 +1801,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
    p_atomic_set(&cmd->sparse_patched, 0);
-   util_dynarray_clear(&cmd->cover_copies);
+   hk_cover_clear_cmd_copies(cmd);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
