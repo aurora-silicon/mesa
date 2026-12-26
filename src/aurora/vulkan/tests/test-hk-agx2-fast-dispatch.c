@@ -502,12 +502,33 @@ test_declines_and_edge_cases(void)
    CHECK(!f.cmd.agx2_cs_fast.valid);
    f.cs_api->variants[0].info.writes_images = false;
 
-   /* Linked scratch-using shader must not arm agx2_cs_fast. */
+   /* Scratch-using shaders already reserved scratch on cs during the arming
+    * slow launch; subsequent dispatches of the same shader on the same cs are
+    * idempotent and stay eligible for the fast path (without coalescing). */
    f.linked.b.scratch_size = 64;
    f.cmd.agx2_cs_fast.valid = false;
    hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);
-   CHECK(!f.cmd.agx2_cs_fast.valid && !vk_command_buffer_has_error(&f.cmd.vk));
+   CHECK(f.cmd.agx2_cs_fast.valid && !vk_command_buffer_has_error(&f.cmd.vk));
+   CHECK(hk_agx2_try_fast_direct_dispatch(&f.cmd, 0, 0, 0, 8, 1, 1));
    f.linked.b.scratch_size = 0;
+
+   /* Shaders with constant_data_addr uploaded by the arming launch stay on the
+    * fast path as long as constant_data_addr matches, and decline if it shifts. */
+   const uint32_t const_words[4] = {1u, 2u, 3u, 4u};
+   f.cs_api->variants[0].data_ptr = (void *)const_words;
+   f.cs_api->variants[0].data_size = sizeof(const_words);
+   f.cs_api->variants[0].constant_data_id = 42;
+   f.cmd.agx2_cs_fast.valid = false;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);
+   CHECK(f.cmd.agx2_cs_fast.valid && f.cmd.agx2_cs_fast.constant_data_addr != 0);
+   CHECK(hk_agx2_try_fast_direct_dispatch(&f.cmd, 0, 0, 0, 8, 1, 1));
+   f.cmd.state.cs.descriptors.root.cs.constant_data_addr += 64;
+   CHECK(!hk_agx2_try_fast_direct_dispatch(&f.cmd, 0, 0, 0, 8, 1, 1));
+   f.cmd.state.cs.descriptors.root.cs.constant_data_addr =
+      f.cmd.agx2_cs_fast.constant_data_addr;
+   f.cs_api->variants[0].data_ptr = NULL;
+   f.cs_api->variants[0].data_size = 0;
+   f.cs_api->variants[0].constant_data_id = 0;
 
    /* Re-arm and verify reset clears agx2_cs_fast.valid. */
    hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);

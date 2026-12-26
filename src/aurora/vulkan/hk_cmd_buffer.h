@@ -5747,6 +5747,7 @@ struct hk_agx2_direct_dispatch_fast {
    uint64_t sync_epoch;
    uint64_t non_push_generation;
    uint64_t root_generation;
+   uint64_t constant_data_addr;
    uint64_t wg_min_wgs;
    uint64_t max_static_work;
    struct agx_cdm_launch_word_0_packed launch_word0;

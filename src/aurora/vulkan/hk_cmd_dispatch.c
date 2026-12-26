@@ -10896,10 +10896,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
               !api->tensor_op_primary && !api->compute_pair &&
               !api->min_lod_source && !api->minmax_source &&
               !api->border_source && !api->lod_bias_source &&
-              !api->long_texel_source && !s->data_size &&
-              desc->root.cs.constant_data_addr == 0 &&
-              !s->b.info.scratch_size && !s->b.info.preamble_scratch_size &&
-              !s->only_linked->b.scratch_size &&
+              !api->long_texel_source &&
+              (!s->data_size || desc->root.cs.constant_data_addr != 0) &&
               !hk_agx2_shader_uses_images(s, s->only_linked) &&
               !s->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
               !(s->b.info.has_loops && s->pack_loop_bound.valid) &&
@@ -10919,6 +10917,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       agx2_fast->sync_epoch = cmd->sync.epoch;
       agx2_fast->non_push_generation = desc->non_push_generation;
       agx2_fast->root_generation = desc->generation;
+      agx2_fast->constant_data_addr = desc->root.cs.constant_data_addr;
       agx2_fast->dynamic_buffer_end = desc->dynamic_buffer_end;
       agx2_fast->chip = dev->dev.chip;
       agx2_fast->last_usc = cs->last_agx2_usc;
@@ -11961,7 +11960,7 @@ hk_agx2_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->timestamp.end.handle != 0 ||
                 cmd->sync.epoch != fast->sync_epoch ||
                 desc->push_dirty != 0 ||
-                desc->root.cs.constant_data_addr != 0 ||
+                desc->root.cs.constant_data_addr != fast->constant_data_addr ||
                 (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
                  VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) !=
                    0 ||
