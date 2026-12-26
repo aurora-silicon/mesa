@@ -2664,12 +2664,21 @@ d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
       void *probe_addr = NULL;
       ULONG_PTR probe_cnt = 1u;
       DWORD probe_gran = 0u;
+      const bool is_wb = (bo->flags & AGX_BO_WRITEBACK) != 0;
       /* Probe WriteWatch and clear initial all-dirty bits BEFORE publishing
        * bo->_map so Submit #1 drains only pages actually dirtied by the CPU
        * (avoiding > 256 MiB untouched-page publishes that could defer past the
-       * v6 read_ranges cap). If ResetWriteWatch fails, keep ambient tracking. */
+       * v6 read_ranges cap). For WRITEBACK BOs, AppleAgxWddm's direct paging
+       * path (AGXW_LEAF_TRANSACTION_DIRECT) does not clean newly allocated
+       * OS-zeroed MmCached pages to PoC on map, so clean+invalidate the
+       * allocation once via D3DKMTInvalidateCache before ResetWriteWatch to
+       * ensure untouched direct-WB pages are PoC-coherent on Submit #1 and
+       * cannot later evict stale zero-fill lines over GPU writes. If
+       * InvalidateCache or ResetWriteWatch fails, keep ambient tracking. */
       if (GetWriteWatch(0u, lock.pData, 4096u, &probe_addr, &probe_cnt,
                         &probe_gran) == 0u &&
+          (!is_wb || d3dkmt_ww_invalidate_wb_fallback(ws, bo->uapi_handle, 0u,
+                                                      bo->size, bo->size)) &&
           ResetWriteWatch(lock.pData, (SIZE_T)bo->size) == 0u) {
          const struct agx_d3dkmt_ww_entry new_entry = {
             .bo = bo,
@@ -2679,7 +2688,7 @@ d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
             .size = bo->size,
             .bo_va = bo->va->addr,
             .bo_end = bo->va->addr + bo->size,
-            .is_wb = (bo->flags & AGX_BO_WRITEBACK) != 0,
+            .is_wb = is_wb,
          };
          simple_mtx_lock(&ws->ww_lock);
          bool registered = false;
@@ -3574,6 +3583,8 @@ d3dkmt_explicit_dirty_note_overflow_locked(struct agx_d3dkmt_winsys *ws,
       if (gen > ws->explicit_dirty_overflow_wc_gen)
          ws->explicit_dirty_overflow_wc_gen = gen;
    }
+   if (is_writeback && gen > ws->explicit_dirty_overflow_wb_direct_gen)
+      ws->explicit_dirty_overflow_wb_direct_gen = gen;
 }
 
 static void
@@ -3769,14 +3780,18 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                                   is_explicit_sync))
       return true;
 
-   uint64_t norm_bo_va = bo_va & ~UINT64_C(0x3fff);
-   uint64_t norm_bo_end = (bo_end > bo_va && bo_end <= UINT64_MAX - UINT64_C(0x3fff))
-      ? ((bo_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff))
-      : end;
-   if (norm_bo_va > start)
-      norm_bo_va = start;
-   if (norm_bo_end < end)
-      norm_bo_end = end;
+   uint64_t norm_bo_va = 0u;
+   uint64_t norm_bo_end = 0u;
+   if (bo_end > bo_va) {
+      norm_bo_va = bo_va & ~UINT64_C(0x3fff);
+      norm_bo_end = (bo_end <= UINT64_MAX - UINT64_C(0x3fff))
+                       ? ((bo_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff))
+                       : end;
+      if (norm_bo_va > start)
+         norm_bo_va = start;
+      if (norm_bo_end < end)
+         norm_bo_end = end;
+   }
 
    simple_mtx_lock(&ws->explicit_dirty_lock);
    const uint64_t retired = ws->explicit_dirty_retired_gen;
@@ -3820,9 +3835,12 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
          const uint64_t e_end = e->gpu_va + e->length;
          if (e->gpu_va > m_end || m_start > e_end)
             continue;
-         const bool same_bo = (e->bo_va == norm_bo_va && e->bo_end == norm_bo_end);
-         const bool e_is_point = (e->bo_va == e->gpu_va && e->bo_end == e_end);
-         const bool m_is_point = (norm_bo_va == m_start && norm_bo_end == m_end);
+         const bool same_bo = (norm_bo_end > norm_bo_va &&
+                               e->bo_va == norm_bo_va && e->bo_end == norm_bo_end);
+         const bool e_is_point = (e->bo_end <= e->bo_va ||
+                                  (e->bo_va == e->gpu_va && e->bo_end == e_end));
+         const bool m_is_point = (norm_bo_end <= norm_bo_va ||
+                                  (norm_bo_va == m_start && norm_bo_end == m_end));
          if (!same_bo && !e_is_point && !m_is_point)
             continue;
          uint64_t new_start = MIN2(m_start, e->gpu_va);
@@ -3836,8 +3854,8 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                norm_bo_va = e->bo_va;
                norm_bo_end = e->bo_end;
             } else {
-               norm_bo_va = new_start;
-               norm_bo_end = new_end;
+               norm_bo_va = 0u;
+               norm_bo_end = 0u;
             }
          }
          if (new_start != m_start || new_end != m_end) {
@@ -3890,22 +3908,24 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
        * d3dkmt_explicit_dirty_drain() can never starve an older gen. */
       uint32_t same_idx = UINT32_MAX;
       uint64_t same_gap = UINT64_MAX;
-      for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
-         struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-         if (e->explicit_sync != is_explicit_sync ||
-             e->is_writeback != is_writeback ||
-             e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
-            continue;
-         uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
-         uint64_t lo = MIN2(e0, m_start);
-         uint64_t hi = MAX2(e1, m_end);
-         if (hi - lo > D3DKMT_DIRTY_MAX_ENTRY_BYTES)
-            continue;
-         uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
-                        ((m_end <= e0) ? (e0 - m_end) : 0);
-         if (gap < same_gap) {
-            same_gap = gap;
-            same_idx = i;
+      if (norm_bo_end > norm_bo_va) {
+         for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+            struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+            if (e->explicit_sync != is_explicit_sync ||
+                e->is_writeback != is_writeback ||
+                e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
+               continue;
+            uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
+            uint64_t lo = MIN2(e0, m_start);
+            uint64_t hi = MAX2(e1, m_end);
+            if (hi - lo > D3DKMT_DIRTY_MAX_ENTRY_BYTES)
+               continue;
+            uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
+                           ((m_end <= e0) ? (e0 - m_end) : 0);
+            if (gap < same_gap) {
+               same_gap = gap;
+               same_idx = i;
+            }
          }
       }
       if (same_idx != UINT32_MAX) {
@@ -4034,21 +4054,23 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                   D3DKMT_DIRTY_MAX_ENTRY_BYTES * UINT64_C(2);
                uint32_t wb_same_idx = UINT32_MAX;
                uint64_t wb_same_gap = UINT64_MAX;
-               for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
-                  const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-                  if (e->explicit_sync != is_explicit_sync ||
-                      e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
-                     continue;
-                  uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
-                  uint64_t lo = MIN2(e0, m_start);
-                  uint64_t hi = MAX2(e1, m_end);
-                  if (hi - lo > wb_collapse_max)
-                     continue;
-                  uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
-                                 ((m_end <= e0) ? (e0 - m_end) : 0);
-                  if (gap < wb_same_gap) {
-                     wb_same_gap = gap;
-                     wb_same_idx = i;
+               if (norm_bo_end > norm_bo_va) {
+                  for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+                     const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+                     if (e->explicit_sync != is_explicit_sync ||
+                         e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
+                        continue;
+                     uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
+                     uint64_t lo = MIN2(e0, m_start);
+                     uint64_t hi = MAX2(e1, m_end);
+                     if (hi - lo > wb_collapse_max)
+                        continue;
+                     uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
+                                    ((m_end <= e0) ? (e0 - m_end) : 0);
+                     if (gap < wb_same_gap) {
+                        wb_same_gap = gap;
+                        wb_same_idx = i;
+                     }
                   }
                }
                if (wb_same_idx != UINT32_MAX) {
