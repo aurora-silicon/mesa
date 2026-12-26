@@ -295,7 +295,7 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
       CHECK((renders[0].stencil.base != 0) == zs_cases[i].has_s);
 
       /* Depth-only and stencil-only clear_depth_stencil on combined Z/S must
-       * leave the untouched plane absent from the render submission. */
+       * store only the cleared plane in ZLS_CONTROL. */
       if (zs_cases[i].has_z && zs_cases[i].has_s) {
          struct pipe_surface surf;
          u_surface_default_template(&surf, tex);
@@ -308,8 +308,9 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
          CHECK(num_texture_maps == 0);
          CHECK(num_gpu_cmds() >= 1);
          if (num_renders >= 1) {
-            CHECK(renders[0].depth.base != 0);
-            CHECK(renders[0].stencil.base == 0);
+            agx_unpack(NULL, &renders[0].zls_ctrl, ZLS_CONTROL, zls);
+            CHECK(zls.z_store);
+            CHECK(!zls.s_store);
          }
 
          context = "zs stencil-only full";
@@ -320,8 +321,9 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
          CHECK(num_texture_maps == 0);
          CHECK(num_gpu_cmds() >= 1);
          if (num_renders >= 1) {
-            CHECK(renders[0].depth.base == 0);
-            CHECK(renders[0].stencil.base != 0);
+            agx_unpack(NULL, &renders[0].zls_ctrl, ZLS_CONTROL, zls);
+            CHECK(!zls.z_store);
+            CHECK(zls.s_store);
          }
 
          context = "zs depth-only sub";
@@ -331,8 +333,11 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
          pctx->flush(pctx, NULL, 0);
          CHECK(num_texture_maps == 0);
          CHECK(num_renders == 1);
-         CHECK(renders[0].depth.base != 0);
-         CHECK(renders[0].stencil.base == 0);
+         {
+            agx_unpack(NULL, &renders[0].zls_ctrl, ZLS_CONTROL, zls);
+            CHECK(zls.z_store);
+            CHECK(!zls.s_store);
+         }
 
          context = "zs stencil-only sub";
          reset_counters();
@@ -341,8 +346,11 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
          pctx->flush(pctx, NULL, 0);
          CHECK(num_texture_maps == 0);
          CHECK(num_renders == 1);
-         CHECK(renders[0].depth.base == 0);
-         CHECK(renders[0].stencil.base != 0);
+         {
+            agx_unpack(NULL, &renders[0].zls_ctrl, ZLS_CONTROL, zls);
+            CHECK(!zls.z_store);
+            CHECK(zls.s_store);
+         }
       }
 
       pipe_resource_reference(&tex, NULL);
