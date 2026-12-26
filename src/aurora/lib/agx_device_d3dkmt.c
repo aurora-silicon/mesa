@@ -3431,12 +3431,43 @@ d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 static int
 d3dkmt_bo_reuse_prepare(struct agx_device *dev, struct agx_bo *bo)
 {
-   if (bo == NULL || (bo->flags & AGX_BO_WRITEBACK) == 0 ||
-       (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
+   if (bo == NULL || (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
       return 0;
 
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   const bool is_wb = (bo->flags & AGX_BO_WRITEBACK) != 0;
    bool ww = __atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE);
+
+   if (!is_wb) {
+      /* Serialize with any concurrent d3dkmt_ww_drain_all() that may have
+       * observed refcnt > 0 from Lifetime 1 before caching, and reset stale
+       * Lifetime 1 WriteWatch dirty bits while refcnt == 0 so a Lifetime 1
+       * WRITE_WATCH_FLAG_RESET cannot race with Lifetime 2 publication/writes.
+       * On the zero_on_reuse path, agx_bo_sync_for_device() /
+       * mark_va_cpu_written() already published [0, bo->size) to
+       * explicit_dirty, so resetting WriteWatch here is also lossless. */
+      if (!ww)
+         return 0;
+      simple_mtx_lock(&ws->ww_lock);
+      for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+         if (ws->ww_entries[i].handle == bo->handle) {
+            if (ws->ww_entries[i].map != NULL && ws->ww_entries[i].size > 0u &&
+                ResetWriteWatch(ws->ww_entries[i].map,
+                                (SIZE_T)ws->ww_entries[i].size) != 0u) {
+               ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+               ws->ww_count--;
+               __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                                __ATOMIC_RELEASE);
+               __atomic_store_n(&bo->d3dkmt_ww_tracked, false,
+                                __ATOMIC_RELEASE);
+            }
+            break;
+         }
+      }
+      simple_mtx_unlock(&ws->ww_lock);
+      return 0;
+   }
+
    bool need_clean =
       __atomic_load_n(&bo->d3dkmt_wb_cpu_dirty, __ATOMIC_ACQUIRE);
    const bool ext_dirty =
@@ -5160,8 +5191,6 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
       *exp_dirty_out = 0;
    if (nonexp_dirty_out)
       *nonexp_dirty_out = 0;
-   if (overflow_wb_direct_table)
-      *overflow_wb_direct_table = false;
    uint64_t synced = ctx ? ctx->explicit_dirty_synced_gen : 0u;
    if (ws->explicit_dirty_retired_gen > synced)
       synced = ws->explicit_dirty_retired_gen;

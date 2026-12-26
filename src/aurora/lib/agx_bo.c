@@ -1413,8 +1413,17 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          simple_mtx_unlock(&dev->bo_map_lock);
          return NULL;
       }
-      if (!(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
-         agx_bo_mark_cpu_written(bo, 0, bo->size);
+      if (!(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) &&
+          dev->ops.mark_va_cpu_written != NULL && bo->va != NULL &&
+          bo->size > 0) {
+         /* agx_bo_sync_for_device() already cleaned the entire unreferenced BO
+          * to PoC and cleared d3dkmt_wb_cpu_dirty; notify range tracking
+          * directly without re-dirtying d3dkmt_wb_cpu_dirty before
+          * bo_reuse_prepare(). */
+         dev->ops.mark_va_cpu_written(
+            dev, bo->va->addr, bo->size, bo->va->addr, bo->va->addr + bo->size,
+            false, (bo->flags & AGX_BO_WRITEBACK) != 0);
+      }
    }
 
    /* Run after zero_on_reuse (still while refcnt == 0 and exclusively owned)
