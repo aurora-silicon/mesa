@@ -2859,8 +2859,8 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          agx_resource_set_valid(rsrc, level);
       }
 
+      /* ail_get_linear_pixel_B already includes layout.level_offsets_B[0]. */
       uint64_t offset =
-         rsrc->layout.level_offsets_B[0] +
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       uint8_t *base = (uint8_t *)agx_bo_map(rsrc->bo);
@@ -3028,8 +3028,8 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
          }
       } else if (transfer->box.depth > 0 && transfer->box.height > 0 &&
                  transfer->box.width > 0) {
+         /* ail_get_linear_pixel_B already includes layout.level_offsets_B[0]. */
          const uint64_t offset =
-            rsrc->layout.level_offsets_B[0] +
             ail_get_linear_pixel_B(&rsrc->layout, transfer->level,
                                    transfer->box.x, transfer->box.y,
                                    transfer->box.z);
