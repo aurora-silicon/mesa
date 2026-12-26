@@ -309,6 +309,13 @@ write_envelope(hk_agx3_refit_direct_task task, uint64_t retained,
       for (uint i = 0u; i < 48u; ++i)
          store32(output_bvh + uint64_t(i) * 4ul,
                  i >= 20u && i < 26u ? 0x7fc00000u : 0u);
+      /* Write an inverted-box 1-child node at slot 0 instead of all zeros so
+       * any stale traversal referencing an emptied BLAS misses immediately. */
+      store32(output_bvh + 0ul, 0x000001a0u);
+      store32(output_bvh + 4ul, 0xfffff800u);
+      store32(output_bvh + 32ul, 0x0101u);
+      store32(output_bvh + 48ul, 3u);
+      store32(output_bvh + 56ul, 0x1f01u);
       store_word64(output_bvh + 144ul, output_bvh);
       store32(output_bvh + 176ul, resource_id != 0u ? resource_id : 1u);
       publish_direct_metadata(task, 192ul);

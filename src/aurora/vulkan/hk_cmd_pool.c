@@ -257,9 +257,6 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
           ? AGX_BO_WRITEBACK
           : 0);
 
-   if (size > HK_CMD_SLAB_MAX_SIZE)
-      return NULL;
-
    struct hk_vdm_slab *slab =
       vk_zalloc(&dev->vk.alloc, sizeof(*slab), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
