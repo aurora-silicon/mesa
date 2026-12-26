@@ -303,6 +303,10 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       state->config.build_flags |= VK_BUILD_FLAG_UNIFORM_MORTON;
    if (state->config.hploc_merge_credit)
       state->config.build_flags |= VK_BUILD_FLAG_HPLOC_MERGE_CREDIT;
+   if (state->config.hploc_triangle_pairs)
+      state->config.build_flags |= VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS;
+   if (state->config.hploc_mixed_opacity)
+      state->config.build_flags |= VK_BUILD_FLAG_HPLOC_MIXED_OPACITY;
    if (state->config.finite_instance_bounds)
       state->config.build_flags |= VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
    if (state->config.late_pair_compression)
@@ -313,7 +317,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
                           sizeof(struct key32_id_pair);
    uint32_t morton_keyvals_per_workgroup = args->morton_sort_workgroup_size * args->morton_sort_kvs_per_thread;
    state->morton_sort_dispatch_size = DIV_ROUND_UP(leaf_count, morton_keyvals_per_workgroup);
-   state->morton_sort_passes = util_logbase2_ceil(state->morton_sort_dispatch_size) + 1;
+   /* Pass 0 sorts per workgroup; each subsequent pass performs a 4-way merge. */
+   state->morton_sort_passes = ((util_logbase2_ceil(state->morton_sort_dispatch_size) + 1) >> 1) + 1;
    uint32_t morton_sort_internal_size = state->morton_sort_passes * sizeof(struct morton_ready_count);
 
    uint32_t ir_leaf_size = vk_ir_node_size(vk_get_as_geometry_type(build_info), state->config.build_flags);

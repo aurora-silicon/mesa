@@ -26,12 +26,11 @@ vk_aabb calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix);
 vk_aabb
 hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
 {
-   vk_aabb coarse = calculate_instance_node_bounds(
-      DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET)), otw_matrix);
    REF(hk_agx3_root_node) root = REF(hk_agx3_root_node)(image);
    uint count = LIBAGX_M5_NODE_CHILD_COUNT(DEREF(root).word[7].x);
    if (count == 0u || count > 8u)
-      return coarse;
+      return calculate_instance_node_bounds(
+         DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET)), otw_matrix);
 
    vec3 base = uintBitsToFloat(
       uvec3(DEREF(root).word[1].x, DEREF(root).word[2].x, DEREF(root).word[3].x) << 16);
@@ -55,9 +54,12 @@ hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
       fine.max = max(fine.max, child.max);
    }
 
-   /* The coarse box has slack to hide the rounding of the transform far from
-    * the origin. Keep a few units in the last place of it here. */
+   /* Compute coarse bounds after the child loop so they do not occupy live
+    * registers alongside the loop state. The coarse box has slack to hide the
+    * rounding of the transform far from the origin. Keep a few units in the
+    * last place of it here. */
    vk_aabb blas = DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET));
+   vk_aabb coarse = calculate_instance_node_bounds(blas, otw_matrix);
    vec3 reach = vec4(max(abs(blas.min), abs(blas.max)), 1.0) *
                 mat3x4(abs(otw_matrix[0]), abs(otw_matrix[1]), abs(otw_matrix[2]));
    vec3 slack = reach * 4.76837158203125e-7 /* 2^-21 */;

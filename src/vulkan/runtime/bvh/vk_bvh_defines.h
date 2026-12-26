@@ -479,7 +479,13 @@ TYPE(vk_presplit_state, 4);
 /* The encoder refuses a structure whose bounds are not finite, so leave out the
  * instances that would make them so. */
 #define VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS (1 << 9)
-#define VK_BUILD_FLAG_COUNT 10
+/* H-PLOC prefers pairing adjacent triangles that share a reversed edge in the
+ * same geometry so downstream wide encoders can collapse them into quad records. */
+#define VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS (1 << 10)
+/* H-PLOC penalizes merging clusters with different opacity flags so mixed-opacity
+ * triangle BLASes preserve homogeneous leaf clusters. */
+#define VK_BUILD_FLAG_HPLOC_MIXED_OPACITY (1 << 11)
+#define VK_BUILD_FLAG_COUNT 12
 
 #define VK_PACKED_64BIT_BUILD_FLAGS (VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17)
 
@@ -582,7 +588,8 @@ struct ploc_args {
 };
 
 #define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS | \
-                              VK_BUILD_FLAG_HPLOC_MERGE_CREDIT)
+                              VK_BUILD_FLAG_HPLOC_MERGE_CREDIT | VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS | \
+                              VK_BUILD_FLAG_HPLOC_MIXED_OPACITY)
 
 struct hploc_args {
    REF(vk_ir_header) header;

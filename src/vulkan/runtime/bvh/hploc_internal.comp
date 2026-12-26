@@ -22,9 +22,9 @@
  */
 
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #ifdef HPLOC_SHUFFLE_SEARCH
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
-#extension GL_EXT_control_flow_attributes : require
 #endif
 
 #include "vk_bvh_defines.h"
@@ -86,17 +86,87 @@ delta(uint32_t index)
 
 /* The cost of merging clusters a and b, the same for (b, a). */
 float
-merge_cost(vk_aabb a, vk_aabb b)
+merge_cost(vk_aabb a, vk_aabb b, float ha, float hb)
 {
    float cost = aabb_half_surface_area(vk_aabb(min(a.min, b.min), max(a.max, b.max)));
    if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
-      cost -= MERGE_CREDIT * (aabb_half_surface_area(a) + aabb_half_surface_area(b));
+      cost -= MERGE_CREDIT * (ha + hb);
    return cost;
+}
+
+bool
+triangles_share_edge(VOID_REF bvh, uint32_t id_a, uint32_t id_b)
+{
+   REF(vk_ir_triangle_node) a = REF(vk_ir_triangle_node)(OFFSET(bvh, ir_id_to_offset(id_a)));
+   REF(vk_ir_triangle_node) b = REF(vk_ir_triangle_node)(OFFSET(bvh, ir_id_to_offset(id_b)));
+   if (DEREF(a).geometry_id_and_flags != DEREF(b).geometry_id_and_flags)
+      return false;
+   if (DEREF(a).triangle_id == DEREF(b).triangle_id)
+      return false;
+
+   /* Compare directed edges incrementally so only one vertex stays live in
+    * registers at a time instead of all six (18 floats). */
+   [[dont_unroll]]
+   for (uint32_t ea = 0u; ea < 3u; ++ea) {
+      vec3 a0 = vec3(DEREF(a).coords[ea][0], DEREF(a).coords[ea][1], DEREF(a).coords[ea][2]);
+      [[dont_unroll]]
+      for (uint32_t eb = 0u; eb < 3u; ++eb) {
+         uint32_t eb1 = eb == 2u ? 0u : eb + 1u;
+         if (DEREF(b).coords[eb1][0] == a0.x &&
+             DEREF(b).coords[eb1][1] == a0.y &&
+             DEREF(b).coords[eb1][2] == a0.z) {
+            uint32_t ea1 = ea == 2u ? 0u : ea + 1u;
+            if (DEREF(a).coords[ea1][0] == DEREF(b).coords[eb][0] &&
+                DEREF(a).coords[ea1][1] == DEREF(b).coords[eb][1] &&
+                DEREF(a).coords[ea1][2] == DEREF(b).coords[eb][2])
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+float
+merge_cost_ex(vk_aabb a, vk_aabb b, float ha, float hb,
+              bool opacity_mismatch, bool check_pair,
+              uint32_t id_a, uint32_t id_b)
+{
+   float union_ha = aabb_half_surface_area(vk_aabb(min(a.min, b.min), max(a.max, b.max)));
+   float cost = union_ha;
+   if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
+      cost -= MERGE_CREDIT * (ha + hb);
+   if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY && opacity_mismatch)
+      cost += 0.5 * union_ha;
+   if (VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS && check_pair &&
+       all(lessThanEqual(a.min, b.max)) && all(lessThanEqual(b.min, a.max)) &&
+       triangles_share_edge(args.bvh, id_a, id_b))
+      cost *= 0.25;
+   return cost;
+}
+
+uvec2
+pack_lane_mask(bool cond, uint32_t pos)
+{
+   uint32_t lo = subgroupOr(cond && pos < 32u ? (1u << pos) : 0u);
+   uint32_t hi = SUBGROUP_SIZE > 32
+                    ? subgroupOr(cond && pos >= 32u ? (1u << (pos - 32u)) : 0u)
+                    : 0u;
+   return uvec2(lo, hi);
+}
+
+bool
+test_lane_mask(uvec2 mask, uint32_t pos)
+{
+   if (SUBGROUP_SIZE <= 32)
+      return (mask.x & (1u << pos)) != 0u;
+   return ((pos < 32u ? mask.x : mask.y) & (1u << (pos & 31u))) != 0u;
 }
 
 shared uint32_t node_ids[SUBGROUP_SIZE];
 shared vk_aabb node_aabbs[SUBGROUP_SIZE];
+#ifndef HPLOC_SHUFFLE_SEARCH
 shared uint32_t candidate_infos[SUBGROUP_SIZE];
+#endif
 
 void
 main(void)
@@ -132,7 +202,8 @@ main(void)
       DEREF(node).children[0] = child_id;
       DEREF(node).children[1] = VK_BVH_INVALID_NODE;
       DEREF(node).bvh_offset = VK_UNKNOWN_BVH_OFFSET;
-      if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS && active_leaf_count > 0)
+      if ((VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS || VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) &&
+          active_leaf_count > 0)
          DEREF(node).flags = fetch_child_flags(args.bvh, child_id);
 
       return;
@@ -228,14 +299,44 @@ main(void)
          uvec4 node_valid_mask = subgroupBallot(node_id != VK_BVH_INVALID_NODE);
          uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(node_valid_mask);
          uint32_t node_count = subgroupBallotBitCount(node_valid_mask);
+         uint32_t init_flags = 0u;
          if (node_id != VK_BVH_INVALID_NODE) {
             node_ids[node_prefix_sum] = node_id;
             node_aabbs[node_prefix_sum] = DEREF(REF(vk_ir_node)(OFFSET(args.bvh, ir_id_to_offset(node_id)))).aabb;
+            if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY)
+               init_flags = fetch_child_flags(args.bvh, node_id);
+         }
+
+         uvec2 op_mask = uvec2(0u);
+         uvec2 no_mask = uvec2(0u);
+         uvec2 tri_mask = uvec2(0u);
+         if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) {
+            op_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                     (init_flags & VK_BVH_BOX_FLAG_ONLY_OPAQUE) != 0u,
+                                     node_prefix_sum);
+            no_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                     (init_flags & VK_BVH_BOX_FLAG_NO_OPAQUE) != 0u,
+                                     node_prefix_sum);
+         }
+         if (VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS) {
+            tri_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                      ir_id_to_type(node_id) == vk_ir_node_triangle,
+                                      node_prefix_sum);
          }
 
          while (node_count > (range_is_root ? 1 : cluster_threshold)) {
             node_id = VK_BVH_INVALID_NODE;
             vk_aabb node_aabb = node_aabbs[gl_SubgroupInvocationID];
+            float my_ha = aabb_half_surface_area(node_aabb);
+            bool my_op = VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY &&
+                         test_lane_mask(op_mask, gl_SubgroupInvocationID);
+            bool my_no = VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY &&
+                         test_lane_mask(no_mask, gl_SubgroupInvocationID);
+            bool my_is_tri = VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS &&
+                             test_lane_mask(tri_mask, gl_SubgroupInvocationID);
+            uint32_t my_node_id = (VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS && my_is_tri)
+                                     ? node_ids[gl_SubgroupInvocationID]
+                                     : VK_BVH_INVALID_NODE;
             /* A candidate has the merged surface area in the high bits and the
              * XOR of the two invocation indices in the low ones. Among equal
              * areas, both ends of a pair therefore prefer each other alike:
@@ -251,31 +352,75 @@ main(void)
              * shuffle, so no shared atomics order the steps. Uniform control
              * flow; past node_count - 1 steps no candidate exists. */
             uint32_t best_candidate = 0xffffffff;
-            [[unroll]]
-            for (uint32_t i = 1u; i <= SEARCH_RADIUS; i++) {
-               if (i >= node_count)
-                  break;
-               int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
-               uint32_t cost = (floatBitsToUint(merge_cost(node_aabbs[max(index, 0)], node_aabb)) << 1u) & (~(SUBGROUP_SIZE - 1));
-               if (index >= 0)
-                  best_candidate = min(best_candidate, cost | (gl_SubgroupInvocationID ^ uint32_t(index)));
-               /* The invocation i to the right computed this pair's cost. */
-               uint32_t right = gl_SubgroupInvocationID + i;
-               uint32_t right_cost = subgroupShuffleDown(cost, i);
-               if (right < node_count)
-                  best_candidate = min(best_candidate, right_cost | (gl_SubgroupInvocationID ^ right));
+            if (!VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS && !VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) {
+               [[unroll]]
+               for (uint32_t i = 1u; i <= SEARCH_RADIUS; i++) {
+                  if (i >= node_count)
+                     break;
+                  int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
+                  vk_aabb other_aabb = node_aabbs[max(index, 0)];
+                  uint32_t cost = (floatBitsToUint(merge_cost(other_aabb, node_aabb,
+                                                              aabb_half_surface_area(other_aabb),
+                                                              my_ha)) << 1u) & (~(SUBGROUP_SIZE - 1));
+                  if (index >= 0)
+                     best_candidate = min(best_candidate, cost | (gl_SubgroupInvocationID ^ uint32_t(index)));
+                  /* The invocation i to the right computed this pair's cost. */
+                  uint32_t right = gl_SubgroupInvocationID + i;
+                  uint32_t right_cost = subgroupShuffleDown(cost, i);
+                  if (right < node_count)
+                     best_candidate = min(best_candidate, right_cost | (gl_SubgroupInvocationID ^ right));
+               }
+            } else {
+               [[dont_unroll]]
+               for (uint32_t i = 1u; i <= SEARCH_RADIUS; i++) {
+                  if (i >= node_count)
+                     break;
+                  int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
+                  uint32_t safe_idx = uint32_t(max(index, 0));
+                  vk_aabb other_aabb = node_aabbs[safe_idx];
+                  bool op_mismatch = VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY &&
+                                     (my_op != test_lane_mask(op_mask, safe_idx) ||
+                                      my_no != test_lane_mask(no_mask, safe_idx));
+                  bool check_pair = my_is_tri && index >= 0 &&
+                                    test_lane_mask(tri_mask, safe_idx);
+                  uint32_t other_id = check_pair ? node_ids[safe_idx] : VK_BVH_INVALID_NODE;
+                  uint32_t cost = (floatBitsToUint(merge_cost_ex(other_aabb, node_aabb,
+                                                                 aabb_half_surface_area(other_aabb),
+                                                                 my_ha, op_mismatch, check_pair,
+                                                                 other_id, my_node_id)) << 1u) & (~(SUBGROUP_SIZE - 1));
+                  if (index >= 0)
+                     best_candidate = min(best_candidate, cost | (gl_SubgroupInvocationID ^ uint32_t(index)));
+                  uint32_t right = gl_SubgroupInvocationID + i;
+                  uint32_t right_cost = subgroupShuffleDown(cost, i);
+                  if (right < node_count)
+                     best_candidate = min(best_candidate, right_cost | (gl_SubgroupInvocationID ^ right));
+               }
             }
 #endif
+            uint32_t my_flags = 0u;
             if (gl_SubgroupInvocationID < node_count) {
 #ifndef HPLOC_SHUFFLE_SEARCH
                candidate_infos[gl_SubgroupInvocationID] = 0xffffffff;
                uint32_t best_candidate = 0xffffffff;
                for (uint32_t i = 1; i <= SEARCH_RADIUS; i++) {
                   int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
-
-                  uint32_t cost = (floatBitsToUint(merge_cost(node_aabbs[index], node_aabb)) << 1u) & (~(SUBGROUP_SIZE - 1));
                   if (index >= 0) {
-                     uint32_t candidate = cost | (gl_SubgroupInvocationID ^ uint32_t(index));
+                     uint32_t uidx = uint32_t(index);
+                     vk_aabb other_aabb = node_aabbs[uidx];
+                     float raw_cost;
+                     if (!VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS && !VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) {
+                        raw_cost = merge_cost(other_aabb, node_aabb, aabb_half_surface_area(other_aabb), my_ha);
+                     } else {
+                        bool op_mismatch = VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY &&
+                                           (my_op != test_lane_mask(op_mask, uidx) ||
+                                            my_no != test_lane_mask(no_mask, uidx));
+                        bool check_pair = my_is_tri && test_lane_mask(tri_mask, uidx);
+                        uint32_t other_id = check_pair ? node_ids[uidx] : VK_BVH_INVALID_NODE;
+                        raw_cost = merge_cost_ex(other_aabb, node_aabb, aabb_half_surface_area(other_aabb),
+                                                 my_ha, op_mismatch, check_pair, other_id, my_node_id);
+                     }
+                     uint32_t cost = (floatBitsToUint(raw_cost) << 1u) & (~(SUBGROUP_SIZE - 1));
+                     uint32_t candidate = cost | (gl_SubgroupInvocationID ^ uidx);
                      best_candidate = min(best_candidate, candidate);
                      atomicMin(candidate_infos[index], candidate);
                   }
@@ -284,11 +429,6 @@ main(void)
                best_candidate = min(best_candidate, candidate_infos[gl_SubgroupInvocationID]);
 #endif
                uint32_t best_index = gl_SubgroupInvocationID ^ (best_candidate & (SUBGROUP_SIZE - 1));
-               uint32_t other_node_id = node_ids[best_index];
-
-               vk_aabb shared_bounds;
-               shared_bounds.min = min(node_aabbs[best_index].min, node_aabb.min);
-               shared_bounds.max = max(node_aabbs[best_index].max, node_aabb.max);
 
                /* There is always at least on pair of invocations that can be merged because there is a finite number of pairs and
                 * one of them therefore has a minimum cost. If several pairs have the exact same cost, the
@@ -297,20 +437,32 @@ main(void)
                bool merge = best_index < SUBGROUP_SIZE && subgroupShuffle(best_index, best_index) == gl_SubgroupInvocationID;
 
                node_id = node_ids[gl_SubgroupInvocationID];
+               if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY)
+                  my_flags = (my_op ? VK_BVH_BOX_FLAG_ONLY_OPAQUE : 0u) |
+                             (my_no ? VK_BVH_BOX_FLAG_NO_OPAQUE : 0u);
 
                if (merge) {
                   if (gl_SubgroupInvocationID < best_index) {
+                     uint32_t other_node_id = node_ids[best_index];
+                     vk_aabb other_aabb = node_aabbs[best_index];
+                     node_aabb.min = min(other_aabb.min, node_aabb.min);
+                     node_aabb.max = max(other_aabb.max, node_aabb.max);
+
                      uint32_t dst_index = atomicAdd(DEREF(header).ir_internal_node_count, 1);
                      uint32_t dst_offset = args.internal_node_base + dst_index * SIZEOF(vk_ir_box_node);
 
-                     node_aabb = shared_bounds;
-
                      REF(vk_ir_box_node) node = REF(vk_ir_box_node)(OFFSET(args.bvh, dst_offset));
-                     DEREF(node).base.aabb = shared_bounds;
+                     DEREF(node).base.aabb = node_aabb;
                      DEREF(node).children[0] = node_id;
                      DEREF(node).children[1] = other_node_id;
                      DEREF(node).bvh_offset = VK_UNKNOWN_BVH_OFFSET;
-                     if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
+                     if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) {
+                        uint32_t other_flags =
+                           (test_lane_mask(op_mask, best_index) ? VK_BVH_BOX_FLAG_ONLY_OPAQUE : 0u) |
+                           (test_lane_mask(no_mask, best_index) ? VK_BVH_BOX_FLAG_NO_OPAQUE : 0u);
+                        my_flags &= other_flags;
+                        DEREF(node).flags = my_flags;
+                     } else if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
                         DEREF(node).flags = fetch_child_flags(args.bvh, node_id) & fetch_child_flags(args.bvh, other_node_id);
                      }
 
@@ -321,11 +473,25 @@ main(void)
                }
             }
 
-            node_count = subgroupBallotBitCount(subgroupBallot(node_id != VK_BVH_INVALID_NODE));
-            uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(subgroupBallot(node_id != VK_BVH_INVALID_NODE));
+            uvec4 keep_mask = subgroupBallot(node_id != VK_BVH_INVALID_NODE);
+            node_count = subgroupBallotBitCount(keep_mask);
+            uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(keep_mask);
             if (node_id != VK_BVH_INVALID_NODE) {
                node_ids[node_prefix_sum] = node_id;
                node_aabbs[node_prefix_sum] = node_aabb;
+            }
+            if (VK_TEST_BUILD_FLAG_HPLOC_MIXED_OPACITY) {
+               op_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                        (my_flags & VK_BVH_BOX_FLAG_ONLY_OPAQUE) != 0u,
+                                        node_prefix_sum);
+               no_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                        (my_flags & VK_BVH_BOX_FLAG_NO_OPAQUE) != 0u,
+                                        node_prefix_sum);
+            }
+            if (VK_TEST_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS) {
+               tri_mask = pack_lane_mask(node_id != VK_BVH_INVALID_NODE &&
+                                         ir_id_to_type(node_id) == vk_ir_node_triangle,
+                                         node_prefix_sum);
             }
          }
 

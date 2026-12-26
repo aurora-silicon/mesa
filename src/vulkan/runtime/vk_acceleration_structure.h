@@ -113,6 +113,11 @@ struct vk_build_config {
    /* H-PLOC credits a merge with part of the surface area of the two clusters,
     * for trees of less surface area. */
    bool hploc_merge_credit;
+   /* H-PLOC prefers pairing adjacent triangles sharing a reversed edge and
+    * separates mixed-opacity subtrees so wide encoders produce denser quads
+    * and homogeneous leaf clusters. */
+   bool hploc_triangle_pairs;
+   bool hploc_mixed_opacity;
    /* Leave out instances whose bounds are infinite. For encoders that refuse a
     * structure with such bounds; others can keep and hit them. */
    bool finite_instance_bounds;

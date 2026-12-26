@@ -44,6 +44,21 @@ static const uint32_t presplit_analyze_spv[] = {
 static const uint32_t presplit_triangles_spv[] = {
 #include "vulkan/runtime/bvh/presplit_triangles.spv.h"
 };
+static const uint32_t morton_sort_32_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_32.spv.h"
+};
+static const uint32_t morton_sort_64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_64.spv.h"
+};
+static const uint32_t morton_sort_packed64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_packed64.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -352,12 +367,13 @@ probe_m5_as_size(VkDevice _device,
    m5_build_config_probe = state->config;
    if (state->leaf_node_count == 65536 &&
        state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
-      /* A legacy 64-workgroup sort writes its seventh pass to the odd
-       * buffer. Neither key format may truncate the leaf count or shrink
-       * either scratch buffer at the 16-bit boundary. */
+      /* A 64-workgroup 4-way merge sort runs pass 0 plus three 4-way merges
+       * (4^3 = 64), writing its fourth pass to the even buffer. Neither key
+       * format may truncate the leaf count or shrink either scratch buffer
+       * at the 16-bit boundary. */
       assert(!state->config.packed_u64_keys);
       assert(state->morton_sort_dispatch_size == 64);
-      assert(state->morton_sort_passes == 7);
+      assert(state->morton_sort_passes == 4);
       const unsigned key_size = state->config.u64_keys
          ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
       assert(state->scratch.sort_buffer_offset[1] -
@@ -754,7 +770,7 @@ check_agx3b_updateable_hploc_config(void)
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
 
-      /* The largest fused build, then every key format above it. */
+      /* The largest fused build, then every key format above it (TLAS & BLAS). */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
@@ -773,6 +789,25 @@ check_agx3b_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
         upd, 4097, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      /* 55000 + 25% presplit = 68750 > VK_PACKED64_MAX_LEAVES -> u64_keys. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 55000, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4097, VK_INTERNAL_BUILD_TYPE_LBVH, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -803,28 +838,108 @@ check_agx3b_updateable_hploc_config(void)
       /* The envelope refuses infinite bounds in builds and in updates. */
       assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
              VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
-      /* Top-level builds too large for the fused leaf and Morton pass sort by
-       * 64-bit keys, with one Morton cell size for all axes. */
-      const bool sorts_tlas =
-         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
-         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      const uint32_t effective_leaves =
+         cases[i].leaves +
+         (agx3b_build_config_probe.triangle_presplit
+             ? vk_presplit_extra_leaf_count(cases[i].leaves)
+             : 0u);
+      /* Top-level builds and H-PLOC bottom-level builds too large for the
+       * fused leaf+Morton pass sort by 64-bit keys with uniform Morton cells. */
+      const bool sorts_64 =
+         cases[i].expect_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+         (cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+          cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC) &&
+         effective_leaves > LEAF_MORTON_WORKGROUP_SIZE;
       assert(agx3b_build_config_probe.packed_u64_keys ==
-             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+             (sorts_64 && effective_leaves <= VK_PACKED64_MAX_LEAVES));
       assert(agx3b_build_config_probe.u64_keys ==
-             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
-      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+             (sorts_64 && effective_leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton ==
+             (sorts_64 && cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(((agx3b_build_config_probe.build_flags &
-               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
+             agx3b_build_config_probe.uniform_morton);
       assert(agx3b_build_config_probe.hploc_merge_credit ==
              (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
+      const bool expect_pairs =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+         !cases[i].expect_updateable &&
+         !(cases[i].flags & fast_build);
+      assert(agx3b_build_config_probe.hploc_triangle_pairs == expect_pairs);
+      assert(!agx3b_build_config_probe.hploc_mixed_opacity);
       assert(sizes.accelerationStructureSize > 0);
-      /* 2048 keys per workgroup, then one pass for each doubling. */
-      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      /* 2048 keys per workgroup, then one pass for each 4-way merge. */
+      const uint32_t sort_workgroups = DIV_ROUND_UP(effective_leaves, 2048);
       assert(agx3b_sort_workgroups_probe == sort_workgroups);
-      assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
-      assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
-                                  : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
+      assert(1u << (2 * (agx3b_sort_passes_probe - 1)) >= sort_workgroups);
+      assert(sort_workgroups <= 1 ? agx3b_sort_passes_probe == 1
+                                  : 1u << (2 * (agx3b_sort_passes_probe - 2)) < sort_workgroups);
+   }
+
+   /* Mixed-opacity multi-geometry BLAS enables H-PLOC opacity separation,
+    * while homogeneous multi-geometry BLAS leaves it off. */
+   const VkAccelerationStructureGeometryKHR mixed_geoms[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .flags = 0,
+      },
+   };
+   const uint32_t counts2[2] = { 512, 512 };
+   const VkAccelerationStructureBuildGeometryInfoKHR mixed_info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .flags = 0,
+      .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+      .geometryCount = 2,
+      .pGeometries = mixed_geoms,
+   };
+   VkAccelerationStructureBuildSizesInfoKHR mixed_sizes = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+   };
+   memset(&agx3b_build_config_probe, 0, sizeof(agx3b_build_config_probe));
+   vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                         VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                         &mixed_info, counts2, &mixed_sizes,
+                         &dev.accel_struct_args);
+   assert(agx3b_build_config_probe.hploc_mixed_opacity);
+   assert(agx3b_build_config_probe.hploc_triangle_pairs);
+   assert(agx3b_build_config_probe.build_flags & VK_BUILD_FLAG_HPLOC_MIXED_OPACITY);
+   assert(agx3b_build_config_probe.build_flags & VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS);
+
+   /* Build vs update scratch-size invariance across the 64-bit key threshold. */
+   const uint32_t inv_leaves[] = { 256, 257, 4097, 65534, 65535, 100000 };
+   for (unsigned i = 0; i < ARRAY_SIZE(inv_leaves); ++i) {
+      const VkAccelerationStructureGeometryKHR tri = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      };
+      VkAccelerationStructureBuildGeometryInfoKHR bi = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = upd,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .geometryCount = 1,
+         .pGeometries = &tri,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR sb = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      }, su = sb;
+      vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &bi, &inv_leaves[i], &sb, &dev.accel_struct_args);
+      bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &bi, &inv_leaves[i], &su, &dev.accel_struct_args);
+      assert(sb.accelerationStructureSize == su.accelerationStructureSize);
+      assert(sb.buildScratchSize == su.buildScratchSize);
    }
 }
 
@@ -1787,6 +1902,115 @@ check_triangle_presplit_config(void)
 }
 
 static void
+check_gen1_bvh_pipeline_compile(void)
+{
+   const enum agx_chip chips[] = { AGX_CHIP_G15S, AGX_CHIP_G17P };
+   const uint32_t hploc_variants[] = {
+      VK_BUILD_FLAG_HPLOC_MERGE_CREDIT | VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS,
+      VK_BUILD_FLAG_HPLOC_MERGE_CREDIT | VK_BUILD_FLAG_HPLOC_MIXED_OPACITY,
+      VK_BUILD_FLAG_HPLOC_MERGE_CREDIT | VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS |
+         VK_BUILD_FLAG_HPLOC_MIXED_OPACITY | VK_PACKED_64BIT_BUILD_FLAGS,
+   };
+   const char *hploc_names[] = {
+      "hploc+pairs", "hploc+mixed", "hploc+pairs+mixed+p64",
+   };
+   const char *hploc_shuf_names[] = {
+      "hploc_shuf+pairs", "hploc_shuf+mixed", "hploc_shuf+p+m+p64",
+   };
+
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned i = 0; i < ARRAY_SIZE(hploc_variants); ++i) {
+         const uint32_t constants[][2] = {
+            {SUBGROUP_SIZE_ID, 32},
+            {BVH_BOUNDS_OFFSET_ID, 0x50},
+            {BUILD_FLAGS_ID, hploc_variants[i]},
+            {ROOT_FLAGS_OFFSET_ID, 0},
+            {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+            {MORTON_SORT_KVS_PER_THREAD_ID, 4},
+            {MORTON_PHASE_DISPATCH_ID, true},
+         };
+         struct nir_spirv_specialization *spec =
+            vtn_alloc_specialization(ARRAY_SIZE(constants));
+         assert(spec);
+         for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k)
+            assert(vtn_add_specialization_entry(
+               spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false));
+         const struct compiled h = compile_spirv(
+            chips[c], hploc_names[i], hploc_spv, sizeof(hploc_spv), spec);
+         assert(h.scratch_size == 0 && h.spill_ops == 0);
+         const struct compiled hs = compile_spirv(
+            chips[c], hploc_shuf_names[i], hploc_shuffle_spv,
+            sizeof(hploc_shuffle_spv), spec);
+         assert(hs.scratch_size == 0 && hs.spill_ops == 0);
+         vtn_free_specialization(spec);
+      }
+
+      /* 4-way Morton sort variants. */
+      const struct {
+         const char *name;
+         const uint32_t *code;
+         size_t size_B;
+         uint32_t flags;
+      } sorts[] = {
+         {"morton_4way_32", morton_sort_32_spv, sizeof(morton_sort_32_spv),
+          VK_BUILD_FLAG_UNIFORM_MORTON},
+         {"morton_4way_64", morton_sort_64_spv, sizeof(morton_sort_64_spv),
+          VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON},
+         {"morton_4way_p64", morton_sort_packed64_spv, sizeof(morton_sort_packed64_spv),
+          VK_PACKED_64BIT_BUILD_FLAGS | VK_BUILD_FLAG_UNIFORM_MORTON},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(sorts); ++i) {
+         const uint32_t constants[][2] = {
+            {SUBGROUP_SIZE_ID, 32},
+            {BVH_BOUNDS_OFFSET_ID, 0x50},
+            {BUILD_FLAGS_ID, sorts[i].flags},
+            {ROOT_FLAGS_OFFSET_ID, 0},
+            {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+            {MORTON_SORT_KVS_PER_THREAD_ID, 4},
+            {MORTON_PHASE_DISPATCH_ID, true},
+         };
+         struct nir_spirv_specialization *spec =
+            vtn_alloc_specialization(ARRAY_SIZE(constants));
+         assert(spec);
+         for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k)
+            assert(vtn_add_specialization_entry(
+               spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false));
+         const struct compiled s = compile_spirv(
+            chips[c], sorts[i].name, sorts[i].code, sorts[i].size_B, spec);
+         assert(s.scratch_size == 0 && s.spill_ops == 0);
+         vtn_free_specialization(spec);
+      }
+
+      /* Range-batched leaf builder: generic vs TLAS instances-only specialization. */
+      const uint32_t leaf_consts[][2] = {
+         {SUBGROUP_SIZE_ID, 32},
+         {BVH_BOUNDS_OFFSET_ID, 0x50},
+         {BUILD_FLAGS_ID, VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS},
+         {ROOT_FLAGS_OFFSET_ID, 0},
+      };
+      struct nir_spirv_specialization *lspec =
+         vtn_alloc_specialization(ARRAY_SIZE(leaf_consts));
+      assert(lspec);
+      for (unsigned k = 0; k < ARRAY_SIZE(leaf_consts); ++k)
+         assert(vtn_add_specialization_entry(
+            lspec, k, leaf_consts[k][0], sizeof(uint32_t), &leaf_consts[k][1], false));
+      const struct compiled l_gen = compile_spirv(
+         chips[c], "leaf_range_generic", gen1_range_batch_leaf_spv,
+         sizeof(gen1_range_batch_leaf_spv), lspec);
+      const struct compiled l_inst = compile_spirv(
+         chips[c], "leaf_range_instances", gen1_range_batch_leaf_instances_spv,
+         sizeof(gen1_range_batch_leaf_instances_spv), lspec);
+      assert(l_gen.scratch_size == 0 && l_gen.spill_ops == 0);
+      assert(l_inst.scratch_size == 0 && l_inst.spill_ops == 0);
+      assert(l_inst.threads == 1024u);
+      assert(l_inst.threads >= l_gen.threads);
+      vtn_free_specialization(lspec);
+   }
+   glsl_type_singleton_decref();
+}
+
+static void
 check_gen1_direct_refit_compile(void)
 {
    const struct hk_gen1_leaf_programs *sets[2] = {
@@ -2074,6 +2298,7 @@ main(void)
       }
    }
    check_gen1_direct_refit_compile();
+   check_gen1_bvh_pipeline_compile();
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();

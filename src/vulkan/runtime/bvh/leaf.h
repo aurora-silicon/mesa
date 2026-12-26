@@ -41,6 +41,7 @@ layout(push_constant) uniform CONSTS {
 #endif
 #endif
 
+#ifndef VK_LEAF_ONLY_INSTANCES
 bool
 build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom_data, uint32_t global_id)
 {
@@ -134,6 +135,7 @@ build_aabb(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t ge
 
    return is_valid;
 }
+#endif
 
 mat3 mat_abs(mat3 in_mat) {
     return mat3(abs(in_mat[0]), abs(in_mat[1]), abs(in_mat[2]));
@@ -224,6 +226,22 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    mat4 transform = mat4(instance.transform);
    DEREF(node).otw_matrix = mat3x4(transform);
+   /* Emit instance metadata before fine-bounds refinement so those fields do
+    * not stay live in registers across the BLAS root-node loop. */
+   DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
+   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
+   DEREF(node).instance_id = global_id;
+   if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS) {
+      uint32_t root_flags = 0;
+      if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)) != 0)
+         root_flags = VK_BVH_BOX_FLAG_ONLY_OPAQUE;
+      else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
+         root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
+      else
+         root_flags = DEREF(REF(uint32_t)(blas + ROOT_FLAGS_OFFSET));
+      DEREF(node).root_flags =
+         root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
+   }
 
    vk_aabb blas_aabb = DEREF(REF(vk_aabb)(blas + BVH_BOUNDS_OFFSET));
 
@@ -266,7 +284,9 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       /* An instance of an empty BLAS is degenerate, not inactive. Retain
        * its origin so an update can replace it with a non-empty BLAS.
        */
-      bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+      bounds.min = vec3(DEREF(node).otw_matrix[0].w,
+                        DEREF(node).otw_matrix[1].w,
+                        DEREF(node).otw_matrix[2].w);
 
       /* The origin of an instance that is out of range can be far enough out to
        * make the scene too wide, and that of an invalid transform may not be
@@ -276,27 +296,14 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       if (VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
           (out_of_range || any(isnan(bounds.min)) || any(isinf(bounds.min)))) {
          bounds.min = vec3(0.0);
-         instance.custom_instance_and_mask &= 0xffffffu;
+         DEREF(node).custom_instance_and_mask &= 0xffffffu;
+         if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
+            DEREF(node).root_flags |= (~0u) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT;
       }
       bounds.max = bounds.min;
    }
 
    DEREF(node).base.aabb = bounds;
-   DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
-   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
-   DEREF(node).instance_id = global_id;
-
-   if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
-      return true;
-
-   uint32_t root_flags = 0;
-   if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)) != 0)
-      root_flags = VK_BVH_BOX_FLAG_ONLY_OPAQUE;
-   else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
-      root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
-   else
-      root_flags = DEREF(REF(uint32_t)(blas + ROOT_FLAGS_OFFSET));
-   DEREF(node).root_flags = root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
 
    return true;
 }
@@ -348,6 +355,9 @@ main(void)
       in_range = global_id < range.primitive_count;
       if (args.leaf_count != 0)
          primitive_id = dense_leaf_id(global_id, range.primitive_count);
+#ifdef VK_LEAF_ONLY_INSTANCES
+      geom_data.data = OFFSET(geom_data.data, range.primitive_offset);
+#else
       if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
          geom_data.data = OFFSET(geom_data.data, range.first_vertex * geom_data.stride);
          if (geom_data.index_format == VK_INDEX_TYPE_NONE_KHR)
@@ -359,10 +369,15 @@ main(void)
       } else {
          geom_data.data = OFFSET(geom_data.data, range.primitive_offset);
       }
+#endif
    }
 
    uint32_t src_offset = global_id * geom_data.stride;
 
+#ifdef VK_LEAF_ONLY_INSTANCES
+   uint32_t dst_stride = SIZEOF(vk_ir_instance_node);
+   uint32_t node_type = vk_ir_node_instance;
+#else
    uint32_t dst_stride = vk_ir_node_size(geom_data.geometry_type);
    uint32_t node_type;
    if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
@@ -371,6 +386,7 @@ main(void)
       node_type = vk_ir_node_aabb;
    else
       node_type = vk_ir_node_instance;
+#endif
 
    uint32_t dst_offset = primitive_id * dst_stride;
    VOID_REF dst_ptr = OFFSET(args.bvh, dst_offset);
@@ -379,11 +395,13 @@ main(void)
    bool is_active = false;
    if (!in_range) {
       is_active = false;
+#ifndef VK_LEAF_ONLY_INSTANCES
    } else if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
       is_active = build_triangle(bounds, dst_ptr, geom_data, global_id);
    } else if (geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
       VOID_REF src_ptr = OFFSET(geom_data.data, src_offset);
       is_active = build_aabb(bounds, src_ptr, dst_ptr, geom_data.geometry_id, global_id);
+#endif
    } else {
       VOID_REF src_ptr = OFFSET(geom_data.data, src_offset);
       /* arrayOfPointers */
@@ -394,9 +412,11 @@ main(void)
       is_active = build_instance(bounds, src_ptr, dst_ptr, global_id);
    }
 
+#ifndef VK_LEAF_ONLY_INSTANCES
    if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && in_range &&
        geom_data.geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR)
       is_active = true;
+#endif
 
    uint32_t id = is_active ? pack_ir_node_id(dst_offset, node_type) : VK_BVH_INVALID_NODE;
    DEREF(INDEX(uint32_t, args.ids, primitive_id)) = id;

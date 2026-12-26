@@ -95,6 +95,10 @@ static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
 };
 
+static const uint32_t agx3_gen1_range_batch_build_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
+
 static const uint32_t soft_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
@@ -3442,35 +3446,69 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* Sort instances by 64-bit Morton keys: placed across a world-sized box,
-    * they share cells at 8 bits per axis, and the sort leaves those in arbitrary
-    * order. A build small enough for the fused leaf and Morton pass, which has
-    * 32-bit keys only, has few to share. Updates do not sort. */
+   /* Pre-split large, loose opaque triangles in static BLASes before sorting
+    * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
+    * along diagonal geometry. Compute this before key selection so the
+    * expanded leaf count chooses packed 64-bit vs 12-byte 64-bit keys. */
+   state->config.triangle_presplit =
+      dev->g17p_native_as &&
+      vk_as_can_presplit_triangles(state->build_info,
+                                   state->orig_leaf_node_count);
+   const uint32_t effective_leaves =
+      state->leaf_node_count +
+      (state->config.triangle_presplit
+          ? vk_presplit_extra_leaf_count(state->orig_leaf_node_count)
+          : 0u);
+   /* Sort top-level builds and H-PLOC bottom-level builds by 64-bit Morton
+    * keys with uniform cell sizing across axes so stretched rooms, corridors,
+    * and buildings do not collapse onto a 256^3 grid. Builds small enough for
+    * the fused leaf+Morton pass keep 32-bit keys, and updates do not sort. */
    if (dev->g17p_native_as &&
-       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
        state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
-       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
-      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
+       (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+        state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC) &&
+       effective_leaves > LEAF_MORTON_WORKGROUP_SIZE) {
+      if (effective_leaves <= VK_PACKED64_MAX_LEAVES)
          state->config.packed_u64_keys = true;
       else
          state->config.u64_keys = true;
-      /* A world is much wider than it is tall. Cells squashed to its shape put
-       * instances that are far apart on the ground next to each other in the
-       * sort, out of reach of the few neighbours H-PLOC looks at. */
       state->config.uniform_morton =
          state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
    state->config.hploc_merge_credit =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
-   /* Pre-split large, loose opaque triangles in static BLASes before sorting
-    * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
-    * along diagonal geometry. */
-   state->config.triangle_presplit =
-      dev->g17p_native_as &&
-      vk_as_can_presplit_triangles(state->build_info,
-                                   state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   if (dev->g17p_native_as &&
+       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+       vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      /* Pair adjacent quad siblings directly in H-PLOC for static triangle
+       * BLASes (updatable builds do not pair triangles). */
+      state->config.hploc_triangle_pairs =
+         !state->config.updateable &&
+         !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
+      /* Separate opaque and non-opaque clusters when a triangle BLAS mixes
+       * opacities so wide leaf clusters stay homogeneous. */
+      if (state->build_info->geometryCount > 1 &&
+          (state->build_info->pGeometries || state->build_info->ppGeometries)) {
+         bool first_opaque = false;
+         for (uint32_t g = 0; g < state->build_info->geometryCount; ++g) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries
+                  ? &state->build_info->pGeometries[g]
+                  : state->build_info->ppGeometries[g];
+            const bool opaque =
+               (geom->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0;
+            if (g == 0) {
+               first_opaque = opaque;
+            } else if (opaque != first_opaque) {
+               state->config.hploc_mixed_opacity = true;
+               break;
+            }
+         }
+      }
+   }
    /* agx3_envelope.comp refuses infinite bounds. */
    state->config.finite_instance_bounds = true;
 }
@@ -3537,7 +3575,9 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
                               const struct vk_acceleration_structure_build_args *args,
                               struct vk_acceleration_structure_build_state *states,
                               uint32_t build_count, uint32_t build_flags,
-                              const uint32_t *spv, size_t spv_size)
+                              const uint32_t *spv, size_t spv_size,
+                              const uint32_t *instances_spv,
+                              size_t instances_spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    static_assert(sizeof(struct hk_leaf_geom_task) == 96, "leaf geom task shader ABI");
@@ -3548,15 +3588,22 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
    uint64_t task_count = 0;
    uint64_t total_groups = 0;
    uint32_t single_prims = 0;
+   bool all_instances = instances_spv != NULL;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
-      for (unsigned j = 0; j < states[i].build_info->geometryCount; ++j) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
+      for (unsigned j = 0; j < info->geometryCount; ++j) {
          uint32_t count = states[i].build_range_infos[j].primitiveCount;
          if (!count)
             continue;
+         const VkAccelerationStructureGeometryKHR *geom = info->pGeometries
+            ? &info->pGeometries[j] : info->ppGeometries[j];
+         if (info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+             geom->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR)
+            all_instances = false;
          task_count++;
          single_prims = count;
          total_groups += DIV_ROUND_UP((uint64_t)count, 32);
@@ -3573,8 +3620,11 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
-      device, meta, VK_META_OBJECT_KEY_LEAF,
-      spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
+      device, meta,
+      all_instances ? VK_META_OBJECT_KEY_LEAF_INSTANCES : VK_META_OBJECT_KEY_LEAF,
+      all_instances ? instances_spv : spv,
+      all_instances ? instances_spv_size : spv_size,
+      sizeof(struct hk_leaf_range_batch_consts),
       args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
       return result;
@@ -3679,10 +3729,12 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              struct vk_acceleration_structure_build_state *states,
                              uint32_t build_count, uint32_t build_flags)
 {
-   return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
-                                        states, build_count, build_flags,
-                                        agx3_gen1_range_batch_build_leaf_spv,
-                                        sizeof(agx3_gen1_range_batch_build_leaf_spv));
+   return hk_build_leaves_range_batched(
+      commandBuffer, device, meta, args, states, build_count, build_flags,
+      agx3_gen1_range_batch_build_leaf_spv,
+      sizeof(agx3_gen1_range_batch_build_leaf_spv),
+      agx3_gen1_range_batch_build_leaf_instances_spv,
+      sizeof(agx3_gen1_range_batch_build_leaf_instances_spv));
 }
 
 static VkResult
@@ -3695,7 +3747,8 @@ hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
                                         soft_range_batch_build_leaf_spv,
-                                        sizeof(soft_range_batch_build_leaf_spv));
+                                        sizeof(soft_range_batch_build_leaf_spv),
+                                        NULL, 0);
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops = {

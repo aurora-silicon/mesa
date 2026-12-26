@@ -255,10 +255,11 @@ instance_pointers(uint next_slot)
  * between them. The best share for each budget is kept in the node's
  * hk_agx3_plan_forest.
  *
- * Only the nodes above the leaf clusters are solved, as splitting a cluster of
- * triangles spends more on vertex blocks than it saves. Instance records have
- * none, so there every internal node is solved and a cluster is split whenever
- * the node above it has children to spare.
+ * Both instance and triangle leaf clusters are solved so a loose cluster can
+ * split whenever the node above it has children to spare. A triangle leaf of
+ * 5..8 records allocates two 64B QTB blocks, so splitting a loose one into two
+ * <=4-record leaves uses no extra QTB blocks while tightening both root and
+ * vertex quantization grids.
  *
  * A node's budget then follows from those of the nodes above it, from one at
  * the root: collapse_budget() resolves it independently for every node. */
@@ -281,7 +282,8 @@ plan_by_area()
 bool
 split_clusters()
 {
-   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+          args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 }
 
 #ifdef HK_AGX3_PLAN_FUSED
@@ -355,6 +357,15 @@ half_area(uint index)
       REF(vk_ir_node)(OFFSET(args.intermediate_bvh, source_offset(index)));
    vec3 d = max(DEREF(node).aabb.max - DEREF(node).aabb.min, vec3(0.0));
    return d.x * (d.y + d.z) + d.y * d.z;
+}
+
+float
+leaf_cluster_cost(uint index, uint leaf_count)
+{
+   float area = half_area(index);
+   if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR && leaf_count > 4u)
+      return area * 1.5;
+   return area;
 }
 
 forest
@@ -433,8 +444,10 @@ solve(uint id, collapse_node node, forest a, forest b)
    /* One native node, or a split where the budget pays for one. Equal costs
     * keep a cluster whole, but go for a wider node above the clusters, which
     * keeps a tree of empty boxes shallow. */
-   bool cluster = (node.leaf_count & HK_AGX3_LEAF_COUNT) <= 8u;
-   float best = half_area(id) + (cluster ? 0.0 : split[8].cost);
+   uint lc = node.leaf_count & HK_AGX3_LEAF_COUNT;
+   bool cluster = lc <= 8u;
+   float best = (cluster ? leaf_cluster_cost(id, lc) : half_area(id)) +
+                (cluster ? 0.0 : split[8].cost);
    uint first = cluster ? 0u : uint(split[8].share);
    uint second = cluster ? 0u : 8u - first;
    uint16_t levels =
@@ -1293,17 +1306,36 @@ classify(uint id)
       bool active_node = (id == root) || (node.parent != 0xffffffffu);
       if (!active_node && inner)
          fail(HK_AGX3_PLAN_INDEX);
-      if (active_node && plan_by_area() && load_collapse_node(id).solve) {
-         active_node = false;
-         if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
-            fail(HK_AGX3_PLAN_CYCLE);
-         } else {
-            /* The root's forest has the depth of the tree. */
-            bool cluster;
-            uint budget = collapse_budget(id, selected, cluster);
-            bool above = budget != 0u && !(selected && cluster);
-            leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
-            leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+      if (active_node && plan_by_area()) {
+         if (load_collapse_node(id).solve) {
+            active_node = false;
+            if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
+               fail(HK_AGX3_PLAN_CYCLE);
+            } else {
+               /* The root's forest has the depth of the tree. */
+               bool cluster;
+               uint budget = collapse_budget(id, selected, cluster);
+               bool above = budget != 0u && !(selected && cluster);
+               leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+               leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+            }
+         } else if (id != root) {
+            /* An unsolved internal node (an AABB cluster, or a triangle pair
+             * when clusters split) becomes a native leaf job iff its parent is
+             * solved and split rather than keeping it inside a cluster. */
+            active_node = false;
+            if (load_collapse_node(node.parent).solve) {
+               if ((DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count &
+                    HK_AGX3_SOLVED) == 0u) {
+                  fail(HK_AGX3_PLAN_CYCLE);
+               } else if (!split_clusters()) {
+                  selected = true;
+               } else {
+                  bool p_native, p_cluster;
+                  uint p_budget = collapse_budget(node.parent, p_native, p_cluster);
+                  selected = p_budget != 0u && !(p_native && p_cluster);
+               }
+            }
          }
       }
       if (active_node && id != root && !inner &&
