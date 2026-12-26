@@ -6589,20 +6589,23 @@ g18g_icmpsel_encodes(const agx_instr *I)
     * uniform compare shape. */
    const bool a_uniform = a.type == AGX_INDEX_UNIFORM;
    const bool b_uniform = b.type == AGX_INDEX_UNIFORM;
-   const bool a_reg32 = G18G_IS_REG(a) && a.size == AGX_SIZE_32 &&
-                        agx_channels(a) == 1;
-   const bool b_reg32 = G18G_IS_REG(b) && b.size == AGX_SIZE_32 &&
-                        agx_channels(b) == 1;
+   const bool a_reg = G18G_IS_REG(a) &&
+                      (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
+                      agx_channels(a) == 1;
+   const bool b_reg = G18G_IS_REG(b) &&
+                      (b.size == AGX_SIZE_32 || b.size == AGX_SIZE_16) &&
+                      agx_channels(b) == 1;
    const bool cmp_ok =
       !a.memory && !a.abs && !a.neg &&
       !b.memory && !b.abs && !b.neg &&
-      ((a_uniform && a.size == AGX_SIZE_32 && b_reg32) ||
-       (b_uniform && b.size == AGX_SIZE_32 && a_reg32) ||
-       (G18G_IS_REG(a) && (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
-        agx_channels(a) == 1 &&
+      ((a_uniform && (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
+        ((b_reg && b.size == a.size) ||
+         (b.type == AGX_INDEX_IMMEDIATE && b.value <= 255))) ||
+       (b_uniform && (b.size == AGX_SIZE_32 || b.size == AGX_SIZE_16) &&
+        a_reg && a.size == b.size) ||
+       (a_reg &&
         ((b.type == AGX_INDEX_IMMEDIATE && b.value <= 255) ||
-         (G18G_IS_REG(b) && (b.size == a.size || narrow_second) &&
-          agx_channels(b) == 1))));
+         (b_reg && (b.size == a.size || narrow_second)))));
    if (!dest_ok || !cmp_ok)
       return false;
 
@@ -6641,8 +6644,8 @@ g18g_icmpsel_encodes(const agx_instr *I)
          kind[n] = AGX3_ISEL_REGISTER;
          value[n] = g18g_probe_reg_value(s);
       } else if (s.type == AGX_INDEX_UNIFORM && !s.memory && !s.abs &&
-                 !s.neg && s.size == AGX_SIZE_32 &&
-                 dest.size == AGX_SIZE_32) {
+                 !s.neg && s.size == dest.size &&
+                 (dest.size == AGX_SIZE_32 || dest.size == AGX_SIZE_16)) {
          kind[n] = AGX3_ISEL_UNIFORM;
          value[n] = s.value;
       } else {

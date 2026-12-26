@@ -578,11 +578,17 @@ TEST_F(AGX3UniformComparands, M5Isel16UniformComparandEncodesAllWaitSlots)
          EXPECT_LE(len, AGX3_ISEL_MAX_LENGTH);
       }
 
-      /* 16-bit uniform select arm must remain refused. */
+      /* 16-bit uniform select arms (even and odd half-word indices) also encode
+       * natively on AGX3C, while two simultaneous uniform comparands stay
+       * refused. */
       d.wait_mask = 0;
       d.true_kind = AGX3_ISEL_UNIFORM;
-      d.sel_true = 374;
+      d.sel_true = 375;
       uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
+      EXPECT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len));
+
+      d.cmp0_uniform = true;
+      d.cmp0 = 16;
       EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len));
    }
 }
@@ -1903,22 +1909,128 @@ TEST_F(AGX3UniformComparands, M5Isel16UniformComparandEliminatesCopy)
       util_dynarray_fini(&bin);
    }
 
-   /* 3. Negative test: 16-bit dest with a uniform select arm still copies. */
-   {
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
-      b->shader->alloc = 16;
+   /* 3. 16-bit dest with even or odd 16-bit uniform select arms eliminates
+    *    copies natively on AGX3C and AGX3D. */
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned uval : {24u, 25u}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         b->shader->alloc = 16;
 
-      agx_index r0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
-      agx_index r1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
-      agx_index out = agx_temp(b->shader, AGX_SIZE_16);
-      agx_instr *sel = agx_icmpsel_to(b, out, r0, r1,
-                                      agx_uniform(24, AGX_SIZE_16),
-                                      agx_immediate(0), AGX_ICOND_ULT);
-      agx_unit_test(b, out);
+         agx_index r0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index r1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *sel = agx_icmpsel_to(b, out, r0, r1,
+                                         agx_uniform(uval, AGX_SIZE_16),
+                                         agx_immediate(0), AGX_ICOND_ULT);
+         agx_unit_test(b, out);
 
-      agx_lower_uniform_sources(b->shader);
-      EXPECT_EQ(uniform_copies(b->shader), 1u);
-      EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(uniform_copies(b->shader), 0u)
+            << "emit_agx3d=" << emit_agx3d << " uval=" << uval;
+         EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM)
+            << "emit_agx3d=" << emit_agx3d << " uval=" << uval;
+      }
+   }
+
+   /* 4. 16-bit comparands (including bool16 bcsel `icmpsel(h0, #0, u32, u32)`
+    *    and signed 16-bit uniform comparands) and left-uniform vs imm8
+    *    eliminate copies natively on AGX3C and AGX3D, while two simultaneous
+    *    uniform comparands keep one copy. */
+   for (bool emit_agx3d : {false, true}) {
+      /* 4a. bcsel(bool16, u32, u32) -> icmpsel(h0, #0, u32, u32) */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         b->shader->alloc = 16;
+
+         agx_index cond = agx_preload(b, agx_register(1, AGX_SIZE_16));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sel = agx_icmpsel_to(b, out, cond, agx_immediate(0),
+                                         agx_uniform(10, AGX_SIZE_32),
+                                         agx_uniform(12, AGX_SIZE_32),
+                                         AGX_ICOND_UEQ);
+         agx_unit_test(b, out);
+
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(uniform_copies(b->shader), 0u) << "emit_agx3d=" << emit_agx3d;
+         EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
+      }
+
+      /* 4b. Signed 16-bit uniform comparand + odd 16-bit uniform select arms */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         b->shader->alloc = 16;
+
+         agx_index h0 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *sel = agx_icmpsel_to(b, out, h0,
+                                         agx_uniform(15, AGX_SIZE_16),
+                                         agx_uniform(17, AGX_SIZE_16),
+                                         agx_uniform(19, AGX_SIZE_16),
+                                         AGX_ICOND_SLT);
+         agx_unit_test(b, out);
+
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(uniform_copies(b->shader), 0u) << "emit_agx3d=" << emit_agx3d;
+         EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
+      }
+
+      /* 4c. Left uniform comparand against immediate: icmpsel(u, #7, r0, r1) */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         b->shader->alloc = 16;
+
+         agx_index r0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index r1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sel = agx_icmpsel_to(b, out, agx_uniform(20, AGX_SIZE_32),
+                                         agx_immediate(7), r0, r1,
+                                         AGX_ICOND_ULT);
+         agx_unit_test(b, out);
+
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(uniform_copies(b->shader), 0u) << "emit_agx3d=" << emit_agx3d;
+         EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel->src[1].type, AGX_INDEX_IMMEDIATE);
+      }
+
+      /* 4d. Negative: two simultaneous uniform comparands keep one copy. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         b->shader->alloc = 16;
+
+         agx_index r0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index r1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, out, agx_uniform(20, AGX_SIZE_32),
+                        agx_uniform(22, AGX_SIZE_32), r0, r1, AGX_ICOND_ULT);
+         agx_unit_test(b, out);
+
+         agx_lower_uniform_sources(b->shader);
+         EXPECT_EQ(uniform_copies(b->shader), 1u) << "emit_agx3d=" << emit_agx3d;
+      }
    }
 }
 

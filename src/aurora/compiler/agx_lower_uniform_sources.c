@@ -1329,9 +1329,14 @@ agx3c_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
        ctx->is_preamble || I->op != AGX_OPCODE_ICMPSEL || I->saturate ||
        I->invert_cond || I->nr_dests != 1 || I->nr_srcs != 4 ||
        (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
-       agx_channels(I->dest[0]) != 1 || I->src[0].type != AGX_INDEX_NORMAL)
+       agx_channels(I->dest[0]) != 1 ||
+       (I->src[0].type != AGX_INDEX_NORMAL &&
+        I->src[0].type != AGX_INDEX_UNIFORM))
       return false;
    const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
+   const bool cmp_16 = I->src[0].size == AGX_SIZE_16;
+   if (I->src[0].size != AGX_SIZE_32 && I->src[0].size != AGX_SIZE_16)
+      return false;
    bool uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
@@ -1341,18 +1346,30 @@ agx3c_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
            x.type != AGX_INDEX_IMMEDIATE))
          return false;
       if (x.type != AGX_INDEX_IMMEDIATE) {
-         enum agx_size want = (i < 2) ? AGX_SIZE_32 : I->dest[0].size;
-         if (x.size != want)
+         if (i < 2) {
+            if (x.size != AGX_SIZE_32 && x.size != AGX_SIZE_16)
+               return false;
+         } else if (x.size != I->dest[0].size) {
             return false;
+         }
       }
-      if (dest_16 && i >= 2 && x.type == AGX_INDEX_UNIFORM)
-         return false;
    }
    if (!uniform)
       return false;
+   const bool cmp_mixed_width =
+      I->src[1].type != AGX_INDEX_IMMEDIATE && I->src[1].size != I->src[0].size;
+   if (cmp_mixed_width)
+      return false;
    struct agx3_isel_desc d = {
-      .dest = dest_16 ? 1 : 0, .dest_16 = dest_16, .cmp0 = 0,
-      .cmp1 = I->src[1].type == AGX_INDEX_NORMAL ? 0 : I->src[1].value,
+      .dest = dest_16 ? 1 : 0, .dest_16 = dest_16,
+      .cmp0 = I->src[0].type == AGX_INDEX_NORMAL ? (cmp_16 ? 1 : 0)
+                                                 : I->src[0].value,
+      .cmp1 = I->src[1].type == AGX_INDEX_NORMAL
+                 ? ((cmp_16 != cmp_mixed_width) ? 1 : 0)
+                 : I->src[1].value,
+      .cmp_16 = cmp_16,
+      .cmp_mixed_width = cmp_mixed_width,
+      .cmp0_uniform = I->src[0].type == AGX_INDEX_UNIFORM,
       .cmp1_immediate = I->src[1].type == AGX_INDEX_IMMEDIATE,
       .cmp1_uniform = I->src[1].type == AGX_INDEX_UNIFORM,
       .cond = (I->icond == AGX_ICOND_UEQ || I->icond == AGX_ICOND_SEQ)
@@ -1546,7 +1563,9 @@ agx3c_canonicalize_isel_uniform_cmp(const agx_context *ctx, agx_instr *I)
    candidate.src = sources;
    candidate.icond = rev;
    unsigned sw_cnt = agx3c_isel_best_keep(ctx, &candidate, keep_sw);
-   if (sw_cnt <= cur_cnt)
+   if (sw_cnt < cur_cnt ||
+       (sw_cnt == cur_cnt &&
+        !(sw_cnt > 0 && I->src[1].type == AGX_INDEX_NORMAL)))
       return;
 
    I->src[0] = sources[0];

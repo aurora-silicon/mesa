@@ -3209,8 +3209,8 @@ TEST(AGX3UniformALU, M5IntegerUniformSelectInvalidFormsAreTransactional)
       agx3_isel_desc d = good;
       switch (mode) {
       case 0: d.cmp0_uniform = true; break;
-      case 1: d.dest_16 = true; break;
-      case 2: d.cmp_16 = true; break;
+      case 1: d.cmp0_uniform = true; d.cmp1_uniform = false; d.cmp0 = 379; break;
+      case 2: d.cmp0_uniform = true; d.cmp1_uniform = false; d.cmp0 = 512; break;
       case 3: d.cmp_mixed_width = true; break;
       case 4: d.cmp1 = 379; break;
       case 5: d.cmp1 = 512; break;

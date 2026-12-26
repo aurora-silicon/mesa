@@ -399,10 +399,23 @@ m5_isel_mask_encodes(const agx_context *ctx, const agx_instr *I, unsigned mask,
 {
    if (!mask)
       return false;
-   const bool swap_cmp = (mask & 1u) != 0;
+   /* Never partially promote an SSA constant that still appears unpromoted in
+    * another slot of the same ICMPSEL (e.g. tied min/max `icmpsel(u, c, u, c)`
+    * where `c` cannot become uniform in the comparand slot because `u` is
+    * already uniform): replacing only the select arm saves no mov_imm or GPR
+    * and breaks tied encoding and register coalescing. */
+   for (unsigned s = 0; s < 4; ++s) {
+      if (!(mask & (1u << s)) || I->src[s].type != AGX_INDEX_NORMAL)
+         continue;
+      for (unsigned t = 0; t < 4; ++t) {
+         if (!(mask & (1u << t)) && I->src[t].type == AGX_INDEX_NORMAL &&
+             I->src[t].value == I->src[s].value)
+            return false;
+      }
+   }
+   const bool swap_cmp = (mask & 1u) != 0 && I->src[1].type == AGX_INDEX_NORMAL;
    enum agx_icond rev = I->icond;
-   if (swap_cmp && (I->src[1].type != AGX_INDEX_NORMAL ||
-                    !m5_isel_reverse_icond(I->icond, &rev)))
+   if (swap_cmp && !m5_isel_reverse_icond(I->icond, &rev))
       return false;
 
    agx_instr candidate = *I;
@@ -411,11 +424,12 @@ m5_isel_mask_encodes(const agx_context *ctx, const agx_instr *I, unsigned mask,
    candidate.src = sources;
    for (unsigned s = 0; s < 4; ++s) {
       if (mask & (1u << s)) {
-         if (I->src[s].size != AGX_SIZE_32 || (uniforms[s] & 1u) ||
+         if ((I->src[s].size != AGX_SIZE_32 && I->src[s].size != AGX_SIZE_16) ||
+             (I->src[s].size == AGX_SIZE_32 && (uniforms[s] & 1u)) ||
              uniforms[s] >= 512)
             return false;
-         sources[s] =
-            agx_replace_index(sources[s], agx_uniform(uniforms[s], AGX_SIZE_32));
+         sources[s] = agx_replace_index(
+            sources[s], agx_uniform(uniforms[s], I->src[s].size));
       }
    }
    if (swap_cmp) {

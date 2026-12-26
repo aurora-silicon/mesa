@@ -26081,23 +26081,35 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             const bool b_reg32 = agx3_src_is_register(b) &&
                                  b.size == AGX_SIZE_32 &&
                                  agx_channels(b) == 1;
+            const bool a_reg = agx3_src_is_register(a) &&
+                               (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
+                               agx_channels(a) == 1;
+            const bool b_reg = agx3_src_is_register(b) &&
+                               (b.size == AGX_SIZE_32 || b.size == AGX_SIZE_16) &&
+                               agx_channels(b) == 1;
             const bool cmp_ok = !a.memory && !a.abs && !a.neg &&
                !b.memory && !b.abs && !b.neg &&
-               ((a_uniform && a.size == AGX_SIZE_32 &&
-                 (b_reg32 ||
-                  (enc == AGX_ISA_ENCODING_AGX3B &&
-                   b.type == AGX_INDEX_IMMEDIATE && b.value <= 255))) ||
-                (b_uniform && b.size == AGX_SIZE_32 && a_reg32) ||
-                (agx3_src_is_register(a) &&
-                 (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
-                 agx_channels(a) == 1 &&
+               ((a_uniform &&
+                 ((enc == AGX_ISA_ENCODING_AGX3C &&
+                   (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
+                   ((b_reg && (b.size == a.size || !ctx->key->dev.emit_agx3d)) ||
+                    (b.type == AGX_INDEX_IMMEDIATE && b.value <= 255))) ||
+                  (a.size == AGX_SIZE_32 &&
+                   (b_reg32 ||
+                    (enc == AGX_ISA_ENCODING_AGX3B &&
+                     b.type == AGX_INDEX_IMMEDIATE && b.value <= 255))))) ||
+                (b_uniform &&
+                 ((enc == AGX_ISA_ENCODING_AGX3C &&
+                   (b.size == AGX_SIZE_32 || b.size == AGX_SIZE_16) &&
+                   a_reg && (a.size == b.size || !ctx->key->dev.emit_agx3d)) ||
+                  (b.size == AGX_SIZE_32 && a_reg32))) ||
+                (a_reg &&
                  ((b.type == AGX_INDEX_IMMEDIATE && b.value <= 255) ||
-                  (agx3_src_is_register(b) &&
+                  (b_reg &&
                    (b.size == a.size ||
                     (ctx->key->dev.emit_agx3d ? narrow_second
                      : enc == AGX_ISA_ENCODING_AGX3C &&
-                          (b.size == AGX_SIZE_16 || b.size == AGX_SIZE_32))) &&
-                   agx_channels(b) == 1))));
+                          (b.size == AGX_SIZE_16 || b.size == AGX_SIZE_32)))))));
 
             if (!dest_ok || !cmp_ok)
                AGX3_REFUSE(I);
@@ -26183,7 +26195,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                } else if (s.type == AGX_INDEX_UNIFORM && !s.memory &&
                           !s.abs && !s.neg && s.size == dest.size &&
                           (dest.size == AGX_SIZE_32 ||
-                           (enc == AGX_ISA_ENCODING_AGX3B &&
+                           ((enc == AGX_ISA_ENCODING_AGX3B ||
+                             enc == AGX_ISA_ENCODING_AGX3C) &&
                             dest.size == AGX_SIZE_16))) {
                   kind[n] = AGX3_ISEL_UNIFORM;
                   value[n] = s.value;
