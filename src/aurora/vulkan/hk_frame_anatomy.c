@@ -957,7 +957,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
     * actual submit decision, including for programs above 4 GiB. */
    const bool buffered_color = main_bg == &cs->cover_draw.bg;
    const bool buffered = buffered_color || cover_elide_z_load;
-   bool load_store = z_load && zls.z_store && cs->cover_draw.depth;
+   bool load_store = cs->cr.depth.buffer && z_load && zls.z_store;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
       const uint8_t bg = main_bg->anatomy_ops[rt];

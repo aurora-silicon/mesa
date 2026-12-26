@@ -6,6 +6,7 @@
  */
 #include <assert.h>
 #include <float.h>
+#include <math.h>
 #include "c11/threads.h"
 #include "agx_abi.h"
 #include "agx_bg_eot.h"
@@ -5885,6 +5886,157 @@ hk_build_dual_store_eot(struct hk_cmd_buffer *cmd,
    return (struct hk_bg_eot){0};
 }
 
+static inline void
+hk_depth_clamp_bounds(const struct vk_dynamic_graphics_state *dyn,
+                      const VkViewport *vp, float *min_z, float *max_z);
+
+static inline bool
+hk_render_has_any_color_att(const struct hk_rendering_state *render)
+{
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].iview || render->color_att[i].resolve_iview)
+         return true;
+   }
+   return false;
+}
+
+/* Compute the exact window-space depth written by a constant-NDC-Z vertex
+ * shader under the current viewport, depth clip, and depth clamp state. */
+static bool
+hk_compute_const_window_depth(const struct vk_dynamic_graphics_state *dyn,
+                              const VkViewport *vp, float ndc_z, float *out_z)
+{
+   if (!isfinite(ndc_z) || !isfinite(vp->minDepth) || !isfinite(vp->maxDepth))
+      return false;
+
+   const float z01 =
+      dyn->vp.depth_clip_negative_one_to_one ? (0.5f * ndc_z + 0.5f) : ndc_z;
+   const bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   if (depth_clip && (z01 < 0.0f || z01 > 1.0f))
+      return false;
+
+   float z = vp->minDepth + (vp->maxDepth - vp->minDepth) * z01;
+   if (!isfinite(z))
+      return false;
+
+   if (dyn->rs.depth_clamp_enable) {
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, vp, &min_z, &max_z);
+      if (!isfinite(min_z) || !isfinite(max_z) || min_z > max_z)
+         return false;
+      z = CLAMP(z, min_z, max_z);
+   }
+
+   if (!isfinite(z) || z < 0.0f || z > 1.0f)
+      return false;
+
+   *out_z = z;
+   return true;
+}
+
+/* Compute the exact integer pixel rectangle [rx0, rx1) x [ry0, ry1) clipped by
+ * viewport ∩ scissor inside the framebuffer and renderArea, plus the NDC
+ * rectangle [x0, x1] x [y0, y1] that maps onto it. */
+static bool
+hk_cover_compute_subrect(const struct hk_rendering_state *render,
+                         const VkViewport *vp, const VkRect2D *sc,
+                         VkRect2D *out_rect, float out_clip_rect[4])
+{
+   const uint32_t fb_w = render->cr.width;
+   const uint32_t fb_h = render->cr.height;
+   const VkRect2D area = render->area;
+   if (!fb_w || !fb_h || area.offset.x < 0 || area.offset.y < 0 ||
+       !area.extent.width || !area.extent.height ||
+       sc->offset.x < 0 || sc->offset.y < 0 ||
+       !sc->extent.width || !sc->extent.height)
+      return false;
+
+   /* Require exact integer viewport edges so hk_viewport_pixel_inset() is zero
+    * and the hardware scissor matches the exact integer pixel rectangle. */
+   if (!isfinite(vp->x) || !isfinite(vp->y) ||
+       !isfinite(vp->width) || !isfinite(vp->height) ||
+       vp->width == 0.0f || vp->height == 0.0f ||
+       vp->x != floorf(vp->x) || vp->y != floorf(vp->y) ||
+       vp->width != floorf(vp->width) || vp->height != floorf(vp->height))
+      return false;
+
+   const double vpx0 = MIN2((double)vp->x, (double)vp->x + (double)vp->width);
+   const double vpx1 = MAX2((double)vp->x, (double)vp->x + (double)vp->width);
+   const double vpy0 = MIN2((double)vp->y, (double)vp->y + (double)vp->height);
+   const double vpy1 = MAX2((double)vp->y, (double)vp->y + (double)vp->height);
+
+   const uint64_t sx0 = (uint64_t)sc->offset.x;
+   const uint64_t sy0 = (uint64_t)sc->offset.y;
+   const uint64_t sx1 = MIN2(sx0 + sc->extent.width, (uint64_t)fb_w);
+   const uint64_t sy1 = MIN2(sy0 + sc->extent.height, (uint64_t)fb_h);
+   if (sx0 >= sx1 || sy0 >= sy1)
+      return false;
+
+   const double ix0 = MAX2(vpx0, (double)sx0);
+   const double iy0 = MAX2(vpy0, (double)sy0);
+   const double ix1 = MIN2(vpx1, (double)sx1);
+   const double iy1 = MIN2(vpy1, (double)sy1);
+   if (ix0 >= ix1 || iy0 >= iy1 || ix0 < 0.0 || iy0 < 0.0 ||
+       ix1 > (double)fb_w || iy1 > (double)fb_h)
+      return false;
+
+   const uint32_t rx0 = (uint32_t)ix0;
+   const uint32_t ry0 = (uint32_t)iy0;
+   const uint32_t rx1 = (uint32_t)ix1;
+   const uint32_t ry1 = (uint32_t)iy1;
+   if ((double)rx0 != ix0 || (double)ry0 != iy0 ||
+       (double)rx1 != ix1 || (double)ry1 != iy1 ||
+       rx0 >= rx1 || ry0 >= ry1)
+      return false;
+
+   const uint64_t ax0 = (uint64_t)area.offset.x;
+   const uint64_t ay0 = (uint64_t)area.offset.y;
+   const uint64_t ax1 = ax0 + area.extent.width;
+   const uint64_t ay1 = ay0 + area.extent.height;
+   if (rx0 < ax0 || ry0 < ay0 || rx1 > ax1 || ry1 > ay1)
+      return false;
+
+   const double d_nx_a =
+      2.0 * ((double)rx0 - (double)vp->x) / (double)vp->width - 1.0;
+   const double d_nx_b =
+      2.0 * ((double)rx1 - (double)vp->x) / (double)vp->width - 1.0;
+   const double d_ny_a =
+      2.0 * ((double)ry0 - (double)vp->y) / (double)vp->height - 1.0;
+   const double d_ny_b =
+      2.0 * ((double)ry1 - (double)vp->y) / (double)vp->height - 1.0;
+   const double d_x0 = MIN2(d_nx_a, d_nx_b);
+   const double d_x1 = MAX2(d_nx_a, d_nx_b);
+   const double d_y0 = MIN2(d_ny_a, d_ny_b);
+   const double d_y1 = MAX2(d_ny_a, d_ny_b);
+
+   float x0 = (float)d_x0;
+   float x1 = (float)d_x1;
+   float y0 = (float)d_y0;
+   float y1 = (float)d_y1;
+   if ((double)x0 > d_x0)
+      x0 = MAX2(nextafterf(x0, -INFINITY), -1.0f);
+   if ((double)x1 < d_x1)
+      x1 = MIN2(nextafterf(x1, INFINITY), 1.0f);
+   if ((double)y0 > d_y0)
+      y0 = MAX2(nextafterf(y0, -INFINITY), -1.0f);
+   if ((double)y1 < d_y1)
+      y1 = MIN2(nextafterf(y1, INFINITY), 1.0f);
+   if (!isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1) ||
+       x0 < -1.0f || x1 > 1.0f || y0 < -1.0f || y1 > 1.0f ||
+       !(x0 < x1) || !(y0 < y1))
+      return false;
+
+   *out_rect = (VkRect2D){
+      .offset = {(int32_t)rx0, (int32_t)ry0},
+      .extent = {rx1 - rx0, ry1 - ry0},
+   };
+   out_clip_rect[0] = x0;
+   out_clip_rect[1] = y0;
+   out_clip_rect[2] = x1;
+   out_clip_rect[3] = y1;
+   return true;
+}
+
 /* G17P/M5: a pass whose first draw is a direct draw of a
  * fullscreen triangle (3 vertices) or convex quad (4-vertex strip/fan or
  * 6-vertex list) proven to cover the clip-space square
@@ -5909,6 +6061,8 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    render->first_draw_seen = true;
    render->color_covered = 0;
    render->depth_covered = false;
+   render->depth_covered_subrect = false;
+   render->depth_fast_clear.valid = false;
    HK_COVER_REJECT_IF(!(agx_chip_agx3_path(dev->dev.chip) ||
                         agx_chip_is_agx2(dev->dev.chip)), "chip");
    HK_COVER_REJECT_IF(cmd->in_meta, "meta");
@@ -6021,17 +6175,41 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    HK_COVER_REJECT_IF(dyn->vp.viewport_count != 1, "viewport");
    HK_COVER_REJECT_IF(dyn->vp.scissor_count != 1, "scissor");
    const VkViewport *vp = &dyn->vp.viewports[0];
-   if (!isfinite(vp->x) || !isfinite(vp->y) ||
-       !isfinite(vp->width) || !isfinite(vp->height) ||
-       MIN2(vp->x, vp->x + vp->width) > ax0 ||
-       MAX2(vp->x, vp->x + vp->width) < ax1 ||
-       MIN2(vp->y, vp->y + vp->height) > ay0 ||
-       MAX2(vp->y, vp->y + vp->height) < ay1)
-      HK_COVER_REJECT("viewport");
    const VkRect2D *sc = &dyn->vp.scissors[0];
-   if (sc->offset.x > area.offset.x || sc->offset.y > area.offset.y ||
-       (int64_t)sc->offset.x + sc->extent.width < ax1 ||
-       (int64_t)sc->offset.y + sc->extent.height < ay1)
+   const bool vp_covers_area =
+      isfinite(vp->x) && isfinite(vp->y) &&
+      isfinite(vp->width) && isfinite(vp->height) &&
+      MIN2(vp->x, vp->x + vp->width) <= ax0 &&
+      MAX2(vp->x, vp->x + vp->width) >= ax1 &&
+      MIN2(vp->y, vp->y + vp->height) <= ay0 &&
+      MAX2(vp->y, vp->y + vp->height) >= ay1;
+   const bool sc_covers_area =
+      sc->offset.x <= area.offset.x && sc->offset.y <= area.offset.y &&
+      (int64_t)sc->offset.x + sc->extent.width >= ax1 &&
+      (int64_t)sc->offset.y + sc->extent.height >= ay1;
+   const bool full_area = vp_covers_area && sc_covers_area;
+
+   const bool depth_only =
+      !render->active_color_mask && !hk_render_has_any_color_att(render) &&
+      !render->stencil_att.iview && !render->stencil_att.resolve_iview &&
+      hk_render_has_active_depth(render) && !render->depth_att.flags &&
+      render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
+      !render->depth_att.resolve_iview &&
+      !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_RESUMING_BIT)) &&
+      dyn->ds.depth.test_enable &&
+      dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
+      dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds);
+
+   VkRect2D subrect = {0};
+   float subrect_clip[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+   const bool has_subrect =
+      depth_only && !gfx->viewport_remap &&
+      hk_cover_compute_subrect(render, vp, sc, &subrect, subrect_clip);
+
+   if (!vp_covers_area && !has_subrect)
+      HK_COVER_REJECT("viewport");
+   if (!sc_covers_area && !has_subrect)
       HK_COVER_REJECT("scissor");
 
    enum hk_vs_cover_winding required = HK_VS_COVER_WINDING_MIXED;
@@ -6049,7 +6227,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    uint8_t covered = 0;
-   if (fs) {
+   if (full_area && fs) {
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
          const struct hk_attachment *att = &render->color_att[i];
          /* A disabled colour write keeps the attachment (preserve_rt in the
@@ -6117,8 +6295,9 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->anatomy_cover_miss = "draw_state(write_mask)";
       }
    }
-   const bool depth_covered =
-      render->cr.whole_attachments &&
+
+   const bool depth_covered_full =
+      full_area && render->cr.whole_attachments &&
       !(render->flags & VK_RENDERING_RESUMING_BIT) &&
       hk_render_has_active_depth(render) && !render->depth_att.flags &&
       render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
@@ -6126,8 +6305,103 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       dyn->ds.depth.test_enable &&
       dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
       dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds);
-   if (!covered && !depth_covered && unlikely(dev->cover_notes) &&
-       !cs->anatomy_cover_miss)
+
+   const uint32_t fb_w = render->cr.width;
+   const uint32_t fb_h = render->cr.height;
+   const bool subrect_32_aligned =
+      has_subrect &&
+      (subrect.offset.x % 32) == 0 && (subrect.offset.y % 32) == 0 &&
+      ((render->cr.whole_attachments &&
+        (uint32_t)subrect.offset.x + subrect.extent.width == fb_w) ||
+       ((uint32_t)subrect.offset.x + subrect.extent.width) % 32 == 0) &&
+      ((render->cr.whole_attachments &&
+        (uint32_t)subrect.offset.y + subrect.extent.height == fb_h) ||
+       ((uint32_t)subrect.offset.y + subrect.extent.height) % 32 == 0);
+   const bool depth_subrect =
+      !depth_covered_full && subrect_32_aligned &&
+      render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+   const bool depth_covered = depth_covered_full || depth_subrect;
+
+   /* Layer 1: a single-draw constant-Z depth-only clear pass with no FS on a
+    * compressed 2D 1x Z16/Z32F target can be replaced at EndRendering by a
+    * metadata-only libagx_fast_clear() CDM dispatch over the exact
+    * meta_tile-aligned rectangle. */
+   if (!buffered && !fs && has_subrect && draw.b.count[1] == 1 &&
+       !vs->info.writes_external_memory && !vs->info.writes_images &&
+       !gfx->xfb_enabled && !dyn->rs.depth_bias.enable &&
+       gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE &&
+       gfx->occlusion.active_count == 0 &&
+       render->tilebuffer.nr_samples == 1 &&
+       render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+       (vs->info.vs.covers_clip_z_mask & HK_VS_COVER_Z_CONST_BIT)) {
+      const uint8_t z_mask = vs->info.vs.covers_clip_z_mask;
+      const bool z_starts_ok =
+         (draw.start && draw.start_instance)
+            ? (z_mask & HK_VS_COVER_Z_INDEP_BOTH_BIT) != 0
+            : ((!draw.start ||
+                (z_mask & HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT)) &&
+               (!draw.start_instance ||
+                (z_mask & HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT)));
+      const struct hk_image_view *z_iview = render->depth_att.iview;
+      struct hk_image *z_image =
+         (z_iview && z_iview->vk.image)
+            ? container_of(z_iview->vk.image, struct hk_image, vk)
+            : NULL;
+      const uint32_t level = z_iview ? z_iview->vk.base_mip_level : 0;
+      const uint32_t layer = z_iview ? z_iview->vk.base_array_layer : 0;
+      if (z_starts_ok && z_image && z_image->plane_count > 0 &&
+          z_image->planes[0].addr &&
+          z_image->vk.image_type == VK_IMAGE_TYPE_2D &&
+          z_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+          !(z_image->vk.create_flags &
+            (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) &&
+          level < z_image->vk.mip_levels && layer < z_image->vk.array_layers) {
+         const VkExtent3D level_extent =
+            vk_image_mip_level_extent(&z_image->vk, level);
+         const bool full_level =
+            subrect.offset.x == 0 && subrect.offset.y == 0 &&
+            subrect.extent.width == level_extent.width &&
+            subrect.extent.height == level_extent.height;
+         const bool load_op_ok =
+            render->depth_att.load_op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+            (full_level && render->cr.whole_attachments);
+         const struct ail_layout *z_layout = &z_image->planes[0].layout;
+         float clear_z = 0.0f;
+         if (load_op_ok &&
+             level_extent.width == fb_w && level_extent.height == fb_h &&
+             (z_layout->format == PIPE_FORMAT_Z16_UNORM ||
+              z_layout->format == PIPE_FORMAT_Z32_FLOAT) &&
+             ail_is_level_logically_compressed(z_layout, level) &&
+             !hk_image_clear_leaves_stale_metadata(dev, z_image,
+                                                   VK_IMAGE_ASPECT_DEPTH_BIT,
+                                                   level) &&
+             hk_compute_const_window_depth(dyn, vp, vs->info.vs.covers_clip_z,
+                                           &clear_z)) {
+            const struct ail_tile meta_tile = ail_metadata_tile(z_layout);
+            const uint64_t x0 = (uint64_t)subrect.offset.x;
+            const uint64_t y0 = (uint64_t)subrect.offset.y;
+            const uint64_t x1 = x0 + subrect.extent.width;
+            const uint64_t y1 = y0 + subrect.extent.height;
+            if (meta_tile.width_el == 16 &&
+                util_is_power_of_two_nonzero(meta_tile.height_el) &&
+                (x0 % meta_tile.width_el) == 0 &&
+                (y0 % meta_tile.height_el) == 0 &&
+                (x1 == level_extent.width || (x1 % meta_tile.width_el) == 0) &&
+                (y1 == level_extent.height || (y1 % meta_tile.height_el) == 0)) {
+               render->depth_fast_clear = (struct hk_render_depth_fast_clear){
+                  .valid = true,
+                  .rect = subrect,
+                  .depth = clear_z,
+               };
+            }
+         }
+      }
+   }
+
+   if (!covered && !depth_covered && !render->depth_fast_clear.valid &&
+       unlikely(dev->cover_notes) && !cs->anatomy_cover_miss)
       cs->anatomy_cover_miss = fs ? "draw_state(no_color_output)"
                                   : "draw_state(shader)";
    if (buffered) {
@@ -6138,6 +6412,12 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (!miss) {
             cs->cover_draw.mask = covered;
             cs->cover_draw.depth = depth_covered;
+            cs->cover_draw.depth_subrect = depth_subrect;
+            if (depth_subrect) {
+               cs->cover_draw.has_clip_rect = true;
+               memcpy(cs->cover_draw.clip_rect, subrect_clip,
+                      sizeof(cs->cover_draw.clip_rect));
+            }
             if (covered & 1u)
                hk_dual_store_note_copy_draw(cmd, cs, fs, true);
          } else if (unlikely(dev->cover_notes)) {
@@ -6148,6 +6428,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    render->color_covered = covered;
    render->depth_covered = depth_covered;
+   render->depth_covered_subrect = depth_subrect;
    if (covered & 1u)
       hk_dual_store_note_copy_draw(cmd, cs, fs, false);
 }
@@ -6158,15 +6439,29 @@ static inline void
 hk_g17p_note_stream_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          struct agx_draw draw)
 {
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (likely(cs->stats.cmds)) {
-      cmd->state.gfx.render.copy_1to1.valid = false;
+      render->copy_1to1.valid = false;
+      render->depth_fast_clear.valid = false;
+      if (render->depth_covered_subrect) {
+         render->depth_covered = false;
+         render->depth_covered_subrect = false;
+      }
+      if (cs->cover_draw.depth_subrect) {
+         cs->cover_draw.depth = false;
+         cs->cover_draw.depth_subrect = false;
+      }
       return;
    }
 
-   struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (cs != render->zls_first_cs || cs->m5_continued_pass) {
       /* Arm subsequent direct draws without resetting first-stream coverage. */
       render->first_draw_seen = true;
+      render->depth_fast_clear.valid = false;
+      if (render->depth_covered_subrect) {
+         render->depth_covered = false;
+         render->depth_covered_subrect = false;
+      }
       if (unlikely(hk_cmd_buffer_device(cmd)->cover_notes))
          cs->anatomy_cover_miss = cs->m5_continued_pass
             ? "draw_state(continued)" : "draw_state(stream)";
@@ -13455,6 +13750,149 @@ hk_meta_resolve_attachment(const struct hk_attachment *att, bool resolved,
    };
 }
 
+/* Replace a single-draw constant-Z depth-only clear render pass (full-level or
+ * metadata-tile-aligned sub-rect on a compressed 2D 1x Z16/Z32F image) with a
+ * metadata-only libagx_fast_clear() compute dispatch. Skipped on chips where
+ * raw metadata writes leave stale texture metadata
+ * (hk_image_clear_leaves_stale_metadata()), which fall through to hardware ZLS
+ * z_load elision instead. */
+static bool
+hk_optimize_depth_clear_vdm(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_rendering_state *render = &gfx->render;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+
+   if (!render->depth_fast_clear.valid)
+      return false;
+   render->depth_fast_clear.valid = false;
+
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta ||
+       !cmd->sync.in_pass || vk_command_buffer_has_error(&cmd->vk) || !cs ||
+       cs != render->zls_first_cs || cmd->sync.pass_vdm != cs ||
+       cmd->sync.lead_ts_vdm == cs || cs->stats.cmds != 1 ||
+       !cs->g17p_pass_begins || cs->m5_continued_pass ||
+       (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_RESUMING_BIT)) ||
+       cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx ||
+       cmd->uses_heap || cs->sync.heap_slot ||
+       cmd->state.deferred_clear_count || render->lazy_clears.count ||
+       cmd->state.oq_pending_render || cmd->state.uses_events ||
+       hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta) ||
+       gfx->xfb_enabled ||
+       gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+       gfx->occlusion.active_count != 0 ||
+       gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
+       gfx->prims_generated_query[0] || gfx->prims_generated_query[1] ||
+       gfx->prims_generated_query[2] || gfx->prims_generated_query[3] ||
+       cmd->sync.in_pass_marker_cs || cmd->sync.pending_start_ts.handle ||
+       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.vtx_end.handle ||
+       cs->oq_stamp[0].handle || cs->oq_stamp[1].handle ||
+       cs->oq_stamp[2].handle || cs->oq_stamp[3].handle ||
+       cs->oq_pending_count || cs->oq_stamps.size ||
+       cs->oq_pending_extra.size ||
+       hk_cs_has_query_access(cs) || cs->g17p_timestamp_query ||
+       cs->alias_sites || cs->sparse_sites || cs->lazy_twin_sites ||
+       cs->stream_linked || cs->m5_shader_writes_memory ||
+       (cs->sync.kind & HK_SYNC_GFX_MEM))
+      return false;
+
+   if (render->active_color_mask || hk_render_has_any_color_att(render) ||
+       render->stencil_att.iview || render->stencil_att.resolve_iview ||
+       !hk_render_has_active_depth(render) || render->depth_att.flags ||
+       render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
+       render->depth_att.resolve_iview ||
+       render->depth_att.store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+       render->view_mask || render->layer_count != 1 ||
+       render->tilebuffer.nr_samples != 1)
+      return false;
+
+   const struct hk_image_view *z_iview = render->depth_att.iview;
+   if (!z_iview || !z_iview->vk.image)
+      return false;
+   struct hk_image *z_image =
+      container_of(z_iview->vk.image, struct hk_image, vk);
+   const uint32_t level = z_iview->vk.base_mip_level;
+   const uint32_t layer = z_iview->vk.base_array_layer;
+   if (z_image->plane_count == 0 || !z_image->planes[0].addr ||
+       level >= z_image->vk.mip_levels || layer >= z_image->vk.array_layers)
+      return false;
+
+   const enum pipe_format fmt = z_image->planes[0].layout.format;
+   if (fmt != PIPE_FORMAT_Z16_UNORM && fmt != PIPE_FORMAT_Z32_FLOAT)
+      return false;
+   if (hk_image_clear_leaves_stale_metadata(dev, z_image,
+                                            VK_IMAGE_ASPECT_DEPTH_BIT, level))
+      return false;
+
+   const unsigned blocksize_B = util_format_get_blocksize(fmt);
+   const uint32_t blocksize_log2 = util_logbase2(blocksize_B);
+   if (!agx_get_precompiled(&dev->bg_eot, LIBAGX_FAST_CLEAR(blocksize_log2, 0)))
+      return false;
+
+   /* Give the replacement an owned CDM stream ordered as graphics work. */
+   hk_cmd_buffer_end_compute(cmd);
+   const struct list_head *before_fills = cmd->control_streams.prev;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+
+   uint32_t words[4] = {fui(render->depth_fast_clear.depth), 0, 0, 0};
+   const bool ok = hk_clear_image_rect(cmd, z_image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                       level, layer,
+                                       &render->depth_fast_clear.rect, words);
+   cmd->sync.kind_override = 0;
+
+   if (!ok || !cmd->current_cs.cs || vk_command_buffer_has_error(&cmd->vk)) {
+      if (cmd->current_cs.cs)
+         hk_cmd_buffer_end_compute(cmd);
+      return false;
+   }
+
+   const bool alias_scope = hk_cmd_alias_scope(cmd);
+   if (hk_cdm_visibility_flush_needed(dev, cmd->current_cs.cs, alias_scope)) {
+      hk_ensure_cs_has_space(cmd, cmd->current_cs.cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
+   }
+
+   struct hk_cs *first_cdm = NULL;
+   list_for_each_entry_from(struct hk_cs, it, before_fills->next,
+                            &cmd->control_streams, node) {
+      if (it->type == HK_CS_CDM && (it->sync.kind & HK_SYNC_GFX)) {
+         first_cdm = it;
+         break;
+      }
+   }
+
+   hk_sync_pass_fill(cmd, &z_image->vk, level, layer, layer + 1);
+   hk_sync_replace_render_ex(cmd, cs, before_fills, 0, 0);
+   if (first_cdm) {
+      if (cs->sync.alias_image_render)
+         first_cdm->sync.alias_image_render = true;
+      hk_sync_apply_dep(cmd, first_cdm, cs->sync.dep_ta);
+   }
+   hk_cmd_buffer_end_compute(cmd);
+
+   if (cmd->render_pack.head && !cmd->render_pack.head_ended) {
+      cmd->render_pack.head = false;
+      cmd->render_pack.head_ended = true;
+      cmd->render_pack.head_stream = NULL;
+      cmd->render_pack.head_why = "depth fast-clear";
+   }
+
+   hk_sync_forget_stream(cmd, cs);
+   list_del(&cs->node);
+   hk_cs_recycle_for_cmd(cmd, cs);
+
+   cmd->current_cs.gfx = NULL;
+   render->zls_first_cs = NULL;
+   render->cover_stream = NULL;
+   render->depth_covered = false;
+   render->depth_covered_subrect = false;
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
@@ -13486,6 +13924,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       hk_fs2cs_flush_pending_slow(cmd);
    }
    hk_fs2cs_end_deferred_cdm(cmd);
+
+   if (unlikely(render->depth_fast_clear.valid))
+      hk_optimize_depth_clear_vdm(cmd);
 
    /* An earlier stream ended mid-pass with partial MSAA stores (e.g. an in-pass
     * barrier or query) and no draw ran before EndRendering. Only the
@@ -13558,6 +13999,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const VkImageAspectFlags zls_elided =
       render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
+   bool subrect_z_elided = false;
    if (cs) {
       if (!suspending_pass) {
          cs->cr.eot.main = render->cr.eot.main;
@@ -13580,20 +14022,28 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                                  ? render->zls_control_only
                                  : render->zls_control_last;
       }
-      /* Fullscreen opaque overwrite of depth on the first draw elides the
-       * initial DRAM depth load on the first stream (partial renders and split
-       * continuations keep their reload control words intact). Older G18
-       * kernels reuse the final load bit for partial renders. */
+      /* Fullscreen (or single-draw 32x32-tile-aligned sub-rect with empty
+       * tiles untouched) opaque overwrite of depth on the first draw elides
+       * the initial DRAM depth load on the first stream (partial renders and
+       * split continuations keep their reload control words intact). Older
+       * G18 kernels reuse the final load bit for partial renders. */
       if (render->zls_precise && render->depth_covered && !suspending_pass &&
           cs == render->zls_first_cs &&
-          !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+          !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          (!render->depth_covered_subrect ||
+           (cs->stats.cmds == 1 && !cs->cr.process_empty_tiles))) {
          agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
          if (zc.z_load) {
             zc.z_load = false;
             agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
                cfg = zc;
             }
-            cs->render_pack_zls_elided_load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (render->depth_covered_subrect) {
+               subrect_z_elided = true;
+               cs->zclear.depth.use = HK_ZCLEAR_USE_NONE;
+            } else {
+               cs->render_pack_zls_elided_load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            }
          }
       }
    }
@@ -13611,12 +14061,28 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    if (first_cs && first_cs->cover_draw.depth) {
       bool keep_cover_depth = false;
       if (render->zls_precise && !suspending_pass && cs == first_cs &&
-          !cs->m5_continued_pass && !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+          !cs->m5_continued_pass && !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          (!first_cs->cover_draw.depth_subrect ||
+           (cs->stats.cmds == 1 && !cs->cr.process_empty_tiles))) {
          agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
          keep_cover_depth = zc.z_load;
       }
-      if (!keep_cover_depth)
+      if (!keep_cover_depth) {
          first_cs->cover_draw.depth = false;
+         first_cs->cover_draw.depth_subrect = false;
+      } else if (first_cs->cover_draw.depth_subrect) {
+         subrect_z_elided = true;
+      }
+   }
+
+   if (subrect_z_elided) {
+      continuable = false;
+      rpack_refusal = "subrect depth cover";
+      if (cmd->render_pack.head_stream == cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_stream = NULL;
+         cmd->render_pack.head_why = "subrect depth cover";
+      }
    }
 
    hk_g17p_finish_color(cmd, cs);
@@ -13950,8 +14416,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    if (cs) {
       const bool intra_ok =
-         !had_aux_cdm && !shrunk_unused_tib && !cs->sync.heap_slot &&
-         !need_resolve && !fused_copy_pass && !cmd->in_meta &&
+         !had_aux_cdm && !shrunk_unused_tib && !subrect_z_elided &&
+         !cs->sync.heap_slot && !need_resolve && !fused_copy_pass &&
+         !cmd->in_meta &&
          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
          !cmd->state.oq_pending_render &&
          !vk_command_buffer_has_error(&cmd->vk);

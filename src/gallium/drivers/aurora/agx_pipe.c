@@ -3723,7 +3723,7 @@ agx_emit_fast_clear_surface(struct agx_batch *batch, struct agx_resource *rsrc,
                      util_logbase2(ail_metadata_tile(layout).height_el),
                      util_logbase2(blocksize_B),
                      util_logbase2(layout->sample_count_sa), c[0], c[1], c[2],
-                     c[3], word);
+                     c[3], word, 0, 0);
    p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
 }
 

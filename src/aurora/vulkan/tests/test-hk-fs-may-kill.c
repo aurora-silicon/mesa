@@ -4988,12 +4988,598 @@ check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
    free(instance);
 }
 
+static void
+check_subrect_depth_helpers(void)
+{
+   /* 1. hk_vs_buffer_coverage_rect(): sub-rect hit, miss, winding, and
+    * invalid/non-dyadic clip-rect rejections. */
+   const float q_tr[4] = {0.0f, -1.0f, 1.0f, 0.0f};
+   const float quad_tr_cw[6][4] = {
+      {0.0f, -1.0f, 1.0f, 1.0f},
+      {1.0f, -1.0f, 1.0f, 1.0f},
+      {0.0f, 0.0f, 1.0f, 1.0f},
+      {1.0f, 0.0f, 1.0f, 1.0f},
+   };
+   const float quad_tr_ccw[6][4] = {
+      {0.0f, -1.0f, 1.0f, 1.0f},
+      {0.0f, 0.0f, 1.0f, 1.0f},
+      {1.0f, -1.0f, 1.0f, 1.0f},
+      {1.0f, 0.0f, 1.0f, 1.0f},
+   };
+   const float quad_tl[6][4] = {
+      {-1.0f, -1.0f, 1.0f, 1.0f},
+      {0.0f, -1.0f, 1.0f, 1.0f},
+      {-1.0f, 0.0f, 1.0f, 1.0f},
+      {0.0f, 0.0f, 1.0f, 1.0f},
+   };
+   const float quad_short[6][4] = {
+      {0.0625f, -1.0f, 1.0f, 1.0f},
+      {1.0f, -1.0f, 1.0f, 1.0f},
+      {0.0625f, 0.0f, 1.0f, 1.0f},
+      {1.0f, 0.0f, 1.0f, 1.0f},
+   };
+   const float fs_tri[6][4] = {
+      {-1.0f, -1.0f, 1.0f, 1.0f},
+      {3.0f, -1.0f, 1.0f, 1.0f},
+      {-1.0f, 3.0f, 1.0f, 1.0f},
+   };
+
+   enum hk_vs_cover_winding w = HK_VS_COVER_WINDING_MIXED;
+   CHECK(hk_vs_buffer_coverage_rect(quad_tr_cw, HK_VS_COVER_QUAD4_STRIP,
+                                    q_tr, &w));
+   CHECK(w == HK_VS_COVER_WINDING_CW);
+   CHECK(hk_vs_buffer_coverage_rect(quad_tr_ccw, HK_VS_COVER_QUAD4_STRIP,
+                                    q_tr, &w));
+   CHECK(w == HK_VS_COVER_WINDING_CCW);
+   CHECK(hk_vs_buffer_coverage_rect(fs_tri, HK_VS_COVER_TRI3, q_tr, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(quad_tl, HK_VS_COVER_QUAD4_STRIP,
+                                     q_tr, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(quad_short, HK_VS_COVER_QUAD4_STRIP,
+                                     q_tr, &w));
+
+   const float bad_nondyadic[4] = {0.1f, -1.0f, 1.0f, 0.0f};
+   const float bad_empty[4] = {0.5f, -1.0f, 0.5f, 0.0f};
+   const float bad_inverted[4] = {0.5f, -1.0f, 0.0f, 0.0f};
+   const float bad_oob[4] = {0.0f, -1.0f, 1.5f, 0.0f};
+   CHECK(!hk_vs_buffer_coverage_rect(quad_tr_cw, HK_VS_COVER_QUAD4_STRIP,
+                                     NULL, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(fs_tri, HK_VS_COVER_TRI3,
+                                     bad_nondyadic, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(fs_tri, HK_VS_COVER_TRI3,
+                                     bad_empty, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(fs_tri, HK_VS_COVER_TRI3,
+                                     bad_inverted, &w));
+   CHECK(!hk_vs_buffer_coverage_rect(fs_tri, HK_VS_COVER_TRI3,
+                                     bad_oob, &w));
+
+   /* 2. hk_compute_const_window_depth(): [0,1], [-1,1], reversed-Z, clip,
+    * and clamp behavior. */
+   struct vk_dynamic_graphics_state dyn = {0};
+   dyn.rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+   VkViewport vp = {.width = 4096.0f, .height = 4096.0f,
+                    .minDepth = 0.0f, .maxDepth = 1.0f};
+   float out_z = -1.0f;
+   CHECK(hk_compute_const_window_depth(&dyn, &vp, 1.0f, &out_z) &&
+         out_z == 1.0f);
+   CHECK(hk_compute_const_window_depth(&dyn, &vp, 0.0f, &out_z) &&
+         out_z == 0.0f);
+   CHECK(!hk_compute_const_window_depth(&dyn, &vp, -0.5f, &out_z));
+   CHECK(!hk_compute_const_window_depth(&dyn, &vp, NAN, &out_z));
+
+   dyn.vp.depth_clip_negative_one_to_one = true;
+   CHECK(hk_compute_const_window_depth(&dyn, &vp, -0.5f, &out_z) &&
+         out_z == 0.25f);
+   dyn.vp.depth_clip_negative_one_to_one = false;
+
+   VkViewport rev_vp = {.width = 4096.0f, .height = 4096.0f,
+                        .minDepth = 1.0f, .maxDepth = 0.0f};
+   CHECK(hk_compute_const_window_depth(&dyn, &rev_vp, 0.25f, &out_z) &&
+         out_z == 0.75f);
+
+   dyn.rs.depth_clamp_enable = true;
+   VkViewport clamp_vp = {.width = 4096.0f, .height = 4096.0f,
+                          .minDepth = 0.2f, .maxDepth = 0.8f};
+   CHECK(hk_compute_const_window_depth(&dyn, &clamp_vp, 1.5f, &out_z) &&
+         out_z == 0.8f);
+}
+
+static void
+check_subrect_depth_clear(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(instance && pdev && dev && cmd);
+
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   const VkMemoryPropertyFlags coherent =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   pdev->mem_type_count = 1;
+   pdev->mem_types[0].propertyFlags =
+      coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   dev->dev.ops.bo_mmap_independent = true;
+   simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+   simple_mtx_init(&dev->linear_alias_lock, mtx_plain);
+   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
+
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+
+   /* Compile constant-Z, canonicalized -0.0f Z, varying-Z, raw-vertex-id, and
+    * VBO passthrough vertex shaders + an opaque fragment shader. */
+   struct hk_api_shader *const_z_vs = NULL;
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "const z tri");
+      nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "position");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_def *id =
+         nir_isub(&b, nir_load_vertex_id(&b), nir_load_base_vertex(&b));
+      nir_def *lo = nir_imm_float(&b, -1.0f), *hi = nir_imm_float(&b, 3.0f);
+      nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), hi, lo);
+      nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), hi, lo);
+      nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, 1.0f),
+                                      nir_imm_float(&b, 1.0f)), 0xf);
+      const_z_vs = compile(dev, &b);
+   }
+   struct hk_api_shader *negzero_z_vs = NULL;
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "negzero z tri");
+      nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "position");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_def *id =
+         nir_isub(&b, nir_load_vertex_id(&b), nir_load_base_vertex(&b));
+      nir_def *lo = nir_imm_float(&b, -2.0f), *hi = nir_imm_float(&b, 6.0f);
+      nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), hi, lo);
+      nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), hi, lo);
+      nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, -0.0f),
+                                      nir_imm_float(&b, 2.0f)), 0xf);
+      negzero_z_vs = compile(dev, &b);
+   }
+   struct hk_api_shader *varying_z_vs = NULL;
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "varying z tri");
+      nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "position");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_def *id =
+         nir_isub(&b, nir_load_vertex_id(&b), nir_load_base_vertex(&b));
+      nir_def *lo = nir_imm_float(&b, -1.0f), *hi = nir_imm_float(&b, 3.0f);
+      nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), hi, lo);
+      nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), hi, lo);
+      nir_def *z = nir_bcsel(&b, nir_ieq_imm(&b, id, 1),
+                             nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f));
+      nir_store_var(&b, pos, nir_vec4(&b, x, y, z, nir_imm_float(&b, 1.0f)),
+                    0xf);
+      varying_z_vs = compile(dev, &b);
+   }
+   struct hk_api_shader *raw_id_vs = fullscreen_vs(dev);
+   struct hk_api_shader *opaque_fs = color_fs(dev, OPAQUE);
+   struct hk_api_shader *vbo_vs = NULL;
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "subrect vbo pos");
+      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec4_type(), "vertex");
+      in->data.location = VERT_ATTRIB_GENERIC0;
+      nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "position");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_store_var(&b, pos, nir_load_var(&b, in), 0xf);
+      vbo_vs = compile(dev, &b);
+   }
+
+   /* Verify hk_vs_analyze_coverage() constant-Z flags. */
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   gfx->shaders[MESA_SHADER_VERTEX] = const_z_vs;
+   CHECK((hk_bound_hw_vs(gfx)->info.vs.covers_clip_z_mask &
+          (HK_VS_COVER_Z_CONST_BIT | HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT |
+           HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT |
+           HK_VS_COVER_Z_INDEP_BOTH_BIT)) ==
+         (HK_VS_COVER_Z_CONST_BIT | HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT |
+          HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT |
+          HK_VS_COVER_Z_INDEP_BOTH_BIT));
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z == 1.0f);
+
+   gfx->shaders[MESA_SHADER_VERTEX] = negzero_z_vs;
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z_mask &
+         HK_VS_COVER_Z_CONST_BIT);
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z == 0.0f &&
+         !signbit(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z));
+
+   gfx->shaders[MESA_SHADER_VERTEX] = varying_z_vs;
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_mask & HK_VS_COVER_TRI3_BIT);
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z_mask == 0);
+
+   gfx->shaders[MESA_SHADER_VERTEX] = raw_id_vs;
+   CHECK((hk_bound_hw_vs(gfx)->info.vs.covers_clip_z_mask &
+          (HK_VS_COVER_Z_CONST_BIT | HK_VS_COVER_Z_INDEP_FIRST_VERTEX_BIT |
+           HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT |
+           HK_VS_COVER_Z_INDEP_BOTH_BIT)) ==
+         (HK_VS_COVER_Z_CONST_BIT | HK_VS_COVER_Z_INDEP_FIRST_INSTANCE_BIT));
+   CHECK(hk_bound_hw_vs(gfx)->info.vs.covers_clip_z == 0.0f);
+
+   /* Set up compressed 8192x8192 Z16_UNORM shadow atlas attachment. */
+   struct hk_image z_img = {0};
+   z_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   z_img.vk.format = VK_FORMAT_D16_UNORM;
+   z_img.vk.extent = (VkExtent3D){8192, 8192, 1};
+   z_img.vk.mip_levels = 1;
+   z_img.vk.array_layers = 1;
+   z_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   z_img.plane_count = 1;
+   z_img.planes[0].addr = UINT64_C(0x400000000);
+   z_img.planes[0].layout = (struct ail_layout){
+      .width_px = 8192,
+      .height_px = 8192,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(chip)),
+      .g18g = agx_chip_is_agx3d(chip),
+      .format = PIPE_FORMAT_Z16_UNORM,
+   };
+   ail_make_miptree(&z_img.planes[0].layout);
+   CHECK(ail_is_level_logically_compressed(&z_img.planes[0].layout, 0));
+
+   struct hk_image_view z_view = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+         .image = &z_img.vk,
+         .format = VK_FORMAT_D16_UNORM,
+         .base_mip_level = 0,
+         .base_array_layer = 0,
+         .layer_count = 1,
+      },
+   };
+
+   struct hk_rendering_state *render = &gfx->render;
+   *render = (struct hk_rendering_state){
+      .area = {{0, 0}, {8192, 8192}},
+      .cr = {.width = 8192, .height = 8192, .layers = 1,
+             .whole_attachments = true},
+      .layer_count = 1,
+      .active_depth = true,
+      .depth_att = {
+         .iview = &z_view,
+         .vk_format = VK_FORMAT_D16_UNORM,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      .tilebuffer.nr_samples = 1,
+   };
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.scissor_count = 1;
+   dyn->ms.rasterization_samples = 1;
+   dyn->ms.sample_mask = 1;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   dyn->rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.write_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_ALWAYS;
+
+   const bool hal300 = agx_chip_raw_metadata_writes_stale(chip);
+   const struct agx_draw tri3 = {.b = agx_3d(3, 1, 1)};
+   const VkRect2D quadrants[4] = {
+      {{0, 0}, {4096, 4096}},
+      {{4096, 0}, {4096, 4096}},
+      {{0, 4096}, {4096, 4096}},
+      {{4096, 4096}, {4096, 4096}},
+   };
+
+   /* 1. All 4 quadrants: Layer 1 activates on non-HAL300 (M4/G16G) and falls
+    * back cleanly to Layer 2 on HAL300 (G17G/G18G). */
+   gfx->shaders[MESA_SHADER_VERTEX] = const_z_vs;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   for (unsigned q = 0; q < ARRAY_SIZE(quadrants); ++q) {
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = (float)quadrants[q].offset.x,
+         .y = (float)quadrants[q].offset.y,
+         .width = (float)quadrants[q].extent.width,
+         .height = (float)quadrants[q].extent.height,
+         .minDepth = 0.0f,
+         .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = quadrants[q];
+      struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &stream;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      if (hal300) {
+         CHECK(!render->depth_fast_clear.valid);
+      } else {
+         CHECK(render->depth_fast_clear.valid);
+         CHECK(render->depth_fast_clear.rect.offset.x == quadrants[q].offset.x);
+         CHECK(render->depth_fast_clear.rect.offset.y == quadrants[q].offset.y);
+         CHECK(render->depth_fast_clear.rect.extent.width == 4096);
+         CHECK(render->depth_fast_clear.rect.extent.height == 4096);
+         CHECK(render->depth_fast_clear.depth == 1.0f);
+      }
+
+      /* 2nd draw in the same stream invalidates both Layer 1 and Layer 2. */
+      stream.stats.cmds = 1;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+   }
+
+   /* 2. Continuation stream (cs != zls_first_cs) also invalidates sub-rect
+    * Layer 1 and Layer 2 state. */
+   {
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 4096.0f, .y = 0.0f, .width = 4096.0f, .height = 4096.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = quadrants[1];
+      struct hk_cs first = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      struct hk_cs next = {.type = HK_CS_VDM};
+      render->zls_first_cs = &first;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &first, tri3);
+      CHECK(render->depth_covered_subrect);
+      CHECK(render->depth_fast_clear.valid == !hal300);
+      hk_g17p_note_stream_draw(cmd, &next, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+   }
+
+   /* 3. Layer 1 fallback to Layer 2 on varying-Z, FS != NULL, depth_bias, and
+    * uncompressed depth. */
+   {
+      struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &stream;
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 0.0f, .y = 4096.0f, .width = 4096.0f, .height = 4096.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = quadrants[2];
+
+      gfx->shaders[MESA_SHADER_VERTEX] = varying_z_vs;
+      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      gfx->shaders[MESA_SHADER_VERTEX] = const_z_vs;
+      gfx->shaders[MESA_SHADER_FRAGMENT] = opaque_fs;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+
+      dyn->rs.depth_bias.enable = true;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      dyn->rs.depth_bias.enable = false;
+
+      z_img.planes[0].layout.compressed = false;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+      z_img.planes[0].layout.compressed = true;
+
+      /* Active occlusion queries (including overlapping D3D12 queries that
+       * both end before EndRendering, leaving occlusion state clear there)
+       * must reject Layer 1 at draw-record time while keeping Layer 2. */
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_BOOLEAN;
+      gfx->occlusion.active_count = 1;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_COUNTING;
+      gfx->occlusion.active_count = 2;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+      gfx->occlusion.active_count = 0;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(render->depth_fast_clear.valid == !hal300);
+      CHECK(render->depth_covered && render->depth_covered_subrect);
+   }
+
+   /* 4. Alignment distinctions: 16x16-only sub-rect qualifies for Layer 1 on
+    * non-HAL300 but NOT 32x32 Layer 2; 8px unaligned fails both. */
+   {
+      struct hk_cs stream = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &stream;
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 16.0f, .y = 16.0f, .width = 32.0f, .height = 32.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = (VkRect2D){{16, 16}, {32, 32}};
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+      CHECK(render->depth_fast_clear.valid == !hal300);
+
+      dyn->vp.viewports[0].x = 8.0f;
+      dyn->vp.scissors[0].offset.x = 8;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+      CHECK(!render->depth_fast_clear.valid);
+
+      /* Non-32-aligned edge on !whole_attachments must NOT elide z_load. */
+      struct hk_rendering_state saved_r = *render;
+      render->cr.width = 1204;
+      render->cr.height = 753;
+      render->cr.whole_attachments = false;
+      render->area = (VkRect2D){{0, 0}, {1204, 753}};
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 0.0f, .y = 0.0f, .width = 1204.0f, .height = 753.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = render->area;
+      render->first_draw_seen = false;
+      hk_g17p_note_stream_draw(cmd, &stream, tri3);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+      CHECK(!render->depth_fast_clear.valid);
+      *render = saved_r;
+   }
+
+   /* 5. Buffered VBO sub-rect Layer 2: full viewport + quadrant scissor
+    * records cover_draw.depth_subrect + clip_rect, evaluates hit/miss at
+    * submit time via hk_vs_buffer_coverage_rect(), and invalidates on 2nd
+    * draw. */
+   {
+      struct {
+         float verts[4][4];
+      } vbo_slab = {
+         .verts = {
+            {0.0f, -1.0f, 1.0f, 1.0f},
+            {1.0f, -1.0f, 1.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f, 1.0f},
+            {1.0f, 0.0f, 1.0f, 1.0f},
+         },
+      };
+      struct agx_va va = {.addr = 0x20000};
+      struct agx_bo bo = {.va = &va, .size = sizeof(vbo_slab), .handle = 1,
+                          .flags = AGX_BO_WRITEBACK};
+      struct hk_device_memory mem = {
+         .vk.size = sizeof(vbo_slab),
+         .vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY,
+         .vk.base.device = &dev->vk,
+         .bo = &bo,
+         .map = &vbo_slab,
+         .copy_map = &vbo_slab,
+         .cover_mapped = true,
+      };
+      simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+
+      struct hk_buffer vbuf = {
+         .vk.base.type = VK_OBJECT_TYPE_BUFFER,
+         .vk.base.device = &dev->vk,
+         .vk.size = sizeof(vbo_slab),
+         .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+      };
+      VkBindBufferMemoryInfo bind = {
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .buffer = hk_buffer_to_handle(&vbuf),
+         .memory = hk_device_memory_to_handle(&mem),
+      };
+      CHECK(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bind) ==
+            VK_SUCCESS);
+
+      struct vk_vertex_input_state vi = {
+         .attributes_valid = 1,
+         .bindings_valid = 1,
+         .attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT,
+      };
+      dyn->vi = &vi;
+      dyn->vi_binding_strides[0] = 16;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+      dyn->vp.viewports[0] = (VkViewport){
+         .x = 0.0f, .y = 0.0f, .width = 8192.0f, .height = 8192.0f,
+         .minDepth = 0.0f, .maxDepth = 1.0f,
+      };
+      dyn->vp.scissors[0] = quadrants[1]; /* (4096, 0) + 4096x4096 */
+      gfx->shaders[MESA_SHADER_VERTEX] = vbo_vs;
+      gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+      gfx->vb[0] = (struct hk_addr_range){vbuf.vk.device_address, vbuf.vk.size};
+
+      struct hk_cs bcs = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &bcs;
+      render->first_draw_seen = false;
+      const struct agx_draw strip4 = {.b = agx_3d(4, 1, 1)};
+      hk_g17p_note_stream_draw(cmd, &bcs, strip4);
+      CHECK(!render->depth_fast_clear.valid);
+      CHECK(!render->depth_covered && !render->depth_covered_subrect);
+      CHECK(bcs.cover_draw.depth && bcs.cover_draw.depth_subrect);
+      CHECK(bcs.cover_draw.has_clip_rect);
+      CHECK(bcs.cover_draw.clip_rect[0] == 0.0f &&
+            bcs.cover_draw.clip_rect[1] == -1.0f &&
+            bcs.cover_draw.clip_rect[2] == 1.0f &&
+            bcs.cover_draw.clip_rect[3] == 0.0f);
+
+      const char *miss = NULL;
+      CHECK(hk_cover_cs_applies(&bcs, true, &miss));
+
+      /* Move quad to the opposite quadrant: submit-time check must reject. */
+      vbo_slab.verts[0][0] = -1.0f;
+      vbo_slab.verts[1][0] = 0.0f;
+      vbo_slab.verts[2][0] = -1.0f;
+      vbo_slab.verts[3][0] = 0.0f;
+      CHECK(!hk_cover_cs_applies(&bcs, true, &miss));
+
+      /* 2nd draw in the same stream invalidates cover_draw.depth_subrect. */
+      bcs.stats.cmds = 1;
+      hk_g17p_note_stream_draw(cmd, &bcs, strip4);
+      CHECK(!bcs.cover_draw.depth && !bcs.cover_draw.depth_subrect);
+
+      hk_device_memory_note_buffer_destroy(dev, &vbuf);
+      hk_sync_note_buffer_destroy(dev, &vbuf);
+      rb_tree_remove(&dev->cover_inputs, &mem.cover_node);
+      util_dynarray_fini(&mem.cover_writes);
+      simple_mtx_destroy(&mem.shader_reach.lock);
+   }
+
+   hk_api_shader_destroy(&dev->vk, &vbo_vs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &opaque_fs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &raw_id_vs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &varying_z_vs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &negzero_z_vs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &const_z_vs->vk, &dev->vk.alloc);
+   agx_bg_eot_cleanup(&dev->bg_eot);
+   simple_mtx_destroy(&dev->linear_alias_lock);
+   simple_mtx_destroy(&dev->image_va_binds_lock);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(cmd);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_abs_product();
    check_position_control_flow();
+   check_subrect_depth_helpers();
+   check_subrect_depth_clear(AGX_CHIP_G16G);
+   check_subrect_depth_clear(AGX_CHIP_G17G);
+   check_subrect_depth_clear(AGX_CHIP_G18G);
    check_agx2_early_reject(AGX_CHIP_G13G);
    check_agx2_early_reject(AGX_CHIP_G14G);
    check_agx2_early_reject(AGX_CHIP_G16G);
