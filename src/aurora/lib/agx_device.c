@@ -2560,8 +2560,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * Keep CPU-initialized fixed runtime BOs write-combined and explicitly
     * drain the store buffer so the GPU never reads stale or cached lines. */
    const enum agx_bo_flags fixed_wb_flag = 0;
-   const enum agx_bo_flags fixed_private_sync_flag =
-      dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
+   const enum agx_bo_flags fixed_private_sync_flag = 0;
 #else
    const enum agx_bo_flags fixed_wb_flag = AGX_BO_WRITEBACK;
    const enum agx_bo_flags fixed_private_sync_flag = 0;

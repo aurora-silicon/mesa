@@ -6688,7 +6688,8 @@ d3dkmt_proc_boot_holder_promote_entry(
       goto fail_holder;
    const uint64_t alloc_size = ALIGN_POT(e->size, gran);
    const enum agx_bo_flags bo_flags =
-      bo->flags & ~(AGX_BO_SHAREABLE | AGX_BO_SHARED | AGX_BO_PRIMARY);
+      bo->flags & ~(AGX_BO_SHAREABLE | AGX_BO_SHARED | AGX_BO_PRIMARY |
+                    AGX_BO_EXPLICIT_CPU_SYNC);
 
    struct agxw_alloc_private priv = {
       .version = AGXW_ALLOC_PRIVATE_VERSION,
