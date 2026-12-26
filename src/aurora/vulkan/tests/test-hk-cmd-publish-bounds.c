@@ -1184,6 +1184,83 @@ test_chunk_only_linked_stream_flush_bounds(void)
    printf("PASS test_chunk_only_linked_stream_flush_bounds\n");
 }
 
+static bool
+flush_covers(const void *ptr, size_t size)
+{
+   const uintptr_t at = (uintptr_t)ptr;
+   for (unsigned i = 0; i < flush_count; ++i) {
+      const uintptr_t start = (uintptr_t)flushes[i].start;
+      if (at >= start && at + size <= start + flushes[i].size)
+         return true;
+   }
+   return false;
+}
+
+/* hk_ensure_cs_gpu_writable() moves a stream out of GPU read-only memory, also
+ * after an ordinary jump, and the stream stays out of it. Publication cleans
+ * every chunk with its jump. */
+static void
+test_gpu_writable_stream_chunks(unsigned readonly_jumps)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   struct hk_cs *cs = hk_cs_create(&f.cmd, false);
+   assert(cs != NULL);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   assert(!cs->gpu_writable);
+   assert(f.cmd.uploader.streams.current_bo->bo->flags & AGX_BO_READONLY);
+
+   const uint8_t *jumps[4];
+   unsigned nr_jumps = 0;
+   reset_flushes();
+   for (unsigned i = 0; i < readonly_jumps; ++i) {
+      cs->current = (uint8_t *)cs->end - HK_CS_SPACE_PADDING;
+      jumps[nr_jumps++] = cs->current;
+      hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
+      assert(cs->chunk_only_linked);
+      assert(f.cmd.uploader.main.current_bo == NULL);
+   }
+
+   cs->current = (uint8_t *)cs->current + 64;
+   jumps[nr_jumps++] = cs->current;
+   hk_ensure_cs_gpu_writable(&f.cmd, cs);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+
+   const struct hk_cmd_bo *bo = f.cmd.uploader.main.current_bo;
+   assert(bo && !(bo->bo->flags & AGX_BO_READONLY));
+   assert((const uint8_t *)cs->chunk.cpu >= (const uint8_t *)bo->map &&
+          (const uint8_t *)cs->end <= (const uint8_t *)bo->map + bo->size);
+   assert(cs->current == cs->chunk.cpu);
+   assert(cs->stream_linked && !cs->chunk_only_linked);
+
+   /* Once is enough. */
+   const void *chunk = cs->chunk.cpu;
+   hk_ensure_cs_gpu_writable(&f.cmd, cs);
+   assert(cs->chunk.cpu == chunk && cs->current == chunk);
+
+   /* The chunk behind it is writable too. */
+   cs->current = (uint8_t *)cs->end - HK_CS_SPACE_PADDING;
+   jumps[nr_jumps++] = cs->current;
+   hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+   bo = f.cmd.uploader.main.current_bo;
+   assert(cs->chunk.cpu != chunk && !(bo->bo->flags & AGX_BO_READONLY));
+   assert((const uint8_t *)cs->chunk.cpu >= (const uint8_t *)bo->map &&
+          (const uint8_t *)cs->end <= (const uint8_t *)bo->map + bo->size);
+   assert(!cs->chunk_only_linked);
+
+   cs->current = (uint8_t *)cs->current + 192;
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   for (unsigned i = 0; i < nr_jumps; ++i)
+      assert(flush_covers(jumps[i], AGX_VDM_STREAM_LINK_LENGTH));
+   assert(flush_covers(cs->chunk.cpu, 192));
+
+   fixture_fini(&f);
+   printf("PASS test_gpu_writable_stream_chunks %u\n", readonly_jumps);
+}
+
 /* 12. A G18 indirect launch seeds its stream with a 48-byte no-op launch and
  *     HK_CS_SPACE_PADDING zeroed read-ahead bytes, but advances the stream's
  *     current pointer over the launch alone. Exact-extent publication stops at
@@ -1493,6 +1570,9 @@ main(void)
    test_agx2_wc_cmd_spans();
    test_agx2_stream_spans();
    test_chunk_only_linked_stream_flush_bounds();
+   test_gpu_writable_stream_chunks(0);
+   test_gpu_writable_stream_chunks(1);
+   test_gpu_writable_stream_chunks(2);
    test_g18_indirect_stream_padding_cleaned();
    test_flush_mapped_memory_ranges();
    test_bo_sync_for_device_and_physical_sparse_map();

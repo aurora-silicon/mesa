@@ -33860,6 +33860,14 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   /* The kernel writes the draw into the stream. A native AGX3 stream cannot
+    * jump between the bind tail and the draw. */
+   if (!agx_chip_native_agx3(dev->dev.chip)) {
+      hk_ensure_cs_gpu_writable(cmd, cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
    size_t size_B = libagx_draw_robust_index_vdm_size(
       hk_libagx_record_chip(dev), tail_emitted);
    uint64_t target = hk_cs_alloc_for_indirect(cs, size_B);
@@ -42224,6 +42232,9 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
 
    int eligible = agx_chip_agx3_path(dev->dev.chip) ? -1 : 0;
    struct hk_addr_range ib = gfx->index.buffer;
+
+   /* The kernel patches one of these draws. */
+   hk_ensure_cs_gpu_writable(cmd, cs);
 
    /* Draw 0 flushes any pending graphics state through the standard path. */
    {
