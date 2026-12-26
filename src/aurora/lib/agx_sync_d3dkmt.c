@@ -42,9 +42,9 @@
  * but note that the fence objects created here are already the right KIND of
  * object for that, which was not true of the AGXKMD syncobjs.
  *
- * NOT RUNTIME-VERIFIED: no miniport, no hardware. The parts that ARE verified
- * are the epoch arithmetic, the timeout conversion and first_signaled
- * recovery, all of which live in agx_d3dkmt_core.c and are covered by
+ * Runtime-verified on Windows ARM64 against AppleAgxWddm.sys (M1-M6); the
+ * epoch arithmetic, timeout conversion, and first_signaled recovery live in
+ * agx_d3dkmt_core.c and are covered by the native host tests in
  * agx_d3dkmt_core_tests.c.
  */
 
