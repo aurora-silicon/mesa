@@ -2273,6 +2273,7 @@ struct hk_bind_builder {
    VkDeviceSize size;
    VkDeviceSize memoryOffset;
    VkResult result;
+   bool sstt_updated;
 
    /* Array of drm_asahi_gem_bind_op's */
    struct util_dynarray binds;
@@ -2482,11 +2483,21 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
          const uint64_t idx =
             ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
-         agx_pack(map + idx, SPARSE_BLOCK, cfg) {
+         uint32_t packed = 0;
+         agx_pack(&packed, SPARSE_BLOCK, cfg) {
             cfg.enabled = enabled;
             cfg.unknown = enabled;
             if (enabled)
                cfg.address = op->addr + (offs_page * AIL_PAGESIZE);
+         }
+
+         /* Any map/remap (enabled == true) may change the physical backing of
+          * a resident VA even when the packed SSTT entry is unchanged, so
+          * always invalidate the SSTT; only unbinding already-unmapped tiles
+          * (0 -> 0) can skip the flush. */
+         if (enabled || map[idx] != packed) {
+            map[idx] = packed;
+            b->sstt_updated = true;
          }
       }
    }
@@ -2682,8 +2693,9 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 }
 
 static VkResult
-hk_sparse_image_opaque_bind_memory(
-   struct hk_device *device, const VkSparseImageOpaqueMemoryBindInfo *bind)
+hk_sparse_image_opaque_bind_memory_ex(
+   struct hk_device *device, const VkSparseImageOpaqueMemoryBindInfo *bind,
+   bool *sstt_updated)
 {
    VK_FROM_HANDLE(hk_image, image, bind->image);
 
@@ -2755,9 +2767,18 @@ hk_sparse_image_opaque_bind_memory(
       VkResult result = hk_bind_builder_finish(&b);
       if (result != VK_SUCCESS)
          return result;
+      if (b.sstt_updated && sstt_updated)
+         *sstt_updated = true;
    }
 
    return VK_SUCCESS;
+}
+
+static UNUSED VkResult
+hk_sparse_image_opaque_bind_memory(
+   struct hk_device *device, const VkSparseImageOpaqueMemoryBindInfo *bind)
+{
+   return hk_sparse_image_opaque_bind_memory_ex(device, bind, NULL);
 }
 
 static void
@@ -2795,8 +2816,9 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
 }
 
 static VkResult
-hk_sparse_image_bind_memory(struct hk_device *device,
-                            const VkSparseImageMemoryBindInfo *bind)
+hk_sparse_image_bind_memory_ex(struct hk_device *device,
+                               const VkSparseImageMemoryBindInfo *bind,
+                               bool *sstt_updated)
 {
    VK_FROM_HANDLE(hk_image, image, bind->image);
    struct ail_layout *layout = &image->planes[0].layout;
@@ -2853,14 +2875,27 @@ hk_sparse_image_bind_memory(struct hk_device *device,
       }
    }
 
-   return hk_bind_builder_finish(&b);
+   VkResult result = hk_bind_builder_finish(&b);
+   if (result == VK_SUCCESS && b.sstt_updated && sstt_updated)
+      *sstt_updated = true;
+   return result;
 }
 
-VkResult
-hk_queue_submit_bind_sparse_memory(struct hk_device *device,
-                                   struct vk_queue_submit *submission)
+static UNUSED VkResult
+hk_sparse_image_bind_memory(struct hk_device *device,
+                            const VkSparseImageMemoryBindInfo *bind)
+{
+   return hk_sparse_image_bind_memory_ex(device, bind, NULL);
+}
+
+static VkResult
+hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
+                                      struct vk_queue_submit *submission,
+                                      bool *sstt_updated_out)
 {
    assert(submission->command_buffer_count == 0);
+   if (sstt_updated_out)
+      *sstt_updated_out = false;
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
@@ -2885,6 +2920,7 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
       break;
    }
 
+   bool sstt_updated = false;
    for (uint32_t i = 0; i < submission->buffer_bind_count; ++i) {
       VkResult result =
          hk_sparse_buffer_bind_memory(device, submission->buffer_binds + i);
@@ -2893,40 +2929,29 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    }
 
    for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i) {
-      VkResult result = hk_sparse_image_opaque_bind_memory(
-         device, submission->image_opaque_binds + i);
+      VkResult result = hk_sparse_image_opaque_bind_memory_ex(
+         device, submission->image_opaque_binds + i, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
    }
 
    for (uint32_t i = 0; i < submission->image_bind_count; ++i) {
-      VkResult result =
-         hk_sparse_image_bind_memory(device, submission->image_binds + i);
+      VkResult result = hk_sparse_image_bind_memory_ex(
+         device, submission->image_binds + i, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
    }
 
+   if (sstt_updated_out)
+      *sstt_updated_out = sstt_updated;
    return VK_SUCCESS;
 }
 
-static bool
-hk_sparse_submission_updates_sstt(const struct vk_queue_submit *submission)
+VkResult
+hk_queue_submit_bind_sparse_memory(struct hk_device *device,
+                                   struct vk_queue_submit *submission)
 {
-   for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i) {
-      VK_FROM_HANDLE(hk_image, image, submission->image_opaque_binds[i].image);
-      if (submission->image_opaque_binds[i].bindCount &&
-          image->planes[0].sparse_map)
-         return true;
-   }
-
-   for (uint32_t i = 0; i < submission->image_bind_count; ++i) {
-      VK_FROM_HANDLE(hk_image, image, submission->image_binds[i].image);
-      if (submission->image_binds[i].bindCount &&
-          image->planes[0].sparse_map)
-         return true;
-   }
-
-   return false;
+   return hk_queue_submit_bind_sparse_memory_ex(device, submission, NULL);
 }
 
 /* The render stages (HK_RENDER_RQ_*) in which a command buffer runs ray
@@ -3084,6 +3109,8 @@ hk_queue_restart_sync(struct hk_queue *queue)
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    hk_queue_set_sib_used(queue, false);
    queue->sib.packed_atomic_point = 0;
+   queue->drm.last_sstt_flush_cdm_ord = 0;
+   queue->drm.last_sstt_flush_point = 0;
 }
 
 /* Kernel queues come from a machine-wide pool shared by every client, so
@@ -7702,15 +7729,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       (struct hk_cmd_buffer *const *)original->command_buffers,
       original->command_buffer_count, true);
 
-   /* TODO: Support asynchronous sparse queue? */
    if (bound) {
-
-      VkResult result = hk_queue_submit_bind_sparse_memory(dev, submit);
+      bool sstt_updated = false;
+      VkResult result =
+         hk_queue_submit_bind_sparse_memory_ex(dev, submit, &sstt_updated);
       if (result != VK_SUCCESS)
          return result;
 
-      flush_sstt = agx_sparse_map_scheme(&dev->dev) &&
-                   hk_sparse_submission_updates_sstt(submit);
+      flush_sstt = agx_sparse_map_scheme(&dev->dev) && sstt_updated;
    }
 
    bool qcopy_input_waited = false;
@@ -8734,8 +8760,15 @@ check_ts_aliases:
     * (DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) and the submission does not split
     * across per-chunk timeline points, otherwise by a transfer after the
     * ioctl.
+    *
+    * Sparse SSTT-invalidate flushes (flush_sstt) have no implicit execution
+    * dependency on prior vkQueueSubmit() work on this queue (Vulkan 1.3
+    * §32.7.5); publishing their API signals non-cumulatively attaches them
+    * directly to the SSTT flush fence instead of joining with unrelated
+    * in-flight renders or computes on the same kernel queue.
     */
-   const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
+   const bool cumulative_signals =
+      !flush_sstt && hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
       agx_chip_is_admitted(dev->dev.chip) &&
@@ -8906,8 +8939,11 @@ check_ts_aliases:
    /* Waits an earlier empty submission transferred into empty_wait_syncobj
     * (queue_submit_empty()) order this submission too, until they are known
     * complete: work sent to a sibling kernel queue or in a later chunk is not
-    * ordered after the kernel job that first carried them. */
-   if (empty_wait_pending) {
+    * ordered after the kernel job that first carried them. Sparse binds on
+    * AGX3 wait for their own waits on the CPU before VM_BIND, so any pending
+    * empty_wait_point belongs to an earlier vkQueueSubmit() that flush_sstt
+    * does not depend on. */
+   if (empty_wait_pending && !flush_sstt) {
       syncs[wait_count++] = (struct drm_asahi_sync){
          .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
          .handle = queue->drm.empty_wait_syncobj,
@@ -9043,9 +9079,14 @@ check_ts_aliases:
 
    /* Signal progress on the queue itself. On Aurora with progress-page
     * timeline support, tag the queue's own timeline anchor as cumulative so
-    * every KICK (including signal_count == 0) advances completed_timeline. */
+    * every KICK (including signal_count == 0) advances completed_timeline.
+    * Exclude flush_sstt so drm_aurora attaches API signals directly to the
+    * SSTT flush fence instead of creating a cumulative join fence against
+    * unrelated in-flight renders/computes on this kernel queue; the queue's
+    * own timeline still chains at timeline_value for vkQueueWaitIdle(). */
    const bool aurora_progress_anchor =
-      agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
+      !flush_sstt && agx_aurora_v2_has_progress_timeline(&dev->dev) &&
+      !queue->sib.used;
    syncs[wait_count + kernel_signal_count] = (struct drm_asahi_sync){
       .sync_type = (kernel_cumulative || aurora_progress_anchor)
          ? DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE
@@ -9124,11 +9165,42 @@ check_ts_aliases:
 
    if (flush_sstt) {
       assert(queue->g17p_sstt_flush_bo);
+      if (queue->drm.last_sstt_flush_point) {
+         uint64_t done = 0;
+         if (hk_queue_query_progress(dev, queue,
+                                     queue->drm.last_sstt_flush_point,
+                                     done_cache, &done) &&
+             done >= queue->drm.last_sstt_flush_point) {
+            queue->drm.last_sstt_flush_point = 0;
+            queue->drm.last_sstt_flush_cdm_ord = 0;
+         }
+      }
+
+      /* vkQueueBindSparse has no implicit execution dependency on prior
+       * vkQueueSubmit() commands on this queue, only FIFO ordering with
+       * earlier sparse binds on the same queue. Avoid blanket (0, 0) barriers
+       * and mark NO_QUERY_ACCESS so this SSTT-invalidate flush does not
+       * serialize behind in-flight renders, unrelated computes, or timestamp
+       * writers on the same kernel queue. */
+      const uint16_t sstt_vdm_barrier =
+         queue->sync.serialize ? 0 : DRM_ASAHI_BARRIER_NONE;
+      const uint16_t sstt_cdm_barrier =
+         queue->sync.serialize
+            ? 0
+            : (!queue->sync.exact_prior && queue->drm.last_sstt_flush_point
+                  ? 0
+                  : DRM_ASAHI_BARRIER_NONE);
+
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
                                   payload);
-      struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, 0);
-      const struct drm_asahi_cmd_compute_with_prior cmd = {
+      struct drm_asahi_cmd_header header =
+         agx_cmd_header(true, sstt_vdm_barrier, sstt_cdm_barrier);
+      struct drm_asahi_cmd_compute_with_prior cmd = {
          .legacy = {
+            .flags = (dev->dev.params.features &
+                      DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+                        ? DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+                        : 0,
             .cdm_ctrl_stream_base = queue->g17p_sstt_flush_bo->va->addr,
             .cdm_ctrl_stream_end =
                queue->g17p_sstt_flush_bo->va->addr +
@@ -9136,8 +9208,11 @@ check_ts_aliases:
                AGX3_CDM_STREAM_TERMINATE_SIZE,
          },
       };
-      if (queue->sync.exact_prior)
+      if (queue->sync.exact_prior) {
          header.size = sizeof(cmd);
+         cmd.prior_vdm = 0;
+         cmd.prior_cdm = queue->drm.last_sstt_flush_cdm_ord;
+      }
       hk_queue_append_flush_command(dev->dev.params.features,
                                     hk_queue_g18_describes_no_launch(&dev->dev),
                                     header, &cmd, payload);
@@ -9366,12 +9441,8 @@ check_ts_aliases:
    const bool agx3_note_cdm_cover =
       sib_target == 0 && agx_chip_agx3_path(dev->dev.chip) &&
       !queue->sync.serialize && queue->sync.exact_prior;
-   if (flush_sstt && agx3_note_cdm_cover) {
-      hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + 1,
-                                 prior_base[HK_SYNC_VDM],
-                                 &queue->sync.ta_cdm_cover,
-                                 &queue->sync.ta_cdm_cover_at);
-   }
+   /* flush_sstt runs with vdm_barrier = BARRIER_NONE / prior_vdm = 0, so it
+    * does not cover prior renders and must not advance ta_cdm_cover. */
    uint64_t kq_base[HK_SYNC_NUM_SQ] = {prior_base[0], prior_base[1]};
    if (sib_rewrite) {
       kq_base[HK_SYNC_VDM] = queue->sib.submitted[sib_target][HK_SYNC_VDM];
@@ -10518,12 +10589,16 @@ check_ts_aliases:
    const bool has_signals = submit->signal_count > 0;
    const bool forward_signals = !host_owns_signals && has_signals &&
                                 cumulative_signals && !kernel_cumulative;
-   /* The ordinals cover the signals on the primary kernel queue. */
+   /* The ordinals cover the signals on the primary kernel queue, except for
+    * flush_sstt whose non-cumulative signals cover only the SSTT flush itself
+    * and not earlier unrelated vkQueueSubmit() work on this queue. */
    const unsigned signals_ordered =
-      (gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0) |
+      (gpu_waits_ok && !sib_target && !flush_sstt
+          ? HK_GPU_WAITS_ORDERED_ALL
+          : 0) |
       (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
    const bool completion_eligible =
-      (cumulative_signals || queue->sync.serialize) &&
+      !flush_sstt && (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
 
    if (has_signals && (!pure_gpu_internal || host_owns_signals))
@@ -10694,6 +10769,15 @@ check_ts_aliases:
    }
    hk_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
+      if (flush_sstt) {
+         queue->drm.last_sstt_flush_cdm_ord = kq_base[HK_SYNC_CDM] + 1;
+         queue->drm.last_sstt_flush_point = queue->drm.timeline_value;
+         if (!aurora_progress_anchor &&
+             agx_aurora_v2_has_progress_timeline(&dev->dev)) {
+            p_atomic_set(&queue->drm.non_kick_timeline_point,
+                         queue->drm.timeline_value);
+         }
+      }
       if (nr_vdm)
          queue->drm.last_sq_point[HK_SYNC_VDM] = queue->drm.timeline_value;
       if (nr_cdm)
@@ -19550,17 +19634,46 @@ hk_queue_sharers(struct hk_device *dev, const struct vk_queue *real)
    return sharers;
 }
 
+/* Preference order when sharing an already-created independent kernel queue:
+ * 0 = same queue family, 1 = non-graphics sharing another non-graphics family
+ * (keeps async compute and transfer off the graphics kernel queue when the
+ * budget is smaller than the number of active families), 2 = any matching
+ * priority class and creation flags. */
+static unsigned
+hk_queue_share_rank(struct hk_device *dev, const struct vk_queue *queue,
+                    const struct vk_queue *candidate)
+{
+   if (candidate->queue_family_index == queue->queue_family_index)
+      return 0;
+
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   if (queue->queue_family_index < pdev->queue_family_count &&
+       candidate->queue_family_index < pdev->queue_family_count) {
+      const bool queue_is_gfx =
+         (pdev->queue_families[queue->queue_family_index].queue_flags &
+          VK_QUEUE_GRAPHICS_BIT) != 0;
+      const bool cand_is_gfx =
+         (pdev->queue_families[candidate->queue_family_index].queue_flags &
+          VK_QUEUE_GRAPHICS_BIT) != 0;
+      if (!queue_is_gfx && !cand_is_gfx)
+         return 1;
+   }
+
+   return 2;
+}
+
 void
 hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Every Vulkan queue keeps an independent submit worker. The first ones,
     * up to the device's budget (hk_queue_independent_budget()), also get a
-    * kernel queue of their own. A later queue shares the kernel queue of an
-    * earlier queue of the same priority class and creation flags, the one
-    * the fewest queues share, so shared work spreads over all of them; it
-    * gets its own only when its class has none yet. Queue families differ in
-    * exposed capabilities, but each kernel queue supports both engines. The
-    * common runtime serializes callbacks on the backing queue.
+    * kernel queue of their own (created round-robin across families in
+    * hk_CreateDevice() so each family gets one before any family claims a
+    * second). A later queue shares the kernel queue of an earlier queue of
+    * the same priority class and creation flags, preferring its own family
+    * (and another non-graphics family before graphics) and then the one the
+    * fewest queues share; it gets its own only when its class has none yet.
+    * The common runtime serializes callbacks on the backing queue.
     */
    unsigned independent = 0;
    vk_foreach_queue(iter, &dev->vk) {
@@ -19574,6 +19687,7 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
 
    const bool single_kernel_queue = (dev->dev.debug & AGX_DBG_1QUEUE) != 0;
    struct vk_queue *backing = NULL;
+   unsigned backing_rank = UINT_MAX;
    unsigned backing_sharers = 0;
    vk_foreach_queue(iter, &dev->vk) {
       if (iter == &queue->vk)
@@ -19585,9 +19699,14 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
           (real->drm.virt_ring_idx != queue->drm.virt_ring_idx ||
            real->vk.flags != queue->vk.flags))
          continue;
+      const unsigned rank = single_kernel_queue
+                               ? 0
+                               : hk_queue_share_rank(dev, &queue->vk, iter);
       const unsigned sharers = hk_queue_sharers(dev, iter);
-      if (!backing || sharers < backing_sharers) {
+      if (!backing || rank < backing_rank ||
+          (rank == backing_rank && sharers < backing_sharers)) {
          backing = iter;
+         backing_rank = rank;
          backing_sharers = sharers;
       }
    }
