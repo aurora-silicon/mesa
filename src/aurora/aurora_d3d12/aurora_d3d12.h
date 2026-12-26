@@ -206,6 +206,9 @@ struct aurora_d3d12_pso;
 struct aurora_d3d12_pipeline_library;
 struct aurora_d3d12_state_object;
 struct aurora_d3d12_accel_struct;
+struct aurora_d3d12_cached_stage;
+struct disk_cache;
+struct hash_table;
 
 /* =========================================================================
  * Honeykrisp Vulkan Feature & Extension Capabilities
@@ -457,8 +460,26 @@ struct aurora_d3d12_device {
    VkDescriptorSet empty_dset;
    VkDescriptorSetLayout bindless_dsl[AURORA_BINDLESS_SLOT_COUNT];
    VkSampler default_sampler;
+   SRWLOCK pipeline_cache_lock;
    VkPipelineCache pipeline_cache;
    VkDescriptorPool fallback_desc_pool;
+
+   /* Thread-safe in-memory + disk-cache-backed DXIL->SPIR-V & VkShaderModule
+    * cache, plus D3D12DDI_FEATURE_0021_SHADERCACHING runtime callbacks and
+    * ImplicitShaderCacheControl state. */
+   SRWLOCK shader_cache_lock;
+   struct hash_table *shader_cache_ht;
+   struct aurora_d3d12_cached_stage *shader_cache_lru_head;
+   struct aurora_d3d12_cached_stage *shader_cache_lru_tail;
+   uint32_t shader_cache_entries;
+   size_t shader_cache_bytes;
+   struct disk_cache *dxil_disk_cache;
+   uint64_t dxil_caps_hash;
+   uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
+   volatile LONG implicit_cache_disabled;
+   volatile LONG cache_epoch;
+   D3D12DDI_SHADERCACHE_CALLBACKS_0021 shader_cache_cbs;
+   bool shader_cache_ext_enabled;
 
    /* Zeroed dummy vertex/storage buffer for null VBVs & null descriptors */
    VkDeviceMemory zero_buf_mem;
@@ -711,6 +732,7 @@ struct aurora_d3d12_rootsig {
    VkSampler *static_vk_samplers;
    D3D12DDI_ROOT_SIGNATURE_FLAGS flags;
    uint32_t push_constant_bytes;
+   uint8_t layout_hash[32];
 };
 
 struct aurora_d3d12_pso_binding {
@@ -837,6 +859,10 @@ struct aurora_d3d12_pso {
    VkShaderModule vk_ds;
    VkShaderModule vk_as;
    VkShaderModule vk_ms;
+   /* Cached stage owners (indexed by enum aurora_d3d12_shader_stage 0..7).
+    * When non-NULL, the corresponding vk_* handle is borrowed from the cache
+    * entry and released by refcount in DestroyPipelineState. */
+   struct aurora_d3d12_cached_stage *cached_stages[8];
    VkDescriptorSetLayout vk_dsl;
    VkPipelineLayout vk_layout;
    VkPipeline vk_pipeline;
@@ -845,6 +871,9 @@ struct aurora_d3d12_pso {
    SRWLOCK variant_lock;
    uint32_t num_dsv_variants;
    struct aurora_d3d12_pso_dsv_variant dsv_variants[AURORA_D3D12_MAX_DSV_VARIANTS];
+   struct aurora_d3d12_pso_dsv_variant *extra_dsv_variants;
+   uint32_t extra_dsv_count;
+   uint32_t extra_dsv_cap;
 };
 
 struct aurora_d3d12_pipeline_library {
@@ -852,6 +881,11 @@ struct aurora_d3d12_pipeline_library {
    VkPipelineCache vk_cache;
    SRWLOCK lock;
    uint32_t pso_count;
+   bool dirty;
+   struct hash_table *stage_ht;
+   struct aurora_d3d12_cached_stage **stages;
+   uint32_t stage_count;
+   uint32_t stage_cap;
 };
 
 /* =========================================================================
@@ -1411,6 +1445,9 @@ void aurora_d3d12_begin_submit_ctx_capture(struct aurora_d3d12_device *dev);
 uint32_t aurora_d3d12_end_submit_ctx_capture(HANDLE *out_ctxs, uint32_t max_ctxs);
 
 /* Shaders, Root Signatures, State Objects & PSOs (aurora_d3d12_shader.c) */
+void aurora_d3d12_shader_cache_init(struct aurora_d3d12_device *dev);
+void aurora_d3d12_shader_cache_destroy(struct aurora_d3d12_device *dev);
+void aurora_d3d12_shader_cache_clear(struct aurora_d3d12_device *dev);
 VkPipeline aurora_d3d12_pso_get_pipeline(struct aurora_d3d12_pso *pso,
                                          VkFormat active_dsv_fmt,
                                          uint32_t active_view_mask,

@@ -9,6 +9,7 @@
 
 #include "aurora_d3d12.h"
 #include "agx_bridge_vma.h"
+#include "vk_pipeline_cache.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -866,6 +867,8 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       chain_pnext((VkBaseOutStructure *)&props2, &sl_props);
 
    hk_pdev->vk.dispatch_table.GetPhysicalDeviceProperties2(dev->vk_pdev, &props2);
+   memcpy(dev->pipeline_cache_uuid, props2.properties.pipelineCacheUUID,
+          VK_UUID_SIZE);
    caps->max_bound_descriptor_sets = props2.properties.limits.maxBoundDescriptorSets;
    if (caps->max_bound_descriptor_sets == 0)
       caps->max_bound_descriptor_sets = 8u;
@@ -1430,6 +1433,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    };
    dev->vkt->CreateSampler(dev->vk_device, &sci, NULL, &dev->default_sampler);
 
+   InitializeSRWLock(&dev->pipeline_cache_lock);
    VkPipelineCacheCreateInfo pc_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
    };
@@ -1510,6 +1514,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
 
    InitializeSRWLock(&dev->uav_clear.lock);
    dev->hk_ready = true;
+   aurora_d3d12_shader_cache_init(dev);
    return true;
 }
 
@@ -1642,6 +1647,7 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
 
    if (dev->hk_ready && dev->vk_device && dev->vkt) {
       dev->vkt->DeviceWaitIdle(dev->vk_device);
+      aurora_d3d12_shader_cache_destroy(dev);
       aurora_d3d12_destroy_all_accel_structs(dev);
       aurora_d3d12_destroy_uav_clear_state(dev);
       if (dev->zero_buf_view_r32u)
@@ -2040,7 +2046,7 @@ aurora_d3d12_GetCaps(
                             ? D3D12DDI_MESH_SHADER_TIER_1
                             : D3D12DDI_MESH_SHADER_TIER_NOT_SUPPORTED;
       o.SamplerFeedbackTier = D3D12DDI_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
-      o.DriverManagedShaderCachePresent = FALSE;
+      o.DriverManagedShaderCachePresent = TRUE;
       o.MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
       o.VariableRateShadingSumCombinerSupported = FALSE;
       o.MeshShaderPerPrimitiveShadingRateSupported = FALSE;
@@ -2304,6 +2310,7 @@ aurora_d3d12_GetSupportedExtendedFeatures(
     * D3D11VA (AppleAvd) and Media Foundation (AppleAve). */
    static const D3D12DDI_FEATURE_0020 kFeats[] = {
       D3D12DDI_FEATURE_0043_RENDER_PASS,
+      D3D12DDI_FEATURE_0021_SHADERCACHING,
    };
    const UINT32 count = (UINT32)(sizeof(kFeats) / sizeof(kFeats[0]));
    if (!pFeatures) {
@@ -2339,6 +2346,20 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
       *puVersions = count;
       return S_OK;
    }
+   if (Feature == D3D12DDI_FEATURE_0021_SHADERCACHING) {
+      static const UINT32 kCacheVers[] = {
+         D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0,
+      };
+      const UINT32 count = 1u;
+      if (!pVersions) {
+         *puVersions = count;
+         return S_OK;
+      }
+      UINT32 n = *puVersions < count ? *puVersions : count;
+      memcpy(pVersions, kCacheVers, n * sizeof(UINT32));
+      *puVersions = count;
+      return S_OK;
+   }
    if (Feature == D3D12DDI_FEATURE_0020_VIDEO) {
       *puVersions = 0u;
       return S_OK;
@@ -2357,6 +2378,8 @@ aurora_d3d12_EnableExtendedFeature(
    if (dev && dev->adapter) {
       if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS)
          dev->adapter->enabled_render_pass_version = Version;
+      else if (Feature == D3D12DDI_FEATURE_0021_SHADERCACHING)
+         dev->shader_cache_ext_enabled = true;
       else if (Feature == D3D12DDI_FEATURE_0020_VIDEO)
          return E_NOTIMPL;
    }
@@ -2368,9 +2391,15 @@ aurora_d3d12_SetExtendedFeatureCallbacks(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_TABLE_TYPE Table,
    const void *pTable, SIZE_T TableSize)
 {
-   (void)hDevice; (void)pTable;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    aurora_d3d12_log("SetExtendedFeatureCallbacks table=%u size=%zu",
                     (unsigned)Table, TableSize);
+   if (dev && Table == D3D12DDI_TABLE_TYPE_0021_SHADERCACHE_CALLBACKS &&
+       pTable && TableSize >= sizeof(D3D12DDI_SHADERCACHE_CALLBACKS_0021)) {
+      dev->shader_cache_cbs =
+         *(const D3D12DDI_SHADERCACHE_CALLBACKS_0021 *)pTable;
+   }
    return S_OK;
 }
 
@@ -2453,7 +2482,57 @@ aurora_d3d12_ImplicitShaderCacheControl_0080(
    D3D12DDI_HDEVICE hDevice,
    D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAGS_0080 Flags)
 {
-   (void)hDevice; (void)Flags;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
+   if (!dev)
+      return;
+
+   if (Flags & D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAG_0080_CLEAR) {
+      InterlockedIncrement(&dev->cache_epoch);
+      aurora_d3d12_shader_cache_clear(dev);
+      if (dev->hk_ready && dev->vk_device && dev->vkt) {
+         AcquireSRWLockExclusive(&dev->pipeline_cache_lock);
+         VkPipelineCache old_pc = dev->pipeline_cache;
+         VkPipelineCache new_pc = VK_NULL_HANDLE;
+         VkPipelineCacheCreateInfo pc_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         };
+         if (dev->vkt->CreatePipelineCache(dev->vk_device, &pc_ci, NULL,
+                                           &new_pc) == VK_SUCCESS && new_pc) {
+            if (InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) != 0) {
+               struct vk_pipeline_cache *vk_pc = vk_pipeline_cache_from_handle(new_pc);
+               if (vk_pc)
+                  vk_pc->skip_disk_cache = true;
+            }
+            dev->pipeline_cache = new_pc;
+            if (old_pc)
+               dev->vkt->DestroyPipelineCache(dev->vk_device, old_pc, NULL);
+         }
+         ReleaseSRWLockExclusive(&dev->pipeline_cache_lock);
+      }
+   }
+
+   if (Flags & D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAG_0080_DISABLE) {
+      InterlockedExchange(&dev->implicit_cache_disabled, 1);
+      if (dev->hk_ready && dev->pipeline_cache) {
+         AcquireSRWLockExclusive(&dev->pipeline_cache_lock);
+         struct vk_pipeline_cache *vk_pc =
+            dev->pipeline_cache ? vk_pipeline_cache_from_handle(dev->pipeline_cache) : NULL;
+         if (vk_pc)
+            vk_pc->skip_disk_cache = true;
+         ReleaseSRWLockExclusive(&dev->pipeline_cache_lock);
+      }
+   } else if (Flags & D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAG_0080_ENABLE) {
+      InterlockedExchange(&dev->implicit_cache_disabled, 0);
+      if (dev->hk_ready && dev->pipeline_cache) {
+         AcquireSRWLockExclusive(&dev->pipeline_cache_lock);
+         struct vk_pipeline_cache *vk_pc =
+            dev->pipeline_cache ? vk_pipeline_cache_from_handle(dev->pipeline_cache) : NULL;
+         if (vk_pc)
+            vk_pc->skip_disk_cache = false;
+         ReleaseSRWLockExclusive(&dev->pipeline_cache_lock);
+      }
+   }
 }
 
 static void
