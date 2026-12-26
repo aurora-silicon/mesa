@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "agx_abi.h"
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_abi.h"
@@ -573,6 +574,191 @@ test_bounded_rejects_saturated_add_under_wrapping_arith(void)
       CHECK(c.load_global_max_comps == 4);
       CHECK(c.if_count == 0);
       ralloc_free(b.shader);
+   }
+}
+
+/* The words of rows at x, x + 16 and x + 32 in the order a skinned vertex shader
+ * reads a 3x4 bone matrix: by column, each word a saturating add to its row. */
+static void
+load_matrix(nir_builder *b, nir_def *base, nir_def *x, nir_def *size,
+            unsigned words, nir_def **out)
+{
+   nir_def *row[3] = {x, nir_iadd_imm(b, x, 16), nir_iadd_imm(b, x, 32)};
+
+   for (unsigned c = 0; c < words; c++) {
+      for (unsigned r = 0; r < 3; r++) {
+         nir_def *off =
+            c ? nir_uadd_sat(b, row[r], nir_imm_int(b, c * 4)) : row[r];
+         out[r * words + c] = nir_load_global_bounded(
+            b, 1, 32, base, off, size, .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      }
+   }
+}
+
+/* A bone matrix at index * stride + start has no known alignment. Each row
+ * merges into one load without control flow, also when it is a vec3. */
+static void
+test_bounded_vertex_merges_unaligned_rows(void)
+{
+   for (unsigned words = 2; words <= 4; words++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "g16_vertex_rows");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = nir_iadd(&b,
+                            nir_imul(&b, make_input_u32(&b, 8),
+                                     make_input_u32(&b, 12)),
+                            make_input_u32(&b, 16));
+      nir_def *size = make_input_u32(&b, 20);
+
+      nir_def *w[12];
+      load_matrix(&b, base, x, size, words, w);
+      for (unsigned r = 0; r < 3; r++)
+         store_at(&b, 0x200000000ull + r * 16, nir_vec(&b, &w[r * words], words));
+
+      CHECK(run_g16_merge(b.shader,
+                          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_vertex_rows");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 3);
+      CHECK(c.load_global_max_comps == words);
+      CHECK(c.load_global_speculate == 0);
+      CHECK(c.if_count == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Words at wrapping offsets, and words narrower than 32 bits, stay separate. */
+static void
+test_bounded_vertex_rejects_unaligned(void)
+{
+   for (unsigned narrow = 0; narrow < 2; narrow++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "g16_vertex_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      const unsigned bytes = narrow ? 2 : 4;
+
+      nir_def *off = narrow ? nir_uadd_sat(&b, x, nir_imm_int(&b, bytes))
+                            : nir_iadd_imm(&b, x, bytes);
+      nir_def *l0 = nir_load_global_bounded(&b, 1, bytes * 8, base, x, size,
+                                            .align_mul = bytes,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l1 = nir_load_global_bounded(&b, 1, bytes * 8, base, off, size,
+                                            .align_mul = bytes,
+                                            .access = ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull,
+               nir_vec2(&b, nir_u2u32(&b, l0), nir_u2u32(&b, l1)));
+
+      CHECK(!run_g16_merge(b.shader,
+                           VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Fold a merged row at each edge of the offset and size ranges. A word must be
+ * read from its own address exactly when its scalar load was in bounds, and be
+ * zero otherwise. The load must stay between the buffer and 16 B past it, or
+ * inside the zero page when the descriptor is empty. */
+static void
+test_bounded_vertex_row_edges(void)
+{
+   const uint64_t base = 0x700000000ull;
+   const uint32_t sizes[] = {0, 1, 3, 4, 7, 8, 12, 15, 16, 18, 20, 48, 0x4000,
+                             UINT32_MAX - 16, UINT32_MAX - 4, UINT32_MAX - 3,
+                             UINT32_MAX};
+   const uint32_t offsets[] = {0, 4, 8, 12, 16, 20, 44, 48, 0x3ffc, 0x4000,
+                               0x80000000u, UINT32_MAX - 19, UINT32_MAX - 15,
+                               UINT32_MAX - 11, UINT32_MAX - 7, UINT32_MAX - 3};
+
+   for (unsigned words = 2; words <= 4; words++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes) * ARRAY_SIZE(offsets); i++) {
+         const uint32_t size = sizes[i / ARRAY_SIZE(offsets)];
+         const uint32_t offset = offsets[i % ARRAY_SIZE(offsets)];
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                        &agx_nir_options,
+                                                        "g16_vertex_edges");
+         nir_def *x = make_input_u32(&b, 8);
+         nir_def *bound = make_input_u32(&b, 12);
+         nir_def *w[4];
+         for (unsigned j = 0; j < words; j++) {
+            nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+            w[j] = nir_load_global_bounded(&b, 1, 32, nir_imm_int64(&b, base),
+                                           off, bound, .align_mul = 4,
+                                           .access = ACCESS_CAN_REORDER);
+         }
+         nir_def *out = nir_vec(&b, w, words);
+         store_at(&b, 0x200000000ull, out);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+         CHECK(run_g16_merge(b.shader,
+                             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+
+         b.cursor = nir_before_impl(b.impl);
+         nir_def_rewrite_uses(x, nir_imm_int(&b, offset));
+         nir_def_rewrite_uses(bound, nir_imm_int(&b, size));
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+            NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         } while (progress);
+
+         nir_intrinsic_instr *load = NULL, *store = NULL;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global) {
+                  CHECK(!load);
+                  load = intr;
+               } else if (intr->intrinsic == nir_intrinsic_store_global) {
+                  store = intr;
+               }
+            }
+         }
+         CHECK(load && store && nir_src_is_const(load->src[0]));
+         CHECK(load->num_components == words);
+         const uint64_t addr = nir_src_as_uint(load->src[0]);
+         CHECK(!(addr & 3));
+         if (size) {
+            CHECK(addr >= base &&
+                  addr + words * 4 <= base + (uint64_t)size + 16);
+         } else {
+            CHECK(addr == AGX_ZERO_PAGE_ADDRESS);
+         }
+
+         for (unsigned j = 0; j < words; j++) {
+            const uint32_t word =
+               offset > UINT32_MAX - j * 4 ? UINT32_MAX : offset + j * 4;
+            const bool in_bounds = (uint64_t)word + 4 <= size;
+            nir_scalar s = nir_scalar_resolved(store->src[0].ssa, j);
+            if (nir_scalar_is_const(s)) {
+               CHECK(!in_bounds && nir_scalar_as_uint(s) == 0);
+               continue;
+            }
+            /* bounds_agx(data, end, rem) passes data when rem >= end. */
+            CHECK(nir_scalar_is_alu(s) &&
+                  nir_scalar_alu_op(s) == nir_op_bounds_agx);
+            nir_scalar data = nir_scalar_chase_alu_src(s, 0);
+            nir_scalar end = nir_scalar_chase_alu_src(s, 1);
+            nir_scalar rem = nir_scalar_chase_alu_src(s, 2);
+            CHECK(nir_scalar_is_const(end) && nir_scalar_is_const(rem));
+            CHECK((nir_scalar_as_uint(rem) >= nir_scalar_as_uint(end)) ==
+                  in_bounds);
+            CHECK(data.def == &load->def && data.comp == j);
+            if (in_bounds)
+               CHECK(addr + j * 4 == base + word);
+         }
+         ralloc_free(b.shader);
+      }
    }
 }
 
@@ -1276,6 +1462,9 @@ main(void)
    test_bounded_rejects_wrapping_iadd();
    test_bounded_merges_aligned_uadd_sat_vec4();
    test_bounded_rejects_saturated_add_under_wrapping_arith();
+   test_bounded_vertex_merges_unaligned_rows();
+   test_bounded_vertex_rejects_unaligned();
+   test_bounded_vertex_row_edges();
    test_bounded_ubo_stays_branchless_vec4();
    test_bounded_ssbo_4b_stays_branchless();
    test_bounded_ssbo_multiple_units_in_block();

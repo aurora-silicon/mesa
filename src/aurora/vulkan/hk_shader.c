@@ -4413,8 +4413,13 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
  *   redirect fully OOB loads to AGX_ZERO_PAGE_ADDRESS, and mask each element
  *   branchlessly against rem = usub_sat(bound, x), with zero control flow and
  *   ACCESS_CAN_SPECULATE preserved.
- *   Non-aligned runs are trimmed to the largest aligned power-of-two width (or
- *   left scalar) to avoid control-flow bloat in inner loops.
+ *   Other runs are trimmed to the largest aligned power-of-two width or left
+ *   scalar, except in graphics shaders: 32-bit words that are all uadd_sat() of
+ *   one offset x, such as the rows of a bone matrix, need no alignment. The
+ *   offset is clamped to umin(x, bound & ~3), which changes no x that has a word
+ *   in bounds. The load then ends at most 16 B past the buffer, inside the guard
+ *   page, and the same masks return zero for each word out of bounds. Compute
+ *   shaders keep m5_version_dynamic_buffer_clusters() for these.
  */
 static struct m5_bounded_offset
 g16_bounded_offset(nir_scalar s, unsigned depth, nir_def **unsat_base_out,
@@ -4633,6 +4638,7 @@ struct g16_merge_unit {
    unsigned first;
    bool same_sat_base;
    bool page_safe;
+   bool clamp;
 };
 
 static bool
@@ -4896,6 +4902,7 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                unsigned first = i;
                bool same_sat_base = false;
                bool page_safe = false;
+               bool clamp = false;
                while (count > 1) {
                   first = i;
                   unsigned last = i;
@@ -4911,9 +4918,13 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                   page_safe =
                      !r[i].w.bound ||
                      g16_unit_offset_aligned(&r[i], count * elem_B);
-                  const bool page_ok = !grp_per_comp || page_safe;
-                  if (page_ok &&
-                      g16_group_no_wrap(nir, ranges, &r[i], count, &same_sat_base) &&
+                  const bool no_wrap =
+                     g16_group_no_wrap(nir, ranges, &r[i], count, &same_sat_base);
+                  clamp = grp_per_comp && !page_safe && same_sat_base &&
+                          nir->info.stage != MESA_SHADER_COMPUTE &&
+                          bit_size == 32 && align >= 4;
+                  const bool page_ok = !grp_per_comp || page_safe || clamp;
+                  if (page_ok && no_wrap &&
                       g16_bounded_can_move(&r[first].w.load->instr,
                                            &r[last].w.load->instr, readonly))
                      break;
@@ -4930,6 +4941,7 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                      .first = first,
                      .same_sat_base = same_sat_base,
                      .page_safe = page_safe,
+                     .clamp = clamp,
                   };
                   util_dynarray_append(&planned, u);
                } else if (grp_dyn32) {
@@ -5023,18 +5035,26 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                      align_offset, access);
                   g16_unpack_elements(&b, fast_v, load_bits, bit_size, count,
                                       elems);
-               } else if (page_safe) {
-                  nir_def *any_valid = nir_ult(&b, x, r[i].w.bound);
+               } else if (page_safe || u->clamp) {
+                  /* A clamped offset leaves only the empty descriptor, which
+                   * may have no valid address, to send to the zero page. */
+                  nir_def *any_valid =
+                     u->clamp ? nir_ine_imm(&b, r[i].w.bound, 0)
+                              : nir_ult(&b, x, r[i].w.bound);
                   nir_def *rem = nir_usub_sat(&b, r[i].w.bound, x);
                   nir_def *vbase = nir_bcsel(
                      &b, any_valid, r[i].w.base,
                      nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
                   nir_def *voff =
-                     bound_offset(&b, any_valid, nir_scalar_resolved(x, 0), total_B);
+                     u->clamp
+                        ? nir_umin(&b, x, nir_iand_imm(&b, r[i].w.bound, ~3u))
+                        : bound_offset(&b, any_valid, nir_scalar_resolved(x, 0),
+                                       total_B);
                   nir_def *fast_addr = nir_iadd(&b, vbase, nir_u2u64(&b, voff));
                   nir_def *fast_v = g16_emit_global_load(
-                     &b, constant, load_comps, load_bits, fast_addr, align_mul,
-                     align_offset, access);
+                     &b, constant, load_comps, load_bits, fast_addr,
+                     u->clamp ? 4 : align_mul, u->clamp ? 0 : align_offset,
+                     access);
                   g16_unpack_elements(&b, fast_v, load_bits, bit_size, count,
                                       elems);
                   for (unsigned j = 0; j < count; j++) {
