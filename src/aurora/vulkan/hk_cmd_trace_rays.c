@@ -380,8 +380,10 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    }
    cs->calls_stream = true;
    cs->stats.cmds++;
-   if (unlikely(dev->frame_anatomy))
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_cdm_event(cs, "link");
       hk_frame_anatomy_note_m5_rt(cs, true, false, 0);
+   }
    return true;
 }
 

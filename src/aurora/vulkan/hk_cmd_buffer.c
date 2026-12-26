@@ -4994,8 +4994,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->anatomy_bar.buf += dep->bufferMemoryBarrierCount;
       cmd->anatomy_bar.img += dep->imageMemoryBarrierCount;
       cmd->anatomy_bar.count++;
-      if (cmd->current_cs.cs)
+      if (cmd->current_cs.cs) {
          cmd->current_cs.cs->anatomy_bar_in++;
+         hk_frame_anatomy_cdm_barrier(cmd->current_cs.cs, dep);
+      }
    }
 
    if (pDependencyInfo->memoryBarrierCount == 0 &&
@@ -5491,6 +5493,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_ssbo_image_flush = true;
          if (defer_optimal_image_writes)
             cs->pending_image_write_flush = true;
+         if (unlikely(dev->frame_anatomy))
+            hk_frame_anatomy_cdm_event(
+               cs, "arm=%s", defer_optimal_image_writes ? "image" : "ssbo");
          if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
@@ -5658,6 +5663,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
          if (unlikely(dev->frame_anatomy)) {
+            hk_frame_anatomy_cdm_event(cs, "api=%s",
+                                       flush_mem ? "alias"
+                                       : cmd->state.cs.cdm_stream_has_images
+                                          ? "images"
+                                          : "other");
             if (flush_mem)
                cs->anatomy_bar_flush_alias++;
             else if (cmd->state.cs.cdm_stream_has_images)

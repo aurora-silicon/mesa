@@ -96,6 +96,12 @@ void hk_frame_anatomy_note_m5_rt(struct hk_cs *cs, bool is_trace_rays,
 void hk_frame_anatomy_note_grid(struct hk_cs *cs, const struct hk_shader *cs_shader,
                                  uint64_t threads, uint64_t groups, bool indirect);
 
+/* Ordered compute stream detail. Called only by frame anatomy hooks. */
+void hk_frame_anatomy_cdm_event(struct hk_cs *cs, const char *fmt, ...)
+   PRINTFLIKE(2, 3);
+void hk_frame_anatomy_cdm_barrier(struct hk_cs *cs,
+                                  const VkDependencyInfo *dep);
+
 /* HK_FRAME_ANATOMY_DUMP only: write the final NIR of a compiled fragment,
  * compute, vertex or mesh program to <dir>/{fs,cs,vs,ms}-<binary hash>.nir. */
 struct nir_shader;

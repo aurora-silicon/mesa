@@ -3832,6 +3832,7 @@ hk_render_pack_pre_cs_coalesce(
             if (m == 0)
                continue;
 
+            merged.anatomy_cdm_partial = true;
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
             merged.anatomy_strong_tails += s->anatomy_strong_tails;

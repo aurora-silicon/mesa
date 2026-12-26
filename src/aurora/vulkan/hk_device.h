@@ -237,6 +237,7 @@ struct hk_device {
    uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
    bool cover_physical_writes;
    bool cover_notes; /* Explicit frame anatomy notes only. */
+   bool anatomy_cdm_detail; /* Ordered compute events for all-pass dumps. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed

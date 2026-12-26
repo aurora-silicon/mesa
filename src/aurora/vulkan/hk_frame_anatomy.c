@@ -570,6 +570,23 @@ hk_frame_anatomy_init(struct hk_device *dev)
            "vtx start,vtx end,frag start,frag end; compute start,end; 0 = not "
            "written\n"
            "# no TVB/partial-render indicator exists in the asahi uapi\n");
+   dev->anatomy_cdm_detail = fa->ts_mode == HK_FA_TS_ALL && fa->dump_dir;
+   if (dev->anatomy_cdm_detail)
+      fputs(
+         "# D (ts=all + DUMP): compute events before submit patches. Compare L, "
+         "pre, link and F counts with C dispatches and flushes. Discard "
+         "partial=1 (merged, truncated or allocation failed).\n"
+         "# B=memory:buffer:image counts, M=srcStage:srcAccess:dstStage:"
+         "dstAccess (hex), V=bufferHash:offset:bytes:<M>, "
+         "I=handleHash:aspect:mip:levels:layer:layers:"
+         "oldLayout:newLayout:<M>. Hashes do not prove identity or aliasing.\n"
+         "# L=program:rwtbBqRAi:threads:groups (image read/write, texture "
+         "state, texel read/write, traversal, trace, AS, indirect). "
+         "Flags describe possible access, not bound resources.\n"
+         "# prep=xmis: transfer, memory read, image write, SSBO predicates "
+         "(may overlap). F=weak or new strong record, U=scope upgrade, "
+         "suffix 1 for memory scope.\n",
+         fa->file);
    fflush(fa->file);
 
    dev->frame_anatomy = fa;
@@ -584,6 +601,7 @@ hk_frame_anatomy_finish(struct hk_device *dev)
       return;
    dev->frame_anatomy = NULL;
    dev->cover_notes = false;
+   dev->anatomy_cdm_detail = false;
 
    simple_mtx_lock(&fa->lock);
    hk_fa_flush(fa, dev, true);
@@ -1200,10 +1218,97 @@ hk_frame_anatomy_note_fs(struct hk_cs *cs, const struct hk_shader *fs)
    cs->anatomy_fs_other++;
 }
 
+/* Retain a bounded, whole-token prefix. The sampled command may be a
+ * shallow submit-time copy: only the recording owns and grows this array.
+ * Keep the trailing NUL outside size so a recycled array starts empty. */
+void
+hk_frame_anatomy_cdm_event(struct hk_cs *cs, const char *fmt, ...)
+{
+   if (!cs->anatomy_cdm_detail || cs->anatomy_cdm_partial)
+      return;
+
+   char event[192];
+   va_list ap;
+   va_start(ap, fmt);
+   int n = vsnprintf(event, sizeof(event), fmt, ap);
+   va_end(ap);
+
+   struct util_dynarray *log = &cs->anatomy_cdm;
+   if (n < 0 || (size_t)n >= sizeof(event) || log->size + n + 2 > 16384) {
+      cs->anatomy_cdm_partial = true;
+      return;
+   }
+   char *p = util_dynarray_ensure_cap(log, log->size + n + 2);
+   if (!p) {
+      cs->anatomy_cdm_partial = true;
+      return;
+   }
+   p[0] = ' ';
+   memcpy(p + 1, event, n + 1);
+   log->size += n + 1;
+}
+
+void
+hk_frame_anatomy_cdm_barrier(struct hk_cs *cs, const VkDependencyInfo *dep)
+{
+   if (!cs->anatomy_cdm_detail || cs->anatomy_cdm_partial)
+      return;
+
+   hk_frame_anatomy_cdm_event(cs, "B=%u:%u:%u", dep->memoryBarrierCount,
+                              dep->bufferMemoryBarrierCount,
+                              dep->imageMemoryBarrierCount);
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      hk_frame_anatomy_cdm_event(
+         cs, "M=%" PRIx64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64, b->srcStageMask,
+         b->srcAccessMask, b->dstStageMask, b->dstAccessMask);
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      hk_frame_anatomy_cdm_event(
+         cs,
+         "V=%08x:%" PRIu64 ":%" PRIu64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64
+         ":%" PRIx64,
+         _mesa_hash_data(&b->buffer, sizeof(b->buffer)), b->offset, b->size,
+         b->srcStageMask, b->srcAccessMask, b->dstStageMask, b->dstAccessMask);
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      const VkImageSubresourceRange *r = &b->subresourceRange;
+      /* A correlation hint only. Distinct handles may still alias. */
+      hk_frame_anatomy_cdm_event(
+         cs,
+         "I=%08x:%x:%u:%u:%u:%u:%u:%u:%" PRIx64 ":%" PRIx64 ":%" PRIx64
+         ":%" PRIx64,
+         _mesa_hash_data(&b->image, sizeof(b->image)), r->aspectMask,
+         r->baseMipLevel, r->levelCount, r->baseArrayLayer, r->layerCount,
+         b->oldLayout, b->newLayout, b->srcStageMask, b->srcAccessMask,
+         b->dstStageMask, b->dstAccessMask);
+   }
+}
+
 void
 hk_frame_anatomy_note_grid(struct hk_cs *cs, const struct hk_shader *shader,
                            uint64_t threads, uint64_t groups, bool indirect)
 {
+   if (cs->anatomy_cdm_detail) {
+      const struct hk_cmd_buffer *cmd = cs->cmd;
+      const bool texture = shader->b.info.texture_state_count ||
+                           shader->b.info.sampler_state_count ||
+                           shader->b.info.uses_sampler_heap ||
+                           shader->b.info.uses_txf;
+      hk_frame_anatomy_cdm_event(
+         cs, "L=%08x:%c%c%c%c%c%c%c%c%c:%" PRIu64 ":%" PRIu64,
+         hk_fa_shader_hash(shader), shader->info.reads_images ? 'r' : '-',
+         shader->info.writes_images ? 'w' : '-', texture ? 't' : '-',
+         shader->info.reads_texel_buffers ? 'b' : '-',
+         shader->info.writes_texel_buffers ? 'B' : '-',
+         shader->b.info.uses_ray_traversal ? 'q' : '-',
+         cmd && cmd->state.cs.descriptors.root.cs.trace_rays_addr ? 'R' : '-',
+         cmd && cmd->state.as_build_recording ? 'A' : '-', indirect ? 'i' : '-',
+         threads, groups);
+   }
+
    for (unsigned i = 0; i < HK_FA_FS_MAX; ++i) {
       if (cs->anatomy_fs[i].fs == shader) {
          if (indirect)
@@ -1260,6 +1365,7 @@ void
 hk_frame_anatomy_note_precomp(struct hk_cs *cs, unsigned program,
                               struct agx_grid grid)
 {
+   hk_frame_anatomy_cdm_event(cs, "pre=%u", program);
    if (cs->cmd && cs->cmd->state.anatomy_as_mode)
       hk_frame_anatomy_note_m5_rt(cs, false, false,
                                   cs->cmd->state.anatomy_as_mode);
@@ -1396,6 +1502,18 @@ hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
    hk_frame_anatomy_format_compute(rec->text, sizeof(rec->text), fa, s->seq,
                                    cmdbuf_index, command_index, cs,
                                    c->helper.data != 0, rec->end_copies);
+
+   /* A separate record keeps the existing stream summary and timestamps
+    * intact. Match by submit, command buffer and hardware command index,
+    * never by line adjacency: timestamp records retire asynchronously. */
+   if (dev->anatomy_cdm_detail &&
+       (cs->anatomy_cdm.size || cs->anatomy_cdm_partial)) {
+      simple_mtx_lock(&fa->lock);
+      fprintf(fa->file, "D s=%" PRIu64 " cb=%u i=%u partial=%u%s\n", s->seq,
+              cmdbuf_index, command_index, cs->anatomy_cdm_partial,
+              cs->anatomy_cdm.size ? (const char *)cs->anatomy_cdm.data : "");
+      simple_mtx_unlock(&fa->lock);
+   }
 }
 
 /* The command struct a record's header introduces, if the payload holds it. */

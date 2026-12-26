@@ -12032,6 +12032,61 @@ test_agx3_defer_gfx_visibility_flush(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* The profiler should distinguish arming a dependency, actually spending a
+ * flush and later strengthening that same record. It must emit identical
+ * bytes with and without the extra recording. */
+static void
+test_anatomy_image_flush(void)
+{
+   uint8_t baseline[64];
+   size_t len = 0;
+   for (unsigned enabled = 0; enabled < 2; ++enabled) {
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G15S, 15, 2, false);
+      if (enabled) {
+         f.dev.frame_anatomy = (struct hk_frame_anatomy *)(uintptr_t)1;
+         f.cs.anatomy_cdm_detail = true;
+      }
+
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      record_memory_barrier(&f, comp, VK_ACCESS_2_SHADER_WRITE_BIT, comp,
+                            VK_ACCESS_2_SHADER_READ_BIT);
+      record_app_launch(&f, false);
+      assert(f.cs.pending_image_write_flush && !f.cs.stats.flushes);
+      if (enabled) {
+         const char *log = f.cs.anatomy_cdm.data;
+         assert(log && strstr(log, " B=1:0:0 M="));
+         assert(strstr(log, " arm=image") && !strstr(log, " F="));
+      }
+
+      /* A read-only texture consumer, then a memory-scope upgrade and a
+       * request already satisfied by that strong record. */
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, true, false, false, false);
+      assert(f.cs.stats.flushes == 1 && !f.cs.pending_image_write_flush);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+      assert(f.cs.stats.flushes == 1);
+      const size_t bytes = (uint8_t *)f.cs.current - f.stream;
+      if (enabled) {
+         const char *log = f.cs.anatomy_cdm.data;
+         assert(!f.cs.anatomy_cdm_partial);
+         assert(strstr(log, " arm=image prep=--is F=weak:0 U=1"));
+         assert(!strstr(strstr(log, " F=") + 1, " F="));
+         assert(!strstr(strstr(log, " U=") + 1, " U="));
+         assert(len == bytes && !memcmp(baseline, f.stream, len));
+      } else {
+         assert(!f.cs.anatomy_cdm.size && !f.cs.anatomy_cdm.data);
+         assert(bytes && bytes <= sizeof(baseline));
+         len = bytes;
+         memcpy(baseline, f.stream, bytes);
+      }
+      util_dynarray_fini(&f.cs.anatomy_cdm);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 /* Optimal-only image writes in an open AGX3 CDM stream (non-meta shader with
  * writes_images && !reads_texel_buffers) keep compute barriers weak across
  * subsequent pure-SSBO dispatches via pending_image_write_flush, materializing
@@ -15337,6 +15392,7 @@ main(void)
    test_agx2_meta_overlap_and_global_store_coalescing();
    test_agx3_mip_chain_coherent_xfer_coalescing();
    test_agx3_defer_gfx_visibility_flush();
+   test_anatomy_image_flush();
    test_agx3_defer_optimal_image_write_flush();
    test_agx3_read_only_vdm_src_and_mem_write_dst();
    test_m5_preamble_end_stream_flush();

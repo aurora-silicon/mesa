@@ -1162,6 +1162,16 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
        * and strong barriers, and retaining the weak record buys no ordering
        * while making the control stream larger. A strong record that lacks
        * the requested memory scope is strengthened the same way. */
+      if (unlikely(cs->anatomy_cdm_detail)) {
+         if (upgrade_strong)
+            hk_frame_anatomy_cdm_event(cs, "U=1");
+         else
+            hk_frame_anatomy_cdm_event(
+               cs, "F=%s:%u",
+               cs->current == cs->weak_barrier_end ? "weak" : "new",
+               memory_scope);
+      }
+
       if (upgrade_strong || cs->current == cs->weak_barrier_end) {
          memcpy((uint8_t *)cs->current - sizeof(packed), packed,
                 sizeof(packed));
@@ -1408,6 +1418,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
+   if (unlikely(cs->anatomy_cdm_detail))
+      hk_frame_anatomy_cdm_event(cs, "end=%u", cs->pending_image_write_flush);
    const bool indirect_geom_flush = cs->pending_indirect_geom_flush;
    const bool gfx_vis_alias = cs->pending_gfx_visibility_alias;
    const bool pre_gfx_overlap_pending =
@@ -1540,6 +1552,8 @@ hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(cs->anatomy_cdm_detail))
+      hk_frame_anatomy_cdm_event(cs, "gfx=%u", cs->pending_image_write_flush);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
    const bool alias_scope =
@@ -3449,11 +3463,17 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool flush_image_write =
       cs->pending_image_write_flush &&
       (needs_flush || writes_images || meta_blocks_image_defer);
-   if (flush_xfer || flush_memory_read || flush_image_write ||
-       (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
-                        cs->pending_ssbo_image_flush))) {
+   const bool flush_ssbo =
+      needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
+                      cs->pending_ssbo_image_flush);
+   if (flush_xfer || flush_memory_read || flush_image_write || flush_ssbo) {
       const bool flush_mem = alias_scope || cs->pending_gfx_visibility_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
+         if (unlikely(cs->anatomy_cdm_detail))
+            hk_frame_anatomy_cdm_event(
+               cs, "prep=%c%c%c%c", flush_xfer ? 'x' : '-',
+               flush_memory_read ? 'm' : '-', flush_image_write ? 'i' : '-',
+               flush_ssbo ? 's' : '-');
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, flush_mem);
       }
@@ -3583,6 +3603,8 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
        hk_cdm_flush_recorded(dev)) {
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (hk_cdm_pack_visibility_flush(dev, true, packed)) {
+         if (unlikely(cs->anatomy_cdm_detail))
+            hk_frame_anatomy_cdm_event(cs, "U=indirect");
          memcpy(cs->pending_indirect_geom_word, packed, sizeof(packed));
          if (cs->current == cs->strong_flush_end &&
              (uint8_t *)cs->pending_indirect_geom_word ==
@@ -3595,6 +3617,8 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
    }
 
    if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
+      if (unlikely(cs->anatomy_cdm_detail))
+         hk_frame_anatomy_cdm_event(cs, "indirect");
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;

@@ -125,11 +125,62 @@ test_rt_ops(void)
    return 0;
 }
 
+static int
+test_cdm_detail(void)
+{
+   struct hk_cmd_buffer cmd = {0};
+   struct hk_cs cs = {
+      .type = HK_CS_CDM,
+      .cmd = &cmd,
+      .anatomy_cdm_detail = true,
+   };
+   struct hk_shader shaders[HK_FA_FS_MAX + 1] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+      shaders[i].anatomy_hash_valid = true;
+      shaders[i].anatomy_hash = i;
+      shaders[i].info.writes_images = true;
+      cmd.state.as_build_recording = i == 0;
+      cmd.state.cs.descriptors.root.cs.trace_rays_addr = i == 1;
+      hk_frame_anatomy_note_fs(&cs, &shaders[i]);
+      hk_frame_anatomy_note_grid(&cs, &shaders[i], 256, 4, false);
+   }
+   CHECK(cs.anatomy_fs_other == 1);
+   CHECK(strstr(cs.anatomy_cdm.data, " L=00000000:-w-----A-:256:4"
+                                     " L=00000001:-w----R--:256:4"));
+   CHECK(strstr(cs.anatomy_cdm.data, " L=00000004:-w-------:256:4"));
+
+   const VkImageMemoryBarrier2 image = {
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 3, 4, 5},
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &image,
+   };
+   hk_frame_anatomy_cdm_barrier(&cs, &dep);
+   CHECK(strstr(cs.anatomy_cdm.data, " B=0:0:1 I="));
+   CHECK(strstr(cs.anatomy_cdm.data,
+                ":1:2:3:4:5:1:5:800:400000000:800:100000000"));
+   CHECK(!cs.anatomy_cdm_partial);
+   for (unsigned i = 0; i < 1024; ++i)
+      hk_frame_anatomy_cdm_barrier(&cs, &dep);
+   CHECK(cs.anatomy_cdm_partial && cs.anatomy_cdm.size < 16384);
+   CHECK(cs.anatomy_cdm.size == strlen(cs.anatomy_cdm.data));
+   util_dynarray_fini(&cs.anatomy_cdm);
+   return 0;
+}
+
 int
 main(void)
 {
    CHECK(test_shader_hash() == 0);
    CHECK(test_rt_ops() == 0);
+   CHECK(test_cdm_detail() == 0);
 
    /* 1. Ordinary compute stream: rq=0 m5_rq=0 and no M5 RT phase tags. */
    struct hk_cs plain = {0};
@@ -179,6 +230,7 @@ main(void)
    struct hk_cmd_buffer cmd = {0};
    struct hk_cs as_cs = {0};
    as_cs.cmd = &cmd;
+   as_cs.anatomy_cdm_detail = true;
    cmd.state.anatomy_as_mode = HK_FA_AS_MODE_BUILD;
    hk_frame_anatomy_note_m5_rt(&as_cs, false, false, cmd.state.anatomy_as_mode);
    hk_frame_anatomy_note_precomp(&as_cs, 7, agx_1d(64));
@@ -188,6 +240,8 @@ main(void)
    hk_frame_anatomy_note_precomp(&as_cs, 8, agx_1d(32));
    CHECK(as_cs.anatomy_m5_as_build == 3);
    CHECK(as_cs.anatomy_m5_as_update == 2);
+   CHECK(!strcmp(as_cs.anatomy_cdm.data, " pre=7 pre=8"));
+   util_dynarray_fini(&as_cs.anatomy_cdm);
 
    hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 3, 0, 2, &as_cs,
                                    false, 0);
@@ -237,6 +291,7 @@ main(void)
    a.pack_dispatches = 1;
    b.sib_indirect = true;
    hk_cs_merge_cdm_until(&a, &b, b.current);
+   CHECK(a.anatomy_cdm_partial);
    CHECK(a.pack_dispatches == 1);
    CHECK(a.placement_ops == 0);
    CHECK(a.m5_native_rq);

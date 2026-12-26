@@ -4195,6 +4195,10 @@ struct hk_cs {
    uint32_t anatomy_bar_flush_alias;
    uint32_t anatomy_bar_flush_images;
    uint32_t anatomy_bar_flush_other;
+   /* A merge may fold two barrier records. Never present the first stream's
+    * recording as the order of the combined command. */
+   bool anatomy_cdm_detail;
+   bool anatomy_cdm_partial;
 
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
@@ -4438,6 +4442,8 @@ struct hk_cs {
    /* Classic/HAL200 DEPTH_BIAS_SCISSOR PPP word sites for submit-time table
     * merging in hk_render_pack_runs(). */
    struct util_dynarray dbias_scissor_sites;
+   /* Ordered profiler events, recording only. */
+   struct util_dynarray anatomy_cdm;
 };
 
 /* One vkCmdCopyQueryPoolResults of timestamp queries, with the table its
@@ -5523,6 +5529,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
    a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
    a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
+   a->anatomy_cdm_partial = true;
    a->anatomy_api_barriers += b->anatomy_api_barriers;
    a->anatomy_api_mem += b->anatomy_api_mem;
    a->anatomy_api_buf += b->anatomy_api_buf;
@@ -8898,12 +8905,14 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->scissor = UTIL_DYNARRAY_INIT;
       cs->depth_bias = UTIL_DYNARRAY_INIT;
       cs->dbias_scissor_sites = UTIL_DYNARRAY_INIT;
+      cs->anatomy_cdm = UTIL_DYNARRAY_INIT;
    }
    memset(cs, 0,
           compute ? offsetof(struct hk_cs, tib)
                   : offsetof(struct hk_cs, m5_ppp_emitted));
    cs->cmd = cmd;
    cs->type = compute ? HK_CS_CDM : HK_CS_VDM;
+   cs->anatomy_cdm_detail = compute && dev->anatomy_cdm_detail;
    cs->addr = root.gpu;
    cs->start = root.cpu;
    cs->root_size = initial_size;
@@ -10021,6 +10030,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->scissor);
    util_dynarray_fini(&cs->depth_bias);
    util_dynarray_fini(&cs->dbias_scissor_sites);
+   util_dynarray_fini(&cs->anatomy_cdm);
    util_dynarray_fini(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
@@ -10089,6 +10099,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
    hk_cs_recycle_dynarray(&cs->dbias_scissor_sites);
+   hk_cs_recycle_dynarray(&cs->anatomy_cdm);
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
