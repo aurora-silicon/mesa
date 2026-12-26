@@ -68,10 +68,13 @@
 #include <sys/sysinfo.h>
 #endif
 #ifdef _WIN32
+#include <errno.h>
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
 #include "aurora/lib/agx_d3dkmt_bridge.h"
 #include "aurora/lib/agx_bridge_vma.h"
+#include "hk_device.h"
+#include "vk_common_entrypoints.h"
 #endif
 
 static uint32_t
@@ -268,6 +271,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* honeykrisp-h1-execution.md SS2.2 row P2: fd-based external
        * fence/memory/semaphore -- Linux-only. */
       .KHR_external_fence_fd = true,
+#else
+      .KHR_external_fence_win32 = true,
 #endif
       .KHR_external_memory = true,
 #ifndef _WIN32
@@ -278,6 +283,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore = true,
 #ifndef _WIN32
       .KHR_external_semaphore_fd = true,
+#else
+      .KHR_external_semaphore_win32 = true,
 #endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric =
@@ -908,12 +915,14 @@ hk_get_device_features(
        * pixel-rate fragments splitting one MSAA pixel overlap
        * (fragment_shader_interlock.basic.*.pixel_*.4xaa.no_sample_shading).
        * At one sample per pixel both interlocks are the same. vkd3d-proton
-       * needs both for rasterizer ordered views, and with them for feature
-       * level 12_1, so it is told of both.
+       * and AuroraD3D12 need both for rasterizer ordered views, and with them
+       * for feature level 12_1, so they are told of both.
        */
       .fragmentShaderPixelInterlock =
          supported_extensions->EXT_fragment_shader_interlock &&
-         instance->drirc.misc.pixel_interlock_by_sample,
+         (instance->drirc.misc.pixel_interlock_by_sample ||
+          (instance->vk.app_info.engine_name &&
+           strcmp(instance->vk.app_info.engine_name, "AuroraD3D12") == 0)),
       .fragmentShaderShadingRateInterlock = false,
 
       /* VK_EXT_custom_border_color */
@@ -3200,6 +3209,163 @@ fail_fd:
 #endif /* HAVE_LIBDRM */
 
 #ifdef _WIN32
+static VkResult (*hk_win32_base_syncobj_init)(struct vk_device *device,
+                                              struct vk_sync *sync,
+                                              uint64_t initial_value);
+
+static void
+hk_win32_clear_host_seq(struct vk_device *vk_dev, struct vk_drm_syncobj *sobj)
+{
+   simple_mtx_lock(&vk_dev->host_seq_mtx);
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq_seen = 0;
+   sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
+   sobj->host_seq_gen++;
+   if (unlikely(sobj->host_seq_gen == 0))
+      sobj->host_seq_gen = 1;
+   simple_mtx_unlock(&vk_dev->host_seq_mtx);
+}
+
+static VkResult
+hk_win32_syncobj_init(struct vk_device *vk_dev, struct vk_sync *sync,
+                      uint64_t initial_value)
+{
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_SHAREABLE))
+      return hk_win32_base_syncobj_init(vk_dev, sync, initial_value);
+
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+   const bool is_timeline = (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) != 0;
+
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq_seen = 0;
+   sobj->host_seq_gen = 0;
+   sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
+
+   int err = agx_d3dkmt_syncobj_create_shared(&dev->dev, is_timeline,
+                                              initial_value, &sobj->syncobj);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_create_shared failed: errno=%d",
+                       errno);
+   }
+
+   /* Mark shared immediately so vk_sync_set_win32_export_params() succeeds and
+    * neither vk_sync nor hk_gpu_waits caches process-local completion state. */
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHARED);
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_set_export_params(struct vk_device *vk_dev,
+                                   struct vk_sync *sync,
+                                   const void *security_attributes,
+                                   uint32_t access, const wchar_t *name)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+
+   int err = agx_d3dkmt_syncobj_set_win32_export_params(
+      &dev->dev, sobj->syncobj, security_attributes, access, name);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_set_win32_export_params failed: "
+                       "errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_export_win32(struct vk_device *vk_dev, struct vk_sync *sync,
+                              void **handle)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+
+   hk_gpu_waits_forget_destroyed(dev, sync, NULL);
+   hk_win32_clear_host_seq(vk_dev, sobj);
+
+   int err = agx_d3dkmt_syncobj_export_win32(&dev->dev, sobj->syncobj, handle);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_export_win32 failed: errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_import_win32(struct vk_device *vk_dev, struct vk_sync *sync,
+                              void *handle, const wchar_t *name)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+   const bool is_timeline = (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) != 0;
+
+   hk_gpu_waits_forget_destroyed(dev, sync, NULL);
+   hk_win32_clear_host_seq(vk_dev, sobj);
+
+   int err = agx_d3dkmt_syncobj_import_win32(&dev->dev, sobj->syncobj,
+                                             is_timeline, handle, name);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_import_win32 failed: errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetPhysicalDeviceExternalFenceProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
+   VkExternalFenceProperties *pExternalFenceProperties)
+{
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
+
+   if (pExternalFenceInfo->handleType ==
+          VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
+       pdev->syncobj_sync_type.import_win32_handle &&
+       pdev->syncobj_sync_type.export_win32_handle) {
+      pExternalFenceProperties->exportFromImportedHandleTypes =
+         VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+      pExternalFenceProperties->compatibleHandleTypes =
+         VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+      pExternalFenceProperties->externalFenceFeatures =
+         VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT |
+         VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+      return;
+   }
+
+   vk_common_GetPhysicalDeviceExternalFenceProperties(
+      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetPhysicalDeviceExternalFencePropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
+   VkExternalFenceProperties *pExternalFenceProperties)
+{
+   hk_GetPhysicalDeviceExternalFenceProperties(
+      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
 VkResult
 hk_create_win_physical_device(struct vk_instance *_instance,
                               const struct agx_kmt_luid *luid,
@@ -3250,6 +3416,16 @@ hk_create_win_physical_device(struct vk_instance *_instance,
    }
    os.syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(probe);
    probe->finalize(probe);
+
+   /* Wire Win32 NT-handle external semaphore/fence interop onto the D3DKMT
+    * syncobj type while keeping finish == vk_drm_syncobj_finish so
+    * vk_sync_type_is_drm_syncobj() continues to hold. */
+   hk_win32_base_syncobj_init = os.syncobj_sync_type.init;
+   os.syncobj_sync_type.init = hk_win32_syncobj_init;
+   os.syncobj_sync_type.set_win32_export_params =
+      hk_win32_syncobj_set_export_params;
+   os.syncobj_sync_type.export_win32_handle = hk_win32_syncobj_export_win32;
+   os.syncobj_sync_type.import_win32_handle = hk_win32_syncobj_import_win32;
 
    result = hk_physical_device_init_common(instance, pdev, &os);
    if (result != VK_SUCCESS)

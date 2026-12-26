@@ -29,6 +29,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "agxw_bridge_core.h" /* the ws->device sentinel helpers + registry */
@@ -108,6 +109,27 @@ enum agx_d3dkmt_bridge_wait_stage {
 void agx_d3dkmt_bridge_log_paging_wait(
    const struct agx_d3dkmt_winsys *ws,
    enum agx_d3dkmt_bridge_wait_stage stage, uint64_t fence_value, int result);
+
+#ifdef _WIN32
+/*
+ * Win32 NT-handle external semaphore/fence interop backed by D3DKMT shared
+ * monitored fences (VK_KHR_external_semaphore_win32 /
+ * VK_KHR_external_fence_win32).
+ */
+int agx_d3dkmt_syncobj_create_shared(struct agx_device *dev, bool is_timeline,
+                                     uint64_t initial_value,
+                                     uint32_t *out_handle);
+int agx_d3dkmt_syncobj_set_win32_export_params(struct agx_device *dev,
+                                               uint32_t handle,
+                                               const void *security_attributes,
+                                               uint32_t access,
+                                               const wchar_t *name);
+int agx_d3dkmt_syncobj_export_win32(struct agx_device *dev, uint32_t handle,
+                                    void **out_handle);
+int agx_d3dkmt_syncobj_import_win32(struct agx_device *dev, uint32_t handle,
+                                    bool is_timeline, void *nt_handle,
+                                    const wchar_t *name);
+#endif
 
 #ifdef __cplusplus
 }

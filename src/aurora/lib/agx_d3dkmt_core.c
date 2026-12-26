@@ -1293,14 +1293,31 @@ agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
    return false;
 }
 
+static bool
+d3d12_is_agx3_dxr_variant(uint32_t gpu_generation, uint32_t gpu_variant)
+{
+   if (gpu_generation == 15u || gpu_generation == 16u)
+      return d3d12_is_native_g15_variant(gpu_variant);
+
+   if (gpu_generation == 17u)
+      return gpu_variant == 'P' || gpu_variant == 'G' || gpu_variant == 'S' ||
+             gpu_variant == 'C' || gpu_variant == 'D';
+
+   if (gpu_generation >= 18u)
+      return gpu_variant == 'G' || gpu_variant == 'S' || gpu_variant == 'C' ||
+             gpu_variant == 'D';
+
+   return false;
+}
+
 bool
 agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity, bool env_enabled,
                                           uint32_t gpu_generation,
                                           uint32_t gpu_variant)
 {
-   if (!env_enabled || !has_identity)
+   if (!env_enabled || !has_identity || gpu_generation < 15u)
       return false;
-   return gpu_generation == 15u && d3d12_is_native_g15_variant(gpu_variant);
+   return d3d12_is_agx3_dxr_variant(gpu_generation, gpu_variant);
 }
 
 bool

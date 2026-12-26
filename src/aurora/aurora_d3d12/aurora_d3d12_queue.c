@@ -1102,9 +1102,251 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
    ReleaseSRWLockExclusive(&q->exec_lock);
 }
 
-/* Reserved resources are backed eagerly with full DEFAULT memory at creation
- * (see create_heap_and_resource_common), so tile mapping updates only need to
- * preserve queue ordering between prior and subsequent GPU work. */
+struct aurora_tile_range_iter {
+   struct aurora_d3d12_heap *heap;
+   UINT num_ranges;
+   const D3D12DDI_TILE_RANGE_FLAGS *flags;
+   const UINT *heap_offs;
+   const UINT *counts;
+   UINT idx;
+   UINT rem;
+   UINT cur_heap_tile;
+   D3D12DDI_TILE_RANGE_FLAGS cur_flag;
+   bool started;
+};
+
+static void
+tile_range_iter_init(struct aurora_tile_range_iter *it,
+                     struct aurora_d3d12_heap *heap, UINT num_ranges,
+                     const D3D12DDI_TILE_RANGE_FLAGS *flags,
+                     const UINT *heap_offs, const UINT *counts)
+{
+   memset(it, 0, sizeof(*it));
+   it->heap = heap;
+   it->num_ranges = num_ranges;
+   it->flags = flags;
+   it->heap_offs = heap_offs;
+   it->counts = counts;
+}
+
+static bool
+tile_range_iter_next(struct aurora_tile_range_iter *it, bool *out_skip,
+                     VkDeviceMemory *out_mem, uint64_t *out_off)
+{
+   *out_skip = false;
+   *out_mem = VK_NULL_HANDLE;
+   *out_off = 0;
+
+   if (it->num_ranges == 0) {
+      if (!it->started) {
+         it->started = true;
+         it->cur_heap_tile = 0;
+      }
+      if (!it->heap || !it->heap->vk_mem) {
+         return true;
+      }
+      uint64_t off = (uint64_t)it->cur_heap_tile * 65536u;
+      it->cur_heap_tile++;
+      if (off + 65536u <= it->heap->size) {
+         *out_mem = it->heap->vk_mem;
+         *out_off = off;
+      }
+      return true;
+   }
+
+   while (!it->started || it->rem == 0) {
+      if (it->started)
+         it->idx++;
+      if (it->idx >= it->num_ranges)
+         return false;
+      it->started = true;
+      it->cur_flag = it->flags ? it->flags[it->idx] : D3D12DDI_TILE_RANGE_FLAG_NONE;
+      it->cur_heap_tile = it->heap_offs ? it->heap_offs[it->idx] : 0u;
+      it->rem = it->counts ? it->counts[it->idx] : UINT32_MAX;
+   }
+
+   it->rem--;
+   if (it->cur_flag & D3D12DDI_TILE_RANGE_FLAG_SKIP) {
+      *out_skip = true;
+      return true;
+   }
+   if ((it->cur_flag & D3D12DDI_TILE_RANGE_FLAG_NULL) ||
+       !it->heap || !it->heap->vk_mem) {
+      return true;
+   }
+   uint64_t off = (uint64_t)it->cur_heap_tile * 65536u;
+   if (!(it->cur_flag & D3D12DDI_TILE_RANGE_FLAG_REUSE_SINGLE_TILE))
+      it->cur_heap_tile++;
+   if (off + 65536u <= it->heap->size) {
+      *out_mem = it->heap->vk_mem;
+      *out_off = off;
+   }
+   return true;
+}
+
+static uint32_t
+sparse_img_subresource_tile_dims(const struct aurora_d3d12_resource *res,
+                                 uint32_t subresource, uint32_t *out_tx,
+                                 uint32_t *out_ty, uint32_t *out_tz,
+                                 uint32_t *out_mip, uint32_t *out_layer,
+                                 uint32_t *out_mw, uint32_t *out_mh,
+                                 uint32_t *out_md, bool *out_packed)
+{
+   const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+   const bool is_3d = (res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D);
+   const uint32_t arrays =
+      is_3d ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+   const uint32_t mip = subresource % mips;
+   const uint32_t layer = subresource / mips;
+   const uint32_t tw = res->sparse_tile_w ? res->sparse_tile_w : 1u;
+   const uint32_t th = res->sparse_tile_h ? res->sparse_tile_h : 1u;
+   const uint32_t td = res->sparse_tile_d ? res->sparse_tile_d : 1u;
+   const uint32_t w0 = (uint32_t)(res->desc.Width ? res->desc.Width : 1u);
+   const uint32_t h0 = res->desc.Height ? res->desc.Height : 1u;
+   const uint32_t d0 =
+      is_3d ? (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u) : 1u;
+
+   if (out_mip) *out_mip = mip;
+   if (out_layer) *out_layer = layer < arrays ? layer : (arrays - 1u);
+
+   if (mip >= res->sparse_first_packed_mip) {
+      if (out_packed) *out_packed = true;
+      if (out_tx) *out_tx = res->sparse_packed_tiles;
+      if (out_ty) *out_ty = 1u;
+      if (out_tz) *out_tz = 1u;
+      if (out_mw) *out_mw = 1u;
+      if (out_mh) *out_mh = 1u;
+      if (out_md) *out_md = 1u;
+      return res->sparse_packed_tiles;
+   }
+
+   uint32_t mw = w0 >> mip; if (mw < 1u) mw = 1u;
+   uint32_t mh = h0 >> mip; if (mh < 1u) mh = 1u;
+   uint32_t md = is_3d ? (d0 >> mip) : 1u; if (md < 1u) md = 1u;
+   uint32_t tx = (mw + tw - 1u) / tw;
+   uint32_t ty = (mh + th - 1u) / th;
+   uint32_t tz = (md + td - 1u) / td;
+   if (out_packed) *out_packed = false;
+   if (out_tx) *out_tx = tx;
+   if (out_ty) *out_ty = ty;
+   if (out_tz) *out_tz = tz;
+   if (out_mw) *out_mw = mw;
+   if (out_mh) *out_mh = mh;
+   if (out_md) *out_md = md;
+   return tx * ty * tz;
+}
+
+static uint32_t
+sparse_img_linear_tile_index(const struct aurora_d3d12_resource *res,
+                             uint32_t subresource, uint32_t x, uint32_t y,
+                             uint32_t z)
+{
+   const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+   const bool is_3d = (res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D);
+   const uint32_t arrays =
+      is_3d ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+   const uint32_t mip = subresource % mips;
+   const uint32_t layer = subresource / mips;
+   if (layer >= arrays)
+      return UINT32_MAX;
+
+   uint64_t std_per_slice = 0;
+   uint64_t mip_off = 0;
+   for (uint32_t m = 0; m < res->sparse_first_packed_mip && m < mips; m++) {
+      uint32_t tx, ty, tz;
+      uint32_t cnt = sparse_img_subresource_tile_dims(
+         res, m, &tx, &ty, &tz, NULL, NULL, NULL, NULL, NULL, NULL);
+      if (m == mip)
+         mip_off = std_per_slice;
+      std_per_slice += cnt;
+   }
+
+   if (mip >= res->sparse_first_packed_mip) {
+      if (x >= res->sparse_packed_tiles)
+         return UINT32_MAX;
+      uint64_t tail_base = std_per_slice * arrays;
+      uint64_t slice_off = res->sparse_mip_tail_single
+                              ? 0u : (uint64_t)layer * res->sparse_packed_tiles;
+      uint64_t idx = tail_base + slice_off + x;
+      return idx < res->tile_count ? (uint32_t)idx : UINT32_MAX;
+   }
+
+   uint32_t tx, ty, tz;
+   sparse_img_subresource_tile_dims(res, subresource, &tx, &ty, &tz, NULL, NULL,
+                                    NULL, NULL, NULL, NULL);
+   if (x >= tx || y >= ty || z >= tz)
+      return UINT32_MAX;
+   uint64_t idx = (uint64_t)layer * std_per_slice + mip_off +
+                  ((uint64_t)z * ty + y) * tx + x;
+   return idx < res->tile_count ? (uint32_t)idx : UINT32_MAX;
+}
+
+static bool
+sparse_buf_append_bind(VkSparseMemoryBind **arr, uint32_t *cnt, uint32_t *cap,
+                       uint64_t res_off, VkDeviceMemory mem, uint64_t mem_off)
+{
+   if (*cnt > 0) {
+      VkSparseMemoryBind *prev = &(*arr)[*cnt - 1u];
+      if (prev->resourceOffset + prev->size == res_off &&
+          prev->memory == mem &&
+          (mem == VK_NULL_HANDLE || prev->memoryOffset + prev->size == mem_off)) {
+         prev->size += 65536u;
+         return true;
+      }
+   }
+   if (*cnt == *cap) {
+      uint32_t ncap = *cap ? *cap * 2u : 32u;
+      VkSparseMemoryBind *narr = (VkSparseMemoryBind *)realloc(
+         *arr, (size_t)ncap * sizeof(*narr));
+      if (!narr)
+         return false;
+      *arr = narr;
+      *cap = ncap;
+   }
+   (*arr)[(*cnt)++] = (VkSparseMemoryBind){
+      .resourceOffset = res_off,
+      .size = 65536u,
+      .memory = mem,
+      .memoryOffset = mem ? mem_off : 0u,
+      .flags = 0,
+   };
+   return true;
+}
+
+static bool
+sparse_img_append_bind(VkSparseImageMemoryBind **arr, uint32_t *cnt,
+                       uint32_t *cap, const VkSparseImageMemoryBind *b)
+{
+   if (*cnt == *cap) {
+      uint32_t ncap = *cap ? *cap * 2u : 32u;
+      VkSparseImageMemoryBind *narr = (VkSparseImageMemoryBind *)realloc(
+         *arr, (size_t)ncap * sizeof(*narr));
+      if (!narr)
+         return false;
+      *arr = narr;
+      *cap = ncap;
+   }
+   (*arr)[(*cnt)++] = *b;
+   return true;
+}
+
+static void
+sparse_submit_binds(struct aurora_d3d12_device *dev,
+                    const VkBindSparseInfo *bind_info)
+{
+   if (!dev || !dev->hk_ready || !dev->vkt || !dev->vkt->QueueBindSparse)
+      return;
+   VkQueue sq = dev->vk_queues[AURORA_QCLASS_DIRECT][0];
+   SRWLOCK *slock = dev->vk_queue_lock_ptrs[AURORA_QCLASS_DIRECT][0];
+   if (!sq || !slock)
+      return;
+   AcquireSRWLockExclusive(slock);
+   VkResult vr = dev->vkt->QueueBindSparse(sq, 1, bind_info, VK_NULL_HANDLE);
+   ReleaseSRWLockExclusive(slock);
+   if (vr != VK_SUCCESS)
+      aurora_d3d12_log("QueueBindSparse failed vr=%d", (int)vr);
+}
+
 static VOID APIENTRY
 aurora_d3d12_UpdateTileMappings(
    D3D12DDI_HCOMMANDQUEUE hQ, D3D12DDI_HRESOURCE hRes, UINT NumRegions,
@@ -1114,14 +1356,232 @@ aurora_d3d12_UpdateTileMappings(
    const UINT *pHeapOffs, const UINT *pCounts,
    D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
+   (void)Flags;
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   struct aurora_d3d12_resource *res =
+      (struct aurora_d3d12_resource *)hRes.pDrvPrivate;
+   struct aurora_d3d12_heap *heap =
+      (struct aurora_d3d12_heap *)hHeap.pDrvPrivate;
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
-   (void)hRes; (void)NumRegions; (void)pCoords; (void)pSizes;
-   (void)hHeap; (void)NumRanges; (void)pFlags; (void)pHeapOffs; (void)pCounts;
-   (void)Flags;
+   if (!q || !q->dev || !res || !res->is_sparse_vk || NumRegions == 0)
+      return;
+
+   struct aurora_d3d12_device *dev = q->dev;
+   struct aurora_tile_range_iter it;
+   tile_range_iter_init(&it, heap, NumRanges, pFlags, pHeapOffs, pCounts);
+
+   AcquireSRWLockExclusive(&res->tile_lock);
+   if (res->is_buffer && res->vk_buffer) {
+      VkSparseMemoryBind *binds = NULL;
+      uint32_t bind_cnt = 0, bind_cap = 0;
+
+      for (UINT r = 0; r < NumRegions; r++) {
+         uint32_t start_t = pCoords ? pCoords[r].X : 0u;
+         uint32_t count_t = pSizes
+            ? pSizes[r].NumTiles
+            : (res->tile_count > start_t ? res->tile_count - start_t : 0u);
+         for (uint32_t i = 0; i < count_t; i++) {
+            bool skip = false;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            uint64_t moff = 0;
+            if (!tile_range_iter_next(&it, &skip, &mem, &moff))
+               break;
+            uint32_t t = start_t + i;
+            if (skip || t >= res->tile_count)
+               continue;
+            if (res->tile_bindings) {
+               res->tile_bindings[t].vk_mem = mem;
+               res->tile_bindings[t].mem_offset = mem ? moff : 0u;
+            }
+            if (!sparse_buf_append_bind(&binds, &bind_cnt, &bind_cap,
+                                        (uint64_t)t * 65536u, mem, moff))
+               break;
+         }
+      }
+
+      if (bind_cnt > 0) {
+         VkSparseBufferMemoryBindInfo sbi = {
+            .buffer = res->vk_buffer,
+            .bindCount = bind_cnt,
+            .pBinds = binds,
+         };
+         VkBindSparseInfo bsi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .bufferBindCount = 1,
+            .pBufferBinds = &sbi,
+         };
+         sparse_submit_binds(dev, &bsi);
+      }
+      free(binds);
+   } else if (!res->is_buffer && res->vk_image) {
+      const uint32_t mips = res->desc.MipLevels ? res->desc.MipLevels : 1u;
+      const bool is_3d = (res->desc.ResourceType == D3D12DDI_RT_TEXTURE3D);
+      const uint32_t arrays =
+         is_3d ? 1u : (res->desc.DepthOrArraySize ? res->desc.DepthOrArraySize : 1u);
+      const uint32_t total_subs = mips * arrays;
+      const VkImageAspectFlags aspect =
+         aurora_d3d12_format_is_depth_stencil(res->desc.Format)
+            ? (VK_IMAGE_ASPECT_DEPTH_BIT |
+               (aurora_d3d12_format_has_stencil(res->desc.Format)
+                   ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
+            : VK_IMAGE_ASPECT_COLOR_BIT;
+      const uint32_t tw = res->sparse_tile_w ? res->sparse_tile_w : 1u;
+      const uint32_t th = res->sparse_tile_h ? res->sparse_tile_h : 1u;
+      const uint32_t td = res->sparse_tile_d ? res->sparse_tile_d : 1u;
+
+      VkSparseImageMemoryBind *img_binds = NULL;
+      uint32_t img_cnt = 0, img_cap = 0;
+      VkSparseMemoryBind *op_binds = NULL;
+      uint32_t op_cnt = 0, op_cap = 0;
+
+      for (UINT r = 0; r < NumRegions; r++) {
+         uint32_t sub = pCoords ? pCoords[r].Subresource : 0u;
+         uint32_t sx = pCoords ? pCoords[r].X : 0u;
+         uint32_t sy = pCoords ? pCoords[r].Y : 0u;
+         uint32_t sz = pCoords ? pCoords[r].Z : 0u;
+         const bool use_box = pSizes && pSizes[r].UseBox;
+
+         if (use_box) {
+            uint32_t bw = pSizes[r].Width;
+            uint32_t bh = pSizes[r].Height ? pSizes[r].Height : 1u;
+            uint32_t bd = pSizes[r].Depth ? pSizes[r].Depth : 1u;
+            uint32_t tx, ty, tz, mip, layer, mw, mh, md;
+            bool packed = false;
+            sparse_img_subresource_tile_dims(
+               res, sub, &tx, &ty, &tz, &mip, &layer, &mw, &mh, &md, &packed);
+            for (uint32_t dz = 0; dz < bd; dz++) {
+               for (uint32_t dy = 0; dy < bh; dy++) {
+                  for (uint32_t dx = 0; dx < bw; dx++) {
+                     bool skip = false;
+                     VkDeviceMemory mem = VK_NULL_HANDLE;
+                     uint64_t moff = 0;
+                     if (!tile_range_iter_next(&it, &skip, &mem, &moff))
+                        goto done_img_update;
+                     if (skip || sub >= total_subs)
+                        continue;
+                     uint32_t cx = sx + dx, cy = sy + dy, cz = sz + dz;
+                     uint32_t lin = sparse_img_linear_tile_index(res, sub, cx, cy, cz);
+                     if (lin == UINT32_MAX)
+                        continue;
+                     if (res->tile_bindings) {
+                        res->tile_bindings[lin].vk_mem = mem;
+                        res->tile_bindings[lin].mem_offset = mem ? moff : 0u;
+                     }
+                     if (packed) {
+                        uint64_t roff = res->sparse_mip_tail_offset +
+                           (res->sparse_mip_tail_single
+                               ? 0u : (uint64_t)layer * res->sparse_mip_tail_stride) +
+                           (uint64_t)cx * 65536u;
+                        sparse_buf_append_bind(&op_binds, &op_cnt, &op_cap, roff, mem, moff);
+                     } else {
+                        uint32_t ox = cx * tw, oy = cy * th, oz = cz * td;
+                        VkSparseImageMemoryBind sb = {
+                           .subresource = { aspect, mip, layer },
+                           .offset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+                           .extent = {
+                              ox + tw <= mw ? tw : (mw - ox),
+                              oy + th <= mh ? th : (mh - oy),
+                              oz + td <= md ? td : (md - oz),
+                           },
+                           .memory = mem,
+                           .memoryOffset = mem ? moff : 0u,
+                           .flags = 0,
+                        };
+                        sparse_img_append_bind(&img_binds, &img_cnt, &img_cap, &sb);
+                     }
+                  }
+               }
+            }
+         } else {
+            uint32_t rem = pSizes ? pSizes[r].NumTiles : res->tile_count;
+            uint32_t cx = sx, cy = sy, cz = sz;
+            while (rem > 0 && sub < total_subs) {
+               uint32_t tx, ty, tz, mip, layer, mw, mh, md;
+               bool packed = false;
+               sparse_img_subresource_tile_dims(
+                  res, sub, &tx, &ty, &tz, &mip, &layer, &mw, &mh, &md, &packed);
+               if (tx == 0 || ty == 0 || tz == 0 || cx >= tx || cy >= ty || cz >= tz) {
+                  sub = packed ? ((layer + 1u) * mips) : (sub + 1u);
+                  cx = cy = cz = 0;
+                  continue;
+               }
+               bool skip = false;
+               VkDeviceMemory mem = VK_NULL_HANDLE;
+               uint64_t moff = 0;
+               if (!tile_range_iter_next(&it, &skip, &mem, &moff))
+                  goto done_img_update;
+               rem--;
+               uint32_t lin = sparse_img_linear_tile_index(res, sub, cx, cy, cz);
+               if (!skip && lin != UINT32_MAX) {
+                  if (res->tile_bindings) {
+                     res->tile_bindings[lin].vk_mem = mem;
+                     res->tile_bindings[lin].mem_offset = mem ? moff : 0u;
+                  }
+                  if (packed) {
+                     uint64_t roff = res->sparse_mip_tail_offset +
+                        (res->sparse_mip_tail_single
+                            ? 0u : (uint64_t)layer * res->sparse_mip_tail_stride) +
+                        (uint64_t)cx * 65536u;
+                     sparse_buf_append_bind(&op_binds, &op_cnt, &op_cap, roff, mem, moff);
+                  } else {
+                     uint32_t ox = cx * tw, oy = cy * th, oz = cz * td;
+                     VkSparseImageMemoryBind sb = {
+                        .subresource = { aspect, mip, layer },
+                        .offset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+                        .extent = {
+                           ox + tw <= mw ? tw : (mw - ox),
+                           oy + th <= mh ? th : (mh - oy),
+                           oz + td <= md ? td : (md - oz),
+                        },
+                        .memory = mem,
+                        .memoryOffset = mem ? moff : 0u,
+                        .flags = 0,
+                     };
+                     sparse_img_append_bind(&img_binds, &img_cnt, &img_cap, &sb);
+                  }
+               }
+               if (++cx >= tx) {
+                  cx = 0;
+                  if (++cy >= ty) {
+                     cy = 0;
+                     if (++cz >= tz) {
+                        cz = 0;
+                        sub = packed ? ((layer + 1u) * mips) : (sub + 1u);
+                     }
+                  }
+               }
+            }
+         }
+      }
+
+   done_img_update:
+      if (img_cnt > 0 || op_cnt > 0) {
+         VkSparseImageMemoryBindInfo simbi = {
+            .image = res->vk_image,
+            .bindCount = img_cnt,
+            .pBinds = img_binds,
+         };
+         VkSparseImageOpaqueMemoryBindInfo siobi = {
+            .image = res->vk_image,
+            .bindCount = op_cnt,
+            .pBinds = op_binds,
+         };
+         VkBindSparseInfo bsi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .imageOpaqueBindCount = op_cnt > 0 ? 1u : 0u,
+            .pImageOpaqueBinds = op_cnt > 0 ? &siobi : NULL,
+            .imageBindCount = img_cnt > 0 ? 1u : 0u,
+            .pImageBinds = img_cnt > 0 ? &simbi : NULL,
+         };
+         sparse_submit_binds(dev, &bsi);
+      }
+      free(img_binds);
+      free(op_binds);
+   }
+   ReleaseSRWLockExclusive(&res->tile_lock);
 }
 
 static VOID APIENTRY
@@ -1131,13 +1591,256 @@ aurora_d3d12_CopyTileMappings(
    const D3D12DDI_TILED_RESOURCE_COORDINATE *pSrcC,
    const D3D12DDI_TILE_REGION_SIZE *pSize, D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
+   (void)Flags;
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   struct aurora_d3d12_resource *dst =
+      (struct aurora_d3d12_resource *)hDst.pDrvPrivate;
+   struct aurora_d3d12_resource *src =
+      (struct aurora_d3d12_resource *)hSrc.pDrvPrivate;
    if (q) {
       aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
-   (void)hDst; (void)pDstC; (void)hSrc; (void)pSrcC;
-   (void)pSize; (void)Flags;
+   if (!q || !q->dev || !dst || !src || !dst->is_sparse_vk || !src->is_sparse_vk ||
+       !dst->tile_bindings || !src->tile_bindings || dst->is_buffer != src->is_buffer)
+      return;
+
+   struct aurora_d3d12_device *dev = q->dev;
+   if (dst == src) {
+      AcquireSRWLockExclusive(&dst->tile_lock);
+   } else if ((uintptr_t)dst < (uintptr_t)src) {
+      AcquireSRWLockExclusive(&dst->tile_lock);
+      AcquireSRWLockShared(&src->tile_lock);
+   } else {
+      AcquireSRWLockShared(&src->tile_lock);
+      AcquireSRWLockExclusive(&dst->tile_lock);
+   }
+
+   if (dst->is_buffer && dst->vk_buffer) {
+      uint32_t dstart = pDstC ? pDstC->X : 0u;
+      uint32_t sstart = pSrcC ? pSrcC->X : 0u;
+      uint32_t count = pSize ? pSize->NumTiles : dst->tile_count;
+      if (dstart < dst->tile_count && sstart < src->tile_count && count > 0) {
+         if (count > dst->tile_count - dstart)
+            count = dst->tile_count - dstart;
+         if (count > src->tile_count - sstart)
+            count = src->tile_count - sstart;
+
+         /* Snapshot source bindings before mutating (handles dst == src overlap). */
+         struct aurora_d3d12_tile_binding *snap =
+            (struct aurora_d3d12_tile_binding *)malloc(count * sizeof(*snap));
+         VkSparseMemoryBind *binds = NULL;
+         uint32_t bind_cnt = 0, bind_cap = 0;
+         if (snap) {
+            memcpy(snap, &src->tile_bindings[sstart], count * sizeof(*snap));
+            for (uint32_t i = 0; i < count; i++) {
+               uint32_t dt = dstart + i;
+               dst->tile_bindings[dt] = snap[i];
+               if (!sparse_buf_append_bind(&binds, &bind_cnt, &bind_cap,
+                                           (uint64_t)dt * 65536u,
+                                           snap[i].vk_mem, snap[i].mem_offset))
+                  break;
+            }
+            if (bind_cnt > 0) {
+               VkSparseBufferMemoryBindInfo sbi = {
+                  .buffer = dst->vk_buffer,
+                  .bindCount = bind_cnt,
+                  .pBinds = binds,
+               };
+               VkBindSparseInfo bsi = {
+                  .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+                  .bufferBindCount = 1,
+                  .pBufferBinds = &sbi,
+               };
+               sparse_submit_binds(dev, &bsi);
+            }
+            free(binds);
+            free(snap);
+         }
+      }
+   } else if (!dst->is_buffer && dst->vk_image) {
+      const uint32_t dmips = dst->desc.MipLevels ? dst->desc.MipLevels : 1u;
+      const bool d3d = (dst->desc.ResourceType == D3D12DDI_RT_TEXTURE3D);
+      const uint32_t darr =
+         d3d ? 1u : (dst->desc.DepthOrArraySize ? dst->desc.DepthOrArraySize : 1u);
+      const uint32_t dsubs = dmips * darr;
+      const VkImageAspectFlags aspect =
+         aurora_d3d12_format_is_depth_stencil(dst->desc.Format)
+            ? (VK_IMAGE_ASPECT_DEPTH_BIT |
+               (aurora_d3d12_format_has_stencil(dst->desc.Format)
+                   ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
+            : VK_IMAGE_ASPECT_COLOR_BIT;
+      const uint32_t tw = dst->sparse_tile_w ? dst->sparse_tile_w : 1u;
+      const uint32_t th = dst->sparse_tile_h ? dst->sparse_tile_h : 1u;
+      const uint32_t td = dst->sparse_tile_d ? dst->sparse_tile_d : 1u;
+
+      uint32_t dsub = pDstC ? pDstC->Subresource : 0u;
+      uint32_t dx0 = pDstC ? pDstC->X : 0u;
+      uint32_t dy0 = pDstC ? pDstC->Y : 0u;
+      uint32_t dz0 = pDstC ? pDstC->Z : 0u;
+      uint32_t ssub = pSrcC ? pSrcC->Subresource : 0u;
+      uint32_t sx0 = pSrcC ? pSrcC->X : 0u;
+      uint32_t sy0 = pSrcC ? pSrcC->Y : 0u;
+      uint32_t sz0 = pSrcC ? pSrcC->Z : 0u;
+      const bool use_box = pSize && pSize->UseBox;
+      uint32_t bw = use_box ? pSize->Width : (pSize ? pSize->NumTiles : dst->tile_count);
+      uint32_t bh = (use_box && pSize->Height) ? pSize->Height : 1u;
+      uint32_t bd = (use_box && pSize->Depth) ? pSize->Depth : 1u;
+
+      /* Snapshot src tile table when dst == src to avoid overlapping corruption. */
+      struct aurora_d3d12_tile_binding *src_copy = NULL;
+      const struct aurora_d3d12_tile_binding *src_tbl = src->tile_bindings;
+      if (dst == src && src->tile_count > 0) {
+         src_copy = (struct aurora_d3d12_tile_binding *)malloc(
+            src->tile_count * sizeof(*src_copy));
+         if (src_copy) {
+            memcpy(src_copy, src->tile_bindings, src->tile_count * sizeof(*src_copy));
+            src_tbl = src_copy;
+         }
+      }
+
+      VkSparseImageMemoryBind *img_binds = NULL;
+      uint32_t img_cnt = 0, img_cap = 0;
+      VkSparseMemoryBind *op_binds = NULL;
+      uint32_t op_cnt = 0, op_cap = 0;
+
+      if (use_box && dsub < dsubs) {
+         uint32_t dtx, dty, dtz, dmip, dlayer, dmw, dmh, dmd;
+         bool dpacked = false;
+         sparse_img_subresource_tile_dims(
+            dst, dsub, &dtx, &dty, &dtz, &dmip, &dlayer, &dmw, &dmh, &dmd, &dpacked);
+         for (uint32_t oz = 0; oz < bd; oz++) {
+            for (uint32_t oy = 0; oy < bh; oy++) {
+               for (uint32_t ox = 0; ox < bw; ox++) {
+                  uint32_t dlin = sparse_img_linear_tile_index(
+                     dst, dsub, dx0 + ox, dy0 + oy, dz0 + oz);
+                  uint32_t slin = sparse_img_linear_tile_index(
+                     src, ssub, sx0 + ox, sy0 + oy, sz0 + oz);
+                  if (dlin == UINT32_MAX || slin == UINT32_MAX)
+                     continue;
+                  struct aurora_d3d12_tile_binding b = src_tbl[slin];
+                  dst->tile_bindings[dlin] = b;
+                  if (dpacked) {
+                     uint64_t roff = dst->sparse_mip_tail_offset +
+                        (dst->sparse_mip_tail_single
+                            ? 0u : (uint64_t)dlayer * dst->sparse_mip_tail_stride) +
+                        (uint64_t)(dx0 + ox) * 65536u;
+                     sparse_buf_append_bind(&op_binds, &op_cnt, &op_cap,
+                                            roff, b.vk_mem, b.mem_offset);
+                  } else {
+                     uint32_t px = (dx0 + ox) * tw, py = (dy0 + oy) * th, pz = (dz0 + oz) * td;
+                     VkSparseImageMemoryBind sb = {
+                        .subresource = { aspect, dmip, dlayer },
+                        .offset = { (int32_t)px, (int32_t)py, (int32_t)pz },
+                        .extent = {
+                           px + tw <= dmw ? tw : (dmw - px),
+                           py + th <= dmh ? th : (dmh - py),
+                           pz + td <= dmd ? td : (dmd - pz),
+                        },
+                        .memory = b.vk_mem,
+                        .memoryOffset = b.vk_mem ? b.mem_offset : 0u,
+                        .flags = 0,
+                     };
+                     sparse_img_append_bind(&img_binds, &img_cnt, &img_cap, &sb);
+                  }
+               }
+            }
+         }
+      } else if (!use_box) {
+         uint32_t dlin0 = sparse_img_linear_tile_index(dst, dsub, dx0, dy0, dz0);
+         uint32_t slin0 = sparse_img_linear_tile_index(src, ssub, sx0, sy0, sz0);
+         uint32_t rem = bw;
+         if (dlin0 != UINT32_MAX && slin0 != UINT32_MAX) {
+            uint32_t dcx = dx0, dcy = dy0, dcz = dz0;
+            uint32_t cur_s = slin0;
+            while (rem > 0 && dsub < dsubs && cur_s < src->tile_count) {
+               uint32_t dtx, dty, dtz, dmip, dlayer, dmw, dmh, dmd;
+               bool dpacked = false;
+               sparse_img_subresource_tile_dims(
+                  dst, dsub, &dtx, &dty, &dtz, &dmip, &dlayer, &dmw, &dmh, &dmd, &dpacked);
+               if (dtx == 0 || dty == 0 || dtz == 0 || dcx >= dtx || dcy >= dty || dcz >= dtz) {
+                  dsub = dpacked ? ((dlayer + 1u) * dmips) : (dsub + 1u);
+                  dcx = dcy = dcz = 0;
+                  continue;
+               }
+               uint32_t dlin = sparse_img_linear_tile_index(dst, dsub, dcx, dcy, dcz);
+               if (dlin != UINT32_MAX) {
+                  struct aurora_d3d12_tile_binding b = src_tbl[cur_s];
+                  dst->tile_bindings[dlin] = b;
+                  if (dpacked) {
+                     uint64_t roff = dst->sparse_mip_tail_offset +
+                        (dst->sparse_mip_tail_single
+                            ? 0u : (uint64_t)dlayer * dst->sparse_mip_tail_stride) +
+                        (uint64_t)dcx * 65536u;
+                     sparse_buf_append_bind(&op_binds, &op_cnt, &op_cap,
+                                            roff, b.vk_mem, b.mem_offset);
+                  } else {
+                     uint32_t px = dcx * tw, py = dcy * th, pz = dcz * td;
+                     VkSparseImageMemoryBind sb = {
+                        .subresource = { aspect, dmip, dlayer },
+                        .offset = { (int32_t)px, (int32_t)py, (int32_t)pz },
+                        .extent = {
+                           px + tw <= dmw ? tw : (dmw - px),
+                           py + th <= dmh ? th : (dmh - py),
+                           pz + td <= dmd ? td : (dmd - pz),
+                        },
+                        .memory = b.vk_mem,
+                        .memoryOffset = b.vk_mem ? b.mem_offset : 0u,
+                        .flags = 0,
+                     };
+                     sparse_img_append_bind(&img_binds, &img_cnt, &img_cap, &sb);
+                  }
+               }
+               cur_s++;
+               rem--;
+               if (++dcx >= dtx) {
+                  dcx = 0;
+                  if (++dcy >= dty) {
+                     dcy = 0;
+                     if (++dcz >= dtz) {
+                        dcz = 0;
+                        dsub = dpacked ? ((dlayer + 1u) * dmips) : (dsub + 1u);
+                     }
+                  }
+               }
+            }
+         }
+      }
+
+      if (img_cnt > 0 || op_cnt > 0) {
+         VkSparseImageMemoryBindInfo simbi = {
+            .image = dst->vk_image,
+            .bindCount = img_cnt,
+            .pBinds = img_binds,
+         };
+         VkSparseImageOpaqueMemoryBindInfo siobi = {
+            .image = dst->vk_image,
+            .bindCount = op_cnt,
+            .pBinds = op_binds,
+         };
+         VkBindSparseInfo bsi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .imageOpaqueBindCount = op_cnt > 0 ? 1u : 0u,
+            .pImageOpaqueBinds = op_cnt > 0 ? &siobi : NULL,
+            .imageBindCount = img_cnt > 0 ? 1u : 0u,
+            .pImageBinds = img_cnt > 0 ? &simbi : NULL,
+         };
+         sparse_submit_binds(dev, &bsi);
+      }
+      free(img_binds);
+      free(op_binds);
+      free(src_copy);
+   }
+
+   if (dst == src) {
+      ReleaseSRWLockExclusive(&dst->tile_lock);
+   } else if ((uintptr_t)dst < (uintptr_t)src) {
+      ReleaseSRWLockShared(&src->tile_lock);
+      ReleaseSRWLockExclusive(&dst->tile_lock);
+   } else {
+      ReleaseSRWLockExclusive(&dst->tile_lock);
+      ReleaseSRWLockShared(&src->tile_lock);
+   }
 }
 
 static void APIENTRY
@@ -1398,6 +2101,7 @@ aurora_d3d12_CreateCommandSignature(
    sig->byte_stride = pArgs->ByteStride;
    sig->num_args = pArgs->NumArgumentDescs;
    sig->has_state_args = has_state;
+   InitializeSRWLock(&sig->dgc_lock);
    sig->args = (D3D12DDI_INDIRECT_ARGUMENT_DESC *)malloc(
       sig->num_args * sizeof(*sig->args));
    if (!sig->args)
@@ -1411,10 +2115,27 @@ static VOID APIENTRY
 aurora_d3d12_DestroyCommandSignature(D3D12DDI_HDEVICE hDevice,
                                      D3D12DDI_HCOMMANDSIGNATURE hSig)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_cmd_sig *sig =
       (struct aurora_d3d12_cmd_sig *)hSig.pDrvPrivate;
-   if (sig) { free(sig->args); sig->args = NULL; }
+   if (!sig)
+      return;
+   if (dev && dev->hk_ready && dev->vkt &&
+       dev->vkt->DestroyIndirectCommandsLayoutEXT) {
+      AcquireSRWLockExclusive(&sig->dgc_lock);
+      for (uint32_t i = 0; i < sig->dgc_cache_count; i++) {
+         if (sig->dgc_cache[i].layout) {
+            dev->vkt->DestroyIndirectCommandsLayoutEXT(
+               dev->vk_device, sig->dgc_cache[i].layout, NULL);
+            sig->dgc_cache[i].layout = VK_NULL_HANDLE;
+         }
+      }
+      sig->dgc_cache_count = 0;
+      ReleaseSRWLockExclusive(&sig->dgc_lock);
+   }
+   free(sig->args);
+   sig->args = NULL;
 }
 
 static UINT APIENTRY

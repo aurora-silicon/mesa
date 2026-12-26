@@ -1965,16 +1965,22 @@ test_d3d12_mesh_and_dxr_gating(void)
    CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 15u, 'C'));
    CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 15u, 'P'));
 
-   /* FM13: G16 requires RENDER_MESH_OUTPUT; DXR off. */
+   /* FM13: G16 requires RENDER_MESH_OUTPUT; DXR admitted pre-device for G/S/C
+    * (refined post-device from Borealis RT extensions). */
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', 0u));
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_rres_v2 | f_task_mesh));
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'G', f_mesh_out));
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'S', f_mesh_out));
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 16u, 'C', f_mesh_out));
-   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 16u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 16u, 'P'));
 
    /* FM14: G17P requires RENDER_MESH_OUTPUT; M5 (G17G/S/C/D) requires BOTH
-    * RENDER_RESOURCES_V2 and TASK_MESH_STORAGE. */
+    * RENDER_RESOURCES_V2 and TASK_MESH_STORAGE. Cross-gen DXR admitted
+    * pre-device for G17P and M5 (G/S/C/D), refined post-device by Borealis. */
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', 0u));
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'P', f_mesh_out));
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'G', 0u));
@@ -1986,11 +1992,20 @@ test_d3d12_mesh_and_dxr_gating(void)
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'C', f_rres_v2 | f_task_mesh));
    CHECK(agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'D', f_rres_v2 | f_task_mesh));
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 17u, 'A', f_all));
-   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'P'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'S'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'C'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'D'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 17u, 'A'));
 
-   /* FM15: G18+ (M6) never advertises mesh or DXR yet. */
+   /* FM15: G18+ (M6) keeps mesh gated off until AGX3D native mesh lowering
+    * lands in Borealis; DXR is admitted pre-device for G/S/C/D. */
    CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(true, 18u, 'G', f_all));
-   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'G'));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'C'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, false, 18u, 'G'));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device(true, true, 18u, 'A'));
 }
 
 static void
