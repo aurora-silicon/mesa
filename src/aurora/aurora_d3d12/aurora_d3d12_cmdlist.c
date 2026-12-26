@@ -7305,25 +7305,35 @@ execute_indirect_state_dgc(struct aurora_d3d12_cmdlist *cmd,
          dev->vkt->DestroyIndirectCommandsLayoutEXT(dev->vk_device, dgc_layout, NULL);
          dgc_layout = existing;
       } else {
-         if (sig->dgc_cache_count < AURORA_D3D12_DGC_CACHE_SIZE) {
-            sig->dgc_cache[sig->dgc_cache_count++] = (struct aurora_d3d12_dgc_cache_entry){
-               .vk_layout = cmd->pso->vk_layout,
-               .stages = dgc_stages,
-               .pc_stages = pc_stages,
-               .stride = stride,
-               .layout = dgc_layout,
-            };
-            ReleaseSRWLockExclusive(&sig->dgc_lock);
-         } else {
-            /* Cache full: evict oldest slot only after keeping it alive? Safer:
-             * use a fresh slot? Wait — destroying an in-flight layout is unsafe,
-             * so keep existing cached slots and only destroy on sig teardown;
-             * fall back if cache is completely saturated (>8 distinct layouts
-             * for one command signature). */
-            ReleaseSRWLockExclusive(&sig->dgc_lock);
-            dev->vkt->DestroyIndirectCommandsLayoutEXT(dev->vk_device, dgc_layout, NULL);
-            return false;
+         if (sig->dgc_cache_count == sig->dgc_cache_cap) {
+            uint32_t ncap = sig->dgc_cache_cap ? sig->dgc_cache_cap * 2u : 8u;
+            if (ncap <= sig->dgc_cache_cap ||
+                (size_t)ncap > SIZE_MAX / sizeof(*sig->dgc_cache)) {
+               ReleaseSRWLockExclusive(&sig->dgc_lock);
+               dev->vkt->DestroyIndirectCommandsLayoutEXT(
+                  dev->vk_device, dgc_layout, NULL);
+               return false;
+            }
+            struct aurora_d3d12_dgc_cache_entry *narr =
+               (struct aurora_d3d12_dgc_cache_entry *)realloc(
+                  sig->dgc_cache, (size_t)ncap * sizeof(*narr));
+            if (!narr) {
+               ReleaseSRWLockExclusive(&sig->dgc_lock);
+               dev->vkt->DestroyIndirectCommandsLayoutEXT(
+                  dev->vk_device, dgc_layout, NULL);
+               return false;
+            }
+            sig->dgc_cache = narr;
+            sig->dgc_cache_cap = ncap;
          }
+         sig->dgc_cache[sig->dgc_cache_count++] = (struct aurora_d3d12_dgc_cache_entry){
+            .vk_layout = cmd->pso->vk_layout,
+            .stages = dgc_stages,
+            .pc_stages = pc_stages,
+            .stride = stride,
+            .layout = dgc_layout,
+         };
+         ReleaseSRWLockExclusive(&sig->dgc_lock);
       }
    }
 
@@ -8442,6 +8452,16 @@ aurora_d3d12_BeginRenderPass_0043(
                                      D3D12DDI_RENDER_PASS_FLAG_0053_NONE);
 }
 
+static bool
+present_cmd_has_pending_work(const struct aurora_d3d12_cmdlist *cmd)
+{
+   return cmd && cmd->vk_cmd &&
+          (cmd->has_commands || cmd->in_render_pass ||
+           cmd->num_pending_clears > 0 ||
+           cmd->uav_bar_src_for_compute != 0 ||
+           cmd->uav_bar_src_for_gfx != 0);
+}
+
 static VOID APIENTRY
 aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
                           D3D12DDI_HCOMMANDQUEUE hQueue,
@@ -8465,7 +8485,7 @@ aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->hSrcAllocation = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8478,7 +8498,6 @@ aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -8510,7 +8529,7 @@ aurora_d3d12_Present_0028(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->hSrcAllocation = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8523,7 +8542,6 @@ aurora_d3d12_Present_0028(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -8561,7 +8579,7 @@ aurora_d3d12_Present_0051(D3D12DDI_HCOMMANDLIST hCmd,
             pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate;
       if (src) {
          pOut->BroadcastSrcAllocation[0] = src->km_alloc;
-         if (cmd && cmd->vk_cmd && src->vk_image) {
+         if (src->vk_image && present_cmd_has_pending_work(cmd)) {
             end_render_pass_if_active(cmd);
             flush_pending_clears(cmd);
             flush_pending_uav_barrier_all(cmd);
@@ -8574,7 +8592,6 @@ aurora_d3d12_Present_0051(D3D12DDI_HCOMMANDLIST hCmd,
    }
    if (!pOut->AddedGpuWork && q) {
       aurora_d3d12_queue_sync_pending(q);
-      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =

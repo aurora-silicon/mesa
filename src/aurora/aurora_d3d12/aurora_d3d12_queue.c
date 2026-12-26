@@ -517,6 +517,28 @@ retire_prep_end(struct aurora_d3d12_device *dev, uint32_t tidx,
 }
 
 static void
+queue_record_submitted_seq(struct aurora_d3d12_queue *q, uint32_t retire_idx,
+                           uint64_t seq, bool has_sig)
+{
+   if (!q)
+      return;
+   if (!has_sig) {
+      InterlockedExchange(&q->submitted_without_retire_sem, 1);
+      return;
+   }
+   if (retire_idx >= ARRAY_SIZE(q->submitted_retire_seq) || seq == 0u)
+      return;
+   uint64_t cur = __atomic_load_n(&q->submitted_retire_seq[retire_idx],
+                                  __ATOMIC_RELAXED);
+   while (seq > cur) {
+      if (__atomic_compare_exchange_n(&q->submitted_retire_seq[retire_idx],
+                                      &cur, seq, true, __ATOMIC_RELEASE,
+                                      __ATOMIC_RELAXED))
+         break;
+   }
+}
+
+static void
 signal_outbound_from_cpu(struct aurora_d3d12_device *dev,
                          struct aurora_d3d12_queue *q,
                          uint64_t out_val)
@@ -619,6 +641,8 @@ async_submit_worker_proc(LPVOID param)
             .pSignalSemaphoreInfos = has_sig ? &sig_info : NULL,
          };
          VkResult vr = dev->vkt->QueueSubmit2(item->submit_vkq, 1, &si, VK_NULL_HANDLE);
+         if (vr == VK_SUCCESS)
+            queue_record_submitted_seq(q, item->retire_idx, next_seq, has_sig);
          retire_prep_end(dev, item->retire_idx, item->retire_prep_id,
                          (vr == VK_SUCCESS && has_sig) ? next_seq : 0u);
          item->retire_prep_id = 0u;
@@ -1030,11 +1054,16 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
           * invoking tramp_SubmitCommandCb() yet. Flush submit_vkq (primary +
           * siblings) while g_tls_wait_sync is still armed so the WDDM
           * WaitForSynchronizationObjectFromGpu(q->inbound_sync, sig_val)
-          * bridge is never silently dropped before clearing TLS. */
+          * bridge is never silently dropped before clearing TLS. If the batch
+          * emitted zero GPU submits, keep has_pending_wddm_wait armed for the
+          * next real GPU submit. */
          if (vr == VK_SUCCESS)
             flush_vkq_d3dkmt_locked(dev, submit_vkq);
-         (void)aurora_d3d12_clear_pending_submit_wait();
+         if (!aurora_d3d12_clear_pending_submit_wait())
+            InterlockedExchange(&q->has_pending_wddm_wait, 1);
       }
+      if (vr == VK_SUCCESS)
+         queue_record_submitted_seq(q, batch_retire_idx, next_seq, has_sig);
       uint64_t cur_prep_id = 0u;
       if (batch_preps && cur_batch_idx < total_batches) {
          cur_prep_id = batch_preps[cur_batch_idx].prep_id;
@@ -1064,8 +1093,6 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
             q->pending_sync_vkq = VK_NULL_HANDLE;
             q->pending_sync_lock = NULL;
             InterlockedExchange(&q->pending_sync_dirty, 0);
-            if (batch_has_present)
-               InterlockedExchange(&q->has_pending_wddm_wait, 1);
          } else {
             q->pending_sync_vkq = submit_vkq;
             q->pending_sync_lock = submit_lock;
@@ -1332,6 +1359,7 @@ sparse_img_append_bind(VkSparseImageMemoryBind **arr, uint32_t *cnt,
 
 static void
 sparse_submit_binds(struct aurora_d3d12_device *dev,
+                    struct aurora_d3d12_queue *q,
                     const VkBindSparseInfo *bind_info)
 {
    if (!dev || !dev->hk_ready || !dev->vkt || !dev->vkt->QueueBindSparse)
@@ -1340,8 +1368,77 @@ sparse_submit_binds(struct aurora_d3d12_device *dev,
    SRWLOCK *slock = dev->vk_queue_lock_ptrs[AURORA_QCLASS_DIRECT][0];
    if (!sq || !slock)
       return;
+
+   /* D3D12 orders UpdateTileMappings/CopyTileMappings strictly after earlier
+    * ExecuteCommandLists on the same command queue `q`. Borealis executes
+    * VM_BIND on the CPU (waiting on submission->waits only on AGX3-path chips
+    * and immediately on G13/G14), so wait for `q`'s last submitted timeline
+    * value(s) BEFORE calling QueueBindSparse AND pass them as timeline waits
+    * on VkBindSparseInfo so UAT mappings can never change under in-flight
+    * draws on any chip. */
+   VkSemaphore wait_sems[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint64_t wait_vals[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t wait_cnt = 0;
+   bool need_wait_idle = false;
+   if (q) {
+      AcquireSRWLockExclusive(&q->exec_lock);
+      need_wait_idle =
+         InterlockedCompareExchange(&q->submitted_without_retire_sem, 0, 0) != 0;
+      uint32_t tl_cnt = dev->retire_timeline_count;
+      if (tl_cnt > ARRAY_SIZE(q->submitted_retire_seq))
+         tl_cnt = ARRAY_SIZE(q->submitted_retire_seq);
+      for (uint32_t t = 0; t < tl_cnt; t++) {
+         uint64_t seq = __atomic_load_n(&q->submitted_retire_seq[t],
+                                        __ATOMIC_ACQUIRE);
+         if (seq == 0u)
+            continue;
+         VkSemaphore sem = dev->retire_timelines[t].sem;
+         if (sem != VK_NULL_HANDLE) {
+            wait_sems[wait_cnt] = sem;
+            wait_vals[wait_cnt] = seq;
+            wait_cnt++;
+         } else {
+            need_wait_idle = true;
+         }
+      }
+      ReleaseSRWLockExclusive(&q->exec_lock);
+
+      if (need_wait_idle && q->vk_queue && q->vk_queue_lock &&
+          dev->vkt->QueueWaitIdle) {
+         AcquireSRWLockExclusive(q->vk_queue_lock);
+         dev->vkt->QueueWaitIdle(q->vk_queue);
+         ReleaseSRWLockExclusive(q->vk_queue_lock);
+      }
+      if (wait_cnt > 0 && dev->vkt->WaitSemaphores) {
+         VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = wait_cnt,
+            .pSemaphores = wait_sems,
+            .pValues = wait_vals,
+         };
+         VkResult wr = dev->vkt->WaitSemaphores(dev->vk_device, &wi, UINT64_MAX);
+         if (wr != VK_SUCCESS)
+            aurora_d3d12_log("sparse_submit_binds WaitSemaphores failed vr=%d",
+                             (int)wr);
+      }
+   }
+
+   VkBindSparseInfo bsi = *bind_info;
+   VkTimelineSemaphoreSubmitInfo tsi;
+   if (wait_cnt > 0) {
+      tsi = (VkTimelineSemaphoreSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+         .pNext = bsi.pNext,
+         .waitSemaphoreValueCount = wait_cnt,
+         .pWaitSemaphoreValues = wait_vals,
+      };
+      bsi.pNext = &tsi;
+      bsi.waitSemaphoreCount = wait_cnt;
+      bsi.pWaitSemaphores = wait_sems;
+   }
+
    AcquireSRWLockExclusive(slock);
-   VkResult vr = dev->vkt->QueueBindSparse(sq, 1, bind_info, VK_NULL_HANDLE);
+   VkResult vr = dev->vkt->QueueBindSparse(sq, 1, &bsi, VK_NULL_HANDLE);
    ReleaseSRWLockExclusive(slock);
    if (vr != VK_SUCCESS)
       aurora_d3d12_log("QueueBindSparse failed vr=%d", (int)vr);
@@ -1413,7 +1510,7 @@ aurora_d3d12_UpdateTileMappings(
             .bufferBindCount = 1,
             .pBufferBinds = &sbi,
          };
-         sparse_submit_binds(dev, &bsi);
+         sparse_submit_binds(dev, q, &bsi);
       }
       free(binds);
    } else if (!res->is_buffer && res->vk_image) {
@@ -1576,7 +1673,7 @@ aurora_d3d12_UpdateTileMappings(
             .imageBindCount = img_cnt > 0 ? 1u : 0u,
             .pImageBinds = img_cnt > 0 ? &simbi : NULL,
          };
-         sparse_submit_binds(dev, &bsi);
+         sparse_submit_binds(dev, q, &bsi);
       }
       free(img_binds);
       free(op_binds);
@@ -1652,7 +1749,7 @@ aurora_d3d12_CopyTileMappings(
                   .bufferBindCount = 1,
                   .pBufferBinds = &sbi,
                };
-               sparse_submit_binds(dev, &bsi);
+               sparse_submit_binds(dev, q, &bsi);
             }
             free(binds);
             free(snap);
@@ -1825,7 +1922,7 @@ aurora_d3d12_CopyTileMappings(
             .imageBindCount = img_cnt > 0 ? 1u : 0u,
             .pImageBinds = img_cnt > 0 ? &simbi : NULL,
          };
-         sparse_submit_binds(dev, &bsi);
+         sparse_submit_binds(dev, q, &bsi);
       }
       free(img_binds);
       free(op_binds);
@@ -2121,9 +2218,9 @@ aurora_d3d12_DestroyCommandSignature(D3D12DDI_HDEVICE hDevice,
       (struct aurora_d3d12_cmd_sig *)hSig.pDrvPrivate;
    if (!sig)
       return;
+   AcquireSRWLockExclusive(&sig->dgc_lock);
    if (dev && dev->hk_ready && dev->vkt &&
        dev->vkt->DestroyIndirectCommandsLayoutEXT) {
-      AcquireSRWLockExclusive(&sig->dgc_lock);
       for (uint32_t i = 0; i < sig->dgc_cache_count; i++) {
          if (sig->dgc_cache[i].layout) {
             dev->vkt->DestroyIndirectCommandsLayoutEXT(
@@ -2131,9 +2228,12 @@ aurora_d3d12_DestroyCommandSignature(D3D12DDI_HDEVICE hDevice,
             sig->dgc_cache[i].layout = VK_NULL_HANDLE;
          }
       }
-      sig->dgc_cache_count = 0;
-      ReleaseSRWLockExclusive(&sig->dgc_lock);
    }
+   free(sig->dgc_cache);
+   sig->dgc_cache = NULL;
+   sig->dgc_cache_count = 0;
+   sig->dgc_cache_cap = 0;
+   ReleaseSRWLockExclusive(&sig->dgc_lock);
    free(sig->args);
    sig->args = NULL;
 }

@@ -470,14 +470,23 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
+   bool found = (s != NULL);
    if (s != NULL) {
+      const bool is_shared = was_shared || s->shared;
       const volatile uint64_t *cpu_va = s->cpu_va;
       uint64_t min_ready = s->last_request > s->base ? s->last_request : s->base;
       kmt = agx_d3dkmt_sync_table_remove(&ws->syncs, handle);
-      /* Shared/imported monitored fences must never be recycled into the
-       * process-local pool (another process or D3D12 device may still hold a
-       * handle to the same kernel fence object). */
-      if (!was_shared && kmt != 0 && !ws->device_lost && cpu_va != NULL &&
+      /* Another live slot (e.g. a shared binary semaphore or an in-flight
+       * wait temporary moved from one) still references this monitored fence;
+       * drop only this table entry and keep the kernel object alive. */
+      if (kmt != 0 && agx_d3dkmt_sync_table_kmt_in_use(&ws->syncs, kmt)) {
+         simple_mtx_unlock(&ws->lock);
+         return 0;
+      }
+      /* Shared/imported/aliased monitored fences must never be recycled into
+       * the process-local pool (another process or D3D12 device may still hold
+       * a handle to the same kernel fence object). */
+      if (!is_shared && kmt != 0 && !ws->device_lost && cpu_va != NULL &&
           ws->sync_cache_count < AGX_D3DKMT_SYNC_CACHE_SIZE) {
          ws->sync_cache[ws->sync_cache_count].kmt = kmt;
          ws->sync_cache[ws->sync_cache_count].cpu_va = cpu_va;
@@ -489,7 +498,7 @@ d3dkmt_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
    }
    simple_mtx_unlock(&ws->lock);
 
-   if (kmt == 0) {
+   if (!found || kmt == 0) {
       errno = EINVAL;
       return -1;
    }
@@ -582,12 +591,16 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
     */
    bool any_shared_wait = false;
    if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
+      simple_mtx_lock(&ws->lock);
       for (unsigned i = 0; i < num_handles; ++i) {
-         if (shared_sync_is_shared(ws, handles[i])) {
+         struct agx_d3dkmt_sync *s =
+            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+         if ((s != NULL && s->shared) || shared_sync_is_shared(ws, handles[i])) {
             any_shared_wait = true;
             break;
          }
       }
+      simple_mtx_unlock(&ws->lock);
    }
    if ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) && !any_shared_wait) {
       /* Register as an active waiter BEFORE flushing deferred submits so any
@@ -1058,11 +1071,9 @@ d3dkmt_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
  * it is and the epoch moves up to meet it.
  */
 static int
-d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
-                     uint32_t handle_count)
+d3dkmt_syncobj_reset_ws(struct agx_d3dkmt_winsys *ws, const uint32_t *handles,
+                        uint32_t handle_count)
 {
-   struct agx_d3dkmt_winsys *ws = ws_of(p);
-
    d3dkmt_flush_deferred_if_referenced(ws, handles, NULL, handle_count, true);
 
    simple_mtx_lock(&ws->lock);
@@ -1087,6 +1098,13 @@ d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
    simple_mtx_unlock(&ws->lock);
 
    return 0;
+}
+
+static int
+d3dkmt_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
+                     uint32_t handle_count)
+{
+   return d3dkmt_syncobj_reset_ws(ws_of(p), handles, handle_count);
 }
 
 static int
@@ -1370,11 +1388,10 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
 }
 
 static int
-d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
-                        uint64_t dst_point, uint32_t src_handle,
-                        uint64_t src_point, uint32_t flags)
+d3dkmt_syncobj_transfer_ws(struct agx_d3dkmt_winsys *ws, uint32_t dst_handle,
+                           uint64_t dst_point, uint32_t src_handle,
+                           uint64_t src_point, uint32_t flags)
 {
-   struct agx_d3dkmt_winsys *ws = ws_of(p);
    agx_kmt_handle src_kmt, dst_kmt, ctx;
 
    (void)flags; /* drm.h defines none */
@@ -1467,6 +1484,15 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
    simple_mtx_unlock(&ws->lock);
    agx_d3dkmt_notify_sync_avail(ws);
    return 0;
+}
+
+static int
+d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+                        uint64_t dst_point, uint32_t src_handle,
+                        uint64_t src_point, uint32_t flags)
+{
+   return d3dkmt_syncobj_transfer_ws(ws_of(p), dst_handle, dst_point,
+                                     src_handle, src_point, flags);
 }
 
 static void
@@ -1608,7 +1634,8 @@ agx_d3dkmt_async_empty_submit(
                          : agx_d3dkmt_binary_wait_value(s);
       if (*s->cpu_va >= wval)
          continue;
-      const bool is_shared = shared_sync_is_shared(ws, wait_handles[i]);
+      const bool is_shared =
+         s->shared || shared_sync_is_shared(ws, wait_handles[i]);
       if (!is_shared && wval > s->submitted) {
          simple_mtx_unlock(&ws->lock);
          errno = EWOULDBLOCK;
@@ -1938,7 +1965,7 @@ agx_d3dkmt_queue_present_sync(
                          : agx_d3dkmt_binary_wait_value(s);
       if (*s->cpu_va >= wval)
          continue;
-      if (shared_sync_is_shared(ws, wait_handles[i])) {
+      if (s->shared || shared_sync_is_shared(ws, wait_handles[i])) {
          simple_mtx_unlock(&ws->lock);
          return false;
       }
@@ -2042,6 +2069,7 @@ agx_d3dkmt_syncobj_create_shared(struct agx_device *dev, bool is_timeline,
       struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, h);
       s->base = 0;
       s->timeline_offset = 0;
+      s->shared = true;
    }
    lost = ws->device_lost;
    simple_mtx_unlock(&ws->lock);
@@ -2102,8 +2130,10 @@ agx_d3dkmt_syncobj_set_win32_export_params(struct agx_device *dev,
    simple_mtx_lock(&ws->lock);
    if (!ws->device_lost) {
       struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
-      if (s != NULL)
+      if (s != NULL) {
          kmt = s->kmt;
+         s->shared = true;
+      }
    }
    bool lost = ws->device_lost;
    simple_mtx_unlock(&ws->lock);
@@ -2186,8 +2216,10 @@ agx_d3dkmt_syncobj_export_win32(struct agx_device *dev, uint32_t handle,
    simple_mtx_lock(&ws->lock);
    if (!ws->device_lost) {
       struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(&ws->syncs, handle);
-      if (s != NULL)
+      if (s != NULL) {
          kmt = s->kmt;
+         s->shared = true;
+      }
    }
    bool lost = ws->device_lost;
    simple_mtx_unlock(&ws->lock);
@@ -2326,6 +2358,9 @@ agx_d3dkmt_syncobj_import_win32(struct agx_device *dev, uint32_t handle,
       s->last_signal_ctx = 0;
       s->last_signal_val = 0;
       s->foreign_signal_val = 0;
+      s->shared = true;
+      if (old_kmt != 0 && agx_d3dkmt_sync_table_kmt_in_use(&ws->syncs, old_kmt))
+         old_kmt = 0;
    }
    simple_mtx_unlock(&ws->lock);
 
@@ -2347,5 +2382,66 @@ agx_d3dkmt_syncobj_import_win32(struct agx_device *dev, uint32_t handle,
    }
 
    agx_d3dkmt_notify_sync_avail(ws);
+   return 0;
+}
+
+int
+agx_d3dkmt_syncobj_move_binary(struct agx_device *dev, uint32_t dst_handle,
+                               uint32_t src_handle, bool dst_is_shared)
+{
+   if (dev == NULL || dev->hdev == NULL || dst_handle == 0 || src_handle == 0) {
+      errno = EINVAL;
+      return -1;
+   }
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   if (ws == NULL) {
+      errno = ENOTSUP;
+      return -1;
+   }
+
+   const uint32_t handles[2] = {dst_handle, src_handle};
+   d3dkmt_flush_deferred_if_referenced(ws, handles, NULL, 2, true);
+
+   struct agx_d3dkmt_sync_move_result res;
+   agx_kmt_handle destroy_kmt = 0;
+
+   simple_mtx_lock(&ws->lock);
+   if (ws->device_lost) {
+      simple_mtx_unlock(&ws->lock);
+      errno = EIO;
+      return -1;
+   }
+   int rc = agx_d3dkmt_sync_table_move_binary(&ws->syncs, dst_handle,
+                                              src_handle, dst_is_shared, &res);
+   if (rc != AGX_D3DKMT_OK) {
+      simple_mtx_unlock(&ws->lock);
+      errno = EINVAL;
+      return -1;
+   }
+   if (res.retired_kmt != 0) {
+      if (!res.retired_shared && res.retired_cpu_va != NULL &&
+          ws->sync_cache_count < AGX_D3DKMT_SYNC_CACHE_SIZE) {
+         ws->sync_cache[ws->sync_cache_count].kmt = res.retired_kmt;
+         ws->sync_cache[ws->sync_cache_count].cpu_va = res.retired_cpu_va;
+         ws->sync_cache[ws->sync_cache_count].min_ready = res.retired_min_ready;
+         ws->sync_cache_count++;
+      } else {
+         destroy_kmt = res.retired_kmt;
+      }
+   }
+   simple_mtx_unlock(&ws->lock);
+
+   if (destroy_kmt != 0) {
+      struct agx_kmt_destroysyncobj d = {.hSyncObject = destroy_kmt};
+      ws->fns.DestroySynchronizationObject(&d);
+   }
+
+   if (res.need_transfer) {
+      int err = d3dkmt_syncobj_transfer_ws(ws, dst_handle, 0, src_handle, 0, 0);
+      if (err != 0)
+         return err;
+      return d3dkmt_syncobj_reset_ws(ws, &src_handle, 1);
+   }
+
    return 0;
 }

@@ -825,6 +825,173 @@ test_binary_sync_epoch(void)
 }
 
 static void
+test_shared_binary_sync_move(void)
+{
+   struct agx_d3dkmt_sync_table t;
+   agx_d3dkmt_sync_table_init(&t);
+
+   volatile uint64_t shared_fence = 0;
+   volatile uint64_t shared_fence_b = 0;
+   volatile uint64_t priv_fence_1 = 0;
+   volatile uint64_t priv_fence_2 = 0;
+   volatile uint64_t priv_fence_3 = 0;
+
+   const agx_kmt_handle k_shared = 0x50000001u;
+   const agx_kmt_handle k_shared_b = 0x50000002u;
+   const agx_kmt_handle k_priv_1 = 0x40000101u;
+   const agx_kmt_handle k_priv_2 = 0x40000102u;
+   const agx_kmt_handle k_priv_3 = 0x40000103u;
+
+   struct agx_d3dkmt_sync_move_result res;
+
+   /* FM1: Invalid / missing handles fail closed without mutating anything. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(NULL, 1, 2, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 1, 2, false, NULL),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 0, 1, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, 1, 2, false, &res),
+            AGX_D3DKMT_ERR_INVAL);
+
+   uint32_t h_shared = agx_d3dkmt_sync_table_add(&t, k_shared, &shared_fence, 0);
+   uint32_t h_tmp1 = agx_d3dkmt_sync_table_add(&t, k_priv_1, &priv_fence_1, 0);
+   CHECK(h_shared != 0 && h_tmp1 != 0);
+
+   struct agx_d3dkmt_sync *s_shared = agx_d3dkmt_sync_table_get(&t, h_shared);
+   s_shared->shared = true;
+   s_shared->last_request = 1;
+   s_shared->submitted = 1;
+   s_shared->last_signal_ctx = 0x1234u;
+   s_shared->last_signal_val = 1;
+
+   /* FM2: Forward move from shared binary semaphore into private temporary
+    * aliases dst onto k_shared at epoch 0 (wait=1), resets src to base=1,
+    * clears last_signal_ctx, and retires dst's old private kmt for pooling. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, k_priv_1);
+   CHECK(res.retired_cpu_va == &priv_fence_1);
+   CHECK(!res.retired_shared);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_priv_1));
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   struct agx_d3dkmt_sync *s_tmp1 = agx_d3dkmt_sync_table_get(&t, h_tmp1);
+   s_shared = agx_d3dkmt_sync_table_get(&t, h_shared);
+   CHECK_EQ(s_tmp1->kmt, k_shared);
+   CHECK(s_tmp1->cpu_va == &shared_fence);
+   CHECK(s_tmp1->shared);
+   CHECK_EQ(s_tmp1->base, 0);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(s_tmp1->last_request, 1);
+   CHECK_EQ(s_tmp1->submitted, 1);
+   CHECK_EQ(s_tmp1->last_signal_ctx, 0);
+   CHECK_EQ(s_shared->kmt, k_shared);
+   CHECK_EQ(s_shared->base, 1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 2);
+   bool skip = true;
+   CHECK_EQ(agx_d3dkmt_binary_signal_value(s_shared, &skip), 2);
+   CHECK(!skip);
+
+   /* FM6: Restore move on submit rejection (dst = shared_sem, src = tmp1)
+    * recognizes matching kmt, restores base=0 without transfer or retire. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_shared, h_tmp1, true, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared->kmt, k_shared);
+   CHECK_EQ(s_shared->base, 0);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 1);
+   CHECK_EQ(s_tmp1->base, 1);
+
+   /* Removing the restored temporary must leave k_shared live in h_shared. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_tmp1), k_shared);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* FM3: Cross-process signal ahead of local last_request: dst waits on 1
+    * (already satisfied by *cpu_va == 5), src resets past 5 to base=5. */
+   shared_fence = 5;
+   s_shared->last_request = 0;
+   s_shared->submitted = 0;
+   h_tmp1 = agx_d3dkmt_sync_table_add(&t, k_priv_1, &priv_fence_1, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   s_tmp1 = agx_d3dkmt_sync_table_get(&t, h_tmp1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(s_shared->base, 5);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_shared), 6);
+
+   /* FM4: Re-signaling src after move targets 6; moving into tmp2 leaves tmp1
+    * at wait=1, tmp2 at wait=6, and src reset at base=6. */
+   s_shared->last_request = 6;
+   s_shared->submitted = 6;
+   uint32_t h_tmp2 = agx_d3dkmt_sync_table_add(&t, k_priv_2, &priv_fence_2, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp2, h_shared, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(res.retired_kmt, k_priv_2);
+   struct agx_d3dkmt_sync *s_tmp2 = agx_d3dkmt_sync_table_get(&t, h_tmp2);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp1), 1);
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(s_tmp2), 6);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM7: Move between two distinct shared syncobjs requests GPU transfer and
+    * preserves dst's kernel handle untouched. */
+   uint32_t h_shared_b =
+      agx_d3dkmt_sync_table_add(&t, k_shared_b, &shared_fence_b, 0);
+   struct agx_d3dkmt_sync *s_shared_b =
+      agx_d3dkmt_sync_table_get(&t, h_shared_b);
+   s_shared_b->shared = true;
+   CHECK_EQ(
+      agx_d3dkmt_sync_table_move_binary(&t, h_shared_b, h_shared, true, &res),
+      AGX_D3DKMT_OK);
+   CHECK(res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared_b->kmt, k_shared_b);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM8: Self-move is a clean no-op. */
+   CHECK_EQ(
+      agx_d3dkmt_sync_table_move_binary(&t, h_shared, h_shared, true, &res),
+      AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0);
+   CHECK_EQ(s_shared->base, 6);
+
+   /* FM5 & FM9: Destroying src while aliases exist keeps k_shared alive;
+    * overwriting an alias while another alias exists does not retire k_shared;
+    * overwriting the LAST alias retires k_shared with retired_shared=true. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_shared), k_shared);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* FM10: Unsignaled shared binary syncobj still advances src->base past wait. */
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp1, h_shared_b, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK(!res.need_transfer);
+   CHECK_EQ(res.retired_kmt, 0); /* h_tmp2 still holds k_shared */
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+   CHECK_EQ(agx_d3dkmt_binary_wait_value(agx_d3dkmt_sync_table_get(&t, h_tmp1)), 1);
+   CHECK_EQ(agx_d3dkmt_sync_table_get(&t, h_shared_b)->base, 1);
+
+   /* Now h_tmp2 is the sole remaining holder of k_shared: overwriting h_tmp2
+    * must retire k_shared with retired_shared == true (never pooled). */
+   uint32_t h_tmp3 = agx_d3dkmt_sync_table_add(&t, k_priv_3, &priv_fence_3, 0);
+   CHECK_EQ(agx_d3dkmt_sync_table_move_binary(&t, h_tmp2, h_tmp3, false, &res),
+            AGX_D3DKMT_OK);
+   CHECK_EQ(res.retired_kmt, k_shared);
+   CHECK(res.retired_shared);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared));
+
+   /* Removing the last holder of k_shared_b releases it too. */
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_shared_b), k_shared_b);
+   CHECK(agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared_b));
+   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h_tmp1), k_shared_b);
+   CHECK(!agx_d3dkmt_sync_table_kmt_in_use(&t, k_shared_b));
+
+   agx_d3dkmt_sync_table_finish(&t);
+}
+
+static void
 test_sync_current_takes_the_max(void)
 {
    struct agx_d3dkmt_sync s;
@@ -2062,6 +2229,7 @@ main(void)
    test_va_split_carveout();
    test_bind_sizing_and_overflow();
    test_binary_sync_epoch();
+   test_shared_binary_sync_move();
    test_sync_current_takes_the_max();
    test_timeout_conversion();
    test_first_signaled();

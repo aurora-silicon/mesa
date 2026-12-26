@@ -977,6 +977,10 @@ struct aurora_d3d12_queue {
    SRWLOCK *pending_sync_lock;
    uint32_t pending_sync_fam;
    volatile LONG pending_sync_dirty;
+   /* Highest retire-timeline values submitted on this queue, used to order
+    * sparse tile updates strictly after earlier draws/dispatches on q. */
+   uint64_t submitted_retire_seq[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   volatile LONG submitted_without_retire_sem;
    /* Lazy async overflow worker for deep wait-before-signal chains so
     * ExecuteCommandLists never blocks the CPU thread on staging_ring. */
    SRWLOCK async_lock;
@@ -1006,8 +1010,6 @@ struct aurora_d3d12_query_heap {
    uint32_t resolve_words64;
 };
 
-#define AURORA_D3D12_DGC_CACHE_SIZE 8u
-
 struct aurora_d3d12_dgc_cache_entry {
    VkPipelineLayout vk_layout;
    VkShaderStageFlags stages;
@@ -1024,8 +1026,9 @@ struct aurora_d3d12_cmd_sig {
    bool has_state_args;
    D3D12DDI_INDIRECT_ARGUMENT_DESC *args;
    SRWLOCK dgc_lock;
-   struct aurora_d3d12_dgc_cache_entry dgc_cache[AURORA_D3D12_DGC_CACHE_SIZE];
+   struct aurora_d3d12_dgc_cache_entry *dgc_cache;
    uint32_t dgc_cache_count;
+   uint32_t dgc_cache_cap;
 };
 
 /* =========================================================================

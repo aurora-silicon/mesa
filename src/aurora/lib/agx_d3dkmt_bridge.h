@@ -129,6 +129,9 @@ int agx_d3dkmt_syncobj_export_win32(struct agx_device *dev, uint32_t handle,
 int agx_d3dkmt_syncobj_import_win32(struct agx_device *dev, uint32_t handle,
                                     bool is_timeline, void *nt_handle,
                                     const wchar_t *name);
+int agx_d3dkmt_syncobj_move_binary(struct agx_device *dev,
+                                   uint32_t dst_handle, uint32_t src_handle,
+                                   bool dst_is_shared);
 #endif
 
 #ifdef __cplusplus

@@ -3212,6 +3212,9 @@ fail_fd:
 static VkResult (*hk_win32_base_syncobj_init)(struct vk_device *device,
                                               struct vk_sync *sync,
                                               uint64_t initial_value);
+static VkResult (*hk_win32_base_syncobj_move)(struct vk_device *device,
+                                              struct vk_sync *dst,
+                                              struct vk_sync *src);
 
 static void
 hk_win32_clear_host_seq(struct vk_device *vk_dev, struct vk_drm_syncobj *sobj)
@@ -3261,6 +3264,37 @@ hk_win32_syncobj_init(struct vk_device *vk_dev, struct vk_sync *sync,
    /* Mark shared immediately so vk_sync_set_win32_export_params() succeeds and
     * neither vk_sync nor hk_gpu_waits caches process-local completion state. */
    vk_sync_add_flags(sync, VK_SYNC_IS_SHARED);
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_move(struct vk_device *vk_dev, struct vk_sync *dst,
+                      struct vk_sync *src)
+{
+   const enum vk_sync_flags dst_flags = vk_sync_get_flags(dst);
+   const enum vk_sync_flags src_flags = vk_sync_get_flags(src);
+
+   if (!((dst_flags | src_flags) & VK_SYNC_IS_SHARED))
+      return hk_win32_base_syncobj_move(vk_dev, dst, src);
+
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *dst_sobj =
+      container_of(dst, struct vk_drm_syncobj, base);
+   struct vk_drm_syncobj *src_sobj =
+      container_of(src, struct vk_drm_syncobj, base);
+
+   hk_win32_clear_host_seq(vk_dev, dst_sobj);
+   hk_win32_clear_host_seq(vk_dev, src_sobj);
+
+   int err = agx_d3dkmt_syncobj_move_binary(
+      &dev->dev, dst_sobj->syncobj, src_sobj->syncobj,
+      (dst_flags & VK_SYNC_IS_SHARED) != 0);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == EIO ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN,
+                       "agx_d3dkmt_syncobj_move_binary failed: errno=%d",
+                       errno);
+   }
    return VK_SUCCESS;
 }
 
@@ -3421,7 +3455,9 @@ hk_create_win_physical_device(struct vk_instance *_instance,
     * syncobj type while keeping finish == vk_drm_syncobj_finish so
     * vk_sync_type_is_drm_syncobj() continues to hold. */
    hk_win32_base_syncobj_init = os.syncobj_sync_type.init;
+   hk_win32_base_syncobj_move = os.syncobj_sync_type.move;
    os.syncobj_sync_type.init = hk_win32_syncobj_init;
+   os.syncobj_sync_type.move = hk_win32_syncobj_move;
    os.syncobj_sync_type.set_win32_export_params =
       hk_win32_syncobj_set_export_params;
    os.syncobj_sync_type.export_win32_handle = hk_win32_syncobj_export_win32;
