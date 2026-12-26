@@ -496,9 +496,14 @@ encode_agx3c(const struct agx3_isel_desc *d,
    if (d->cmp_mixed_width && d->cmp1_immediate)
       return false;
    const bool cmp1_16 = d->cmp_16 != d->cmp_mixed_width;
-   if (!(d->cmp_16 ? reg16_ok(d->cmp0) : reg32_ok(d->cmp0)) ||
-       (d->cmp1_uniform ? ((d->cmp1 & 1) || d->cmp1 >= 512) :
-        d->cmp1_immediate ? d->cmp1 > 255 :
+   if ((d->cmp0_uniform
+           ? ((!d->cmp_16 && (d->cmp0 & 1)) || d->cmp0 >= 512 ||
+              d->cache[0] || d->discard[0])
+           : !(d->cmp_16 ? reg16_ok(d->cmp0) : reg32_ok(d->cmp0))) ||
+       (d->cmp1_uniform
+           ? ((!cmp1_16 && (d->cmp1 & 1)) || d->cmp1 >= 512 ||
+              d->cache[1] || d->discard[1])
+        : d->cmp1_immediate ? d->cmp1 > 255 :
         !(cmp1_16 ? reg16_ok(d->cmp1) : reg32_ok(d->cmp1))))
       return false;
    if (d->wait_mask >= (1u << 8))
@@ -518,7 +523,7 @@ encode_agx3c(const struct agx3_isel_desc *d,
    const unsigned width = d->dest_16 ? 1 : 2;
    const struct agx3_field_kv base[] = {
       KV(9, 2), KV(10, width), KV(11, d->dest_cache),
-      KV(23, 2), KV(24, d->cmp_16 ? 1 : 2),
+      KV(23, d->cmp0_uniform ? 3 : 2), KV(24, d->cmp_16 ? 1 : 2),
       KV(38, d->cmp1_uniform ? 3 : d->cmp1_immediate ? 1 : 2),
       KV(39, (d->cmp1_immediate || cmp1_16) ? 1 : 2),
       KV(53, d->true_kind == AGX3_ISEL_UNIFORM ? 3 : ti ? 1 : 2), KV(54, width),
@@ -528,18 +533,22 @@ encode_agx3c(const struct agx3_isel_desc *d,
    struct agx3_field_kv ov[24];
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
-   ov[n++] = (struct agx3_field_kv)KV(16, d->cmp0);
+   ov[n++] = (struct agx3_field_kv)KV(d->cmp0_uniform ? 17 : 16, d->cmp0);
    ov[n++] = (struct agx3_field_kv)KV(d->cmp1_uniform ? 32 : d->cmp1_immediate ? 30 : 31, d->cmp1);
    ov[n++] = (struct agx3_field_kv)KV(82, d->cond);
    ov[n++] = (struct agx3_field_kv)KV(d->true_kind == AGX3_ISEL_UNIFORM ? 47 : ti ? 45 : 46, d->sel_true);
    ov[n++] = (struct agx3_field_kv)KV(d->false_kind == AGX3_ISEL_UNIFORM ? 61 : fi ? 59 : 60, d->sel_false);
-   ov[n++] = (struct agx3_field_kv)KV(25, d->cache[0]);
-   ov[n++] = (struct agx3_field_kv)KV(27, d->discard[0]);
+   if (!d->cmp0_uniform) {
+      ov[n++] = (struct agx3_field_kv)KV(25, d->cache[0]);
+      ov[n++] = (struct agx3_field_kv)KV(27, d->discard[0]);
+   }
    if (d->cmp_16 && d->cond >= AGX3_ISEL_ICOND_EQ)
       ov[n++] = (struct agx3_field_kv)KV(28, 1);
-   if (!d->cmp1_immediate && !d->cmp1_uniform) {
-      ov[n++] = (struct agx3_field_kv)KV(40, d->cache[1]);
-      ov[n++] = (struct agx3_field_kv)KV(42, d->discard[1]);
+   if (!d->cmp1_immediate) {
+      if (!d->cmp1_uniform) {
+         ov[n++] = (struct agx3_field_kv)KV(40, d->cache[1]);
+         ov[n++] = (struct agx3_field_kv)KV(42, d->discard[1]);
+      }
       if (cmp1_16 && d->cond >= AGX3_ISEL_ICOND_EQ)
          ov[n++] = (struct agx3_field_kv)KV(43, 1);
    }
@@ -579,21 +588,24 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
    if (encoding == AGX_ISA_ENCODING_AGX3C) {
       const bool tu = d->true_kind == AGX3_ISEL_UNIFORM;
       const bool fu = d->false_kind == AGX3_ISEL_UNIFORM;
-      const bool any_uniform = d->cmp1_uniform || tu || fu;
-      /* Native M5 shaders encode an aligned full32 uniform as the right
-       * comparand (for 32-bit or 16-bit results with 32-bit comparands) and/or
-       * either 32-bit selected value. Left uniforms, narrow/mixed-width
-       * comparands, and 16-bit uniform select arms are not admitted. */
-      if (!cond_ok(d->cond) || d->cmp0_uniform ||
-          (any_uniform && (d->cmp_16 || d->cmp_mixed_width)) ||
-          ((tu || fu) && d->dest_16) ||
-          (d->cmp1_uniform && (d->cmp1_immediate || (d->cmp1 & 1) ||
-                              d->cmp1 >= 512 || d->cache[1] || d->discard[1])) ||
+      const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
+      const bool cmp1_16 = d->cmp_16 != d->cmp_mixed_width;
+      /* AGX3C/AGX3D iseli32/iseli16 support 9-bit uniform operands on all four
+       * slots (f17/f32/f47/f61) for both 16-bit and 32-bit comparands and
+       * select arms. Two simultaneous uniform comparands and mixed-width
+       * uniform comparands stay closed. */
+      if (!cond_ok(d->cond) || (d->cmp0_uniform && d->cmp1_uniform) ||
+          (any_uniform && d->cmp_mixed_width) ||
+          (d->cmp0_uniform && ((!d->cmp_16 && (d->cmp0 & 1)) || d->cmp0 >= 512 ||
+                               d->cache[0] || d->discard[0])) ||
+          (d->cmp1_uniform && (d->cmp1_immediate ||
+                               (!cmp1_16 && (d->cmp1 & 1)) ||
+                               d->cmp1 >= 512 || d->cache[1] || d->discard[1])) ||
           !(d->dest_16 ? reg16_ok(d->dest) : reg32_ok(d->dest)) ||
-          (tu ? ((d->sel_true & 1) || d->sel_true >= 512 ||
+          (tu ? ((!d->dest_16 && (d->sel_true & 1)) || d->sel_true >= 512 ||
                  d->cache[2] || d->discard[2]) :
                 !operand_ok(d->true_kind, d->sel_true, d->dest_16)) ||
-          (fu ? ((d->sel_false & 1) || d->sel_false >= 512 ||
+          (fu ? ((!d->dest_16 && (d->sel_false & 1)) || d->sel_false >= 512 ||
                  d->cache[3] || d->discard[3]) :
                 !operand_ok(d->false_kind, d->sel_false, d->dest_16)))
          return false;

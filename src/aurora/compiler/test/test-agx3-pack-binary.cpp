@@ -33185,3 +33185,87 @@ TEST_F(AGX3PackBinary, FcmpselInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, Isel16BitAndLeftUniformPackAndTranscodeOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 4; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         if (kind == 0) {
+            /* bcsel(bool16, u32, u32) -> icmpsel(h1, #0, u10, u12) */
+            agx_icmpsel_to(b, agx_register(0, AGX_SIZE_32),
+                           agx_register(1, AGX_SIZE_16), agx_immediate(0),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_ICOND_UEQ);
+         } else if (kind == 1) {
+            /* Signed 16-bit uniform comparand + odd 16-bit uniform selects */
+            agx_icmpsel_to(b, agx_register(3, AGX_SIZE_16),
+                           agx_register(1, AGX_SIZE_16),
+                           agx_uniform(15, AGX_SIZE_16),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_uniform(19, AGX_SIZE_16), AGX_ICOND_SLT);
+         } else if (kind == 2) {
+            /* Left 32-bit uniform comparand vs imm8 */
+            agx_icmpsel_to(b, agx_register(0, AGX_SIZE_32),
+                           agx_uniform(20, AGX_SIZE_32), agx_immediate(7),
+                           agx_register(4, AGX_SIZE_32),
+                           agx_register(6, AGX_SIZE_32), AGX_ICOND_ULT);
+         } else {
+            /* Left 16-bit signed uniform comparand vs imm8 */
+            agx_icmpsel_to(b, agx_register(3, AGX_SIZE_16),
+                           agx_uniform(21, AGX_SIZE_16), agx_immediate(7),
+                           agx_register(5, AGX_SIZE_16),
+                           agx_register(7, AGX_SIZE_16), AGX_ICOND_SGT);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            const enum agx3_mnemonic mn =
+               (kind == 0 || kind == 2) ? AGX3_MN_iseli32 : AGX3_MN_iseli16;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len, mn, f) >= 0) {
+                  if (kind == 0 && f[24] == 1 && f[38] == 1 && f[53] == 3 &&
+                      f[47] == 10 && f[67] == 3 && f[61] == 12)
+                     saw = true;
+                  else if (kind == 1 && f[24] == 1 && f[28] == 1 &&
+                           f[38] == 3 && f[32] == 15 && f[39] == 1 &&
+                           f[43] == 1 && f[53] == 3 && f[47] == 17 &&
+                           f[67] == 3 && f[61] == 19)
+                     saw = true;
+                  else if (kind == 2 && f[23] == 3 && f[17] == 20 &&
+                           f[38] == 1 && f[30] == 7)
+                     saw = true;
+                  else if (kind == 3 && f[23] == 3 && f[17] == 21 &&
+                           f[24] == 1 && f[28] == 1 && f[38] == 1 && f[30] == 7)
+                     saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
