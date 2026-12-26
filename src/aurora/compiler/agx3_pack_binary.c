@@ -22799,12 +22799,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_SRSQRT) {
-            if (enc == AGX_ISA_ENCODING_AGX3C && wait) {
-               if (!agx3_retire_result_wait(emission, enc, I, wait))
-                  AGX3_REFUSE(I);
-               outstanding &= (uint16_t)~wait;
-               wait = 0;
-            }
             const agx_index dest=I->dest[0], src=I->src[0];
             const bool half = src.size == AGX_SIZE_16;
             /* f30 carries the source's absolute value, so `sqrt(abs(x))` --
@@ -25873,37 +25867,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * same uniform on both arms of (dest == 0) copies all 32 bits
              * verbatim while retiring `wait` in a single instruction (the wait
              * retires any in-flight WAW/WAR slots on `dest` first). */
-            if (wait != 0) {
-               const struct agx3_isel_desc d = {
-                  .dest = I->dest[0].value,
-                  .cmp0 = I->dest[0].value,
-                  .cmp1 = 0,
-                  .cond = AGX3_ISEL_ICOND_EQ,
-                  .cmp1_immediate = true,
-                  .explicit_hints = true,
-                  .dest_cache = I->dest[0].cache,
-                  .true_kind = AGX3_ISEL_UNIFORM,
-                  .false_kind = AGX3_ISEL_UNIFORM,
-                  .sel_true = I->src[0].value,
-                  .sel_false = I->src[0].value,
-                  .wait_mask = wait,
-               };
-               uint8_t isel_bytes[AGX3_ISEL_MAX_LENGTH];
-               uint8_t isel_len = 0;
-               if (agx3_isel_encode(enc, &d, isel_bytes, &isel_len) &&
-                   agx3_append(emission, isel_bytes, isel_len)) {
-                  outstanding &= (uint16_t)~wait;
-                  continue;
-               }
-            }
             uint8_t bytes[AGX3_COPY_MAX_LENGTH];
             uint8_t len = 0;
-            const bool retired =
-               wait == 0 || agx3_retire_result_wait(emission, enc, I, wait);
-            if (!retired ||
-                !agx3_copy_encode_uniform_to_reg32(enc, I->dest[0].value,
-                                                   I->src[0].value, bytes,
-                                                   &len) ||
+            if (!agx3_copy_encode_uniform_to_reg32_wait(
+                   enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
+                   wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             outstanding &= (uint16_t)~wait;
@@ -25912,11 +25880,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          /* The same move at 16 bits. Mesa keeps booleans and halves in
           * 16-bit registers, so agx_lower_uniform_sources() emits this shape
-          * for every narrow generic-ALU uniform source; without an encoder
-          * it stayed a bitop reading the uniform file and the packer refused
-          * the whole shader. Apple's own corpus carries the form, and it
-          * likewise has no wait field, so retire through the grounded band
-          * no-op first. */
+          * for every narrow generic-ALU uniform source. Native COPY carries
+          * scoreboard waits directly on ep0/ep1 across AGX3B/AGX3C/AGX3D. */
          if (I->op == AGX_OPCODE_BITOP &&
              (I->truth_table & 0xfu) == AGX3_SEL_TT_MOV &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
@@ -25929,13 +25894,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              agx_channels(I->dest[0]) == 1) {
             uint8_t bytes[AGX3_COPY_MAX_LENGTH];
             uint8_t len = 0;
-            const bool retired =
-               wait == 0 || agx3_retire_result_wait(emission, enc, I, wait);
-            if (!retired ||
-                !agx3_copy_encode_uniform_to_reg16(enc, I->dest[0].value,
-                                                   I->src[0].value,
-                                                   I->dest[0].cache, bytes,
-                                                   &len) ||
+            if (!agx3_copy_encode_uniform_to_reg16_wait(
+                   enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
+                   wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             outstanding &= (uint16_t)~wait;
