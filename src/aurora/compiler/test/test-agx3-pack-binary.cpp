@@ -32292,3 +32292,202 @@ TEST_F(AGX3PackBinary, G18GInlineAluStagingImageWriteAndSplitSample)
       EXPECT_EQ(copies, 0u);
    }
 }
+
+/* Early vertex outputs on AGX3B interleave non-monotonic stores (including
+ * fused MUL/FMA stores) with intervening device loads and ALU using the
+ * rolling 6-slot protocol without emitting band-r0 wait carriers, while
+ * recording valid UVS relocations for every output. */
+TEST_F(AGX3PackBinary, AGX3BEarlyVertexOutputsInterleaveWithoutCarriers)
+{
+   key.dev.chip = AGX_CHIP_G16G;
+   key.g17p_uvs_reloc_base = 0;
+   key.g17p_uvs_reloc_size = 16;
+
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->early_vertex_outputs = true;
+
+   /* Start two device loads: r20 is consumed by early stores, while r24 stays
+    * live across the first batch and is consumed only later. */
+   agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                      AGX_FORMAT_I32, 1, 0, false);
+
+   /* First non-monotonic batch mixing plain, fused MUL, and fused FMA stores. */
+   agx_st_vary(b, agx_immediate(0), agx_register(20, AGX_SIZE_32));
+   agx_st_vary_mul_agx3(b, agx_immediate(6), agx_register(20, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32));
+   agx_st_vary_fma_agx3(b, agx_immediate(12), agx_register(20, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32),
+                        agx_register(4, AGX_SIZE_32));
+
+   /* Intervening load + ALU consuming r24 before the next stores. */
+   agx_device_load_to(b, agx_register(28, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_fadd_to(b, agx_register(30, AGX_SIZE_32), agx_register(24, AGX_SIZE_32),
+               agx_register(28, AGX_SIZE_32));
+
+   /* Six more stores (total 9 > 6 slots) forcing slot reuse and wrap waits. */
+   const unsigned rest[] = {4u, 5u, 7u, 1u, 2u, 3u};
+   for (unsigned c : rest) {
+      agx_st_vary(b, agx_immediate(c), agx_register(30, AGX_SIZE_32));
+   }
+   agx_stop(b);
+
+   std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 26u);
+
+   unsigned uvsw_count = 0;
+   unsigned bit_and_count = 0;
+   for (size_t at = 0; at < code.size();) {
+      const signed len =
+         agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                       AGX3_MN_NONE, f);
+      if (form >= 0) {
+         const uint16_t mn = agx3b_table.forms[form].mnemonic;
+         if (mn == AGX3_MN_uvsw)
+            uvsw_count++;
+         else if (mn == AGX3_MN_bit_and)
+            bit_and_count++;
+      }
+      at += len;
+   }
+   EXPECT_EQ(uvsw_count, 9u);
+   EXPECT_EQ(bit_and_count, 0u);
+
+   /* Verify recorded UVS relocations validate and remap cleanly. */
+   const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+   EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                       code.size(), relocs,
+                                       b->shader->agx3_uvs_reloc_count, NULL));
+   uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+      map[i] = (uint8_t)(i + 10u);
+   EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                       code.size(), relocs,
+                                       b->shader->agx3_uvs_reloc_count, map));
+}
+
+/* Spine-hoisted early vertex outputs on AGX3B may live in a cf_depth == 0
+ * block ahead of a forward if/else diamond and retire cleanly on if_icmp
+ * without wait carriers, while remaining rejected when early_vertex_outputs is
+ * off or when a staged texture op appears after the first ST_VARY. */
+TEST_F(AGX3PackBinary, AGX3BEarlyVertexOutputsSpineAcrossDiamond)
+{
+   auto build_diamond = [&](bool early, bool texture_in_arm) -> agx_builder * {
+      key.dev.chip = AGX_CHIP_G16G;
+      key.g17p_uvs_reloc_base = 0;
+      key.g17p_uvs_reloc_size = 16;
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = early;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      /* Spine outputs #0..#3 emitted before the if/else diamond. */
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2 + 2 * c, AGX_SIZE_32));
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      if (texture_in_arm) {
+         agx_index dst = agx_register(32, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coord = agx_register(16, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *S = agx_texture_sample_to(
+            &tb, dst, coord, agx_immediate(0), agx_immediate(0),
+            agx_uniform(0, AGX_SIZE_64), agx_uniform(4, AGX_SIZE_64),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+            false, AGX_GATHER_NONE, false);
+         S->mask = 15;
+      } else {
+         agx_device_load_to(&tb, agx_register(20, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_fadd_to(&eb, agx_register(20, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32),
+                  agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 4; c < 9; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(20, AGX_SIZE_32));
+      agx_stop(&mb);
+      return b;
+   };
+
+   /* Positive: early_vertex_outputs packs cleanly across the diamond with
+    * zero band-r0 carriers and valid UVS relocations for all 9 outputs. */
+   {
+      agx_builder *b = build_diamond(true, false);
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
+
+      unsigned uvsw_count = 0;
+      unsigned bit_and_count = 0;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3b_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_uvsw)
+               uvsw_count++;
+            else if (mn == AGX3_MN_bit_and)
+               bit_and_count++;
+         }
+         at += len;
+      }
+      EXPECT_EQ(uvsw_count, 9u);
+      EXPECT_EQ(bit_and_count, 0u);
+
+      const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          NULL));
+   }
+
+   /* Negative: staging texture sample in arm after spine ST_VARY refuses. */
+   {
+      agx_builder *b = build_diamond(true, true);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* Negative: without early_vertex_outputs, split-block outputs refuse. */
+   {
+      agx_builder *b = build_diamond(false, false);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+}

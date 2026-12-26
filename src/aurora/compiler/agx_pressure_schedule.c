@@ -234,6 +234,57 @@ has_independent_load_candidate(agx_block *block)
    return false;
 }
 
+static bool
+is_g17p_pre_vary_barrier(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_ZS_EMIT:
+   case AGX_OPCODE_ZS_EMIT_AGX3:
+   case AGX_OPCODE_SAMPLE_MASK:
+   case AGX_OPCODE_SAMPLE_MASK_AGX3:
+   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+      return true;
+   case AGX_OPCODE_GET_SR:
+      return I->sr != AGX_SR_VERTEX_ID && I->sr != AGX_SR_INSTANCE_ID;
+   case AGX_OPCODE_STOP:
+      return false;
+   default:
+      return !agx_is_vertex_store(I) &&
+             !agx_opcodes_info[I->op].can_eliminate;
+   }
+}
+
+static bool
+is_g17p_early_vary_block(const agx_context *ctx, const agx_block *block)
+{
+   if (!ctx->early_vertex_outputs || ctx->stage != MESA_SHADER_VERTEX ||
+       ctx->is_preamble || !ctx->key ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+      return false;
+
+   unsigned stores = 0;
+   bool after_end = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I)) {
+         after_end = true;
+         continue;
+      }
+      if (agx_is_vertex_store(I)) {
+         if (after_end || I->nr_dests != 0 || I->nr_srcs < 2 ||
+             I->src[0].type != AGX_INDEX_IMMEDIATE ||
+             I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS)
+            return false;
+         stores++;
+      }
+   }
+
+   return stores > 0;
+}
+
 static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
            struct util_dynarray *all_nodes, struct sched_dag_state *state,
@@ -299,8 +350,9 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
     */
    struct sched_node *vary_store = NULL;
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+   const bool early_vary = is_g17p_early_vary_block(ctx, block);
    const bool order_vary_stores =
-      agx_encoding_is_agx3(enc);
+      agx_encoding_is_agx3(enc) && !early_vary;
 
    /* All nodes live until the DAG is discarded. Allocate them together
     * before linking edges so their addresses stay stable.
@@ -433,6 +485,21 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
          add_dep(node, preload);
    }
 
+   if (early_vary) {
+      /* Keep staging-file, non-ID SR, and side-effecting ops ahead of the
+       * first vertex output store so the interleaved G17P output protocol
+       * remains qualified. Immediate-indexed ST_VARY nodes have no dests or
+       * outgoing dependents here, so these edges are guaranteed acyclic. */
+      for (unsigned i = 0; i < count; ++i) {
+         if (!is_g17p_pre_vary_barrier(nodes[i].instr))
+            continue;
+         for (unsigned j = 0; j < count; ++j) {
+            if (agx_is_vertex_store(nodes[j].instr))
+               add_dep(&nodes[j], &nodes[i]);
+         }
+      }
+   }
+
    if (native_uniforms && !add_uniform_dependencies(all_nodes, memctx))
       return NULL;
    return dag;
@@ -538,6 +605,8 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
    int32_t max_slice = INT32_MIN;
    struct sched_node *sample_mask_fallback = NULL;
    struct sched_node *vary_store_fallback = NULL;
+   int32_t best_vary_delta = INT32_MAX;
+   int32_t best_vary_prod_delta = INT32_MAX;
    bool have_non_deferred = false;
 
    if (defer_live_in) {
@@ -589,13 +658,32 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
       if (n->instr->op == AGX_OPCODE_WAIT_PIX)
          return n;
 
-      /* In spilling vertex-output blocks, defer opening the next ST_VARY until
-       * the ready producers of already-scheduled ST_VARYs have drained, so
-       * live output values retire per varying instead of accumulating until
-       * STOP. */
+      /* In spilling or pressure-aware early-writeout vertex-output blocks,
+       * defer opening the next ST_VARY until the ready producers of
+       * already-scheduled ST_VARYs have drained, so live output values retire
+       * per varying instead of accumulating until STOP. Prefer zero-delta
+       * stores (immediates, uniforms, or already-live sources), then stores
+       * whose producer introduces the fewest new live registers (closing
+       * shared intermediates promptly), tie-broken by highest block index to
+       * preserve contiguous vector batches in forward order. */
       if (defer_vary_store && n->instr->op == AGX_OPCODE_ST_VARY) {
-         if (!vary_store_fallback)
+         const int32_t vdelta = n->delta;
+         int32_t pdelta = INT32_MAX;
+         if (n->instr->nr_srcs >= 2 &&
+             n->instr->src[1].type == AGX_INDEX_NORMAL) {
+            struct sched_node *def = s->def_node[n->instr->src[1].value];
+            if (def)
+               pdelta = def->delta;
+         }
+         if (!vary_store_fallback || vdelta < best_vary_delta ||
+             (vdelta == best_vary_delta &&
+              (pdelta < best_vary_prod_delta ||
+               (pdelta == best_vary_prod_delta &&
+                n->index > vary_store_fallback->index)))) {
             vary_store_fallback = n;
+            best_vary_delta = vdelta;
+            best_vary_prod_delta = pdelta;
+         }
          continue;
       }
 
@@ -1169,7 +1257,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
     * When neither order exceeds the budget, account for fragment copies.
     */
    const bool improved =
-      defer_live_in || tex_slice || compact || growth < 0 ||
+      defer_live_in || tex_slice || defer_vary_store || compact || growth < 0 ||
       (!lifo_collect && break_peak_ties && !growth &&
        (sched_excess < orig_excess ||
         (!orig_excess && !sched_excess &&
@@ -1409,6 +1497,98 @@ agx_pressure_schedule(agx_context *ctx)
       }
       if (block_has_matmad && block->index < nr_blocks)
          block_has_matmad[block->index] = has_matmad;
+
+      const bool early_vary = is_g17p_early_vary_block(ctx, block);
+      if (early_vary) {
+         if (!ra_size16 || !remat_size16) {
+            free(ra_size16);
+            free(remat_size16);
+            ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+            remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
+            if (ra_size16 && remat_size16) {
+               agx_foreach_instr_global(ctx, I) {
+                  const bool is_remat =
+                     I->op == AGX_OPCODE_MOV_IMM ||
+                     (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
+                  agx_foreach_ssa_dest(I, d) {
+                     const unsigned v = I->dest[d].value;
+                     const uint8_t w =
+                        util_next_power_of_two(agx_index_size_16(I->dest[d]));
+                     ra_size16[v] = w;
+                     remat_size16[v] = is_remat ? 0 : w;
+                  }
+               }
+            }
+         }
+         const signed early_budget =
+            ctx->occupancy_remat_cap ? (signed)ctx->occupancy_remat_cap
+                                     : spill_budget;
+         unsigned nr_orig = 0;
+         agx_instr **orig_order =
+            (ra_size16 && remat_size16) ? save_block_order(block, &nr_orig) : NULL;
+         if (orig_order) {
+            signed best_ra =
+               ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+            signed best_remat =
+               ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+            signed best_peak = best_ra;
+            agx_instr **best_order = NULL;
+            unsigned best_nr = 0;
+
+            static const struct {
+               bool reorder;
+               bool lifo;
+            } early_modes[4] = {
+               {false, false},
+               {false, true},
+               {true, false},
+               {true, true},
+            };
+            for (unsigned m = 0; m < ARRAY_SIZE(early_modes); ++m) {
+               restore_block_order(block, orig_order, nr_orig);
+               sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                     &all_nodes, &dag_state, false,
+                                     early_modes[m].reorder);
+               if (!sctx.dag)
+                  continue;
+               signed tmp_peak = 0;
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       early_budget, early_modes[m].lifo, false,
+                                       false, true, &tmp_peak);
+               const signed cand_ra =
+                  ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+               const signed cand_remat =
+                  ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+               const bool cand_fits =
+                  ctx->occupancy_remat_cap > 0 && cand_ra <= early_budget;
+               const bool best_fits =
+                  ctx->occupancy_remat_cap > 0 && best_ra <= early_budget;
+               const bool better =
+                  !best_order ||
+                  (cand_fits && !best_fits) ||
+                  (cand_fits == best_fits &&
+                   (cand_ra < best_ra ||
+                    (cand_ra == best_ra && cand_remat < best_remat)));
+               if (better) {
+                  free(best_order);
+                  best_order = save_block_order(block, &best_nr);
+                  best_ra = cand_ra;
+                  best_remat = cand_remat;
+                  best_peak = tmp_peak;
+               }
+            }
+            if (best_order) {
+               restore_block_order(block, best_order, best_nr);
+               free(best_order);
+               program_peak = MAX2(program_peak, best_peak);
+            } else {
+               restore_block_order(block, orig_order, nr_orig);
+               program_peak = MAX2(program_peak, best_ra);
+            }
+            free(orig_order);
+            continue;
+         }
+      }
 
       sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                             &dag_state, false, has_matmad);
@@ -1758,6 +1938,7 @@ agx_pressure_schedule(agx_context *ctx)
                         continue;
 
                      const bool has_matmad = block_has_matmad[block->index];
+                     const bool early_vary = is_g17p_early_vary_block(ctx, block);
                      unsigned nr_tex = 0, nr_dev = 0;
                      agx_foreach_instr_in_block(block, I) {
                         if (is_pressure_tex_read(I))
@@ -1822,7 +2003,7 @@ agx_pressure_schedule(agx_context *ctx)
                         pressure_schedule_block(
                            ctx, block, &sctx, &all_nodes, true, target_tier,
                            modes[m].lifo_collect, modes[m].defer_live_in, false,
-                           false, &tmp_peak);
+                           early_vary, &tmp_peak);
                         const signed cand_ra = ilp_block_ra_demand_live(
                            ctx, block, ra_size16, live);
                         const signed cand_remat = ilp_block_ra_demand_live(
@@ -7013,6 +7194,7 @@ agx_ilp_schedule(agx_context *ctx)
            (dynamic || occupancy_cap > 0)) ||
           (agx2_vertex_ilp && (agx2_step_cap > 0 || agx2_subpeak_cap > 0))) &&
          !in_loop[block->index] && !copy && !loop_samples &&
+         !is_g17p_early_vary_block(ctx, block) &&
          !ilp_block_writes_memory(block);
       const bool gfx_ilp_candidate = flat_vertex ||
          ((m5_vertex_ilp || agx3b_vertex_ilp) && in_loop[block->index] &&
@@ -8441,8 +8623,10 @@ agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B)
 
 static bool
 hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
-                bool keep_other_base_order)
+                bool keep_other_base_order, bool allow_cross_st_vary)
 {
+   if (allow_cross_st_vary && P->op == AGX_OPCODE_ST_VARY)
+      return true;
    /* A barrier with global memory modes becomes memory_barrier followed by
     * threadgroup_barrier. The memory_barrier alone cannot order a load after
     * it: until the rendezvous, other invocations may not have stored yet. So
@@ -8751,6 +8935,7 @@ agx_hoist_loads(agx_context *ctx)
          branch_cone_ssa && consumed_in_block &&
          agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
                                           consumed_in_block);
+      const bool allow_cross_st_vary = is_g17p_early_vary_block(ctx, block);
       agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
             break;
@@ -8819,7 +9004,8 @@ agx_hoist_loads(agx_context *ctx)
             bool can_cross_all = true;
             for (unsigned ci = 0; ci < chain_len; ++ci) {
                if (!hoist_can_cross(P, chain[ci], agx3,
-                                    keep_other_base_order)) {
+                                    keep_other_base_order,
+                                    allow_cross_st_vary && is_dev_load)) {
                   can_cross_all = false;
                   break;
                }
