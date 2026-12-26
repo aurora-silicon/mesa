@@ -2237,7 +2237,10 @@ if with_tests and with_tools.contains('drm-shim')
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'MESA_SHADER_CACHE_DISABLE=true',
-      ] + (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1'] : []),
+      ] + (chip == 'g18g' ? [
+        'ASAHI_GL_NOOP_SHIM=1',
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+      ] : []),
       suite : ['asahi'],
     )
   endforeach

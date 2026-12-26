@@ -2440,6 +2440,28 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
 
+   /* On Gen10, small atlas patches and repeated full RGBA8 updates
+    * through 512x512 cost more as separately submitted staging renders
+    * than as direct CPU writes. Choose before the first write, while
+    * there is no valid level to copy or pending writer to orphan.
+    */
+   if (level == 0 && prsrc->target == PIPE_TEXTURE_2D && !prsrc->last_level &&
+       prsrc->nr_samples <= 1 && rsrc->layout.compressed &&
+       agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
+       !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       !util_format_is_depth_or_stencil(prsrc->format) &&
+       ((uint64_t)box->width * box->height <=
+           ((uint64_t)prsrc->width0 * prsrc->height0) / 16 ||
+        (prsrc->format == PIPE_FORMAT_R8G8B8A8_UNORM &&
+         (uint64_t)prsrc->width0 * prsrc->height0 <= 512 * 512)) &&
+       !rsrc->rendered_to && !agx_resource_is_shared(rsrc) &&
+       !agx_resource_valid(rsrc, 0) && !BITSET_TEST(rsrc->invalidated_levels, 0) &&
+       !agx_any_batch_uses_resource(ctx, rsrc)) {
+      agx_decompress(ctx, rsrc, "Initial Gen10 texture upload");
+      if (!rsrc->layout.compressed)
+         rsrc->upload_uncompressed = true;
+   }
+
    if (prsrc->target != PIPE_BUFFER && level < rsrc->layout.levels)
       agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
 
@@ -2511,6 +2533,23 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
       struct agx_bo *staging_bo = agx_resource(trans->staging.rsrc)->bo;
       agx_sync_bo_clamped(staging_bo, 0, staging_bo->size);
       agx_blit_from_staging(pctx, trans);
+
+      /* Gen10 cannot decompress in place. A sibling context binding a
+       * writable image may copy the texture into a new BO, but it can't
+       * see this context's pending writer on the old one. Submit the
+       * texture_subdata blit even if the sibling has yet to be created.
+       * Keep direct map/unmap uploads batched for single-context
+       * compositors (see test-agx-staging-composite).
+       */
+      if (rsrc->layout.compressed &&
+          agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
+          (agx_context(pctx)->in_texture_subdata ||
+           p_atomic_read(&pctx->screen->num_contexts) > 1) &&
+          !util_format_is_depth_or_stencil(prsrc->format)) {
+         struct agx_context *ctx = agx_context(pctx);
+         agx_flush_writer(ctx, rsrc, "Gen10 cross-context texture upload");
+         agx_submit_pending(ctx);
+      }
    } else if (trans->map && (usage & PIPE_MAP_WRITE)) {
       assert(
          ail_is_level_twiddled_uncompressed(&rsrc->layout, transfer->level));
