@@ -260,14 +260,14 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
-   /* Pre-coalesced ambient WB+WC read_ranges snapshot built once per
-    * bo_table_gen (valid when bo_cache_valid && wb_track_cap == 0). */
+   /* Pre-coalesced ambient WC read_ranges snapshot built once per
+    * bo_table_gen (independent of wb_track: ambient WB BOs are appended
+    * per-submit first so direct-mapped WB pages always receive EL1 DC CVAC). */
    bool cached_ambient_valid;
    struct agxw_submit_read_range
       cached_ambient_ranges[AGXW_MAX_READ_RANGES_PER_SUBMIT];
    uint32_t cached_ambient_count;
    uint64_t cached_ambient_pages;
-   uint32_t cached_ambient_dropped_wb;
    uint32_t cached_ambient_dropped_wc;
    uint64_t cached_ambient_wc_pages;
    uint32_t cached_ambient_named;

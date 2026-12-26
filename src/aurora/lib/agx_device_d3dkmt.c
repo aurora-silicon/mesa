@@ -3536,7 +3536,6 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
    ws->cached_ambient_valid = false;
    ws->cached_ambient_count = 0;
    ws->cached_ambient_pages = 0;
-   ws->cached_ambient_dropped_wb = 0;
    ws->cached_ambient_dropped_wc = 0;
    ws->cached_ambient_wc_pages = 0;
    ws->cached_ambient_named = 0;
@@ -3609,27 +3608,19 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
    ws->bo_cache_valid = true;
    __atomic_store_n(&ws->shader_readable_primary_count,
                     ws->cached_shader_readable_primary_count, __ATOMIC_RELEASE);
-   if (ws->wb_track_cap == 0u) {
+   /* Always pre-coalesce ambient WC mappable BOs once per bo_table_gen
+    * (independent of wb_track: ambient WB BOs are walked per-submit before
+    * merging ambient WC so dirty/untracked direct-mapped WB pages always
+    * enter read_ranges for EL1 DC CVAC even when WC exceeds the 256-slot /
+    * 16384-page cap). */
+   {
       struct d3dkmt_read_bo_bounds amb_bo[AGXW_MAX_READ_RANGES_PER_SUBMIT];
       memset(amb_bo, 0, sizeof(amb_bo));
       uint32_t amb_count = 0u;
       uint64_t amb_pages = 0u;
-      uint32_t amb_dropped_wb = 0u;
       uint32_t amb_dropped_wc = 0u;
       uint64_t amb_wc_pages = 0u;
       uint32_t amb_named = 0u;
-      for (uint32_t i = 0; i < ws->cached_mappable_wb_count; i++) {
-         if (d3dkmt_tracked_read_add(
-                &ws->policy.layout, ws->cached_ambient_ranges, amb_bo,
-                &amb_count, &amb_pages, ws->cached_mappable_wb[i].gpu_va,
-                ws->cached_mappable_wb[i].length,
-                ws->cached_mappable_wb[i].gpu_va,
-                ws->cached_mappable_wb[i].gpu_va +
-                   ws->cached_mappable_wb[i].length))
-            amb_named++;
-         else
-            amb_dropped_wb++;
-      }
       for (uint32_t i = ws->cached_mappable_wc_count; i-- > 0;) {
          amb_wc_pages += d3dkmt_range_pages(ws->cached_mappable_wc[i].gpu_va,
                                             ws->cached_mappable_wc[i].length);
@@ -3646,7 +3637,6 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
       }
       ws->cached_ambient_count = amb_count;
       ws->cached_ambient_pages = d3dkmt_v6_pages(ws->cached_ambient_ranges, amb_count);
-      ws->cached_ambient_dropped_wb = amb_dropped_wb;
       ws->cached_ambient_dropped_wc = amb_dropped_wc;
       ws->cached_ambient_wc_pages = amb_wc_pages;
       ws->cached_ambient_named = amb_named;
@@ -4678,21 +4668,56 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
          uint64_t wc_total_pages = 0;
          uint32_t wc_total_count = 0;
          if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
+            /* Always append dirty/untracked ambient WB BOs first so direct-
+             * mapped MmCached pages always receive EL1 DC CVAC even when
+             * ambient WC BOs exceed the 256-slot / 16384-page cap. */
+            for (uint32_t i = 0; i < ws->cached_mappable_wb_count; i++) {
+               const uint32_t handle = ws->cached_mappable_wb[i].handle;
+               bool wb_tracked = false;
+               uint32_t wb_fgen = 0;
+               if (ws->cached_mappable_wb[i].private_wb &&
+                   handle < ws->wb_track_cap &&
+                   ws->wb_track[handle].cpu_producer) {
+                  wb_fgen = ws->wb_track[handle].flush_gen;
+                  if (wb_fgen == ws->wb_track[handle].synced_gen)
+                     continue;
+                  wb_tracked = true;
+               }
+               if (d3dkmt_tracked_read_add(
+                      &ws->policy.layout, ranges, range_bo, &count, &read_pages,
+                      ws->cached_mappable_wb[i].gpu_va,
+                      ws->cached_mappable_wb[i].length,
+                      ws->cached_mappable_wb[i].gpu_va,
+                      ws->cached_mappable_wb[i].gpu_va +
+                         ws->cached_mappable_wb[i].length)) {
+                  if (wb_tracked && wb_syncs != NULL && wb_sync_count != NULL &&
+                      *wb_sync_count < wb_sync_cap) {
+                     wb_syncs[*wb_sync_count].handle = handle;
+                     wb_syncs[*wb_sync_count].gen = wb_fgen;
+                     (*wb_sync_count)++;
+                  }
+                  named++;
+               } else {
+                  dropped_wb++;
+               }
+            }
             wc_total_count = ws->cached_mappable_wc_count;
-            if (ws->cached_ambient_valid && ws->wb_track_cap == 0u) {
+            if (ws->cached_ambient_valid) {
                wc_total_pages = ws->cached_ambient_wc_pages;
-               dropped_wb = ws->cached_ambient_dropped_wb;
                dropped_wc = ws->cached_ambient_dropped_wc;
-               if ((dropped_wb > 0u || dropped_wc > 0u) &&
+               if ((dropped_wb > 0u || dropped_wc > 0u ||
+                    (explicit_sync_fallback != NULL && *explicit_sync_fallback)) &&
                    explicit_sync_fallback != NULL &&
                    dev->params.gpu_generation >= 13u) {
-                  /* Ambient non-primary BOs already exceed the 256-slot cap so
-                   * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS will be armed below,
-                   * causing unified KMD to sweep all non-primary CPU-visible
-                   * shadow slabs directly (O(1) no-op when zero shadows exist).
+                  /* Ambient WC BOs already exceed the 256-slot / 16384-page cap
+                   * (or explicit_sync_fallback is already armed), so
+                   * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS will sweep all
+                   * non-primary CPU-visible shadow slabs directly in KMD (O(1)
+                   * no-op when zero shadows exist), while direct-mapped WC pages
+                   * need no EL1 DC CVAC (ordered by dsb sy before submit).
                    * Preserve high-priority primaries / cpu_reads / explicit
-                   * dirty ranges in ranges[0..count-1] and skip packing 256
-                   * redundant ambient entries into every micro-dispatch. */
+                   * dirty / WB ranges already in ranges[0..count-1] and skip
+                   * packing redundant ambient WC entries into every submit. */
                } else if (count == 0u) {
                   if (ws->cached_ambient_count > 0u) {
                      memcpy(ranges, ws->cached_ambient_ranges,
@@ -4762,7 +4787,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                               if (!take_a)
                                  named++;
                            } else {
-                              dropped_wb++;
+                              dropped_wc++;
                            }
                         } else if (take_a) {
                            merged[out_n++] = r;
@@ -4776,15 +4801,56 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                               out_pages += r_pages;
                               named++;
                            } else {
-                              dropped_wb++;
+                              dropped_wc++;
                            }
                         }
                      }
                      memcpy(ranges, merged, (size_t)out_n * sizeof(*ranges));
                      count = out_n;
                      read_pages = out_pages;
+                  } else if (explicit_sync_fallback != NULL &&
+                             dev->params.gpu_generation >= 13u) {
+                     /* Near the 256-slot / 16384-page cap: insert ambient WC
+                      * ranges into a scratch copy so same-BO slab spans can
+                      * coalesce using range_bo[], while an overflow leaves
+                      * ranges[0..count-1] free of redundant DirectWc entries
+                      * and arms AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS. */
+                     struct agxw_submit_read_range
+                        cand_ranges[AGXW_MAX_READ_RANGES_PER_SUBMIT];
+                     struct d3dkmt_read_bo_bounds
+                        cand_bo[AGXW_MAX_READ_RANGES_PER_SUBMIT];
+                     memcpy(cand_ranges, ranges, (size_t)count * sizeof(*ranges));
+                     memcpy(cand_bo, range_bo, (size_t)count * sizeof(*range_bo));
+                     uint32_t cand_count = count;
+                     uint64_t cand_pages = read_pages;
+                     uint32_t cand_named = 0u;
+                     uint32_t cand_dropped_wc = 0u;
+                     for (uint32_t ib = 0u; ib < ws->cached_ambient_count; ib++) {
+                        const struct agxw_submit_read_range r =
+                           ws->cached_ambient_ranges[ib];
+                        if (d3dkmt_tracked_read_add(
+                               &ws->policy.layout, cand_ranges, cand_bo,
+                               &cand_count, &cand_pages, r.gpu_va, r.length,
+                               r.gpu_va, r.gpu_va + r.length)) {
+                           cand_named++;
+                        } else {
+                           cand_dropped_wc++;
+                           break;
+                        }
+                     }
+                     if (cand_dropped_wc == 0u) {
+                        memcpy(ranges, cand_ranges,
+                               (size_t)cand_count * sizeof(*ranges));
+                        memcpy(range_bo, cand_bo,
+                               (size_t)cand_count * sizeof(*range_bo));
+                        count = cand_count;
+                        read_pages = cand_pages;
+                        named += cand_named;
+                     } else {
+                        dropped_wc += cand_dropped_wc;
+                     }
                   } else {
-                     /* Near the 256-slot cap: insert ambient ranges through
+                     /* Near the 256-slot cap: insert ambient WC ranges through
                       * d3dkmt_tracked_read_add so same-BO slab spans in ranges[]
                       * coalesce using range_bo[] instead of dropping an ambient
                       * BO and triggering a full-GPU CpuAuthShadow sweep. */
@@ -4797,42 +4863,12 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                                r.gpu_va + r.length)) {
                            named++;
                         } else {
-                           dropped_wb++;
+                           dropped_wc++;
                         }
                      }
                   }
                }
             } else {
-               for (uint32_t i = 0; i < ws->cached_mappable_wb_count; i++) {
-                  const uint32_t handle = ws->cached_mappable_wb[i].handle;
-                  bool wb_tracked = false;
-                  uint32_t wb_fgen = 0;
-                  if (ws->cached_mappable_wb[i].private_wb &&
-                      handle < ws->wb_track_cap &&
-                      ws->wb_track[handle].cpu_producer) {
-                     wb_fgen = ws->wb_track[handle].flush_gen;
-                     if (wb_fgen == ws->wb_track[handle].synced_gen)
-                        continue;
-                     wb_tracked = true;
-                  }
-                  if (d3dkmt_tracked_read_add(
-                         &ws->policy.layout, ranges, range_bo, &count, &read_pages,
-                         ws->cached_mappable_wb[i].gpu_va,
-                         ws->cached_mappable_wb[i].length,
-                         ws->cached_mappable_wb[i].gpu_va,
-                         ws->cached_mappable_wb[i].gpu_va +
-                            ws->cached_mappable_wb[i].length)) {
-                     if (wb_tracked && wb_syncs != NULL && wb_sync_count != NULL &&
-                         *wb_sync_count < wb_sync_cap) {
-                        wb_syncs[*wb_sync_count].handle = handle;
-                        wb_syncs[*wb_sync_count].gen = wb_fgen;
-                        (*wb_sync_count)++;
-                     }
-                     named++;
-                  } else {
-                     dropped_wb++;
-                  }
-               }
                /* Walk newest WC mappable BOs first so recently allocated command/upload
                 * BOs (most likely to spill to Aperture Segment 1 under VRAM pressure)
                 * are never starved behind older Local Segment 2 allocations. */
