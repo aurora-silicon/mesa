@@ -3620,6 +3620,8 @@ struct hk_cs {
    uint32_t lazy_twin_sites;
    /* Pointer to the most recently emitted AGX2 CDM launch record in this CS. */
    void *last_agx2_cdm_launch;
+   /* 32-bit USC offset of the most recently emitted AGX2 CDM launch. */
+   uint32_t last_agx2_usc;
 
    /* AGX3 CDM: the value of current just after a standalone barrier that is
     * the stream's *first* record. Apple's emitter only opens a stream with a
@@ -5729,6 +5731,50 @@ struct hk_agx3_direct_dispatch_fast {
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 
+/* Steady-state AGX2 (G13/G14) direct compute dispatch fast path. Armed by
+ * dispatch_grid_shader_impl() after a pure-compute direct launch with a
+ * deferred flush; subsequent direct dispatches of the same shader with no
+ * intervening barriers, queries, or state changes either reuse last_usc
+ * directly (unchanged root) or bump-allocate a compact compute root and USC
+ * block inline, then emit agx_cdm_launch() directly into cs->current. */
+struct hk_agx2_direct_dispatch_fast {
+   const struct hk_api_shader *api_shader;
+   struct hk_shader *s;
+   struct hk_linked_shader *linked;
+   struct hk_cs *cs;
+   uint64_t cs_chunk_gpu;
+   void *expected_cs_current;
+   uint64_t sync_epoch;
+   uint64_t non_push_generation;
+   uint64_t root_generation;
+   uint64_t constant_data_addr;
+   uint64_t wg_min_wgs;
+   uint64_t max_static_work;
+   struct agx_cdm_launch_word_0_packed launch_word0;
+   uint32_t last_usc;
+   uint32_t root_size;
+   uint32_t root_unif_size;
+   uint32_t usc_alloc_size;
+   uint32_t last_groups[3];
+   uint32_t last_global[3];
+   uint32_t max_wg_size[3];
+   uint32_t wg_max_threads;
+   uint32_t wg_target_threads;
+   uint32_t num_cores;
+   uint32_t instrs;
+   uint16_t api_local[3];
+   uint16_t launch_local[3];
+   uint16_t last_local[3];
+   uint8_t dynamic_buffer_end;
+   enum agx_chip chip;
+   bool valid;
+   bool no_group_count;
+   bool has_sparse_bda_source;
+   bool wg_coalesce_eligible;
+   bool has_loops;
+   bool uses_global_atomics;
+};
+
 /*
  * Bump arena for the G17P Ioto programs one command buffer records. Semantic
  * program reuse happens before reservation; resource programs embed their
@@ -6232,6 +6278,7 @@ struct hk_cmd_buffer {
    struct hk_g17p_compute_launch_cache g17p_cs_cache;
    struct hk_g17p_cs_tex_cache g17p_cs_tex_cache;
    struct hk_agx3_direct_dispatch_fast g17p_cs_fast;
+   struct hk_agx2_direct_dispatch_fast agx2_cs_fast;
    bool g17p_cs_cache_used;
 
    /* Ray-tracing bind point state lives outside `state` so graphics and
@@ -10852,6 +10899,12 @@ bool hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                                           uint32_t firstInstance);
 
 bool hk_agx3_try_fast_direct_dispatch(struct hk_cmd_buffer *cmd,
+                                      uint32_t baseGroupX, uint32_t baseGroupY,
+                                      uint32_t baseGroupZ, uint32_t groupCountX,
+                                      uint32_t groupCountY,
+                                      uint32_t groupCountZ);
+
+bool hk_agx2_try_fast_direct_dispatch(struct hk_cmd_buffer *cmd,
                                       uint32_t baseGroupX, uint32_t baseGroupY,
                                       uint32_t baseGroupZ, uint32_t groupCountX,
                                       uint32_t groupCountY,
