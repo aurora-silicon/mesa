@@ -1730,6 +1730,8 @@ bool agx_level_renderable(struct agx_context *ctx,
                           struct pipe_resource *prsc,
                           enum pipe_format format, unsigned level,
                           unsigned layer);
+bool agx_surface_renderable(struct agx_context *ctx,
+                            const struct pipe_surface *surf);
 void agx_g17g_split_mrt_clear(struct agx_context *ctx, unsigned buffers,
                               uint32_t color_clear_mask,
                               uint8_t stencil_clear_mask,
