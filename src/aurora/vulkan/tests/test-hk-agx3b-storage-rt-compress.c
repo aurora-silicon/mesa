@@ -2902,6 +2902,47 @@ test_disjoint_multiplanar_mem_binds_refcount(void)
 }
 
 static void
+test_storage_mem_bind_swap_remove(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   struct hk_g17p_storage_dev_state *st = &m.dev->g17p_storage_decomp;
+   struct hk_device_memory x = {0}, y = {0};
+   struct hk_image a = {0}, b = {0}, c = {0}, d = {0};
+
+   hk_g17p_storage_note_image_bind(m.dev, &x, &a, 0, 16);
+   hk_g17p_storage_note_image_bind(m.dev, &x, &b, 16, 32);
+   hk_g17p_storage_note_image_bind(m.dev, &y, &c, 0, 16);
+   hk_g17p_storage_note_image_bind(m.dev, &y, &b, 16, 32);
+
+   /* Move one of b's bindings into slot zero, then free its other plane.
+    * c moves into the hole left by the memory free. */
+   hk_g17p_storage_dev_forget_image(m.dev, &a);
+   hk_g17p_storage_dev_forget_memory(m.dev, &x);
+   assert(b.g17p_storage_mem_bind_count == 1);
+   assert(c.g17p_storage_mem_bind_count == 1);
+   assert(!b.g17p_storage_has_va_alias && !c.g17p_storage_has_va_alias);
+   hk_g17p_storage_note_image_bind(m.dev, &y, &d, 15, 17);
+   assert(b.g17p_storage_has_va_alias && c.g17p_storage_has_va_alias);
+   hk_g17p_storage_dev_forget_image(m.dev, &b);
+   hk_g17p_storage_dev_forget_image(m.dev, &c);
+   hk_g17p_storage_dev_forget_image(m.dev, &d);
+   assert(st->mem_binds.size == 0);
+
+   /* Remove interleaved bindings before either memory object. */
+   hk_g17p_storage_note_image_bind(m.dev, &x, &b, 0, 16);
+   hk_g17p_storage_note_image_bind(m.dev, &x, &a, 16, 32);
+   hk_g17p_storage_note_image_bind(m.dev, &y, &b, 0, 16);
+   hk_g17p_storage_note_image_bind(m.dev, &y, &c, 16, 32);
+   hk_g17p_storage_dev_forget_image(m.dev, &b);
+   assert(b.g17p_storage_mem_bind_count == 0);
+   hk_g17p_storage_dev_forget_image(m.dev, &a);
+   hk_g17p_storage_dev_forget_image(m.dev, &c);
+   assert(st->mem_binds.size == 0);
+   mock_device_finish(&m);
+}
+
+static void
 test_deferred_clear_dormant_and_demoted_unclean(void)
 {
    struct mock_device m;
@@ -8744,6 +8785,7 @@ main(void)
    test_demoted_uncomp_write_vs_stale_compressed_cb();
    test_intra_cb_dormant_cdm_no_merge_and_forget_cs();
    test_disjoint_multiplanar_mem_binds_refcount();
+   test_storage_mem_bind_swap_remove();
    test_deferred_clear_dormant_and_demoted_unclean();
    test_aborted_cb_no_record_time_mutation_and_submit_uncomp_verify();
    test_multiqueue_earlier_wait_transitive_and_many_signals();

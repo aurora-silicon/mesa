@@ -173,6 +173,9 @@ struct hk_image {
    bool g17p_storage_decomp;
    /* Atomic count of live entries for this image in dev_st->mem_binds. */
    uint32_t g17p_storage_mem_bind_count;
+   /* XOR of live slot indices under dev_st->lock. With one binding this
+    * is its index, even after freeing other planes or moving a slot. */
+   uint32_t g17p_storage_mem_bind_xor;
    uint32_t g17p_storage_dev_dirty;
    /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);

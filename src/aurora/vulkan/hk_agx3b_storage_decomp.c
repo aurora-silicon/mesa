@@ -1116,6 +1116,7 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                  .lo = lo,
                                  .hi = hi,
                               }));
+   image->g17p_storage_mem_bind_xor ^= count;
    p_atomic_inc(&image->g17p_storage_mem_bind_count);
    simple_mtx_unlock(&st->lock);
 }
@@ -1333,6 +1334,29 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Only the set of overlapping bindings matters to note_image_bind. Under
+ * st->lock, fill a hole with the last binding and repair its owner's index.
+ * Finish touching the removed image before publishing a possible zero count.
+ */
+static void
+remove_mem_bind(struct util_dynarray *binds, unsigned slot)
+{
+   struct hk_g17p_storage_mem_bind *items = binds->data;
+   const unsigned last =
+      util_dynarray_num_elements(binds, struct hk_g17p_storage_mem_bind) - 1;
+   assert(slot <= last);
+   struct hk_image *image = items[slot].image;
+   assert(p_atomic_read(&image->g17p_storage_mem_bind_count) > 0);
+
+   image->g17p_storage_mem_bind_xor ^= slot;
+   if (slot != last) {
+      items[slot] = items[last];
+      items[slot].image->g17p_storage_mem_bind_xor ^= last ^ slot;
+   }
+   binds->size -= sizeof(*items);
+   p_atomic_dec(&image->g17p_storage_mem_bind_count);
+}
+
 void
 hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
 {
@@ -1383,20 +1407,23 @@ hk_g17p_storage_dev_forget_image(struct hk_device *dev, struct hk_image *image)
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       dev_sync_dormant_count(st);
    }
-   if (p_atomic_read(&image->g17p_storage_mem_bind_count) != 0) {
-      if (st->mem_binds.size != 0) {
-         struct hk_g17p_storage_mem_bind *items = st->mem_binds.data;
-         const size_t count =
-            util_dynarray_num_elements(&st->mem_binds,
-                                       struct hk_g17p_storage_mem_bind);
-         size_t out = 0;
-         for (size_t i = 0; i < count; ++i) {
-            if (items[i].image != image)
-               items[out++] = items[i];
-         }
-         st->mem_binds.size = out * sizeof(struct hk_g17p_storage_mem_bind);
+   const unsigned bindings = p_atomic_read(&image->g17p_storage_mem_bind_count);
+   struct hk_g17p_storage_mem_bind *binds = st->mem_binds.data;
+   if (bindings == 1) {
+      const unsigned slot = image->g17p_storage_mem_bind_xor;
+      assert(slot < util_dynarray_num_elements(&st->mem_binds,
+                                                struct hk_g17p_storage_mem_bind));
+      assert(binds[slot].image == image);
+      remove_mem_bind(&st->mem_binds, slot);
+   } else if (bindings > 1) {
+      /* Disjoint planes. Walk backwards so a swapped-in tail has already
+       * been checked and cannot belong to this image. */
+      unsigned n = util_dynarray_num_elements(&st->mem_binds,
+                                              struct hk_g17p_storage_mem_bind);
+      while (n-- > 0) {
+         if (binds[n].image == image)
+            remove_mem_bind(&st->mem_binds, n);
       }
-      p_atomic_set(&image->g17p_storage_mem_bind_count, 0);
    }
    p_atomic_set(&image->g17p_storage_dev_dirty, 0);
    __atomic_store_n(&image->g17p_storage_ever_compressed, 0u, __ATOMIC_RELEASE);
@@ -1458,24 +1485,12 @@ hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       dev_sync_dormant_count(st);
    }
-   if (st->mem_binds.size != 0) {
-      struct hk_g17p_storage_mem_bind *items = st->mem_binds.data;
-      const size_t count =
-         util_dynarray_num_elements(&st->mem_binds,
-                                    struct hk_g17p_storage_mem_bind);
-      size_t out = 0;
-      for (size_t i = 0; i < count; ++i) {
-         if (items[i].mem == mem) {
-            if (items[i].image) {
-               assert(p_atomic_read(
-                         &items[i].image->g17p_storage_mem_bind_count) > 0);
-               p_atomic_dec(&items[i].image->g17p_storage_mem_bind_count);
-            }
-            continue;
-         }
-         items[out++] = items[i];
-      }
-      st->mem_binds.size = out * sizeof(struct hk_g17p_storage_mem_bind);
+   struct hk_g17p_storage_mem_bind *binds = st->mem_binds.data;
+   unsigned n = util_dynarray_num_elements(&st->mem_binds,
+                                           struct hk_g17p_storage_mem_bind);
+   while (n-- > 0) {
+      if (binds[n].mem == mem)
+         remove_mem_bind(&st->mem_binds, n);
    }
    util_dynarray_foreach(&st->inflight, struct hk_g17p_storage_inflight, inf) {
       if (inf->mem == mem)
