@@ -1331,10 +1331,10 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesImadConstantPair)
 }
 
 /* On M5 (AGX3C), agx_opt_promote_m5_float_constants promotes materialized
- * loop-body FCMPSEL float comparands (such as 1.0f lowered out of an inline
- * immediate) directly into native uniform operands while leaving non-loop
- * FCMPSEL instructions untouched. */
-TEST_F(AGX3UniformComparands, M5LatePromotesLoopFcmpselFloatConstant)
+ * loop-body FCMPSEL float comparands (including exact minifloats) and non-loop
+ * non-minifloat FCMPSEL comparands into native uniform operands, while leaving
+ * non-loop exact-minifloat thresholds for agx_opt_agx3_fsel_immediates(). */
+TEST_F(AGX3UniformComparands, M5LatePromotesFcmpselFloatConstant)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
    key.dev.chip = AGX_CHIP_G17S;
@@ -1351,14 +1351,18 @@ TEST_F(AGX3UniformComparands, M5LatePromotesLoopFcmpselFloatConstant)
    agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
    agx_index t = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index f = agx_preload(b, agx_register(4, AGX_SIZE_32));
-   agx_index c_out = agx_mov_imm(b, 32, 0x3f800000u);
-   agx_instr *sel_out = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
-                                       c_out, x, t, f, AGX_FCOND_LT);
+   agx_index c_out_mf = agx_mov_imm(b, 32, 0x3f800000u); /* 1.0f: exact minifloat */
+   agx_instr *sel_out_mf = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          c_out_mf, x, t, f, AGX_FCOND_LT);
+   agx_index c_out_nm = agx_mov_imm(b, 32, 0x477fe000u); /* 65504.0f: non-minifloat */
+   agx_instr *sel_out_nm = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          c_out_nm, x, sel_out_mf->dest[0], f,
+                                          AGX_FCOND_LT);
 
    b->cursor = agx_after_block(loop);
    agx_index c_in = agx_mov_imm(b, 32, 0x3f800000u);
    agx_instr *sel_in = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
-                                      c_in, x, t, sel_out->dest[0],
+                                      c_in, x, t, sel_out_nm->dest[0],
                                       AGX_FCOND_LT);
    agx_unit_test(b, sel_in->dest[0]);
 
@@ -1366,7 +1370,9 @@ TEST_F(AGX3UniformComparands, M5LatePromotesLoopFcmpselFloatConstant)
 
    EXPECT_EQ(sel_in->src[0].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(sel_in->src[0].value & 1u, 0u);
-   EXPECT_EQ(sel_out->src[0].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(sel_out_mf->src[0].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(sel_out_nm->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(sel_out_nm->src[0].value & 1u, 0u);
 
    /* Verify the promoted loop FCMPSEL packs natively on AGX3C. */
    agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);

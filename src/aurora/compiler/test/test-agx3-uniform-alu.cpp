@@ -6578,7 +6578,7 @@ TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
          agx_index c_sel = agx_null(), c_min = agx_null();
          if (!def_in_loop) {
             c_sel = agx_mov_imm(b, 32, fui(0.3f));
-            c_min = agx_mov_imm(b, 32, fui(0.75f));
+            c_min = agx_mov_imm(b, 32, fui(65504.0f));
          }
          agx_block *work = entry;
          agx_block *latch = NULL;
@@ -6598,7 +6598,7 @@ TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
          agx_builder wb = agx_init_builder(b->shader, agx_after_block(work));
          if (def_in_loop) {
             c_sel = agx_mov_imm(&wb, 32, fui(0.3f));
-            c_min = agx_mov_imm(&wb, 32, fui(0.75f));
+            c_min = agx_mov_imm(&wb, 32, fui(65504.0f));
          }
          agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
          agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
@@ -6623,7 +6623,10 @@ TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
          }
 
          agx_opt_promote_m5_float_constants(b->shader);
-         if (def_in_loop) {
+         /* Non-loop FCMPSELs and loop-body FCMPSELs reading loop-defined
+          * immediates promote in the late round; loop-body FCMPSELs reading
+          * hoisted pre-loop immediates stay register-only on AGX3D. */
+         if (!in_loop || def_in_loop) {
             EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
             EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_UNIFORM);
             EXPECT_EQ(fmin_i->src[3].type, AGX_INDEX_UNIFORM);
@@ -6632,7 +6635,7 @@ TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
             EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_NORMAL);
          }
 
-         if (def_in_loop && stage == MESA_SHADER_COMPUTE) {
+         if ((!in_loop || def_in_loop) && stage == MESA_SHADER_COMPUTE) {
             agx_dce(b->shader, true);
             agx_ra(b->shader);
             ASSERT_FALSE(b->shader->ra_failed);
@@ -6650,5 +6653,61 @@ TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
          }
          ralloc_free(mem);
       }
+   }
+}
+
+TEST(AGX3UniformALU, Agx3cAndAgx3dLatePromotesIcmpselConstantsAndTranscodes)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      if (emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index c_cmp = agx_mov_imm(b, 32, 0x12345678u);
+      agx_index c_sel = agx_mov_imm(b, 32, 0x87654321u);
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *isel = agx_icmpsel_to(b, dst, c_cmp, x, c_sel, x,
+                                       AGX_ICOND_ULT);
+      agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_opt_promote_m5_float_constants(b->shader);
+      /* c_cmp was swapped into src[1] with reversed cond UGT; both c_cmp and
+       * c_sel promoted to aligned 32-bit uniforms. */
+      EXPECT_EQ(isel->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(isel->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel->icond, AGX_ICOND_UGT);
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      if (emit_agx3d) {
+         const char *why = nullptr;
+         unsigned at = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+            << (why ? why : "?") << " at " << at;
+      }
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
    }
 }
