@@ -7344,8 +7344,8 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
       /* A HAL300 fragment constant program keeps its TPS frame (the uniform
        * inputs the program's loader publishes, agx3_lower_cprog_inputs(),
        * and its spills) and its staging registers in thread-invariant
-       * storage, which the draw's PPP state reserves (agx_encode_g17g_state()
-       * and agx_encode_native_g17g_state()), as Borealis's does
+       * storage, which the draw's PPP state reserves
+       * (agx_encode_native_g17g_state()), as Borealis's does
        * (hk_cmd_draw.c). Without it the loader's publication is lost and the
        * constant program reads garbage inputs. */
       const struct agx_shader_info *launched =
@@ -17343,8 +17343,8 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
     * exports, stencil and external sample loops are different contracts.
     * write_z with writes_sample_mask is the main's own DEPTHF feedback;
     * agx_update_fs clears that duplicate epilog export before linking. */
-   const bool admitted = agx_chip_is_agx3d(dev->chip) &&
-          (samples == 2 || samples == 4) && fs && fs->so && fs->so->info.writes_memory &&
+   const bool admitted = (samples == 2 || samples == 4) && fs && fs->so &&
+          fs->so->info.writes_memory &&
           agx_fs_runs_per_sample(batch) && !fs->so->info.uses_fbfetch &&
           !fs->b.info.early_fragment_tests &&
           !fs->epilog_key.sample_shading && !fs->epilog_key.loc_written &&
@@ -17353,17 +17353,27 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
    if (!admitted && fs && fs->so && fs->so->info.writes_memory &&
        (dev->debug & AGX_DBG_FAULTTRACE)) {
       fprintf(stderr,
-              "G18_MSAA_MEMORY_PROFILE samples=%u enabled=%u sample=%u "
+              "G18_MSAA_MEMORY_PROFILE samples=%u sample=%u "
               "fbfetch=%u early=%u epilog_sample=%u colours=%#x "
               "write_z=%u write_s=%u write_mask=%u reads_tib=%u\n",
-              samples, agx_chip_is_agx3d(dev->chip),
-              agx_fs_runs_per_sample(batch),
+              samples, agx_fs_runs_per_sample(batch),
               fs->so->info.uses_fbfetch, fs->b.info.early_fragment_tests,
               fs->epilog_key.sample_shading, fs->epilog_key.loc_written,
               fs->epilog_key.write_z, fs->epilog_key.write_s,
               fs->b.info.writes_sample_mask, fs->b.info.reads_tib);
    }
    return admitted;
+}
+
+/* Whether every mask update of the program takes the per-sample form, with
+ * optional kill-only updates. */
+static bool
+agx_g18_per_sample_mask(const struct agx_compiled_shader *fs)
+{
+   const unsigned forms = fs->b.info.g18_sample_mask_forms;
+
+   return (forms & AGX_G18_SAMPLE_MASK_SAMPLE) &&
+          !(forms & ~(AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL));
 }
 
 static bool
@@ -17402,9 +17412,7 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
    const bool unrolled_colour_sample_discard =
       unrolled_colour &&
       !fs->b.info.early_fragment_tests &&
-      (fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_SAMPLE) &&
-      !(fs->b.info.g18_sample_mask_forms &
-        ~(AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL)) &&
+      agx_g18_per_sample_mask(fs) &&
       !fs->so->info.uses_fbfetch && !fs->b.info.reads_tib &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
       batch->key.nr_cbufs == 1 &&
@@ -17567,14 +17575,15 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
    return admitted;
 }
 
+/* The M6 (G18G). The M5 parts take agx_encode_native_g17g_state(). */
 static uint8_t *
-agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
+agx_encode_g18g_state(struct agx_batch *batch, uint8_t *out)
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
    /* A geometry-assisted draw -- transform feedback included -- rasterizes
     * through the GS copy program, which is then the hardware vertex shader,
-    * as in agx_encode_state(). The profile below admits that only on G18G. */
+    * as in agx_encode_state(). */
    struct agx_compiled_shader *hw_vs = ctx->gs ? ctx->gs->gs_copy : ctx->vs;
    struct agx_linked_shader *hw_vs_linked =
       ctx->gs ? ctx->linked.gs_copy : ctx->linked.vs;
@@ -17582,9 +17591,6 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    struct agx_linked_shader *fs = ctx->linked.fs;
    const struct agx_rasterizer *rast = ctx->rast;
    struct agx_varyings_fs *cf = fs ? &fs->cf : NULL;
-   const struct agx_cf_binding *color =
-      cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 3
-         ? &cf->bindings[cf->nr_bindings - 1] : NULL;
    /* The UVS groups are laid out in enum order: position, varyings, point
     * size, layer/viewport, clip distance. The profile admits a point-size
     * group, a packed layer/viewport word on G18, and a clip-distance group.
@@ -17599,56 +17605,6 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       vs && vs->uvs.size > vs->uvs.group_offs[UVS_CLIP_DIST]
          ? vs->uvs.size - vs->uvs.group_offs[UVS_CLIP_DIST]
          : 0;
-   const bool vertex_color_output =
-      vs && vs->uvs.user_size >= 1 && vs->uvs.user_size <= 8 &&
-      vs->uvs.size ==
-         4 + vs->uvs.user_size + psiz + layer_viewport + clip_dist_words;
-   bool color_varying = vertex_color_output && color;
-   unsigned coefficient_count = 0;
-   if (color_varying) {
-      for (unsigned i = 0; i < cf->nr_bindings; ++i) {
-         const struct agx_cf_binding *b = &cf->bindings[i];
-         coefficient_count += b->count;
-         if (b->slot == VARYING_SLOT_POS) {
-            color_varying &= i == 0 && b->offset == 3 && b->count == 1 &&
-                             b->smooth && !b->perspective;
-         } else {
-            /* Every binding must interpolate the same way as the colour
-             * binding; smooth and perspective are independent, and a
-             * smooth binding that is not perspective-correct is a
-             * noperspective varying. */
-            color_varying &= b->slot < ARRAY_SIZE(vs->uvs.components) &&
-                             b->count > 0 &&
-                             b->offset + b->count <= vs->uvs.components[b->slot] &&
-                             b->smooth == color->smooth &&
-                             b->perspective == color->perspective;
-         }
-      }
-      /* Only a perspective-correct varying needs the position binding that
-       * supplies its W; a flat or noperspective one does not, which is why
-       * a noperspective blit arrives with a single binding. */
-      color_varying &= coefficient_count == cf->nr_cf &&
-         (color->perspective ? (cf->nr_bindings >= 2 &&
-                               cf->bindings[0].slot == VARYING_SLOT_POS)
-                             : cf->nr_bindings <= 2);
-   }
-   /* Shared utility vertex shaders can export a color that a constant-color
-    * fragment shader ignores. Keep the vertex UVS layout intact while emitting
-    * zero fragment interpolation bindings for that independently linked stage. */
-   const bool no_varyings = vs && cf && !cf->nr_bindings && !cf->nr_cf &&
-      ((vs->uvs.user_size == 0 &&
-        vs->uvs.size == 4 + psiz + clip_dist_words) || vertex_color_output);
-   /* G18G encodes any varying layout the linker produces: the VIT is the
-    * AGX2 CF binding table and R1/R4 take the linker's VARYING_COUNTS and
-    * OUTPUT_SELECT words, including an empty fragment
-    * binding table. Vertex outputs retained for transform feedback still
-    * contribute to the UVS counts, even when the fragment ignores them. */
-   const bool general_varyings =
-      agx_chip_is_agx3d(dev->chip) && cf &&
-      (cf->nr_bindings || !cf->nr_cf);
-   const bool no_bias = !rast->depth_bias ||
-      (rast->base.offset_units == 0 && rast->base.offset_scale == 0 &&
-       rast->base.offset_clamp == 0);
    const unsigned fragment_pass = fs ? fs->fragment_control.opaque[0] >> 29 : 0;
    /*
     * A D32 depth attachment is admitted. Its per-draw state is the graphics
@@ -17657,8 +17613,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * clear value and its load/store are the ZLS registers, which this
     * driver already fills generically and the kernel already forwards.
     * Depth testing against an attachment that was never bound is refused
-    * rather than silently ignored. Stencil storage still needs its own
-    * witnesses for the operation encodings and stays out.
+    * rather than silently ignored.
     */
    /*
     * A render with no colour attachment at all is admitted, which is how
@@ -17671,11 +17626,10 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    const bool color_attachment_ok =
       batch->key.nr_cbufs == 0 ||
       (batch->key.nr_cbufs == 1 && batch->key.cbufs[0].texture) ||
-       (agx_chip_is_agx3d(dev->chip) &&
-        (agx_g18g_word_mrt_mask(&batch->tilebuffer_layout) ||
-         agx_g18g_raw32_mrt_mask(&batch->tilebuffer_layout) ||
-         agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout) ||
-         agx_g18g_native_mixed_mask(&batch->tilebuffer_layout)));
+      agx_g18g_word_mrt_mask(&batch->tilebuffer_layout) ||
+      agx_g18g_raw32_mrt_mask(&batch->tilebuffer_layout) ||
+      agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout) ||
+      agx_g18g_native_mixed_mask(&batch->tilebuffer_layout);
    const struct pipe_surface *zsbuf = &batch->key.zsbuf;
    /* With the comparison disabled the depth unit performs no test and, per
     * the API, no write either, and a disabled stencil unit does nothing at
@@ -17712,8 +17666,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       zs_format == PIPE_FORMAT_Z32_FLOAT ||
       zs_format == PIPE_FORMAT_Z16_UNORM ||
       zs_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
-      (agx_chip_is_agx3d(dev->chip) && zs_format == PIPE_FORMAT_S8_UINT &&
-       !ctx->zs->base.depth_enabled);
+      (zs_format == PIPE_FORMAT_S8_UINT && !ctx->zs->base.depth_enabled);
    /* An attachmentless framebuffer still rasterizes fragment image stores.
     * Reuse the colour-free tile programs and inactive ZLS state; neither
     * requires a backing attachment. Native1061's1x/2x/4x visibility renders
@@ -17721,8 +17674,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * multisample draw checks below still validate the actual shader/mask.
     */
    const bool attachmentless =
-      agx_chip_is_agx3d(dev->chip) && batch->key.nr_cbufs == 0 &&
-      !zsbuf->texture && zs_units_idle &&
+      batch->key.nr_cbufs == 0 && !zsbuf->texture && zs_units_idle &&
       (batch->tilebuffer_layout.nr_samples == 1 ||
        agx_g18_msaa4_tile_layout(dev, &batch->tilebuffer_layout));
    const bool depth_attachment_ok =
@@ -17745,16 +17697,14 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
 
    M5_DRAW_OUTSIDE(!vs, "no vertex shader");
    M5_DRAW_OUTSIDE(!fs, "no fragment shader");
-   /* G18G rasterizes a geometry-assisted draw through the GS copy program,
-    * whose UVS layout the terms below check like any vertex shader's. The
-    * indexed shapes draw a restarted U32 list (dynamic topology) or a U16
-    * list widened from the static topology, the direct indexed forms the
-    * J873 captures show with restart (agx_vdm_index_list_core.h). */
-   M5_DRAW_OUTSIDE(ctx->gs && !agx_chip_is_agx3d(dev->chip), "geometry shader");
    if (vs && fs && cf) {
-      M5_DRAW_OUTSIDE(!general_varyings && !no_varyings && !color_varying,
-                      "varyings outside the colour shape");
-      M5_DRAW_OUTSIDE(!general_varyings && cf->reads_z, "fragment reads Z");
+      /* Any varying layout the linker produces is fine: the VIT is the AGX2
+       * CF binding table and R1/R4 take the linker's VARYING_COUNTS and
+       * OUTPUT_SELECT words, including an empty fragment binding table.
+       * Vertex outputs retained for transform feedback still contribute to
+       * the UVS counts, even when the fragment ignores them. */
+      M5_DRAW_OUTSIDE(!cf->nr_bindings && cf->nr_cf,
+                      "coefficient registers without a binding");
       M5_DRAW_OUTSIDE(ctx->fs->epilog_key.write_s, "fragment writes stencil");
       M5_DRAW_OUTSIDE(vs->b.info.has_preamble || vs->b.info.nr_preamble_gprs ||
                          vs->b.info.preamble_scratch_size,
@@ -17769,8 +17719,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                          4 + vs->uvs.user_size + psiz,
                       "UVS layer/viewport group");
       M5_DRAW_OUTSIDE(vs->uvs.group_offs[UVS_CLIP_DIST] !=
-                         vs->uvs.group_offs[UVS_LAYER_VIEWPORT] + layer_viewport ||
-                         (layer_viewport && !agx_chip_is_agx3d(dev->chip)),
+                         vs->uvs.group_offs[UVS_LAYER_VIEWPORT] + layer_viewport,
                       "UVS clip-distance group");
       /* The output selector's low sixteen bits are the sixteen named
        * clip-distance planes; bit 18 is point size. Each enabled plane
@@ -17791,19 +17740,15 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       M5_DRAW_OUTSIDE(fragment_pass != AGX_PASS_TYPE_OPAQUE &&
                          fragment_pass != AGX_PASS_TYPE_TRANSLUCENT &&
                          fragment_pass != AGX_PASS_TYPE_PUNCH_THROUGH &&
-                         !(agx_chip_is_agx3d(dev->chip) &&
-                           fragment_pass ==
-                              AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
+                         fragment_pass != AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH,
                       "fragment pass type");
       const bool g18_late_memory =
-         agx_chip_is_agx3d(dev->chip) &&
          (batch->tilebuffer_layout.nr_samples == 1 ||
           agx_g18_msaa_memory_shader(ctx, batch)) &&
          !ctx->fs->b.info.early_fragment_tests &&
          !(ctx->zs->base.depth_enabled &&
            ctx->zs->base.depth_func == PIPE_FUNC_NEVER);
       const bool g18_early_memory =
-         agx_chip_is_agx3d(dev->chip) &&
          batch->tilebuffer_layout.nr_samples == 1 &&
          ctx->fs->b.info.early_fragment_tests &&
          ctx->fs->so &&
@@ -17829,16 +17774,14 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * separately in the native-grounded front/back face records. */
    M5_DRAW_OUTSIDE(batch->reduced_prim != MESA_PRIM_TRIANGLES &&
                       batch->reduced_prim != MESA_PRIM_POINTS &&
-                      !(agx_chip_is_agx3d(dev->chip) &&
-                        batch->reduced_prim == MESA_PRIM_LINES),
-                   "primitive is neither triangles nor points");
+                      batch->reduced_prim != MESA_PRIM_LINES,
+                   "primitive is no triangle, point or line");
    M5_DRAW_OUTSIDE(batch->reduced_prim == MESA_PRIM_POINTS && !psiz,
                    "point draw without a point size");
    M5_DRAW_OUTSIDE(!color_attachment_ok, "colour attachment shape");
    M5_DRAW_OUTSIDE(!depth_attachment_ok, "depth attachment shape");
    M5_DRAW_OUTSIDE(batch->key.layers > 1 &&
-                        (!agx_chip_is_agx3d(dev->chip) ||
-                         (batch->key.nr_cbufs != 1 && !attachmentless &&
+                        ((batch->key.nr_cbufs != 1 && !attachmentless &&
                           !agx_g18g_word_mrt_mask(&batch->tilebuffer_layout)) ||
                         /* D16 joins Z32 only in native1060's array shapes. */
                         (batch->key.zsbuf.texture &&
@@ -17852,37 +17795,23 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    M5_DRAW_OUTSIDE(batch->tilebuffer_layout.nr_samples != 1 &&
                       !agx_g18_msaa4_draw_admitted(ctx, batch, fragment_pass),
                    "multisampled");
-   /* Grounded on G18G only: the VDM variant and the cull-2 word below. */
-   M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
-                   "rasterizer discard");
-   M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
-   M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
-                      (ctx->zs->base.stencil[0].enabled ||
-                       ctx->zs->base.stencil[1].enabled),
-                   "stencil test");
-   M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
-                      ctx->active_queries && ctx->occlusion_query,
-                   "occlusion query");
 #undef M5_DRAW_OUTSIDE
 
    if (outside_profile) {
-      mesa_loge("G17G Gallium draw exceeds the native triangle profile: %s",
+      mesa_loge("G18G Gallium draw exceeds the native profile: %s",
                 outside_profile);
       if ((dev->debug & AGX_DBG_FAULTTRACE) && vs && fs) {
-         fprintf(stderr, "M5_DRAW_REJECT varyings=%u/%u psiz=%u uvs=%u user=%u groups=%u,%u,%u,%u,%u osel=%#x cf=%u,%u reads_z=%u preamble=%u,%u,%u viewport=%u\n",
-                 no_varyings, color_varying, psiz, vs->uvs.size, vs->uvs.user_size,
+         fprintf(stderr, "M5_DRAW_REJECT psiz=%u uvs=%u user=%u groups=%u,%u,%u,%u,%u osel=%#x cf=%u,%u reads_z=%u preamble=%u,%u,%u viewport=%u\n",
+                 psiz, vs->uvs.size, vs->uvs.user_size,
                  vs->uvs.group_offs[UVS_POSITION], vs->uvs.group_offs[UVS_VARYINGS],
                  vs->uvs.group_offs[UVS_PSIZ], vs->uvs.group_offs[UVS_LAYER_VIEWPORT],
                  vs->uvs.group_offs[UVS_CLIP_DIST], vs->uvs.osel.opaque[0],
                  cf->nr_bindings, cf->nr_cf, cf->reads_z, vs->b.info.has_preamble,
                  vs->b.info.nr_preamble_gprs, vs->b.info.preamble_scratch_size,
                  vs->b.info.nonzero_viewport);
-         if (color)
-            fprintf(stderr, "M5_DRAW_REJECT_CF offset=%u count=%u smooth=%u perspective=%u\n",
-                    color->offset, color->count, color->smooth, color->perspective);
          fprintf(stderr, "M5_DRAW_REJECT_STATE prim=%u cbufs=%u zs=%s layers=%u samples=%u pass=%u discard=%u fill=%u,%u bias=%u clamp=%u clip=%u,%u depth=%u stencil=%u,%u query=%u\n",
                  batch->reduced_prim, batch->key.nr_cbufs,
                  batch->key.zsbuf.texture
@@ -17890,7 +17819,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                     : "none",
                  batch->key.layers, batch->tilebuffer_layout.nr_samples,
                  fs->fragment_control.opaque[0] >> 29, rast->base.rasterizer_discard,
-                 rast->base.fill_front, rast->base.fill_back, !no_bias,
+                 rast->base.fill_front, rast->base.fill_back, rast->depth_bias,
                  rast->base.depth_clamp, rast->base.depth_clip_near,
                  rast->base.depth_clip_far, ctx->zs->base.depth_enabled,
                  ctx->zs->base.stencil[0].enabled, ctx->zs->base.stencil[1].enabled,
@@ -17911,7 +17840,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    batch->varyings = 0;
    batch->generate_primitive_id = false;
    /* The empty-table path must observe the same 32-bit-only restriction. */
-   if (general_varyings && batch->linked_varyings.counts_16.opaque[0] != 0)
+   if (batch->linked_varyings.counts_16.opaque[0] != 0)
       return NULL;
    if (cf->nr_bindings) {
       const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
@@ -17921,25 +17850,10 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
          return NULL;
       agx_link_varyings_vs_fs(t.cpu, &batch->linked_varyings, vs->uvs.user_size,
                               cf, rast->base.flatshade_first ? 0 : 2,
-                              general_varyings &&
-                                    batch->reduced_prim == MESA_PRIM_POINTS
+                              batch->reduced_prim == MESA_PRIM_POINTS
                                  ? rast->base.sprite_coord_enable
                                  : 0,
                               &batch->generate_primitive_id);
-      if (agx_chip_uses_shade_model_5(dev->chip))
-         agx_cf_bindings_select_perspective(t.cpu, cf);
-      if (!general_varyings) {
-         /* Varying Counts packs smooth at bit 0, flat at bit 8 and linear
-          * (noperspective) at bit 16; the record below uses the same
-          * layout. */
-         const unsigned interpolation_shift =
-            color->perspective ? 0 : color->smooth ? 16 : 8;
-         if (batch->generate_primitive_id ||
-             batch->linked_varyings.counts_16.opaque[0] != 0 ||
-             batch->linked_varyings.counts_32.opaque[0] !=
-                (vs->uvs.user_size << interpolation_shift))
-            return NULL;
-      }
       batch->varyings = t.gpu;
    }
 
@@ -17991,12 +17905,10 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
 
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
       .fragment_program = fragment_program,
-      .fragment_ti_spill_B = fs->fragment_ti_spill_B,
-      .fragment_ti_staging_B = fs->fragment_ti_staging_B,
       .occlusion_query_mode = visibility,
       .occlusion_query_index = query_index,
-      .scissor_enable = agx_chip_is_agx3d(dev->chip),
-      .depth_bias_enable = agx_chip_is_agx3d(dev->chip) && rast->depth_bias &&
+      .scissor_enable = true,
+      .depth_bias_enable = rast->depth_bias &&
          batch->reduced_prim == MESA_PRIM_TRIANGLES &&
          (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f),
       .no_color_attachment = batch->key.nr_cbufs == 0,
@@ -18004,8 +17916,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * whose colour mask is empty, so with every mask empty the linked
        * program writes nothing and the linker marks it no_op. Apple draws
        * that with the colour-free ISP word (see the field). */
-      .fragment_writes_nothing =
-         agx_chip_is_agx3d(dev->chip) && batch->key.nr_cbufs != 0 && fs->no_op,
+      .fragment_writes_nothing = batch->key.nr_cbufs != 0 && fs->no_op,
       .fragment_pass = fragment_pass,
       /* Bit 26 of the shader's own fragment control; a discarding shader
        * carries it beside its punch-through pass type. Native1094's 2x/4x
@@ -18019,35 +17930,22 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * (AGX_G18_SAMPLE_MASK_SAMPLE with optional AGX_G18_SAMPLE_MASK_KILL). */
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
-         (agx_chip_is_agx3d(dev->chip) &&
-          batch->tilebuffer_layout.nr_samples > 1 &&
-          ctx->blend->key.alpha_to_coverage) ||
-         (agx_chip_is_agx3d(dev->chip) &&
-          batch->tilebuffer_layout.nr_samples > 1 &&
-          (ctx->fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_SAMPLE) &&
-          !(ctx->fs->b.info.g18_sample_mask_forms &
-            ~(AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL))),
+         (batch->tilebuffer_layout.nr_samples > 1 &&
+          (ctx->blend->key.alpha_to_coverage ||
+           agx_g18_per_sample_mask(ctx->fs))),
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
       .primitive_msaa = agx_multisample_off(batch),
-      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
-      .clip_distance_words = clip_dist_words,
+      .front_face_ccw = rast->base.front_ccw,
       .polygon_mode = rast->polygon_mode,
-      .line_width_valid =
-         agx_chip_is_agx3d(dev->chip) && agx_has_line_width(batch),
+      .line_width_valid = agx_has_line_width(batch),
       .line_width = agx_line_width(batch),
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
                         ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
-      .vertex_varying_components = vs->uvs.user_size,
-      .fragment_varying_components = color_varying ? vs->uvs.user_size : 0,
-      .interpolation = !color_varying || color->perspective
-                          ? AGX_PPP_HAL300_SMOOTH
-                          : color->smooth ? AGX_PPP_HAL300_LINEAR
-                                          : AGX_PPP_HAL300_FLAT,
       /* PIPE_FUNC_* and the record share the never..always order. A depth
        * attachment with the test disabled encodes exactly like no
        * attachment at all, which the M5 capture matrix established. */
@@ -18067,17 +17965,16 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                                              ? &ctx->zs->base.stencil[1]
                                              : &ctx->zs->base.stencil[0]),
       .rasterizer_discard = rast->base.rasterizer_discard,
-      .general_varyings = general_varyings,
+      .general_varyings = true,
       .varying_counts_32 = batch->linked_varyings.counts_32.opaque[0],
       .varying_counts_16 = batch->linked_varyings.counts_16.opaque[0],
       .output_select = vs->uvs.osel.opaque[0] | fs->osel.opaque[0],
       .uvs_words = vs->uvs.size,
-      .needs_primitive_id = general_varyings && batch->generate_primitive_id,
+      .needs_primitive_id = batch->generate_primitive_id,
       /* GL's default is the last vertex; the J873 captures carry 0x580 for
        * it and 0x480 for first. The VIT copy above already follows the same
        * selector. */
-      .flat_shading_vertex =
-         agx_chip_is_agx3d(dev->chip) && !rast->base.flatshade_first ? 2 : 0,
+      .flat_shading_vertex = rast->base.flatshade_first ? 0 : 2,
    };
    struct agx_ppp_hal300_graphics_core graphics;
    if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
@@ -18206,7 +18103,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
    if (agx_chip_hal300_path(dev->chip)) {
       uint8_t *encoded = agx_chip_g17_m5(dev->chip)
                             ? agx_encode_native_g17g_state(batch, out)
-                            : agx_encode_g17g_state(batch, out);
+                            : agx_encode_g18g_state(batch, out);
       if (encoded == NULL)
          batch->draws_refused++;
       return encoded;
@@ -24378,7 +24275,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          /* The HAL300 Index List word follows the bound hardware vertex
           * program: its UVS record word 4 is the output count, 4 + point
           * size + clip words + user varyings, which is uvs.size for every
-          * layout agx_encode_g17g_state() admits. */
+          * layout agx_encode_g18g_state() admits. */
          const struct agx_compiled_shader *hw_vs =
             ctx->gs ? ctx->gs->gs_copy : ctx->vs;
          const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(

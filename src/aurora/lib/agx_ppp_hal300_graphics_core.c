@@ -60,7 +60,7 @@ agx_ppp_hal300_counts_32(const struct agx_ppp_hal300_graphics_fields *fields)
    return fields->fragment_varying_components << shift;
 }
 
-/* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
+/* The G18G packer; chip is AGX_CHIP_G18G. */
 static bool
 agx_ppp_hal300_graphics_core_pack_g18g(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
@@ -78,10 +78,8 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    if (!agx_chip_hal300_records(chip) || !fields || !out ||
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
-       fields->polygon_mode > 2 ||
-       fields->fragment_pass > (agx_chip_is_agx3d(chip) ? 3 : 2) ||
-       fields->flat_shading_vertex > 2 ||
-       (fields->flat_shading_vertex && !agx_chip_is_agx3d(chip)))
+       fields->polygon_mode > 2 || fields->fragment_pass > 3 ||
+       fields->flat_shading_vertex > 2)
       return false;
 
    if (fields->general_varyings) {
@@ -90,7 +88,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        * size, viewport/layer (viewport is bit 19; layer requires bits 19+20),
        * fragcoord Z (bit 21), and clipped barycentric coordinates (bit 22,
        * hardware-verified on G18G and G17G). */
-      if (!agx_chip_is_agx3d(chip) || fields->cf_binding_count > 0x7f ||
+      if (fields->cf_binding_count > 0x7f ||
           ((fields->varying_counts_32 | fields->varying_counts_16) >> 24) ||
           (fields->output_select & ~UINT32_C(0x007d00ff)) ||
           ((fields->output_select & UINT32_C(0x00180000)) ==
@@ -149,33 +147,23 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    const bool lines = fields->object_type == AGX_PPP_HAL300_LINES;
 
    if (fields->object_type > AGX_PPP_HAL300_POINTS_LOWER_LEFT ||
-       (points && !psiz && !fields->rasterizer_discard) ||
-       (lines && !agx_chip_is_agx3d(chip)))
+       (points && !psiz && !fields->rasterizer_discard))
       return false;
 
    const bool outline = fields->object_type == AGX_PPP_HAL300_TRIANGLES &&
                         fields->polygon_mode != 0;
    if (fields->line_width_valid &&
-       (!agx_chip_is_agx3d(chip) || !(lines || outline) ||
-        fields->line_width > 0xff))
+       (!(lines || outline) || fields->line_width > 0xff))
       return false;
 
-   /* Rasterizer discard is known on G18G only; G17G has no witness. */
-   if (fields->rasterizer_discard && !agx_chip_is_agx3d(chip))
-      return false;
-   /* The written-nothing ISP word is witnessed on G18G only. */
-   if (fields->fragment_writes_nothing && !agx_chip_is_agx3d(chip))
-      return false;
    if (fields->depth_bias_enable &&
-       (!agx_chip_is_agx3d(chip) || fields->object_type != AGX_PPP_HAL300_TRIANGLES))
+       fields->object_type != AGX_PPP_HAL300_TRIANGLES)
       return false;
 
    if ((fields->occlusion_query_mode != 0 &&
         fields->occlusion_query_mode != 2 &&
         fields->occlusion_query_mode != 3) ||
-       fields->occlusion_query_index >= 32768 ||
-       (!agx_chip_is_agx3d(chip) &&
-        (fields->occlusion_query_mode || fields->occlusion_query_index)))
+       fields->occlusion_query_index >= 32768)
       return false;
 
    /* never .. always; see the header's decode table. An inactive depth unit
@@ -200,10 +188,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
                             (fields->scissor_enable ? 0x00010000 : 0) |
                             (fields->depth_bias_enable ? 0x00020000 : 0) |
                             (depth_inactive ? 0x00040000 : 0) |
-                            (fields->stencil_active
-                                ? (agx_chip_is_agx3d(chip) ? 0x000c0000
-                                                        : 0x00080000)
-                                : 0);
+                            (fields->stencil_active ? 0x000c0000 : 0);
    const uint32_t line_width = fields->line_width_valid ? fields->line_width : 0xf;
    const uint32_t face = ((uint32_t)compare << 24) |
                          (write ? 0 : 0x00200000) | (line_width << 8) |
@@ -326,8 +311,7 @@ agx_ppp_hal300_graphics_core_pack(
    const uint64_t ti_staging_quads =
       ((((uint64_t)fields->fragment_ti_staging_B + 3) >> 2) + 1) &
       ~UINT64_C(1);
-   if (ti_spill_quads > 0x3ffff || ti_staging_quads > 0xffe ||
-       ((ti_spill_quads || ti_staging_quads) && !agx_chip_g17_m5(chip)))
+   if (ti_spill_quads > 0x3ffff || ti_staging_quads > 0xffe)
       return false;
 
    const unsigned max_user_words = agx_chip_max_uvs_user_words(chip);
@@ -451,12 +435,9 @@ agx_ppp_hal300_graphics_core_pack(
       (lines ? 0x10000000 : 0);
 
    struct agx_vdm_state_vertex_pipeline_pair program;
-
-   const uint32_t program_template = agx_chip_g17_m5(chip)
-      ? (uint32_t)(ti_spill_quads << 3)
-      : fields->fragment_writes_depth ? 0x40 : 0;
    if (!agx_vdm_state_vertex_pipeline_pair_pack(
-          chip, fields->fragment_program, program_template, &program))
+          chip, fields->fragment_program, (uint32_t)(ti_spill_quads << 3),
+          &program))
       return false;
 
    const uint32_t counts_32 = agx_ppp_hal300_counts_32(fields);
