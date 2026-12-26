@@ -290,6 +290,10 @@ struct agx_d3dkmt_winsys {
    uint32_t explicit_dirty_count;
    uint64_t explicit_dirty_gen;
    uint64_t explicit_dirty_submitted_gen;
+   /* Freeze watermark for d3dkmt_mark_va_cpu_written_chunk() dedup/merge while
+    * D3DKMTInvalidateCache cleans direct-WB pages during read-set build; never
+    * read by drains or commits to skip dirty entries. */
+   uint64_t explicit_dirty_clean_freeze_gen;
    uint64_t explicit_dirty_retired_gen;
    uint64_t explicit_dirty_overflow_explicit_gen;
    uint64_t explicit_dirty_overflow_wb_gen;
@@ -297,6 +301,9 @@ struct agx_d3dkmt_winsys {
    uint64_t explicit_dirty_overflow_wc_gen;
    uint64_t ws_instance_id;
    uint64_t explicit_dirty_cache_epoch;
+   /* Monotonic count of GPU SubmitCommand calls on this winsys; sampled at
+    * allocation time to detect lazy CPU maps after intervening GPU submits. */
+   uint64_t submit_seq;
 
    /* Native WDDM WriteWatch (D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch) mapped
     * BO tracker. Lock order: dev->bo_map_lock -> ws->ww_lock ->

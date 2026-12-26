@@ -235,6 +235,10 @@ struct agx_d3dkmt_allocation_record {
    bool is_primary;
    /* Created with D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch. */
    bool write_watch;
+   /* ws->submit_seq snapshot at allocation time; guards first-map WB
+    * D3DKMTInvalidateCache so a lazily CPU-mapped WB BO cannot DC CIVAC
+    * stale OS-zeroed lines over GPU writes from an intervening submit. */
+   uint64_t created_submit_seq;
 };
 
 struct agx_d3dkmt_handle_pool {

@@ -218,6 +218,11 @@ struct agx_bo {
     * submit). Stored outside bo->flags so agx_bo_cache matching is unchanged. */
    bool d3dkmt_ww_tracked;
 
+   /* Windows D3DKMT only: true once a newly allocated WB WriteWatch BO has had
+    * its initial OS-zeroed MmCached pages cleaned+invalidated to PoC before
+    * ResetWriteWatch(), avoiding a second InvalidateCache on unmap/remap. */
+   bool d3dkmt_wb_initial_cleaned;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;
