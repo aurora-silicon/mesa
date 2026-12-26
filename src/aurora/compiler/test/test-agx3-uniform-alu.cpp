@@ -3440,10 +3440,22 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
 
    /* 2. Packer parity with uniform comparands: a 9-bit uniform comparand with
     *    an 8-bit integer select immediate stays native via
-    *    agx3_alu_fcmp_select16_gpu1() on both AGX3C and AGX3D, while an
-    *    out-of-range uniform still materializes the select immediate. */
+    *    agx3_alu_fcmp_select16_gpu1() on both AGX3C and AGX3D, while a
+    *    preamble shader (where uniform operands are disallowed) or an
+    *    out-of-range select immediate still materializes. */
    for (bool emit_agx3d : {false, true}) {
-      for (unsigned uval : {16u, 512u}) {
+      const struct {
+         unsigned uval;
+         uint16_t sel_imm;
+         bool is_preamble;
+         bool expect_inline;
+      } ucases[] = {
+         {16u,  0x80u,  false, true},
+         {510u, 0x80u,  false, true},
+         {16u,  0x80u,  true,  false},
+         {16u,  0x100u, false, false},
+      };
+      for (const auto &uc : ucases) {
          void *mem = ralloc_context(NULL);
          agx_shader_key key = {};
          key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
@@ -3454,16 +3466,18 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
          agx_builder *b = agx_test_builder(mem);
          b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
-         agx_index u = agx_uniform(uval, AGX_SIZE_32);
+         b->shader->is_preamble = uc.is_preamble;
+         agx_index u = agx_uniform(uc.uval, AGX_SIZE_32);
          agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
          agx_index reg_sel = agx_temp(b->shader, AGX_SIZE_16);
          agx_instr *sel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16),
-                                         u, c1, agx_immediate(0x80), reg_sel,
-                                         AGX_FCOND_LT);
+                                         u, c1, agx_immediate(uc.sel_imm),
+                                         reg_sel, AGX_FCOND_LT);
          agx_materialize_agx3_alu_constants(b->shader);
          EXPECT_EQ(sel->src[2].type,
-                   uval < 512u ? AGX_INDEX_IMMEDIATE : AGX_INDEX_NORMAL)
-            << "emit_agx3d=" << emit_agx3d << " uval=" << uval;
+                   uc.expect_inline ? AGX_INDEX_IMMEDIATE : AGX_INDEX_NORMAL)
+            << "emit_agx3d=" << emit_agx3d << " uval=" << uc.uval
+            << " sel_imm=" << uc.sel_imm << " is_preamble=" << uc.is_preamble;
          ralloc_free(mem);
       }
    }
