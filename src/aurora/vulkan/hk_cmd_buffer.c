@@ -2042,6 +2042,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.pending_clear = false;
    cmd->state.fs2cs.draw_count = 0;
    cmd->state.fs2cs.multidraw_eligible = false;
    cmd->state.fs2cs.last_draw_captured = false;
@@ -6199,10 +6200,9 @@ hk_CmdBindDescriptorSets2KHR(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
-   if (stage_flags & (VK_SHADER_STAGE_TASK_BIT_EXT |
+   if (stage_flags & (VK_SHADER_STAGE_ALL_GRAPHICS |
+                      VK_SHADER_STAGE_TASK_BIT_EXT |
                       VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
-   else if (stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS)
       hk_fs2cs_before_state_change(cmd);
    const VkPipelineLayout layout = pBindDescriptorSetsInfo->layout;
    const uint32_t first_set = pBindDescriptorSetsInfo->firstSet;
@@ -6357,10 +6357,9 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
                     uint32_t size, const void *pValues)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (stageFlags & (VK_SHADER_STAGE_TASK_BIT_EXT |
+   if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
+                     VK_SHADER_STAGE_TASK_BIT_EXT |
                      VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
-   else if (stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       hk_fs2cs_before_state_change(cmd);
 
    if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
@@ -6389,10 +6388,9 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_TASK_BIT_EXT |
+   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
                                          VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
-   else if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       hk_fs2cs_before_state_change(cmd);
 
    if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
@@ -6533,7 +6531,7 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
+      hk_fs2cs_before_state_change(cmd);
 
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -6618,7 +6616,7 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
+      hk_fs2cs_before_state_change(cmd);
 
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -6806,7 +6804,7 @@ hk_CmdPushDescriptorSet2KHR(
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    if (pPushDescriptorSetInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_flush_pending(cmd);
+      hk_fs2cs_flush_pending_draws(cmd);
 
    if (pPushDescriptorSetInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
@@ -6899,7 +6897,7 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
                                      *pPushDescriptorSetWithTemplateInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_flush_pending_draws(cmd);
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout,

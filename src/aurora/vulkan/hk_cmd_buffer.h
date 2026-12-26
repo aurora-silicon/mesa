@@ -10460,6 +10460,17 @@ hk_m5_superset_note_draw(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
 static inline void
 hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
 {
+   if (unlikely(cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear))
+      hk_fs2cs_flush_pending_slow(cmd);
+}
+
+/* Flush deferred FS2CS draws (and any preceding deferred subrect clear) before
+ * a graphics state mutation that cannot be snapshotted for multi-draw, while
+ * leaving a standalone deferred subrect clear untouched because
+ * vkCmdClearAttachments() ignores all pipeline/descriptor/dynamic state. */
+static inline void
+hk_fs2cs_flush_pending_draws(struct hk_cmd_buffer *cmd)
+{
    if (unlikely(cmd->state.fs2cs.pending))
       hk_fs2cs_flush_pending_slow(cmd);
 }
