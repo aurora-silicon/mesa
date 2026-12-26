@@ -22,6 +22,8 @@
       }                                                                        \
    } while (0)
 
+static void test_family(VkPhysicalDevice pdev, uint32_t family);
+
 int
 main(void)
 {
@@ -53,16 +55,26 @@ main(void)
    VkQueueFamilyProperties families[8];
    uint32_t family_count = 8;
    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &family_count, families);
-   uint32_t family = UINT32_MAX;
-   for (uint32_t i = 0; i < family_count && family == UINT32_MAX; i++) {
-      if (families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)
-         family = i;
-   }
-   if (family == UINT32_MAX) {
-      fprintf(stderr, "no sparse binding queue\n");
+   if (!family_count) {
+      fprintf(stderr, "no queue families\n");
       return 1;
    }
 
+   for (uint32_t i = 0; i < family_count; i++) {
+      if (!(families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
+         fprintf(stderr, "queue family %u lacks sparse binding\n", i);
+         return 1;
+      }
+      test_family(pdev, i);
+   }
+
+   vkDestroyInstance(instance, NULL);
+   return 0;
+}
+
+static void
+test_family(VkPhysicalDevice pdev, uint32_t family)
+{
    const float priority = 1.0f;
    const VkDeviceQueueCreateInfo queue_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -109,7 +121,7 @@ main(void)
    vkGetImageSparseMemoryRequirements(dev, image, &sparse_count, &sparse_reqs);
    if (sparse_count == 0) {
       fprintf(stderr, "FAIL: no sparse memory requirements\n");
-      return 1;
+      exit(1);
    }
 
    uint32_t type = 0;
@@ -156,7 +168,5 @@ main(void)
    vkDestroyImage(dev, image, NULL);
    vkFreeMemory(dev, memory, NULL);
    vkDestroyDevice(dev, NULL);
-   vkDestroyInstance(instance, NULL);
-   printf("sparse bind as the first submission: ok\n");
-   return 0;
+   printf("sparse bind as the first submission on family %u: ok\n", family);
 }

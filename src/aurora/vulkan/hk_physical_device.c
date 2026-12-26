@@ -2931,12 +2931,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * queues. */
    if ((pdev->dev.params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) &&
        !(pdev->dev.debug & AGX_DBG_1QUEUE)) {
+      /* Sparse binds use the same VM and queue maintenance path on every
+       * family. Let copy queues bind directly instead of serializing through
+       * a shared graphics queue while waiting for their input semaphores.
+       */
+      const VkQueueFlags sparse = queue_flags & VK_QUEUE_SPARSE_BINDING_BIT;
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
    }
