@@ -15,12 +15,17 @@
  *     (DXGI_FORMAT_P010 native hardware output, compressed header entropy
  *     updates, backward probability adaptation, multi-tile, segmentation,
  *     dynamic resolution reference scaling, temporal MV)
+ *   - AV1 Main profile 4:2:0, 8-bit (DXGI_FORMAT_NV12) and 10-bit
+ *     (DXGI_FORMAT_P010); AVD has no film grain synthesis, so the CPU adds the
+ *     grain to the copy the application gets
  *
  * When \\.\AppleAvd is unavailable or not ready, truthfully reports zero
  * hardware video profiles so callers cleanly fall back to software decode.
  */
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
+#include "aurora_video_av1.h"
+#include "aurora_video_av1_grain.h"
 #include "aurora_video_vp9.h"
 #include "aurora/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
@@ -86,6 +91,7 @@ enum aurora_avd_profile_id {
    AURORA_PROF_HEVC_MAIN10,
    AURORA_PROF_VP9_PROFILE0,
    AURORA_PROF_VP9_PROFILE2,
+   AURORA_PROF_AV1_PROFILE0,
 };
 
 #define AURORA_MAX_VIDEO_PROFILES 8u
@@ -168,9 +174,19 @@ struct aurora_avd_surface_slot {
    uint64_t uv_off;
    uint64_t comp_off;
    uint64_t mv_off;
+   uint64_t seg_off; /* AV1 segment map */
    struct aurora_avd_comp_layout comp;
    bool hevc_is_intra;
    bool valid;
+};
+
+struct aurora_av1_state {
+   struct aurora_av1_frame frame;
+   /* What each surface's picture hands to later ones, by surface index. */
+   struct aurora_av1_picture pictures[AVD_MAX_SURFACES];
+   /* The shown picture with its film grain, then the synthesis' own memory. */
+   uint8_t *grain;
+   size_t grain_size;
 };
 
 struct aurora_video_decoder {
@@ -193,6 +209,9 @@ struct aurora_video_decoder {
 
    /* Persistent VP9 entropy/context/temporal-MV state (allocated on demand). */
    struct aurora_vp9_state *vp9;
+
+   /* AV1 picture state (allocated on demand). */
+   struct aurora_av1_state *av1;
 
    /* Active frame state between BeginFrame / SubmitBuffers / EndFrame. */
    struct aurora_video_decoder_output_view *cur_view;
@@ -597,6 +616,8 @@ guid_to_profile(const GUID *g)
       return AURORA_PROF_VP9_PROFILE0;
    if (memcmp(g, &AURORA_DXVA_VP9_VLD_10BIT_PROFILE2, sizeof(GUID)) == 0)
       return AURORA_PROF_VP9_PROFILE2;
+   if (memcmp(g, &AURORA_DXVA_AV1_VLD_PROFILE0, sizeof(GUID)) == 0)
+      return AURORA_PROF_AV1_PROFILE0;
    return AURORA_PROF_UNKNOWN;
 }
 
@@ -612,6 +633,8 @@ profile_supported_by_caps(enum aurora_avd_profile_id p, const AURORA_AVD_CAPS_OU
    case AURORA_PROF_VP9_PROFILE0:
    case AURORA_PROF_VP9_PROFILE2:
       return (caps->Capabilities & AURORA_AVD_CAP_VP9) != 0u;
+   case AURORA_PROF_AV1_PROFILE0:
+      return (caps->Capabilities & AURORA_AVD_CAP_AV1) != 0u;
    default:
       return false;
    }
@@ -627,6 +650,7 @@ profile_format_ok(enum aurora_avd_profile_id p, DXGI_FORMAT fmt)
       return fmt == DXGI_FORMAT_NV12;
    case AURORA_PROF_HEVC_MAIN10:
    case AURORA_PROF_VP9_PROFILE2:
+   case AURORA_PROF_AV1_PROFILE0:
       return fmt == DXGI_FORMAT_P010 || fmt == DXGI_FORMAT_NV12;
    default:
       return false;
@@ -669,56 +693,78 @@ pb_push_comp(struct avd_prog *pb, uint64_t comp_base, const uint32_t offsets[4])
 /* =========================================================================
  * Surface Pool & Output Copy
  * ========================================================================= */
+struct avd_surface_layout {
+   struct aurora_avd_comp_layout comp;
+   uint32_t bpl;
+   uint64_t uv_off;
+   uint64_t comp_off;
+   uint64_t mv_off;
+   uint64_t total;
+};
+
+static struct avd_surface_layout
+avd_surface_layout(uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth, uint64_t mv_size)
+{
+   struct avd_surface_layout l;
+   uint32_t aw = avd_align_up(coded_w, 64u);
+   uint32_t ah = avd_align_up(coded_h, 16u);
+
+   l.bpl = aw * ((bit_depth > 8u) ? 2u : 1u);
+   avd_fill_comp_420(&l.comp, bit_depth, aw, ah);
+   l.uv_off = (uint64_t)l.bpl * ah;
+   l.comp_off = avd_align_up((uint32_t)(l.uv_off + l.uv_off / 2u), AVD_ALIGN_BYTES);
+   l.mv_off = avd_align_up((uint32_t)(l.comp_off + l.comp.size), AVD_ALIGN_BYTES);
+   l.total = avd_align_up((uint32_t)(l.mv_off + mv_size + 256u), 4096u);
+   return l;
+}
+
 static struct aurora_avd_surface_slot *
-avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
-                         uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
-                         bool is_hevc)
+avd_get_or_alloc_surface_mv(struct aurora_video_decoder *dec, uint32_t idx,
+                            uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                            uint64_t mv_size)
 {
    if (idx >= AVD_MAX_SURFACES)
       return NULL;
    struct aurora_avd_surface_slot *slot = &dec->surfaces[idx];
-   uint32_t bpp = (bit_depth > 8u) ? 2u : 1u;
-   uint32_t bpl = avd_align_up(coded_w, 64u) * bpp;
-   uint32_t ah = avd_align_up(coded_h, 16u);
 
    if (slot->valid && slot->coded_w == coded_w && slot->coded_h == coded_h &&
-       slot->bit_depth == bit_depth && slot->bpl == bpl)
+       slot->bit_depth == bit_depth)
       return slot;
 
-   struct aurora_avd_comp_layout comp;
-   avd_fill_comp_420(&comp, bit_depth, avd_align_up(coded_w, 64u), ah);
-
-   uint64_t y_size = (uint64_t)bpl * ah;
-   uint64_t uv_size = (uint64_t)bpl * (ah / 2u);
-   uint64_t comp_off = avd_align_up((uint32_t)(y_size + uv_size), AVD_ALIGN_BYTES);
-   uint64_t mv_off = avd_align_up((uint32_t)(comp_off + comp.size), AVD_ALIGN_BYTES);
-   uint64_t mv_size;
-   if (is_hevc) {
-      mv_size = (uint64_t)avd_div_up(avd_align_up(coded_w, 64u), 64u) *
-                avd_div_up(ah, 64u) * 256u;
-   } else {
-      uint32_t per_mb = (dec->caps.Quirks & AURORA_AVD_QUIRK_H264_MV_128) ? 128u : 64u;
-      mv_size = (uint64_t)(avd_div_up(coded_w, 16u) + 1u) *
-                (avd_div_up(coded_h, 16u) + 1u) * per_mb;
-   }
-   uint64_t total = avd_align_up((uint32_t)(mv_off + mv_size + 256u), 4096u);
-
-   if (!avd_ensure_dma_size(dec->avd_handle, &slot->dma, total)) {
+   struct avd_surface_layout l = avd_surface_layout(coded_w, coded_h, bit_depth, mv_size);
+   if (!avd_ensure_dma_size(dec->avd_handle, &slot->dma, l.total)) {
       slot->valid = false;
       return NULL;
    }
    slot->coded_w = coded_w;
    slot->coded_h = coded_h;
-   slot->bpl = bpl;
+   slot->bpl = l.bpl;
    slot->bit_depth = bit_depth;
    slot->y_off = 0u;
-   slot->uv_off = y_size;
-   slot->comp_off = comp_off;
-   slot->mv_off = mv_off;
-   slot->comp = comp;
+   slot->uv_off = l.uv_off;
+   slot->comp_off = l.comp_off;
+   slot->mv_off = l.mv_off;
+   slot->comp = l.comp;
    slot->hevc_is_intra = false;
    slot->valid = true;
    return slot;
+}
+
+static struct aurora_avd_surface_slot *
+avd_get_or_alloc_surface(struct aurora_video_decoder *dec, uint32_t idx,
+                         uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                         bool is_hevc)
+{
+   uint64_t mv_size;
+   if (is_hevc) {
+      mv_size = (uint64_t)avd_div_up(avd_align_up(coded_w, 64u), 64u) *
+                avd_div_up(avd_align_up(coded_h, 16u), 64u) * 256u;
+   } else {
+      uint32_t per_mb = (dec->caps.Quirks & AURORA_AVD_QUIRK_H264_MV_128) ? 128u : 64u;
+      mv_size = (uint64_t)(avd_div_up(coded_w, 16u) + 1u) *
+                (avd_div_up(coded_h, 16u) + 1u) * per_mb;
+   }
+   return avd_get_or_alloc_surface_mv(dec, idx, coded_w, coded_h, bit_depth, mv_size);
 }
 
 static void
@@ -3156,6 +3202,210 @@ avd_decode_vp9_frame(struct aurora_device *dev, struct aurora_video_decoder *dec
    return S_OK;
 }
 
+/* =========================================================================
+ * AV1 Hardware Decoder Packer (DXVA_PicParams_AV1 + Tile_AV1)
+ * ========================================================================= */
+static struct aurora_av1_surface_addr
+avd_av1_surface_addr(const struct aurora_avd_surface_slot *slot)
+{
+   struct aurora_av1_surface_addr addr;
+   for (unsigned i = 0u; i < 4u; ++i)
+      addr.comp[i] = slot->dma.iova + slot->comp_off + slot->comp.offsets[i];
+   addr.motion_field = slot->dma.iova + slot->mv_off;
+   return addr;
+}
+
+/* Room for the motion field and the segment map behind the pixels. The width
+ * after super-resolution keeps it the same for every denominator. */
+static uint32_t
+avd_av1_motion_field_bytes(uint32_t w, uint32_t h)
+{
+   return avd_align_up(aurora_av1_motion_field_size(w, h), AVD_ALIGN_BYTES);
+}
+
+static bool
+avd_av1_surface_fits(uint32_t w, uint32_t h, uint32_t bit_depth)
+{
+   uint64_t extra = (uint64_t)avd_av1_motion_field_bytes(w, h) +
+                    aurora_av1_segment_map_size(w, h);
+   return avd_surface_layout(w, h, bit_depth, extra).total <= AURORA_AVD_MAX_BUF_BYTES;
+}
+
+/* Points shown at a copy of the decoded picture with the frame's film grain.
+ * The decoded picture itself stays as it is: later frames predict from it. */
+static bool
+avd_av1_add_film_grain(struct aurora_av1_state *st, const struct aurora_avd_surface_slot *slot,
+                       struct aurora_avd_surface_slot *shown)
+{
+   const struct aurora_av1_frame *frame = &st->frame;
+   const size_t planes = (size_t)(slot->uv_off + slot->uv_off / 2u);
+   const size_t size = planes + aurora_av1_grain_work_size(frame->upscaled_w);
+
+   if (st->grain_size < size) {
+      free(st->grain);
+      st->grain = malloc(size);
+      st->grain_size = st->grain ? size : 0u;
+      if (!st->grain)
+         return false;
+   }
+
+   *shown = *slot;
+   shown->dma.cpu = st->grain;
+   shown->y_off = 0u;
+
+   const struct aurora_av1_grain_image src = {
+      .y = slot->dma.cpu + slot->y_off,
+      .uv = slot->dma.cpu + slot->uv_off,
+      .pitch = slot->bpl,
+   };
+   const struct aurora_av1_grain_image dst = {
+      .y = shown->dma.cpu + shown->y_off,
+      .uv = shown->dma.cpu + shown->uv_off,
+      .pitch = shown->bpl,
+   };
+   return aurora_av1_apply_grain(&frame->pic, frame->bit_depth, frame->upscaled_w,
+                                 frame->coded_h, &src, &dst, st->grain + planes);
+}
+
+static HRESULT
+avd_decode_av1_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
+{
+   struct aurora_av1_state *st = dec->av1;
+   if (!st)
+      return E_INVALIDARG;
+
+   struct aurora_av1_frame *frame = &st->frame;
+   const char *why = aurora_av1_check_frame(dec->pic_buf, dec->pic_size, dec->slc_buf,
+                                            dec->slc_size, dec->bs_size, frame);
+   uint32_t cur_idx = frame->pic.CurrPicTextureIndex;
+   if (cur_idx >= AVD_MAX_SURFACES)
+      return E_INVALIDARG;
+
+   /* From here on the surface no longer holds its old picture. */
+   struct aurora_av1_picture *cur = &st->pictures[cur_idx];
+   cur->valid = false;
+
+   struct aurora_av1_program_info info;
+   memset(&info, 0, sizeof(info));
+   const struct aurora_avd_surface_slot *ref_slot[AURORA_AV1_REFS] = { NULL };
+   for (unsigned i = 0u; i < AURORA_AV1_REFS && !why; ++i) {
+      uint8_t idx = frame->ref_surface[i];
+      if (idx >= AVD_MAX_SURFACES || !dec->surfaces[idx].valid || !st->pictures[idx].valid)
+         continue;
+      why = aurora_av1_check_ref(frame, &st->pictures[idx]);
+      ref_slot[i] = &dec->surfaces[idx];
+      info.ref[i] = &st->pictures[idx];
+      info.ref_addr[i] = avd_av1_surface_addr(ref_slot[i]);
+   }
+   if (why) {
+      aurora_log_err("AVD AV1 frame %ux%u refused: %s", (unsigned)frame->pic.width,
+                     (unsigned)frame->pic.height, why);
+      return E_INVALIDARG;
+   }
+
+   uint32_t mf_size = avd_av1_motion_field_bytes(frame->upscaled_w, frame->coded_h);
+   uint32_t seg_size = aurora_av1_segment_map_size(frame->upscaled_w, frame->coded_h);
+   struct aurora_avd_surface_slot *dst =
+      avd_get_or_alloc_surface_mv(dec, cur_idx, frame->upscaled_w, frame->coded_h,
+                                  frame->bit_depth, (uint64_t)mf_size + seg_size);
+   if (!dst)
+      return E_OUTOFMEMORY;
+   dst->seg_off = dst->mv_off + mf_size;
+
+   struct aurora_av1_work_layout work;
+   aurora_av1_work_layout(frame, &work);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, work.total))
+      return E_OUTOFMEMORY;
+   memset(dec->scratch_dma.cpu, 0, work.total);
+
+   aurora_av1_init_picture(frame, info.ref, cur);
+
+   /* The decoder writes the adapted tables; the ones it started with stand in
+    * for them if it does not. */
+   uint8_t *cdf_in = dec->scratch_dma.cpu + work.cdf_in;
+   uint8_t *cdf_out = dec->scratch_dma.cpu + work.cdf_out;
+   aurora_av1_load_cdfs(frame, info.ref, &cur->cdfs);
+   memcpy(cdf_in, &cur->cdfs, sizeof(cur->cdfs));
+   memcpy(cdf_out, &cur->cdfs, sizeof(cur->cdfs));
+
+   /* The segment map of a frame that does not update it is the previous one. */
+   int prev = aurora_av1_prev_segment_ref(frame, info.ref);
+   uint8_t *seg_cpu = dst->dma.cpu + dst->seg_off;
+   if (!frame->pic.segmentation.enabled ||
+       (!frame->pic.segmentation.update_map && prev < 0))
+      memset(seg_cpu, 0, seg_size);
+   else if (!frame->pic.segmentation.update_map)
+      memcpy(seg_cpu, ref_slot[prev]->dma.cpu + ref_slot[prev]->seg_off,
+             aurora_av1_segment_map_size(frame->coded_w, frame->coded_h));
+
+   info.frame = frame;
+   info.cur = cur;
+   info.cur_addr = avd_av1_surface_addr(dst);
+   info.bitstream = dec->bs_dma.iova;
+   info.y = dst->dma.iova + dst->y_off;
+   info.uv = dst->dma.iova + dst->uv_off;
+   info.bytes_per_line = dst->bpl;
+   info.seg = dst->dma.iova + dst->seg_off;
+   info.prev_seg = prev >= 0 ? ref_slot[prev]->dma.iova + ref_slot[prev]->seg_off
+                             : dec->scratch_dma.iova + work.no_prev_seg;
+   info.work = dec->scratch_dma.iova;
+   info.work_layout = &work;
+
+   uint32_t words =
+      aurora_av1_build_program(&info, dec->submit_in->Words, dec->submit_in_max_words);
+   if (words == 0u)
+      return E_OUTOFMEMORY;
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_AV1;
+   dec->submit_in->ProgWords = words;
+   dec->submit_in->PpKicks = frame->tile_cols * frame->tile_rows;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)words * sizeof(uint32_t);
+   uint64_t wddm_tag = 0u;
+   bool wddm_armed = avd_wddm_begin_decode(dev, dec, &wddm_tag);
+   BOOL io_ok = DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                                &out, sizeof(out), &br, NULL);
+   if (wddm_armed)
+      avd_wddm_end_decode(dev, dec, wddm_tag);
+   if (!io_ok) {
+      aurora_log_err("AVD AV1 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      return E_FAIL;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD AV1 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      return E_FAIL;
+   }
+
+   memcpy(&cur->cdfs, cdf_out, sizeof(cur->cdfs));
+   cur->valid = true;
+
+   dec->has_decoded = true;
+   dec->last_feedback_num = frame->pic.StatusReportFeedbackNumber;
+   dec->last_pic_entry = (uint8_t)cur_idx;
+   dec->last_field_pic_flag = 0u;
+   dec->last_status = 0u;
+   dec->frames_submitted++;
+
+   const struct aurora_avd_surface_slot *shown = dst;
+   struct aurora_avd_surface_slot grainy;
+   if (frame->pic.film_grain.apply_grain) {
+      if (avd_av1_add_film_grain(st, dst, &grainy))
+         shown = &grainy;
+      else
+         aurora_log_err("AVD AV1 film grain left out: bad parameters or no memory");
+   }
+   avd_copy_surface_to_output_view(dev, shown, dec->cur_view);
+   return S_OK;
+}
+
 static HRESULT
 avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
@@ -3171,6 +3421,8 @@ avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder
    case AURORA_PROF_VP9_PROFILE0:
    case AURORA_PROF_VP9_PROFILE2:
       return avd_decode_vp9_frame(dev, dec);
+   case AURORA_PROF_AV1_PROFILE0:
+      return avd_decode_av1_frame(dev, dec);
    default:
       return E_NOTIMPL;
    }
@@ -3196,6 +3448,8 @@ avd_collect_profiles(GUID out_guids[AURORA_MAX_VIDEO_PROFILES])
       out_guids[n++] = AURORA_DXVA_VP9_VLD_PROFILE0;
       out_guids[n++] = AURORA_DXVA_VP9_VLD_10BIT_PROFILE2;
    }
+   if (caps.Capabilities & AURORA_AVD_CAP_AV1)
+      out_guids[n++] = AURORA_DXVA_AV1_VLD_PROFILE0;
    return n;
 }
 
@@ -3257,9 +3511,14 @@ video_GetDecoderConfigCount(D3D10DDI_HDEVICE hDevice,
        !profile_supported_by_caps(p, &caps) ||
        !profile_format_ok(p, desc->OutputFormat))
       return;
+   UINT min_dim = (p == AURORA_PROF_AV1_PROFILE0) ? 16u : 64u;
    UINT max_dim = (p == AURORA_PROF_H264) ? 4096u : 8192u;
-   if (desc->SampleWidth < 64u || desc->SampleHeight < 64u ||
+   if (desc->SampleWidth < min_dim || desc->SampleHeight < min_dim ||
        desc->SampleWidth > max_dim || desc->SampleHeight > max_dim)
+      return;
+   if (p == AURORA_PROF_AV1_PROFILE0 &&
+       !avd_av1_surface_fits(desc->SampleWidth, desc->SampleHeight,
+                             desc->OutputFormat == DXGI_FORMAT_P010 ? 10u : 8u))
       return;
    /* H.264 supports both ConfigBitstreamRaw=1 (long slices, e.g. FFmpeg) and
     * ConfigBitstreamRaw=2 (short slices, required by Chromium/Edge D3D11VideoDecoder). */
@@ -3476,6 +3735,19 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
       aurora_vp9_init_state(dec->vp9);
    }
 
+   if (p == AURORA_PROF_AV1_PROFILE0) {
+      dec->av1 = (struct aurora_av1_state *)calloc(1, sizeof(*dec->av1));
+      if (!dec->av1) {
+         avd_dma_free(dec->avd_handle, &dec->bs_dma);
+         free(dec->submit_in);
+         dec->submit_in = NULL;
+         if (dec->owns_avd_handle)
+            CloseHandle(dec->avd_handle);
+         dec->avd_handle = INVALID_HANDLE_VALUE;
+         return E_OUTOFMEMORY;
+      }
+   }
+
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    avd_ensure_wddm_node1_ctx(dev, dec);
 
@@ -3502,6 +3774,9 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    free(dec->slc_buf);
    free(dec->submit_in);
    free(dec->vp9);
+   if (dec->av1)
+      free(dec->av1->grain);
+   free(dec->av1);
    if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
       CloseHandle(dec->avd_handle);
    memset(dec, 0, sizeof(*dec));
@@ -3571,6 +3846,20 @@ video_DecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
       st.bBufType = 0xffu;
       st.bStatus = dec->last_status;
       st.bReserved8Bits = 0u;
+      st.wNumMbsAffected = 0xffffu;
+      memcpy(args->pPrivateOutputData, &st, sizeof(st));
+      return S_OK;
+   }
+
+   if (dec->profile == AURORA_PROF_AV1_PROFILE0) {
+      if (args->PrivateOutputDataSize < sizeof(AURORA_DXVA_Status_AV1))
+         return E_FAIL;
+      AURORA_DXVA_Status_AV1 st;
+      memset(&st, 0, sizeof(st));
+      st.StatusReportFeedbackNumber = dec->last_feedback_num;
+      st.CurrPic.Index = dec->last_pic_entry;
+      st.bBufType = 0xffu;
+      st.bStatus = dec->last_status;
       st.wNumMbsAffected = 0xffffu;
       memcpy(args->pPrivateOutputData, &st, sizeof(st));
       return S_OK;
