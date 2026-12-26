@@ -218,9 +218,8 @@ aurora_CreateBlendState_11_1(D3D10DDI_HDEVICE hDevice,
       }
    }
 
-   aurora_lock(dev);
+   /* Pure CPU state packing; agx_create_blend_state never mutates pctx. */
    st->cso = dev->pctx->create_blend_state(dev->pctx, b);
-   aurora_unlock(dev);
 }
 
 void APIENTRY
@@ -425,9 +424,8 @@ aurora_CreateDepthStencilState(D3D10DDI_HDEVICE hDevice,
       d->stencil[1].writemask = pDesc->StencilWriteMask;
    }
 
-   aurora_lock(dev);
+   /* Pure CPU state packing; agx_create_zsa_state never mutates pctx. */
    st->cso = dev->pctx->create_depth_stencil_alpha_state(dev->pctx, d);
-   aurora_unlock(dev);
 }
 
 static void *
@@ -608,9 +606,8 @@ create_rast_common(struct aurora_device *dev, struct aurora_rast *st,
       r->offset_units_unscaled = 0;
    }
 
-   aurora_lock(dev);
+   /* Pure CPU state packing; agx_create_rs_state never mutates pctx. */
    st->cso = dev->pctx->create_rasterizer_state(dev->pctx, r);
-   aurora_unlock(dev);
 }
 
 static void *
@@ -839,9 +836,9 @@ aurora_CreateSampler(D3D10DDI_HDEVICE hDevice,
    s->border_color_format =
       (reduction == 1u) ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_NONE;
 
-   aurora_lock(dev);
+   /* Pure CPU descriptor packing; agx_create_sampler_state reads only
+    * immutable screen/context flags and never mutates pctx. */
    st->cso = dev->pctx->create_sampler_state(dev->pctx, s);
-   aurora_unlock(dev);
 }
 
 void APIENTRY
@@ -1961,7 +1958,9 @@ aurora_sync_draw_state(struct aurora_device *dev)
          memset(&fso, 0, sizeof(fso));
          fso.type = PIPE_SHADER_IR_NIR;
          fso.ir.nir = b.shader;
+         aurora_shader_lock(dev);
          dev->dummy_fs_cso = dev->pctx->create_fs_state(dev->pctx, &fso);
+         aurora_shader_unlock(dev);
       }
       aurora_bind_fs_locked(dev, dev->dummy_fs_cso);
    }
@@ -2086,6 +2085,7 @@ aurora_try_fullscreen_copy_blit_locked(struct aurora_device *dev,
    if (!srv || srv->is_uv_plane || srv->is_raw_or_struct ||
        srv->dim != D3D10DDIRESOURCE_TEXTURE2D ||
        !srv->res || !srv->res->prsrc || srv->res == rtv->res ||
+       srv->res->min_lod > 0.0f ||
        srv->templ.u.tex.first_level != 0 || srv->templ.u.tex.last_level != 0 ||
        srv->templ.u.tex.first_layer != 0 || srv->templ.u.tex.last_layer != 0 ||
        srv->templ.swizzle_r != PIPE_SWIZZLE_X ||

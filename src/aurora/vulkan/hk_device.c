@@ -70,7 +70,7 @@
 #include <windows.h>
 #include "aurora/lib/agx_bridge_vma.h"
 #include "aurora/lib/agx_device_d3dkmt.h"
-#include "aurora/lib/win/agx_device_g18.h"
+#include "vk_fence.h"
 #endif
 
 static int
@@ -1214,9 +1214,132 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
    return status == VK_SUCCESS ? result : status;
 }
 
-/* The winsys is a run-time property: a Windows build carries the WDDM D3DKMT
- * winsys and the G18 render-node backend, and enumeration picks one per
- * physical device (hk_physical_device.d3dkmt / .g18). */
+#ifdef _WIN32
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateFence(VkDevice _device, const VkFenceCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkFence *pFence)
+{
+   const VkExportFenceCreateInfo *export =
+      vk_find_struct_const(pCreateInfo->pNext, EXPORT_FENCE_CREATE_INFO);
+   const VkExternalFenceHandleTypeFlags handle_types =
+      export ? export->handleTypes : 0;
+
+   if (handle_types == 0)
+      return vk_common_CreateFence(_device, pCreateInfo, pAllocator, pFence);
+
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   if (handle_types & ~VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Unsupported external fence handle types: 0x%x",
+                       handle_types);
+   }
+
+   const struct vk_sync_type *sync_type =
+      &hk_device_physical(dev)->syncobj_sync_type;
+   if (!sync_type->export_win32_handle || !sync_type->import_win32_handle) {
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Win32 external fence handles unavailable on this device");
+   }
+
+   size_t size = offsetof(struct vk_fence, permanent) + sync_type->size;
+   struct vk_fence *fence =
+      vk_object_zalloc(&dev->vk, pAllocator, size, VK_OBJECT_TYPE_FENCE);
+   if (fence == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const bool signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+   VkResult result = vk_sync_init(&dev->vk, &fence->permanent, sync_type,
+                                  VK_SYNC_IS_SHAREABLE, signaled ? 1 : 0);
+   if (result != VK_SUCCESS) {
+      vk_object_free(&dev->vk, pAllocator, fence);
+      return result;
+   }
+
+   const VkExportFenceWin32HandleInfoKHR *export_win32 =
+      vk_find_struct_const(pCreateInfo->pNext, EXPORT_FENCE_WIN32_HANDLE_INFO_KHR);
+   if (export_win32) {
+      result = vk_sync_set_win32_export_params(&dev->vk, &fence->permanent,
+                                               export_win32->pAttributes,
+                                               export_win32->dwAccess,
+                                               export_win32->name);
+      if (result != VK_SUCCESS) {
+         vk_sync_finish(&dev->vk, &fence->permanent);
+         vk_object_free(&dev->vk, pAllocator, fence);
+         return result;
+      }
+   }
+
+   *pFence = vk_fence_to_handle(fence);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_ImportFenceWin32HandleKHR(
+   VkDevice _device,
+   const VkImportFenceWin32HandleInfoKHR *pImportFenceWin32HandleInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pImportFenceWin32HandleInfo->fence);
+
+   if (pImportFenceWin32HandleInfo->handleType !=
+       VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   struct vk_sync *temporary = NULL;
+   struct vk_sync *sync = NULL;
+   if (pImportFenceWin32HandleInfo->flags & VK_FENCE_IMPORT_TEMPORARY_BIT) {
+      const struct vk_sync_type *sync_type =
+         &hk_device_physical(dev)->syncobj_sync_type;
+      VkResult result = vk_sync_create(&dev->vk, sync_type, 0, 0, &temporary);
+      if (result != VK_SUCCESS)
+         return result;
+      sync = temporary;
+   } else {
+      sync = &fence->permanent;
+   }
+
+   VkResult result = vk_sync_import_win32_handle(
+      &dev->vk, sync, pImportFenceWin32HandleInfo->handle,
+      pImportFenceWin32HandleInfo->name);
+   if (result != VK_SUCCESS) {
+      if (temporary != NULL)
+         vk_sync_destroy(&dev->vk, temporary);
+      return result;
+   }
+
+   if (temporary != NULL) {
+      vk_fence_reset_temporary(&dev->vk, fence);
+      fence->temporary = temporary;
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetFenceWin32HandleKHR(
+   VkDevice _device, const VkFenceGetWin32HandleInfoKHR *pGetWin32HandleInfo,
+   HANDLE *pHandle)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pGetWin32HandleInfo->fence);
+
+   if (pGetWin32HandleInfo->handleType !=
+       VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
+      return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   struct vk_sync *sync = vk_fence_get_active_sync(fence);
+   VkResult result = vk_sync_export_win32_handle(&dev->vk, sync, pHandle);
+   if (result != VK_SUCCESS)
+      return result;
+
+   vk_fence_reset_temporary(&dev->vk, fence);
+   return VK_SUCCESS;
+}
+#endif /* _WIN32 */
+
+/* Windows builds run on the unified WDDM D3DKMT winsys across M1-M6. */
 bool
 hk_own_timestamps(struct hk_device *dev)
 {
@@ -1714,19 +1837,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * Per-logical-device re-open: the physical device already opened the GPU
     * once (for VK_EXT_memory_budget queries); this opens an independent
     * instance for the logical device -- Linux re-derives the DRM render-node
-    * path from pdev->render_dev, while Windows opens either the G18 render
-    * node or a second D3DKMT device on pdev->adapter_luid.
+    * path from pdev->render_dev, while Windows opens a second D3DKMT device on
+    * pdev->adapter_luid.
     */
 #ifdef _WIN32
-   if (pdev->g18) {
-      /* The render node again: the logical device has its own file, VM and
-       * handles, as on Linux. */
-      if (!agx_g18_open_device(&dev->dev)) {
-         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                            "failed to open the render node");
-         goto fail_init;
-      }
-   } else if (!pdev->d3dkmt) {
+   if (!pdev->d3dkmt) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "unknown Windows physical device backend");
       goto fail_init;
@@ -1801,18 +1916,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
    dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
 #ifdef _WIN32
-   if (pdev->g18) {
-      /* agx_g18_open_device() above preset the operations. */
-   } else if (pdev->d3dkmt) {
-      if (!agx_d3dkmt_open_device_rt(&dev->dev, &pdev->adapter_luid,
-                                     hk_take_thread_rt_bridge())) {
-         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                            "Failed to open D3DKMT adapter");
-         goto fail_init;
-      }
-   } else {
+   if (!pdev->d3dkmt) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "unknown Windows physical device backend");
+      goto fail_init;
+   }
+   if (!agx_d3dkmt_open_device_rt(&dev->dev, &pdev->adapter_luid,
+                                  hk_take_thread_rt_bridge())) {
+      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                         "Failed to open D3DKMT adapter");
       goto fail_init;
    }
 
@@ -1856,22 +1968,31 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * Windows case inside that Linux-shaped helper.
     */
 #ifdef _WIN32
+   /* Keep host_qcopy_enabled, host_qreset_enabled, and ts_alias_pack_enabled
+    * disabled (zero-initialized) on Windows D3DKMT:
+    * - host_qcopy requires libdrm syncobj handle duplication/reset
+    *   (hk_host_qcopy_dup_syncobj / hk_queue_syncobj_reset are HAVE_LIBDRM-only
+    *   and D3DKMT syncobj handle_to_fd returns -EINVAL), bo_mmap_independent
+    *   (false on D3DKMT), empty-submit worker barrier integration, and explicit
+    *   agx_bo_sync_for_device() + MEM_WRITE_WATCH coordination for dst_map.
+    * - host_qreset requires DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS (not in
+    *   AGX_D3DKMT_SUPPORTED_FEATURES), routes external waits through
+    *   hk_syncobj_transfer() / single-FIFO ws->xfer_ctx (which deadlocks
+    *   multi-queue D3D12 workloads), and hk_host_reset_timestamp_queries()
+    *   writes query BOs without calling agx_bo_sync_for_device() as required
+    *   for WDDM v6 AGX_BO_WRITEBACK | AGX_BO_EXPLICIT_CPU_SYNC pools.
+    * - ts_alias_pack depends on both host_qcopy_enabled and
+    *   COMPUTE_NO_QUERY_ACCESS, and hk_host_ts_alias_execute() likewise writes
+    *   mapped query pool memory without agx_bo_sync_for_device(). */
    hk_gpu_waits_init(dev);
-   if (pdev->g18) {
-      /* User-mode sync objects, the table the SUBMIT op waits on and
-       * signals. Transfers are its own, so payload copies go through it. */
-      dev->vk.sync = agx_g18_sync_provider_create(dev->dev.fd);
-      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
-   } else {
-      dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
-      /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:
-       * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
-       * payload transfers through a single FIFO ws->xfer_ctx, causing
-       * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
-       * workloads.  Keeping it NULL routes empty submits cleanly through
-       * queue_submit_empty(), which tracks HK_GPU_WAITS_PURE_GPU_INTERNAL
-       * directly on the submitting queue context. */
-   }
+   dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
+   /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:
+    * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
+    * payload transfers through a single FIFO ws->xfer_ctx, causing
+    * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
+    * workloads.  Keeping it NULL routes empty submits cleanly through
+    * queue_submit_empty(), which tracks HK_GPU_WAITS_PURE_GPU_INTERNAL
+    * directly on the submitting queue context. */
    if (!dev->vk.sync) {
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_dev;
@@ -2249,6 +2370,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
+         list_inithead(&dev->reopt.new_pending);
+         list_inithead(&dev->reopt.recover_pending);
+         dev->reopt.sched_lists_init = true;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
       } else if (queue_ok) {
@@ -2320,9 +2444,7 @@ fail_fd:
     * agx_close_device) when agx_open_device() itself failed, so the raw
     * winsys state from the open above is still live here. */
 #ifdef _WIN32
-   if (pdev->g18)
-      agx_g18_close_fd(dev->dev.fd);
-   else if (pdev->d3dkmt)
+   if (pdev->d3dkmt)
       agx_d3dkmt_close_device(&dev->dev);
 #else
    close(dev->dev.fd);
@@ -2390,8 +2512,9 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       cnd_broadcast(&dev->reopt.pause_cnd);
       mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
-      util_queue_finish(&dev->reopt.queue);
       util_queue_finish(&dev->reopt.recover_queue);
+      util_queue_finish(&dev->reopt.queue);
+      hk_device_reopt_drain_pending(dev);
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);

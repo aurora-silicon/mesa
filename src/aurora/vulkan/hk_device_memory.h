@@ -45,6 +45,15 @@ struct hk_memory_shader_reach {
    } ranges[HK_MEMORY_SHADER_RANGES];
 };
 
+enum hk_cover_phys_cause {
+   HK_COVER_PHYS_SHADER     = 1u << 0,
+   HK_COVER_PHYS_TRACE_RAYS = 1u << 1,
+   HK_COVER_PHYS_AS         = 1u << 2,
+   HK_COVER_PHYS_DESC       = 1u << 3,
+   HK_COVER_PHYS_XFB        = 1u << 4,
+   HK_COVER_PHYS_COPY_MEM   = 1u << 5,
+};
+
 enum hk_cover_write_cause {
    HK_COVER_WRITE_USAGE = 1,
    HK_COVER_WRITE_BIND,
@@ -180,13 +189,24 @@ struct hk_device_memory {
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
    /* Atomic flags tracking whether an image or buffer has ever been bound to
-    * this memory object. has_buffer_binding covers all direct buffer bindings
-    * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;
-    * has_non_clear_buffer_binding excludes pure VK_BUFFER_USAGE_TRANSFER_DST_BIT
-    * buffers, which cannot be read by shaders or transfer sources. */
+    * this memory object. has_image_binding covers both direct images and
+    * sparse image binds (for qcopy/sync aliasing); has_direct_image_binding
+    * covers only direct non-sparse image bindings (via hk_BindImageMemory2 /
+    * AX03) so canonical 1:1 sparse binds on a shared sparse tile heap do not
+    * look like direct+sparse mixing. has_buffer_binding covers all direct
+    * buffer bindings (including TRANSFER_DST-only clear buffers) for sparse
+    * VA-alias tracking; has_non_clear_buffer_binding excludes pure
+    * VK_BUFFER_USAGE_TRANSFER_DST_BIT buffers, which cannot be read by shaders
+    * or transfer sources. */
    bool has_image_binding;
+   bool has_direct_image_binding;
    bool has_buffer_binding;
    bool has_non_clear_buffer_binding;
+
+   /* Set atomically before any sparse buffer, image tile or opaque bind
+    * maps this allocation at another GPU address. Never cleared on unbind.
+    */
+   bool has_sparse_binding;
 
    /* Atomic flags tracking whether any GPU-readable buffer (usage outside
     * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any query-copy destination buffer
@@ -200,7 +220,6 @@ struct hk_device_memory {
     * conflict permanently demotes the memory (qcopy_gpu_conflict_demoted). */
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
-   bool has_sparse_qcopy_alias;
    bool has_qcopy_disallowed_usage;
    bool qcopy_bda_queried;
    uint64_t qcopy_bda_query_seq;
@@ -223,6 +242,10 @@ struct hk_device_memory {
    bool has_image_va_binds;
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
+   bool buf_va_binds_all_aliased;
+   /* True when allocated from a VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT type
+    * (immutable after hk_AllocateMemory). */
+   bool host_visible;
 
    /* Atomic counters and live binding lists for linear-shader-image / buffer
     * memory-alias tracking, guarded by hk_device::linear_alias_lock.
@@ -334,7 +357,29 @@ void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
+void hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr,
+                               uint64_t size, bool tail,
+                               bool require_mmap_independent,
+                               enum hk_cover_phys_cause cause);
 void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
+
+static inline void
+hk_cover_note_physical_write(struct hk_device *dev,
+                             enum hk_cover_phys_cause cause)
+{
+   if (!dev)
+      return;
+   __atomic_fetch_or(&dev->cover_physical_writes_causes, (uint32_t)cause,
+                     __ATOMIC_RELAXED);
+   p_atomic_set(&dev->cover_physical_writes, true);
+}
+
+static inline void
+hk_cover_address_write_tail(struct hk_device *dev, uint64_t addr,
+                            enum hk_cover_phys_cause cause)
+{
+   hk_cover_address_write_ex(dev, addr, 0, true, false, cause);
+}
 
 static inline void
 hk_cover_note_write(struct hk_device_memory *mem, enum hk_cover_write_cause cause)

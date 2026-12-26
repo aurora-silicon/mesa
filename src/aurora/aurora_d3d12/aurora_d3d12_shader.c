@@ -8,6 +8,10 @@
  */
 
 #include "aurora_d3d12.h"
+#include "util/disk_cache.h"
+#include "util/hash_table.h"
+#include "util/mesa-blake3.h"
+#include "vk_pipeline_cache.h"
 #define DXIL_SPV_ENABLE_EXPERIMENTAL_MULTIVIEW
 #include <dxil_spirv_c.h>
 
@@ -1355,6 +1359,545 @@ blend_uses_dual_src(const struct aurora_d3d12_blend_state *bs)
    return false;
 }
 
+/* =========================================================================
+ * Thread-Safe In-Memory + Disk-Cache-Backed DXIL->SPIR-V & VkShaderModule Cache
+ * ========================================================================= */
+#define AURORA_DXIL_CACHE_MAGIC        0x56505344u /* "DSPV" */
+#define AURORA_DXIL_CACHE_VERSION      1u
+#define AURORA_SHADER_CACHE_MAX_ENTRIES 4096u
+#define AURORA_SHADER_CACHE_MAX_BYTES   (64u * 1024u * 1024u)
+
+struct aurora_d3d12_cached_stage {
+   volatile LONG refcount;
+   struct aurora_d3d12_cached_stage *lru_prev;
+   struct aurora_d3d12_cached_stage *lru_next;
+   bool in_cache;
+
+   uint8_t key[32];
+   VkShaderModule vk_module;
+   uint32_t *spirv_words;
+   size_t spirv_size;
+
+   /* Exact post-stage binding snapshot replayed on cache hit */
+   uint32_t post_num_bindings;
+   uint32_t post_set0_binding_count;
+   uint64_t post_set0_root_param_mask;
+   bool post_set0_uses_cbv_heap;
+   bool post_set0_uses_sampler_heap;
+   uint32_t post_num_bindless_sets;
+   uint32_t post_bindless_binding_idx[AURORA_D3D12_MAX_BINDLESS_SETS];
+   struct aurora_d3d12_pso_binding *post_bindings;
+   bool ps_exports_coverage;
+   uint32_t patch_control_points;
+   uint32_t out_patch_loc_offset;
+};
+
+struct aurora_dxil_disk_hdr {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t spirv_size;
+   uint32_t post_num_bindings;
+   uint32_t post_set0_binding_count;
+   uint32_t post_num_bindless_sets;
+   uint64_t post_set0_root_param_mask;
+   uint32_t patch_control_points;
+   uint32_t out_patch_loc_offset;
+   uint8_t  post_set0_uses_cbv_heap;
+   uint8_t  post_set0_uses_sampler_heap;
+   uint8_t  ps_exports_coverage;
+   uint8_t  reserved;
+   uint32_t post_bindless_binding_idx[AURORA_D3D12_MAX_BINDLESS_SETS];
+};
+
+static uint32_t
+stage_key_hash(const void *key)
+{
+   uint32_t h;
+   memcpy(&h, key, sizeof(h));
+   return h;
+}
+
+static bool
+stage_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, 32) == 0;
+}
+
+static void
+cached_stage_ref(struct aurora_d3d12_cached_stage *st)
+{
+   if (st)
+      InterlockedIncrement(&st->refcount);
+}
+
+static void
+cached_stage_unref(struct aurora_d3d12_device *dev,
+                   struct aurora_d3d12_cached_stage *st)
+{
+   if (!st)
+      return;
+   if (InterlockedDecrement(&st->refcount) == 0) {
+      if (st->vk_module && dev && dev->hk_ready && dev->vk_device && dev->vkt)
+         dev->vkt->DestroyShaderModule(dev->vk_device, st->vk_module, NULL);
+      free(st->spirv_words);
+      free(st->post_bindings);
+      free(st);
+   }
+}
+
+static void
+lru_unlink_locked(struct aurora_d3d12_device *dev,
+                  struct aurora_d3d12_cached_stage *st)
+{
+   if (st->lru_prev)
+      st->lru_prev->lru_next = st->lru_next;
+   else if (dev->shader_cache_lru_head == st)
+      dev->shader_cache_lru_head = st->lru_next;
+
+   if (st->lru_next)
+      st->lru_next->lru_prev = st->lru_prev;
+   else if (dev->shader_cache_lru_tail == st)
+      dev->shader_cache_lru_tail = st->lru_prev;
+
+   st->lru_prev = NULL;
+   st->lru_next = NULL;
+}
+
+static void
+lru_push_head_locked(struct aurora_d3d12_device *dev,
+                     struct aurora_d3d12_cached_stage *st)
+{
+   st->lru_prev = NULL;
+   st->lru_next = dev->shader_cache_lru_head;
+   if (dev->shader_cache_lru_head)
+      dev->shader_cache_lru_head->lru_prev = st;
+   else
+      dev->shader_cache_lru_tail = st;
+   dev->shader_cache_lru_head = st;
+}
+
+static uint64_t
+compute_dxil_caps_hash(const struct aurora_d3d12_device *dev)
+{
+   const struct aurora_d3d12_vk_caps *c = &dev->vk_caps;
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+   static const char tag[] = "aurora-d3d12-dxil-spv-v1";
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   uint32_t bits =
+      (c->scalar_block_layout ? (1u << 0) : 0u) |
+      (c->demote_to_helper ? (1u << 1) : 0u) |
+      (c->storage_image_read_without_format ? (1u << 2) : 0u) |
+      ((c->shader_float16 && c->shader_int16) ? (1u << 3) : 0u) |
+      (c->storage_io_16bit ? (1u << 4) : 0u) |
+      (c->ext_barycentric ? (1u << 5) : 0u) |
+      (c->ext_float_controls2 ? (1u << 6) : 0u) |
+      (c->ext_quad_control ? (1u << 7) : 0u) |
+      (c->ext_maximal_reconvergence ? (1u << 8) : 0u) |
+      (c->ext_compute_derivatives ? (1u << 9) : 0u) |
+      (c->ext_int_dot_product ? (1u << 10) : 0u) |
+      (c->shader_float16 ? (1u << 11) : 0u) |
+      (c->dual_src_blend ? (1u << 12) : 0u) |
+      (c->descriptor_indexing ? (1u << 13) : 0u);
+   _mesa_blake3_update(&ctx, &bits, sizeof(bits));
+   _mesa_blake3_update(&ctx, &c->subgroup_size, sizeof(c->subgroup_size));
+   _mesa_blake3_update(&ctx, &c->max_bound_descriptor_sets,
+                       sizeof(c->max_bound_descriptor_sets));
+   _mesa_blake3_update(&ctx, dev->pipeline_cache_uuid, VK_UUID_SIZE);
+   blake3_hash h;
+   _mesa_blake3_final(&ctx, h);
+   uint64_t out = 0;
+   memcpy(&out, h, sizeof(out));
+   return out;
+}
+
+void
+aurora_d3d12_shader_cache_init(struct aurora_d3d12_device *dev)
+{
+   if (!dev)
+      return;
+   InitializeSRWLock(&dev->shader_cache_lock);
+   dev->shader_cache_ht =
+      _mesa_hash_table_create(NULL, stage_key_hash, stage_key_equal);
+   dev->dxil_caps_hash = compute_dxil_caps_hash(dev);
+
+#ifdef ENABLE_SHADER_CACHE
+   blake3_hasher id_ctx;
+   _mesa_blake3_init(&id_ctx);
+   (void)disk_cache_get_function_identifier((void *)&aurora_d3d12_shader_cache_init,
+                                            &id_ctx);
+   _mesa_blake3_update(&id_ctx, dev->pipeline_cache_uuid, VK_UUID_SIZE);
+   _mesa_blake3_update(&id_ctx, &dev->dxil_caps_hash, sizeof(dev->dxil_caps_hash));
+   blake3_hash id;
+   _mesa_blake3_final(&id_ctx, id);
+   char id_hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(id_hex, id);
+   dev->dxil_disk_cache = disk_cache_create_with_default_size(
+      "AuroraD3D12_DXIL", id_hex, dev->dxil_caps_hash, UINT64_C(1) << 30);
+#endif
+}
+
+void
+aurora_d3d12_shader_cache_clear(struct aurora_d3d12_device *dev)
+{
+   if (!dev || !dev->shader_cache_ht)
+      return;
+   AcquireSRWLockExclusive(&dev->shader_cache_lock);
+   struct aurora_d3d12_cached_stage *list = dev->shader_cache_lru_head;
+   dev->shader_cache_lru_head = NULL;
+   dev->shader_cache_lru_tail = NULL;
+   dev->shader_cache_entries = 0;
+   dev->shader_cache_bytes = 0;
+   _mesa_hash_table_clear(dev->shader_cache_ht, NULL);
+   for (struct aurora_d3d12_cached_stage *it = list; it; it = it->lru_next)
+      it->in_cache = false;
+   ReleaseSRWLockExclusive(&dev->shader_cache_lock);
+
+   while (list) {
+      struct aurora_d3d12_cached_stage *next = list->lru_next;
+      list->lru_prev = NULL;
+      list->lru_next = NULL;
+      cached_stage_unref(dev, list);
+      list = next;
+   }
+}
+
+void
+aurora_d3d12_shader_cache_destroy(struct aurora_d3d12_device *dev)
+{
+   if (!dev)
+      return;
+   aurora_d3d12_shader_cache_clear(dev);
+   if (dev->shader_cache_ht) {
+      _mesa_hash_table_destroy(dev->shader_cache_ht, NULL);
+      dev->shader_cache_ht = NULL;
+   }
+#ifdef ENABLE_SHADER_CACHE
+   if (dev->dxil_disk_cache) {
+      disk_cache_destroy(dev->dxil_disk_cache);
+      dev->dxil_disk_cache = NULL;
+   }
+#endif
+}
+
+static struct aurora_d3d12_cached_stage *
+shader_cache_lookup(struct aurora_d3d12_device *dev, const uint8_t key[32])
+{
+   if (!dev || !dev->shader_cache_ht)
+      return NULL;
+   struct aurora_d3d12_cached_stage *found = NULL;
+   AcquireSRWLockExclusive(&dev->shader_cache_lock);
+   struct hash_entry *he = _mesa_hash_table_search(dev->shader_cache_ht, key);
+   if (he) {
+      found = (struct aurora_d3d12_cached_stage *)he->data;
+      cached_stage_ref(found);
+      if (dev->shader_cache_lru_head != found) {
+         lru_unlink_locked(dev, found);
+         lru_push_head_locked(dev, found);
+      }
+   }
+   ReleaseSRWLockExclusive(&dev->shader_cache_lock);
+   return found;
+}
+
+static struct aurora_d3d12_cached_stage *
+shader_cache_insert(struct aurora_d3d12_device *dev,
+                    struct aurora_d3d12_cached_stage *cand)
+{
+   if (!dev || !dev->shader_cache_ht || !cand)
+      return cand;
+
+   struct aurora_d3d12_cached_stage *evicted_head = NULL;
+   struct aurora_d3d12_cached_stage *winner = cand;
+
+   AcquireSRWLockExclusive(&dev->shader_cache_lock);
+   struct hash_entry *he = _mesa_hash_table_search(dev->shader_cache_ht, cand->key);
+   if (he) {
+      winner = (struct aurora_d3d12_cached_stage *)he->data;
+      cached_stage_ref(winner);
+      if (dev->shader_cache_lru_head != winner) {
+         lru_unlink_locked(dev, winner);
+         lru_push_head_locked(dev, winner);
+      }
+   } else {
+      cand->in_cache = true;
+      cached_stage_ref(cand); /* Cache's own reference */
+      _mesa_hash_table_insert(dev->shader_cache_ht, cand->key, cand);
+      lru_push_head_locked(dev, cand);
+      dev->shader_cache_entries++;
+      dev->shader_cache_bytes += cand->spirv_size;
+
+      while (dev->shader_cache_lru_tail &&
+             dev->shader_cache_lru_tail != cand &&
+             (dev->shader_cache_entries > AURORA_SHADER_CACHE_MAX_ENTRIES ||
+              dev->shader_cache_bytes > AURORA_SHADER_CACHE_MAX_BYTES)) {
+         struct aurora_d3d12_cached_stage *victim = dev->shader_cache_lru_tail;
+         lru_unlink_locked(dev, victim);
+         struct hash_entry *vhe =
+            _mesa_hash_table_search(dev->shader_cache_ht, victim->key);
+         if (vhe && vhe->data == victim)
+            _mesa_hash_table_remove(dev->shader_cache_ht, vhe);
+         victim->in_cache = false;
+         if (dev->shader_cache_entries > 0)
+            dev->shader_cache_entries--;
+         if (dev->shader_cache_bytes >= victim->spirv_size)
+            dev->shader_cache_bytes -= victim->spirv_size;
+         else
+            dev->shader_cache_bytes = 0;
+         victim->lru_next = evicted_head;
+         evicted_head = victim;
+      }
+   }
+   ReleaseSRWLockExclusive(&dev->shader_cache_lock);
+
+   if (winner != cand)
+      cached_stage_unref(dev, cand);
+
+   while (evicted_head) {
+      struct aurora_d3d12_cached_stage *next = evicted_head->lru_next;
+      evicted_head->lru_next = NULL;
+      cached_stage_unref(dev, evicted_head);
+      evicted_head = next;
+   }
+   return winner;
+}
+
+static uint8_t *
+serialize_cached_stage(const struct aurora_d3d12_cached_stage *st, size_t *out_size)
+{
+   *out_size = 0;
+   if (!st || !st->spirv_words || st->spirv_size < 20)
+      return NULL;
+   size_t bind_bytes =
+      (size_t)st->post_num_bindings * sizeof(struct aurora_d3d12_pso_binding);
+   size_t total = sizeof(struct aurora_dxil_disk_hdr) + bind_bytes + st->spirv_size;
+   uint8_t *buf = (uint8_t *)malloc(total);
+   if (!buf)
+      return NULL;
+
+   struct aurora_dxil_disk_hdr hdr;
+   memset(&hdr, 0, sizeof(hdr));
+   hdr.magic = AURORA_DXIL_CACHE_MAGIC;
+   hdr.version = AURORA_DXIL_CACHE_VERSION;
+   hdr.spirv_size = (uint32_t)st->spirv_size;
+   hdr.post_num_bindings = st->post_num_bindings;
+   hdr.post_set0_binding_count = st->post_set0_binding_count;
+   hdr.post_num_bindless_sets = st->post_num_bindless_sets;
+   hdr.post_set0_root_param_mask = st->post_set0_root_param_mask;
+   hdr.patch_control_points = st->patch_control_points;
+   hdr.out_patch_loc_offset = st->out_patch_loc_offset;
+   hdr.post_set0_uses_cbv_heap = st->post_set0_uses_cbv_heap ? 1u : 0u;
+   hdr.post_set0_uses_sampler_heap = st->post_set0_uses_sampler_heap ? 1u : 0u;
+   hdr.ps_exports_coverage = st->ps_exports_coverage ? 1u : 0u;
+   memcpy(hdr.post_bindless_binding_idx, st->post_bindless_binding_idx,
+          sizeof(hdr.post_bindless_binding_idx));
+
+   memcpy(buf, &hdr, sizeof(hdr));
+   if (bind_bytes > 0)
+      memcpy(buf + sizeof(hdr), st->post_bindings, bind_bytes);
+   memcpy(buf + sizeof(hdr) + bind_bytes, st->spirv_words, st->spirv_size);
+   *out_size = total;
+   return buf;
+}
+
+static struct aurora_d3d12_cached_stage *
+deserialize_cached_stage(struct aurora_d3d12_device *dev,
+                         const uint8_t key[32],
+                         const uint8_t *buf, size_t size)
+{
+   if (!dev || !dev->hk_ready || !dev->vkt || !buf ||
+       size < sizeof(struct aurora_dxil_disk_hdr))
+      return NULL;
+
+   struct aurora_dxil_disk_hdr hdr;
+   memcpy(&hdr, buf, sizeof(hdr));
+   if (hdr.magic != AURORA_DXIL_CACHE_MAGIC ||
+       hdr.version != AURORA_DXIL_CACHE_VERSION ||
+       hdr.spirv_size < 20u || (hdr.spirv_size & 3u) != 0u ||
+       hdr.post_num_bindings > AURORA_D3D12_MAX_PSO_BINDINGS ||
+       hdr.post_num_bindless_sets > AURORA_D3D12_MAX_BINDLESS_SETS)
+      return NULL;
+
+   size_t bind_bytes =
+      (size_t)hdr.post_num_bindings * sizeof(struct aurora_d3d12_pso_binding);
+   if (sizeof(hdr) + bind_bytes + hdr.spirv_size != size)
+      return NULL;
+
+   for (uint32_t k = 0; k < hdr.post_num_bindless_sets; k++) {
+      if (hdr.post_bindless_binding_idx[k] >= hdr.post_num_bindings)
+         return NULL;
+   }
+
+   const uint8_t *spv_ptr = buf + sizeof(hdr) + bind_bytes;
+   uint32_t spv_magic = 0;
+   memcpy(&spv_magic, spv_ptr, sizeof(spv_magic));
+   if (spv_magic != 0x07230203u)
+      return NULL;
+
+   struct aurora_d3d12_cached_stage *st =
+      (struct aurora_d3d12_cached_stage *)calloc(1, sizeof(*st));
+   if (!st)
+      return NULL;
+   st->refcount = 1;
+   memcpy(st->key, key, 32);
+   st->spirv_words = (uint32_t *)malloc(hdr.spirv_size);
+   if (!st->spirv_words) {
+      free(st);
+      return NULL;
+   }
+   memcpy(st->spirv_words, spv_ptr, hdr.spirv_size);
+   st->spirv_size = hdr.spirv_size;
+
+   if (hdr.post_num_bindings > 0) {
+      st->post_bindings = (struct aurora_d3d12_pso_binding *)malloc(bind_bytes);
+      if (!st->post_bindings) {
+         free(st->spirv_words);
+         free(st);
+         return NULL;
+      }
+      memcpy(st->post_bindings, buf + sizeof(hdr), bind_bytes);
+   }
+   st->post_num_bindings = hdr.post_num_bindings;
+   st->post_set0_binding_count = hdr.post_set0_binding_count;
+   st->post_set0_root_param_mask = hdr.post_set0_root_param_mask;
+   st->post_set0_uses_cbv_heap = hdr.post_set0_uses_cbv_heap != 0;
+   st->post_set0_uses_sampler_heap = hdr.post_set0_uses_sampler_heap != 0;
+   st->post_num_bindless_sets = hdr.post_num_bindless_sets;
+   memcpy(st->post_bindless_binding_idx, hdr.post_bindless_binding_idx,
+          sizeof(st->post_bindless_binding_idx));
+   st->ps_exports_coverage = hdr.ps_exports_coverage != 0;
+   st->patch_control_points = hdr.patch_control_points;
+   st->out_patch_loc_offset = hdr.out_patch_loc_offset;
+
+   VkShaderModuleCreateInfo smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = st->spirv_size,
+      .pCode = st->spirv_words,
+   };
+   if (dev->vkt->CreateShaderModule(dev->vk_device, &smci, NULL,
+                                    &st->vk_module) != VK_SUCCESS ||
+       !st->vk_module) {
+      free(st->post_bindings);
+      free(st->spirv_words);
+      free(st);
+      return NULL;
+   }
+   return st;
+}
+
+static void
+apply_cached_stage_to_pso(struct aurora_d3d12_pso *pso,
+                          VkShaderStageFlags stage_flag,
+                          const struct aurora_d3d12_cached_stage *st,
+                          uint32_t *io_patch_loc_offset)
+{
+   pso->num_bindings = st->post_num_bindings;
+   if (st->post_num_bindings > 0 && st->post_bindings) {
+      memcpy(pso->bindings, st->post_bindings,
+             st->post_num_bindings * sizeof(struct aurora_d3d12_pso_binding));
+   }
+   pso->set0_binding_count = st->post_set0_binding_count;
+   pso->set0_root_param_mask = st->post_set0_root_param_mask;
+   pso->set0_uses_cbv_heap = st->post_set0_uses_cbv_heap;
+   pso->set0_uses_sampler_heap = st->post_set0_uses_sampler_heap;
+   pso->num_bindless_sets = st->post_num_bindless_sets;
+   memcpy(pso->bindless_binding_idx, st->post_bindless_binding_idx,
+          sizeof(pso->bindless_binding_idx));
+   if (stage_flag == VK_SHADER_STAGE_FRAGMENT_BIT)
+      pso->ps_exports_coverage = st->ps_exports_coverage;
+   if (stage_flag == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
+      if (st->patch_control_points > 0)
+         pso->patch_control_points = st->patch_control_points;
+      if (io_patch_loc_offset)
+         *io_patch_loc_offset = st->out_patch_loc_offset;
+   }
+}
+
+static void
+compute_stage_cache_key(const struct aurora_d3d12_device *dev,
+                        const struct aurora_d3d12_pso *pso,
+                        const struct aurora_d3d12_shader *sh,
+                        VkShaderStageFlags stage_flag,
+                        uint32_t in_patch_loc_offset,
+                        uint8_t out_key[32])
+{
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+
+   uint32_t magic = AURORA_DXIL_CACHE_MAGIC;
+   uint32_t ver = AURORA_DXIL_CACHE_VERSION;
+   uint32_t epoch = (uint32_t)InterlockedCompareExchange(
+      (volatile LONG *)&dev->cache_epoch, 0, 0);
+   uint32_t sf = (uint32_t)stage_flag;
+   uint8_t is_dxil = sh->is_dxil ? 1u : 0u;
+   uint64_t bc_sz = (uint64_t)sh->bytecode_size;
+   _mesa_blake3_update(&ctx, &magic, sizeof(magic));
+   _mesa_blake3_update(&ctx, &ver, sizeof(ver));
+   _mesa_blake3_update(&ctx, &dev->dxil_caps_hash, sizeof(dev->dxil_caps_hash));
+   _mesa_blake3_update(&ctx, &epoch, sizeof(epoch));
+   _mesa_blake3_update(&ctx, &sf, sizeof(sf));
+   _mesa_blake3_update(&ctx, &is_dxil, sizeof(is_dxil));
+   _mesa_blake3_update(&ctx, &bc_sz, sizeof(bc_sz));
+   _mesa_blake3_update(&ctx, sh->bytecode, sh->bytecode_size);
+
+   static const uint8_t zero32[32] = { 0 };
+   _mesa_blake3_update(&ctx, pso->rootsig ? pso->rootsig->layout_hash : zero32, 32);
+
+   /* Pre-stage binding state ensures distinct VS binding counts never cause
+    * PS vk_set/vk_binding collisions. */
+   _mesa_blake3_update(&ctx, &pso->num_bindings, sizeof(pso->num_bindings));
+   _mesa_blake3_update(&ctx, &pso->set0_binding_count, sizeof(pso->set0_binding_count));
+   _mesa_blake3_update(&ctx, &pso->set0_root_param_mask, sizeof(pso->set0_root_param_mask));
+   uint8_t heap_bits = (pso->set0_uses_cbv_heap ? 1u : 0u) |
+                       (pso->set0_uses_sampler_heap ? 2u : 0u);
+   _mesa_blake3_update(&ctx, &heap_bits, sizeof(heap_bits));
+   _mesa_blake3_update(&ctx, &pso->num_bindless_sets, sizeof(pso->num_bindless_sets));
+   if (pso->num_bindless_sets > 0) {
+      _mesa_blake3_update(&ctx, pso->bindless_binding_idx,
+                          pso->num_bindless_sets * sizeof(uint32_t));
+   }
+   if (pso->num_bindings > 0) {
+      _mesa_blake3_update(&ctx, pso->bindings,
+                          pso->num_bindings * sizeof(struct aurora_d3d12_pso_binding));
+   }
+
+   if (stage_flag == VK_SHADER_STAGE_FRAGMENT_BIT) {
+      uint8_t a8_mask = 0;
+      for (uint32_t i = 0; i < pso->num_rtvs && i < AURORA_D3D12_MAX_RTVS; i++) {
+         if (pso->rtv_formats[i] == DXGI_FORMAT_A8_UNORM)
+            a8_mask |= (uint8_t)(1u << i);
+      }
+      uint32_t sc = pso->sample_count ? pso->sample_count : 1u;
+      uint8_t dsb = (dev->vk_caps.dual_src_blend && blend_uses_dual_src(pso->blend))
+                       ? 1u : 0u;
+      _mesa_blake3_update(&ctx, &a8_mask, sizeof(a8_mask));
+      _mesa_blake3_update(&ctx, &sc, sizeof(sc));
+      _mesa_blake3_update(&ctx, &dsb, sizeof(dsb));
+   }
+
+   if (stage_flag == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+      _mesa_blake3_update(&ctx, &in_patch_loc_offset, sizeof(in_patch_loc_offset));
+
+   uint8_t vi_bits = 0;
+   if (pso->view_instance_count > 0 && stage_flag != VK_SHADER_STAGE_COMPUTE_BIT) {
+      vi_bits |= 1u;
+      bool is_last_prerast = false;
+      if (pso->is_mesh)
+         is_last_prerast = (stage_flag == VK_SHADER_STAGE_MESH_BIT_EXT);
+      else if (pso->gs && !pso->so_source)
+         is_last_prerast = (stage_flag == VK_SHADER_STAGE_GEOMETRY_BIT);
+      else if (pso->ds_sh)
+         is_last_prerast = (stage_flag == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
+      else
+         is_last_prerast = (stage_flag == VK_SHADER_STAGE_VERTEX_BIT);
+      if (is_last_prerast)
+         vi_bits |= 2u;
+   }
+   _mesa_blake3_update(&ctx, &vi_bits, sizeof(vi_bits));
+
+   _mesa_blake3_final(&ctx, out_key);
+}
+
 static VkShaderModule
 compile_shader_for_pso(struct aurora_d3d12_device *dev,
                        struct aurora_d3d12_pso *pso,
@@ -1368,6 +1911,56 @@ compile_shader_for_pso(struct aurora_d3d12_device *dev,
       *out_hr = E_FAIL;
    if (!dev || !dev->hk_ready || !sh || !sh->bytecode || sh->bytecode_size == 0)
       return VK_NULL_HANDLE;
+
+   const struct aurora_d3d12_shader *so_sh =
+      (pso->so_source && stage_flag == pso->so_stage) ? pso->so_source : sh;
+   const bool uses_so = so_sh->has_stream_output && so_sh->so_num_entries > 0 &&
+                        dev->vk_caps.ext_transform_feedback;
+   const bool cacheable = !uses_so && mesh_io == NULL &&
+                          (unsigned)sh->stage < ARRAY_SIZE(pso->cached_stages);
+   uint8_t stage_key[32];
+   uint32_t in_patch_off = io_patch_loc_offset ? *io_patch_loc_offset : 0u;
+
+   if (cacheable) {
+      compute_stage_cache_key(dev, pso, sh, stage_flag, in_patch_off, stage_key);
+
+      /* Tier 1: In-memory DXIL->SPIR-V & VkShaderModule cache (zero dxil-spirv,
+       * zero CreateShaderModule, preserves Borealis #4641 SPIR-V hash hints). */
+      struct aurora_d3d12_cached_stage *hit = shader_cache_lookup(dev, stage_key);
+      if (hit) {
+         apply_cached_stage_to_pso(pso, stage_flag, hit, io_patch_loc_offset);
+         pso->cached_stages[sh->stage] = hit;
+         if (out_hr)
+            *out_hr = S_OK;
+         return hit->vk_module;
+      }
+
+      /* Tier 2: Persistent disk_cache for DXIL->SPIR-V + binding delta. */
+#ifdef ENABLE_SHADER_CACHE
+      if (dev->dxil_disk_cache &&
+          InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) == 0) {
+         cache_key dkey;
+         disk_cache_compute_key(dev->dxil_disk_cache, stage_key,
+                                sizeof(stage_key), dkey);
+         size_t dsz = 0;
+         void *dbuf = disk_cache_get(dev->dxil_disk_cache, dkey, &dsz);
+         if (dbuf) {
+            struct aurora_d3d12_cached_stage *st =
+               deserialize_cached_stage(dev, stage_key, (const uint8_t *)dbuf, dsz);
+            free(dbuf);
+            if (st) {
+               st = shader_cache_insert(dev, st);
+               apply_cached_stage_to_pso(pso, stage_flag, st, io_patch_loc_offset);
+               pso->cached_stages[sh->stage] = st;
+               if (out_hr)
+                  *out_hr = S_OK;
+               return st->vk_module;
+            }
+            disk_cache_remove(dev->dxil_disk_cache, dkey);
+         }
+      }
+#endif
+   }
 
    dxil_spv_begin_thread_allocator_context();
    dxil_spv_set_thread_log_callback(dxil_spv_log_bridge, NULL);
@@ -1410,10 +2003,7 @@ compile_shader_for_pso(struct aurora_d3d12_device *dev,
    struct aurora_d3d12_sig_elem *dxil_out_sig = NULL;
    uint32_t dxil_out_sig_cnt = 0;
    struct so_remap_ctx so_ctx = { 0 };
-   const struct aurora_d3d12_shader *so_sh =
-      (pso->so_source && stage_flag == pso->so_stage) ? pso->so_source : sh;
-   if (so_sh->has_stream_output && so_sh->so_num_entries > 0 &&
-       dev->vk_caps.ext_transform_feedback) {
+   if (uses_so) {
       so_ctx.so_sh = so_sh;
       if (sh->out_sig && sh->num_out_sig > 0) {
          so_ctx.out_sig = sh->out_sig;
@@ -1685,6 +2275,66 @@ compile_shader_for_pso(struct aurora_d3d12_device *dev,
          aurora_d3d12_log("Compiled shader stage=%d is_dxil=%d -> %zuB SPIR-V (bindings=%u)",
                           (int)sh->stage, sh->is_dxil ? 1 : 0, spv.size,
                           pso->num_bindings);
+
+         if (cacheable && mod != VK_NULL_HANDLE && (spv.size & 3u) == 0u) {
+            struct aurora_d3d12_cached_stage *st =
+               (struct aurora_d3d12_cached_stage *)calloc(1, sizeof(*st));
+            if (st) {
+               st->refcount = 1;
+               memcpy(st->key, stage_key, 32);
+               st->vk_module = mod;
+               st->spirv_words = (uint32_t *)malloc(spv.size);
+               if (st->spirv_words) {
+                  memcpy(st->spirv_words, spv.data, spv.size);
+                  st->spirv_size = spv.size;
+               }
+               if (pso->num_bindings > 0) {
+                  st->post_bindings = (struct aurora_d3d12_pso_binding *)malloc(
+                     pso->num_bindings * sizeof(struct aurora_d3d12_pso_binding));
+                  if (st->post_bindings) {
+                     memcpy(st->post_bindings, pso->bindings,
+                            pso->num_bindings * sizeof(struct aurora_d3d12_pso_binding));
+                  }
+               }
+               if (st->spirv_words && (pso->num_bindings == 0 || st->post_bindings)) {
+                  st->post_num_bindings = pso->num_bindings;
+                  st->post_set0_binding_count = pso->set0_binding_count;
+                  st->post_set0_root_param_mask = pso->set0_root_param_mask;
+                  st->post_set0_uses_cbv_heap = pso->set0_uses_cbv_heap;
+                  st->post_set0_uses_sampler_heap = pso->set0_uses_sampler_heap;
+                  st->post_num_bindless_sets = pso->num_bindless_sets;
+                  memcpy(st->post_bindless_binding_idx, pso->bindless_binding_idx,
+                         sizeof(st->post_bindless_binding_idx));
+                  st->ps_exports_coverage = pso->ps_exports_coverage;
+                  st->patch_control_points = pso->patch_control_points;
+                  st->out_patch_loc_offset =
+                     io_patch_loc_offset ? *io_patch_loc_offset : 0u;
+
+                  st = shader_cache_insert(dev, st);
+                  pso->cached_stages[sh->stage] = st;
+                  mod = st->vk_module;
+
+#ifdef ENABLE_SHADER_CACHE
+                  if (dev->dxil_disk_cache &&
+                      InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) == 0) {
+                     size_t ssz = 0;
+                     uint8_t *sbuf = serialize_cached_stage(st, &ssz);
+                     if (sbuf) {
+                        cache_key dkey;
+                        disk_cache_compute_key(dev->dxil_disk_cache, stage_key,
+                                               sizeof(stage_key), dkey);
+                        disk_cache_put_nocopy(dev->dxil_disk_cache, dkey,
+                                              sbuf, ssz, NULL);
+                     }
+                  }
+#endif
+               } else {
+                  free(st->spirv_words);
+                  free(st->post_bindings);
+                  free(st);
+               }
+            }
+         }
       }
    }
 
@@ -1919,6 +2569,39 @@ aurora_d3d12_CreateRootSignature(
          }
       }
    }
+
+   /* Precompute a collision-free BLAKE3 hash of the root signature layout so
+    * shader compilation keys distinguish root-param/table/push/static-sampler
+    * layouts in O(1) without rescanning every PSO. */
+   blake3_hasher rctx;
+   _mesa_blake3_init(&rctx);
+   _mesa_blake3_update(&rctx, &rs->flags, sizeof(rs->flags));
+   _mesa_blake3_update(&rctx, &rs->num_params, sizeof(rs->num_params));
+   _mesa_blake3_update(&rctx, &rs->push_constant_bytes,
+                       sizeof(rs->push_constant_bytes));
+   for (uint32_t i = 0; i < rs->num_params; i++) {
+      const struct aurora_d3d12_root_param *rp = &rs->params[i];
+      _mesa_blake3_update(&rctx, &rp->type, sizeof(rp->type));
+      _mesa_blake3_update(&rctx, &rp->visibility, sizeof(rp->visibility));
+      _mesa_blake3_update(&rctx, &rp->shader_register, sizeof(rp->shader_register));
+      _mesa_blake3_update(&rctx, &rp->register_space, sizeof(rp->register_space));
+      _mesa_blake3_update(&rctx, &rp->num_32bit_values, sizeof(rp->num_32bit_values));
+      _mesa_blake3_update(&rctx, &rp->push_offset_dwords, sizeof(rp->push_offset_dwords));
+      _mesa_blake3_update(&rctx, &rp->num_ranges, sizeof(rp->num_ranges));
+      if (rp->num_ranges > 0 && rp->ranges) {
+         _mesa_blake3_update(&rctx, rp->ranges,
+                             rp->num_ranges * sizeof(*rp->ranges));
+      }
+   }
+   _mesa_blake3_update(&rctx, &rs->num_static_samplers,
+                       sizeof(rs->num_static_samplers));
+   for (uint32_t i = 0; i < rs->num_static_samplers; i++) {
+      const D3D12DDI_STATIC_SAMPLER *ss = &rs->static_samplers[i];
+      _mesa_blake3_update(&rctx, &ss->ShaderRegister, sizeof(ss->ShaderRegister));
+      _mesa_blake3_update(&rctx, &ss->RegisterSpace, sizeof(ss->RegisterSpace));
+      _mesa_blake3_update(&rctx, &ss->ShaderVisibility, sizeof(ss->ShaderVisibility));
+   }
+   _mesa_blake3_final(&rctx, rs->layout_hash);
 
    return S_OK;
 }
@@ -2416,7 +3099,8 @@ compile_graphics_vk_pipeline(struct aurora_d3d12_device *dev,
                              struct aurora_d3d12_pso *pso,
                              VkFormat ds_fmt,
                              uint32_t view_mask,
-                             int single_vi)
+                             int single_vi,
+                             VkPipelineCache target_cache)
 {
    VkPipelineShaderStageCreateInfo stages[6];
    uint32_t stage_count = 0;
@@ -2801,14 +3485,74 @@ compile_graphics_vk_pipeline(struct aurora_d3d12_device *dev,
    };
 
    VkPipeline pipe = VK_NULL_HANDLE;
-   VkResult vr = dev->vkt->CreateGraphicsPipelines(
-      dev->vk_device, dev->pipeline_cache, 1, &gpci, NULL, &pipe);
+   VkResult vr;
+   if (target_cache != VK_NULL_HANDLE) {
+      vr = dev->vkt->CreateGraphicsPipelines(
+         dev->vk_device, target_cache, 1, &gpci, NULL, &pipe);
+   } else {
+      AcquireSRWLockShared(&dev->pipeline_cache_lock);
+      vr = dev->vkt->CreateGraphicsPipelines(
+         dev->vk_device, dev->pipeline_cache, 1, &gpci, NULL, &pipe);
+      ReleaseSRWLockShared(&dev->pipeline_cache_lock);
+   }
    if (vr != VK_SUCCESS) {
       aurora_d3d12_log("CreateGraphicsPipelines failed vr=%d rtvs=%u ds_fmt=%d mesh=%d",
                        (int)vr, pso->num_rtvs, (int)ds_fmt, pso->is_mesh ? 1 : 0);
       return VK_NULL_HANDLE;
    }
    return pipe;
+}
+
+static VkPipeline
+pso_find_dsv_variant_locked(const struct aurora_d3d12_pso *pso,
+                            VkFormat want_ds_fmt,
+                            uint32_t want_view_mask,
+                            int8_t want_vi)
+{
+   for (uint32_t i = 0; i < pso->num_dsv_variants; i++) {
+      if (pso->dsv_variants[i].dsv_vk_fmt == want_ds_fmt &&
+          pso->dsv_variants[i].view_mask == want_view_mask &&
+          pso->dsv_variants[i].single_vi == want_vi)
+         return pso->dsv_variants[i].pipeline;
+   }
+   for (uint32_t i = 0; i < pso->extra_dsv_count; i++) {
+      if (pso->extra_dsv_variants[i].dsv_vk_fmt == want_ds_fmt &&
+          pso->extra_dsv_variants[i].view_mask == want_view_mask &&
+          pso->extra_dsv_variants[i].single_vi == want_vi)
+         return pso->extra_dsv_variants[i].pipeline;
+   }
+   return VK_NULL_HANDLE;
+}
+
+static bool
+pso_store_dsv_variant_locked(struct aurora_d3d12_pso *pso,
+                             VkFormat ds_fmt, uint32_t view_mask,
+                             int8_t single_vi, VkPipeline pipe)
+{
+   if (pso->num_dsv_variants < AURORA_D3D12_MAX_DSV_VARIANTS) {
+      uint32_t idx = pso->num_dsv_variants++;
+      pso->dsv_variants[idx].dsv_vk_fmt = ds_fmt;
+      pso->dsv_variants[idx].view_mask = view_mask;
+      pso->dsv_variants[idx].single_vi = single_vi;
+      pso->dsv_variants[idx].pipeline = pipe;
+      return true;
+   }
+   if (pso->extra_dsv_count == pso->extra_dsv_cap) {
+      uint32_t ncap = pso->extra_dsv_cap ? pso->extra_dsv_cap * 2u : 16u;
+      struct aurora_d3d12_pso_dsv_variant *na =
+         (struct aurora_d3d12_pso_dsv_variant *)realloc(
+            pso->extra_dsv_variants, ncap * sizeof(*na));
+      if (!na)
+         return false;
+      pso->extra_dsv_variants = na;
+      pso->extra_dsv_cap = ncap;
+   }
+   uint32_t idx = pso->extra_dsv_count++;
+   pso->extra_dsv_variants[idx].dsv_vk_fmt = ds_fmt;
+   pso->extra_dsv_variants[idx].view_mask = view_mask;
+   pso->extra_dsv_variants[idx].single_vi = single_vi;
+   pso->extra_dsv_variants[idx].pipeline = pipe;
+   return true;
 }
 
 VkPipeline
@@ -2839,34 +3583,317 @@ aurora_d3d12_pso_get_pipeline(struct aurora_d3d12_pso *pso,
       return pso->vk_pipeline;
    }
 
+   /* Fast shared-lock lookup so parallel command-list recording threads never
+    * serialize on pre-warmed or cached DSV/view-mask variants. */
+   AcquireSRWLockShared(&pso->variant_lock);
+   VkPipeline found =
+      pso_find_dsv_variant_locked(pso, want_ds_fmt, want_view_mask, want_vi);
+   ReleaseSRWLockShared(&pso->variant_lock);
+   if (found)
+      return found;
+
    AcquireSRWLockExclusive(&pso->variant_lock);
-   for (uint32_t i = 0; i < pso->num_dsv_variants; i++) {
-      if (pso->dsv_variants[i].dsv_vk_fmt == want_ds_fmt &&
-          pso->dsv_variants[i].view_mask == want_view_mask &&
-          pso->dsv_variants[i].single_vi == want_vi) {
-         VkPipeline found = pso->dsv_variants[i].pipeline;
-         ReleaseSRWLockExclusive(&pso->variant_lock);
-         return found;
-      }
+   found = pso_find_dsv_variant_locked(pso, want_ds_fmt, want_view_mask, want_vi);
+   if (found) {
+      ReleaseSRWLockExclusive(&pso->variant_lock);
+      return found;
    }
 
    VkPipeline variant = compile_graphics_vk_pipeline(
-      pso->dev, pso, want_ds_fmt, want_view_mask, (int)want_vi);
-   if (variant && pso->num_dsv_variants < AURORA_D3D12_MAX_DSV_VARIANTS) {
-      uint32_t idx = pso->num_dsv_variants++;
-      pso->dsv_variants[idx].dsv_vk_fmt = want_ds_fmt;
-      pso->dsv_variants[idx].view_mask = want_view_mask;
-      pso->dsv_variants[idx].single_vi = want_vi;
-      pso->dsv_variants[idx].pipeline = variant;
+      pso->dev, pso, want_ds_fmt, want_view_mask, (int)want_vi, VK_NULL_HANDLE);
+   if (variant) {
+      if (!pso_store_dsv_variant_locked(pso, want_ds_fmt, want_view_mask,
+                                        want_vi, variant)) {
+         pso->dev->vkt->DestroyPipeline(pso->dev->vk_device, variant, NULL);
+         variant = VK_NULL_HANDLE;
+      }
    }
    ReleaseSRWLockExclusive(&pso->variant_lock);
    return variant ? variant : pso->vk_pipeline;
 }
 
+/* =========================================================================
+ * Shared Pipeline Library / CachedPSO Blob Format (v2: UUID + VkCache + SPIR-V)
+ * ========================================================================= */
+#define AURORA_PIPE_LIB_MAGIC   0x4C4C5041u /* 'APLL' */
+#define AURORA_PIPE_LIB_VERSION 2u
+
+struct aurora_pipe_lib_hdr {
+   uint32_t magic;
+   uint32_t version;
+   uint8_t  pipeline_cache_uuid[VK_UUID_SIZE];
+   uint64_t dxil_caps_hash;
+   uint64_t vk_cache_size;
+   uint64_t spirv_section_size;
+};
+
+struct aurora_spirv_section_entry_hdr {
+   uint8_t  key[32];
+   uint32_t blob_size;
+};
+
+static bool
+validate_pipe_blob_hdr(const struct aurora_d3d12_device *dev,
+                       const void *data, size_t size,
+                       const struct aurora_pipe_lib_hdr **out_hdr)
+{
+   if (!dev || !data || size < sizeof(struct aurora_pipe_lib_hdr))
+      return false;
+   const struct aurora_pipe_lib_hdr *hdr =
+      (const struct aurora_pipe_lib_hdr *)data;
+   if (hdr->magic != AURORA_PIPE_LIB_MAGIC ||
+       hdr->version != AURORA_PIPE_LIB_VERSION ||
+       memcmp(hdr->pipeline_cache_uuid, dev->pipeline_cache_uuid, VK_UUID_SIZE) != 0 ||
+       hdr->dxil_caps_hash != dev->dxil_caps_hash)
+      return false;
+   size_t payload_avail = size - sizeof(*hdr);
+   if (hdr->vk_cache_size > payload_avail ||
+       hdr->spirv_section_size > payload_avail - hdr->vk_cache_size)
+      return false;
+   *out_hdr = hdr;
+   return true;
+}
+
+static void
+warm_shader_cache_from_spirv_section(struct aurora_d3d12_device *dev,
+                                     const uint8_t *sec, size_t sec_size)
+{
+   if (!dev || !dev->hk_ready || !sec || sec_size == 0)
+      return;
+   size_t off = 0;
+   while (off + sizeof(struct aurora_spirv_section_entry_hdr) <= sec_size) {
+      struct aurora_spirv_section_entry_hdr eh;
+      memcpy(&eh, sec + off, sizeof(eh));
+      off += sizeof(eh);
+      if (eh.blob_size == 0 || eh.blob_size > sec_size - off)
+         break;
+      struct aurora_d3d12_cached_stage *existing =
+         shader_cache_lookup(dev, eh.key);
+      if (existing) {
+         cached_stage_unref(dev, existing);
+      } else {
+         struct aurora_d3d12_cached_stage *st =
+            deserialize_cached_stage(dev, eh.key, sec + off, eh.blob_size);
+         if (st) {
+            st = shader_cache_insert(dev, st);
+            cached_stage_unref(dev, st);
+         }
+      }
+      off += eh.blob_size;
+   }
+}
+
+static size_t
+calc_spirv_section_size(struct aurora_d3d12_cached_stage *const *stages,
+                        uint32_t count, bool already_unique)
+{
+   size_t total = 0;
+   for (uint32_t i = 0; i < count; i++) {
+      const struct aurora_d3d12_cached_stage *st = stages[i];
+      if (!st || !st->spirv_words || st->spirv_size < 20)
+         continue;
+      if (!already_unique) {
+         bool dup = false;
+         for (uint32_t j = 0; j < i; j++) {
+            if (stages[j] == st ||
+                (stages[j] && memcmp(stages[j]->key, st->key, 32) == 0)) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup)
+            continue;
+      }
+      size_t blob_sz =
+         sizeof(struct aurora_dxil_disk_hdr) +
+         (size_t)st->post_num_bindings * sizeof(struct aurora_d3d12_pso_binding) +
+         st->spirv_size;
+      total += sizeof(struct aurora_spirv_section_entry_hdr) + blob_sz;
+   }
+   return total;
+}
+
+static size_t
+write_spirv_section(struct aurora_d3d12_cached_stage *const *stages,
+                    uint32_t count, bool already_unique,
+                    uint8_t *dst, size_t dst_cap)
+{
+   size_t off = 0;
+   for (uint32_t i = 0; i < count; i++) {
+      const struct aurora_d3d12_cached_stage *st = stages[i];
+      if (!st || !st->spirv_words || st->spirv_size < 20)
+         continue;
+      if (!already_unique) {
+         bool dup = false;
+         for (uint32_t j = 0; j < i; j++) {
+            if (stages[j] == st ||
+                (stages[j] && memcmp(stages[j]->key, st->key, 32) == 0)) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup)
+            continue;
+      }
+      size_t blob_sz = 0;
+      uint8_t *blob = serialize_cached_stage(st, &blob_sz);
+      if (!blob)
+         continue;
+      if (off + sizeof(struct aurora_spirv_section_entry_hdr) + blob_sz <= dst_cap) {
+         struct aurora_spirv_section_entry_hdr eh;
+         memcpy(eh.key, st->key, 32);
+         eh.blob_size = (uint32_t)blob_sz;
+         memcpy(dst + off, &eh, sizeof(eh));
+         off += sizeof(eh);
+         memcpy(dst + off, blob, blob_sz);
+         off += blob_sz;
+      }
+      free(blob);
+   }
+   return off;
+}
+
+static void
+hash_shader_into_pso_key(blake3_hasher *ctx, uint8_t tag,
+                         const struct aurora_d3d12_shader *sh)
+{
+   _mesa_blake3_update(ctx, &tag, sizeof(tag));
+   uint8_t present = (sh && sh->bytecode && sh->bytecode_size > 0) ? 1u : 0u;
+   _mesa_blake3_update(ctx, &present, sizeof(present));
+   if (!present)
+      return;
+   uint8_t is_dxil = sh->is_dxil ? 1u : 0u;
+   uint64_t sz = (uint64_t)sh->bytecode_size;
+   _mesa_blake3_update(ctx, &is_dxil, sizeof(is_dxil));
+   _mesa_blake3_update(ctx, &sz, sizeof(sz));
+   _mesa_blake3_update(ctx, sh->bytecode, sh->bytecode_size);
+   uint8_t has_so = sh->has_stream_output ? 1u : 0u;
+   _mesa_blake3_update(ctx, &has_so, sizeof(has_so));
+   if (sh->has_stream_output) {
+      _mesa_blake3_update(ctx, &sh->so_num_entries, sizeof(sh->so_num_entries));
+      if (sh->so_num_entries > 0 && sh->so_entries) {
+         _mesa_blake3_update(ctx, sh->so_entries,
+                             sh->so_num_entries * sizeof(*sh->so_entries));
+      }
+      _mesa_blake3_update(ctx, &sh->so_num_strides, sizeof(sh->so_num_strides));
+      _mesa_blake3_update(ctx, sh->so_strides, sizeof(sh->so_strides));
+      _mesa_blake3_update(ctx, &sh->so_rasterized_stream,
+                          sizeof(sh->so_rasterized_stream));
+   }
+}
+
+static void
+compute_pso_cache_key(const struct aurora_d3d12_device *dev,
+                      const struct aurora_d3d12_pso *pso,
+                      const D3D12DDIARG_CREATE_PIPELINE_STATE_0075 *a,
+                      uint8_t out_key[32])
+{
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+   uint32_t magic = AURORA_PIPE_LIB_MAGIC;
+   uint32_t ver = AURORA_PIPE_LIB_VERSION;
+   _mesa_blake3_update(&ctx, &magic, sizeof(magic));
+   _mesa_blake3_update(&ctx, &ver, sizeof(ver));
+   _mesa_blake3_update(&ctx, dev->pipeline_cache_uuid, VK_UUID_SIZE);
+   _mesa_blake3_update(&ctx, &dev->dxil_caps_hash, sizeof(dev->dxil_caps_hash));
+
+   static const uint8_t zero32[32] = { 0 };
+   _mesa_blake3_update(&ctx, pso->rootsig ? pso->rootsig->layout_hash : zero32, 32);
+
+   hash_shader_into_pso_key(&ctx, 0, pso->cs);
+   hash_shader_into_pso_key(&ctx, 1, pso->vs);
+   hash_shader_into_pso_key(&ctx, 2, pso->ps);
+   hash_shader_into_pso_key(&ctx, 3, pso->gs);
+   hash_shader_into_pso_key(&ctx, 4, pso->hs);
+   hash_shader_into_pso_key(&ctx, 5, pso->ds_sh);
+   hash_shader_into_pso_key(&ctx, 6, pso->as);
+   hash_shader_into_pso_key(&ctx, 7, pso->ms);
+
+   if (!pso->cs) {
+      if (pso->input_layout && pso->input_layout->count > 0 && pso->input_layout->elements) {
+         _mesa_blake3_update(&ctx, &pso->input_layout->count,
+                             sizeof(pso->input_layout->count));
+         _mesa_blake3_update(&ctx, pso->input_layout->elements,
+                             pso->input_layout->count * sizeof(*pso->input_layout->elements));
+      }
+      if (pso->blend)
+         _mesa_blake3_update(&ctx, &pso->blend->desc, sizeof(pso->blend->desc));
+      if (pso->ds)
+         _mesa_blake3_update(&ctx, &pso->ds->desc, sizeof(pso->ds->desc));
+      if (pso->rast)
+         _mesa_blake3_update(&ctx, &pso->rast->desc, sizeof(pso->rast->desc));
+      _mesa_blake3_update(&ctx, &pso->ib_strip_cut, sizeof(pso->ib_strip_cut));
+      _mesa_blake3_update(&ctx, &pso->topology_type, sizeof(pso->topology_type));
+      _mesa_blake3_update(&ctx, &pso->num_rtvs, sizeof(pso->num_rtvs));
+      _mesa_blake3_update(&ctx, pso->rtv_formats, sizeof(pso->rtv_formats));
+      _mesa_blake3_update(&ctx, &pso->dsv_format, sizeof(pso->dsv_format));
+      _mesa_blake3_update(&ctx, &pso->sample_count, sizeof(pso->sample_count));
+      _mesa_blake3_update(&ctx, &pso->sample_mask, sizeof(pso->sample_mask));
+      _mesa_blake3_update(&ctx, &a->ViewInstancingDesc.ViewInstanceCount,
+                          sizeof(a->ViewInstancingDesc.ViewInstanceCount));
+      _mesa_blake3_update(&ctx, &a->ViewInstancingDesc.Flags,
+                          sizeof(a->ViewInstancingDesc.Flags));
+      if (a->ViewInstancingDesc.ViewInstanceCount > 0 &&
+          a->ViewInstancingDesc.pViewInstanceLocations) {
+         _mesa_blake3_update(&ctx, a->ViewInstancingDesc.pViewInstanceLocations,
+                             a->ViewInstancingDesc.ViewInstanceCount *
+                                sizeof(*a->ViewInstancingDesc.pViewInstanceLocations));
+      }
+   }
+   _mesa_blake3_final(&ctx, out_key);
+}
+
+static void
+pso_cleanup_partial(struct aurora_d3d12_device *dev, struct aurora_d3d12_pso *pso)
+{
+   if (!pso || !dev || !dev->hk_ready || !dev->vkt)
+      return;
+   for (uint32_t i = 0; i < pso->num_dsv_variants; i++) {
+      if (pso->dsv_variants[i].pipeline)
+         dev->vkt->DestroyPipeline(dev->vk_device, pso->dsv_variants[i].pipeline, NULL);
+   }
+   for (uint32_t i = 0; i < pso->extra_dsv_count; i++) {
+      if (pso->extra_dsv_variants[i].pipeline)
+         dev->vkt->DestroyPipeline(dev->vk_device, pso->extra_dsv_variants[i].pipeline, NULL);
+   }
+   free(pso->extra_dsv_variants);
+   pso->extra_dsv_variants = NULL;
+   pso->extra_dsv_count = 0;
+   pso->extra_dsv_cap = 0;
+   if (pso->vi_multi_pass) {
+      for (uint32_t i = 0; i < 4u; i++) {
+         if (pso->vi_pass_pipelines[i])
+            dev->vkt->DestroyPipeline(dev->vk_device, pso->vi_pass_pipelines[i], NULL);
+      }
+   } else if (pso->vk_pipeline) {
+      dev->vkt->DestroyPipeline(dev->vk_device, pso->vk_pipeline, NULL);
+   }
+   if (pso->vk_layout)
+      dev->vkt->DestroyPipelineLayout(dev->vk_device, pso->vk_layout, NULL);
+   if (pso->vk_dsl)
+      dev->vkt->DestroyDescriptorSetLayout(dev->vk_device, pso->vk_dsl, NULL);
+
+   VkShaderModule *stage_mods[8] = {
+      &pso->vk_vs, &pso->vk_ps, &pso->vk_gs, &pso->vk_hs,
+      &pso->vk_ds, &pso->vk_cs, &pso->vk_as, &pso->vk_ms,
+   };
+   for (uint32_t s = 0; s < 8u; s++) {
+      if (pso->cached_stages[s]) {
+         cached_stage_unref(dev, pso->cached_stages[s]);
+         pso->cached_stages[s] = NULL;
+      } else if (*stage_mods[s]) {
+         dev->vkt->DestroyShaderModule(dev->vk_device, *stage_mods[s], NULL);
+      }
+      *stage_mods[s] = VK_NULL_HANDLE;
+   }
+   memset(pso, 0, sizeof(*pso));
+}
+
 static HRESULT
 create_pso_common_impl(struct aurora_d3d12_device *dev,
                        struct aurora_d3d12_pso *pso,
-                       const D3D12DDIARG_CREATE_PIPELINE_STATE_0075 *a)
+                       const D3D12DDIARG_CREATE_PIPELINE_STATE_0075 *a,
+                       D3D12DDI_HRTPIPELINESTATE hRTPSO)
 {
    if (!dev || !pso || !a)
       return E_INVALIDARG;
@@ -2946,16 +3973,104 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
    if (!dev->hk_ready)
       return S_OK;
 
+   /* CachedPSO / D3D12 runtime shader cache integration via
+    * D3D12DDI_FEATURE_0021_SHADERCACHING (hRTPSO). */
+   uint8_t pso_key[32];
+   D3D12DDI_SHADERCACHE_HASH sc_hash;
+   bool from_pipe_lib = (a->LibraryReference.hLibrary.pDrvPrivate != NULL);
+   bool can_rt_cache = !from_pipe_lib &&
+                       dev->shader_cache_ext_enabled && hRTPSO.handle != NULL &&
+                       (dev->shader_cache_cbs.pfnShaderCacheGetValueCb != NULL ||
+                        dev->shader_cache_cbs.pfnShaderCacheStoreValueCb != NULL);
+   bool rt_cache_hit = false;
+   bool rt_cache_store_allowed = true;
+   VkPipelineCache pso_pc = VK_NULL_HANDLE;
+
+   if (can_rt_cache) {
+      compute_pso_cache_key(dev, pso, a, pso_key);
+      memcpy(sc_hash.Hash, pso_key, sizeof(sc_hash.Hash));
+
+      if (dev->shader_cache_cbs.pfnShaderCacheGetValueCb) {
+         SIZE_T val_len = 0;
+         HRESULT chr = dev->shader_cache_cbs.pfnShaderCacheGetValueCb(
+            dev->rt_device, hRTPSO, &sc_hash, pso_key, sizeof(pso_key),
+            NULL, &val_len);
+         if (chr == E_NOTIMPL || chr == E_ACCESSDENIED) {
+            rt_cache_store_allowed = false;
+         } else if (SUCCEEDED(chr) && val_len >= sizeof(struct aurora_pipe_lib_hdr) &&
+                    val_len <= (64u * 1024u * 1024u)) {
+            uint8_t *buf = (uint8_t *)malloc(val_len);
+            if (buf) {
+               SIZE_T read_len = val_len;
+               chr = dev->shader_cache_cbs.pfnShaderCacheGetValueCb(
+                  dev->rt_device, hRTPSO, &sc_hash, pso_key, sizeof(pso_key),
+                  buf, &read_len);
+               const struct aurora_pipe_lib_hdr *hdr = NULL;
+               if (SUCCEEDED(chr) &&
+                   validate_pipe_blob_hdr(dev, buf, read_len, &hdr)) {
+                  const uint8_t *vk_ptr = buf + sizeof(*hdr);
+                  const uint8_t *spv_ptr = vk_ptr + hdr->vk_cache_size;
+                  warm_shader_cache_from_spirv_section(
+                     dev, spv_ptr, (size_t)hdr->spirv_section_size);
+                  if (hdr->vk_cache_size > 0) {
+                     VkPipelineCacheCreateInfo ci = {
+                        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                        .initialDataSize = (size_t)hdr->vk_cache_size,
+                        .pInitialData = vk_ptr,
+                     };
+                     if (dev->vkt->CreatePipelineCache(dev->vk_device, &ci,
+                                                       NULL, &pso_pc) == VK_SUCCESS &&
+                         pso_pc) {
+                        AcquireSRWLockShared(&dev->pipeline_cache_lock);
+                        if (dev->pipeline_cache) {
+                           dev->vkt->MergePipelineCaches(dev->vk_device,
+                                                         dev->pipeline_cache,
+                                                         1, &pso_pc);
+                        }
+                        ReleaseSRWLockShared(&dev->pipeline_cache_lock);
+                     }
+                  }
+                  rt_cache_hit = true;
+               }
+               free(buf);
+            }
+         }
+      }
+
+      /* On a CachedPSO / runtime cache miss, create a compact per-PSO
+       * VkPipelineCache so StoreValueCb exports ONLY this PSO's objects
+       * (O(1) size, never serializing the whole device pipeline_cache). */
+      if (!rt_cache_hit && rt_cache_store_allowed &&
+          dev->shader_cache_cbs.pfnShaderCacheStoreValueCb) {
+         VkPipelineCacheCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         };
+         if (dev->vkt->CreatePipelineCache(dev->vk_device, &ci, NULL, &pso_pc) == VK_SUCCESS &&
+             pso_pc &&
+             InterlockedCompareExchange(&dev->implicit_cache_disabled, 0, 0) != 0) {
+            struct vk_pipeline_cache *vk_pc = vk_pipeline_cache_from_handle(pso_pc);
+            if (vk_pc)
+               vk_pc->skip_disk_cache = true;
+         }
+      }
+   }
+
+   HRESULT hr = S_OK;
+
    if (pso->cs) {
       pso->is_compute = true;
       HRESULT shr = E_FAIL;
       pso->vk_cs = compile_shader_for_pso(dev, pso, pso->cs,
                                           VK_SHADER_STAGE_COMPUTE_BIT, NULL,
                                           NULL, &shr);
-      if (!pso->vk_cs)
-         return shr;
-      if (!build_pso_layout(dev, pso))
-         return E_OUTOFMEMORY;
+      if (!pso->vk_cs) {
+         hr = shr;
+         goto out;
+      }
+      if (!build_pso_layout(dev, pso)) {
+         hr = E_OUTOFMEMORY;
+         goto out;
+      }
 
       VkComputePipelineCreateInfo cpci = {
          .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -2967,20 +4082,30 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
          },
          .layout = pso->vk_layout,
       };
-      VkResult vr = dev->vkt->CreateComputePipelines(
-         dev->vk_device, dev->pipeline_cache, 1, &cpci, NULL, &pso->vk_pipeline);
+      VkResult vr;
+      if (pso_pc != VK_NULL_HANDLE) {
+         vr = dev->vkt->CreateComputePipelines(
+            dev->vk_device, pso_pc, 1, &cpci, NULL, &pso->vk_pipeline);
+      } else {
+         AcquireSRWLockShared(&dev->pipeline_cache_lock);
+         vr = dev->vkt->CreateComputePipelines(
+            dev->vk_device, dev->pipeline_cache, 1, &cpci, NULL, &pso->vk_pipeline);
+         ReleaseSRWLockShared(&dev->pipeline_cache_lock);
+      }
       if (vr != VK_SUCCESS) {
          aurora_d3d12_log("CreateComputePipelines failed vr=%d", (int)vr);
-         return E_FAIL;
+         hr = E_FAIL;
+         goto out;
       }
-      return S_OK;
+      goto out_store_cache;
    }
 
    /* Reject invalid Mesh/Amplification combinations per D3D12 spec. */
-   if (pso->as && !pso->ms)
-      return E_INVALIDARG;
-   if ((pso->ms || pso->as) && (pso->vs || pso->hs || pso->ds_sh || pso->gs))
-      return E_INVALIDARG;
+   if (pso->as && !pso->ms) { hr = E_INVALIDARG; goto out; }
+   if ((pso->ms || pso->as) && (pso->vs || pso->hs || pso->ds_sh || pso->gs)) {
+      hr = E_INVALIDARG;
+      goto out;
+   }
 
    pso->is_compute = false;
    pso->is_mesh = (pso->ms != NULL);
@@ -2990,20 +4115,18 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
    HRESULT shr = E_FAIL;
 
    if (pso->is_mesh) {
-      if (!dev->vk_caps.ext_mesh_shader)
-         return E_NOTIMPL;
+      if (!dev->vk_caps.ext_mesh_shader) { hr = E_NOTIMPL; goto out; }
       if (pso->as) {
-         if (!dev->vk_caps.ext_task_shader)
-            return E_NOTIMPL;
+         if (!dev->vk_caps.ext_task_shader) { hr = E_NOTIMPL; goto out; }
          pso->vk_as = compile_shader_for_pso(dev, pso, pso->as,
                                              VK_SHADER_STAGE_TASK_BIT_EXT, NULL,
                                              NULL, &shr);
-         if (!pso->vk_as) return shr;
+         if (!pso->vk_as) { hr = shr; goto out; }
       }
       pso->vk_ms = compile_shader_for_pso(dev, pso, pso->ms,
                                           VK_SHADER_STAGE_MESH_BIT_EXT, NULL,
                                           &mesh_io, &shr);
-      if (!pso->vk_ms) return shr;
+      if (!pso->vk_ms) { hr = shr; goto out; }
    } else {
       /* VS (or DS) + stream output: the runtime hands a GS-with-SO object
        * that has no geometry program, or one holding the pre-raster program
@@ -3019,26 +4142,26 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
          pso->vk_vs = compile_shader_for_pso(dev, pso, pso->vs,
                                              VK_SHADER_STAGE_VERTEX_BIT, NULL,
                                              NULL, &shr);
-         if (!pso->vk_vs) return shr;
+         if (!pso->vk_vs) { hr = shr; goto out; }
       }
       uint32_t patch_loc_offset = 0;
       if (pso->hs) {
          pso->vk_hs = compile_shader_for_pso(
             dev, pso, pso->hs, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
             &patch_loc_offset, NULL, &shr);
-         if (!pso->vk_hs) return shr;
+         if (!pso->vk_hs) { hr = shr; goto out; }
       }
       if (pso->ds_sh) {
          pso->vk_ds = compile_shader_for_pso(
             dev, pso, pso->ds_sh, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
             &patch_loc_offset, NULL, &shr);
-         if (!pso->vk_ds) return shr;
+         if (!pso->vk_ds) { hr = shr; goto out; }
       }
       if (pso->gs && !pso->so_source) {
          pso->vk_gs = compile_shader_for_pso(dev, pso, pso->gs,
                                              VK_SHADER_STAGE_GEOMETRY_BIT, NULL,
                                              NULL, &shr);
-         if (!pso->vk_gs) return shr;
+         if (!pso->vk_gs) { hr = shr; goto out; }
       }
    }
 
@@ -3046,12 +4169,16 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
       pso->vk_ps = compile_shader_for_pso(dev, pso, pso->ps,
                                           VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
                                           pso->is_mesh ? &mesh_io : NULL, &shr);
-      if (!pso->vk_ps)
-         return (pso->is_mesh && mesh_io.missing_input) ? E_INVALIDARG : shr;
+      if (!pso->vk_ps) {
+         hr = (pso->is_mesh && mesh_io.missing_input) ? E_INVALIDARG : shr;
+         goto out;
+      }
    }
 
-   if (!build_pso_layout(dev, pso))
-      return E_OUTOFMEMORY;
+   if (!build_pso_layout(dev, pso)) {
+      hr = E_OUTOFMEMORY;
+      goto out;
+   }
 
    VkFormat ds_fmt = aurora_d3d12_dxgi_to_vk_format(pso->dsv_format);
    if (pso->dsv_format == DXGI_FORMAT_UNKNOWN && pso->ds &&
@@ -3062,19 +4189,93 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
    if (pso->vi_multi_pass) {
       for (uint32_t vi = 0; vi < pso->view_instance_count; vi++) {
          pso->vi_pass_pipelines[vi] = compile_graphics_vk_pipeline(
-            dev, pso, ds_fmt, 1u << pso->view_rt_layers[vi], (int)vi);
-         if (!pso->vi_pass_pipelines[vi])
-            return E_FAIL;
+            dev, pso, ds_fmt, 1u << pso->view_rt_layers[vi], (int)vi, pso_pc);
+         if (!pso->vi_pass_pipelines[vi]) {
+            hr = E_FAIL;
+            goto out;
+         }
       }
       pso->vk_pipeline = pso->vi_pass_pipelines[0];
    } else {
       pso->vk_pipeline =
-         compile_graphics_vk_pipeline(dev, pso, ds_fmt, pso->view_mask, -1);
-      if (!pso->vk_pipeline)
-         return E_FAIL;
+         compile_graphics_vk_pipeline(dev, pso, ds_fmt, pso->view_mask, -1, pso_pc);
+      if (!pso->vk_pipeline) {
+         hr = E_FAIL;
+         goto out;
+      }
+
+      /* Pre-warm the primary DSV format at CreatePipelineState time when a
+       * depth/stencil-enabled PSO omitted DSVFormat (DXGI_FORMAT_UNKNOWN),
+       * avoiding a draw-time pipeline compile hitch on first draw while still
+       * preserving exact lazy fallback for other DSV formats (e.g. D16). */
+      if (pso->needs_dynamic_dsv_variant && pso->ds) {
+         VkFormat common_ds = pso->ds->desc.StencilEnable
+                                 ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                                 : VK_FORMAT_D32_SFLOAT;
+         VkPipeline prewarm = compile_graphics_vk_pipeline(
+            dev, pso, common_ds, pso->view_mask, -1, pso_pc);
+         if (prewarm) {
+            if (!pso_store_dsv_variant_locked(pso, common_ds, pso->view_mask,
+                                              -1, prewarm))
+               dev->vkt->DestroyPipeline(dev->vk_device, prewarm, NULL);
+         }
+      }
    }
 
-   return S_OK;
+out_store_cache:
+   if (pso_pc != VK_NULL_HANDLE) {
+      if (!rt_cache_hit && dev->shader_cache_cbs.pfnShaderCacheStoreValueCb &&
+          hRTPSO.handle != NULL) {
+         size_t vk_sz = 0;
+         dev->vkt->GetPipelineCacheData(dev->vk_device, pso_pc, &vk_sz, NULL);
+         size_t spv_sz = calc_spirv_section_size(pso->cached_stages, 8u, false);
+         size_t total_sz = sizeof(struct aurora_pipe_lib_hdr) + vk_sz + spv_sz;
+         uint8_t *blob = (uint8_t *)malloc(total_sz);
+         if (blob) {
+            struct aurora_pipe_lib_hdr *hdr = (struct aurora_pipe_lib_hdr *)blob;
+            hdr->magic = AURORA_PIPE_LIB_MAGIC;
+            hdr->version = AURORA_PIPE_LIB_VERSION;
+            memcpy(hdr->pipeline_cache_uuid, dev->pipeline_cache_uuid, VK_UUID_SIZE);
+            hdr->dxil_caps_hash = dev->dxil_caps_hash;
+            hdr->vk_cache_size = 0;
+            hdr->spirv_section_size = 0;
+
+            size_t got_vk = vk_sz;
+            if (vk_sz > 0 &&
+                dev->vkt->GetPipelineCacheData(dev->vk_device, pso_pc,
+                                               &got_vk, blob + sizeof(*hdr)) == VK_SUCCESS) {
+               hdr->vk_cache_size = got_vk;
+            }
+            size_t written_spv = write_spirv_section(
+               pso->cached_stages, 8u, false,
+               blob + sizeof(*hdr) + (size_t)hdr->vk_cache_size, spv_sz);
+            hdr->spirv_section_size = written_spv;
+            size_t final_sz = sizeof(*hdr) + (size_t)hdr->vk_cache_size + written_spv;
+            (void)dev->shader_cache_cbs.pfnShaderCacheStoreValueCb(
+               dev->rt_device, hRTPSO, &sc_hash, pso_key, sizeof(pso_key),
+               blob, final_sz);
+            free(blob);
+         }
+      }
+
+      if (!rt_cache_hit) {
+         AcquireSRWLockShared(&dev->pipeline_cache_lock);
+         if (dev->pipeline_cache) {
+            dev->vkt->MergePipelineCaches(dev->vk_device, dev->pipeline_cache,
+                                          1, &pso_pc);
+         }
+         ReleaseSRWLockShared(&dev->pipeline_cache_lock);
+      }
+      dev->vkt->DestroyPipelineCache(dev->vk_device, pso_pc, NULL);
+      pso_pc = VK_NULL_HANDLE;
+   }
+
+out:
+   if (pso_pc != VK_NULL_HANDLE)
+      dev->vkt->DestroyPipelineCache(dev->vk_device, pso_pc, NULL);
+   if (FAILED(hr))
+      pso_cleanup_partial(dev, pso);
+   return hr;
 }
 
 /* A refused PSO shows up in the test only as a failed hr, often followed by
@@ -3083,9 +4284,10 @@ create_pso_common_impl(struct aurora_d3d12_device *dev,
 static HRESULT
 create_pso_common(struct aurora_d3d12_device *dev,
                   struct aurora_d3d12_pso *pso,
-                  const D3D12DDIARG_CREATE_PIPELINE_STATE_0075 *a)
+                  const D3D12DDIARG_CREATE_PIPELINE_STATE_0075 *a,
+                  D3D12DDI_HRTPIPELINESTATE hRTPSO)
 {
-   HRESULT hr = create_pso_common_impl(dev, pso, a);
+   HRESULT hr = create_pso_common_impl(dev, pso, a, hRTPSO);
    if (FAILED(hr) && a) {
       aurora_d3d12_log("CreatePipelineState FAILED hr=0x%08x topo_type=%u "
                        "cs=%d vs=%d hs=%d ds=%d gs=%d ps=%d rtvs=%u",
@@ -3117,7 +4319,6 @@ aurora_d3d12_CreatePipelineState_0021(
    D3D12DDI_HPIPELINESTATE hPSO,
    D3D12DDI_HRTPIPELINESTATE hRTPSO)
 {
-   (void)hRTPSO;
    if (!pArgs) return E_INVALIDARG;
    D3D12DDIARG_CREATE_PIPELINE_STATE_0075 a;
    memset(&a, 0, sizeof(a));
@@ -3142,7 +4343,8 @@ aurora_d3d12_CreatePipelineState_0021(
    a.NodeMask = pArgs->NodeMask;
    a.LibraryReference = pArgs->LibraryReference;
    return create_pso_common((struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate, &a);
+                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate,
+                            &a, hRTPSO);
 }
 
 static SIZE_T APIENTRY
@@ -3161,7 +4363,6 @@ aurora_d3d12_CreatePipelineState_0033(
    D3D12DDI_HPIPELINESTATE hPSO,
    D3D12DDI_HRTPIPELINESTATE hRTPSO)
 {
-   (void)hRTPSO;
    if (!pArgs) return E_INVALIDARG;
    D3D12DDIARG_CREATE_PIPELINE_STATE_0075 a;
    memset(&a, 0, sizeof(a));
@@ -3187,7 +4388,8 @@ aurora_d3d12_CreatePipelineState_0033(
    a.LibraryReference = pArgs->LibraryReference;
    a.ViewInstancingDesc = pArgs->ViewInstancingDesc;
    return create_pso_common((struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate, &a);
+                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate,
+                            &a, hRTPSO);
 }
 
 static SIZE_T APIENTRY
@@ -3206,9 +4408,9 @@ aurora_d3d12_CreatePipelineState_0075(
    D3D12DDI_HPIPELINESTATE hPSO,
    D3D12DDI_HRTPIPELINESTATE hRTPSO)
 {
-   (void)hRTPSO;
    return create_pso_common((struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate, pArgs);
+                            (struct aurora_d3d12_pso *)hPSO.pDrvPrivate,
+                            pArgs, hRTPSO);
 }
 
 static VOID APIENTRY
@@ -3219,48 +4421,12 @@ aurora_d3d12_DestroyPipelineState(D3D12DDI_HDEVICE hDevice,
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_pso *pso =
       (struct aurora_d3d12_pso *)hPSO.pDrvPrivate;
-   if (!pso || !dev || !dev->hk_ready || !dev->vkt)
-      return;
-
-   for (uint32_t i = 0; i < pso->num_dsv_variants; i++) {
-      if (pso->dsv_variants[i].pipeline)
-         dev->vkt->DestroyPipeline(dev->vk_device, pso->dsv_variants[i].pipeline, NULL);
-   }
-   if (pso->vi_multi_pass) {
-      for (uint32_t i = 0; i < 4u; i++) {
-         if (pso->vi_pass_pipelines[i])
-            dev->vkt->DestroyPipeline(dev->vk_device, pso->vi_pass_pipelines[i], NULL);
-      }
-   } else if (pso->vk_pipeline) {
-      dev->vkt->DestroyPipeline(dev->vk_device, pso->vk_pipeline, NULL);
-   }
-   if (pso->vk_layout)
-      dev->vkt->DestroyPipelineLayout(dev->vk_device, pso->vk_layout, NULL);
-   if (pso->vk_dsl)
-      dev->vkt->DestroyDescriptorSetLayout(dev->vk_device, pso->vk_dsl, NULL);
-   if (pso->vk_cs) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_cs, NULL);
-   if (pso->vk_vs) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_vs, NULL);
-   if (pso->vk_ps) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_ps, NULL);
-   if (pso->vk_gs) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_gs, NULL);
-   if (pso->vk_hs) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_hs, NULL);
-   if (pso->vk_ds) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_ds, NULL);
-   if (pso->vk_as) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_as, NULL);
-   if (pso->vk_ms) dev->vkt->DestroyShaderModule(dev->vk_device, pso->vk_ms, NULL);
-   memset(pso, 0, sizeof(*pso));
+   pso_cleanup_partial(dev, pso);
 }
 
 /* =========================================================================
- * Pipeline Library (backed by VkPipelineCache + magic header)
+ * Pipeline Library (O(1) Add, Lazy Single Merge on Serialize, v2 UUID+SPIR-V)
  * ========================================================================= */
-#define AURORA_PIPE_LIB_MAGIC   0x4C4C5041u /* 'APLL' */
-#define AURORA_PIPE_LIB_VERSION 1u
-
-struct aurora_pipe_lib_hdr {
-   uint32_t magic;
-   uint32_t version;
-   uint64_t cache_size;
-};
-
 static SIZE_T APIENTRY
 aurora_d3d12_CalcPrivatePipelineLibrarySize(
    D3D12DDI_HDEVICE hDevice,
@@ -3287,33 +4453,41 @@ aurora_d3d12_CreatePipelineLibrary(
    InitializeSRWLock(&lib->lock);
    lib->dev = dev;
 
-   const void *init_data = NULL;
-   size_t init_size = 0;
+   const void *vk_init_data = NULL;
+   size_t vk_init_size = 0;
+   const uint8_t *spv_sec = NULL;
+   size_t spv_sec_size = 0;
 
    if (pArgs->pInitialData && pArgs->InitialDataSize > 0) {
-      if (pArgs->InitialDataSize < sizeof(struct aurora_pipe_lib_hdr))
-         return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
-      const struct aurora_pipe_lib_hdr *hdr =
-         (const struct aurora_pipe_lib_hdr *)pArgs->pInitialData;
-      if (hdr->magic != AURORA_PIPE_LIB_MAGIC ||
-          hdr->version != AURORA_PIPE_LIB_VERSION ||
-          sizeof(*hdr) + hdr->cache_size > pArgs->InitialDataSize) {
+      const struct aurora_pipe_lib_hdr *hdr = NULL;
+      if (!validate_pipe_blob_hdr(dev, pArgs->pInitialData,
+                                  pArgs->InitialDataSize, &hdr)) {
          return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
       }
-      init_data = (const uint8_t *)pArgs->pInitialData + sizeof(*hdr);
-      init_size = (size_t)hdr->cache_size;
+      const uint8_t *base = (const uint8_t *)pArgs->pInitialData + sizeof(*hdr);
+      vk_init_data = base;
+      vk_init_size = (size_t)hdr->vk_cache_size;
+      spv_sec = base + vk_init_size;
+      spv_sec_size = (size_t)hdr->spirv_section_size;
    }
 
    if (dev->hk_ready && dev->vkt) {
+      if (spv_sec && spv_sec_size > 0)
+         warm_shader_cache_from_spirv_section(dev, spv_sec, spv_sec_size);
+
       VkPipelineCacheCreateInfo ci = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-         .initialDataSize = init_size,
-         .pInitialData = init_size ? init_data : NULL,
+         .initialDataSize = vk_init_size,
+         .pInitialData = vk_init_size ? vk_init_data : NULL,
       };
       dev->vkt->CreatePipelineCache(dev->vk_device, &ci, NULL, &lib->vk_cache);
-      if (lib->vk_cache && dev->pipeline_cache && init_size > 0) {
-         dev->vkt->MergePipelineCaches(dev->vk_device, dev->pipeline_cache,
-                                       1, &lib->vk_cache);
+      if (lib->vk_cache && vk_init_size > 0) {
+         AcquireSRWLockShared(&dev->pipeline_cache_lock);
+         if (dev->pipeline_cache) {
+            dev->vkt->MergePipelineCaches(dev->vk_device, dev->pipeline_cache,
+                                          1, &lib->vk_cache);
+         }
+         ReleaseSRWLockShared(&dev->pipeline_cache_lock);
       }
    }
    return S_OK;
@@ -3328,9 +4502,32 @@ aurora_d3d12_DestroyPipelineLibrary(D3D12DDI_HDEVICE hDevice,
    struct aurora_d3d12_pipeline_library *lib =
       (struct aurora_d3d12_pipeline_library *)hLib.pDrvPrivate;
    if (!lib) return;
+   if (lib->stage_ht) {
+      _mesa_hash_table_destroy(lib->stage_ht, NULL);
+      lib->stage_ht = NULL;
+   }
+   for (uint32_t i = 0; i < lib->stage_count; i++)
+      cached_stage_unref(dev, lib->stages[i]);
+   free(lib->stages);
+   lib->stages = NULL;
    if (lib->vk_cache && dev && dev->hk_ready && dev->vkt)
       dev->vkt->DestroyPipelineCache(dev->vk_device, lib->vk_cache, NULL);
    memset(lib, 0, sizeof(*lib));
+}
+
+static void
+pipeline_library_ensure_merged_locked(struct aurora_d3d12_device *dev,
+                                      struct aurora_d3d12_pipeline_library *lib)
+{
+   if (!lib->dirty || !lib->vk_cache || !dev || !dev->hk_ready || !dev->vkt)
+      return;
+   AcquireSRWLockShared(&dev->pipeline_cache_lock);
+   if (dev->pipeline_cache) {
+      dev->vkt->MergePipelineCaches(dev->vk_device, lib->vk_cache,
+                                    1, &dev->pipeline_cache);
+   }
+   ReleaseSRWLockShared(&dev->pipeline_cache_lock);
+   lib->dirty = false;
 }
 
 static HRESULT APIENTRY
@@ -3339,20 +4536,49 @@ aurora_d3d12_AddPipelineStateToLibrary(D3D12DDI_HDEVICE hDevice,
                                        D3D12DDI_HPIPELINESTATE hPSO,
                                        UINT PipelineIndex)
 {
-   (void)hPSO;
    (void)PipelineIndex;
    struct aurora_d3d12_device *dev =
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_pipeline_library *lib =
       (struct aurora_d3d12_pipeline_library *)hLib.pDrvPrivate;
+   struct aurora_d3d12_pso *pso =
+      (struct aurora_d3d12_pso *)hPSO.pDrvPrivate;
    if (!dev || !lib)
       return E_INVALIDARG;
 
+   /* O(1) incremental recording: deduplicate this PSO's cached SPIR-V stages
+    * via hash table and defer the single vkMergePipelineCaches to
+    * CalcSerializedLibrarySize / SerializeLibrary, turning O(N^2) library
+    * builds into O(N). */
    AcquireSRWLockExclusive(&lib->lock);
-   if (lib->vk_cache && dev->pipeline_cache && dev->hk_ready && dev->vkt) {
-      dev->vkt->MergePipelineCaches(dev->vk_device, lib->vk_cache,
-                                    1, &dev->pipeline_cache);
+   if (pso) {
+      if (!lib->stage_ht) {
+         lib->stage_ht =
+            _mesa_hash_table_create(NULL, stage_key_hash, stage_key_equal);
+      }
+      for (uint32_t s = 0; s < 8u; s++) {
+         struct aurora_d3d12_cached_stage *st = pso->cached_stages[s];
+         if (!st)
+            continue;
+         if (lib->stage_ht && _mesa_hash_table_search(lib->stage_ht, st->key))
+            continue;
+         if (lib->stage_count == lib->stage_cap) {
+            uint32_t ncap = lib->stage_cap ? lib->stage_cap * 2u : 64u;
+            struct aurora_d3d12_cached_stage **ns =
+               (struct aurora_d3d12_cached_stage **)realloc(
+                  lib->stages, ncap * sizeof(*ns));
+            if (!ns)
+               break;
+            lib->stages = ns;
+            lib->stage_cap = ncap;
+         }
+         cached_stage_ref(st);
+         lib->stages[lib->stage_count++] = st;
+         if (lib->stage_ht)
+            _mesa_hash_table_insert(lib->stage_ht, st->key, st);
+      }
    }
+   lib->dirty = true;
    lib->pso_count++;
    ReleaseSRWLockExclusive(&lib->lock);
    return S_OK;
@@ -3367,12 +4593,17 @@ aurora_d3d12_CalcSerializedLibrarySize(D3D12DDI_HDEVICE hDevice,
    struct aurora_d3d12_pipeline_library *lib =
       (struct aurora_d3d12_pipeline_library *)hLib.pDrvPrivate;
    size_t cache_sz = 0;
-   if (lib && lib->vk_cache && dev && dev->hk_ready && dev->vkt) {
-      AcquireSRWLockShared(&lib->lock);
-      dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache, &cache_sz, NULL);
-      ReleaseSRWLockShared(&lib->lock);
+   size_t spv_sz = 0;
+   if (lib && dev && dev->hk_ready && dev->vkt) {
+      AcquireSRWLockExclusive(&lib->lock);
+      pipeline_library_ensure_merged_locked(dev, lib);
+      if (lib->vk_cache)
+         dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache, &cache_sz, NULL);
+      spv_sz = calc_spirv_section_size(lib->stages, lib->stage_count,
+                                       lib->stage_ht != NULL);
+      ReleaseSRWLockExclusive(&lib->lock);
    }
-   return sizeof(struct aurora_pipe_lib_hdr) + cache_sz;
+   return sizeof(struct aurora_pipe_lib_hdr) + cache_sz + spv_sz;
 }
 
 static HRESULT APIENTRY
@@ -3384,24 +4615,38 @@ aurora_d3d12_SerializeLibrary(D3D12DDI_HDEVICE hDevice,
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_pipeline_library *lib =
       (struct aurora_d3d12_pipeline_library *)hLib.pDrvPrivate;
-   if (!pBlob || !lib)
+   if (!pBlob || !lib || !dev)
       return E_INVALIDARG;
 
    struct aurora_pipe_lib_hdr *hdr = (struct aurora_pipe_lib_hdr *)pBlob;
    hdr->magic = AURORA_PIPE_LIB_MAGIC;
    hdr->version = AURORA_PIPE_LIB_VERSION;
-   hdr->cache_size = 0;
+   memcpy(hdr->pipeline_cache_uuid, dev->pipeline_cache_uuid, VK_UUID_SIZE);
+   hdr->dxil_caps_hash = dev->dxil_caps_hash;
+   hdr->vk_cache_size = 0;
+   hdr->spirv_section_size = 0;
 
-   if (lib->vk_cache && dev && dev->hk_ready && dev->vkt) {
+   if (dev->hk_ready && dev->vkt) {
+      AcquireSRWLockExclusive(&lib->lock);
+      pipeline_library_ensure_merged_locked(dev, lib);
       size_t cache_sz = 0;
-      AcquireSRWLockShared(&lib->lock);
-      dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache, &cache_sz, NULL);
-      if (cache_sz > 0) {
-         if (dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache,
-                                            &cache_sz, hdr + 1) == VK_SUCCESS)
-            hdr->cache_size = cache_sz;
+      if (lib->vk_cache) {
+         dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache, &cache_sz, NULL);
+         if (cache_sz > 0) {
+            if (dev->vkt->GetPipelineCacheData(dev->vk_device, lib->vk_cache,
+                                               &cache_sz, hdr + 1) == VK_SUCCESS)
+               hdr->vk_cache_size = cache_sz;
+         }
       }
-      ReleaseSRWLockShared(&lib->lock);
+      size_t spv_sz = calc_spirv_section_size(lib->stages, lib->stage_count,
+                                              lib->stage_ht != NULL);
+      if (spv_sz > 0) {
+         uint8_t *spv_dst = (uint8_t *)(hdr + 1) + (size_t)hdr->vk_cache_size;
+         hdr->spirv_section_size =
+            write_spirv_section(lib->stages, lib->stage_count,
+                                lib->stage_ht != NULL, spv_dst, spv_sz);
+      }
+      ReleaseSRWLockExclusive(&lib->lock);
    }
    return S_OK;
 }

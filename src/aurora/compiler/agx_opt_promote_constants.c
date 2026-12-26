@@ -635,6 +635,8 @@ agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
           agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
 }
 
+static bool has_late_round(const agx_context *ctx);
+
 static bool
 constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
                              unsigned uniform, enum agx_size size,
@@ -720,18 +722,35 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
       return true;
 
-   /* M5 floating-point operations read an aligned f32 uniform exactly where
-    * the native uniform-operand encoder admits it. */
+   /* M5 floating-point operations read a uniform where the native
+    * uniform-operand encoder admits it. Leave half-float (HADD/HMUL/HFMA)
+    * constant promotion to the late round so they do not displace <256
+    * uniforms ahead of agx_lower_uniform_sources(). */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
+        I->op == AGX_OPCODE_FFMA) &&
        agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
+
+   /* On AGX3C (M5/M6), leave BITOP and newly enabled 16-bit/shifted/U-R/
+    * R*R+U/R*U+#0 integer constant promotion to the late round so they do not
+    * displace low (<256) uniform slots ahead of agx_lower_uniform_sources().
+    * Real UBO/push uniforms still stay native. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       ((I->op == AGX_OPCODE_BITOP && has_late_round(ctx)) ||
+        ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
+         (size == AGX_SIZE_16 || I->shift ||
+          (I->op == AGX_OPCODE_IADD && I->src[1].neg && s == 0) ||
+          (I->op == AGX_OPCODE_IMAD &&
+           (s == 2 || (I->nr_srcs == 3 &&
+                       I->src[2].type == AGX_INDEX_IMMEDIATE)))))))
+      return false;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 /* The native R/U/U (AGX3C) and U/R/U (AGX3B) IMADD endpoints can promote two
- * constants together. Only AGX3B can also promote the addend alone when
- * both multipliers stay in registers. */
+ * constants together. */
 static bool
 agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
                        const BITSET_WORD *is_immediate, unsigned uniform,
@@ -739,6 +758,8 @@ agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
 {
    if (!agx_encoding_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
        I->op != AGX_OPCODE_IMAD || I->nr_srcs != 3 || uniform > 508 ||
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        I->dest[0].size == AGX_SIZE_16) ||
        I->src[0].type != AGX_INDEX_NORMAL ||
        I->src[1].type != AGX_INDEX_NORMAL ||
        I->src[2].type != AGX_INDEX_NORMAL ||
@@ -1183,9 +1204,10 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
    if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
+       (I->op == AGX_OPCODE_IMAD &&
+        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C || s == 2)) ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        ((I->op == AGX_OPCODE_IMAD && s == 2) ||
-         I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+        (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
          I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
@@ -1210,7 +1232,8 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
    }
 
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
-           I->op == AGX_OPCODE_FFMA) &&
+           I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
+           I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA) &&
           agx3c_float_accepts_uniform(ctx, I, s, uniform, size);
 }
 
@@ -1221,7 +1244,6 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
                        uint32_t weight, struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
        ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
       return false;
@@ -1280,7 +1302,6 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                           struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
        ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return false;
@@ -1527,6 +1548,24 @@ pass(agx_context *ctx, bool late_m5_float)
    if (is_immediate == stack_is_immediate)
       memset(stack_is_immediate, 0, BITSET_BYTES(ctx->alloc));
 
+   /* On G18G, late-round loop FCMPSEL promotion only targets MOV_IMM
+    * definitions that themselves live inside a loop: promoting a loop-invariant
+    * constant hoisted before the loop saves zero loop-body ldimms while turning
+    * fast register fcmpsels into slower uniform-operand selects (measured
+    * +3.44% slower on compute.tiled_lighting on Apple M6 G18G B1). */
+   BITSET_DECLARE(stack_is_loop_immediate, 1024);
+   BITSET_WORD *is_loop_immediate = NULL;
+   if (late_m5_float && ctx->key->dev.emit_agx3d) {
+      is_loop_immediate =
+         ctx->alloc <= 1024
+            ? stack_is_loop_immediate
+            : calloc(BITSET_WORDS(ctx->alloc), sizeof(BITSET_WORD));
+      if (is_loop_immediate == stack_is_loop_immediate)
+         memset(stack_is_loop_immediate, 0, BITSET_BYTES(ctx->alloc));
+   }
+   const BITSET_WORD *fcmpsel_imm =
+      is_loop_immediate ? is_loop_immediate : is_immediate;
+
    struct constant_info *stack_flat[CONST_TABLE_INLINE_CAP];
    struct constant_info **flat = stack_flat;
 
@@ -1575,6 +1614,8 @@ pass(agx_context *ctx, bool late_m5_float)
             assert(I->dest[0].type == AGX_INDEX_NORMAL);
             const uint32_t v = I->dest[0].value;
             BITSET_SET(is_immediate, v);
+            if (is_loop_immediate && block_in_loop)
+               BITSET_SET(is_loop_immediate, v);
             values[v] = I->imm;
             ssa_to_entry[v] = SSA_ENTRY_UNRESOLVED;
          } else if (late_m5_float) {
@@ -1592,8 +1633,8 @@ pass(agx_context *ctx, bool late_m5_float)
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
-            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
-                m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
+            if (block_in_loop &&
+                m5_fcmpsel_record_uses(ctx, I, fcmpsel_imm, values,
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
@@ -1656,7 +1697,13 @@ pass(agx_context *ctx, bool late_m5_float)
                   continue;
                }
             }
-            if (m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
+            /* Ordinary-round FCMPSEL promotion stays disabled for G18G compute
+             * so FCMPSEL constants do not displace <256 float/int uniform slots
+             * before agx_lower_uniform_sources; G18G compute promotes loop
+             * FCMPSEL constants in the late round below instead. */
+            if (!(ctx->key->dev.emit_agx3d &&
+                  ctx->stage == MESA_SHADER_COMPUTE) &&
+                m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants)) {
                /* The late round only does this in loops. */
@@ -1941,8 +1988,8 @@ pass(agx_context *ctx, bool late_m5_float)
             if (agx3b_isel_apply_uniforms(ctx, I, is_immediate, values,
                                           ssa_to_entry, &constants))
                continue;
-            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
-                m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
+            if (block_in_loop &&
+                m5_fcmpsel_apply_uniforms(ctx, I, fcmpsel_imm, values,
                                           ssa_to_entry, &constants))
                continue;
             if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
@@ -2061,7 +2108,9 @@ pass(agx_context *ctx, bool late_m5_float)
                continue;
             }
          }
-         if (m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
+         if (!(ctx->key->dev.emit_agx3d &&
+               ctx->stage == MESA_SHADER_COMPUTE) &&
+             m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
                                        ssa_to_entry, &constants))
             continue;
          if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
@@ -2112,6 +2161,8 @@ out:
       free(flat);
    if (loop_depth && loop_depth != stack_loop_depth)
       free(loop_depth);
+   if (is_loop_immediate && is_loop_immediate != stack_is_loop_immediate)
+      free(is_loop_immediate);
    if (is_immediate != stack_is_immediate)
       free(is_immediate);
    if (ssa_to_entry != stack_ssa_to_entry)

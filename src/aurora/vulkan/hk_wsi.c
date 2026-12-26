@@ -184,10 +184,10 @@ hk_init_wsi(struct hk_physical_device *pdev)
 #ifdef _WIN32
    /* Use native hardware D3D11/DXGI FLIP_DISCARD + ALLOW_TEARING presentation
     * over KMT-shared linear GPU surfaces (zero CPU readbacks / zero GDI) on
-    * D3DKMT adapters; the G18 render node has no WDDM/KMT shared handles. */
+    * WDDM D3DKMT adapters. */
    struct wsi_device_options wsi_options = {
       .sw_device = false,
-      .win32_d3d11_dxgi = !pdev->g18,
+      .win32_d3d11_dxgi = true,
    };
 #else
    struct wsi_device_options wsi_options = {.sw_device = false};

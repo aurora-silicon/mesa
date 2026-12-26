@@ -544,23 +544,33 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    struct aurora_device *dev = (struct aurora_device *)(uintptr_t)args->hDevice;
    if (!dev)
       return E_INVALIDARG;
-   /* Flush through aurora_flush_locked() so pending clears are emitted, all
-    * deferred EVENT/TIMESTAMP queries (dev->pending_event_head) are sealed
-    * against the submitted fence, and dev->has_unflushed_work is cleared.
-    * Bypassing aurora_flush_locked() via flush_resource() leaves queued EVENT
-    * queries unsealed, deadlocking DComp/XAML GetData(DONOTFLUSH) polling
-    * after IDXGIKeyedMutex::ReleaseSync(). */
+   struct aurora_resource *res =
+      (struct aurora_resource *)(uintptr_t)args->hResource;
+   /* Flush through aurora_flush_locked() so pending clears on the shared
+    * resource are emitted, all deferred EVENT/TIMESTAMP queries
+    * (dev->pending_event_head) are sealed against the submitted fence, and
+    * dev->has_unflushed_work is cleared.
+    *
+    * On WDDM 2.0/2.1 devices whose Gallium render queue is registered with
+    * d3d11.dll (render_hctx != NULL), submitting asynchronously to KMD without
+    * a CPU fence_finish wait lets IDXGIKeyedMutex::ReleaseSync / WDDM 2.1
+    * ReleaseResource / DComp monitored fences serialize cross-process readers
+    * directly on the GPU without stalling the submitting CPU thread. Fall back
+    * to synchronous CPU wait only on legacy non-WDDM2.0 devices where d3d11.dll
+    * has no registered render_hctx to attach a GPU signal to. */
    aurora_lock(dev);
    if (dev->pctx) {
-      /* Context G submits without an allocation list (and with async_residency
-       * paging waits), so VidSch cannot implicitly order a cross-process
-       * reader (DWM) behind Context G. When this device produced work before
-       * ReleaseSync / DComp commit, wait for Context G's fence (~0.3 ms) so
-       * KMD retires GPU work and copies any 16 KiB shadow pages back before
-       * DWM samples the shared surface. */
+      if (res)
+         aurora_flush_pending_clears_for_res_locked(dev, res);
       if (dev->has_unflushed_work || dev->pending_clear_count > 0u ||
-          dev->pending_event_head != NULL)
-         aurora_flush_and_wait(dev);
+          dev->pending_event_head != NULL) {
+         if (aurora_device_has_registered_render_ctx(dev))
+            aurora_flush_locked(dev, NULL);
+         else
+            aurora_flush_and_wait(dev);
+      } else {
+         agx_context_flush_deferred(dev->pctx);
+      }
    }
    aurora_unlock(dev);
    return S_OK;

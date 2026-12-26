@@ -7,14 +7,12 @@
  * Windows stand-in for the BSD <sys/ioccom.h>.
  *
  * include/drm-uapi/drm.h includes <sys/ioccom.h> on every system that is not
- * Linux. Windows has no such header and no ioctl(2); the asahi Windows
- * backend never issues these command words to an OS ioctl. It only uses them
- * as tags: the G18 render-node backend (src/asahi/lib/win/agx_device_g18.c)
- * pulls the asahi command number (bits 0-7) and the
- * argument size (bits 16-28) back out and frames the request for
- * DeviceIoControl (see agx_win_kmd.h). Both the BSD and the Linux encodings
- * keep those two fields in the same place, so code that only reads them works
- * with either.
+ * Linux. Windows has no such header and no ioctl(2); the aurora Windows WDDM
+ * D3DKMT backend never issues these command words to an OS ioctl. It only
+ * switches on the DRM_IOCTL_ASAHI_* command tags (defined via _IO/_IOR/_IOW/
+ * _IOWR in drm-uapi/asahi_drm.h) inside its agx_device_ops_t::simple_ioctl
+ * dispatch. Both the BSD and Linux encodings keep the command number (bits
+ * 0-7) and argument size (bits 16-28) in the same place.
  *
  * include/win32_stub is added to inc_include for Windows builds only.
  */

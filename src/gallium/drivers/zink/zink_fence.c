@@ -445,32 +445,3 @@ zink_screen_fence_init(struct pipe_screen *pscreen)
    pscreen->fence_finish = fence_finish;
    pscreen->fence_get_fd = fence_get_fd;
 }
-
-/* G6 r7 (H, Windows d3d10umd): wait until zink's submit thread has handed the batch behind a flush fence to the
- * driver (the queue submit returned), not for the GPU. Safe from another thread while the fence is referenced. */
-bool
-zink_fence_wait_flushed(struct pipe_fence_handle *pfence, uint64_t timeout_ns)
-{
-   struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
-   if (!mfence)
-      return true;
-   const int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
-   if (timeout_ns == OS_TIMEOUT_INFINITE) {
-      util_queue_fence_wait(&mfence->ready);
-   } else if (!util_queue_fence_wait_timeout(&mfence->ready, abs_timeout)) {
-      return false;
-   }
-   struct zink_fence *fence = p_atomic_read(&mfence->fence);
-   if (!fence)
-      return true;
-   struct zink_batch_state *bs = zink_batch_state(fence);
-   mtx_lock(&bs->usage.mtx);
-   while (bs->usage.submit_count == mfence->submit_count && !fence->submitted) {
-      if (!fence_wait_submit(bs, timeout_ns, abs_timeout)) {
-         mtx_unlock(&bs->usage.mtx);
-         return false;
-      }
-   }
-   mtx_unlock(&bs->usage.mtx);
-   return true;
-}

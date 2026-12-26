@@ -437,7 +437,7 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       }
       if (layout_ok && (agx_chip_native_agx3(dev->chip) ||
                         agx_chip_g17_m5(dev->chip) ||
-                        dev->chip == AGX_CHIP_G18G ||
+                        agx_chip_is_agx3d(dev->chip) ||
                         (rt == NULL && part_slot == 0u))) {
          a->replay_initialized = agx_capture_replay_heap_init(
             &a->main_heap, &a->replay_heap, part_main_size);
@@ -486,7 +486,7 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
        * controls its backing and handover. */
       if (layout_ok && part_usc_start == usc_start &&
           (agx_chip_native_agx3(dev->chip) ||
-           agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G))
+           agx_chip_g17_m5(dev->chip) || agx_chip_is_agx3d(dev->chip)))
          layout_ok = util_vma_heap_alloc_addr(&a->usc_heap, usc_start,
                                                AIL_PAGESIZE + dev->guard_size);
       if (!layout_ok) {

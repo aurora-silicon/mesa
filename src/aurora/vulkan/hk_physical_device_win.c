@@ -6,10 +6,9 @@
 /*
  * Windows physical-device enumeration for Honeykrisp.
  *
- * WDDM D3DKMT adapters (AppleAgxWddm.sys across M1-M6) are enumerated first
- * via D3DKMTEnumAdapters2 + KMTQAITYPE_UMDRIVERPRIVATE so foreign adapters are
- * skipped and multi-adapter works natively. When D3DKMT finds no AGX adapters,
- * enumeration falls back to the out-of-tree \\.\G18Win0 render node.
+ * WDDM D3DKMT adapters (AppleAgxWddm.sys across M1-M6) are enumerated via
+ * D3DKMTEnumAdapters2 + KMTQAITYPE_UMDRIVERPRIVATE so foreign adapters are
+ * skipped and multi-adapter works natively.
  */
 
 #include "hk_instance.h"
@@ -32,10 +31,7 @@ hk_enumerate_physical_devices_win(struct vk_instance *_instance)
    VkResult result;
 
    /*
-    * Prefer unified WDDM D3DKMT adapters (AppleAgxWddm.sys across G13-G18G)
-    * first so unified G18G wins automatically once installed. Only fall back
-    * to the legacy out-of-tree \\.\G18Win0 render node when D3DKMT enumerates
-    * no AGX physical devices (e.g. legacy g18wddm.sys / g18win.sys sessions).
+    * Enumerate unified WDDM D3DKMT adapters (AppleAgxWddm.sys across G13-G18G).
     */
    struct agx_kmt_luid luids[HK_MAX_D3DKMT_ADAPTERS];
    uint32_t count = 0;
@@ -53,16 +49,6 @@ hk_enumerate_physical_devices_win(struct vk_instance *_instance)
 
          list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
       }
-   }
-
-   if (list_is_empty(&instance->vk.physical_devices.list)) {
-      result = hk_create_g18_physical_device(_instance, &pdevice);
-      if (result == VK_SUCCESS) {
-         list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
-         return VK_SUCCESS;
-      }
-      if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
-         return result;
    }
 
    return VK_SUCCESS;

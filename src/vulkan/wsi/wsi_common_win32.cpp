@@ -22,6 +22,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@
 
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <directx/d3d12.h>
@@ -73,6 +75,7 @@ struct wsi_win32 {
       bool single_fifo_ordered;
       bool is_aurora_agx;
       uint32_t dev_gen;
+      uint32_t max_frame_latency;
       HMODULE d3d11_mod;
       HMODULE dxgi_mod;
       HMODULE d3dcompiler_mod;
@@ -183,7 +186,10 @@ struct wsi_win32_swapchain {
       struct u_cnd_monotonic present_wait_cond;
       bool present_wait_cond_init;
       VkResult last_present_result;
+      bool has_hdr_metadata;
+      DXGI_HDR_METADATA_HDR10 hdr_metadata;
    } d3d11;
+   VkColorSpaceKHR             color_space;
    struct wsi_win32           *wsi;
    wsi_win32_surface          *surface;
    mtx_t                      acquire_mutex;
@@ -470,6 +476,234 @@ get_sorted_vk_formats(struct wsi_device *wsi_device, VkFormat *sorted_formats)
    }
 }
 
+static bool wsi_win32_trace_enabled(void);
+static void wsi_win32_diag_log(const char *fmt, ...);
+
+struct wsi_win32_hdr_caps {
+   bool hdr10;
+   bool scrgb;
+};
+
+static bool
+wsi_win32_is_hdr_color_space(VkColorSpaceKHR cs)
+{
+   return cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
+          cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+}
+
+static DXGI_COLOR_SPACE_TYPE
+wsi_win32_vk_to_dxgi_color_space(VkColorSpaceKHR cs)
+{
+   switch (cs) {
+   case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+      return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+   case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+      return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+   case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+   default:
+      return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   }
+}
+
+static void
+wsi_win32_apply_swapchain_colorspace_dxgi(IDXGISwapChain1 *sc1,
+                                          VkColorSpaceKHR vk_cs)
+{
+   if (!sc1)
+      return;
+   IDXGISwapChain3 *sc3 = NULL;
+   if (FAILED(sc1->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3)
+      return;
+
+   const DXGI_COLOR_SPACE_TYPE dxgi_cs = wsi_win32_vk_to_dxgi_color_space(vk_cs);
+   UINT support = 0;
+   HRESULT chr = sc3->CheckColorSpaceSupport(dxgi_cs, &support);
+   if (SUCCEEDED(chr) &&
+       (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+      HRESULT shr = sc3->SetColorSpace1(dxgi_cs);
+      if (wsi_win32_trace_enabled()) {
+         wsi_win32_diag_log("dxgi SetColorSpace1 cs=%u (vk=%d) hr=0x%08lx\n",
+                            (unsigned)dxgi_cs, (int)vk_cs, (unsigned long)shr);
+      }
+   } else if (wsi_win32_is_hdr_color_space(vk_cs) && wsi_win32_trace_enabled()) {
+      wsi_win32_diag_log("dxgi CheckColorSpaceSupport cs=%u unsupported hr=0x%08lx flags=0x%x\n",
+                         (unsigned)dxgi_cs, (unsigned long)chr, (unsigned)support);
+   }
+   sc3->Release();
+}
+
+static void
+wsi_win32_apply_hdr_metadata_dxgi(IDXGISwapChain1 *sc1,
+                                  bool has_metadata,
+                                  const DXGI_HDR_METADATA_HDR10 *md)
+{
+   if (!sc1)
+      return;
+   IDXGISwapChain4 *sc4 = NULL;
+   if (FAILED(sc1->QueryInterface(IID_PPV_ARGS(&sc4))) || !sc4)
+      return;
+
+   HRESULT hr;
+   if (has_metadata && md) {
+      DXGI_HDR_METADATA_HDR10 copy = *md;
+      hr = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(copy), &copy);
+   } else {
+      hr = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, NULL);
+   }
+   if (wsi_win32_trace_enabled()) {
+      wsi_win32_diag_log("dxgi SetHDRMetaData has=%d hr=0x%08lx\n",
+                         (int)has_metadata, (unsigned long)hr);
+   }
+   sc4->Release();
+}
+
+static void
+wsi_win32_adapter_check_output_hdr(IDXGIAdapter *adapter,
+                                   HMONITOR hmon,
+                                   bool *matched_mon,
+                                   bool *output_is_hdr,
+                                   bool *saw_any,
+                                   bool *first_is_hdr)
+{
+   if (!adapter || *matched_mon)
+      return;
+   IDXGIOutput *out = NULL;
+   for (UINT i = 0; adapter->EnumOutputs(i, &out) != DXGI_ERROR_NOT_FOUND; i++) {
+      if (!out)
+         continue;
+      IDXGIOutput6 *out6 = NULL;
+      if (SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&out6))) && out6) {
+         DXGI_OUTPUT_DESC1 desc = {};
+         if (SUCCEEDED(out6->GetDesc1(&desc))) {
+            const bool is_hdr =
+               (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            if (!*saw_any) {
+               *saw_any = true;
+               *first_is_hdr = is_hdr;
+            }
+            if (hmon && desc.Monitor == hmon) {
+               *matched_mon = true;
+               *output_is_hdr = is_hdr;
+            }
+         }
+         out6->Release();
+      }
+      out->Release();
+      out = NULL;
+      if (*matched_mon)
+         break;
+   }
+}
+
+static struct wsi_win32_hdr_caps
+wsi_win32_query_hdr_support(VkIcdSurfaceBase *icd_surface,
+                            struct wsi_device *wsi_device)
+{
+   struct wsi_win32_hdr_caps caps = { false, false };
+
+   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
+   if (!pdevice || !pdevice->instance->enabled_extensions.EXT_swapchain_colorspace)
+      return caps;
+   if (!debug_get_bool_option("MESA_VK_WSI_HDR", true))
+      return caps;
+
+   struct wsi_win32 *wsi =
+      (struct wsi_win32 *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WIN32];
+   if (!wsi)
+      return caps;
+
+   IDXGIAdapter *adapter = NULL;
+   IDXGIFactory4 *factory = NULL;
+   bool fmt_hdr10 = false;
+   bool fmt_scrgb = false;
+
+   if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue) {
+      factory = wsi->dxgi.factory;
+      if (factory) {
+         factory->AddRef();
+         LUID luid;
+         memcpy(&luid, wsi_device->win32.luid, sizeof(luid));
+         factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+         fmt_hdr10 = true;
+         fmt_scrgb = true;
+      }
+   } else if (wsi_win32_d3d11_usable(wsi_device)) {
+      mtx_lock(&wsi->d3d11.lock);
+      if (wsi->d3d11.dev && wsi->d3d11.factory) {
+         const UINT req = D3D11_FORMAT_SUPPORT_DISPLAY |
+                          D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+         UINT sup10 = 0, sup16 = 0;
+         if (SUCCEEDED(wsi->d3d11.dev->CheckFormatSupport(
+                DXGI_FORMAT_R10G10B10A2_UNORM, &sup10)))
+            fmt_hdr10 = ((sup10 & req) == req);
+         if (SUCCEEDED(wsi->d3d11.dev->CheckFormatSupport(
+                DXGI_FORMAT_R16G16B16A16_FLOAT, &sup16)))
+            fmt_scrgb = ((sup16 & req) == req);
+
+         factory = wsi->d3d11.factory;
+         factory->AddRef();
+
+         IDXGIDevice *dxgi_dev = NULL;
+         if (SUCCEEDED(wsi->d3d11.dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) &&
+             dxgi_dev) {
+            dxgi_dev->GetAdapter(&adapter);
+            dxgi_dev->Release();
+         }
+      }
+      mtx_unlock(&wsi->d3d11.lock);
+   }
+
+   if ((!fmt_hdr10 && !fmt_scrgb) || (!adapter && !factory)) {
+      if (adapter)
+         adapter->Release();
+      if (factory)
+         factory->Release();
+      return caps;
+   }
+
+   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)icd_surface;
+   HMONITOR hmon = NULL;
+   if (win32_surface && win32_surface->hwnd && IsWindow(win32_surface->hwnd))
+      hmon = MonitorFromWindow(win32_surface->hwnd, MONITOR_DEFAULTTONEAREST);
+
+   bool matched_mon = false;
+   bool output_is_hdr = false;
+   bool saw_any = false;
+   bool first_is_hdr = false;
+
+   wsi_win32_adapter_check_output_hdr(adapter, hmon, &matched_mon,
+                                      &output_is_hdr, &saw_any, &first_is_hdr);
+   if (!matched_mon && factory) {
+      IDXGIAdapter1 *ad1 = NULL;
+      for (UINT ai = 0; factory->EnumAdapters1(ai, &ad1) != DXGI_ERROR_NOT_FOUND; ai++) {
+         if (ad1) {
+            wsi_win32_adapter_check_output_hdr(ad1, hmon, &matched_mon,
+                                               &output_is_hdr, &saw_any,
+                                               &first_is_hdr);
+            ad1->Release();
+            ad1 = NULL;
+         }
+         if (matched_mon)
+            break;
+      }
+   }
+
+   if (adapter)
+      adapter->Release();
+   if (factory)
+      factory->Release();
+
+   /* Only expose HDR formats when the target output actively reports HDR
+    * (PQ/BT.2020); SDR displays and headless sessions strictly stay SDR. */
+   const bool display_hdr = matched_mon ? output_is_hdr
+                                        : (saw_any ? first_is_hdr : false);
+   if (display_hdr) {
+      caps.hdr10 = fmt_hdr10;
+      caps.scrgb = fmt_scrgb;
+   }
+   return caps;
+}
+
 static VkResult
 wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                               struct wsi_device *wsi_device,
@@ -490,6 +724,23 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
          f->format = sorted_formats[i];
          f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      }
+   }
+
+   if (!bgra_only) {
+      const struct wsi_win32_hdr_caps hdr =
+         wsi_win32_query_hdr_support(icd_surface, wsi_device);
+      if (hdr.hdr10) {
+         vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+            f->format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            f->colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+         }
+      }
+      if (hdr.scrgb) {
+         vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+            f->format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            f->colorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+         }
       }
    }
 
@@ -518,6 +769,25 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
          f->surfaceFormat.format = sorted_formats[i];
          f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      }
+   }
+
+   if (!bgra_only) {
+      const struct wsi_win32_hdr_caps hdr =
+         wsi_win32_query_hdr_support(icd_surface, wsi_device);
+      if (hdr.hdr10) {
+         vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+            assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+            f->surfaceFormat.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            f->surfaceFormat.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+         }
+      }
+      if (hdr.scrgb) {
+         vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+            assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+            f->surfaceFormat.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            f->surfaceFormat.colorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+         }
       }
    }
 
@@ -603,8 +873,43 @@ wsi_win32_vk_to_dxgi_format(VkFormat fmt)
    }
 }
 
-static bool wsi_win32_trace_enabled(void);
-static void wsi_win32_diag_log(const char *fmt, ...);
+static uint32_t
+wsi_win32_d3d11_compute_latency(uint32_t image_count, VkPresentModeKHR mode)
+{
+   static int env_cached = -1;
+   if (env_cached < 0) {
+      const char *v = getenv("MESA_VK_WSI_D3D11_MAX_LATENCY");
+      if (v && v[0]) {
+         long parsed = strtol(v, NULL, 10);
+         env_cached = (parsed >= 1 && parsed <= 16) ? (int)parsed : 0;
+      } else {
+         env_cached = 0;
+      }
+   }
+   if (env_cached > 0)
+      return (uint32_t)env_cached;
+
+   const uint32_t imgs = MAX2(image_count, 1u);
+   if (mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+       mode == VK_PRESENT_MODE_MAILBOX_KHR)
+      return MIN2(imgs, 2u);
+   return MIN2(imgs, 3u);
+}
+
+static void
+wsi_win32_d3d11_set_max_latency_locked(struct wsi_win32 *wsi, uint32_t latency)
+{
+   if (!wsi || !wsi->d3d11.dev || latency == 0u ||
+       wsi->d3d11.max_frame_latency == latency)
+      return;
+   IDXGIDevice1 *dxgi_dev1 = NULL;
+   if (SUCCEEDED(wsi->d3d11.dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev1))) &&
+       dxgi_dev1) {
+      if (SUCCEEDED(dxgi_dev1->SetMaximumFrameLatency(latency)))
+         wsi->d3d11.max_frame_latency = latency;
+      dxgi_dev1->Release();
+   }
+}
 
 static void
 wsi_win32_d3d11_release_blit_pipeline_locked(struct wsi_win32 *wsi)
@@ -939,13 +1244,16 @@ wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
    IDXGIAdapter *adapter = NULL;
    IDXGIFactory4 *factory = NULL;
    BOOL allow_tearing = FALSE;
+   uint32_t init_latency =
+      wsi_win32_d3d11_compute_latency(3u, VK_PRESENT_MODE_FIFO_KHR);
 
    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) &&
        SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) &&
        SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
       IDXGIDevice1 *dxgi_dev1 = NULL;
       if (SUCCEEDED(dxgi_dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev1)))) {
-         dxgi_dev1->SetMaximumFrameLatency(6u);
+         if (SUCCEEDED(dxgi_dev1->SetMaximumFrameLatency(init_latency)))
+            wsi->d3d11.max_frame_latency = init_latency;
          dxgi_dev1->Release();
       }
       IDXGIFactory5 *factory5 = NULL;
@@ -1034,6 +1342,7 @@ wsi_win32_d3d11_recreate_device_locked(struct wsi_win32 *wsi, HRESULT reason)
       wsi->d3d11.dev->Release();
       wsi->d3d11.dev = NULL;
    }
+   wsi->d3d11.max_frame_latency = 0u;
    wsi->d3d11.init_failed = false;
    return wsi_win32_d3d11_create_device_locked(wsi);
 }
@@ -1103,10 +1412,23 @@ wsi_win32_d3d11_is_linear_shared(void)
          "AuroraD3D11.dll",
       };
       typedef BOOL (WINAPI *PFN_AuroraD3D11IsLinearShared)(void);
+      typedef BOOL (WINAPI *PFN_AuroraD3D11SupportsTiledShared)(void);
+      bool tiled_shared_supported = false;
       for (unsigned i = 0; i < ARRAY_SIZE(kAuroraMods); i++) {
          HMODULE mod = GetModuleHandleA(kAuroraMods[i]);
          if (!mod)
             continue;
+         /* Only allow tiled shared swapchains when the active AuroraD3D11 UMD +
+          * AppleAgxWddm stack explicitly advertises tiled MISC_SHARED support;
+          * otherwise preserve the linear DWM/DirectFlip scanout contract. */
+         PFN_AuroraD3D11SupportsTiledShared tiled_fn =
+            (PFN_AuroraD3D11SupportsTiledShared)GetProcAddress(
+               mod, "AuroraD3D11SupportsTiledShared");
+         if (tiled_fn && tiled_fn()) {
+            tiled_shared_supported = true;
+            native_aurora_d3d11 = false;
+            break;
+         }
          PFN_AuroraD3D11IsLinearShared fn =
             (PFN_AuroraD3D11IsLinearShared)GetProcAddress(
                mod, "AuroraD3D11IsLinearShared");
@@ -1115,7 +1437,7 @@ wsi_win32_d3d11_is_linear_shared(void)
             break;
          }
       }
-      if (!native_aurora_d3d11 &&
+      if (!tiled_shared_supported && !native_aurora_d3d11 &&
           GetModuleHandleA("AuroraD3D11Triton.dll") == NULL &&
           GetModuleHandleA("AuroraD3D11Triton_arm64.dll") == NULL &&
           GetModuleHandleA("AuroraD3D11Triton_ec.dll") == NULL &&
@@ -1136,7 +1458,10 @@ wsi_win32_d3d11_linear_row_pitch(VkFormat format, uint32_t width)
 {
    const uint32_t bpp = vk_format_get_blocksize(format);
    const uint32_t raw_pitch = width * bpp;
-   return (bpp == 4u && (raw_pitch & 15u) != 0u)
+   /* Match AuroraD3D11 aurora_agxw_alloc_pitch_bpp(): whenever raw row pitch
+    * is not 16-byte aligned (for any bpp, including 8-Bpp scRGB R16G16B16A16F
+    * at odd widths), round up to 128 bytes. */
+   return ((raw_pitch & 15u) != 0u)
              ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
 }
 
@@ -2192,6 +2517,16 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
             }
             wsi_win->d3d11.factory->MakeWindowAssociation(
                chain->wnd, DXGI_MWA_NO_ALT_ENTER);
+            wsi_win32_d3d11_set_max_latency_locked(
+               wsi_win, wsi_win32_d3d11_compute_latency(chain->base.image_count,
+                                                        chain->base.present_mode));
+            wsi_win32_apply_swapchain_colorspace_dxgi(
+               chain->d3d11.swapchain, chain->color_space);
+            if (chain->d3d11.has_hdr_metadata &&
+                wsi_win32_is_hdr_color_space(chain->color_space)) {
+               wsi_win32_apply_hdr_metadata_dxgi(
+                  chain->d3d11.swapchain, true, &chain->d3d11.hdr_metadata);
+            }
             wsi_win32_diag_log("d3d11 retry CreateSwapChainForHwnd OK hwnd=%p %ux%u\n",
                                (void *)chain->wnd, scd.Width, scd.Height);
          }
@@ -2565,7 +2900,7 @@ wsi_win32_surface_create_swapchain_dxgi(
    DXGI_SWAP_CHAIN_DESC1 desc = {
       create_info->imageExtent.width,
       create_info->imageExtent.height,
-      DXGI_FORMAT_B8G8R8A8_UNORM,
+      wsi_win32_vk_to_dxgi_format(create_info->imageFormat),
       create_info->imageArrayLayers > 1,  // Stereo
       { 1 },                              // SampleDesc
       0,                                  // Usage (filled in below)
@@ -2590,6 +2925,7 @@ wsi_win32_surface_create_swapchain_dxgi(
        FAILED(swapchain1->QueryInterface(&chain->dxgi)))
       return VK_ERROR_INITIALIZATION_FAILED;
 
+   wsi_win32_apply_swapchain_colorspace_dxgi(swapchain1, chain->color_space);
    swapchain1->Release();
 
    if (!surface->target &&
@@ -2608,11 +2944,93 @@ wsi_win32_surface_create_swapchain_dxgi(
    return VK_SUCCESS;
 }
 
+static uint16_t
+wsi_win32_clamp_u16_scaled(float v, float scale, uint16_t max_val)
+{
+   if (!isfinite(v) || v <= 0.0f)
+      return 0u;
+   double s = (double)v * (double)scale + 0.5;
+   if (s >= (double)max_val)
+      return max_val;
+   return (uint16_t)s;
+}
+
+static uint32_t
+wsi_win32_clamp_u32_scaled(float v, float scale, uint32_t max_val)
+{
+   if (!isfinite(v) || v <= 0.0f)
+      return 0u;
+   double s = (double)v * (double)scale + 0.5;
+   if (s >= (double)max_val)
+      return max_val;
+   return (uint32_t)s;
+}
+
+static void
+wsi_win32_swapchain_set_hdr_metadata(struct wsi_swapchain *drv_chain,
+                                     const VkHdrMetadataEXT *pMetadata)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+   if (!chain || !pMetadata)
+      return;
+
+   DXGI_HDR_METADATA_HDR10 md = {};
+   md.RedPrimary[0] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryRed.x, 50000.0f, 50000u);
+   md.RedPrimary[1] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryRed.y, 50000.0f, 50000u);
+   md.GreenPrimary[0] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryGreen.x, 50000.0f, 50000u);
+   md.GreenPrimary[1] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryGreen.y, 50000.0f, 50000u);
+   md.BluePrimary[0] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryBlue.x, 50000.0f, 50000u);
+   md.BluePrimary[1] =
+      wsi_win32_clamp_u16_scaled(pMetadata->displayPrimaryBlue.y, 50000.0f, 50000u);
+   md.WhitePoint[0] =
+      wsi_win32_clamp_u16_scaled(pMetadata->whitePoint.x, 50000.0f, 50000u);
+   md.WhitePoint[1] =
+      wsi_win32_clamp_u16_scaled(pMetadata->whitePoint.y, 50000.0f, 50000u);
+   md.MaxMasteringLuminance =
+      wsi_win32_clamp_u32_scaled(pMetadata->maxLuminance, 1.0f, 65535u);
+   md.MinMasteringLuminance =
+      wsi_win32_clamp_u32_scaled(pMetadata->minLuminance, 10000.0f, 65535u);
+   md.MaxContentLightLevel =
+      wsi_win32_clamp_u16_scaled(pMetadata->maxContentLightLevel, 1.0f, 65535u);
+   md.MaxFrameAverageLightLevel =
+      wsi_win32_clamp_u16_scaled(pMetadata->maxFrameAverageLightLevel, 1.0f, 65535u);
+
+   if (chain->dxgi) {
+      if (wsi_win32_is_hdr_color_space(chain->color_space))
+         wsi_win32_apply_hdr_metadata_dxgi(chain->dxgi, true, &md);
+      return;
+   }
+
+   if (chain->d3d11.active && chain->wsi && chain->wsi->d3d11.lock_init) {
+      mtx_lock(&chain->wsi->d3d11.lock);
+      chain->d3d11.hdr_metadata = md;
+      chain->d3d11.has_hdr_metadata = true;
+      if (chain->d3d11.swapchain &&
+          wsi_win32_is_hdr_color_space(chain->color_space)) {
+         wsi_win32_apply_hdr_metadata_dxgi(chain->d3d11.swapchain, true, &md);
+      }
+      mtx_unlock(&chain->wsi->d3d11.lock);
+   }
+}
+
 static void
 wsi_win32_d3d11_set_present_mode(struct wsi_swapchain *drv_chain,
                                  VkPresentModeKHR mode)
 {
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
    drv_chain->present_mode = mode;
+   if (chain->wsi && chain->wsi->d3d11.lock_init) {
+      uint32_t latency =
+         wsi_win32_d3d11_compute_latency(chain->base.image_count, mode);
+      mtx_lock(&chain->wsi->d3d11.lock);
+      wsi_win32_d3d11_set_max_latency_locked(chain->wsi, latency);
+      mtx_unlock(&chain->wsi->d3d11.lock);
+   }
 }
 
 static VkResult
@@ -2915,6 +3333,14 @@ wsi_win32_surface_create_swapchain_d3d11(
       chain->d3d11.swapchain_hwnd = hwnd;
       chain->d3d11.retry_swapchain = false;
       wsi->d3d11.factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+      wsi_win32_d3d11_set_max_latency_locked(
+         wsi, wsi_win32_d3d11_compute_latency(create_info->minImageCount,
+                                              chain->base.present_mode));
+      wsi_win32_apply_swapchain_colorspace_dxgi(
+         chain->d3d11.swapchain, chain->color_space);
+      if (reused_ok && !wsi_win32_is_hdr_color_space(chain->color_space)) {
+         wsi_win32_apply_hdr_metadata_dxgi(chain->d3d11.swapchain, false, NULL);
+      }
       if (!reused_ok && wsi_win32_trace_enabled()) {
          wsi_win32_diag_log("d3d11 CreateSwapChainForHwnd OK hwnd=%p %ux%u srcFmt=%u scFmt=%u blit=%d gpuFence=%d imgs=%u bufs=%u mode=%u tear=%d flags=0x%x child=%d effect=%u\n",
                             (void *)hwnd, scd.Width, scd.Height,
@@ -3038,7 +3464,9 @@ wsi_win32_surface_create_swapchain(
    chain->base.queue_present = wsi_win32_queue_present;
    chain->base.wait_for_present = wsi_win32_wait_for_present;
    chain->base.wait_for_present2 = wsi_win32_wait_for_present;
+   chain->base.set_hdr_metadata = wsi_win32_swapchain_set_hdr_metadata;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
+   chain->color_space = create_info->imageColorSpace;
    chain->extent = create_info->imageExtent;
    chain->sw_rb_swap =
       create_info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||

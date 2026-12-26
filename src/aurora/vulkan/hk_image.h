@@ -12,6 +12,7 @@
 #include "aurora/lib/agx_depth_bias.h"
 #include "vulkan/vulkan_core.h"
 
+#include "hk_device.h"
 #include "hk_private.h"
 
 #include "vk_format.h"
@@ -115,6 +116,11 @@ struct hk_image_plane {
     * that replays (sparse_map_va). */
    uint64_t sparse_map_addr;
    struct agx_va *sparse_map_va;
+
+   /* Single-VA sparse image plane tracked in dev->sparse_alias instead of
+    * pinning HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
+   bool sparse_alias_tracked;
+   struct hk_sparse_va_table sparse_va_table;
 };
 
 /* VK_EXT_descriptor_buffer capture/replay data of an image: the VAs of a
@@ -208,6 +214,18 @@ struct hk_image {
     * guaranteed tile_uncompressed and not re-compressed since, enabling
     * per-layer tracking on layered 2D arrays / cubemaps (array_layers <= 64). */
    uint64_t g17p_storage_uncomp_layers_m0;
+   /* Atomic bitmasks of mip levels (0..31) where a non-demoted skipped-barrier
+    * guard had to emit a submit-time prep, split by guard kind (full decompress
+    * vs UNDEFINED reset-only) so a missed GENERAL decompress guard never
+    * disables UNDEFINED reset elision on the same mip. Each (mip, kind) bit is
+    * allowed at most one recovery on a clean inline transition (tracked in the
+    * paired *_skip_recovered_*_mips masks), so one-off misses recover while
+    * repeating multi-CB or multi-layer patterns converge within <= 2 preps
+    * per (mip, kind) with zero oscillation. */
+   uint32_t g17p_storage_skip_miss_decomp_mips;
+   uint32_t g17p_storage_skip_miss_reset_mips;
+   uint32_t g17p_storage_skip_recovered_decomp_mips;
+   uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 
@@ -222,19 +240,43 @@ struct hk_image {
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
-    * atomic (0 -> 1 on any overlapping or untracked image bind on the same
-    * VkDeviceMemory). */
+    * atomic (0 -> 1 on any overlapping or untracked image/buffer bind on the
+    * same VkDeviceMemory), and has_buf_va_alias is monotonic atomic (0 -> 1
+    * only when a VkBuffer overlaps this image's backing range or the memory
+    * falls back to memory-wide buffer aliasing). */
    struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
    uint8_t has_va_alias;
+   uint8_t has_buf_va_alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 
-struct hk_device;
+/* Sparse images never address +sparse_ro_offset (sampled reads use the
+ * hardware sparse page table or primary VA, and writes/atomics use the
+ * primary VA with scratch fill on unbound tiles). Under dynamic alias
+ * tracking without capture/replay, skip the unused RO shadow and track exact
+ * per-page bindings in dev->sparse_alias instead of pinning
+ * HK_ALIAS_CAUSE_SPARSE unconditionally. */
+static inline bool
+hk_image_flags_single_va_sparse(const struct hk_device *dev,
+                                VkImageCreateFlags create_flags)
+{
+   return dev->host_alias.dynamic &&
+          (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+          !(create_flags &
+            VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT);
+}
+
+static inline bool
+hk_image_single_va_sparse(const struct hk_device *dev,
+                          const struct hk_image *image)
+{
+   return hk_image_flags_single_va_sparse(dev, image->vk.create_flags);
+}
 
 void hk_image_promote_alias_fd(struct hk_device *dev,
                                const struct hk_image *image);

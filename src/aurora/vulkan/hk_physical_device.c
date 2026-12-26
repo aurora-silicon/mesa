@@ -68,10 +68,13 @@
 #include <sys/sysinfo.h>
 #endif
 #ifdef _WIN32
+#include <errno.h>
 #include <windows.h>
 #include "aurora/lib/agx_device_d3dkmt.h"
+#include "aurora/lib/agx_d3dkmt_bridge.h"
 #include "aurora/lib/agx_bridge_vma.h"
-#include "aurora/lib/win/agx_device_g18.h"
+#include "hk_device.h"
+#include "vk_common_entrypoints.h"
 #endif
 
 static uint32_t
@@ -268,6 +271,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* honeykrisp-h1-execution.md SS2.2 row P2: fd-based external
        * fence/memory/semaphore -- Linux-only. */
       .KHR_external_fence_fd = true,
+#else
+      .KHR_external_fence_win32 = true,
 #endif
       .KHR_external_memory = true,
 #ifndef _WIN32
@@ -278,6 +283,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore = true,
 #ifndef _WIN32
       .KHR_external_semaphore_fd = true,
+#else
+      .KHR_external_semaphore_win32 = true,
 #endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric =
@@ -908,12 +915,14 @@ hk_get_device_features(
        * pixel-rate fragments splitting one MSAA pixel overlap
        * (fragment_shader_interlock.basic.*.pixel_*.4xaa.no_sample_shading).
        * At one sample per pixel both interlocks are the same. vkd3d-proton
-       * needs both for rasterizer ordered views, and with them for feature
-       * level 12_1, so it is told of both.
+       * and AuroraD3D12 need both for rasterizer ordered views, and with them
+       * for feature level 12_1, so they are told of both.
        */
       .fragmentShaderPixelInterlock =
          supported_extensions->EXT_fragment_shader_interlock &&
-         instance->drirc.misc.pixel_interlock_by_sample,
+         (instance->drirc.misc.pixel_interlock_by_sample ||
+          (instance->vk.app_info.engine_name &&
+           strcmp(instance->vk.app_info.engine_name, "AuroraD3D12") == 0)),
       .fragmentShaderShadingRateInterlock = false,
 
       /* VK_EXT_custom_border_color */
@@ -1792,7 +1801,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
       .maxMultiviewInstanceIndex = UINT32_MAX,
       .maxPerSetDescriptors = UINT32_MAX,
-      .maxMemoryAllocationSize = (1ull << 37),
+      /* On 32-bit builds (e.g. WoW64 x86), hk_AllocateMemory rejects any
+       * allocation whose 16 KiB-aligned size overflows size_t. */
+      .maxMemoryAllocationSize =
+         sizeof(size_t) < 8 ? (1ull << 31) : (1ull << 37),
 
       /* Vulkan 1.2 properties */
       .supportedDepthResolveModes =
@@ -2594,6 +2606,17 @@ hk_init_sysmem_heap(struct hk_physical_device *pdev,
    else if (heuristic && swapless && !dev->is_virtio &&
             (dev->aurora_v2 || uncapped))
       heap->size = MIN2(heap->capacity, half_ram);
+
+#if defined(_WIN32) && !defined(_WIN64)
+   /* A 32-bit WoW64 process cannot map more than its 32-bit virtual address
+    * space, and legacy 32-bit callers frequently narrow UMA heap sizes
+    * through SIZE_T (wrapping exact multiples of 4 GiB to zero). Cap the
+    * advertised heap and allocation limit to 3 GiB, matching lavapipe. */
+   const uint64_t wow64_cap = 3ull << 30;
+   heap->capacity = MIN2(heap->capacity, wow64_cap);
+   heap->allocation_limit = MIN2(heap->allocation_limit, wow64_cap);
+   heap->size = MIN2(heap->size, wow64_cap);
+#endif
 }
 
 static simple_mtx_t hk_heap_usage_lock = SIMPLE_MTX_INITIALIZER;
@@ -2677,15 +2700,13 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };
-   if (!pdev->g18) {
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   }
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
 #else
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 
@@ -2824,11 +2845,6 @@ hk_physical_device_init_common(struct hk_instance *instance,
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
 
-   /* The G18 render node has no WDDM allocations to share: no Win32
-    * handles. */
-   if (pdev->g18)
-      supported_extensions.KHR_external_memory_win32 = false;
-
    struct vk_features supported_features;
    /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
    if (hk_gen1_mesh_exposed(&pdev->dev))
@@ -2867,12 +2883,6 @@ hk_physical_device_init_common(struct hk_instance *instance,
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, &supported_features,
                             &properties);
-
-   /* G18: the D3D UMD's WDDM allocations are 4 KiB aligned for the CPU; the
-    * render node checks the 16 KiB physical page and imports whole 16 KiB
-    * pages (agx_g18_bo_import_host_ptr()). */
-   if (pdev->g18)
-      properties.minImportedHostPointerAlignment = 4096;
 
    properties.drmHasRender = os->drm_has_render;
    properties.drmRenderMajor = os->drm_render_major;
@@ -3199,6 +3209,197 @@ fail_fd:
 #endif /* HAVE_LIBDRM */
 
 #ifdef _WIN32
+static VkResult (*hk_win32_base_syncobj_init)(struct vk_device *device,
+                                              struct vk_sync *sync,
+                                              uint64_t initial_value);
+static VkResult (*hk_win32_base_syncobj_move)(struct vk_device *device,
+                                              struct vk_sync *dst,
+                                              struct vk_sync *src);
+
+static void
+hk_win32_clear_host_seq(struct vk_device *vk_dev, struct vk_drm_syncobj *sobj)
+{
+   simple_mtx_lock(&vk_dev->host_seq_mtx);
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq_seen = 0;
+   sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
+   sobj->host_seq_gen++;
+   if (unlikely(sobj->host_seq_gen == 0))
+      sobj->host_seq_gen = 1;
+   simple_mtx_unlock(&vk_dev->host_seq_mtx);
+}
+
+static VkResult
+hk_win32_syncobj_init(struct vk_device *vk_dev, struct vk_sync *sync,
+                      uint64_t initial_value)
+{
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_SHAREABLE))
+      return hk_win32_base_syncobj_init(vk_dev, sync, initial_value);
+
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+   const bool is_timeline = (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) != 0;
+
+   sobj->host_seq_src = NULL;
+   sobj->host_seq_value = 0;
+   sobj->host_seq_seen = 0;
+   sobj->host_seq_gen = 0;
+   sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
+
+   int err = agx_d3dkmt_syncobj_create_shared(&dev->dev, is_timeline,
+                                              initial_value, &sobj->syncobj);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_create_shared failed: errno=%d",
+                       errno);
+   }
+
+   /* Mark shared immediately so vk_sync_set_win32_export_params() succeeds and
+    * neither vk_sync nor hk_gpu_waits caches process-local completion state. */
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHARED);
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_move(struct vk_device *vk_dev, struct vk_sync *dst,
+                      struct vk_sync *src)
+{
+   const enum vk_sync_flags dst_flags = vk_sync_get_flags(dst);
+   const enum vk_sync_flags src_flags = vk_sync_get_flags(src);
+
+   if (!((dst_flags | src_flags) & VK_SYNC_IS_SHARED))
+      return hk_win32_base_syncobj_move(vk_dev, dst, src);
+
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *dst_sobj =
+      container_of(dst, struct vk_drm_syncobj, base);
+   struct vk_drm_syncobj *src_sobj =
+      container_of(src, struct vk_drm_syncobj, base);
+
+   hk_win32_clear_host_seq(vk_dev, dst_sobj);
+   hk_win32_clear_host_seq(vk_dev, src_sobj);
+
+   int err = agx_d3dkmt_syncobj_move_binary(
+      &dev->dev, dst_sobj->syncobj, src_sobj->syncobj,
+      (dst_flags & VK_SYNC_IS_SHARED) != 0);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == EIO ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN,
+                       "agx_d3dkmt_syncobj_move_binary failed: errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_set_export_params(struct vk_device *vk_dev,
+                                   struct vk_sync *sync,
+                                   const void *security_attributes,
+                                   uint32_t access, const wchar_t *name)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+
+   int err = agx_d3dkmt_syncobj_set_win32_export_params(
+      &dev->dev, sobj->syncobj, security_attributes, access, name);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_set_win32_export_params failed: "
+                       "errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_export_win32(struct vk_device *vk_dev, struct vk_sync *sync,
+                              void **handle)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+
+   hk_gpu_waits_forget_destroyed(dev, sync, NULL);
+   hk_win32_clear_host_seq(vk_dev, sobj);
+
+   int err = agx_d3dkmt_syncobj_export_win32(&dev->dev, sobj->syncobj, handle);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_export_win32 failed: errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_win32_syncobj_import_win32(struct vk_device *vk_dev, struct vk_sync *sync,
+                              void *handle, const wchar_t *name)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_drm_syncobj *sobj = container_of(sync, struct vk_drm_syncobj, base);
+   const bool is_timeline = (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) != 0;
+
+   hk_gpu_waits_forget_destroyed(dev, sync, NULL);
+   hk_win32_clear_host_seq(vk_dev, sobj);
+
+   int err = agx_d3dkmt_syncobj_import_win32(&dev->dev, sobj->syncobj,
+                                             is_timeline, handle, name);
+   if (err < 0) {
+      return vk_errorf(dev,
+                       errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "agx_d3dkmt_syncobj_import_win32 failed: errno=%d",
+                       errno);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetPhysicalDeviceExternalFenceProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
+   VkExternalFenceProperties *pExternalFenceProperties)
+{
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
+
+   if (pExternalFenceInfo->handleType ==
+          VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
+       pdev->syncobj_sync_type.import_win32_handle &&
+       pdev->syncobj_sync_type.export_win32_handle) {
+      pExternalFenceProperties->exportFromImportedHandleTypes =
+         VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+      pExternalFenceProperties->compatibleHandleTypes =
+         VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+      pExternalFenceProperties->externalFenceFeatures =
+         VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT |
+         VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+      return;
+   }
+
+   vk_common_GetPhysicalDeviceExternalFenceProperties(
+      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetPhysicalDeviceExternalFencePropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
+   VkExternalFenceProperties *pExternalFenceProperties)
+{
+   hk_GetPhysicalDeviceExternalFenceProperties(
+      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
 VkResult
 hk_create_win_physical_device(struct vk_instance *_instance,
                               const struct agx_kmt_luid *luid,
@@ -3250,6 +3451,18 @@ hk_create_win_physical_device(struct vk_instance *_instance,
    os.syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(probe);
    probe->finalize(probe);
 
+   /* Wire Win32 NT-handle external semaphore/fence interop onto the D3DKMT
+    * syncobj type while keeping finish == vk_drm_syncobj_finish so
+    * vk_sync_type_is_drm_syncobj() continues to hold. */
+   hk_win32_base_syncobj_init = os.syncobj_sync_type.init;
+   hk_win32_base_syncobj_move = os.syncobj_sync_type.move;
+   os.syncobj_sync_type.init = hk_win32_syncobj_init;
+   os.syncobj_sync_type.move = hk_win32_syncobj_move;
+   os.syncobj_sync_type.set_win32_export_params =
+      hk_win32_syncobj_set_export_params;
+   os.syncobj_sync_type.export_win32_handle = hk_win32_syncobj_export_win32;
+   os.syncobj_sync_type.import_win32_handle = hk_win32_syncobj_import_win32;
+
    result = hk_physical_device_init_common(instance, pdev, &os);
    if (result != VK_SUCCESS)
       goto fail_agx_device;
@@ -3264,68 +3477,6 @@ fail_agx_device:
 fail_winsys:
    agx_d3dkmt_close_device(&pdev->dev);
 fail_pdev_alloc:
-   vk_free(&instance->vk.alloc, pdev);
-   return result;
-}
-
-/*
- * The g18win render node (\\.\G18Win0): one well-known device, a physical
- * device if it opens, speaks the asahi uAPI and is live. Its own open presets
- * the backend's operations (agx_g18_open_device()), as the other Windows
- * backends do.
- */
-VkResult
-hk_create_g18_physical_device(struct vk_instance *_instance,
-                              struct vk_physical_device **pdev_out)
-{
-   struct hk_instance *instance = (struct hk_instance *)_instance;
-   VkResult result;
-
-   struct hk_physical_device *pdev =
-      vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-   if (pdev == NULL)
-      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   pdev->master_fd = -1;
-   pdev->g18 = true;
-
-   if (!agx_g18_open_device(&pdev->dev)) {
-      vk_free(&instance->vk.alloc, pdev);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
-   if (!agx_open_device(NULL, &pdev->dev)) {
-      agx_g18_close_fd(pdev->dev.fd);
-      vk_free(&instance->vk.alloc, pdev);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
-   /* One node per system: a fixed key for the process-wide heap record
-    * that no adapter LUID (a LowPart/HighPart pair) produces. */
-   struct hk_physical_device_os_info os = {
-      .device_key = UINT64_C(0xffffffff47313857),
-   };
-
-   struct util_sync_provider *probe =
-      agx_g18_sync_provider_create(pdev->dev.fd);
-   if (!probe) {
-      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto fail_agx_device;
-   }
-   os.syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(probe);
-   probe->finalize(probe);
-
-   result = hk_physical_device_init_common(instance, pdev, &os);
-   if (result != VK_SUCCESS)
-      goto fail_agx_device;
-
-   *pdev_out = &pdev->vk;
-   return VK_SUCCESS;
-
-fail_agx_device:
-   /* agx_close_device() releases the render node's pseudo-fd. */
-   agx_close_device(&pdev->dev);
    vk_free(&instance->vk.alloc, pdev);
    return result;
 }
@@ -3367,18 +3518,32 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
  */
 static bool
 hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
-                    uint64_t *available)
+                    uint64_t used, uint64_t *available)
 {
-   /* Bound staleness to half a millisecond, well below a frame even at
-    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+   /* Tier sample reuse by remaining headroom above reserve while invalidating
+    * early whenever this process's heap usage grows significantly:
+    *  - Ample margin (>= reserve above reserve, i.e. >= 2 * reserve): 50 ms
+    *  - Moderate margin (>= reserve / 4 above reserve, e.g. 8 GiB hosts with
+    *    1.25-2 GiB free): 10 ms
+    *  - Tight / swap-backed pressure below reserve / 4 physical margin: live
     */
-   const int64_t lifetime_ns = 500 * 1000;
+   const int64_t ample_ttl_ns = INT64_C(50) * 1000 * 1000;
+   const int64_t moderate_ttl_ns = INT64_C(10) * 1000 * 1000;
+   const uint64_t ample_max_delta = UINT64_C(64) << 20;
+   const uint64_t moderate_max_delta = UINT64_C(32) << 20;
+
    simple_mtx_lock(&pdev->budget_sample.lock);
    const int64_t now = os_time_get_nano();
    const int64_t then = pdev->budget_sample.when_ns;
+   const int64_t ttl_ns = pdev->budget_sample.ttl_ns;
+   const uint64_t used_at_sample = pdev->budget_sample.used_at_sample;
+   const uint64_t invalidate_delta = pdev->budget_sample.invalidate_delta;
+   const bool usage_within_delta =
+      used <= used_at_sample || used - used_at_sample < invalidate_delta;
+
    bool ok = true;
-   if (then > 0 && now >= then && now - then < lifetime_ns &&
-       pdev->budget_sample.available / 2 > reserve) {
+   if (then > 0 && ttl_ns > 0 && now >= then && now - then < ttl_ns &&
+       usage_within_delta) {
       *available = pdev->budget_sample.available;
    } else {
       uint64_t avail_ram = 0;
@@ -3406,9 +3571,29 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
             }
          }
       }
-      /* Only reuse cached samples when physical RAM itself has ample margin
-       * above the reserve, so swap-backed or near-floor pressure stays live. */
-      pdev->budget_sample.when_ns = (ok && avail_ram / 2 > reserve) ? now : 0;
+
+      /* Bound the reuse tier by the smaller of physical RAM margin and
+       * effective (swap/cgroup-clamped) margin so swap-backed or near-floor
+       * pressure stays live. */
+      int64_t next_ttl_ns = 0;
+      uint64_t next_delta = 0;
+      if (ok && avail_ram > reserve && *available > reserve) {
+         const uint64_t phys_margin = avail_ram - reserve;
+         const uint64_t eff_margin = *available - reserve;
+         const uint64_t min_margin = MIN2(phys_margin, eff_margin);
+         if (min_margin >= reserve) {
+            next_ttl_ns = ample_ttl_ns;
+            next_delta = MIN2(min_margin / 4, ample_max_delta);
+         } else if (min_margin >= reserve / 4) {
+            next_ttl_ns = moderate_ttl_ns;
+            next_delta = MIN2(min_margin / 4, moderate_max_delta);
+         }
+      }
+
+      pdev->budget_sample.when_ns = next_ttl_ns > 0 ? now : 0;
+      pdev->budget_sample.ttl_ns = next_ttl_ns;
+      pdev->budget_sample.used_at_sample = used;
+      pdev->budget_sample.invalidate_delta = next_delta;
       if (ok)
          pdev->budget_sample.available = *available;
    }
@@ -3470,13 +3655,25 @@ hk_GetPhysicalDeviceMemoryProperties2(
             uint64_t budget = allocated;
             const uint64_t reserve = hk_memory_reserve();
             uint64_t available;
-            if (hk_budget_available(pdev, reserve, &available)) {
+            if (hk_budget_available(pdev, reserve, used, &available)) {
                if (available < reserve) {
                   budget = used - MIN2(used, reserve - available);
                } else {
                   /* Round only the additional headroom to MiB. */
+                  uint64_t headroom_avail = available - reserve;
+#ifdef _WIN32
+                  /* Clamp available headroom by live KMD backing-pool free
+                   * bytes (carveout + elastic headroom) without double-
+                   * subtracting the OS RAM reserve from the dedicated pool. */
+                  uint64_t kmd_pool_free = 0;
+                  if (pdev->d3dkmt &&
+                      agx_d3dkmt_query_pool_free_bytes(&pdev->dev,
+                                                       &kmd_pool_free)) {
+                     headroom_avail = MIN2(headroom_avail, kmd_pool_free);
+                  }
+#endif
                   const uint64_t headroom = vk_physical_device_heap_budget(
-                     available - reserve, 0.9f, heap->size, 0);
+                     headroom_avail, 0.9f, heap->size, 0);
                   budget = used + headroom;
                }
                const uint64_t app_limit = hk_heap_app_limit(heap, internal);

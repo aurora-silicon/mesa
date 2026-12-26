@@ -361,8 +361,8 @@ agx_ioto_g17g_resource_program_compose_classes(
    if (body_size > SIZE_MAX - fixed_size)
       return false;
    const size_t size = body_size + fixed_size;
-   if (capacity < size || size > UINT64_C(0x1000000000000) ||
-       program_va > UINT64_C(0x1000000000000) - size)
+   if (capacity < size || (uint64_t)size > UINT64_C(0x1000000000000) ||
+       program_va > UINT64_C(0x1000000000000) - (uint64_t)size)
       return false;
 
    uint8_t *staged = malloc(size);
@@ -457,8 +457,8 @@ g17p_resource_program_compose(
                         sizeof(g17p_default_profile_prefix) + copies_size +
                         terminal_protocol_size +
                          suffix.length;
-   if (capacity < total || total > UINT64_C(0x1000000000000) ||
-       program_va > UINT64_C(0x1000000000000) - total)
+   if (capacity < total || (uint64_t)total > UINT64_C(0x1000000000000) ||
+       program_va > UINT64_C(0x1000000000000) - (uint64_t)total)
       return false;
 
    uint8_t *staged = malloc(total);
@@ -738,8 +738,8 @@ agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
    if (body_size > SIZE_MAX - fixed_size)
       return false;
    const size_t size = body_size + fixed_size;
-   if (capacity < size || size > UINT64_C(0x1000000000000) ||
-       program_va > UINT64_C(0x1000000000000) - size)
+   if (capacity < size || (uint64_t)size > UINT64_C(0x1000000000000) ||
+       program_va > UINT64_C(0x1000000000000) - (uint64_t)size)
       return false;
 
    /* Write directly into output when it does not overlap body (all validation
