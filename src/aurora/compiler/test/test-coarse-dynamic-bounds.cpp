@@ -1278,4 +1278,298 @@ TEST_F(CoarseDynamicBounds, NeverClonesTextureOps)
    ralloc_free(b.shader);
 }
 
+TEST_F(CoarseDynamicBounds, RejectsPostDivergentBreakLoopCounterSubgroupCluster)
+{
+   /* Part 1: Loop-header counter X exiting a loop via a divergent break has
+    * def->divergent == false, yet diverges at the reconverged post-loop block.
+    * A post-loop bounds cluster containing a subgroup op (ballot) must NOT be
+    * treated as cond_uniform and must be rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "post div-break ballot");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *count = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+
+      nir_def *x = nir_ishl_imm(&b, &iv_phi->def, 6);
+
+      /* Divergent break causes loop->divergent_break = true while keeping
+       * iv_phi and x uniform at their definition site in the loop header. */
+      nir_push_if(&b, nir_ieq(&b, tid, &iv_phi->def));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, latch, next_iv);
+      nir_pop_loop(&b, loop);
+
+      nir_block *after_loop = nir_cursor_current_block(b.cursor);
+      nir_def *lim = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 3));
+      nir_def *acc = zero;
+      for (unsigned i = 0; i < 4; i++) {
+         if (i == 2) {
+            nir_def *mask = nir_ballot(&b, 1, 32, nir_ine_imm(&b, acc, 0));
+            acc = nir_iadd(&b, acc, mask);
+         }
+         nir_def *off = nir_iadd_imm(&b, x, i * 16);
+         nir_def *v = emit_load_agx(&b, buf_ptr, off, 2);
+         nir_def *c = nir_ult(&b, off, lim);
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 0), zero));
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 1), zero));
+      }
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before post div-break ballot");
+      EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after post div-break ballot");
+
+      EXPECT_FALSE(x->divergent);
+      EXPECT_FALSE(after_loop->divergent);
+      EXPECT_TRUE(nir_def_is_divergent_at_use_block(x, after_loop));
+
+      unsigned ballots = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_ballot)
+               ballots++;
+         }
+      }
+      EXPECT_EQ(ballots, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: Inside an outer loop (so in_loop == true does not reject on its
+    * own), an inner loop-header counter exiting via a divergent break feeds a
+    * post-inner-loop bounds cluster containing a quad derivative (ddx).
+    * Must be rejected because cond_uniform is false at entry_block. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "outer-loop post div-break ddx");
+      b.shader->info.internal = false;
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *outer_cnt = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *inner_cnt = nir_load_preamble(&b, 1, 32, .base = 18);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *frag_x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *outer_pre = nir_cursor_current_block(b.cursor);
+      nir_loop *outer_loop = nir_push_loop(&b);
+
+      nir_phi_instr *outer_iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&outer_iv->instr, &outer_iv->def, 1, 32);
+      nir_phi_instr_add_src(outer_iv, outer_pre, zero);
+      nir_builder_instr_insert(&b, &outer_iv->instr);
+
+      nir_phi_instr *outer_acc = nir_phi_instr_create(b.shader);
+      nir_def_init(&outer_acc->instr, &outer_acc->def, 1, 32);
+      nir_phi_instr_add_src(outer_acc, outer_pre, zero);
+      nir_builder_instr_insert(&b, &outer_acc->instr);
+
+      nir_block *inner_pre = nir_cursor_current_block(b.cursor);
+      nir_loop *inner_loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, inner_pre, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+
+      nir_def *x = nir_ishl_imm(&b, &iv_phi->def, 6);
+
+      nir_push_if(&b, nir_flt(&b, frag_x, nir_u2f32(&b, &iv_phi->def)));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, inner_cnt));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *inner_latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, inner_latch, next_iv);
+      nir_pop_loop(&b, inner_loop);
+
+      nir_block *after_inner = nir_cursor_current_block(b.cursor);
+      nir_def *lim = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 3));
+      nir_def *acc = &outer_acc->def;
+      for (unsigned i = 0; i < 4; i++) {
+         if (i == 2) {
+            nir_def *dx = nir_ddx(&b, nir_u2f32(&b, acc));
+            acc = nir_iadd(&b, acc, nir_f2u32(&b, dx));
+         }
+         nir_def *off = nir_iadd_imm(&b, x, i * 16);
+         nir_def *v = emit_load_agx(&b, buf_ptr, off, 2);
+         nir_def *c = nir_ult(&b, off, lim);
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 0), zero));
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 1), zero));
+      }
+
+      nir_def *next_outer = nir_iadd_imm(&b, &outer_iv->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_outer, outer_cnt));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *outer_latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(outer_iv, outer_latch, next_outer);
+      add_latch_phi_src(outer_acc, outer_latch, acc);
+      nir_pop_loop(&b, outer_loop);
+
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before outer-loop post div-break ddx");
+      EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after outer-loop post div-break ddx");
+
+      EXPECT_FALSE(x->divergent);
+      EXPECT_FALSE(after_inner->divergent);
+      EXPECT_TRUE(nir_def_is_divergent_at_use_block(x, after_inner));
+
+      unsigned ddx_count = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_ddx)
+               ddx_count++;
+         }
+      }
+      EXPECT_EQ(ddx_count, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 3: Same scenario for best_rep (a non-preamble loop-header remainder
+    * exiting a divergent-break inner loop inside an outer loop) with a uniform
+    * X and a subgroup op (ballot) in the post-inner-loop cluster. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "outer-loop post div-break rep ballot");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *outer_cnt = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *inner_cnt = nir_load_preamble(&b, 1, 32, .base = 18);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 20);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 22);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *outer_pre = nir_cursor_current_block(b.cursor);
+      nir_loop *outer_loop = nir_push_loop(&b);
+
+      nir_phi_instr *outer_iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&outer_iv->instr, &outer_iv->def, 1, 32);
+      nir_phi_instr_add_src(outer_iv, outer_pre, zero);
+      nir_builder_instr_insert(&b, &outer_iv->instr);
+
+      nir_phi_instr *outer_acc = nir_phi_instr_create(b.shader);
+      nir_def_init(&outer_acc->instr, &outer_acc->def, 1, 32);
+      nir_phi_instr_add_src(outer_acc, outer_pre, zero);
+      nir_builder_instr_insert(&b, &outer_acc->instr);
+
+      nir_block *inner_pre = nir_cursor_current_block(b.cursor);
+      nir_loop *inner_loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, inner_pre, zero);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+
+      nir_phi_instr *rem_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&rem_phi->instr, &rem_phi->def, 1, 32);
+      nir_phi_instr_add_src(rem_phi, inner_pre, buf_sz);
+      nir_builder_instr_insert(&b, &rem_phi->instr);
+
+      nir_push_if(&b, nir_ieq(&b, tid, &iv_phi->def));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_def *next_rem = nir_usub_sat(&b, &rem_phi->def, nir_imm_int(&b, 32));
+      nir_push_if(&b, nir_uge(&b, next_iv, inner_cnt));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *inner_latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv_phi, inner_latch, next_iv);
+      add_latch_phi_src(rem_phi, inner_latch, next_rem);
+      nir_pop_loop(&b, inner_loop);
+
+      nir_block *after_inner = nir_cursor_current_block(b.cursor);
+      nir_def *lim = nir_usub_sat(&b, &rem_phi->def, nir_imm_int(&b, 3));
+      nir_def *acc = &outer_acc->def;
+      for (unsigned i = 0; i < 4; i++) {
+         if (i == 2) {
+            nir_def *mask = nir_ballot(&b, 1, 32, nir_ine_imm(&b, acc, 0));
+            acc = nir_iadd(&b, acc, mask);
+         }
+         nir_def *off = nir_iadd_imm(&b, x, i * 16);
+         nir_def *v = emit_load_agx(&b, buf_ptr, off, 2);
+         nir_def *c = nir_ult(&b, off, lim);
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 0), zero));
+         acc = nir_iadd(&b, acc, nir_bcsel(&b, c, nir_channel(&b, v, 1), zero));
+      }
+
+      nir_def *next_outer = nir_iadd_imm(&b, &outer_iv->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_outer, outer_cnt));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *outer_latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(outer_iv, outer_latch, next_outer);
+      add_latch_phi_src(outer_acc, outer_latch, acc);
+      nir_pop_loop(&b, outer_loop);
+
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1);
+
+      nir_validate_shader(b.shader, "before outer-loop post div-break rep");
+      EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after outer-loop post div-break rep");
+
+      EXPECT_FALSE(rem_phi->def.divergent);
+      EXPECT_FALSE(after_inner->divergent);
+      EXPECT_TRUE(nir_def_is_divergent_at_use_block(&rem_phi->def, after_inner));
+
+      unsigned ballots = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_ballot)
+               ballots++;
+         }
+      }
+      EXPECT_EQ(ballots, 1u);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

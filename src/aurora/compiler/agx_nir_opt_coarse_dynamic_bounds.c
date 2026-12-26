@@ -1445,8 +1445,9 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
       return false;
 
    const bool cond_uniform =
-      (!has_x || !group->x.def->divergent) &&
-      (best_rep_preamble || !best_rep.def->divergent);
+      (!has_x || !nir_def_is_divergent_at_use_block(group->x.def, entry_block)) &&
+      (best_rep_preamble ||
+       !nir_def_is_divergent_at_use_block(best_rep.def, entry_block));
    const bool in_loop = enclosing_loop(first_node) != NULL;
 
    /* Constant-offset / remainder-direct checks (CHECK_BOUNDS_IMM) outside
@@ -1584,6 +1585,8 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
       in_loop ? COARSE_DYN_MAX_UNI_LIVE_OUTS_LOOP
               : COARSE_DYN_MAX_UNI_LIVE_OUTS_FLAT;
 
+   nir_block *exit_block =
+      merge_block ? merge_block : nir_cf_node_as_block(last_node);
    unsigned span_instrs = 0;
    unsigned div_live_outs = 0;
    unsigned uni_live_outs = 0;
@@ -1629,10 +1632,12 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
 
                   unsigned weight =
                      DIV_ROUND_UP(def->bit_size, 32u) * def->num_components;
-                  /* A value produced under a divergent guard joins at a
-                   * divergent phi (occupying GPRs) even if the producer
-                   * itself was convergent before versioning. */
-                  if (def->divergent || !cond_uniform) {
+                  /* A value produced under a divergent guard or escaping an
+                   * inner divergent-break loop joins at a divergent phi
+                   * (occupying GPRs) even if the producer itself was convergent
+                   * at its definition site. */
+                  if (!cond_uniform ||
+                      nir_def_is_divergent_at_use_block(def, exit_block)) {
                      div_live_outs += weight;
                      if (div_live_outs > max_div_live_outs)
                         return false;
