@@ -1276,3 +1276,279 @@ TEST(SpillStore, LoopDefinedValueSpilledOutsideStaysOutsideLoop)
    EXPECT_EQ(branch_stores, 2u);
    ralloc_free(mem);
 }
+
+TEST(SpillStoreDse, EliminatesUnreadSpillStoresAndShrinksScratchFrame)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+   key.has_scratch = true;
+   struct agx_shader_info out = {};
+   out.scratch_size = 32;
+   out.agx3_spectpr_scratch_size = 48;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->spill_base_B = 16;
+   b->shader->scratch_size_B = 32;
+   b->shader->agx3_atomic_return_tps_half = 16;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   const agx_index r0 = agx_register(0, AGX_SIZE_32);
+   const agx_index r2 = agx_register(2, AGX_SIZE_32);
+   const agx_index r4 = agx_register(4, AGX_SIZE_32);
+   const agx_index r6 = agx_register(6, AGX_SIZE_32);
+   const agx_index r8 = agx_register(8, AGX_SIZE_32);
+
+   /* User scratch below spill_base_B (#0) and live spill slot (#16). */
+   b->cursor = agx_after_block(entry);
+   agx_iadd_to(b, r4, r0, r2, 0);
+   agx_stack_store(b, r4, agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_stack_store(b, r4, agx_immediate(16), AGX_FORMAT_I32, 1);
+
+   /* Unread spill store (#24) and locally-forwarded spill slot (#28) in loop. */
+   b->cursor = agx_after_block(loop);
+   agx_iadd_to(b, r6, r4, r2, 0);
+   agx_stack_store(b, r6, agx_immediate(24), AGX_FORMAT_I32, 1);
+   agx_stack_store(b, r6, agx_immediate(28), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, r8, agx_immediate(28), AGX_FORMAT_I32, 1);
+   agx_unit_test(b, r8);
+
+   b->cursor = agx_after_block(exit);
+   agx_stack_load_to(b, r8, agx_immediate(16), AGX_FORMAT_I32, 1);
+   agx_unit_test(b, r8);
+
+   agx_opt_register_cache(b->shader);
+
+   unsigned entry_stores = 0, loop_stores = 0, loads = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            entry_stores += block == entry;
+            loop_stores += block == loop;
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+         }
+      }
+   }
+
+   /* User scratch (#0) and live spill (#16) stay; dead loop spills (#24, #28)
+    * are deleted and the static TPS frame + atomic return word shrink to 20B. */
+   EXPECT_EQ(entry_stores, 2u);
+   EXPECT_EQ(loop_stores, 0u);
+   EXPECT_EQ(loads, 1u);
+   EXPECT_EQ(b->shader->scratch_size_B, 20u);
+   EXPECT_EQ(out.scratch_size, 20u);
+   EXPECT_EQ(b->shader->agx3_atomic_return_tps_half, 10u);
+   EXPECT_EQ(out.agx3_spectpr_scratch_size, 36u);
+   ralloc_free(mem);
+}
+
+TEST(SpillStoreDse, FailsClosedOnDynamicStackLoadOrStackAdjust)
+{
+   for (int mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      key.has_scratch = true;
+      struct agx_shader_info out = {};
+      out.scratch_size = 32;
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 16;
+      b->shader->scratch_size_B = 32;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      const agx_index r0 = agx_register(0, AGX_SIZE_32);
+      const agx_index r2 = agx_register(2, AGX_SIZE_32);
+      const agx_index r4 = agx_register(4, AGX_SIZE_32);
+
+      agx_iadd_to(b, r4, r0, r2, 0);
+      agx_stack_store(b, r4, agx_immediate(24), AGX_FORMAT_I32, 1);
+      if (mode == 0) {
+         agx_stack_load_to(b, r2, r0, AGX_FORMAT_I32, 1);
+         agx_unit_test(b, r2);
+      } else {
+         agx_stack_adjust(b, 8);
+      }
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned stores = 0;
+      agx_foreach_instr_global(b->shader, I)
+         stores += I->op == AGX_OPCODE_STACK_STORE;
+
+      EXPECT_EQ(stores, 1u);
+      EXPECT_EQ(b->shader->scratch_size_B, 32u);
+      EXPECT_EQ(out.scratch_size, 32u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(RematOnlyLoopRepeat, RepeatsCoveredInLoopPureAluAnd2HopWithoutScratch)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->occupancy_remat_cap = 16;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(body, header);
+   agx_block_add_successor(header, exit);
+
+   /* Pre-loop: base, m, c stay live across the entire loop; `delta` dies
+    * before the loop, so `f0 = ffma(m, fadd(base, k0), k1)` requires 2-hop
+    * leaf expansion, while `f1 = ffma(base, m, c)` is a 3-leaf covered ALU. */
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index m = agx_dfdx(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index c = agx_dfdx(b, agx_uniform(4, AGX_SIZE_32));
+   agx_index k0 = agx_mov_imm(b, 32, 0xbd23d70a);
+   agx_index k1 = agx_mov_imm(b, 32, 0x3d23d70a);
+   agx_index delta = agx_fadd(b, base, k0);
+   agx_index f0 = agx_ffma(b, m, delta, k1);
+   agx_index f1 = agx_ffma(b, base, m, c);
+
+   /* Inside the loop, 4 extra live values plus base/m/c (14 halves) push peak
+    * over the 16-half cap unless f0 and f1 are dropped at the header and
+    * recomputed at their uses inside the loop. */
+   b->cursor = agx_after_block(body);
+   agx_index p[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(p); ++i)
+      p[i] = agx_dfdx(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+   for (unsigned i = 0; i < ARRAY_SIZE(p); ++i)
+      agx_unit_test(b, p[i]);
+   agx_unit_test(b, f0);
+   agx_unit_test(b, f1);
+   agx_unit_test(b, base);
+   agx_unit_test(b, m);
+   agx_unit_test(b, c);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, base);
+   agx_unit_test(b, m);
+   agx_unit_test(b, c);
+
+   agx_compute_liveness(b->shader);
+   const unsigned demand_before = agx_calc_register_demand(b->shader, false);
+   EXPECT_GT(demand_before, 16u);
+
+   agx_spill(b->shader, 16, true);
+   agx_compute_liveness(b->shader);
+   const unsigned demand_after = agx_calc_register_demand(b->shader, false);
+
+   EXPECT_FALSE(b->shader->remat_fallback_spilled);
+   EXPECT_FALSE(b->shader->has_spill_pcopy_reserved);
+   EXPECT_LT(demand_after, demand_before);
+
+   unsigned memory = 0, body_ffma = 0, body_fadd = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_src(I, s)
+            memory += I->src[s].memory;
+         agx_foreach_dest(I, d)
+            memory += I->dest[d].memory;
+         if (block == body) {
+            body_ffma += I->op == AGX_OPCODE_FFMA;
+            body_fadd += I->op == AGX_OPCODE_FADD;
+         }
+      }
+   }
+   EXPECT_EQ(memory, 0u);
+   EXPECT_GE(body_ffma, 2u);
+   EXPECT_GE(body_fadd, 1u);
+   ralloc_free(mem);
+}
+
+TEST(RematOnlyLoopRepeat, PreservesInLoopSfuAndDeviceLoad)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->occupancy_remat_cap = 16;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(body, header);
+   agx_block_add_successor(header, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index inv = agx_rcp(b, base);
+   agx_index ld = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_i = agx_device_load_to(
+      b, ld, agx_uniform(4, AGX_SIZE_64), agx_immediate(0), AGX_FORMAT_I32, 1,
+      0, false);
+   ld_i->memory_can_reorder = true;
+
+   b->cursor = agx_after_block(body);
+   agx_index p[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(p); ++i)
+      p[i] = agx_dfdx(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+   for (unsigned i = 0; i < ARRAY_SIZE(p); ++i)
+      agx_unit_test(b, p[i]);
+   agx_unit_test(b, inv);
+   agx_unit_test(b, ld);
+   agx_unit_test(b, base);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, base);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16, true);
+
+   EXPECT_FALSE(b->shader->remat_fallback_spilled);
+   EXPECT_FALSE(b->shader->has_spill_pcopy_reserved);
+
+   unsigned memory = 0, body_rcp = 0, body_dld = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_src(I, s)
+            memory += I->src[s].memory;
+         agx_foreach_dest(I, d)
+            memory += I->dest[d].memory;
+         if (block == body) {
+            body_rcp += I->op == AGX_OPCODE_RCP;
+            body_dld += I->op == AGX_OPCODE_DEVICE_LOAD;
+         }
+      }
+   }
+   EXPECT_EQ(memory, 0u);
+   EXPECT_EQ(body_rcp, 0u);
+   EXPECT_EQ(body_dld, 0u);
+   ralloc_free(mem);
+}
