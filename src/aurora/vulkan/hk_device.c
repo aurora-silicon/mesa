@@ -37,6 +37,10 @@
 #include "aurora/lib/agx3b_grid_helper_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
+#include "util/disk_cache.h"
+#ifdef ENABLE_SHADER_CACHE
+#include "util/disk_cache_os.h"
+#endif
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
@@ -2072,7 +2076,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
          list_inithead(&dev->reopt.new_pending);
-         list_inithead(&dev->reopt.recover_pending);
+         list_inithead(&dev->reopt.recover_used_pending);
+         list_inithead(&dev->reopt.recover_cold_pending);
+         dev->reopt.key_table = NULL;
          dev->reopt.sched_lists_init = true;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
@@ -2204,11 +2210,20 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       util_queue_finish(&dev->reopt.recover_queue);
       util_queue_finish(&dev->reopt.queue);
       hk_device_reopt_drain_pending(dev);
+      if (dev->reopt.key_table) {
+         _mesa_hash_table_destroy(dev->reopt.key_table, NULL);
+         dev->reopt.key_table = NULL;
+      }
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);
       mtx_destroy(&dev->reopt.pause_mtx);
       dev->reopt.initialized = false;
+#ifdef ENABLE_SHADER_CACHE
+      struct disk_cache *disk_cache = hk_device_physical(dev)->vk.disk_cache;
+      if (disk_cache && util_queue_is_initialized(&disk_cache->cache_queue))
+         disk_cache_wait_for_idle(disk_cache);
+#endif
    }
 
    hk_twin_prebuild_finish(dev);

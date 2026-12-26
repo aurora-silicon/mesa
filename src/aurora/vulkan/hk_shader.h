@@ -1405,6 +1405,7 @@ hk_reopt_release(uint32_t *pending_jobs, uint64_t *pending_bytes,
 #define HK_REOPT_HOT_USES            8u
 #define HK_REOPT_RECENT_WINDOW       32768u
 #define HK_REOPT_MAX_PREEMPTS        4u
+#define HK_REOPT_ACTIVE_RENDER_WINDOW_NS (UINT64_C(500) * 1000 * 1000)
 
 enum hk_reopt_tier {
    /* Never executed yet: compile smallest NIR first (SJF) to avoid giant
@@ -1486,6 +1487,7 @@ hk_reopt_outranks(const struct hk_reopt_prio_key *a,
 
 void hk_tier1_reopt_note_use(struct hk_device *dev,
                              struct hk_tier1_reopt *reopt, uint32_t weight);
+void hk_device_reopt_note_submit(struct hk_device *dev);
 void hk_device_reopt_drain_pending(struct hk_device *dev);
 
 /* The custom-border-emulating twin of a shader with a border source, built

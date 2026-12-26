@@ -487,13 +487,19 @@ struct hk_device {
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
-      /* Hotness-prioritized Tier-1 scheduler state (lists and next_seq are
-       * guarded by pause_mtx; use_epoch and hot_*_pending are also read
-       * locklessly by command recording and cooperative preemption checks). */
+      /* Hotness-prioritized Tier-1 scheduler state (lists, key_table, and
+       * next_seq are guarded by pause_mtx; use_epoch, hot_*_pending, and
+       * last_submit_ns are also read/written locklessly by command recording,
+       * queue submission, and cooperative preemption checks). */
       bool sched_lists_init;
       struct list_head new_pending;
-      struct list_head recover_pending;
+      struct list_head recover_used_pending;
+      struct list_head recover_cold_pending;
+      uint32_t recover_used_count;
+      uint32_t recover_tokens;
+      struct hash_table *key_table;
       uint64_t next_seq;
+      uint64_t last_submit_ns;
       uint32_t use_epoch;
       uint32_t hot_new_pending;
       uint32_t hot_recover_pending;

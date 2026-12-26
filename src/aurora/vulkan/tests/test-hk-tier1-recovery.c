@@ -1548,6 +1548,303 @@ cancel_aborts_inflight(void)
    end_one(p);
 }
 
+/* Multiple shaders/pipelines sharing the same Tier 1 cache key deduplicate to
+ * one background compile, fan out the Tier 1 twin to all live followers, and
+ * survive cancelling either a follower or the leader. */
+static void
+dedup_identical_shaders_compile_once(void)
+{
+   step = "dedup identical shaders";
+   new_cache_dir();
+
+   /* 1. Cold creation: N identical VkShaderEXT fragment shaders enqueue 1
+    *    leader job in pending_jobs and compile Tier 1 once for all N. */
+   enum { N = 6 };
+   VkShaderEXT objs[N];
+   begin_run(NORMAL, NULL, 0);
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   for (unsigned i = 0; i < N; i++) {
+      objs[i] = create_object(VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                              hk_tier1_recovery_frag,
+                              sizeof(hk_tier1_recovery_frag), FS_SEED + 50);
+      CHECK(is_fast(object_shader(objs[i]), true));
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.pending_jobs) == 1);
+
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+   finish_background();
+
+   /* Baseline: compiling 1 fragment shader runs at most 2 agx_compile calls
+    * (main + optional first-fan/static-tests); N=6 deduplicated must stay well
+    * below 2*N and recover every object. */
+   CHECK(other_compiles >= 1 && other_compiles <= 2);
+   CHECK(p_atomic_read(&run.dev->reopt.pending_jobs) == 0);
+   for (unsigned i = 0; i < N; i++) {
+      CHECK(is_recovered(object_shader(objs[i])));
+      PROC(DestroyShaderEXT)(run.device, objs[i], NULL);
+   }
+   end_run();
+
+   /* 2. Warm recovery dedup + leader/follower cancellation: capture a Tier 0
+    *    compute blob, then deserialize N copies simultaneously in a fresh run. */
+   new_cache_dir();
+   VkPipeline p;
+   struct hk_api_shader *orig = begin_one(INTERRUPTED, &p);
+   struct blob t0_blob;
+   blob_init(&t0_blob);
+   CHECK(orig->vk.ops->serialize(&run.dev->vk, &orig->vk, &t0_blob));
+   end_one(p);
+
+   begin_run(NORMAL, NULL, 0);
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   struct vk_shader *copies[N] = {0};
+   for (unsigned i = 0; i < N; i++) {
+      CHECK(load(&t0_blob, t0_blob.size, &copies[i]) == VK_SUCCESS);
+      CHECK(is_fast(container_of(copies[i], struct hk_api_shader, vk), true));
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
+
+   /* Cancel one follower and the original leader while paused; surviving
+    * followers must promote a new leader, preserve the reserved job slot, and
+    * still compile exactly once. */
+   copies[1]->ops->destroy(&run.dev->vk, copies[1], NULL);
+   copies[1] = NULL;
+   copies[0]->ops->destroy(&run.dev->vk, copies[0], NULL);
+   copies[0] = NULL;
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
+
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+   finish_background();
+
+   CHECK(other_compiles == 1);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   for (unsigned i = 2; i < N; i++) {
+      struct hk_api_shader *s =
+         container_of(copies[i], struct hk_api_shader, vk);
+      CHECK(is_recovered(s));
+      struct hk_api_shader *twin = p_atomic_read(&s->tier1_twin);
+      CHECK(twin && has_code(twin, reference[0]));
+      copies[i]->ops->destroy(&run.dev->vk, copies[i], NULL);
+   }
+   end_run();
+
+   /* 3. Warm restart hits Tier 1 directly from disk cache with 0 worker work. */
+   begin_run(NORMAL, NULL, 0);
+   for (unsigned i = 0; i < N; i++) {
+      struct vk_shader *warm = NULL;
+      CHECK(load(&t0_blob, t0_blob.size, &warm) == VK_SUCCESS);
+      struct hk_api_shader *s = container_of(warm, struct hk_api_shader, vk);
+      CHECK(!s->is_tier0 && !s->tier1_reopt && has_code(s, reference[0]));
+      warm->ops->destroy(&run.dev->vk, warm, NULL);
+   }
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   end_run();
+   blob_finish(&t0_blob);
+}
+
+/* While the application is actively submitting frames, never-bound COLD
+ * recovered shaders stay deferred (0 background CPU) instead of grinding
+ * recover_queue, while any recovered shader actually bound compiles promptly
+ * (including when woken via a deduplicated follower) and persists to disk. */
+static void
+active_rendering_defers_cold_recovery(void)
+{
+   step = "active rendering defers cold recovery";
+   enum { COUNT = 6 };
+   VkPipeline p[COUNT];
+   VkPipeline gfx;
+   new_cache_dir();
+
+   /* 1. Interrupted run leaves Tier 0 entries without Tier 1 on disk. */
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < COUNT; i++) {
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+      destroy(p[i]);
+   }
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   destroy(gfx);
+   end_run();
+
+   /* 2. Warm run with active frame submissions: loading cached Tier 0 shaders
+    *    defers COLD recovery (0 compiles), then binding one compiles ONLY it. */
+   begin_run(NORMAL, NULL, 0);
+   hk_device_reopt_note_submit(run.dev);
+   for (unsigned i = 0; i < COUNT; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == COUNT + 1);
+
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == COUNT + 1);
+
+   /* Dispatch only p[2]: it leaves recover_cold_pending -> recover_used_pending
+    * and compiles to Tier 1 while the remaining 6 unused shaders stay idle. */
+   hk_device_reopt_note_submit(run.dev);
+   struct hk_api_shader *used = tier0_of(dispatched(p[2]));
+   CHECK(is_fast(used, true));
+   finish_background();
+   CHECK(other_compiles == 1);
+   CHECK(is_recovered(used) && has_code(dispatched(p[2]), reference[2]));
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == COUNT);
+
+   for (unsigned i = 0; i < COUNT; i++)
+      destroy(p[i]);
+   destroy(gfx);
+   end_run();
+
+   /* 3. Verify cooperative active-render yield on an in-flight COLD recover
+    *    compile (seed 0 is still un-recovered on disk!). */
+   begin_run(NORMAL, NULL, 0);
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+   p_atomic_set(&hold_until_abort, true);
+
+   CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
+   const int64_t wait_cold = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_cold)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   hk_device_reopt_note_submit(run.dev);
+   finish_background();
+   CHECK(p_atomic_read(&hold_abort_preempted) == 1);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
+   p_atomic_set(&hold_until_abort, false);
+   destroy(p[0]);
+   end_run();
+
+   /* 4. Next warm run: seed 2 (used in step 2) hits Tier 1 directly from disk
+    *    cache with 0 compiles, while never-used seed 1 stays deferred. */
+   begin_run(NORMAL, NULL, 0);
+   hk_device_reopt_note_submit(run.dev);
+   CHECK(create_compute(2, (struct how){0}, &p[2]) == VK_SUCCESS);
+   struct hk_api_shader *warm2 = compute_shader(p[2]);
+   CHECK(!warm2->is_tier0 && !warm2->tier1_reopt &&
+         has_code(warm2, reference[2]));
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   destroy(p[2]);
+   end_run();
+
+   /* 5. Using a deduplicated follower wakes its deferred COLD leader and
+    *    delivers Tier 1 to both leader and follower with 1 compile. */
+   new_cache_dir();
+   VkPipeline orig_p;
+   struct hk_api_shader *orig_s = begin_one(INTERRUPTED, &orig_p);
+   struct blob t0_blob;
+   blob_init(&t0_blob);
+   CHECK(orig_s->vk.ops->serialize(&run.dev->vk, &orig_s->vk, &t0_blob));
+   end_one(orig_p);
+
+   begin_run(NORMAL, NULL, 0);
+   hk_device_reopt_note_submit(run.dev);
+   struct vk_shader *leader_vk = NULL, *follower_vk = NULL;
+   CHECK(load(&t0_blob, t0_blob.size, &leader_vk) == VK_SUCCESS);
+   CHECK(load(&t0_blob, t0_blob.size, &follower_vk) == VK_SUCCESS);
+   struct hk_api_shader *leader_s =
+      container_of(leader_vk, struct hk_api_shader, vk);
+   struct hk_api_shader *follower_s =
+      container_of(follower_vk, struct hk_api_shader, vk);
+   finish_background();
+   CHECK(!other_compiles && is_fast(leader_s, true) &&
+         is_fast(follower_s, true));
+
+   hk_device_reopt_note_submit(run.dev);
+   hk_tier1_reopt_note_use(run.dev, follower_s->tier1_reopt,
+                           HK_REOPT_USE_WEIGHT_DIRECT);
+   finish_background();
+   CHECK(other_compiles == 1);
+   CHECK(is_recovered(leader_s) && is_recovered(follower_s));
+   CHECK(has_code(p_atomic_read(&leader_s->tier1_twin), reference[0]));
+   CHECK(has_code(p_atomic_read(&follower_s->tier1_twin), reference[0]));
+   follower_vk->ops->destroy(&run.dev->vk, follower_vk, NULL);
+   leader_vk->ops->destroy(&run.dev->vk, leader_vk, NULL);
+   end_run();
+   blob_finish(&t0_blob);
+}
+
+/* Synchronous Tier 1 compute fallback when pending_jobs is full populates the
+ * disk cache so later runs hit Tier 1 directly without recompiling. */
+static void
+sync_compute_fallback_populates_cache(void)
+{
+   step = "sync compute fallback populates cache";
+   enum { FILL = 2 };
+   new_cache_dir();
+   VkPipeline fill[FILL];
+
+   const VkShaderCreateInfoEXT cs_obj_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+      .codeSize = sizeof(hk_tier1_recovery_comp),
+      .pCode = hk_tier1_recovery_comp,
+      .pName = "main",
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges =
+         &(VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 8},
+      .pSpecializationInfo = SPEC(FILL),
+   };
+
+   begin_run(INTERRUPTED, NULL, 0);
+   run.dev->reopt.max_jobs = FILL;
+   for (unsigned i = 0; i < FILL; i++) {
+      CHECK(create_compute(i, (struct how){0}, &fill[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(fill[i]), true));
+   }
+   /* Queue is full: VkShaderEXT (which bypasses vk_pipeline_cache) compiles
+    * Tier 1 synchronously and stores it into the Tier 1 disk cache. */
+   VkShaderEXT overflow_obj;
+   CHECK(PROC(CreateShadersEXT)(run.device, 1, &cs_obj_info, NULL,
+                                &overflow_obj) == VK_SUCCESS);
+   struct hk_api_shader *ov = object_shader(overflow_obj);
+   CHECK(!ov->is_tier0 && !ov->tier1_reopt &&
+         has_code(ov, reference[FILL]));
+   PROC(DestroyShaderEXT)(run.device, overflow_obj, NULL);
+   for (unsigned i = 0; i < FILL; i++)
+      destroy(fill[i]);
+   /* hk_DestroyDevice() flushes disk_cache_wait_for_idle(). */
+   end_run();
+
+   /* A second run creating the same VkShaderEXT (even when pending_jobs is
+    * full again!) must hit hk_tier1_variant_load() with 0 compiles. */
+   begin_run(INTERRUPTED, NULL, 0);
+   run.dev->reopt.max_jobs = FILL;
+   for (unsigned i = 0; i < FILL; i++) {
+      CHECK(create_compute(i, (struct how){0}, &fill[i]) == VK_SUCCESS);
+   }
+   app_compiles = 0;
+   other_compiles = 0;
+   VkShaderEXT warm_obj;
+   CHECK(PROC(CreateShadersEXT)(run.device, 1, &cs_obj_info, NULL,
+                                &warm_obj) == VK_SUCCESS);
+   struct hk_api_shader *loaded = object_shader(warm_obj);
+   CHECK(!loaded->is_tier0 && !loaded->tier1_reopt &&
+         has_code(loaded, reference[FILL]));
+   CHECK(!app_compiles && !other_compiles);
+   PROC(DestroyShaderEXT)(run.device, warm_obj, NULL);
+   for (unsigned i = 0; i < FILL; i++)
+      destroy(fill[i]);
+   end_run();
+}
+
 int
 main(void)
 {
@@ -1574,6 +1871,9 @@ main(void)
    hot_recovered_uses_reopt_pool();
    hot_recovered_requeue_promotes_to_reopt();
    cancel_aborts_inflight();
+   dedup_identical_shaders_compile_once();
+   active_rendering_defers_cold_recovery();
+   sync_compute_fallback_populates_cache();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);
