@@ -247,6 +247,41 @@ check_stencil_oob(void)
    }
 }
 
+static void
+check_early_writes_memory_translucent(void)
+{
+   /* Early fragment tests with memory writes and no coverage updates use
+    * AGX_PASS_TYPE_TRANSLUCENT (pass_type=1 -> bits 31:29 = 0x20000000) paired
+    * with conservative_depth = UNCHANGED (3) in both secondary face words so
+    * hardware ISP executes early-Z before the shader without HSR eliding
+    * memory writes. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
+      struct agx_hal200_draw_state state = vectors[0].state;
+      state.early_fragment_tests = true;
+      state.fragment_writes_memory = true;
+      state.conservative_depth = 0; /* ANY in shader info, overridden by early */
+      state.fragment_control = (UINT32_C(1) << 29) | 0x200u; /* TRANSLUCENT */
+      state.fragment_ti_resources = false;
+
+      struct agx_hal200_draw_state_packed packed;
+      memset(&packed, 0, sizeof(packed));
+      CHECK(agx_hal200_draw_state_pack(chips[i], &state, &packed));
+
+      /* Secondary record at +0x4c: [0]=header, [1]=secondary_control,
+       * [2]=front face_2, [3]=back face_2. */
+      uint32_t sec[5];
+      memcpy(sec, &packed.bind_group[0x4c], sizeof(sec));
+      CHECK((sec[1] >> 29) == 1u);
+      CHECK(((sec[2] >> 22) & 3u) == 3u);
+      CHECK(((sec[3] >> 22) & 3u) == 3u);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -445,6 +480,7 @@ main(int argc, char **argv)
    check_nr_bindings();
    check_frag_chip();
    check_stencil_oob();
+   check_early_writes_memory_translucent();
 
    return failures != 0;
 }

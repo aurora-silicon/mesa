@@ -495,7 +495,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    unsigned colour_classes = 0;
    bool interlock = false;
    bool staging_known = true;
-   bool reads_tib = false, writes_sample_mask = false,
+   bool reads_tib = false, writes_sample_mask = false, writes_memory = false,
         disable_tri_merging = false, tag_write_disable = true;
    bool sampled_fragment = false;
    bool msaa_tri_merge_safe = fragment;
@@ -525,6 +525,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
               part->info.agx3_spectpr_scratch_size);
       reads_tib |= part->info.reads_tib;
       writes_sample_mask |= part->info.writes_sample_mask;
+      writes_memory |= part->info.writes_memory;
       disable_tri_merging |= part->info.disable_tri_merging;
       msaa_tri_merge_safe &= part->info.msaa_tri_merge_safe;
       linked->uses_base_param |= part->info.uses_base_param;
@@ -880,6 +881,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       if (tag_write_disable) {
          reads_tib = false;
          writes_sample_mask = false;
+         writes_memory = false;
          linked->no_op = true;
       }
 
@@ -888,7 +890,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          (prolog && prolog->info.reads_tib) ||
          (epilog && main && main->info.reads_tib);
       linked->translucent_only_for_unwritten_rts =
-         !tag_write_disable && colour_part &&
+         !tag_write_disable && !writes_memory && colour_part &&
          colour_part->info.translucent_only_for_unwritten_rts &&
          !non_colour_reads_tib;
       linked->color_rts_written =
@@ -904,6 +906,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
             cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT;
          else if (writes_sample_mask)
             cfg.pass_type = AGX_PASS_TYPE_PUNCH_THROUGH;
+         else if (writes_memory)
+            cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT;
          else
             cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
       }

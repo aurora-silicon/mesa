@@ -27971,9 +27971,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (info->stage == MESA_SHADER_FRAGMENT) {
       /* Coverage updates also embed the raster sample count, even when the
        * application shades once per pixel. These include SampleMask writes,
-       * discards, and early tests or late tests guarding memory writes. */
+       * discards, late tests guarding memory writes, and forced-early depth or
+       * stencil exports; forced-early memory writes without discard or Z/S
+       * exports rely on hardware ISP early-Z and emit no sample_mask update. */
       const bool coverage_updates = nir->info.fs.uses_discard ||
-         nir->info.writes_memory ||
+         (!nir->info.fs.early_fragment_tests && nir->info.writes_memory) ||
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) ||
          (nir->info.fs.early_fragment_tests &&
           (nir->info.outputs_written &
