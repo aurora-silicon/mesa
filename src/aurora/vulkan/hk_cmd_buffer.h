@@ -6816,6 +6816,10 @@ struct hk_cmd_buffer {
     * render-pass attachments recorded in this command buffer. */
    struct agx_primary_write_set primary_reads;
 
+   /* Non-NULL on synthetic intra-CB storage-decomp slices: points back to the
+    * source user command buffer that owns uploader/VDM/Ioto/primary_reads BOs. */
+   const struct hk_cmd_buffer *slice_source;
+
    /* Version-6 contract: nesting of driver-owned helper writes (events,
     * queries, indirect-draw setup) whose destination is proven to lie in a
     * never-shared driver BO. */

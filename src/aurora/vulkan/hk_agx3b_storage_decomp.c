@@ -4546,6 +4546,7 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
 
    slice->uses_heap = source->uses_heap;
    slice->sync.heap_pass = source->sync.heap_pass;
+   slice->slice_source = source;
    if (is_first) {
       slice->sync.has_unordered_start_ts = source->sync.has_unordered_start_ts;
       slice->sync.has_gpu_query_reset = source->sync.has_gpu_query_reset;

@@ -657,7 +657,8 @@ hk_lazy_twin_patch_alloc_bytes(struct hk_lazy_twin_patch_alloc *alloc,
    if (!alloc->bo || off > alloc->capacity || size > alloc->capacity - off) {
       const uint32_t bo_size = MAX2(HK_CMD_BO_SIZE, ALIGN_POT(size, 4096u));
       const enum agx_bo_flags flags =
-         AGX_BO_LOW_VA | (alloc->cached ? AGX_BO_WRITEBACK : 0);
+         AGX_BO_LOW_VA | (alloc->cached ? AGX_BO_WRITEBACK : 0) |
+         (alloc->dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
       struct agx_bo *bo =
          agx_bo_create(&alloc->dev->dev, bo_size, 0, flags,
                        "Lazy twin patch USC");
@@ -670,6 +671,8 @@ hk_lazy_twin_patch_alloc_bytes(struct hk_lazy_twin_patch_alloc *alloc,
       }
       if (alloc->bo && alloc->cached && alloc->offset)
          util_flush_inval_range_no_fence(alloc->map, alloc->offset);
+      if (alloc->bo && alloc->offset && alloc->dev->dev.primary_write_contract)
+         (void)agx_bo_sync_for_device(alloc->bo, 0, alloc->offset);
       util_dynarray_append(&alloc->cmd->lazy_twin_bos, bo);
       alloc->bo = bo;
       alloc->map = map;
@@ -1615,6 +1618,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 
    if (res == VK_SUCCESS && alloc.bo && alloc.cached && alloc.offset)
       util_flush_inval_range_no_fence(alloc.map, alloc.offset);
+   if (res == VK_SUCCESS && alloc.bo && alloc.offset &&
+       dev->dev.primary_write_contract)
+      (void)agx_bo_sync_for_device(alloc.bo, 0, alloc.offset);
 
    if (res == VK_SUCCESS && staged_count) {
       u_rwlock_wrlock(&dev->host_alias.patch_lock);
@@ -1677,8 +1683,10 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          }
       }
       __sync_synchronize();
-      if (alloc.cached || util_has_cache_ops())
-         util_post_flush_fence();
+      /* Always drain CPU stores (including write-combined launch-record and
+       * lazy-twin USC writes on Windows ARM64EC where both alloc.cached and
+       * util_has_cache_ops() are false) before releasing patch_lock. */
+      util_post_flush_fence();
       if (p_atomic_read(&cmd->pack_gen))
          p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
       u_rwlock_wrunlock(&dev->host_alias.patch_lock);
@@ -2241,6 +2249,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
    cmd->primary_reads = (struct agx_primary_write_set){ .observed = true };
+   cmd->slice_source = NULL;
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -3429,6 +3438,8 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
       list_for_each_entry(const struct hk_vdm_allocation, allocation,
                           &cmd->vdm_allocations, link) {
          const struct agx_bo *backing = hk_vdm_allocation_bo(allocation);
+         if (backing && (backing->flags & AGX_BO_NO_CPU_MAP))
+            continue;
          const bool is_explicit =
             backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
          size_t size =
@@ -3499,6 +3510,18 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
       if (size && !hk_explicit_range_append(ranges, bo->va->addr, size,
                                             bo->va->addr,
                                             bo->va->addr + bo->size, true))
+         return false;
+   }
+
+   util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bop) {
+      const struct agx_bo *bo = *bop;
+      if (!bo || !bo->va || !bo->size ||
+          (bo->flags & AGX_BO_NO_CPU_MAP) ||
+          !(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+         continue;
+      if (!hk_explicit_range_append(ranges, bo->va->addr, bo->size,
+                                    bo->va->addr, bo->va->addr + bo->size,
+                                    true))
          return false;
    }
 
@@ -12404,6 +12427,10 @@ hk_agx3_indirect_ioto_prepare(
       };
    }
 
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+
    *ioto_template_gpu = tmpl.gpu;
    *ioto_copy_dwords = copy_B / 4u;
    *ioto_stride_B = ALIGN_POT(l->length, AGX_IOTO_PROGRAM_ALIGNMENT);
@@ -12637,6 +12664,10 @@ hk_agx3_indirect_state_ioto_prepare(
          .short_mask = rel->short_mask,
       };
    }
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    *ioto_template_gpu = tmpl.gpu;
    *ioto_copy_dwords = copy_B / 4u;
@@ -12980,6 +13011,10 @@ hk_agx3d_indirect_ioto_prepare(
       memset((uint8_t *)tmpl.cpu + ce->len, 0, copy_B - ce->len);
    memcpy(tmpl.cpu, cache->bytes[slot], ce->len);
    agx3d_ioto_apply_range_patch((uint8_t *)tmpl.cpu, &ce->patch, first_addrs);
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    *ioto_template_gpu = tmpl.gpu;
    *ioto_copy_dwords = copy_B / 4u;

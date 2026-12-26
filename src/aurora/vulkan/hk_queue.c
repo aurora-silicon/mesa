@@ -11360,8 +11360,28 @@ check_ts_aliases:
 #ifdef _WIN32
    if (dev->dev.primary_write_contract) {
       for (unsigned i = 0; i < original->command_buffer_count; ++i) {
-         const struct hk_cmd_buffer *ocmd =
+         const struct hk_cmd_buffer *raw_ocmd =
             (const struct hk_cmd_buffer *)original->command_buffers[i];
+         /* Intra-CB storage-decomp slices carry empty uploader/VDM/Ioto/
+          * primary_reads tables; resolve back to the owning source user CB and
+          * deduplicate sibling slices from the same CB within this submit. */
+         const struct hk_cmd_buffer *ocmd =
+            raw_ocmd->slice_source ? raw_ocmd->slice_source : raw_ocmd;
+         if (raw_ocmd->slice_source) {
+            bool dup_source = false;
+            for (unsigned p = 0; p < i; ++p) {
+               const struct hk_cmd_buffer *prev_raw =
+                  (const struct hk_cmd_buffer *)original->command_buffers[p];
+               const struct hk_cmd_buffer *prev =
+                  prev_raw->slice_source ? prev_raw->slice_source : prev_raw;
+               if (prev == ocmd) {
+                  dup_source = true;
+                  break;
+               }
+            }
+            if (dup_source)
+               continue;
+         }
          if (ocmd->primary_reads.conservative_primaries ||
              ocmd->primary_reads.incomplete) {
             submit_primary_reads.conservative_primaries = true;

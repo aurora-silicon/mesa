@@ -3949,6 +3949,7 @@ struct d3dkmt_tls_dirty_slot {
    uint64_t start;
    uint64_t end;
    uint8_t explicit_sync;
+   uint8_t is_writeback;
 };
 
 static uint64_t g_d3dkmt_ws_instance_seq = 0;
@@ -3959,13 +3960,14 @@ static __thread uint32_t tls_dirty_next = 0;
 static inline bool
 d3dkmt_tls_dirty_cache_hit(uint64_t ws_id, uint64_t epoch,
                            uint64_t start, uint64_t end,
-                           bool is_explicit_sync)
+                           bool is_explicit_sync, bool is_writeback)
 {
    uint8_t ex = is_explicit_sync ? 1u : 0u;
+   uint8_t wb = is_writeback ? 1u : 0u;
    for (uint32_t i = 0; i < D3DKMT_TLS_DIRTY_SLOTS; i++) {
       const struct d3dkmt_tls_dirty_slot *s = &tls_dirty_cache[i];
       if (s->ws_id == ws_id && s->epoch == epoch && s->explicit_sync == ex &&
-          start >= s->start && end <= s->end)
+          s->is_writeback == wb && start >= s->start && end <= s->end)
          return true;
    }
    return false;
@@ -3974,13 +3976,14 @@ d3dkmt_tls_dirty_cache_hit(uint64_t ws_id, uint64_t epoch,
 static inline void
 d3dkmt_tls_dirty_cache_store(uint64_t ws_id, uint64_t epoch,
                              uint64_t start, uint64_t end,
-                             bool is_explicit_sync)
+                             bool is_explicit_sync, bool is_writeback)
 {
    uint8_t ex = is_explicit_sync ? 1u : 0u;
+   uint8_t wb = is_writeback ? 1u : 0u;
    for (uint32_t i = 0; i < D3DKMT_TLS_DIRTY_SLOTS; i++) {
       struct d3dkmt_tls_dirty_slot *s = &tls_dirty_cache[i];
       if (s->ws_id == ws_id && s->epoch == epoch && s->explicit_sync == ex &&
-          !(end < s->start || start > s->end)) {
+          s->is_writeback == wb && !(end < s->start || start > s->end)) {
          if (start < s->start) s->start = start;
          if (end > s->end) s->end = end;
          return;
@@ -3993,6 +3996,7 @@ d3dkmt_tls_dirty_cache_store(uint64_t ws_id, uint64_t epoch,
       .start = start,
       .end = end,
       .explicit_sync = ex,
+      .is_writeback = wb,
    };
 }
 
@@ -4024,7 +4028,7 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
    const uint64_t cur_epoch =
       __atomic_load_n(&ws->explicit_dirty_cache_epoch, __ATOMIC_ACQUIRE);
    if (d3dkmt_tls_dirty_cache_hit(ws->ws_instance_id, cur_epoch, start, end,
-                                  is_explicit_sync))
+                                  is_explicit_sync, is_writeback))
       return;
 
    uint64_t norm_bo_va = bo_va & ~UINT64_C(0x3fff);
@@ -4046,6 +4050,7 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
       const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
       if (e->gen > retired && e->gen > submitted &&
           e->explicit_sync == is_explicit_sync &&
+          e->is_writeback == is_writeback &&
           e->gpu_va <= start && e->gpu_va + e->length >= end) {
          const uint64_t post_epoch =
             __atomic_load_n(&ws->explicit_dirty_cache_epoch, __ATOMIC_RELAXED);
@@ -4053,7 +4058,8 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
          const uint64_t e_end = e->gpu_va + e->length;
          simple_mtx_unlock(&ws->explicit_dirty_lock);
          d3dkmt_tls_dirty_cache_store(ws->ws_instance_id, post_epoch,
-                                      e_start, e_end, is_explicit_sync);
+                                      e_start, e_end, is_explicit_sync,
+                                      is_writeback);
          return;
       }
    }
@@ -4275,7 +4281,8 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
    simple_mtx_unlock(&ws->explicit_dirty_lock);
    if (cache_in_tls) {
       d3dkmt_tls_dirty_cache_store(ws->ws_instance_id, post_epoch,
-                                   m_start, m_end, is_explicit_sync);
+                                   m_start, m_end, is_explicit_sync,
+                                   is_writeback);
    }
 }
 
