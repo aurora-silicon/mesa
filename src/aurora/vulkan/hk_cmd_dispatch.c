@@ -3677,6 +3677,9 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
     * and launch a linked raygen kernel, so keep them flushing
     * pending_ssbo_image_flush (see test_trace_rays_select_flush). */
    case LIBAGX_TRACE_RAYS_INDIRECT_SETUP:
+   case LIBAGX_RT_WAVEFRONT_INIT:
+   case LIBAGX_RT_WAVEFRONT_PREPARE:
+   case LIBAGX_RT_WAVEFRONT_SCATTER:
    case LIBAGX_G18_NOOP:
    case LIBAGX_G18_INDIRECT_LAUNCH:
    case LIBAGX_DGC_PATCH_ROOTS:
@@ -4828,7 +4831,9 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * always force a full CDM barrier. */
    const bool is_trace_rays =
       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
-   const bool overlap_trace_rays = is_trace_rays && !cs->rt_global_stack_bo;
+   const bool overlap_trace_rays =
+      is_trace_rays && !cs->rt_global_stack_bo &&
+      (!cs->rt_wavefront_bo || cmd->rt_wavefront_chit_overlap);
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -6372,7 +6377,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       const bool trace_ok =
          !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
-         !cs->rt_global_stack_bo;
+         (!cs->rt_global_stack_bo &&
+          (!cs->rt_wavefront_bo || cmd->rt_wavefront_chit_overlap));
       const bool can_overlap =
          s && s->info.stage == MESA_SHADER_COMPUTE && linked && trace_ok &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
@@ -6566,7 +6572,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool trace_ok =
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
-      !cs->rt_global_stack_bo;
+      (!cs->rt_global_stack_bo &&
+       (!cs->rt_wavefront_bo || cmd->rt_wavefront_chit_overlap));
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       (overlap_meta ||

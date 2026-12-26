@@ -121,13 +121,24 @@ asahi_g15s_compute_packet_validate(
    if (compute->sampler_heap || compute->sampler_count)
       return refuse("a compute sampler heap");
    /* scs_layout, prior_vdm/prior_cdm (with EXACT_PRIOR_BARRIERS), then the
-    * auxiliary allocation and intersection pool. */
-   const size_t prior_start = sizeof(*compute) + 8, prior_end = prior_start + 16;
+    * auxiliary allocation and intersection pool (scs_layout and intersection_*
+    * are admitted when RENDER_RAY_QUERY is advertised). */
+   const size_t scs_start =
+      offsetof(struct drm_asahi_cmd_compute_with_prior, scs_layout);
+   const size_t scs_end = scs_start + 8;
+   const size_t prior_start =
+      offsetof(struct drm_asahi_cmd_compute_with_prior, prior_vdm);
+   const size_t prior_end = prior_start + 16;
+   const size_t isec_start =
+      offsetof(struct drm_asahi_cmd_compute_with_prior, intersection_pool);
    const size_t known = MIN2(size, G15S_COMPUTE_KNOWN);
    for (size_t at = sizeof(*compute); at < known; ++at) {
       const bool prior = at >= prior_start && at < prior_end &&
                          (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
-      if (!prior && ((const uint8_t *)payload)[at])
+      const bool rq =
+         ((at >= scs_start && at < scs_end) || at >= isec_start) &&
+         (features & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
+      if (!prior && !rq && ((const uint8_t *)payload)[at])
          return refuse("compute scs/prior/auxiliary/intersection state");
    }
    return true;

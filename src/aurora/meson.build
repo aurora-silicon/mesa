@@ -831,6 +831,30 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  foreach chip : [
+    ['g15s', _g15_rt_env],
+    ['g16g', ['ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+              'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1']],
+    ['g17p', []],
+    ['g17s-kernel', ['ASAHI_SHIM_M5_EXPECT_VALID=1']],
+  ]
+    test(
+      'hk-' + chip[0] + '-rt-wavefront',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_rt_wavefront_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip[0],
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + chip[1],
+      timeout : 120,
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
   # is refused. All tested chips carry the trimmed root prefix.

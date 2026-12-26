@@ -3572,6 +3572,7 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
        cs->g17p_storage_no_merge || cs->rt_global_stack_bo ||
+       cs->rt_wavefront_bo ||
        cs->rt_stack_replay || cs->sparse_sites || cs->lazy_twin_sites ||
        cs->sync.brl_transition || cs->uses_global_atomics ||
        !rpack_pre_cs_copy_eligible(cs, alias_scope))

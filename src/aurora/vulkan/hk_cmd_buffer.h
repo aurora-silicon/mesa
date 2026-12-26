@@ -3693,6 +3693,9 @@ struct hk_cs {
    /* Non-owning pointer to this stream's G18G oversized RT global stack BO
     * (owned by cmd's retained BO set, cleared when the stream is recycled). */
    struct agx_bo *rt_global_stack_bo;
+   /* Non-owning pointer to this stream's wavefront RT state BO (owned by cmd's
+    * retained BO set, cleared when the stream is recycled). */
+   struct agx_bo *rt_wavefront_bo;
    /* Simultaneous-use G18G oversized RT launch replay metadata, materialized
     * with a fresh submission-owned stack BO on every vkQueueSubmit(). */
    struct hk_rt_stack_replay *rt_stack_replay;
@@ -6856,6 +6859,11 @@ struct hk_cmd_buffer {
    uint32_t rt_stack_replay_size;
    /* At least one hk_cs in control_streams carries rt_stack_replay. */
    bool has_rt_stack_replay;
+   /* True only around the independent per-CHIT dispatches inside
+    * hk_trace_rays_wavefront(), allowing adjacent CHIT launches to elide
+    * intermediate weak barriers while keeping trace/resume/external launches
+    * strictly ordered on rt_wavefront_bo. */
+   bool rt_wavefront_chit_overlap;
 
    /* XXX: move me?
     *
@@ -10047,6 +10055,7 @@ hk_cs_destroy(struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   cs->rt_wavefront_bo = NULL;
    free(cs->fused_copy);
    cs->fused_copy = NULL;
 
@@ -10102,6 +10111,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   cs->rt_wavefront_bo = NULL;
    free(cs->fused_copy);
    cs->fused_copy = NULL;
    list_add(&cs->node, &pool->free_cs);
@@ -10503,6 +10513,7 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
           !cs->query_reset_pending && !cs->query_access &&
           !cs->stats.query_copy_dispatches && !cs->host_qcopies.size &&
           !cs->cdm_barrier_split && !cs->rt_global_stack_bo &&
+          !cs->rt_wavefront_bo &&
           !cs->rt_stack_replay && !cs->visible_completion &&
           !cs->has_host_flush && !cs->sync.heap_slot &&
           !cs->timestamp.end.handle && !cs->timestamp.vtx_end.handle &&

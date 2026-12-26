@@ -44,6 +44,56 @@ struct hk_rt_stage_nir {
    bool noop;
 };
 
+/* Wavefront coherent closest-hit ray-tracing pipeline split layout constants
+ * (must match LIBAGX_RT_WF_* in src/aurora/libagx/draws.cl). */
+#define HK_RT_WF_MAX_CHITS         64u
+#define HK_RT_WF_HEADER_SIZE       4096u
+#define HK_RT_WF_OFF_ORIGIN        0u
+#define HK_RT_WF_OFF_MAX_RAYS      12u
+#define HK_RT_WF_OFF_EXTENT        16u
+#define HK_RT_WF_OFF_ACTIVE_COUNT  32u
+#define HK_RT_WF_OFF_HIT_COUNT     36u
+#define HK_RT_WF_OFF_BUCKET_COUNTS 64u
+#define HK_RT_WF_OFF_BUCKET_OFFSETS 320u
+#define HK_RT_WF_OFF_INDIRECT_CMDS 640u
+#define HK_RT_WF_CMD_STRIDE        16u
+#define HK_RT_WF_CMD_SCATTER       64u
+#define HK_RT_WF_CMD_RESUME        65u
+#define HK_RT_WF_MAX_RG_FRAME_B    512u
+#define HK_RT_WF_MAX_CHUNK_RAYS    163840u
+#define HK_RT_WF_MAX_CHUNK_BYTES   (32u * 1024u * 1024u)
+#define HK_RT_WF_MIN_CHUNK_RAYS    4096u
+#define HK_RT_WF_MIN_LAUNCH_RAYS   1024u
+
+/*
+ * Wavefront execution bundle attached to a single-raygen kernel when the
+ * pipeline has a single non-loop closest-hit trace site and large/multi-CHIT
+ * shading work. Direct launches above HK_RT_WF_MIN_LAUNCH_RAYS execute as:
+ *   Phase 1 (`trace`): raygen pre-trace + BVH traversal + bucket/hit capture
+ *   Phase 1.5 (`prepare` + optional `scatter`): prefix sum + hit compaction
+ *   Phase 2 (`chits[0..chit_count-1]`): standalone coherent per-CHIT shaders
+ *   Phase 3 (`resume`): compacted raygen post-trace continuation
+ * Indirect, simultaneous-use, and small launches fall back to the monolithic
+ * `hk_rt_kernel::shader`.
+ */
+struct hk_rt_wavefront {
+   struct hk_api_shader *trace;
+   struct hk_api_shader *resume;
+   uint32_t chit_count;
+   struct hk_api_shader **chits;
+
+   /* Layout parameters baked into the compiled shaders (all byte offsets). */
+   uint32_t max_chunk_rays;
+   uint32_t rg_frame_size;
+   uint32_t rg_stride;
+   uint32_t hit_stride;
+   uint32_t rg_state_off;
+   uint32_t hit_records_off;
+   uint32_t hit_bucket_off;
+   uint32_t sorted_hit_off;
+   uint32_t bo_size;
+};
+
 struct hk_ray_tracing_pipeline {
    struct vk_pipeline base;
 
@@ -76,6 +126,9 @@ struct hk_ray_tracing_pipeline {
    uint32_t kernel_count;
    struct hk_rt_kernel {
       struct hk_api_shader *shader;
+      /* Optional wavefront coherent closest-hit bundle (non-NULL only when
+       * eligible). Owned by this kernel. */
+      struct hk_rt_wavefront *wf;
       /* The hk_ray_tracing_group_handle::index this kernel's raygen answers to. */
       uint32_t raygen_handle_index;
       /* Non-zero on G18G when this kernel's RT call stack is backed by a

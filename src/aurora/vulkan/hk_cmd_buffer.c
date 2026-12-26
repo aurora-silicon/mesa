@@ -1801,6 +1801,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
+   cmd->rt_wavefront_chit_overlap = false;
 }
 
 static void
@@ -2170,6 +2171,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
+   cmd->rt_wavefront_chit_overlap = false;
    if (cmd->used_group_count_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->group_count_cache); ++i)
          cmd->group_count_cache[i].valid = 0;
@@ -2943,6 +2945,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
+          !last->rt_wavefront_bo && !cs->rt_wavefront_bo &&
           !last->rt_stack_replay && !cs->rt_stack_replay &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==

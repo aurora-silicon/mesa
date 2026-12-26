@@ -1128,6 +1128,137 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
       libagx_trace_rays_write_geometry(out_geometry, groups_xy, depth);
 }
 
+/* Wavefront ray-tracing header word offsets (matching HK_RT_WF_OFF_* in
+ * hk_ray_tracing_pipeline.h). */
+#define LIBAGX_RT_WF_MAX_CHITS         64u
+#define LIBAGX_RT_WF_W_ORIGIN          0u   /* bytes 0..11, max_rays at 12 */
+#define LIBAGX_RT_WF_W_MAX_RAYS        3u
+#define LIBAGX_RT_WF_W_EXTENT          4u   /* bytes 16..27 */
+#define LIBAGX_RT_WF_W_ACTIVE_COUNT    8u   /* byte 32 */
+#define LIBAGX_RT_WF_W_HIT_COUNT       9u   /* byte 36 */
+#define LIBAGX_RT_WF_W_BUCKET_COUNTS   16u  /* byte 64, 64 words */
+#define LIBAGX_RT_WF_W_BUCKET_OFFSETS  80u  /* byte 320, 64 words */
+#define LIBAGX_RT_WF_W_INDIRECT_CMDS   160u /* byte 640, (64 + 2) * 4 words */
+#define LIBAGX_RT_WF_CMD_SCATTER       64u
+#define LIBAGX_RT_WF_CMD_RESUME        65u
+
+/* Initialize one wavefront RT chunk header and zero per-CHIT counters. */
+KERNEL(32)
+libagx_rt_wavefront_init(global uint32_t *wf_hdr,
+                         uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
+                         uint32_t extent_x, uint32_t extent_y, uint32_t extent_z,
+                         uint32_t max_rays, uint32_t chit_count)
+{
+   uint32_t tid = cl_local_id.x;
+   if (tid == 0u) {
+      wf_hdr[LIBAGX_RT_WF_W_ORIGIN + 0u] = origin_x;
+      wf_hdr[LIBAGX_RT_WF_W_ORIGIN + 1u] = origin_y;
+      wf_hdr[LIBAGX_RT_WF_W_ORIGIN + 2u] = origin_z;
+      wf_hdr[LIBAGX_RT_WF_W_MAX_RAYS] = max_rays;
+      wf_hdr[LIBAGX_RT_WF_W_EXTENT + 0u] = extent_x;
+      wf_hdr[LIBAGX_RT_WF_W_EXTENT + 1u] = extent_y;
+      wf_hdr[LIBAGX_RT_WF_W_EXTENT + 2u] = extent_z;
+      wf_hdr[LIBAGX_RT_WF_W_EXTENT + 3u] = 0u;
+      wf_hdr[LIBAGX_RT_WF_W_ACTIVE_COUNT] = 0u;
+      wf_hdr[LIBAGX_RT_WF_W_HIT_COUNT] = 0u;
+   }
+
+   uint32_t limit = chit_count < LIBAGX_RT_WF_MAX_CHITS ? chit_count
+                                                        : LIBAGX_RT_WF_MAX_CHITS;
+   for (uint32_t c = tid; c < limit; c += 32u)
+      wf_hdr[LIBAGX_RT_WF_W_BUCKET_COUNTS + c] = 0u;
+}
+
+/* Compute exclusive prefix sums of per-CHIT bucket counts and materialize
+ * 16-byte-aligned VkDispatchIndirectCommand entries for each CHIT bucket,
+ * the scatter helper, and the resume phase. */
+KERNEL(1)
+libagx_rt_wavefront_prepare(global uint32_t *wf_hdr, uint32_t chit_count)
+{
+   uint32_t max_rays = wf_hdr[LIBAGX_RT_WF_W_MAX_RAYS];
+   uint32_t active = wf_hdr[LIBAGX_RT_WF_W_ACTIVE_COUNT];
+   uint32_t hits = wf_hdr[LIBAGX_RT_WF_W_HIT_COUNT];
+   if (active > max_rays)
+      active = max_rays;
+   if (hits > max_rays)
+      hits = max_rays;
+   wf_hdr[LIBAGX_RT_WF_W_ACTIVE_COUNT] = active;
+   wf_hdr[LIBAGX_RT_WF_W_HIT_COUNT] = hits;
+
+   uint32_t limit = chit_count < LIBAGX_RT_WF_MAX_CHITS ? chit_count
+                                                        : LIBAGX_RT_WF_MAX_CHITS;
+   if (limit == 1u) {
+      wf_hdr[LIBAGX_RT_WF_W_BUCKET_COUNTS + 0u] = hits;
+      wf_hdr[LIBAGX_RT_WF_W_BUCKET_OFFSETS + 0u] = 0u;
+      uint32_t gx = hits ? (((hits - 1u) >> 5) + 1u) : 0u;
+      uint32_t cmd_base = LIBAGX_RT_WF_W_INDIRECT_CMDS;
+      wf_hdr[cmd_base + 0u] = gx;
+      wf_hdr[cmd_base + 1u] = 1u;
+      wf_hdr[cmd_base + 2u] = 1u;
+      wf_hdr[cmd_base + 3u] = 0u;
+   } else {
+      uint32_t off = 0u;
+      for (uint32_t c = 0u; c < limit; ++c) {
+         uint32_t cnt = wf_hdr[LIBAGX_RT_WF_W_BUCKET_COUNTS + c];
+         uint32_t rem = hits - off;
+         if (cnt > rem)
+            cnt = rem;
+         wf_hdr[LIBAGX_RT_WF_W_BUCKET_COUNTS + c] = cnt;
+         wf_hdr[LIBAGX_RT_WF_W_BUCKET_OFFSETS + c] = off;
+         off += cnt;
+
+         uint32_t gx = cnt ? (((cnt - 1u) >> 5) + 1u) : 0u;
+         uint32_t cmd_base = LIBAGX_RT_WF_W_INDIRECT_CMDS + c * 4u;
+         wf_hdr[cmd_base + 0u] = gx;
+         wf_hdr[cmd_base + 1u] = 1u;
+         wf_hdr[cmd_base + 2u] = 1u;
+         wf_hdr[cmd_base + 3u] = 0u;
+      }
+   }
+
+   uint32_t scatter_gx =
+      (limit > 1u && hits > 0u) ? (((hits - 1u) >> 5) + 1u) : 0u;
+   uint32_t scatter_base =
+      LIBAGX_RT_WF_W_INDIRECT_CMDS + LIBAGX_RT_WF_CMD_SCATTER * 4u;
+   wf_hdr[scatter_base + 0u] = scatter_gx;
+   wf_hdr[scatter_base + 1u] = 1u;
+   wf_hdr[scatter_base + 2u] = 1u;
+   wf_hdr[scatter_base + 3u] = 0u;
+
+   uint32_t resume_gx = active ? (((active - 1u) >> 5) + 1u) : 0u;
+   uint32_t resume_base =
+      LIBAGX_RT_WF_W_INDIRECT_CMDS + LIBAGX_RT_WF_CMD_RESUME * 4u;
+   wf_hdr[resume_base + 0u] = resume_gx;
+   wf_hdr[resume_base + 1u] = 1u;
+   wf_hdr[resume_base + 2u] = 1u;
+   wf_hdr[resume_base + 3u] = 0u;
+}
+
+/* Scatter unsorted hit indices into contiguous per-CHIT index ranges. */
+KERNEL(32)
+libagx_rt_wavefront_scatter(global const uint32_t *wf_hdr,
+                            global const uint32_t *hit_bucket_slot,
+                            global uint32_t *sorted_hit_idx)
+{
+   uint32_t i = cl_global_id.x;
+   uint32_t hits = wf_hdr[LIBAGX_RT_WF_W_HIT_COUNT];
+   if (i >= hits)
+      return;
+
+   uint32_t packed = hit_bucket_slot[i];
+   uint32_t c = packed >> 24;
+   uint32_t local_slot = packed & 0x00FFFFFFu;
+   if (c >= LIBAGX_RT_WF_MAX_CHITS)
+      return;
+
+   uint32_t bucket_cnt = wf_hdr[LIBAGX_RT_WF_W_BUCKET_COUNTS + c];
+   if (local_slot >= bucket_cnt)
+      return;
+
+   uint32_t dst = wf_hdr[LIBAGX_RT_WF_W_BUCKET_OFFSETS + c] + local_slot;
+   sorted_hit_idx[dst] = i;
+}
+
 /* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G
  * so an indirect compute stream never submits an empty or zero-sized launch. */
 KERNEL(1)

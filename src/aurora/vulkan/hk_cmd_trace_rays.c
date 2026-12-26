@@ -176,27 +176,44 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
    return pipeline->shader ? pipeline->shader : pipeline->kernels[0].shader;
 }
 
+static void
+hk_rt_api_shader_scan_agx3b_rq_profile(const struct hk_api_shader *api,
+                                       bool *saw_compact, bool *saw_candidate)
+{
+   if (!api)
+      return;
+   const unsigned num_variants = hk_api_num_variants(api);
+   for (unsigned v = 0; v < num_variants; ++v) {
+      const struct hk_shader *s = &api->variants[v];
+      if (!s->b.info.uses_ray_traversal)
+         continue;
+      if (s->info.agx3b_gen1_rq_compact)
+         *saw_compact = true;
+      else
+         *saw_candidate = true;
+   }
+}
+
 enum hk_rt_rq_profile
 hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline)
 {
    bool saw_compact = false;
    bool saw_candidate = false;
    for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
-      const struct hk_api_shader *api = pipeline->kernels[k].shader;
-      if (!api)
-         continue;
-      const unsigned num_variants = hk_api_num_variants(api);
-      for (unsigned v = 0; v < num_variants; ++v) {
-         const struct hk_shader *s = &api->variants[v];
-         if (!s->b.info.uses_ray_traversal)
-            continue;
-         if (s->info.agx3b_gen1_rq_compact)
-            saw_compact = true;
-         else
-            saw_candidate = true;
-         if (saw_compact && saw_candidate)
-            return HK_RT_RQ_PROFILE_MIXED;
+      hk_rt_api_shader_scan_agx3b_rq_profile(pipeline->kernels[k].shader,
+                                             &saw_compact, &saw_candidate);
+      const struct hk_rt_wavefront *wf = pipeline->kernels[k].wf;
+      if (wf) {
+         hk_rt_api_shader_scan_agx3b_rq_profile(wf->trace, &saw_compact,
+                                                &saw_candidate);
+         hk_rt_api_shader_scan_agx3b_rq_profile(wf->resume, &saw_compact,
+                                                &saw_candidate);
+         for (uint32_t c = 0; c < wf->chit_count; ++c)
+            hk_rt_api_shader_scan_agx3b_rq_profile(wf->chits[c], &saw_compact,
+                                                   &saw_candidate);
       }
+      if (saw_compact && saw_candidate)
+         return HK_RT_RQ_PROFILE_MIXED;
    }
    if (saw_compact)
       return HK_RT_RQ_PROFILE_COMPACT;
@@ -206,18 +223,52 @@ hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline)
 }
 
 static bool
+hk_rt_api_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
+                                       const struct hk_api_shader *api)
+{
+   if (!api)
+      return true;
+   const unsigned num_variants = hk_api_num_variants(api);
+   for (unsigned v = 0; v < num_variants; ++v) {
+      if (hk_agx3_shader_writes_images_for_cdm(cmd, &api->variants[v]))
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_rt_api_shader_accesses_images_for_cdm(const struct hk_cmd_buffer *cmd,
+                                         const struct hk_api_shader *api)
+{
+   if (!api)
+      return true;
+   const unsigned num_variants = hk_api_num_variants(api);
+   for (unsigned v = 0; v < num_variants; ++v) {
+      const struct hk_shader *s = &api->variants[v];
+      if (hk_agx3_shader_accesses_images_for_cdm(cmd, s, s->only_linked))
+         return true;
+   }
+   return false;
+}
+
+static bool
 hk_rt_pipeline_writes_images_for_cdm(
    const struct hk_cmd_buffer *cmd,
    const struct hk_ray_tracing_pipeline *pipeline)
 {
    for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
-      const struct hk_api_shader *api = pipeline->kernels[k].shader;
-      if (!api)
+      if (hk_rt_api_shader_writes_images_for_cdm(cmd,
+                                                 pipeline->kernels[k].shader))
          return true;
-      const unsigned num_variants = hk_api_num_variants(api);
-      for (unsigned v = 0; v < num_variants; ++v) {
-         if (hk_agx3_shader_writes_images_for_cdm(cmd, &api->variants[v]))
+      const struct hk_rt_wavefront *wf = pipeline->kernels[k].wf;
+      if (wf) {
+         if (hk_rt_api_shader_writes_images_for_cdm(cmd, wf->trace) ||
+             hk_rt_api_shader_writes_images_for_cdm(cmd, wf->resume))
             return true;
+         for (uint32_t c = 0; c < wf->chit_count; ++c) {
+            if (hk_rt_api_shader_writes_images_for_cdm(cmd, wf->chits[c]))
+               return true;
+         }
       }
    }
    return false;
@@ -595,6 +646,281 @@ hk_trace_rays_dispatch_multi_global_stack(
    }
 }
 
+static bool
+hk_rt_prepare_wavefront_bo(struct hk_cmd_buffer *cmd,
+                           const struct hk_rt_wavefront *wf,
+                           struct agx_bo **bo_out)
+{
+   *bo_out = NULL;
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+   if (!cs)
+      return false;
+
+   const size_t needed = ALIGN_POT((size_t)wf->bo_size, AIL_PAGESIZE);
+   if (!cs->rt_wavefront_bo || cs->rt_wavefront_bo->size < needed) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, needed, AIL_PAGESIZE,
+                       hk_device_gpu_only_bo_flags(dev), "RT wavefront state");
+      if (!bo) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
+      hk_cmd_buffer_retain_bo(cmd, bo);
+      agx_bo_unreference(&dev->dev, bo);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return false;
+      cs->rt_wavefront_bo = bo;
+   }
+
+   *bo_out = cs->rt_wavefront_bo;
+   return true;
+}
+
+/*
+ * Wavefront coherent closest-hit execution for eligible single-raygen
+ * pipelines:
+ *   init -> trace -> prepare -> [scatter] -> overlapped chits[*] -> resume
+ * tiled into bounded chunks (<= wf->max_chunk_rays) backed by one per-stream
+ * GPU-only wavefront state BO.
+ */
+static void
+hk_trace_rays_wavefront(struct hk_cmd_buffer *cmd,
+                        const struct hk_ray_tracing_pipeline *pipeline,
+                        const struct hk_rt_wavefront *wf, uint64_t record_addr,
+                        uint32_t width, uint32_t height, uint32_t depth)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool alias_scope = hk_cmd_alias_scope(cmd);
+   const bool need_strong_ssbo =
+      !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) || alias_scope ||
+      HK_PERF(dev, FULLCDMBARRIER);
+   const bool g15_native_groups =
+      agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+      agx_dev_native_indirect_groups(&dev->dev);
+
+   const bool trace_writes_images =
+      hk_rt_api_shader_writes_images_for_cdm(cmd, wf->trace);
+   const bool resume_accesses_images =
+      hk_rt_api_shader_accesses_images_for_cdm(cmd, wf->resume);
+   bool chits_write_images = false;
+   bool chits_access_images = false;
+   for (uint32_t c = 0; c < wf->chit_count; ++c) {
+      chits_write_images |=
+         hk_rt_api_shader_writes_images_for_cdm(cmd, wf->chits[c]);
+      chits_access_images |=
+         hk_rt_api_shader_accesses_images_for_cdm(cmd, wf->chits[c]);
+   }
+
+   bool trace_rq = false;
+   bool trace_rq_compact = false;
+   if (dev->gen1_native_rq && wf->trace) {
+      const struct hk_shader *ts = &wf->trace->variants[0];
+      trace_rq = ts->b.info.uses_ray_traversal;
+      trace_rq_compact = ts->info.agx3b_gen1_rq_compact;
+      if (trace_rq) {
+         struct hk_cs *rq_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+         if (!rq_cs)
+            return;
+         if (!hk_cmd_buffer_agx3b_rq_profile_cs(cmd, &cmd->current_cs.cs, rq_cs,
+                                                true, trace_rq_compact))
+            return;
+      }
+   }
+
+   struct agx_bo *wf_bo = NULL;
+   if (!hk_rt_prepare_wavefront_bo(cmd, wf, &wf_bo))
+      return;
+   const uint64_t wf_addr = wf_bo->va->addr;
+
+   const uint32_t max_rays = wf->max_chunk_rays;
+   uint32_t step_x, step_y, step_z;
+   const uint64_t slice_rays = (uint64_t)width * height;
+   if (slice_rays <= max_rays) {
+      step_x = width;
+      step_y = height;
+      step_z = MAX2(1u, (uint32_t)MIN2((uint64_t)depth, max_rays / slice_rays));
+   } else if (width <= max_rays) {
+      step_x = width;
+      const uint32_t raw_y =
+         (uint32_t)MIN2((uint64_t)height, max_rays / width);
+      step_y = raw_y >= HK_RT_TILE_2D_Y ? (raw_y & ~(HK_RT_TILE_2D_Y - 1u))
+                                        : MAX2(1u, raw_y);
+      step_z = 1;
+   } else {
+      step_x = max_rays & ~(HK_RT_WORKGROUP_SIZE_X - 1u);
+      step_y = 1;
+      step_z = 1;
+   }
+
+   const uint64_t scatter_cmd_addr =
+      wf_addr + HK_RT_WF_OFF_INDIRECT_CMDS +
+      (uint64_t)HK_RT_WF_CMD_SCATTER * HK_RT_WF_CMD_STRIDE;
+   const uint64_t resume_cmd_addr =
+      wf_addr + HK_RT_WF_OFF_INDIRECT_CMDS +
+      (uint64_t)HK_RT_WF_CMD_RESUME * HK_RT_WF_CMD_STRIDE;
+
+   bool first_chunk = true;
+   for (uint32_t oz = 0; oz < depth; oz += step_z) {
+      const uint32_t ez = MIN2(step_z, depth - oz);
+      for (uint32_t oy = 0; oy < height; oy += step_y) {
+         const uint32_t ey = MIN2(step_y, height - oy);
+         for (uint32_t ox = 0; ox < width; ox += step_x) {
+            const uint32_t ex = MIN2(step_x, width - ox);
+            const bool last_chunk =
+               (oz + ez >= depth) && (oy + ey >= height) && (ox + ex >= width);
+
+            if (!first_chunk) {
+               struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+               if (!cs)
+                  return;
+               if (trace_rq) {
+                  cs = hk_cmd_buffer_agx3b_rq_profile_cs(
+                     cmd, &cmd->current_cs.cs, cs, true, trace_rq_compact);
+                  if (!cs)
+                     return;
+               }
+               cs->rt_wavefront_bo = wf_bo;
+            }
+            first_chunk = false;
+
+            /* Phase 0: reset chunk header, counters, and bucket histograms. */
+            const bool was_xfer = cmd->state.xfer_global_store_recording;
+            cmd->state.xfer_global_store_recording = true;
+            libagx_rt_wavefront_init(cmd, agx_1d(32),
+                                     hk_trace_rays_setup_barrier(cmd, false),
+                                     wf_addr, ox, oy, oz, ex, ey, ez,
+                                     max_rays, wf->chit_count);
+            cmd->state.xfer_global_store_recording = was_xfer;
+            if (vk_command_buffer_has_error(&cmd->vk))
+               return;
+
+            /* Phase 1: trace chunk rays and capture closest hits + state. */
+            uint32_t groups[3];
+            hk_rt_launch_group_count(ex, ey, ez, groups);
+            const VkDispatchIndirectCommand chunk_groups = {
+               .x = groups[0],
+               .y = groups[1],
+               .z = groups[2],
+            };
+            const uint64_t chunk_groups_addr =
+               hk_pool_upload(cmd, &chunk_groups, sizeof(chunk_groups), 8);
+            if (!chunk_groups_addr)
+               return;
+
+            hk_cmd_dispatch_rays(cmd, wf->trace, record_addr, wf_addr,
+                                 chunk_groups_addr,
+                                 agx_3d(groups[0], groups[1], groups[2]));
+            if (vk_command_buffer_has_error(&cmd->vk))
+               return;
+
+            if (need_strong_ssbo ||
+                (trace_writes_images &&
+                 (chits_access_images || resume_accesses_images) &&
+                 !g15_native_groups)) {
+               struct hk_cs *cs = cmd->current_cs.cs;
+               if (cs) {
+                  hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+                  if (vk_command_buffer_has_error(&cmd->vk))
+                     return;
+                  hk_cdm_visibility_flush(dev, cs, alias_scope);
+               }
+            }
+
+            /* Phase 1.5a: prefix sums + indirect dispatch blocks. */
+            cmd->state.xfer_global_store_recording = true;
+            if (g15_native_groups) {
+               libagx_rt_wavefront_prepare(cmd, agx_1d(1), AGX_BARRIER_NONE,
+                                           wf_addr, wf->chit_count);
+               cmd->state.xfer_global_store_recording = was_xfer;
+               if (vk_command_buffer_has_error(&cmd->vk))
+                  return;
+               struct hk_cs *cs = cmd->current_cs.cs;
+               if (cs) {
+                  hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+                  if (vk_command_buffer_has_error(&cmd->vk))
+                     return;
+                  hk_cdm_cache_flush(dev, cs);
+               }
+            } else {
+               libagx_rt_wavefront_prepare(
+                  cmd, agx_1d(1), hk_trace_rays_setup_barrier(cmd, true),
+                  wf_addr, wf->chit_count);
+               cmd->state.xfer_global_store_recording = was_xfer;
+               if (vk_command_buffer_has_error(&cmd->vk))
+                  return;
+            }
+
+            /* Phase 1.5b: scatter hit indices into coherent per-CHIT ranges. */
+            if (wf->chit_count > 1) {
+               cmd->state.xfer_global_store_recording = true;
+               libagx_rt_wavefront_scatter(
+                  cmd, agx_grid_indirect(scatter_cmd_addr),
+                  hk_trace_rays_setup_barrier(cmd, false), wf_addr,
+                  wf_addr + wf->hit_bucket_off,
+                  wf_addr + wf->sorted_hit_off);
+               cmd->state.xfer_global_store_recording = was_xfer;
+               if (vk_command_buffer_has_error(&cmd->vk))
+                  return;
+               struct hk_cs *scs = cmd->current_cs.cs;
+               if (scs && unlikely(scs->pending_indirect.size))
+                  hk_flush_pending_indirect(cmd, scs);
+            }
+
+            /* Phase 2: coherent per-CHIT dispatches (overlapped across CHITs). */
+            cmd->rt_wavefront_chit_overlap = true;
+            for (uint32_t c = 0; c < wf->chit_count; ++c) {
+               const uint64_t cmd_addr =
+                  wf_addr + HK_RT_WF_OFF_INDIRECT_CMDS +
+                  (uint64_t)c * HK_RT_WF_CMD_STRIDE;
+               hk_cmd_dispatch_rays(cmd, wf->chits[c], record_addr, wf_addr,
+                                    cmd_addr, agx_grid_indirect(cmd_addr));
+               if (vk_command_buffer_has_error(&cmd->vk)) {
+                  cmd->rt_wavefront_chit_overlap = false;
+                  return;
+               }
+            }
+            cmd->rt_wavefront_chit_overlap = false;
+
+            struct hk_cs *cs = cmd->current_cs.cs;
+            if (cs) {
+               if (unlikely(cs->pending_indirect.size))
+                  hk_flush_pending_indirect(cmd, cs);
+               cs->app_dispatch_end = NULL;
+               if (need_strong_ssbo ||
+                   (chits_write_images && resume_accesses_images)) {
+                  hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+                  if (vk_command_buffer_has_error(&cmd->vk))
+                     return;
+                  hk_cdm_visibility_flush(dev, cs, alias_scope);
+               }
+            }
+
+            /* Phase 3: compacted raygen post-trace continuation. */
+            hk_cmd_dispatch_rays(cmd, wf->resume, record_addr, wf_addr,
+                                 resume_cmd_addr,
+                                 agx_grid_indirect(resume_cmd_addr));
+            if (vk_command_buffer_has_error(&cmd->vk))
+               return;
+
+            cs = cmd->current_cs.cs;
+            if (cs) {
+               if (unlikely(cs->pending_indirect.size))
+                  hk_flush_pending_indirect(cmd, cs);
+               cs->rt_wavefront_bo = wf_bo;
+               cs->app_dispatch_end = NULL;
+               if (!last_chunk && need_strong_ssbo) {
+                  hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+                  if (vk_command_buffer_has_error(&cmd->vk))
+                     return;
+                  hk_cdm_visibility_flush(dev, cs, alias_scope);
+               }
+            }
+         }
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
@@ -638,6 +964,14 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
        * execution-time work. */
       hk_trace_rays_select_and_dispatch(cmd, pipeline, record_addr, 0,
                                         record_addr + HK_RT_CMD_WIDTH);
+      return;
+   }
+
+   if (pipeline->kernel_count == 1 && pipeline->kernels[0].wf &&
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+       (uint64_t)width * height * depth >= HK_RT_WF_MIN_LAUNCH_RAYS) {
+      hk_trace_rays_wavefront(cmd, pipeline, pipeline->kernels[0].wf,
+                              record_addr, width, height, depth);
       return;
    }
 

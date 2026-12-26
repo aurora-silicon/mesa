@@ -452,6 +452,12 @@ target_supports_program(const char *target, const nir_function *func)
           /* Its single-kick sibling: same reads, plus 11 global
            * stores of a launch template into a stream slot. */
           !strcmp(func->name, "libagx_trace_rays_select_launch") ||
+          /* Wavefront ray-tracing chunk header init, prefix-sum indirect
+           * setup, and hit-index scatter helpers: pure global loads/stores,
+           * no atomics, barriers, printf, or scratch. */
+          !strcmp(func->name, "libagx_rt_wavefront_init") ||
+          !strcmp(func->name, "libagx_rt_wavefront_prepare") ||
+          !strcmp(func->name, "libagx_rt_wavefront_scatter") ||
           !strcmp(func->name, "libagx_draw_indirect_byte_count") ||
           !strcmp(func->name, "libagx_conditional_render") ||
           !strcmp(func->name, "libagx_conditional_render_multi") ||
