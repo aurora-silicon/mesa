@@ -1382,6 +1382,17 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
 
    bo->reused = reused;
 
+   /* A cache fetch owns this unreferenced, unlinked BO exclusively. Let
+    * non-coherent winsys backends clean any prior-lifetime dirty WB CPU lines
+    * and reset WriteWatch tracking before the BO is zeroed or published. */
+   if (reused && dev->ops.bo_reuse_prepare != NULL &&
+       dev->ops.bo_reuse_prepare(dev, bo) != 0) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
+      return NULL;
+   }
+
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */

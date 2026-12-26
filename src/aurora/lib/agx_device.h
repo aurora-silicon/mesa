@@ -180,6 +180,10 @@ typedef struct {
     * bucket/equality checks match the flags stored on newly created BOs. */
    enum agx_bo_flags (*bo_normalize_flags)(struct agx_device *dev,
                                            enum agx_bo_flags flags);
+   /* Prepare an exclusively-owned, unreferenced BO fetched from agx_bo_cache
+    * before publication (e.g. cleaning any prior-lifetime dirty WB CPU lines
+    * and resetting WriteWatch state on D3DKMT). NULL for coherent backends. */
+   int (*bo_reuse_prepare)(struct agx_device *dev, struct agx_bo *bo);
    void (*bo_free)(struct agx_device *dev, uint32_t handle);
 
 } agx_device_ops_t;
@@ -517,6 +521,8 @@ agx_bo_mark_cpu_written(struct agx_bo *bo, uint64_t offset, uint64_t size)
    if (bo == NULL || bo->dev == NULL || bo->va == NULL || size == 0 ||
        offset >= bo->size)
       return;
+   if ((bo->flags & AGX_BO_WRITEBACK) != 0)
+      __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
    if (bo->dev->ops.mark_va_cpu_written != NULL) {
       const uint64_t clamped =
          size < bo->size - offset ? size : bo->size - offset;
