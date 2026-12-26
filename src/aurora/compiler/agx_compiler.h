@@ -2165,6 +2165,11 @@ bool agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
                                 bool ssa, uint16_t staging_dest,
                                 uint8_t staging_slot,
                                 struct agx3_fsel32_gpu1_desc *d);
+bool agx3c_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
+                                   bool ssa, bool allow_uniform,
+                                   uint16_t stage_dest, uint8_t stage_slot,
+                                   uint16_t wait_mask, uint8_t out[16],
+                                   uint8_t *len);
 /* agx3_pack_binary, packed once more for a G18G vertex shader whose texture
  * reads reach past AGX3_G18G_READ_STAGING_LIMIT, with its outputs above
  * them (agx3_pack_binary.c). */

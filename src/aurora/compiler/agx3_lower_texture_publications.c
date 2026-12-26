@@ -2278,10 +2278,21 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          const agx_index src = publication->src[c];
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
-             uses[src.value] != 1 || def_block[src.value] != pub_block ||
-             !fma_staging_producer(defs[src.value], enc, immutable))
+             uses[src.value] != 1 || def_block[src.value] != pub_block)
             continue;
          agx_instr *P = defs[src.value];
+         if (!P)
+            continue;
+         const bool fma_ok = fma_staging_producer(P, enc, immutable);
+         const bool fsel_ok =
+            !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
+         uint8_t probe_bytes[16], probe_len = 0;
+         const bool alu_ok =
+            !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
+            agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                          0xff, probe_bytes, &probe_len);
+         if (!fma_ok && !fsel_ok && !alu_ok)
+            continue;
          bool dup = false;
          for (unsigned p = 0; p < c; ++p)
             dup |= producer[p] == P;
@@ -2625,7 +2636,12 @@ agx3_fuse_inline_staging(agx_context *ctx)
                fma_staging_producer(P, enc, immutable);
             const bool fsel_ok =
                !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
-            if (!fma_ok && !fsel_ok)
+            uint8_t probe_bytes[16], probe_len = 0;
+            const bool alu_ok =
+               !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
+               agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                             0xff, probe_bytes, &probe_len);
+            if (!fma_ok && !fsel_ok && !alu_ok)
                continue;
             if (pblk != consumer_block && !(can_sink_pred && pblk == single_pred))
                continue;
