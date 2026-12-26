@@ -1092,6 +1092,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       mem->cover_shadows = shadow->next;
       hk_cover_shadow_unref(shadow);
    }
+   util_dynarray_fini(&mem->cover_retired_ranges);
    util_dynarray_fini(&mem->cover_writes);
    simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
@@ -1547,6 +1548,98 @@ hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size
       miss = hk_cover_write_miss(mem, ranges[i].cause);
    simple_mtx_unlock(&mem->shader_reach.lock);
    return miss;
+}
+
+bool
+hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,
+                                    uint64_t offset, uint64_t size)
+{
+   if (!size || offset > UINT64_MAX - size)
+      return false;
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return true;
+   const struct util_dynarray *writes = &mem->cover_writes;
+   const struct hk_cover_write *ranges = writes->data;
+   const unsigned count =
+      util_dynarray_num_elements(writes, struct hk_cover_write);
+   uint64_t cur = offset;
+   const uint64_t hi = offset + size;
+   unsigned i = hk_cover_lower_bound(ranges, count, cur + 1);
+   while (cur < hi && i < count && ranges[i].lo <= cur)
+      cur = ranges[i++].hi;
+   return cur >= hi;
+}
+
+struct hk_cover_retired_range {
+   uint64_t lo, hi;
+};
+
+static unsigned
+hk_cover_retired_lower_bound(const struct hk_cover_retired_range *ranges,
+                             unsigned count, uint64_t lo)
+{
+   unsigned first = 0;
+   while (first < count) {
+      unsigned mid = first + (count - first) / 2;
+      if (ranges[mid].hi < lo)
+         first = mid + 1;
+      else
+         count = mid;
+   }
+   return first;
+}
+
+bool
+hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
+                                   uint64_t offset, uint64_t size)
+{
+   if (!size || offset > UINT64_MAX - size)
+      return true;
+   struct util_dynarray *retired = &mem->cover_retired_ranges;
+   struct hk_cover_retired_range *ranges = retired->data;
+   const unsigned count =
+      util_dynarray_num_elements(retired, struct hk_cover_retired_range);
+   uint64_t lo = offset, hi = offset + size;
+   const unsigned first = hk_cover_retired_lower_bound(ranges, count, lo);
+   unsigned end = first;
+   while (end < count && ranges[end].lo <= hi) {
+      lo = MIN2(lo, ranges[end].lo);
+      hi = MAX2(hi, ranges[end].hi);
+      end++;
+   }
+   if (end != first + 1) {
+      const unsigned n = count - (end - first) + 1;
+      if (end < first + 1) {
+         if (!util_dynarray_resize(retired, struct hk_cover_retired_range, n))
+            return false;
+         ranges = retired->data;
+         memmove(ranges + first + 1, ranges + end,
+                 (count - end) * sizeof(*ranges));
+      } else {
+         memmove(ranges + first + 1, ranges + end,
+                 (count - end) * sizeof(*ranges));
+         util_dynarray_resize(retired, struct hk_cover_retired_range, n);
+         ranges = retired->data;
+      }
+   }
+   ranges[first] = (struct hk_cover_retired_range){lo, hi};
+   return true;
+}
+
+bool
+hk_cover_retired_range_overlaps_locked(const struct hk_device_memory *mem,
+                                       uint64_t offset, uint64_t size)
+{
+   if (!size || offset > UINT64_MAX - size)
+      return false;
+   const struct util_dynarray *retired = &mem->cover_retired_ranges;
+   const struct hk_cover_retired_range *ranges = retired->data;
+   const unsigned count =
+      util_dynarray_num_elements(retired, struct hk_cover_retired_range);
+   if (!count)
+      return false;
+   const unsigned i = hk_cover_retired_lower_bound(ranges, count, offset + 1);
+   return i < count && ranges[i].lo < offset + size;
 }
 
 /* Resolve writable device-address ranges while the allocation is pinned by
