@@ -1420,7 +1420,47 @@ bool agx3_alu_half_add_imm_to_f32_m5(uint16_t dest, uint16_t src,
                                      uint8_t out[AGX3_ALU_MAX_LENGTH],
                                      uint8_t *len);
 
-/* AGX3C/AGX3D inline-staging (f9=5, f12=1..8) 32-bit ALU encoders. */
+/* AGX3B/AGX3C inline-staging (f9=5, f12=1..6/8) 32-bit ALU encoders. */
+bool agx3_stage_int_to_float(enum agx_isa_encoding enc, uint16_t stage_dest,
+                             uint8_t stage_slot, uint16_t src, bool src_16,
+                             bool is_signed, enum agx3_alu_hint hint,
+                             uint16_t wait_mask,
+                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_float_to_int32(enum agx_isa_encoding enc, uint16_t stage_dest,
+                               uint8_t stage_slot, uint16_t src, bool src_16,
+                               bool is_signed, enum agx3_alu_hint hint,
+                               uint16_t wait_mask,
+                               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_unary_float(enum agx_isa_encoding enc, enum agx3_funop op,
+                            bool is_rcp, uint16_t stage_dest,
+                            uint8_t stage_slot, uint16_t src, bool src_half,
+                            bool src_uniform, bool src_abs, bool src_neg,
+                            bool saturate, enum agx3_alu_hint hint,
+                            uint16_t wait_mask,
+                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_iadd32(enum agx_isa_encoding enc, bool subtract,
+                       uint16_t stage_dest, uint8_t stage_slot,
+                       const uint8_t kind[2], const uint16_t val[2],
+                       const bool src_16[2], const bool src_signed[2],
+                       const enum agx3_alu_hint hints[2], uint8_t shift,
+                       uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                       uint8_t *len);
+bool agx3_stage_imad32(enum agx_isa_encoding enc, uint16_t stage_dest,
+                       uint8_t stage_slot, const uint8_t kind[3],
+                       const uint16_t val[3], const bool src_16[3],
+                       const bool src_signed[3],
+                       const enum agx3_alu_hint hints[3], uint16_t wait_mask,
+                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3_stage_bit32(enum agx_isa_encoding enc, unsigned truth_table,
+                      uint16_t stage_dest, uint8_t stage_slot,
+                      const uint8_t kind[2], const uint16_t val[2],
+                      const enum agx3_alu_hint hints[2], uint16_t wait_mask,
+                      uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+bool agx3b_stage_fcmp_select32(const struct agx3_fsel_desc *d,
+                               uint8_t stage_slot, bool minifloat_select,
+                               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
+/* AGX3C/AGX3D inline-staging wrappers. */
 bool agx3c_stage_int_to_float(uint16_t stage_dest, uint8_t stage_slot,
                               uint16_t src, bool src_16, bool is_signed,
                               enum agx3_alu_hint hint, uint16_t wait_mask,

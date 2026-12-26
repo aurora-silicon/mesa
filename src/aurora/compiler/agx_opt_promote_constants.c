@@ -482,31 +482,38 @@ agx3b_isel_best_mask(const agx_context *ctx, const agx_instr *I,
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
        (!is_icmp && !is_icmpsel) || I->nr_dests != 1 || I->saturate ||
        (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
-       agx_channels(I->dest[0]) != 1 || I->src[0].size != AGX_SIZE_32 ||
-       !avail)
+       agx_channels(I->dest[0]) != 1 || !avail)
       return 0;
 
    const bool dest32 = I->dest[0].size == AGX_SIZE_32;
+   const bool imm0_ok =
+      I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value <= UINT8_MAX &&
+      !I->src[0].abs && !I->src[0].neg && !I->src[0].memory;
    const bool imm1_ok =
       I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= UINT8_MAX &&
       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
-   if (!imm1_ok && I->src[1].size != AGX_SIZE_32)
+   if (imm0_ok && imm1_ok)
       return 0;
+   const enum agx_size cmp_size = imm0_ok ? I->src[1].size : I->src[0].size;
+   if ((cmp_size != AGX_SIZE_32 && cmp_size != AGX_SIZE_16) ||
+       (!imm0_ok && !imm1_ok && I->src[1].size != cmp_size))
+      return 0;
+   const bool cmp16 = cmp_size == AGX_SIZE_16;
 
    bool cand_ok[4] = {false}, existing_u[4] = {false};
-   bool reg32[2] = {false}, sel_ok[4] = {false};
+   bool reg_ok[2] = {false}, sel_ok[4] = {false};
    for (unsigned j = 0; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
-      const bool arm16 = j >= 2 && !dest32;
-      cand_ok[j] = (avail & (1u << j)) &&
-                   x.size == (arm16 ? AGX_SIZE_16 : AGX_SIZE_32) &&
+      const bool narrow = j >= 2 ? !dest32 : cmp16;
+      const enum agx_size want_size = j >= 2 ? I->dest[0].size : cmp_size;
+      cand_ok[j] = (avail & (1u << j)) && x.size == want_size &&
                    !x.abs && !x.neg && !x.memory &&
-                   (arm16 ? uniforms[j] < 512
-                          : (!(uniforms[j] & 1u) && uniforms[j] + 2 <= 512));
+                   (narrow ? uniforms[j] < 512
+                           : (!(uniforms[j] & 1u) && uniforms[j] + 2 <= 512));
       existing_u[j] = x.type == AGX_INDEX_UNIFORM;
       if (j < 2) {
-         reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                    !x.abs && !x.neg && agx_channels(x) == 1;
+         reg_ok[j] = x.type == AGX_INDEX_NORMAL && x.size == cmp_size &&
+                     !x.abs && !x.neg && agx_channels(x) == 1;
       } else {
          sel_ok[j] = ((x.type == AGX_INDEX_NORMAL ||
                        x.type == AGX_INDEX_UNIFORM) &&
@@ -532,9 +539,12 @@ agx3b_isel_best_mask(const agx_context *ctx, const agx_instr *I,
       if (imm1_ok) {
          if (cand_ok[0])
             mask |= 1u;
-      } else if (cand_ok[1] && reg32[0]) {
+      } else if (imm0_ok) {
+         if (cand_ok[1])
+            mask |= 2u;
+      } else if (cand_ok[1] && reg_ok[0]) {
          mask |= 2u;
-      } else if (cand_ok[0] && reg32[1]) {
+      } else if (cand_ok[0] && reg_ok[1]) {
          mask |= 1u;
       }
    }
@@ -1280,8 +1290,7 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
    if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
-       (I->op == AGX_OPCODE_IMAD &&
-        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C || s == 2)) ||
+       I->op == AGX_OPCODE_IMAD ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
         (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
          I->op == AGX_OPCODE_ASR)))

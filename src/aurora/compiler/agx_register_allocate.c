@@ -20,6 +20,7 @@
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
 #include "agx3_matrix_core.h"
+#include "agx3_uniform_integer_instr.h"
 #include "agx_builder.h"
 #include "agx_compile.h"
 #include "agx_compiler.h"
@@ -6653,6 +6654,40 @@ agx_ra(agx_context *ctx)
             BITSET_SET(log2_gpr, I->src[1].value);
             if (split_source[I->src[1].value])
                BITSET_SET(log2_gpr, split_source[I->src[1].value] - 1);
+         }
+      }
+
+      /* AGX3B uniform-source integer ops (iadd/isub/imadd/bit_*) encode their
+       * GPR destination and sources in halves 0..191 (AGX3_UNIFORM_INTEGER_GPRS).
+       * Bound them in RA so >192-GPR shaders cannot fail-close at pack time. */
+      struct agx3_uniform_integer_desc ui_desc;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3B, I, false,
+                                            &ui_desc)) {
+         if (I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         agx_foreach_ssa_src(I, s) {
+            BITSET_SET(log2_gpr, I->src[s].value);
+            if (split_source[I->src[s].value])
+               BITSET_SET(log2_gpr, split_source[I->src[s].value] - 1);
+         }
+      }
+
+      /* AGX3B inline-staged CONVERT, unary float, IADD, and IMAD encode their
+       * GPR sources in halves 0..191 (whereas staged BITOP/FCMPSEL/ICMPSEL/FMA
+       * reach the full 256-half file). Bound those sources in RA. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->agx3_inline_stage &&
+          (I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_FLOOR ||
+           I->op == AGX_OPCODE_CEIL || I->op == AGX_OPCODE_TRUNC ||
+           I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_LOG2 ||
+           I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_RSQRT ||
+           I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_IADD ||
+           I->op == AGX_OPCODE_IMAD)) {
+         agx_foreach_ssa_src(I, s) {
+            BITSET_SET(log2_gpr, I->src[s].value);
+            if (split_source[I->src[s].value])
+               BITSET_SET(log2_gpr, split_source[I->src[s].value] - 1);
          }
       }
 

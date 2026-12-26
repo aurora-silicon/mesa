@@ -81,10 +81,7 @@ agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
       const unsigned s = order[i];
       const agx_index src = I->src[s];
       const bool imm =
-         src.type == AGX_INDEX_IMMEDIATE &&
-         (enc == AGX_ISA_ENCODING_AGX3C
-             ? src.value <= 255
-             : (I->op == AGX_OPCODE_IMAD && i == 2 && src.value == 0));
+         src.type == AGX_INDEX_IMMEDIATE && src.value <= 255;
       if (src.memory || src.abs ||
           (src.neg && !(I->op == AGX_OPCODE_IADD && s == 1)) ||
           (post_ra && src.kill) || (src.cache && src.discard) ||

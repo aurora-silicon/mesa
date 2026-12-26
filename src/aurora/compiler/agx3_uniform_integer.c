@@ -4,13 +4,12 @@
 #include "agx3_binder.h"
 
 static bool
-source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
-              unsigned gprs)
+source_valid(struct agx3_uniform_integer_src s, bool half, unsigned gprs)
 {
    if (s.kind == AGX3_UI_IMMEDIATE) {
       if (s.cache || s.discard)
          return false;
-      return m5 ? s.value <= 255 : (addend && !s.value);
+      return s.value <= 255;
    }
    if (s.kind != AGX3_UI_REGISTER && s.kind != AGX3_UI_UNIFORM)
       return false;
@@ -42,12 +41,15 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
-      if (!source_valid(src[i], m5, d->half, mad && i == 2, gprs))
+      if (!source_valid(src[i], d->half, gprs))
          return false;
 
-   /* Canonicalize commutative AGX3B forms with a uniform multiplier or
-    * binary operand. Keep the registers in R/R/U in their original order. */
-   if (!m5 && src[1].kind == AGX3_UI_UNIFORM && d->op != AGX3_UI_SUB) {
+   /* Canonicalize commutative unshifted AGX3B forms with a uniform multiplier
+    * or binary register+uniform operand. Never swap SUB, ANDC, or shifted
+    * operations (where shift applies only to src[1]). Keep R/R/U registers in
+    * their original order. */
+   if (!m5 && !d->shift && d->op != AGX3_UI_SUB && d->op != AGX3_UI_ANDC &&
+       src[1].kind == AGX3_UI_UNIFORM && src[0].kind == AGX3_UI_REGISTER) {
       struct agx3_uniform_integer_src tmp = src[0];
       src[0] = src[1];
       src[1] = tmp;

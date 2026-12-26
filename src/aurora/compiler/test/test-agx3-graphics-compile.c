@@ -1227,22 +1227,17 @@ test_g17p_background_reload_staging(void)
          continue;
       /* With the default AGX_G17P_SR32_PIXEL_COORD the coordinates are the
        * zero-extended 32-bit SR80/SR81 reads in r0/r1 (halves 0 and 2), staged
-       * directly: stage 0 <- r0 waiting for SR80, a second stage 0 <- r0 that
-       * only carries the wait for SR81 (and r0's discard), then stage 2 <- r1.
-       * The repeated stage 0 copy is redundant but harmless (same value). */
-      uint8_t x[AGX3_TEX_COPY_MAX_LENGTH], w[AGX3_TEX_COPY_MAX_LENGTH],
-         y[AGX3_TEX_COPY_MAX_LENGTH];
-      uint8_t nx, nw, ny;
+       * directly: stage 0 <- r0 waiting for both SR80 and SR81 (mask 0x3) with
+       * r0's discard, then stage 2 <- r1 with r1's discard. */
+      uint8_t x[AGX3_TEX_COPY_MAX_LENGTH], y[AGX3_TEX_COPY_MAX_LENGTH];
+      uint8_t nx, ny;
       ok &= fetch.coord == 0 && fetch.wait_mask == (1u << (fetch.slot - 1)) &&
             agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 0, fetch.slot,
-                                      0x1, false, false, x, &nx) &&
-            agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 0, fetch.slot,
-                                      0x2, false, true, w, &nw) &&
+                                      0x3, false, true, x, &nx) &&
             agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 2, 2, fetch.slot,
                                       0, false, true, y, &ny) &&
-            i >= nx + nw + ny &&
-            !memcmp((const uint8_t *)part.binary + i - nx - nw - ny, x, nx) &&
-            !memcmp((const uint8_t *)part.binary + i - nw - ny, w, nw) &&
+            i >= nx + ny &&
+            !memcmp((const uint8_t *)part.binary + i - nx - ny, x, nx) &&
             !memcmp((const uint8_t *)part.binary + i - ny, y, ny);
       found++;
    }

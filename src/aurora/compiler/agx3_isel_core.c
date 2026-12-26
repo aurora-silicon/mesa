@@ -275,21 +275,25 @@ encode_explicit(const struct agx3_isel_desc *d,
    const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
 
    /* Admitted AGX3B uniform isel shapes:
-    * - At most one aligned 32-bit uniform comparand (cmp0 f36/f42=3 beside a
-    *   32-bit register or 8-bit immediate, or cmp1 f51/f57=3 beside a 32-bit
+    * - At most one uniform comparand of the compare width (32-bit aligned even
+    *   halves or 16-bit halves 0..511; cmp0 f36/f42=3 beside a same-width
+    *   register or 8-bit immediate, or cmp1 f51/f57=3 beside a same-width
     *   register).
     * - Independently, either or both select arms may read uniforms of the
     *   result width (32-bit aligned even halves or 16-bit halves 0..511). */
    if (any_uniform) {
+      const bool cmp0_u_ok =
+         d->cmp_16 ? uniform16_ok(d->cmp0) : uniform32_ok(d->cmp0);
+      const bool cmp1_u_ok =
+         d->cmp_16 ? uniform16_ok(d->cmp1) : uniform32_ok(d->cmp1);
       const bool tu_ok =
          d->dest_16 ? uniform16_ok(d->sel_true) : uniform32_ok(d->sel_true);
       const bool fu_ok =
          d->dest_16 ? uniform16_ok(d->sel_false) : uniform32_ok(d->sel_false);
-      if (d->cmp_16 ||
-          (d->cmp0_uniform && d->cmp1_uniform) ||
+      if ((d->cmp0_uniform && d->cmp1_uniform) ||
           (d->cmp1_uniform && d->cmp1_immediate) ||
-          (d->cmp0_uniform && !uniform32_ok(d->cmp0)) ||
-          (d->cmp1_uniform && !uniform32_ok(d->cmp1)) ||
+          (d->cmp0_uniform && !cmp0_u_ok) ||
+          (d->cmp1_uniform && !cmp1_u_ok) ||
           (tu && !tu_ok) ||
           (fu && !fu_ok) ||
           (d->cmp0_uniform && (d->cache[0] || d->discard[0])) ||
@@ -300,6 +304,11 @@ encode_explicit(const struct agx3_isel_desc *d,
           (!fu && !operand_ok(d->false_kind, d->sel_false, d->dest_16)))
          return false;
    }
+
+   if (d->staged &&
+       (d->dest_16 || d->dest_cache || !reg32_ok(d->dest) ||
+        d->stage_slot < 1 || d->stage_slot > 6))
+      return false;
 
    if ((!d->cmp0_uniform &&
         !(d->cmp_16 ? reg16_ok(d->cmp0) : reg32_ok(d->cmp0))) ||
@@ -319,17 +328,27 @@ encode_explicit(const struct agx3_isel_desc *d,
       return false;
 
    const unsigned width = d->dest_16 ? 1 : 2;
-   const struct agx3_field_kv base[] = {
-      KV(10, 2), KV(11, width), KV(12, d->dest_cache),
+   struct agx3_field_kv base[12] = {
+      KV(10, d->staged ? 5 : 2), KV(11, width),
       KV(42, d->cmp0_uniform ? 3 : 2), KV(43, d->cmp_16 ? 1 : 2),
       KV(57, d->cmp1_immediate ? 1 : d->cmp1_uniform ? 3 : 2),
       KV(58, (d->cmp1_immediate || d->cmp_16) ? 1 : 2),
       KV(72, ti ? 1 : tu ? 3 : 2), KV(73, width),
       KV(89, fi ? 1 : fu ? 3 : 2), KV(90, width),
    };
-   struct agx3_field_kv ov[24];
+   unsigned nbase = 10;
+   if (!d->staged)
+      base[nbase++] = (struct agx3_field_kv)KV(12, d->dest_cache);
+
+   struct agx3_field_kv ov[28];
    unsigned n = 0;
-   ov[n++] = (struct agx3_field_kv)KV(3, d->dest);
+   if (d->staged) {
+      ov[n++] = (struct agx3_field_kv)KV(6, d->dest);
+      ov[n++] = (struct agx3_field_kv)KV(13, d->stage_slot);
+      ov[n++] = (struct agx3_field_kv)KV(14, 0);
+   } else {
+      ov[n++] = (struct agx3_field_kv)KV(3, d->dest);
+   }
    ov[n++] = (struct agx3_field_kv)KV(d->cmp0_uniform ? 36 : 35, d->cmp0);
    ov[n++] = (struct agx3_field_kv)KV(d->cmp1_immediate ? 49 :
                                       d->cmp1_uniform ? 51 : 50, d->cmp1);
@@ -345,9 +364,9 @@ encode_explicit(const struct agx3_isel_desc *d,
    if (!d->cmp1_immediate && !d->cmp1_uniform) {
       ov[n++] = (struct agx3_field_kv)KV(59, d->cache[1]);
       ov[n++] = (struct agx3_field_kv)KV(61, d->discard[1]);
-      if (d->cmp_16 && d->cond >= AGX3_ISEL_ICOND_EQ)
-         ov[n++] = (struct agx3_field_kv)KV(62, 1);
    }
+   if (!d->cmp1_immediate && d->cmp_16 && d->cond >= AGX3_ISEL_ICOND_EQ)
+      ov[n++] = (struct agx3_field_kv)KV(62, 1);
    if (!ti && !tu) {
       ov[n++] = (struct agx3_field_kv)KV(74, d->cache[2]);
       ov[n++] = (struct agx3_field_kv)KV(76, d->discard[2]);
@@ -359,12 +378,16 @@ encode_explicit(const struct agx3_isel_desc *d,
    for (unsigned i = 0; i < 6; ++i)
       ov[n++] = (struct agx3_field_kv)KV(98 + i, (d->wait_mask >> i) & 1);
 
+   if (d->staged)
+      return compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, 35, base, nbase,
+                            ov, n, out, len);
+
    const unsigned ep = d->dest_16 ? 25 + (d->dest & 1) : 27;
-   if (compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep, base,
-                      sizeof(base) / sizeof(base[0]), ov, n, out, len))
+   if (compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep, base, nbase,
+                      ov, n, out, len))
       return true;
    return compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep + 8, base,
-                         sizeof(base) / sizeof(base[0]), ov, n, out, len);
+                         nbase, ov, n, out, len);
 }
 
 /* GPU1 separates integer and floating-point selects. These field locations
@@ -586,6 +609,8 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
       return false;
 
    if (encoding == AGX_ISA_ENCODING_AGX3C) {
+      if (d->staged)
+         return false;
       const bool tu = d->true_kind == AGX3_ISEL_UNIFORM;
       const bool fu = d->false_kind == AGX3_ISEL_UNIFORM;
       const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
@@ -629,7 +654,7 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
    const bool uniform = d->cmp0_uniform || d->cmp1_uniform ||
                         d->true_kind == AGX3_ISEL_UNIFORM ||
                         d->false_kind == AGX3_ISEL_UNIFORM;
-   if (uniform)
+   if (uniform || d->staged)
       return encode_explicit(d, out, len);
 
    if (!operand_ok(d->true_kind, d->sel_true, d->dest_16) ||

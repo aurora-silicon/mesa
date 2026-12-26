@@ -88,6 +88,11 @@ struct agx3_isel_desc {
 
    /* Bit i waits for scoreboard slot i + 1, as elsewhere in this backend. */
    uint16_t wait_mask;
+
+   /* AGX3B inline staging destination (f10=5, f6=dest, f13=stage_slot, f14=0).
+    * Requires a 32-bit even staging half and stage_slot 1..6. */
+   bool staged;
+   uint8_t stage_slot;
 };
 
 bool agx3_isel_encode(enum agx_isa_encoding encoding,

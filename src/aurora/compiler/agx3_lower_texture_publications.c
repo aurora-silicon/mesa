@@ -2287,10 +2287,17 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          const bool fsel_ok =
             !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
          uint8_t probe_bytes[16], probe_len = 0;
+         const uint16_t probe_wait =
+            enc == AGX_ISA_ENCODING_AGX3B
+               ? ((P->op == AGX_OPCODE_FCMPSEL || P->op == AGX_OPCODE_ICMPSEL)
+                     ? 0x20u
+                     : 0x3fu)
+               : 0xffu;
          const bool alu_ok =
-            !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
-            agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
-                                          0xff, probe_bytes, &probe_len);
+            !fma_ok && !fsel_ok &&
+            (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+            agx3_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                         probe_wait, probe_bytes, &probe_len);
          if (!fma_ok && !fsel_ok && !alu_ok)
             continue;
          bool dup = false;
@@ -2637,10 +2644,19 @@ agx3_fuse_inline_staging(agx_context *ctx)
             const bool fsel_ok =
                !fma_ok && fcmpsel_staging_producer(ctx, P, immutable);
             uint8_t probe_bytes[16], probe_len = 0;
+            const uint16_t probe_wait =
+               enc == AGX_ISA_ENCODING_AGX3B
+                  ? ((P->op == AGX_OPCODE_FCMPSEL || P->op == AGX_OPCODE_ICMPSEL)
+                        ? 0x20u
+                        : 0x3fu)
+                  : 0xffu;
             const bool alu_ok =
-               !fma_ok && !fsel_ok && enc == AGX_ISA_ENCODING_AGX3C &&
-               agx3c_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
-                                             0xff, probe_bytes, &probe_len);
+               !fma_ok && !fsel_ok &&
+               (enc == AGX_ISA_ENCODING_AGX3B ||
+                enc == AGX_ISA_ENCODING_AGX3C) &&
+               agx3_encode_inline_stage_alu(ctx, P, true, immutable, 0, 2,
+                                            probe_wait, probe_bytes,
+                                            &probe_len);
             if (!fma_ok && !fsel_ok && !alu_ok)
                continue;
             if (pblk != consumer_block && !(can_sink_pred && pblk == single_pred))

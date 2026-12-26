@@ -1659,23 +1659,27 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
    const bool imm1_ok =
       I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= UINT8_MAX &&
       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
-   if ((imm0_ok && imm1_ok) ||
-       (!imm0_ok && I->src[0].size != AGX_SIZE_32) ||
-       (!imm1_ok && I->src[1].size != AGX_SIZE_32))
+   if (imm0_ok && imm1_ok)
       return;
+   const enum agx_size cmp_size = imm0_ok ? I->src[1].size : I->src[0].size;
+   if ((cmp_size != AGX_SIZE_32 && cmp_size != AGX_SIZE_16) ||
+       (!imm0_ok && !imm1_ok && I->src[1].size != cmp_size))
+      return;
+   const bool cmp16 = cmp_size == AGX_SIZE_16;
 
    bool cmp_u_ok[2] = {false}, sel_u_ok[4] = {false};
-   bool reg32[2] = {false}, will_be_reg32[2] = {false}, sel_ok[4] = {false};
+   bool reg_ok[2] = {false}, will_be_reg[2] = {false}, sel_ok[4] = {false};
    for (unsigned j = 0; j < 2; ++j) {
       const agx_index x = I->src[j];
-      cmp_u_ok[j] = x.type == AGX_INDEX_UNIFORM &&
-                    x.size == AGX_SIZE_32 && !(x.value & 1) &&
-                    x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
-      reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                 !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
-      will_be_reg32[j] =
-         reg32[j] || (x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_32 &&
-                      !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
+      cmp_u_ok[j] = x.type == AGX_INDEX_UNIFORM && x.size == cmp_size &&
+                    (cmp16 ? x.value < 512
+                           : (!(x.value & 1) && x.value + 2 <= 512)) &&
+                    !x.abs && !x.neg && !x.memory;
+      reg_ok[j] = x.type == AGX_INDEX_NORMAL && x.size == cmp_size &&
+                  !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
+      will_be_reg[j] =
+         reg_ok[j] || (x.type == AGX_INDEX_UNIFORM && x.size == cmp_size &&
+                       !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
    }
    for (unsigned j = 2; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
@@ -1694,19 +1698,19 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
       sel_ok[2] = sel_ok[3] = true;
    }
    const bool cmp_valid =
-      (will_be_reg32[0] && will_be_reg32[1]) ||
-      (will_be_reg32[0] && imm1_ok) ||
-      (imm0_ok && will_be_reg32[1]);
+      (will_be_reg[0] && will_be_reg[1]) ||
+      (will_be_reg[0] && imm1_ok) ||
+      (imm0_ok && will_be_reg[1]);
    if (!cmp_valid || !sel_ok[2] || !sel_ok[3])
       return;
 
-   /* Keep at most one uniform comparand (beside a 32-bit register or 8-bit
+   /* Keep at most one uniform comparand (beside a same-width register or 8-bit
     * immediate) and independently keep any valid uniform select arms. */
-   if (cmp_u_ok[0] && (reg32[1] || imm1_ok))
+   if (cmp_u_ok[0] && (reg_ok[1] || imm1_ok))
       keep[0] = true;
-   else if (cmp_u_ok[1] && (reg32[0] || imm0_ok || will_be_reg32[0]))
+   else if (cmp_u_ok[1] && (reg_ok[0] || imm0_ok || will_be_reg[0]))
       keep[1] = true;
-   else if (cmp_u_ok[0] && will_be_reg32[1])
+   else if (cmp_u_ok[0] && will_be_reg[1])
       keep[0] = true;
 
    if (is_icmpsel) {
