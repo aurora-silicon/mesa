@@ -434,14 +434,17 @@ test_m5_single_kick_launch(enum agx_chip chip)
 
       const uint32_t dims[][3] = {
          {1, 1, 1}, {31, 1, 1}, {32, 1, 1}, {33, 1, 1}, {64, 1, 7},
-         /* Partial edge tiles at heights 2, 4, and 5: heights 2 and 4 collapse
-          * into a single 8x4 tile row (groups_y == 1, clearing the 2D/3D bits
-          * for depth == 1), while height 5 crosses into a second tile row
-          * (groups_y == 2, keeping the 2D encoding). */
+         /* Partial edge tiles at heights 2, 4, and 5 plus full 2D grids:
+          * single tile-row heights and swizzled multi-row 2D grids within
+          * LIBAGX_RT_SWIZZLE_MAX_GROUPS flatten to groups_y == 1 (clearing
+          * the 2D/3D bits for depth == 1); 3D launches (depth > 1) and
+          * unflattened huge 2D grids (> LIBAGX_RT_SWIZZLE_MAX_GROUPS) keep
+          * the 2D/3D encoding. */
          {1, 2, 1}, {7, 2, 1}, {8, 2, 1}, {9, 2, 1}, {9, 2, 2},
          {1, 4, 1}, {7, 4, 1}, {8, 4, 1}, {9, 4, 1}, {9, 4, 2},
          {1, 5, 1}, {7, 5, 1}, {8, 5, 1}, {9, 5, 1}, {9, 5, 2},
          {5, 3, 1}, {5, 3, 2}, {1920, 1080, 1}, {2976, 1872, 1},
+         {0x10000000u, 32, 1},
       };
       for (unsigned i = 0; i < ARRAY_SIZE(dims); ++i) {
          const uint32_t w = dims[i][0], h = dims[i][1], d = dims[i][2];

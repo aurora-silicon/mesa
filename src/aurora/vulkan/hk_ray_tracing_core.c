@@ -349,13 +349,23 @@ hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
    /* Round up without overflowing: a launch of 0xffffffff rays is refused
     * by maxRayDispatchInvocationCount long before it gets here, but the
     * arithmetic must not wrap even so.  2D/3D launches (height > 1) use 8x4
-    * tiles for 32-lane workgroups; 1D launches (height <= 1) keep flat
-    * 32-lane strips. */
+    * tiles for 32-lane workgroups; multi-row 2D grids that fit within
+    * HK_RT_SWIZZLE_MAX_GROUPS flatten into 1D X so the megakernel can decode
+    * workgroups in 2D column-Morton + dual-serpentine order.  1D launches
+    * (height <= 1) keep flat 32-lane strips. */
    if (height > 1) {
-      out[0] = (width >> HK_RT_TILE_2D_X_LOG2) +
-               ((width & (HK_RT_TILE_2D_X - 1)) ? 1u : 0u);
-      out[1] = (height >> HK_RT_TILE_2D_Y_LOG2) +
-               ((height & (HK_RT_TILE_2D_Y - 1)) ? 1u : 0u);
+      const uint32_t gx = (width >> HK_RT_TILE_2D_X_LOG2) +
+                          ((width & (HK_RT_TILE_2D_X - 1)) ? 1u : 0u);
+      const uint32_t gy = (height >> HK_RT_TILE_2D_Y_LOG2) +
+                          ((height & (HK_RT_TILE_2D_Y - 1)) ? 1u : 0u);
+      const uint64_t total_groups = (uint64_t)gx * (uint64_t)gy;
+      if (gy > 1u && gx > 0u && total_groups <= HK_RT_SWIZZLE_MAX_GROUPS) {
+         out[0] = (uint32_t)total_groups;
+         out[1] = 1u;
+      } else {
+         out[0] = gx;
+         out[1] = gy;
+      }
       out[2] = depth;
    } else {
       out[0] = (width >> HK_RT_WORKGROUP_SIZE_X_LOG2) +
@@ -363,4 +373,72 @@ hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
       out[1] = height;
       out[2] = depth;
    }
+}
+
+void
+hk_rt_decode_launch_id(uint32_t width, uint32_t height, uint32_t wg_x,
+                       uint32_t wg_y, uint32_t wg_z, uint32_t lid,
+                       uint32_t out[3])
+{
+   if (!out)
+      return;
+
+   const bool tile_2d = height > 1u;
+   const uint32_t gx = (width >> HK_RT_TILE_2D_X_LOG2) +
+                       ((width & (HK_RT_TILE_2D_X - 1)) ? 1u : 0u);
+   const uint32_t gy = (height >> HK_RT_TILE_2D_Y_LOG2) +
+                       ((height & (HK_RT_TILE_2D_Y - 1)) ? 1u : 0u);
+   const uint64_t total_groups = (uint64_t)gx * (uint64_t)gy;
+   const bool swizzle_1d =
+      gy > 1u && gx > 0u && total_groups <= HK_RT_SWIZZLE_MAX_GROUPS;
+
+   uint32_t tx = wg_x;
+   uint32_t ty = wg_y;
+   if (swizzle_1d) {
+      const uint32_t safe_gx = gx ? gx : 1u;
+      const uint32_t band_h_rem = gy & (HK_RT_SWIZZLE_BAND_Y - 1u);
+      const uint32_t safe_h = band_h_rem ? band_h_rem : 1u;
+      const uint32_t band_idx = (wg_x >> HK_RT_SWIZZLE_BAND_Y_LOG2) / safe_gx;
+      const uint32_t in_band =
+         wg_x - band_idx * (safe_gx << HK_RT_SWIZZLE_BAND_Y_LOG2);
+      const uint32_t band_y0 = band_idx << HK_RT_SWIZZLE_BAND_Y_LOG2;
+      const bool full_band = band_y0 < (gy & ~(HK_RT_SWIZZLE_BAND_Y - 1u));
+
+      uint32_t sw_tx_raw, sw_ty;
+      if (full_band) {
+         const uint32_t full_x = safe_gx & ~(HK_RT_SWIZZLE_COL_X - 1u);
+         const uint32_t full_wgs = full_x << HK_RT_SWIZZLE_BAND_Y_LOG2;
+         if (in_band < full_wgs) {
+            const uint32_t col =
+               in_band >> (HK_RT_SWIZZLE_BAND_Y_LOG2 + HK_RT_SWIZZLE_COL_X_LOG2);
+            const uint32_t loc =
+               in_band & ((1u << (HK_RT_SWIZZLE_BAND_Y_LOG2 +
+                                  HK_RT_SWIZZLE_COL_X_LOG2)) -
+                          1u);
+            const uint32_t lx = ((loc >> 1) & 1u) | ((loc >> 2) & 2u);
+            const uint32_t y_col_raw =
+               (loc & 1u) | ((loc >> 1) & 2u) | ((loc >> 2) & 28u);
+            const uint32_t y_col = (col & 1u) ? (y_col_raw ^ 31u) : y_col_raw;
+            sw_tx_raw = (col << HK_RT_SWIZZLE_COL_X_LOG2) | lx;
+            sw_ty = band_y0 | y_col;
+         } else {
+            const uint32_t rem = in_band - full_wgs;
+            sw_tx_raw = full_x + (rem >> HK_RT_SWIZZLE_BAND_Y_LOG2);
+            sw_ty = band_y0 | (rem & (HK_RT_SWIZZLE_BAND_Y - 1u));
+         }
+      } else {
+         sw_tx_raw = in_band / safe_h;
+         sw_ty = band_y0 + (in_band - sw_tx_raw * safe_h);
+      }
+
+      tx = (band_idx & 1u) ? ((safe_gx - 1u) - sw_tx_raw) : sw_tx_raw;
+      ty = sw_ty;
+   }
+
+   const uint32_t in_x = (lid & 1u) | ((lid >> 1) & 2u) | ((lid >> 2) & 4u);
+   const uint32_t in_y = ((lid >> 1) & 1u) | ((lid >> 2) & 2u);
+   out[0] = tile_2d ? ((tx << HK_RT_TILE_2D_X_LOG2) | in_x)
+                    : ((wg_x << HK_RT_WORKGROUP_SIZE_X_LOG2) | lid);
+   out[1] = tile_2d ? ((ty << HK_RT_TILE_2D_Y_LOG2) | in_y) : wg_y;
+   out[2] = wg_z;
 }

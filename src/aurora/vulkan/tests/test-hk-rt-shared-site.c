@@ -994,8 +994,9 @@ run_launch(struct interp *s, const VkTraceRaysIndirectCommand2KHR *command,
    memset(s->scratch, 0xa5, sizeof(s->scratch));
    memset(s->vals, 0xa5, impl->ssa_alloc * sizeof(*s->vals));
    s->root.cs.trace_rays_addr = (uintptr_t)command;
+   const unsigned lx = x & 7;
    s->workgroup[0] = x / 8;
-   s->local_index = x % 8;
+   s->local_index = (lx & 1) | ((lx & 2) << 1) | ((lx & 4) << 2);
    s->jumping = false;
    result = 0;
    run_list(s, &impl->body);

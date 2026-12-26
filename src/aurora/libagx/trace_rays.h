@@ -21,16 +21,22 @@ typedef struct {
 #define LIBAGX_UINT2(x, y) (uint2){x, y}
 #endif
 
-/* Same non-wrapping round-up as hk_rt_launch_group_count: 8x4 tiles for
- * 2D/3D launches (height > 1) and flat 32-lane strips for 1D launches. */
+#define LIBAGX_RT_SWIZZLE_MAX_GROUPS 0x07ffffffu
+
+/* Same non-wrapping round-up and 1D flattening threshold as
+ * hk_rt_launch_group_count: 8x4 tiles for 2D/3D launches (height > 1),
+ * flattened to 1D X when multi-row grids fit in LIBAGX_RT_SWIZZLE_MAX_GROUPS,
+ * and flat 32-lane strips for 1D launches. */
 static inline uint2
 libagx_trace_rays_group_count(uint32_t width, uint32_t height)
 {
    if (height > 1u) {
-      return LIBAGX_UINT2(
-         (width >> 3u) + ((width & 7u) ? 1u : 0u),
-         (height >> 2u) + ((height & 3u) ? 1u : 0u)
-      );
+      const uint32_t gx = (width >> 3u) + ((width & 7u) ? 1u : 0u);
+      const uint32_t gy = (height >> 2u) + ((height & 3u) ? 1u : 0u);
+      const uint64_t total_groups = (uint64_t)gx * (uint64_t)gy;
+      if (gy > 1u && gx > 0u && total_groups <= LIBAGX_RT_SWIZZLE_MAX_GROUPS)
+         return LIBAGX_UINT2((uint32_t)total_groups, 1u);
+      return LIBAGX_UINT2(gx, gy);
    }
    return LIBAGX_UINT2(
       (width >> 5u) + ((width & 31u) ? 1u : 0u),

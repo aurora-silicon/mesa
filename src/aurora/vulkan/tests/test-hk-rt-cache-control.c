@@ -540,12 +540,60 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
       case nir_op_isub:
          return (nir_eval_alu_src(&alu->src[0], comp, env) -
                  nir_eval_alu_src(&alu->src[1], comp, env)) & mask;
+      case nir_op_ineg:
+         return (0 - nir_eval_alu_src(&alu->src[0], comp, env)) & mask;
       case nir_op_imul:
          return (nir_eval_alu_src(&alu->src[0], comp, env) *
                  nir_eval_alu_src(&alu->src[1], comp, env)) & mask;
       case nir_op_umul_2x32_64:
          return (uint64_t)(uint32_t)nir_eval_alu_src(&alu->src[0], comp, env) *
                 (uint64_t)(uint32_t)nir_eval_alu_src(&alu->src[1], comp, env);
+      case nir_op_udiv: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         CHECK(b != 0);
+         return (a / b) & mask;
+      }
+      case nir_op_umod: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         CHECK(b != 0);
+         return (a % b) & mask;
+      }
+      case nir_op_umax: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return (a > b ? a : b) & mask;
+      }
+      case nir_op_umin: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return (a < b ? a : b) & mask;
+      }
+      case nir_op_umul_high: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return (((__uint128_t)a * (__uint128_t)b) >> bs) & mask;
+      }
+      case nir_op_uadd_sat: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return (a > mask - b ? mask : a + b) & mask;
+      }
+      case nir_op_usub_sat: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         const uint64_t b = nir_eval_alu_src(&alu->src[1], comp, env) & mask;
+         return (a > b ? a - b : 0) & mask;
+      }
+      case nir_op_ufind_msb: {
+         const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env) & mask;
+         if (!a)
+            return mask;
+         unsigned bit = bs - 1;
+         while (bit > 0 && !(a & (UINT64_C(1) << bit)))
+            bit--;
+         return bit & mask;
+      }
       case nir_op_ishl: {
          const uint64_t a = nir_eval_alu_src(&alu->src[0], comp, env);
          const unsigned s = nir_eval_alu_src(&alu->src[1], comp, env) & (bs - 1);
@@ -658,7 +706,7 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
 static bool
 def_uses_invocation_id(const nir_def *def, unsigned depth)
 {
-   if (!def || depth > 24)
+   if (!def || depth > 48)
       return false;
    const nir_instr *instr = nir_def_instr(def);
    if (instr->type == nir_instr_type_intrinsic) {
@@ -714,6 +762,7 @@ inspect_tiled_launch_oob(nir_shader *nir)
       {1, 2, 1}, {7, 2, 1}, {8, 2, 1}, {9, 2, 1}, {9, 2, 2},
       {1, 4, 1}, {7, 4, 1}, {8, 4, 1}, {9, 4, 1}, {9, 4, 2},
       {1, 5, 1}, {7, 5, 1}, {8, 5, 1}, {9, 5, 1}, {9, 5, 2},
+      {32, 128, 1}, {35, 133, 1}, {40, 140, 1}, {17, 65, 2},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const uint32_t w = cases[i][0], h = cases[i][1], d = cases[i][2];

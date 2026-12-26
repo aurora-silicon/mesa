@@ -45,9 +45,13 @@ extern "C" {
  * The megakernel is one compute shader.  Its workgroup is one AGX subgroup
  * wide so that a ray-generation shader's divergence costs at most one
  * subgroup.  For 2D/3D launches (height > 1), each 32-lane workgroup is
- * remapped in the shader to an 8x4 2D tile for spatial ray coherence and
- * G-buffer locality; 1D launches (height <= 1) keep a flat 32x1 strip so no
- * lanes are wasted on empty rows.
+ * remapped in the shader to an 8x4 2D tile in 2x2 quad-Morton order for
+ * spatial ray coherence and G-buffer locality; multi-row 2D grids whose
+ * group count fits within HK_RT_SWIZZLE_MAX_GROUPS are flattened to 1D in
+ * X and decoded in the shader via a 4x32 column-Morton + dual-serpentine
+ * swizzle so concurrent workgroups pack into tight 2D screen neighborhoods
+ * instead of spanning full-width scanlines.  1D launches (height <= 1) keep
+ * a flat 32x1 strip so no lanes are wasted on empty rows.
  */
 /*
  * maxRayRecursionDepth.  Recursion is unrolled into the megakernel at compile
@@ -74,6 +78,22 @@ extern "C" {
 #define HK_RT_TILE_2D_X_LOG2 3
 #define HK_RT_TILE_2D_Y      4
 #define HK_RT_TILE_2D_Y_LOG2 2
+
+/*
+ * 2D workgroup swizzle geometry for flattened multi-row launches:
+ *   - 32-workgroup (128-pixel) tall horizontal bands with alternating
+ *     left-to-right / right-to-left band serpentine;
+ *   - Inside each full band, 4x32-workgroup (32x128-pixel) columns of four
+ *     stacked 4x8-workgroup (32x32-pixel) Morton squares with alternating
+ *     top-down / bottom-up column serpentine;
+ *   - Guarded by HK_RT_SWIZZLE_MAX_GROUPS so (groups_x << 5) stays within
+ *     32-bit global thread counts without wrapping.
+ */
+#define HK_RT_SWIZZLE_BAND_Y      32
+#define HK_RT_SWIZZLE_BAND_Y_LOG2 5
+#define HK_RT_SWIZZLE_COL_X       4
+#define HK_RT_SWIZZLE_COL_X_LOG2  2
+#define HK_RT_SWIZZLE_MAX_GROUPS  0x07ffffffu
 
 struct hk_ray_tracing_group_handle {
    uint32_t index;
@@ -257,6 +277,14 @@ uint32_t hk_rt_group_stack_size(const struct hk_rt_stack_sizes *sizes,
  */
 void hk_rt_launch_group_count(uint32_t width, uint32_t height, uint32_t depth,
                               uint32_t out[3]);
+
+/*
+ * Host reference decoder matching the megakernel's launch-id reconstruction
+ * for workgroup (`wg_x`, `wg_y`, `wg_z`) and local lane `lid`.
+ */
+void hk_rt_decode_launch_id(uint32_t width, uint32_t height, uint32_t wg_x,
+                            uint32_t wg_y, uint32_t wg_z, uint32_t lid,
+                            uint32_t out[3]);
 
 /*
  * Byte offsets inside VkTraceRaysIndirectCommand2KHR, which is the record both

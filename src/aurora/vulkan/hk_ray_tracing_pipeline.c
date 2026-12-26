@@ -5019,6 +5019,113 @@ hk_rt_frame(nir_builder *b, struct hk_rt_compiler *compiler)
    return frame;
 }
 
+/* Branchless 2D workgroup swizzle (4x32 column-Morton + dual-serpentine) and
+ * 2x2 quad-Morton intra-workgroup lane mapping matching hk_rt_launch_group_count
+ * and hk_rt_decode_launch_id.  Both divisors (`safe_gx`, `safe_h`) are
+ * dispatch-uniform and >= 1, so integer-division reciprocal setup hoists cleanly
+ * into the compute preamble without control-flow divergence. */
+static nir_def *
+hk_rt_compute_launch_id(nir_builder *b, nir_def *launch_size)
+{
+   nir_def *width = nir_channel(b, launch_size, 0);
+   nir_def *height = nir_channel(b, launch_size, 1);
+   nir_def *wg = nir_load_workgroup_id(b);
+   nir_def *wg_x = nir_channel(b, wg, 0);
+   nir_def *wg_y = nir_channel(b, wg, 1);
+   nir_def *wg_z = nir_channel(b, wg, 2);
+   nir_def *lid = nir_load_local_invocation_index(b);
+
+   nir_def *tile_2d = nir_ugt_imm(b, height, 1);
+   nir_def *gx = nir_iadd(
+      b, nir_ushr_imm(b, width, HK_RT_TILE_2D_X_LOG2),
+      nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, width, HK_RT_TILE_2D_X - 1),
+                               0)));
+   nir_def *gy = nir_iadd(
+      b, nir_ushr_imm(b, height, HK_RT_TILE_2D_Y_LOG2),
+      nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, height, HK_RT_TILE_2D_Y - 1),
+                               0)));
+   nir_def *total_groups = nir_umul_2x32_64(b, gx, gy);
+   nir_def *swizzle_1d = nir_iand(
+      b, nir_iand(b, nir_ugt_imm(b, gy, 1), nir_ine_imm(b, gx, 0)),
+      nir_ule_imm(b, total_groups, HK_RT_SWIZZLE_MAX_GROUPS));
+
+   nir_def *safe_gx = nir_umax(b, gx, nir_imm_int(b, 1));
+   nir_def *band_h_rem = nir_iand_imm(b, gy, HK_RT_SWIZZLE_BAND_Y - 1);
+   nir_def *safe_h = nir_umax(b, band_h_rem, nir_imm_int(b, 1));
+
+   nir_def *band_idx =
+      nir_udiv(b, nir_ushr_imm(b, wg_x, HK_RT_SWIZZLE_BAND_Y_LOG2), safe_gx);
+   nir_def *in_band = nir_isub(
+      b, wg_x,
+      nir_imul(b, band_idx, nir_ishl_imm(b, safe_gx, HK_RT_SWIZZLE_BAND_Y_LOG2)));
+   nir_def *band_y0 = nir_ishl_imm(b, band_idx, HK_RT_SWIZZLE_BAND_Y_LOG2);
+   nir_def *full_band =
+      nir_ult(b, band_y0, nir_iand_imm(b, gy, ~(HK_RT_SWIZZLE_BAND_Y - 1u)));
+
+   /* Full 32-workgroup (128-pixel) tall band: 4x32 column-Morton + column
+    * serpentine, with right-edge remainder columns (< 4 WGs) in column order. */
+   nir_def *full_x = nir_iand_imm(b, safe_gx, ~(HK_RT_SWIZZLE_COL_X - 1u));
+   nir_def *full_wgs = nir_ishl_imm(b, full_x, HK_RT_SWIZZLE_BAND_Y_LOG2);
+   nir_def *in_morton = nir_ult(b, in_band, full_wgs);
+
+   const unsigned col_log2 =
+      HK_RT_SWIZZLE_BAND_Y_LOG2 + HK_RT_SWIZZLE_COL_X_LOG2;
+   nir_def *col = nir_ushr_imm(b, in_band, col_log2);
+   nir_def *loc = nir_iand_imm(b, in_band, (1u << col_log2) - 1u);
+   nir_def *lx = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, loc, 1), 1),
+                         nir_iand_imm(b, nir_ushr_imm(b, loc, 2), 2));
+   nir_def *y_col_raw = nir_ior(
+      b, nir_ior(b, nir_iand_imm(b, loc, 1),
+                 nir_iand_imm(b, nir_ushr_imm(b, loc, 1), 2)),
+      nir_iand_imm(b, nir_ushr_imm(b, loc, 2), 28));
+   nir_def *col_odd = nir_ine_imm(b, nir_iand_imm(b, col, 1), 0);
+   nir_def *y_col = nir_bcsel(
+      b, col_odd, nir_ixor(b, y_col_raw, nir_imm_int(b, 31)), y_col_raw);
+   nir_def *m_tx = nir_ior(b, nir_ishl_imm(b, col, HK_RT_SWIZZLE_COL_X_LOG2), lx);
+   nir_def *m_ty = nir_ior(b, band_y0, y_col);
+
+   nir_def *rem = nir_isub(b, in_band, full_wgs);
+   nir_def *r_tx =
+      nir_iadd(b, full_x, nir_ushr_imm(b, rem, HK_RT_SWIZZLE_BAND_Y_LOG2));
+   nir_def *r_ty =
+      nir_ior(b, band_y0, nir_iand_imm(b, rem, HK_RT_SWIZZLE_BAND_Y - 1));
+
+   nir_def *f_tx = nir_bcsel(b, in_morton, m_tx, r_tx);
+   nir_def *f_ty = nir_bcsel(b, in_morton, m_ty, r_ty);
+
+   /* Bottom partial band (< 32 workgroups tall): column-major. */
+   nir_def *p_tx = nir_udiv(b, in_band, safe_h);
+   nir_def *p_ty =
+      nir_iadd(b, band_y0, nir_isub(b, in_band, nir_imul(b, p_tx, safe_h)));
+
+   nir_def *sw_tx_raw = nir_bcsel(b, full_band, f_tx, p_tx);
+   nir_def *sw_ty = nir_bcsel(b, full_band, f_ty, p_ty);
+   nir_def *band_odd = nir_ine_imm(b, nir_iand_imm(b, band_idx, 1), 0);
+   nir_def *sw_tx = nir_bcsel(
+      b, band_odd, nir_isub(b, nir_iadd_imm(b, safe_gx, -1), sw_tx_raw),
+      sw_tx_raw);
+
+   nir_def *tx = nir_bcsel(b, swizzle_1d, sw_tx, wg_x);
+   nir_def *ty = nir_bcsel(b, swizzle_1d, sw_ty, wg_y);
+
+   /* 2x2 quad-Morton inside the 8x4 tile: quads are 2x2 and half-warps 4x4. */
+   nir_def *in_x = nir_ior(
+      b, nir_ior(b, nir_iand_imm(b, lid, 1),
+                 nir_iand_imm(b, nir_ushr_imm(b, lid, 1), 2)),
+      nir_iand_imm(b, nir_ushr_imm(b, lid, 2), 4));
+   nir_def *in_y = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lid, 1), 1),
+                           nir_iand_imm(b, nir_ushr_imm(b, lid, 2), 2));
+
+   nir_def *x_2d = nir_ior(b, nir_ishl_imm(b, tx, HK_RT_TILE_2D_X_LOG2), in_x);
+   nir_def *y_2d = nir_ior(b, nir_ishl_imm(b, ty, HK_RT_TILE_2D_Y_LOG2), in_y);
+   nir_def *x_1d =
+      nir_ior(b, nir_ishl_imm(b, wg_x, HK_RT_WORKGROUP_SIZE_X_LOG2), lid);
+   nir_def *y_1d = wg_y;
+
+   return nir_vec3(b, nir_bcsel(b, tile_2d, x_2d, x_1d),
+                   nir_bcsel(b, tile_2d, y_2d, y_1d), wg_z);
+}
+
 static bool
 hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -5139,31 +5246,9 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
 
    /* Ray tracing system values */
-   case nir_intrinsic_load_ray_launch_id: {
-      if (compiler->global_stack) {
-         def = nir_load_var(b, state->launch_id_var);
-         break;
-      }
-      nir_def *launch_size_y = nir_channel(
-         b, hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32), 1);
-      nir_def *wg = nir_load_workgroup_id(b);
-      nir_def *lid = nir_load_local_invocation_index(b);
-      nir_def *tile_2d = nir_ugt_imm(b, launch_size_y, 1);
-      nir_def *x_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
-                                               HK_RT_TILE_2D_X_LOG2),
-                               nir_iand_imm(b, lid, HK_RT_TILE_2D_X - 1));
-      nir_def *y_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 1),
-                                               HK_RT_TILE_2D_Y_LOG2),
-                               nir_ushr_imm(b, lid, HK_RT_TILE_2D_X_LOG2));
-      nir_def *x_1d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
-                                               HK_RT_WORKGROUP_SIZE_X_LOG2),
-                               lid);
-      nir_def *y_1d = nir_channel(b, wg, 1);
-      def = nir_vec3(b, nir_bcsel(b, tile_2d, x_2d, x_1d),
-                     nir_bcsel(b, tile_2d, y_2d, y_1d),
-                     nir_channel(b, wg, 2));
+   case nir_intrinsic_load_ray_launch_id:
+      def = nir_load_var(b, state->launch_id_var);
       break;
-   }
    case nir_intrinsic_load_ray_launch_size:
       def = hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32);
       break;
@@ -6547,14 +6632,15 @@ hk_compile_rt_kernel_as(
          hk_rt_share_trace_sites(&compiler, b->shader, raygen_group);
    }
 
+   compiler.state.launch_id_var = nir_variable_create(
+      b->shader, nir_var_shader_temp,
+      glsl_vector_type(GLSL_TYPE_UINT, 3), "rt.launch_id");
+
    if (agx_chip_is_agx3d(dev->dev.chip) &&
        hk_rt_estimate_stack_size(&compiler, pipeline, raygen_group,
                                  compiler.max_depth) >
           HK_G18G_RT_TPS_STACK_LIMIT) {
       compiler.global_stack = true;
-      compiler.state.launch_id_var = nir_variable_create(
-         b->shader, nir_var_shader_temp,
-         glsl_vector_type(GLSL_TYPE_UINT, 3), "rt.launch_id");
    }
 
    /* Load the raygen SBT record in the unconditional uniform entry block
@@ -6623,17 +6709,20 @@ hk_compile_rt_kernel_as(
    } else {
       /* A launch is dispatched in whole workgroups, so the trailing workgroup
        * of a width that is not a multiple of the workgroup size runs
-       * invocations the application never asked for.  Retire them before
-       * anything else. */
-      nir_def *launch_id = nir_load_ray_launch_id(b);
-      nir_def *launch_size = nir_load_ray_launch_size(b);
-      nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
+       * invocations the application never asked for.  Compute the swizzled
+       * launch id once up front, store it for all stages, and retire OOB
+       * lanes before anything else. */
+      nir_def *launch_size =
+         hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32);
+      nir_def *launch_id = hk_rt_compute_launch_id(b, launch_size);
+      nir_store_var(b, compiler.state.launch_id_var, launch_id, 0x7);
+      nir_def *oob = nir_uge(b, nir_channel(b, launch_id, 0),
                              nir_channel(b, launch_size, 0));
       oob = nir_ior(b, oob,
-                    nir_ige(b, nir_channel(b, launch_id, 1),
+                    nir_uge(b, nir_channel(b, launch_id, 1),
                             nir_channel(b, launch_size, 1)));
       oob = nir_ior(b, oob,
-                    nir_ige(b, nir_channel(b, launch_id, 2),
+                    nir_uge(b, nir_channel(b, launch_id, 2),
                             nir_channel(b, launch_size, 2)));
 
       nir_push_if(b, oob);

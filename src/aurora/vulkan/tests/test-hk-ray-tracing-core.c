@@ -72,7 +72,7 @@ check_groups(uint32_t w, uint32_t h, uint32_t d,
 }
 
 /* Verify that every (x, y, z) in [0, w) x [0, h) x [0, d) is visited exactly
- * once by the shader's 2D 8x4 tile or 1D 32x1 strip mapping over the
+ * once by the shader's swizzled 2D 8x4 tile or 1D 32x1 strip mapping over the
  * threadgroup grid produced by both direct hk_rt_launch_group_count() and
  * indirect libagx_trace_rays_group_count(). */
 static void
@@ -93,20 +93,13 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
    assert(seen != NULL);
 
    size_t in_bounds = 0, oob = 0;
-   const bool tile_2d = h > 1;
    for (uint32_t gz = 0; gz < groups[2]; ++gz) {
       for (uint32_t gy = 0; gy < groups[1]; ++gy) {
          for (uint32_t gx = 0; gx < groups[0]; ++gx) {
             for (uint32_t lid = 0; lid < HK_RT_WORKGROUP_SIZE_X; ++lid) {
-               const uint32_t x = tile_2d
-                  ? ((gx << HK_RT_TILE_2D_X_LOG2) +
-                     (lid & (HK_RT_TILE_2D_X - 1)))
-                  : ((gx << HK_RT_WORKGROUP_SIZE_X_LOG2) + lid);
-               const uint32_t y = tile_2d
-                  ? ((gy << HK_RT_TILE_2D_Y_LOG2) +
-                     (lid >> HK_RT_TILE_2D_X_LOG2))
-                  : gy;
-               const uint32_t z = gz;
+               uint32_t id[3];
+               hk_rt_decode_launch_id(w, h, gx, gy, gz, lid, id);
+               const uint32_t x = id[0], y = id[1], z = id[2];
 
                if (x >= w || y >= h || z >= d) {
                   oob++;
@@ -129,6 +122,62 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
       assert(seen[i] == 1);
 
    free(seen);
+}
+
+/* Verify intra-workgroup 2x2 quad-Morton and inter-workgroup 4x32 column-Morton
+ * + dual-serpentine spatial locality invariants on a 960x600 2D dispatch. */
+static void
+check_spatial_locality(void)
+{
+   const uint32_t w = 960, h = 600;
+   uint32_t groups[3];
+   hk_rt_launch_group_count(w, h, 1, groups);
+   assert(groups[0] == 120u * 150u && groups[1] == 1u && groups[2] == 1u);
+
+   /* Intra-WG: lanes 0..3 form a 2x2 quad; lanes 0..15 and 16..31 each form
+    * 4x4 half-warp pixel squares. */
+   for (uint32_t half = 0; half < 2; ++half) {
+      uint32_t min_x = UINT32_MAX, max_x = 0, min_y = UINT32_MAX, max_y = 0;
+      for (uint32_t lid = half * 16; lid < (half + 1) * 16; ++lid) {
+         uint32_t id[3];
+         hk_rt_decode_launch_id(w, h, 0, 0, 0, lid, id);
+         if (id[0] < min_x) min_x = id[0];
+         if (id[0] > max_x) max_x = id[0];
+         if (id[1] < min_y) min_y = id[1];
+         if (id[1] > max_y) max_y = id[1];
+         if (lid < 4)
+            assert(id[0] < 2 && id[1] < 2);
+      }
+      assert(max_x - min_x == 3 && max_y - min_y == 3);
+   }
+
+   /* First 32 WGs of band 0 pack into a 32x32 pixel square (4x8 WGs). */
+   uint32_t min_x = UINT32_MAX, max_x = 0, min_y = UINT32_MAX, max_y = 0;
+   for (uint32_t wg = 0; wg < 32; ++wg) {
+      uint32_t id[3];
+      hk_rt_decode_launch_id(w, h, wg, 0, 0, 0, id);
+      if (id[0] < min_x) min_x = id[0];
+      if (id[0] > max_x) max_x = id[0];
+      if (id[1] < min_y) min_y = id[1];
+      if (id[1] > max_y) max_y = id[1];
+   }
+   assert(min_x == 0 && max_x == 24 && min_y == 0 && max_y == 28);
+
+   /* Column serpentine: WG 127 (bottom of col 0) -> WG 128 (bottom of col 1)
+    * steps by 1 tile in X and 0 in Y. */
+   uint32_t a[3], b[3];
+   hk_rt_decode_launch_id(w, h, 127, 0, 0, 0, a);
+   hk_rt_decode_launch_id(w, h, 128, 0, 0, 0, b);
+   assert(a[0] == 24 && b[0] == 32 && a[1] == 124 && b[1] == 124);
+
+   /* Band serpentine: end of band 0 (WG 3839) -> start of band 1 (WG 3840)
+    * stays on the right edge of the screen instead of wrapping back to x=0. */
+   hk_rt_decode_launch_id(w, h, 120u * 32u - 1u, 0, 0, 0, a);
+   hk_rt_decode_launch_id(w, h, 120u * 32u, 0, 0, 0, b);
+   assert(a[0] >= 928 && b[0] == 952 && a[1] < 128 && b[1] == 128);
+
+   /* Null-output safety on host decoder. */
+   hk_rt_decode_launch_id(w, h, 0, 0, 0, 0, NULL);
 }
 
 /* Group indices and slot stages, as creation and the binary/cache loader
@@ -522,7 +571,7 @@ main(int argc, char **argv)
    check_groups(0, 0, 0, 0, 0, 0);
    check_groups(0, 1080, 1, 0, 270, 1);
    check_groups(1920, 0, 1, 60, 0, 1);
-   check_groups(1920, 1080, 0, 240, 270, 0);
+   check_groups(1920, 1080, 0, 240u * 270u, 1, 0);
 
    /* 1D launches (height == 1) use flat 32x1 strips. */
    check_groups(1, 1, 1, 1, 1, 1);
@@ -531,9 +580,9 @@ main(int argc, char **argv)
    check_groups(33, 1, 1, 2, 1, 1);
    check_groups(100, 1, 7, 4, 1, 7);
 
-   /* 2D/3D launches (height > 1) use 8x4 tiles, including partial edge tiles
-    * at heights 2 (partial single tile row), 4 (full single tile row), and 5
-    * (first two-row launch with a 1-pixel partial bottom edge). */
+   /* 2D/3D launches (height > 1) use 8x4 tiles. Single tile-row heights (2..4)
+    * keep groups_y == 1; multi-row heights (>= 5) flatten gx * gy into X when
+    * total groups fit within HK_RT_SWIZZLE_MAX_GROUPS. */
    check_groups(1, 2, 1, 1, 1, 1);
    check_groups(7, 2, 1, 1, 1, 1);
    check_groups(8, 2, 1, 1, 1, 1);
@@ -546,17 +595,20 @@ main(int argc, char **argv)
    check_groups(9, 4, 1, 2, 1, 1);
    check_groups(17, 4, 2, 3, 1, 2);
 
-   check_groups(1, 5, 1, 1, 2, 1);
-   check_groups(7, 5, 1, 1, 2, 1);
-   check_groups(8, 5, 1, 1, 2, 1);
-   check_groups(9, 5, 1, 2, 2, 1);
-   check_groups(17, 5, 2, 3, 2, 2);
+   check_groups(1, 5, 1, 2, 1, 1);
+   check_groups(7, 5, 1, 2, 1, 1);
+   check_groups(8, 5, 1, 2, 1, 1);
+   check_groups(9, 5, 1, 4, 1, 1);
+   check_groups(17, 5, 2, 6, 1, 2);
 
-   check_groups(17, 9, 3, 3, 3, 3);
-   check_groups(1920, 1080, 1, 240, 270, 1);
-   check_groups(2560, 1440, 1, 320, 360, 1);
+   check_groups(17, 9, 3, 9, 1, 3);
+   check_groups(960, 600, 1, 120u * 150u, 1, 1);
+   check_groups(1920, 1080, 1, 240u * 270u, 1, 1);
+   check_groups(2560, 1440, 1, 320u * 360u, 1, 1);
 
-   /* Top-of-range non-wrapping arithmetic. */
+   /* Exact swizzle-threshold boundary and top-of-range non-wrapping fallback. */
+   check_groups(0x1ffffff8u, 8, 1, 0x07fffffeu, 1, 1);
+   check_groups(0x10000000u, 32, 1, 0x02000000u, 8, 1);
    check_groups(0xffffffffu, 1, 1, 0x08000000u, 1, 1);
    check_groups(0xffffffffu, 0xffffffffu, 1, 0x20000000u, 0x40000000u, 1);
    check_groups(0xffffffe0u, 1, 1, 0x07ffffffu, 1, 1);
@@ -581,9 +633,17 @@ main(int argc, char **argv)
       }
    }
 
+   /* Multi-band, right-remainder, and bottom-partial-band bijection matrix. */
    check_bijection(5, 3, 1);
    check_bijection(17, 9, 3);
+   check_bijection(32, 128, 1);
+   check_bijection(33, 129, 1);
+   check_bijection(40, 133, 1);
+   check_bijection(55, 256, 1);
    check_bijection(64, 36, 2);
+   check_bijection(73, 265, 1);
+   check_bijection(128, 132, 1);
+   check_spatial_locality();
 
    assert(hk_rt_merge_handle_ranges(NULL, 0) == 0);
    CHECK_RANGES(1, {7, 0});
