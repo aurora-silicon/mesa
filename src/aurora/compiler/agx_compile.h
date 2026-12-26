@@ -429,12 +429,18 @@ struct agx_shader_info {
    struct agx2_stats stats;
 
    /* Register-allocator spill summary for the main program (excluding NIR
-    * explicit scratch below spill_base_B and non-spill TPS reservations). */
+    * explicit scratch below spill_base_B and non-spill TPS reservations).
+    * loop_ra_spill_ops, innermost_loop_ra_spill_ops, hot_loop_ra_spill_ops
+    * (innermost or loop depth >= 2), and outer_loop_wraps_body (>= 50% of
+    * shader AIR in depth-1 non-innermost blocks) are populated when
+    * ra_spill_bytes > 0. */
    uint32_t spill_base_B;
    uint32_t ra_spill_ops;
    uint32_t loop_ra_spill_ops;
    uint32_t innermost_loop_ra_spill_ops;
+   uint32_t hot_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
+   bool outer_loop_wraps_body;
    uint32_t device_loads;
    uint32_t shared_loads;
    uint32_t waits;
