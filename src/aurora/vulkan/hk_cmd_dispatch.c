@@ -870,7 +870,7 @@ hk_cs_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
            shader->minmax_set_mask) != 0;
 }
 
-static struct hk_tier1_reopt *
+static struct hk_api_shader *
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
    struct hk_api_shader *shader = cmd->state.cs.shader;
@@ -901,7 +901,9 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       }
    }
 
-   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt) &&
+   if (shader && shader == tier0_orig &&
+       unlikely(__atomic_load_n(&shader->tier1_reopt, __ATOMIC_ACQUIRE) ||
+                shader->tier1_recover_deferred) &&
        !shader->identity_copy4 && !shader->im2col_vec4 &&
        !shader->compute_pair && !shader->compute_pair_producer &&
        !shader->depthwise_vec4 && !shader->gemm_cmat16 &&
@@ -914,7 +916,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       if (opt)
          cmd->state.cs.shader = opt;
       else
-         return shader->tier1_reopt;
+         return shader;
    }
 
    return NULL;
@@ -10924,12 +10926,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 static void
 dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
 {
-   struct hk_tier1_reopt *reopt = hk_cmd_resolve_compute_border(cmd);
-   if (unlikely(reopt)) {
-      hk_tier1_reopt_note_use(hk_cmd_buffer_device(cmd), reopt,
-                              cmd->m5_rt_capture
-                                 ? HK_REOPT_USE_WEIGHT_CAPTURE
-                                 : HK_REOPT_USE_WEIGHT_DIRECT);
+   struct hk_api_shader *tier0_shader = hk_cmd_resolve_compute_border(cmd);
+   if (unlikely(tier0_shader)) {
+      hk_tier1_reopt_note_shader_use(hk_cmd_buffer_device(cmd), tier0_shader,
+                                     cmd->m5_rt_capture
+                                        ? HK_REOPT_USE_WEIGHT_CAPTURE
+                                        : HK_REOPT_USE_WEIGHT_DIRECT);
    }
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
    dispatch_grid_shader(cmd, s, grid, in_threads);

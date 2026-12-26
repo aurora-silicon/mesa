@@ -1278,6 +1278,7 @@ struct hk_api_shader {
    struct hk_api_shader *tier0_origin;
    bool is_tier0;
    bool has_tier1_cache_key;
+   bool tier1_recover_deferred;
    cache_key tier1_cache_key;
 
    struct hk_shader variants[];
@@ -1290,6 +1291,7 @@ hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
       !obj->folded_passthrough_gs &&
       !obj->tier0_origin &&
       !obj->tier1_reopt &&
+      !obj->tier1_recover_deferred &&
       !obj->sparse_bda_source &&
       !obj->lod_bias_source &&
       !obj->long_texel_source &&
@@ -1487,6 +1489,9 @@ hk_reopt_outranks(const struct hk_reopt_prio_key *a,
 
 void hk_tier1_reopt_note_use(struct hk_device *dev,
                              struct hk_tier1_reopt *reopt, uint32_t weight);
+void hk_tier1_reopt_note_shader_use(struct hk_device *dev,
+                                    struct hk_api_shader *obj,
+                                    uint32_t weight);
 void hk_device_reopt_note_submit(struct hk_device *dev);
 void hk_device_reopt_drain_pending(struct hk_device *dev);
 

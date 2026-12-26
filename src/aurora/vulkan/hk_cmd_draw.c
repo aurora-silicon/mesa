@@ -17346,15 +17346,17 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          }
       }
 
-      if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt)) {
+      if (shader && shader == tier0_orig &&
+          unlikely(__atomic_load_n(&shader->tier1_reopt, __ATOMIC_ACQUIRE) ||
+                   shader->tier1_recover_deferred)) {
          struct hk_api_shader *opt =
             __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
          if (opt) {
             shader = opt;
             upgraded_tier1 = true;
          } else {
-            hk_tier1_reopt_note_use(dev, shader->tier1_reopt,
-                                    HK_REOPT_USE_WEIGHT_DIRECT);
+            hk_tier1_reopt_note_shader_use(dev, shader,
+                                           HK_REOPT_USE_WEIGHT_DIRECT);
          }
       }
 

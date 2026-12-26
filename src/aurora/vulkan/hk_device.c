@@ -2074,6 +2074,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                           MAX2(reopt_threads / 2u, 1u), reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
+         dev->reopt.cold_cnd_init =
+            u_cnd_monotonic_init(&dev->reopt.cold_cnd) == thrd_success;
          dev->reopt.pause_count = 0;
          list_inithead(&dev->reopt.new_pending);
          list_inithead(&dev->reopt.recover_used_pending);
@@ -2205,8 +2207,15 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       mtx_lock(&dev->reopt.pause_mtx);
       __atomic_store_n(&dev->reopt.stopping, 1, __ATOMIC_RELEASE);
       cnd_broadcast(&dev->reopt.pause_cnd);
+      if (dev->reopt.cold_cnd_init)
+         u_cnd_monotonic_broadcast(&dev->reopt.cold_cnd);
+      const bool join_cold = dev->reopt.cold_thread_started;
       mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
+      if (join_cold) {
+         thrd_join(dev->reopt.cold_thread, NULL);
+         dev->reopt.cold_thread_started = false;
+      }
       util_queue_finish(&dev->reopt.recover_queue);
       util_queue_finish(&dev->reopt.queue);
       hk_device_reopt_drain_pending(dev);
@@ -2216,6 +2225,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       }
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
+      if (dev->reopt.cold_cnd_init) {
+         u_cnd_monotonic_destroy(&dev->reopt.cold_cnd);
+         dev->reopt.cold_cnd_init = false;
+      }
       cnd_destroy(&dev->reopt.pause_cnd);
       mtx_destroy(&dev->reopt.pause_mtx);
       dev->reopt.initialized = false;

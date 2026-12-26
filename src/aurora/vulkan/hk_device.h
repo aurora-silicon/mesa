@@ -9,6 +9,7 @@
 
 #include <strings.h>
 
+#include "util/cnd_monotonic.h"
 #include "util/u_atomic.h"
 #include "util/u_queue.h"
 #include "util/vma.h"
@@ -496,7 +497,15 @@ struct hk_device {
       struct list_head recover_used_pending;
       struct list_head recover_cold_pending;
       uint32_t recover_used_count;
+      uint32_t recover_cold_count;
+      uint32_t recover_cold_budget_count;
+      uint64_t recover_cold_budget_bytes;
       uint32_t recover_tokens;
+      struct u_cnd_monotonic cold_cnd;
+      bool cold_cnd_init;
+      bool cold_thread_started;
+      bool cold_resume_armed;
+      thrd_t cold_thread;
       struct hash_table *key_table;
       uint64_t next_seq;
       uint64_t last_submit_ns;

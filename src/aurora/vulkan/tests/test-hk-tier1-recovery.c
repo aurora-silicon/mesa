@@ -1845,6 +1845,378 @@ sync_compute_fallback_populates_cache(void)
    end_run();
 }
 
+/* Unused deferred COLD recovery jobs occupying the full job-count or RAM
+ * budget during active rendering must never strand drawn shaders in Tier 0:
+ * drawing an initially-refused shader or an evicted COLD shader evicts waiting
+ * unused COLD jobs as needed and recovers all drawn shaders to Tier 1. */
+static void
+budget_evicts_cold_for_drawn_shaders(void)
+{
+   step = "budget evicts cold for drawn shaders";
+   enum { TOTAL = 16, CAP = 4 };
+   CHECK(TOTAL <= NUM_SEEDS);
+   VkPipeline p[TOTAL];
+   VkPipeline gfx;
+   new_cache_dir();
+
+   /* 1. Interrupted run populates TOTAL compute shaders + 1 graphics shader in
+    *    Tier 0 without Tier 1 entries on disk. */
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < TOTAL; i++) {
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+      destroy(p[i]);
+   }
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   destroy(gfx);
+   end_run();
+
+   /* 2. Job-count budget (max_jobs = CAP) filled by unused COLD shaders during
+    *    active rendering: drawn shaders loaded after the cap (10..14) AND
+    *    evicted COLD shaders later drawn (0, 1) all recover to Tier 1, while
+    *    never-drawn shaders remain deferred with zero wasted compiles. */
+   begin_run(NORMAL, NULL, 0);
+   run.dev->reopt.max_jobs = CAP;
+   hk_device_reopt_note_submit(run.dev);
+   for (unsigned i = 0; i < TOTAL; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == CAP);
+
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == CAP);
+
+   /* Pause workers and dispatch CAP + 1 overflowed shaders in a single burst:
+    * the first CAP (10..13) must evict all CAP initially queued COLD jobs
+    * (0..3) while the (CAP+1)-th (14) must NOT evict any already-used job and
+    * stays deferred until a slot frees. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   for (unsigned i = 10; i < 15; i++) {
+      hk_device_reopt_note_submit(run.dev);
+      (void)dispatched(p[i]);
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == CAP);
+
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   finish_background();
+   for (unsigned i = 10; i < 14; i++) {
+      struct hk_api_shader *t0 = tier0_of(dispatched(p[i]));
+      CHECK(is_recovered(t0) && has_code(dispatched(p[i]), reference[i]));
+   }
+   CHECK(other_compiles == 4);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   /* Now draw shader 14 (which was deferred while all CAP slots were held by
+    * used jobs): it must recover cleanly now that slots are free. */
+   hk_device_reopt_note_submit(run.dev);
+   (void)dispatched(p[14]);
+   finish_background();
+   CHECK(other_compiles == 5);
+   CHECK(is_recovered(tier0_of(dispatched(p[14]))) &&
+         has_code(dispatched(p[14]), reference[14]));
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   /* Now draw two shaders (0 and 1) that were originally in
+    * recover_cold_pending and got evicted above: both must also recover. */
+   for (unsigned i = 0; i < 2; i++) {
+      hk_device_reopt_note_submit(run.dev);
+      (void)dispatched(p[i]);
+      finish_background();
+      struct hk_api_shader *t0 = tier0_of(dispatched(p[i]));
+      CHECK(is_recovered(t0) && has_code(dispatched(p[i]), reference[i]));
+   }
+   CHECK(other_compiles == 7);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   for (unsigned i = 0; i < TOTAL; i++)
+      destroy(p[i]);
+   end_run();
+
+   /* 3. Subsequent active-rendering run with the same tight cap: all 7
+    *    previously drawn shaders hit Tier 1 directly from disk (0 compiles),
+    *    while another never-drawn shader (15) recovers cleanly when drawn. */
+   begin_run(NORMAL, NULL, 0);
+   run.dev->reopt.max_jobs = CAP;
+   hk_device_reopt_note_submit(run.dev);
+   for (unsigned i = 0; i < TOTAL; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   for (unsigned i = 0; i < 2; i++) {
+      struct hk_api_shader *s = compute_shader(p[i]);
+      CHECK(!s->is_tier0 && !s->tier1_reopt && has_code(s, reference[i]));
+   }
+   for (unsigned i = 10; i < 15; i++) {
+      struct hk_api_shader *s = compute_shader(p[i]);
+      CHECK(!s->is_tier0 && !s->tier1_reopt && has_code(s, reference[i]));
+   }
+   CHECK(!app_compiles && !other_compiles);
+
+   hk_device_reopt_note_submit(run.dev);
+   (void)dispatched(p[15]);
+   finish_background();
+   CHECK(other_compiles == 1);
+   CHECK(is_recovered(tier0_of(dispatched(p[15]))) &&
+         has_code(dispatched(p[15]), reference[15]));
+   for (unsigned i = 0; i < TOTAL; i++)
+      destroy(p[i]);
+   end_run();
+
+   /* 4. RAM-byte budget (max_bytes) filled by unused COLD shaders during
+    *    active rendering (including the graphics shader bind path). */
+   new_cache_dir();
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < 12; i++) {
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+      destroy(p[i]);
+   }
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   destroy(gfx);
+   end_run();
+
+   begin_run(NORMAL, NULL, 0);
+   hk_device_reopt_note_submit(run.dev);
+   CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
+   const uint64_t cs_bytes = p_atomic_read(&run.dev->reopt.recover_bytes);
+   CHECK(cs_bytes > 0);
+   /* Cap max_bytes to fit only 2 compute shaders so the rest overflow. */
+   run.dev->reopt.max_bytes = cs_bytes * 2 + cs_bytes / 2;
+   for (unsigned i = 1; i < 12; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 2);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) <=
+         run.dev->reopt.max_bytes);
+
+   /* Pause workers while dispatching 2 overflowed shaders (9, 10) so both
+    * initially queued COLD jobs (0, 1) are evicted under the byte cap, then
+    * unpause and also recover 11, evicted shader 0, and the overflowed
+    * graphics pipeline. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+   hk_device_reopt_note_submit(run.dev);
+   (void)dispatched(p[9]);
+   (void)dispatched(p[10]);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 2);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) <=
+         run.dev->reopt.max_bytes);
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   finish_background();
+   for (unsigned idx = 9; idx <= 10; idx++) {
+      CHECK(is_recovered(tier0_of(dispatched(p[idx]))) &&
+            has_code(dispatched(p[idx]), reference[idx]));
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   const unsigned drawn_cs[] = {11, 0};
+   for (unsigned k = 0; k < ARRAY_SIZE(drawn_cs); k++) {
+      const unsigned idx = drawn_cs[k];
+      hk_device_reopt_note_submit(run.dev);
+      (void)dispatched(p[idx]);
+      finish_background();
+      CHECK(is_recovered(tier0_of(dispatched(p[idx]))) &&
+            has_code(dispatched(p[idx]), reference[idx]));
+   }
+   CHECK(other_compiles == 4);
+
+   hk_device_reopt_note_submit(run.dev);
+   struct hk_api_shader *fs_t0 = fragment_shader(gfx);
+   finish_background();
+   CHECK(is_recovered(fs_t0));
+   CHECK(has_code(p_atomic_read(&fs_t0->tier1_twin), reference_fs));
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   for (unsigned i = 0; i < 12; i++)
+      destroy(p[i]);
+   destroy(gfx);
+   end_run();
+
+   /* 5. Evicting a COLD leader that has attached dedup followers (also testing
+    *    zero-budget follower attachment when max_jobs is already full): drawing
+    *    one evicted follower re-activates and compiles it to Tier 1, while
+    *    destroying another evicted follower without use tears down cleanly
+    *    with zero leaked budget. */
+   new_cache_dir();
+   VkPipeline orig_p;
+   struct hk_api_shader *orig_s = begin_one(INTERRUPTED, &orig_p);
+   struct blob t0_blob;
+   blob_init(&t0_blob);
+   CHECK(orig_s->vk.ops->serialize(&run.dev->vk, &orig_s->vk, &t0_blob));
+   CHECK(create_compute(1, (struct how){0}, &p[1]) == VK_SUCCESS);
+   destroy(p[1]);
+   end_one(orig_p);
+
+   begin_run(NORMAL, NULL, 0);
+   run.dev->reopt.max_jobs = 1;
+   hk_device_reopt_note_submit(run.dev);
+   /* Load leader (seed 0) filling max_jobs=1, then two identical followers
+    * (seed 0) that attach via zero-budget dedup, plus overflow_p (seed 1). */
+   struct vk_shader *leader_vk = NULL, *fa_vk = NULL, *fb_vk = NULL;
+   VkPipeline overflow_p;
+   CHECK(load(&t0_blob, t0_blob.size, &leader_vk) == VK_SUCCESS);
+   CHECK(load(&t0_blob, t0_blob.size, &fa_vk) == VK_SUCCESS);
+   CHECK(load(&t0_blob, t0_blob.size, &fb_vk) == VK_SUCCESS);
+   CHECK(create_compute(1, (struct how){0}, &overflow_p) == VK_SUCCESS);
+   struct hk_api_shader *leader_s =
+      container_of(leader_vk, struct hk_api_shader, vk);
+   struct hk_api_shader *fa_s = container_of(fa_vk, struct hk_api_shader, vk);
+   struct hk_api_shader *fb_s = container_of(fb_vk, struct hk_api_shader, vk);
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
+   CHECK(is_fast(leader_s, true) && is_fast(fa_s, true) &&
+         is_fast(fb_s, true));
+
+   /* Dispatching overflow_p evicts leader_s and detaches fa_s / fb_s. */
+   hk_device_reopt_note_submit(run.dev);
+   (void)dispatched(overflow_p);
+   finish_background();
+   CHECK(other_compiles == 1);
+   CHECK(is_recovered(tier0_of(dispatched(overflow_p))) &&
+         has_code(dispatched(overflow_p), reference[1]));
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   /* Destroy evicted fb_s without ever using it, then use fa_s. */
+   fb_vk->ops->destroy(&run.dev->vk, fb_vk, NULL);
+   hk_device_reopt_note_submit(run.dev);
+   hk_tier1_reopt_note_shader_use(run.dev, fa_s, HK_REOPT_USE_WEIGHT_DIRECT);
+   finish_background();
+   CHECK(other_compiles == 2);
+   CHECK(is_recovered(fa_s));
+   CHECK(has_code(p_atomic_read(&fa_s->tier1_twin), reference[0]));
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+
+   fa_vk->ops->destroy(&run.dev->vk, fa_vk, NULL);
+   leader_vk->ops->destroy(&run.dev->vk, leader_vk, NULL);
+   destroy(overflow_p);
+   end_run();
+   blob_finish(&t0_blob);
+}
+
+/* Once frame submissions go idle (>= HK_REOPT_ACTIVE_RENDER_WINDOW_NS),
+ * deferred COLD recovery jobs resume and drain cleanly without requiring any
+ * new shader load or bind/dispatch (both for load-time deferred jobs and for
+ * in-flight COLD jobs that yielded when rendering started). */
+static void
+idle_resumes_cold_recovery(void)
+{
+   step = "idle resumes cold recovery";
+   enum { COUNT = 6 };
+   VkPipeline p[COUNT];
+   VkPipeline gfx;
+   new_cache_dir();
+
+   /* 1. Interrupted run leaves Tier 0 entries without Tier 1 on disk. */
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < COUNT; i++) {
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+      destroy(p[i]);
+   }
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   destroy(gfx);
+   end_run();
+
+   /* 2. Load while rendering is active (0 compiles), then go idle without
+    *    adding or binding any shader: all COUNT + 1 COLD jobs must resume
+    *    and finish once the active-render window expires. */
+   begin_run(NORMAL, NULL, 0);
+   hk_device_reopt_note_submit(run.dev);
+   for (unsigned i = 0; i < COUNT; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == COUNT + 1);
+
+   const int64_t deadline = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (p_atomic_read(&run.dev->reopt.recover_jobs) > 0 &&
+          os_time_get_nano() < deadline)
+      os_time_sleep(10000);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_bytes) == 0);
+   finish_background();
+
+   CHECK(other_compiles >= COUNT + 1);
+   for (unsigned i = 0; i < COUNT; i++) {
+      CHECK(is_recovered(compute_shader(p[i])));
+      CHECK(has_code(dispatched(p[i]), reference[i]));
+      destroy(p[i]);
+   }
+   CHECK(is_recovered(fragment_shader(gfx)));
+   CHECK(has_code(fragment_shader(gfx)->tier1_twin, reference_fs));
+   destroy(gfx);
+   end_run();
+
+   /* 3. An in-flight COLD recovery compile cooperatively yielded by active
+    *    rendering must also resume automatically once rendering goes idle. */
+   new_cache_dir();
+   begin_run(INTERRUPTED, NULL, 0);
+   CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
+   destroy(p[0]);
+   end_run();
+
+   begin_run(NORMAL, NULL, 0);
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+   p_atomic_set(&hold_until_abort, true);
+
+   CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
+   const int64_t wait_enter = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_enter)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   hk_device_reopt_note_submit(run.dev);
+   finish_background();
+   CHECK(p_atomic_read(&hold_abort_preempted) == 1);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
+   p_atomic_set(&hold_until_abort, false);
+
+   /* Stop submitting and do not touch p[0] until idle resume completes it. */
+   const int64_t yield_deadline = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (p_atomic_read(&run.dev->reopt.recover_jobs) > 0 &&
+          os_time_get_nano() < yield_deadline)
+      os_time_sleep(10000);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 0);
+   finish_background();
+   CHECK(is_recovered(compute_shader(p[0])));
+   CHECK(has_code(dispatched(p[0]), reference[0]));
+   destroy(p[0]);
+   end_run();
+
+   /* 4. Subsequent run hits Tier 1 directly from disk cache with 0 compiles. */
+   begin_run(NORMAL, NULL, 0);
+   CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
+   struct hk_api_shader *warm = compute_shader(p[0]);
+   CHECK(!warm->is_tier0 && !warm->tier1_reopt && has_code(warm, reference[0]));
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   destroy(p[0]);
+   end_run();
+}
+
 int
 main(void)
 {
@@ -1873,6 +2245,8 @@ main(void)
    cancel_aborts_inflight();
    dedup_identical_shaders_compile_once();
    active_rendering_defers_cold_recovery();
+   budget_evicts_cold_for_drawn_shaders();
+   idle_resumes_cold_recovery();
    sync_compute_fallback_populates_cache();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
