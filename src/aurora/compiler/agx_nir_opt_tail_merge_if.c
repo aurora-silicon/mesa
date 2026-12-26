@@ -4149,6 +4149,25 @@ unwrap_always_true_empty_else_if(nir_function_impl *impl, nir_if *nif)
    return true;
 }
 
+/* A nested arm already has control-flow joins of its own. Wrapping it
+ * in the else paths of the preceding cases extends the lifetimes of their
+ * results over those joins. In a loop, the extra waits are paid on every
+ * iteration. Keep such cases as siblings, but still fold straight-line arms.
+ */
+static bool
+switch_arm_in_loop_has_control_flow(nir_if *nif)
+{
+   if (nir_cf_node_is_last(&nir_if_first_then_block(nif)->cf_node))
+      return false;
+
+   for (const nir_cf_node *p = nif->cf_node.parent; p; p = p->parent) {
+      if (p->type == nir_cf_node_loop)
+         return true;
+   }
+
+   return false;
+}
+
 static bool
 is_empty_else_switch_candidate(nir_if *nif, struct switch_const_set *set_out)
 {
@@ -4156,7 +4175,8 @@ is_empty_else_switch_candidate(nir_if *nif, struct switch_const_set *set_out)
       return false;
    if (!match_const_set_cond(nif->condition.ssa, set_out))
       return false;
-   if (cf_list_has_switch_blocker(&nif->then_list, false))
+   if (switch_arm_in_loop_has_control_flow(nif) ||
+       cf_list_has_switch_blocker(&nif->then_list, false))
       return false;
    return true;
 }

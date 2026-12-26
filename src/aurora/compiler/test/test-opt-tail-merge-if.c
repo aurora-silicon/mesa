@@ -2566,6 +2566,54 @@ test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_switch_nesting_in_loop(void)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool in_loop = mode != 0;
+      const bool nested = mode != 1;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "loop_switch");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *key = nir_iand_imm(&b, lid, 7);
+      nir_def *pred = nir_ine_imm(&b, nir_iand_imm(&b, lid, 8), 0);
+      nir_def *result = nir_imm_int(&b, 0);
+      nir_def *conds[3];
+      for (unsigned i = 0; i < ARRAY_SIZE(conds); ++i)
+         conds[i] = nir_ieq_imm(&b, key, i);
+
+      if (in_loop)
+         nir_push_loop(&b);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(conds); ++i) {
+         nir_push_if(&b, conds[i]);
+         nir_def *val = nir_iadd_imm(&b, lid, i + 1);
+         if (nested && i == 1) {
+            nir_push_if(&b, pred);
+            nir_def *alt = nir_imul_imm(&b, val, 3);
+            nir_pop_if(&b, NULL);
+            val = nir_if_phi(&b, alt, val);
+         }
+         nir_pop_if(&b, NULL);
+         result = nir_if_phi(&b, val, result);
+      }
+
+      nir_store_global(&b, result, base, .write_mask = 1, .align_mul = 4);
+      if (in_loop) {
+         nir_push_if(&b, pred);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_pop_loop(&b, NULL);
+      }
+
+      nir_validate_shader(b.shader, "before loop switch");
+      CHECK(agx_nir_opt_normalize_switch_cf(b.shader) == !(in_loop && nested));
+      nir_validate_shader(b.shader, "after loop switch");
+      ralloc_free(b.shader);
+   }
+}
+
 /* Negative tests for mutually-exclusive if nesting:
  *  - mode 0: overlapping constant sets inside covering guard
  *  - mode 1: differing switch variables inside covering guard
@@ -3903,6 +3951,7 @@ main(int argc, char **argv)
    test_e2e_agx3b_tail_merge_differing_const_offset_txd_compiles();
    test_nest_mutually_exclusive_ifs_and_enclosing_guard_unwrap();
    test_nest_mutually_exclusive_ifs_negatives();
+   test_switch_nesting_in_loop();
    test_hoist_trivial_switch_arm_bubbles_to_root();
    test_hoist_trivial_switch_arm_symmetric_and_negatives();
    test_bottom_up_hoist_if_common_alu_climbs_switch_tree();
