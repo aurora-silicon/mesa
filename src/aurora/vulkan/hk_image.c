@@ -2612,8 +2612,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
       }
-      if (p_atomic_read(&dev->sparse_alias.active_objects))
-         hk_sparse_alias_note_direct_bind(dev, mem);
+      if (dev->host_alias.dynamic && dev->vk.enabled_features.sparseBinding)
+         hk_sparse_alias_note_direct_bind(dev, mem, plane->bo_offset_B,
+                                          hk_ax03_plane_size_B(plane));
       return true;
    }
 
@@ -2667,9 +2668,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
           (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
           unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
          hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
-      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
-         hk_sparse_alias_note_direct_bind(dev, mem);
-      }
+      if (dev->host_alias.dynamic && dev->vk.enabled_features.sparseBinding)
+         hk_sparse_alias_note_direct_bind(dev, mem, bo_offset_B,
+                                          plane->layout.size_B);
    }
 
    return true;

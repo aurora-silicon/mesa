@@ -1074,7 +1074,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       }
       simple_mtx_unlock(&dev->host_alias.lock);
    }
-   if (mem->sparse_direct_bind_counted ||
+   if (mem->sparse_direct_bind_counted || mem->sparse_direct_pages ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);
    hk_g17p_storage_dev_forget_memory(dev, mem);

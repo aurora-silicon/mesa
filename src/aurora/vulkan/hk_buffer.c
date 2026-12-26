@@ -1224,8 +1224,9 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                }
             }
          }
-         if (p_atomic_read(&dev->sparse_alias.active_objects))
-            hk_sparse_alias_note_direct_bind(dev, mem);
+         if (dev->host_alias.dynamic && dev->vk.enabled_features.sparseBinding)
+            hk_sparse_alias_note_direct_bind(dev, mem, pBindInfos[i].memoryOffset,
+                                             buffer->vk.size);
       }
 
       VK_FROM_HANDLE(hk_device, dev, device);

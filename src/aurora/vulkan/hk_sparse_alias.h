@@ -40,8 +40,8 @@ struct hk_sparse_alias_bind_op {
  */
 struct hk_sparse_alias {
    bool initialized;
-   /* Atomic count of live tracked sparse resources (buffers + image planes);
-    * gates zero-overhead fast bypass on ordinary non-sparse direct bind paths. */
+   /* Atomic count of live tracked sparse resources (buffers + image planes).
+    * A private direct binding needs no BO table entry before the first one. */
    uint32_t active_objects;
    /* Atomic mirror of bo_count; gates zero-overhead fast bypass in
     * hk_FreeMemory() even after all tracked sparse resources are destroyed. */
@@ -57,9 +57,10 @@ struct hk_sparse_alias {
    uint32_t bo_used;
    uint64_t next_bo_epoch;
 
-   /* Sum of doubly-mapped BO pages (refs >= 2) plus BOs mixing sparse and
-    * non-sparse direct bindings. */
+   /* Pages with multiple sparse references, plus pages reachable through
+    * both a direct and a sparse binding. */
    uint64_t alias_events;
+   uint64_t direct_events;
    /* Number of in-flight vkQueueBindSparse transactions that unbound or
     * replaced sparse VA slots and have not yet finished kernel VM_BIND. */
    uint32_t pending_unbind_txns;
@@ -100,6 +101,7 @@ bool hk_sparse_alias_collect_ro_binds(struct hk_device *dev,
                                       struct util_dynarray *refs);
 
 void hk_sparse_alias_note_direct_bind(struct hk_device *dev,
-                                      struct hk_device_memory *mem);
+                                      struct hk_device_memory *mem,
+                                      uint64_t offset_B, uint64_t size_B);
 void hk_sparse_alias_memory_free(struct hk_device *dev,
                                  struct hk_device_memory *mem);

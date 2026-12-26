@@ -149,8 +149,12 @@ struct hk_device_memory {
    bool alias_fd_scoped;
    uint32_t alias_fd_global;
 
-   /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
-    * binding has been counted in its BO's direct_bind_count. */
+   /* Union of direct bindings, in BO pages, under dev->sparse_alias.lock.
+    * Keep a contiguous [first, end) inline. Only holes need a bitmap.
+    * Bindings remain recorded for the lifetime of this allocation. */
+   uint32_t sparse_direct_first, sparse_direct_end;
+   unsigned *sparse_direct_pages;
+   struct hk_device_memory *sparse_direct_next;
    bool sparse_direct_bind_counted;
 
    /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.

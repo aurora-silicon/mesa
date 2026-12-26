@@ -387,11 +387,11 @@ test_direct_mix_active_zero_cleanup_and_freed_handle_reuse(void)
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
-   hk_sparse_alias_note_direct_bind(dev, &mem_a);
+   hk_sparse_alias_note_direct_bind(dev, &mem_a, 0, bo_a.size);
    assert(p_atomic_read(&dev->alias_live) == 1);
 
    /* 2. Destroy sparse buffer FIRST so active_objects drops to 0 while mem_a
-    *    still holds direct_bind_count == 1; bo_entries_live MUST remain 1 so
+    *    still has direct bindings; bo_entries_live MUST remain 1 so
     *    hk_FreeMemory() cleans up the entry cleanly. */
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
@@ -473,6 +473,119 @@ test_direct_mix_active_zero_cleanup_and_freed_handle_reuse(void)
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->sparse_alias.bo_entries_live) == 0);
 
+   destroy_test_device(dev);
+}
+
+static void
+test_direct_pages(void)
+{
+   const uint64_t page = AIL_PAGESIZE;
+   struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   struct agx_bo bo = {.handle = 51, .uapi_handle = 51, .size = 16 * page};
+   struct hk_device_memory mem = {.bo = &bo};
+   mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   struct hk_cmd_buffer cmd;
+   uint32_t word;
+   register_patch_cmd(dev, &cmd, &word);
+
+   /* Record a 64 KiB direct binding before any sparse resource exists.
+    * A second, non-contiguous binding must leave the hole accessible. */
+   hk_sparse_alias_note_direct_bind(dev, &mem, 0, 4 * page);
+   hk_sparse_alias_note_direct_bind(dev, &mem, 8 * page, 2 * page);
+   assert(!sa->bo_count && mem.sparse_direct_pages);
+   mem.has_buffer_binding = true;
+
+   struct agx_va va = {.addr = UINT64_C(0x4200000000), .size_B = 8 * page};
+   struct hk_buffer buf = {.va = &va, .sparse_alias_tracked = true};
+   buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf.vk.base.device = &dev->vk;
+   buf.vk.size = va.size_B;
+   buf.vk.device_address = va.addr;
+   buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+   p_atomic_inc(&sa->active_objects);
+   VkSparseMemoryBind bind = {
+      .memory = hk_device_memory_to_handle(&mem),
+      .memoryOffset = 4 * page,
+      .size = 4 * page,
+   };
+   const VkSparseBufferMemoryBindInfo info = {
+      .buffer = hk_buffer_to_handle(&buf), .bindCount = 1, .pBinds = &bind,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(!sa->alias_events && !dev->alias_live && word == 0x60000160u);
+
+   /* Rebind [64K,128K) to [32K,96K). Only two pages intersect. */
+   bind.memoryOffset = 2 * page;
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(sa->alias_events == 2 && sa->direct_events == 2);
+   assert(dev->alias_live == 1 && word == dev->host_alias.flush_word);
+   assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(sa->alias_events == 2);
+
+   /* Removing the intersection must not drop scope before VM_BIND, even
+    * with two other sparse pages still mapped in the same BO. */
+   bind.memory = VK_NULL_HANDLE;
+   bind.memoryOffset = 0;
+   bind.size = 2 * page;
+   bool drop = false;
+   assert(hk_sparse_alias_bind_buffer(dev, &buf, &info, &drop));
+   assert(drop && !sa->alias_events && dev->alias_live == 1);
+   hk_sparse_alias_commit_drop(dev);
+   assert(!dev->alias_live);
+
+   /* A late direct binding straddling two pages reaches both. Repeated
+    * and overlapping direct bindings must not count the same page twice. */
+   hk_sparse_alias_note_direct_bind(dev, &mem, 5 * page - 1, 2);
+   hk_sparse_alias_note_direct_bind(dev, &mem, 4 * page, page);
+   assert(sa->direct_events == 2 && sa->alias_events == 2);
+   assert(dev->alias_live == 1);
+   hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
+   assert(!sa->alias_events && !dev->alias_live);
+   p_atomic_dec(&sa->active_objects);
+   hk_sparse_alias_memory_free(dev, &mem);
+   assert(!sa->bo_count && !mem.sparse_direct_pages);
+   cleanup_patch_cmd(dev, &cmd);
+   destroy_test_device(dev);
+}
+
+static void
+test_shared_direct_pages(void)
+{
+   const uint64_t page = AIL_PAGESIZE;
+   struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   struct agx_bo bo = {.handle = 52, .uapi_handle = 52, .size = 8 * page,
+                       .flags = AGX_BO_SHARED, .refcnt = 3};
+   struct hk_device_memory a = {.bo = &bo}, b = {.bo = &bo}, c = {.bo = &bo};
+   hk_sparse_alias_note_direct_bind(dev, &a, page, 2 * page);
+   hk_sparse_alias_note_direct_bind(dev, &b, 2 * page, 2 * page);
+   struct hk_sparse_va_table tbl = {0};
+   struct hk_sparse_alias_bind_op op = {.mem = &c, .size = 4 * page};
+   bool drop = false;
+   hk_sparse_alias_bind_ops(dev, &tbl, bo.size, &op, 1, &drop);
+   assert(sa->direct_events == 3 && dev->alias_live == 1);
+
+   /* The same backing page at a second sparse VA remains an alias even
+    * when the last direct owner goes away. One page suffices. */
+   op.resource_offset = 4 * page;
+   op.memory_offset = 2 * page;
+   op.size = page;
+   hk_sparse_alias_bind_ops(dev, &tbl, bo.size, &op, 1, &drop);
+   assert(sa->alias_events == 4);
+   hk_sparse_alias_memory_free(dev, &a);
+   assert(sa->direct_events == 2 && sa->alias_events == 3);
+   hk_sparse_alias_memory_free(dev, &b);
+   assert(!sa->direct_events && sa->alias_events == 1 && dev->alias_live);
+   hk_sparse_va_table_fini(dev, &tbl);
+   assert(!sa->alias_events && !dev->alias_live);
+   hk_sparse_alias_memory_free(dev, &c);
+   assert(!sa->bo_count);
+
+   hk_sparse_alias_note_direct_bind(dev, &c, UINT64_MAX - 1, page);
+   assert(sa->sparse_overflow && dev->alias_live == 1);
    destroy_test_device(dev);
 }
 
@@ -1098,6 +1211,8 @@ main(void)
    test_single_va_routing_ro_shadow_skip_and_canonical_sparse();
    test_concurrent_unbind_holds_alias_live_until_all_complete();
    test_direct_mix_active_zero_cleanup_and_freed_handle_reuse();
+   test_direct_pages();
+   test_shared_direct_pages();
    test_failed_vm_bind_fails_safe();
    test_sparse_residency_single_va_and_lazy_ro_shadow();
    test_sparse_image_single_va_opaque_tiled_and_cross_alias();

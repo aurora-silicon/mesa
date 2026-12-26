@@ -9,6 +9,7 @@
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "util/bitset.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -39,8 +40,7 @@ struct hk_sparse_bo_entry {
    uint64_t epoch;
    uint64_t total_bound;
    uint64_t aliased_pages;
-   uint32_t direct_bind_count;
-   bool direct_alias_on;
+   struct hk_device_memory *direct;
    uint32_t *page_refs;
    struct agx_bo *bo;
    uint32_t uapi_handle;
@@ -211,7 +211,7 @@ hk_sparse_bo_maybe_remove_locked(struct hk_sparse_alias *sa,
       e->page_refs = NULL;
    }
 
-   if (e->direct_bind_count != 0)
+   if (e->direct)
       return;
 
    const uint32_t mask = sa->bo_capacity - 1u;
@@ -242,9 +242,10 @@ hk_sparse_raise_sparse_locked(struct hk_device *dev)
    p_atomic_inc(&dev->va_alias_resources);
    bool first = hk_device_alias_add(dev, 1);
    if (dev->host_alias.trace) {
-      fprintf(stderr, "M5_SPARSE_ALIAS sparse_began events=%" PRIu64 " overflow=%u live=%u\n",
+      fprintf(stderr, "M5_SPARSE_ALIAS sparse_began events=%" PRIu64
+              " overflow=%u live=%u direct_pages=%" PRIu64 "\n",
               sa->alias_events, sa->sparse_overflow,
-              p_atomic_read(&dev->alias_live));
+              p_atomic_read(&dev->alias_live), sa->direct_events);
    }
    return first;
 }
@@ -279,19 +280,93 @@ hk_sparse_drop_sparse_locked(struct hk_device *dev)
    }
 }
 
-static void
-hk_sparse_mark_direct_locked(struct hk_device *dev, struct hk_device_memory *mem,
-                             struct hk_sparse_bo_entry *e)
+static bool
+hk_sparse_direct_contains(const struct hk_device_memory *mem, uint32_t page)
 {
-   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   return page >= mem->sparse_direct_first && page < mem->sparse_direct_end &&
+          (!mem->sparse_direct_pages ||
+           BITSET_TEST(mem->sparse_direct_pages, page));
+}
+
+/* More than one memory object can own a shared BO. Count each overlapping
+ * page once, even if it is covered by several direct bindings. */
+static bool
+hk_sparse_page_is_direct(const struct hk_sparse_bo_entry *e, uint32_t page)
+{
+   for (const struct hk_device_memory *m = e->direct; m;
+        m = m->sparse_direct_next) {
+      if (hk_sparse_direct_contains(m, page))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_sparse_direct_event(struct hk_sparse_alias *sa, bool add)
+{
+   if (add) {
+      sa->direct_events++;
+      sa->alias_events++;
+   } else {
+      assert(sa->direct_events && sa->alias_events);
+      sa->direct_events--;
+      sa->alias_events--;
+   }
+}
+
+static void
+hk_sparse_attach_direct_locked(struct hk_sparse_alias *sa,
+                               struct hk_device_memory *mem,
+                               struct hk_sparse_bo_entry *e)
+{
    if (mem->sparse_direct_bind_counted)
       return;
+
+   if (e->total_bound) {
+      for (uint32_t p = mem->sparse_direct_first; p < mem->sparse_direct_end;
+           p++) {
+         if (e->page_refs[p] && hk_sparse_direct_contains(mem, p) &&
+             !hk_sparse_page_is_direct(e, p))
+            hk_sparse_direct_event(sa, true);
+      }
+   }
+   mem->sparse_direct_next = e->direct;
+   e->direct = mem;
    mem->sparse_direct_bind_counted = true;
-   e->direct_bind_count++;
-   if (e->total_bound > 0 && !e->direct_alias_on) {
-      e->direct_alias_on = true;
+}
+
+static void
+hk_sparse_note_prior_direct_locked(struct hk_sparse_alias *sa,
+                                   struct hk_device_memory *mem,
+                                   struct hk_sparse_bo_entry *e)
+{
+   if (mem->sparse_direct_bind_counted)
+      return;
+
+   /* A direct bind can predate the first sparse resource. If its flag is
+    * visible before its range has been published, keep the whole BO. */
+   if (!mem->sparse_direct_end) {
+      if (!p_atomic_read(&mem->has_buffer_binding) &&
+          !p_atomic_read(&mem->has_direct_image_binding))
+         return;
+      mem->sparse_direct_end = e->num_pages;
+   }
+   hk_sparse_attach_direct_locked(sa, mem, e);
+}
+
+static void
+hk_sparse_ref_page_locked(struct hk_sparse_alias *sa,
+                          struct hk_sparse_bo_entry *e, uint32_t page)
+{
+   if (e->page_refs[page] == 0 && hk_sparse_page_is_direct(e, page))
+      hk_sparse_direct_event(sa, true);
+   if (e->page_refs[page] == 1) {
+      e->aliased_pages++;
       sa->alias_events++;
    }
+   if (e->page_refs[page] < UINT32_MAX)
+      e->page_refs[page]++;
+   e->total_bound++;
 }
 
 static void
@@ -310,15 +385,12 @@ hk_sparse_unbind_slot_locked(struct hk_sparse_alias *sa,
             e->aliased_pages--;
             sa->alias_events--;
          }
-         e->page_refs[slot->bo_page]--;
+         if (--e->page_refs[slot->bo_page] == 0 &&
+             hk_sparse_page_is_direct(e, slot->bo_page))
+            hk_sparse_direct_event(sa, false);
       }
-      if (e->total_bound > 0) {
+      if (e->total_bound > 0)
          e->total_bound--;
-         if (e->total_bound == 0 && e->direct_alias_on) {
-            e->direct_alias_on = false;
-            sa->alias_events--;
-         }
-      }
       if (e != keep_entry)
          hk_sparse_bo_maybe_remove_locked(sa, e);
    }
@@ -520,14 +592,7 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
          new_e->bo = mem->bo;
          new_e->uapi_handle = mem->bo->uapi_handle;
          new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
-         /* Catch direct non-sparse bindings that existed before any tracked
-          * sparse resource was created. Use has_direct_image_binding rather
-          * than has_image_binding so shared sparse tile heaps do not look like
-          * direct+sparse mixing. */
-         if (p_atomic_read(&mem->has_buffer_binding) ||
-             p_atomic_read(&mem->has_direct_image_binding)) {
-            hk_sparse_mark_direct_locked(dev, mem, new_e);
-         }
+         hk_sparse_note_prior_direct_locked(sa, mem, new_e);
       }
 
       for (uint64_t p = 0; p < pages; ++p) {
@@ -577,18 +642,7 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
          sl->bo_epoch = new_e->epoch;
          ch->bound_count++;
 
-         if (new_e->page_refs[bp] == 1u) {
-            new_e->aliased_pages++;
-            sa->alias_events++;
-         }
-         if (new_e->page_refs[bp] < UINT32_MAX)
-            new_e->page_refs[bp]++;
-         if (new_e->total_bound == 0 && new_e->direct_bind_count > 0 &&
-             !new_e->direct_alias_on) {
-            new_e->direct_alias_on = true;
-            sa->alias_events++;
-         }
-         new_e->total_bound++;
+         hk_sparse_ref_page_locked(sa, new_e, bp);
       }
       if (new_e)
          hk_sparse_bo_maybe_remove_locked(sa, new_e);
@@ -704,12 +758,7 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
          new_e->bo = mem->bo;
          new_e->uapi_handle = mem->bo->uapi_handle;
          new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
-         /* Catch direct non-sparse bindings that existed before any tracked
-          * sparse resource was created. */
-         if (p_atomic_read(&mem->has_buffer_binding) ||
-             p_atomic_read(&mem->has_direct_image_binding)) {
-            hk_sparse_mark_direct_locked(dev, mem, new_e);
-         }
+         hk_sparse_note_prior_direct_locked(sa, mem, new_e);
       }
 
       for (uint64_t p = 0; p < pages; ++p) {
@@ -759,18 +808,7 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
          sl->bo_epoch = new_e->epoch;
          ch->bound_count++;
 
-         if (new_e->page_refs[bp] == 1u) {
-            new_e->aliased_pages++;
-            sa->alias_events++;
-         }
-         if (new_e->page_refs[bp] < UINT32_MAX)
-            new_e->page_refs[bp]++;
-         if (new_e->total_bound == 0 && new_e->direct_bind_count > 0 &&
-             !new_e->direct_alias_on) {
-            new_e->direct_alias_on = true;
-            sa->alias_events++;
-         }
-         new_e->total_bound++;
+         hk_sparse_ref_page_locked(sa, new_e, bp);
       }
       if (new_e)
          hk_sparse_bo_maybe_remove_locked(sa, new_e);
@@ -950,35 +988,80 @@ hk_sparse_alias_collect_ro_binds(struct hk_device *dev,
 
 void
 hk_sparse_alias_note_direct_bind(struct hk_device *dev,
-                                 struct hk_device_memory *mem)
+                                 struct hk_device_memory *mem,
+                                 uint64_t offset_B, uint64_t size_B)
 {
    struct hk_sparse_alias *sa = &dev->sparse_alias;
    if (!sa->initialized || !mem || !mem->bo)
       return;
 
    const uint32_t key = hk_sparse_bo_key(mem->bo);
-   if (!key)
-      return;
-
+   const uint64_t size = mem->bo->size;
    bool first = false;
    simple_mtx_lock(&sa->lock);
-   if (!mem->sparse_direct_bind_counted) {
-      struct hk_sparse_bo_entry *e =
-         hk_sparse_bo_get_or_create_locked(sa, key, mem->bo->size);
-      if (!e) {
-         hk_sparse_set_overflow_locked(sa);
-         first = hk_sparse_raise_sparse_locked(dev);
-      } else {
-         e->bo = mem->bo;
-         e->uapi_handle = mem->bo->uapi_handle;
-         e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
-         hk_sparse_mark_direct_locked(dev, mem, e);
-         if (sa->alias_events > 0)
-            first = hk_sparse_raise_sparse_locked(dev);
+   if (sa->sparse_overflow)
+      goto out;
+
+   /* Include both partial end pages. An unrepresentable range must never
+    * turn an overlap into a miss. */
+   if (!key || !size_B || offset_B >= size || size_B > size - offset_B ||
+       size > (uint64_t)UINT32_MAX * AIL_PAGESIZE)
+      goto overflow;
+
+   const uint32_t lo = offset_B / AIL_PAGESIZE;
+   const uint32_t hi = DIV_ROUND_UP(offset_B + size_B, AIL_PAGESIZE);
+   const uint32_t old_lo = mem->sparse_direct_first;
+   const uint32_t old_hi = mem->sparse_direct_end;
+   if (old_hi && !mem->sparse_direct_pages && lo >= old_lo && hi <= old_hi)
+      goto out;
+
+   /* Most allocations have just one direct binding. Materialize the
+    * bitmap only when the union is no longer one contiguous interval. */
+   if (!mem->sparse_direct_pages && old_hi && (lo > old_hi || hi < old_lo)) {
+      const uint64_t pages = DIV_ROUND_UP(size, AIL_PAGESIZE);
+      mem->sparse_direct_pages = calloc(BITSET_WORDS(pages), sizeof(BITSET_WORD));
+      if (!mem->sparse_direct_pages)
+         goto overflow;
+      for (uint32_t p = old_lo; p < old_hi; p++)
+         BITSET_SET(mem->sparse_direct_pages, p);
+   }
+
+   /* Private allocations need no BO table entry until a sparse bind.
+    * An import may be bound sparsely via another owner. */
+   struct hk_sparse_bo_entry *e = NULL;
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) {
+      e = hk_sparse_bo_get_or_create_locked(sa, key, size);
+      if (!e)
+         goto overflow;
+   } else if (sa->bo_count) {
+      e = hk_sparse_bo_find_locked(sa, key);
+   }
+
+   if (e) {
+      hk_sparse_attach_direct_locked(sa, mem, e);
+      if (e->total_bound) {
+         for (uint32_t p = lo; p < hi; p++) {
+            if (e->page_refs[p] && !hk_sparse_page_is_direct(e, p))
+               hk_sparse_direct_event(sa, true);
+         }
       }
    }
-   simple_mtx_unlock(&sa->lock);
 
+   if (mem->sparse_direct_pages) {
+      for (uint32_t p = lo; p < hi; p++)
+         BITSET_SET(mem->sparse_direct_pages, p);
+   }
+   mem->sparse_direct_first = old_hi ? MIN2(old_lo, lo) : lo;
+   mem->sparse_direct_end = MAX2(old_hi, hi);
+   if (sa->alias_events)
+      first = hk_sparse_raise_sparse_locked(dev);
+   goto out;
+
+overflow:
+   hk_sparse_set_overflow_locked(sa);
+   first = hk_sparse_raise_sparse_locked(dev);
+out:
+   simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
 }
@@ -991,19 +1074,24 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
       return;
 
    const uint32_t key = hk_sparse_bo_key(mem->bo);
-   if (!key)
-      return;
 
    simple_mtx_lock(&sa->lock);
    struct hk_sparse_bo_entry *e = hk_sparse_bo_find_locked(sa, key);
    if (e) {
       if (mem->sparse_direct_bind_counted) {
+         struct hk_device_memory **link = &e->direct;
+         while (*link != mem)
+            link = &(*link)->sparse_direct_next;
+         *link = mem->sparse_direct_next;
+         mem->sparse_direct_next = NULL;
          mem->sparse_direct_bind_counted = false;
-         if (e->direct_bind_count > 0)
-            e->direct_bind_count--;
-         if (e->direct_bind_count == 0 && e->direct_alias_on) {
-            e->direct_alias_on = false;
-            sa->alias_events--;
+         if (e->total_bound) {
+            for (uint32_t p = mem->sparse_direct_first;
+                 p < mem->sparse_direct_end; p++) {
+               if (e->page_refs[p] && hk_sparse_direct_contains(mem, p) &&
+                   !hk_sparse_page_is_direct(e, p))
+                  hk_sparse_direct_event(sa, false);
+            }
          }
       }
       /* Retire the BO entry when the final owning VkDeviceMemory is freed even
@@ -1017,7 +1105,7 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
          e->bo = NULL;
          e->uapi_handle = 0;
       }
-      if (last_bo_owner && e->direct_bind_count == 0 && e->total_bound > 0) {
+      if (last_bo_owner && !e->direct && e->total_bound > 0) {
          if (e->aliased_pages <= sa->alias_events)
             sa->alias_events -= e->aliased_pages;
          else
@@ -1028,5 +1116,8 @@ hk_sparse_alias_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
       hk_sparse_bo_maybe_remove_locked(sa, e);
       hk_sparse_drop_sparse_locked(dev);
    }
+   free(mem->sparse_direct_pages);
+   mem->sparse_direct_pages = NULL;
+   mem->sparse_direct_first = mem->sparse_direct_end = 0;
    simple_mtx_unlock(&sa->lock);
 }
