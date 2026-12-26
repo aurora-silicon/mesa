@@ -61,12 +61,29 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
    if (!plane_addr || !size_B || size_B > UINT64_MAX - plane_addr)
       return false;
 
-   /* Whole-plane fallback; any early return below stays conservative. */
+   /* Whole-plane fallback; any early return below stays conservative.
+    * Detached metadata (ail_layout::metadata_detached) lies outside of
+    * [plane_addr, plane_addr + size_B), so emit both the body and metadata
+    * spans. */
    out->list[0] = (struct drm_asahi_attachment){
       .pointer = plane_addr,
       .size = size_B,
    };
    out->count = 1;
+
+   const bool detached = layout->compressed && layout->metadata_detached;
+   if (detached) {
+      const uint64_t meta_addr = plane_addr + layout->metadata_offset_B;
+      const uint64_t meta_size =
+         layout->compression_layer_stride_B * layout->depth_px;
+      if (!meta_addr || !meta_size || meta_addr > UINT64_MAX - meta_size)
+         return false;
+      out->list[1] = (struct drm_asahi_attachment){
+         .pointer = meta_addr,
+         .size = meta_size,
+      };
+      out->count = 2;
+   }
 
    if (!allow_narrow || layout->mipmapped_z || layout->sparse_residency)
       return true;
@@ -127,14 +144,18 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
    /* Data region occupies [0, data_limit). */
    uint64_t data_limit = size_B;
    if (layout->compressed) {
-      if (!layout->metadata_offset_B || layout->metadata_offset_B > size_B ||
+      if (!layout->metadata_offset_B ||
           (layout->metadata_offset_B % AIL_CACHELINE) != 0 ||
           !layout->compression_layer_stride_B ||
-          (layout->compression_layer_stride_B % AIL_CACHELINE) != 0 ||
-          layout->compression_layer_stride_B >
-             (size_B - layout->metadata_offset_B) / layout->depth_px)
+          (layout->compression_layer_stride_B % AIL_CACHELINE) != 0)
          return true;
-      data_limit = layout->metadata_offset_B;
+      if (!detached) {
+         if (layout->metadata_offset_B > size_B ||
+             layout->compression_layer_stride_B >
+                (size_B - layout->metadata_offset_B) / layout->depth_px)
+            return true;
+         data_limit = layout->metadata_offset_B;
+      }
    }
 
    if (layout->depth_px > 1) {
@@ -222,12 +243,13 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
       meta_size = (uint64_t)layer_count * cstride;
    }
 
-   if (!meta_size || meta_off < layout->metadata_offset_B ||
-       meta_off > size_B || meta_size > size_B - meta_off)
+   if (!meta_size ||
+       (!detached && (meta_off < layout->metadata_offset_B ||
+                      meta_off > size_B || meta_size > size_B - meta_off)))
       return true;
 
    /* If data and metadata spans are adjacent, emit one coalesced span. */
-   if (data_off + data_size == meta_off) {
+   if (!detached && data_off + data_size == meta_off) {
       out->list[0] = (struct drm_asahi_attachment){
          .pointer = plane_addr + data_off,
          .size = data_size + meta_size,
@@ -255,8 +277,10 @@ hk_attachment_plane_spans(const struct ail_layout *layout, uint64_t plane_addr,
  *
  * When a narrowed compressed attachment requires two spans (data + metadata)
  * and splitting would exceed the slot budget, falls back to the single
- * whole-plane span [plane_addr, plane_addr + layout->size_B) so no attachment
- * is dropped and no unrelated BOs are bridged by hk_drm_attachment_cover().
+ * whole-plane span [plane_addr, plane_addr + layout->size_B) for in-memory
+ * metadata so no attachment is dropped and no unrelated BOs are bridged by
+ * hk_drm_attachment_cover(). Detached metadata lives outside
+ * [plane_addr, plane_addr + layout->size_B) and always requires both spans.
  */
 static inline bool
 hk_drm_attachment_set_add_subresource(struct hk_drm_attachment_set *set,
@@ -292,6 +316,13 @@ hk_drm_attachment_set_add_subresource(struct hk_drm_attachment_set *set,
       if (split_limit >= spans.count &&
           hk_drm_attachment_set_can_add(set, spans.list, spans.count,
                                         split_limit)) {
+         bool ok = true;
+         for (uint32_t i = 0; i < spans.count; ++i)
+            ok &= hk_drm_attachment_set_add(set, spans.list[i].pointer,
+                                            spans.list[i].size);
+         return ok;
+      }
+      if (layout->compressed && layout->metadata_detached) {
          bool ok = true;
          for (uint32_t i = 0; i < spans.count; ++i)
             ok &= hk_drm_attachment_set_add(set, spans.list[i].pointer,

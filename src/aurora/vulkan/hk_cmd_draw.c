@@ -710,6 +710,24 @@ hk_bg_load_texture_desc(const struct hk_image_view *view, bool layered,
                   : &view->planes[0].background;
 }
 
+/* Raw R32_UINT background reload reads uncompressed tiles directly. For a
+ * lazy-decompressed Gen9 storage+RT image that still carries compressed
+ * layout, only enable raw32 reload when the pass is confirmed to run on
+ * uncompressed tiles (g17p_uncompressed_eot). */
+static inline bool
+hk_attachment_can_raw32_bg(const struct hk_attachment *att)
+{
+   if (!att || !att->iview || !att->iview->planes[0].background_raw32 ||
+       !att->iview->vk.image)
+      return false;
+
+   const struct hk_image *img =
+      container_of(att->iview->vk.image, struct hk_image, vk);
+   const struct ail_layout *layout =
+      &img->planes[att->iview->planes[0].image_plane].layout;
+   return !layout->compressed || att->g17p_uncompressed_eot;
+}
+
 struct hk_g17p_bg_eot_dev_cache;
 
 static uint64_t
@@ -860,7 +878,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
              agx_m5_packed_clear_rt_ok(&key.tib, rt))
             key.packed_clear_mask |= BITFIELD_BIT(rt);
          if (key.op[rt] == AGX_BG_LOAD &&
-             views[rt]->planes[0].background_raw32 &&
+             hk_attachment_can_raw32_bg(&render->color_att[logical_rts[rt]]) &&
              !key.tib.spilled[rt] &&
              (agx_tilebuffer_offset_B(&key.tib, rt) & 3) == 0)
             key.raw32_load_mask |= BITFIELD_BIT(rt);
@@ -1473,7 +1491,7 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
          da->clear = att->clearValue.color;
 
       const bool raw32 = (agx_chip_native_agx3(dev->dev.chip) || m5) &&
-                         iview->planes[0].background_raw32 &&
+                         hk_attachment_can_raw32_bg(&render->color_att[i]) &&
                          !dk->tib.spilled[i] &&
                          dk->tib.nr_samples <= 1 &&
                          iview->vk.image->samples == 1 &&
@@ -1782,8 +1800,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
              agx_m5_packed_clear_rt_ok(&key->tib, rt))
             key->packed_clear_mask |= BITFIELD_BIT(rt);
          if (key->op[rt] == AGX_BG_LOAD &&
-             color_att[rt].iview &&
-             color_att[rt].iview->planes[0].background_raw32 &&
+             hk_attachment_can_raw32_bg(&color_att[rt]) &&
              !key->tib.spilled[rt] &&
              (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0)
             key->raw32_load_mask |= BITFIELD_BIT(rt);
@@ -3201,7 +3218,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
                 agx_m5_packed_clear_rt_ok(&key->tib, rt))
                key->packed_clear_mask |= BITFIELD_BIT(rt);
             if (key->op[rt] == AGX_BG_LOAD &&
-                render->color_att[rt].iview->planes[0].background_raw32 &&
+                hk_attachment_can_raw32_bg(&render->color_att[rt]) &&
                 (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0)
                key->raw32_load_mask |= BITFIELD_BIT(rt);
          }
@@ -3525,7 +3542,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       agx_g17p_packed_clear_ok(&key->tib);
    key->raw32_load_mask =
       !store && op == AGX_BG_LOAD && hal300 && single_sample &&
-      view->planes[0].background_raw32 &&
+      hk_attachment_can_raw32_bg(&render->color_att[logical]) &&
       (agx_tilebuffer_offset_B(&key->tib, 0) & 3) == 0 ? 1u : 0u;
    if (op == AGX_BG_CLEAR)
       key->reserved_preamble = AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
@@ -13735,6 +13752,32 @@ hk_finish_carried_fs2cs_clear(struct hk_cmd_buffer *cmd,
    hk_cmd_clear_attachments_emit(cmd, 1, &carried->att, 1, &carried->rect);
 }
 
+static inline void
+hk_storage_note_att_write(struct hk_cmd_buffer *cmd,
+                          const VkRenderingAttachmentInfo *att)
+{
+   if (!att)
+      return;
+   if (att->imageView != VK_NULL_HANDLE &&
+       att->storeOp != VK_ATTACHMENT_STORE_OP_NONE) {
+      VK_FROM_HANDLE(hk_image_view, iview, att->imageView);
+      if (iview && iview->vk.image) {
+         const struct hk_image *img =
+            container_of(iview->vk.image, struct hk_image, vk);
+         hk_storage_cmd_note_image_write(cmd, img);
+      }
+   }
+   if (att->resolveImageView != VK_NULL_HANDLE &&
+       att->resolveMode != VK_RESOLVE_MODE_NONE) {
+      VK_FROM_HANDLE(hk_image_view, iview, att->resolveImageView);
+      if (iview && iview->vk.image) {
+         const struct hk_image *img =
+            container_of(iview->vk.image, struct hk_image, vk);
+         hk_storage_cmd_note_image_write(cmd, img);
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -13769,18 +13812,21 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          cmd, pRenderingInfo->pColorAttachments[i].imageView);
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pColorAttachments[i].resolveImageView);
+      hk_storage_note_att_write(cmd, &pRenderingInfo->pColorAttachments[i]);
    }
    if (pRenderingInfo->pDepthAttachment) {
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pDepthAttachment->imageView);
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pDepthAttachment->resolveImageView);
+      hk_storage_note_att_write(cmd, pRenderingInfo->pDepthAttachment);
    }
    if (pRenderingInfo->pStencilAttachment) {
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pStencilAttachment->imageView);
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pStencilAttachment->resolveImageView);
+      hk_storage_note_att_write(cmd, pRenderingInfo->pStencilAttachment);
    }
    cmd->state.pending_msaa_resolve.cs = NULL;
    struct hk_pending_dual_store prev_ds = cmd->state.pending_dual_store;

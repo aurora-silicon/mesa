@@ -173,6 +173,102 @@ main(void)
          hk_g17p_bg_eot_cache_get(&cmd, &info, false);
       assert(g_mrt != NULL && g_mrt->dev_entry == NULL);
 
+      /* Gen9 compressed g17p_storage_decomp R11G11B10F view with
+       * background_raw32=true uses typed compressed background when
+       * g17p_uncompressed_eot==false and raw32 uncompressed background when
+       * g17p_uncompressed_eot==true, hashing to distinct device-cache entries. */
+      dev.dev.chip = AGX_CHIP_G16G;
+      img.vk.image_type = VK_IMAGE_TYPE_2D;
+      img.vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      img.vk.extent = (VkExtent3D){64, 64, 1};
+      img.vk.mip_levels = 1;
+      img.vk.array_layers = 1;
+      img.plane_count = 1;
+      img.g17p_storage_decomp = true;
+      img.planes[0].addr = UINT64_C(0x10000000);
+      img.planes[0].layout = (struct ail_layout){
+         .width_px = 64,
+         .height_px = 64,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_R11G11B10_FLOAT,
+         .compressed = true,
+      };
+      ail_make_miptree(&img.planes[0].layout);
+      single_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      single_view.vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      single_view.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      single_view.vk.base_mip_level = 0;
+      single_view.vk.level_count = 1;
+      single_view.vk.base_array_layer = 0;
+      single_view.vk.layer_count = 1;
+      single_view.vk.extent = (VkExtent3D){64, 64, 1};
+      single_view.plane_count = 1;
+      single_view.planes[0].background_raw32 = true;
+      single_view.planes[0].background.opaque[0] = 0x11111111u;
+      single_view.planes[0].background_raw32_desc.opaque[0] = 0x22222222u;
+      single_att.resolveMode = VK_RESOLVE_MODE_NONE;
+      single_att.resolveImageView = VK_NULL_HANDLE;
+      single_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
+         (enum pipe_format[]){PIPE_FORMAT_R11G11B10_FLOAT}, 1, 1, false,
+         AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+
+      cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = false;
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      struct hk_g17p_bg_eot_cache_entry *g_comp =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(g_comp != NULL && g_comp->dev_entry != NULL);
+      struct hk_g17p_bg_eot_dev_entry *g_comp_dev = g_comp->dev_entry;
+
+      /* Toggling g17p_uncompressed_eot within the SAME CB hits a distinct
+       * per-CB cache entry as well as a distinct device-cache entry. */
+      cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = true;
+      struct hk_g17p_bg_eot_cache_entry *g_uncomp_same_cb =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(g_uncomp_same_cb != NULL && g_uncomp_same_cb != g_comp &&
+             g_uncomp_same_cb->dev_entry != NULL &&
+             g_uncomp_same_cb->dev_entry != g_comp_dev);
+      struct hk_g17p_bg_eot_dev_entry *g_uncomp_same_cb_dev =
+         g_uncomp_same_cb->dev_entry;
+
+      /* Mutating background_raw32_desc does NOT affect compressed pass. */
+      cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = false;
+      single_view.planes[0].background_raw32_desc.opaque[0] ^= 1u;
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      struct hk_g17p_bg_eot_cache_entry *g_comp2 =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(g_comp2 != NULL && g_comp2->dev_entry == g_comp_dev);
+
+      /* Switching g17p_uncompressed_eot=true enables raw32_bg -> distinct
+       * device-cache entry sensitive to background_raw32_desc. */
+      cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = true;
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      struct hk_g17p_bg_eot_cache_entry *g_uncomp =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(g_uncomp != NULL && g_uncomp->dev_entry != NULL &&
+             g_uncomp->dev_entry != g_comp_dev &&
+             g_uncomp->dev_entry != g_uncomp_same_cb_dev);
+      struct hk_g17p_bg_eot_dev_entry *g_uncomp_dev = g_uncomp->dev_entry;
+
+      single_view.planes[0].background_raw32_desc.opaque[0] ^= 1u;
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      cmd.g17p_bg_eot_cache_used = false;
+      struct hk_g17p_bg_eot_cache_entry *g_uncomp2 =
+         hk_g17p_bg_eot_cache_get(&cmd, &single_info, false);
+      assert(g_uncomp2 != NULL && g_uncomp2->dev_entry != NULL &&
+             g_uncomp2->dev_entry != g_uncomp_dev &&
+             g_uncomp2->dev_entry == g_uncomp_same_cb_dev);
+
       hk_g17p_bg_eot_dev_cache_finish(&dev);
       assert(dev.g17p_bg_eot_dev_cache == NULL);
    }

@@ -70,17 +70,62 @@ struct hk_g17p_storage_intra_cb_entry {
    struct hk_cs *after_cs;
 };
 
+/* Detached compression metadata (ail_layout::metadata_detached) of the tiles
+ * that one image, or several consistent aliases, have in application memory.
+ *
+ * Because the metadata lives in a private BO outside VkDeviceMemory, no
+ * non-consistent alias (image, buffer, sparse, or host) can overwrite it, and
+ * consistent aliases share one object (including uncomp_mips, demotion, and
+ * adaptive counters). Outlives any individual image while a command buffer
+ * holds a reference to it. */
+struct hk_storage_meta {
+   uint32_t refcount;
+   struct hk_device *dev;
+   struct agx_bo *bo;
+   uint64_t addr;
+   /* A live bound image with this metadata, or NULL. Guarded by
+    * hk_g17p_storage_dev_state::lock. */
+   struct hk_image *image;
+   /* Constant after the first bind. */
+   VkImageType image_type;
+   struct ail_layout layout; /* may have more levels than the image */
+   uint64_t base_addr;
+   uint16_t mip_levels;
+   uint16_t array_layers;
+   /* Shared across consistent aliases (mirrors hk_image::g17p_storage_*): */
+   uint32_t uncomp_mips;
+   uint64_t uncomp_layers_m0;
+   uint64_t render_sweeps;
+   uint32_t decompress_count;
+   uint32_t demoted;
+   /* Atomic sticky 0->1 when any non-consistent alias (image, buffer, sparse,
+    * or external memory) overlaps this storage. Once 1, demoted stays 1. */
+   uint32_t has_non_consistent_alias;
+   /* Atomic count of live command buffers holding a recorded compressed write
+    * to this metadata (Dekker-paired with has_non_consistent_alias). */
+   uint32_t compressed_cmd_count;
+   /* Atomic sticky 0->1 once any CB commits a compressed write to this meta. */
+   uint32_t ever_compressed;
+   uint32_t skip_miss_decomp_mips;
+   uint32_t skip_miss_reset_mips;
+   uint32_t skip_recovered_decomp_mips;
+   uint32_t skip_recovered_reset_mips;
+};
+
+/* Part of a detached metadata buffer. `range.image` is unused. */
+struct hk_storage_meta_range {
+   struct hk_storage_meta *meta;
+   struct hk_g17p_storage_dirty_entry range;
+   /* In hk_g17p_storage_cmd_state::stale_meta: this command buffer did not
+    * compress the image, so no reset is owed if the metadata is uncompressed
+    * when it is submitted. */
+   bool provisional;
+};
+
 struct hk_g17p_storage_va_range {
    uint64_t va_lo;
    uint64_t va_hi;
    const struct hk_image *keep_image;
-};
-
-struct hk_g17p_storage_mem_bind {
-   struct hk_device_memory *mem;
-   struct hk_image *image;
-   uint64_t lo;
-   uint64_t hi;
 };
 
 struct hk_g17p_storage_stats {
@@ -127,17 +172,18 @@ struct hk_g17p_storage_dev_state {
    struct util_dynarray dirty;        /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
    struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
-   struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
    struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
    uint64_t next_queue_id;
+   uint64_t next_storage_id;       /* last hk_image::storage_id */
    uint32_t dirty_count;           /* atomic count of dirty entries */
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
    uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
+   uint32_t sparse_alias;          /* atomic 0/1: any hk_device_memory::storage_sparse_alias */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
    bool enabled;
@@ -161,6 +207,17 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray uses;                     /* hk_g17p_storage_use */
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
+   /* Detached metadata of images whose contents an alias ended: still to be
+    * reset before the next storage shader, and reset by this command buffer
+    * and not compressed since. Their images may be gone, so both name the
+    * metadata, on which meta_refs holds one reference each. */
+   struct util_dynarray stale_meta;               /* hk_storage_meta_range */
+   struct util_dynarray clean_meta;               /* hk_storage_meta_range */
+   struct util_dynarray meta_refs;                /* hk_storage_meta * */
+   /* Detached metadata objects to which this command buffer committed a
+    * compressed write; each entry holds +1 on meta->compressed_cmd_count and
+    * +1 on meta->refcount until command buffer reset/finish. */
+   struct util_dynarray compressed_metas;         /* hk_storage_meta * */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
    struct hk_cs *dormant_open_cs;
    uint32_t checked_view_gen;
@@ -217,14 +274,35 @@ void hk_g17p_storage_stats_log(const struct hk_device *dev, const char *reason);
 
 void hk_g17p_storage_note_storage_view(struct hk_device *dev,
                                        struct hk_image *image);
+/* Takes over the caller's reference on `bo`. Returns NULL when out of memory. */
+struct hk_storage_meta *hk_storage_meta_create(struct hk_device *dev,
+                                               struct agx_bo *bo,
+                                               uint64_t addr);
+void hk_storage_meta_unref(struct hk_storage_meta *meta);
+/* Bind-time hook for hk_BindImageMemory2(): handles detached metadata
+ * allocation, consistent alias sharing, bind-time uncompressed flip / demotion
+ * on non-consistent overlap, and interval-tree registration. */
+VkResult hk_storage_bind_image(struct hk_device *dev,
+                               struct hk_device_memory *mem,
+                               struct hk_image *image);
 void hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                      struct hk_device_memory *mem,
                                      struct hk_image *image,
                                      uint64_t lo, uint64_t hi);
+void hk_storage_note_sparse_bind(struct hk_device *dev,
+                                 struct hk_device_memory *mem);
+void hk_storage_dev_note_image_write(struct hk_device *dev,
+                                     const struct hk_image *image);
 void hk_g17p_storage_note_decompress(struct hk_device *dev,
                                      struct hk_image *image,
                                      uint32_t base_mip, uint32_t mip_count,
                                      uint32_t base_layer, uint32_t layer_count);
+bool hk_storage_image_is_demoted(const struct hk_image *image);
+/* Returns true if `cmd` may emit a compressed meta write (copy/blit/upload) to
+ * `image`. For detached metadata, registers `cmd` in compressed_cmd_count
+ * (SEQ_CST) before checking has_non_consistent_alias / demoted. */
+bool hk_storage_cmd_allow_compressed_write(struct hk_cmd_buffer *cmd,
+                                           struct hk_image *image);
 bool hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                                struct hk_image *image,
                                                uint32_t base_mip,
@@ -315,6 +393,8 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
+void hk_storage_cmd_note_image_write(struct hk_cmd_buffer *cmd,
+                                     const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,

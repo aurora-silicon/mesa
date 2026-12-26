@@ -2031,6 +2031,16 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       ail_make_miptree(&image->planes[plane].layout);
 
+      /* Resources aliasing this image may overwrite all of its memory, so the
+       * metadata gets a BO of its own at bind time
+       * (hk_storage_bind_image()). */
+      if (plane == 0 && image->g17p_storage_decomp &&
+          (pCreateInfo->flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
+         struct ail_layout *layout = &image->planes[plane].layout;
+         layout->size_B = layout->metadata_offset_B;
+         layout->metadata_detached = true;
+      }
+
       uint64_t plane_end_B;
       if (mod_explicit_info) {
          if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
@@ -2251,7 +2261,8 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    }
 
    if (image->g17p_storage_decomp ||
-       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
+       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0 ||
+       image->storage_meta != NULL)
       hk_g17p_storage_dev_forget_image(dev, image);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -2259,6 +2270,8 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
                             pAllocator);
    }
    hk_sync_note_image_destroy(dev, image);
+   hk_storage_meta_unref(image->storage_meta);
+   image->storage_meta = NULL;
    hk_ax03_image_finish(dev, image);
 
    vk_image_finish(&image->vk);
@@ -2911,14 +2924,9 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
       }
 
       if (dev->g17p_storage_decomp.enabled) {
-         for (unsigned plane = 0; plane < image->plane_count; plane++) {
-            const struct hk_image_plane *p = &image->planes[plane];
-            if (p->mem == mem && p->layout.size_B) {
-               hk_g17p_storage_note_image_bind(
-                  dev, mem, image, p->bo_offset_B,
-                  p->bo_offset_B + p->layout.size_B);
-            }
-         }
+         VkResult bind_res = hk_storage_bind_image(dev, mem, image);
+         if (bind_res != VK_SUCCESS)
+            return bind_res;
       }
 
       const VkBindMemoryStatusKHR *status =
@@ -3042,6 +3050,7 @@ hk_CopyMemoryToImageEXT(VkDevice _device,
    VK_FROM_HANDLE(hk_device, device, _device);
    VK_FROM_HANDLE(hk_image, dst_image, info->dstImage);
 
+   hk_storage_dev_note_image_write(device, dst_image);
    for (unsigned i = 0; i < info->regionCount; i++) {
       VkResult result =
          hk_copy_memory_to_image(device, dst_image, &info->pRegions[i],
@@ -3327,6 +3336,7 @@ hk_CopyImageToImageEXT(VkDevice _device,
    bool copy_memcpy =
       pCopyImageToImageInfo->flags & VK_HOST_IMAGE_COPY_MEMCPY_EXT;
 
+   hk_storage_dev_note_image_write(device, dst_image);
    for (uint32_t i = 0; i < pCopyImageToImageInfo->regionCount; ++i) {
       VkResult result;
       if (hk_split_depth_stencil(src_image->vk.format)) {
@@ -3354,10 +3364,21 @@ hk_CopyImageToImageEXT(VkDevice _device,
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_TransitionImageLayoutEXT(
-   VkDevice device, uint32_t transitionCount,
+   VkDevice _device, uint32_t transitionCount,
    const VkHostImageLayoutTransitionInfoEXT *transitions)
 {
-   /* We don't do anything with layouts so this should be a no-op */
+   VK_FROM_HANDLE(hk_device, device, _device);
+
+   /* Layouts mean nothing here, except that leaving an undefined one takes the
+    * memory over from the images that alias this one. */
+   for (uint32_t i = 0; i < transitionCount; ++i) {
+      if (transitions[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          transitions[i].oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          transitions[i].oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+         VK_FROM_HANDLE(hk_image, image, transitions[i].image);
+         hk_storage_dev_note_image_write(device, image);
+      }
+   }
    return VK_SUCCESS;
 }
 

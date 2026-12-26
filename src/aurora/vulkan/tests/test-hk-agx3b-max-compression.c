@@ -335,6 +335,23 @@ check_agx3b_end_to_end(enum agx_chip chip)
       check_gen9_r11g11b10_descriptors(&img->planes[0].layout);
       hk_DestroyImage(device, img_h, NULL);
 
+      /* ALIAS_BIT storage+RT on Gen9 uses detached compression metadata so
+       * VkMemoryRequirements stay plain-sized while standalone placed targets
+       * stay compressed. */
+      VkImageCreateInfo srt_alias =
+         make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 256, 256, 4, storage_rt);
+      srt_alias.arrayLayers = 6;
+      srt_alias.flags = VK_IMAGE_CREATE_ALIAS_BIT |
+                        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      assert(hk_CreateImage(device, &srt_alias, NULL, &img_h) == VK_SUCCESS);
+      img = hk_image_from_handle(img_h);
+      assert(img->planes[0].layout.compressed);
+      assert(img->planes[0].layout.metadata_detached);
+      assert(img->planes[0].layout.size_B ==
+             img->planes[0].layout.metadata_offset_B);
+      assert(img->g17p_storage_decomp);
+      hk_DestroyImage(device, img_h, NULL);
+
       /* HIC query reflects private compression for B10G11R11 colour targets. */
       assert(query_hic_compressed(env.pdev, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
                                   color_rt));
@@ -343,7 +360,7 @@ check_agx3b_end_to_end(enum agx_chip chip)
          color_rt | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
 
       /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, ALIAS_BIT
-       * storage+RT, host transfer, disjoint. */
+       * with descriptor-buffer capture/replay, host transfer, disjoint. */
       VkImageCreateInfo negs[6] = {
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
@@ -358,7 +375,9 @@ check_agx3b_end_to_end(enum agx_chip chip)
       negs[0].imageType = VK_IMAGE_TYPE_3D;
       negs[0].extent.depth = 4;
       negs[1].samples = VK_SAMPLE_COUNT_2_BIT;
-      negs[3].flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      negs[3].flags =
+         VK_IMAGE_CREATE_ALIAS_BIT |
+         VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
       negs[5].flags = VK_IMAGE_CREATE_DISJOINT_BIT;
       for (unsigned n = 0; n < ARRAY_SIZE(negs); ++n) {
          assert(hk_CreateImage(device, &negs[n], NULL, &img_h) == VK_SUCCESS);

@@ -4807,11 +4807,11 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
                     : 0))))
       return false;
 
-   /* brl_discard_init_prepare() can turn a buffer or memory barrier
-    * into a dispatch that rewrites aliased storage. A synthetic dependency
-    * after the batch cannot order its staging reads before that dispatch. */
-   if ((dep->bufferMemoryBarrierCount || dep->memoryBarrierCount) &&
-       hk_g17p_storage_dep_needs_buf_alias_flush(cmd, dep))
+   /* brl_discard_init_prepare() can turn a buffer or memory barrier, or the
+    * activation of a sparse image, into a dispatch that rewrites aliased
+    * storage. A synthetic dependency after the batch cannot order its staging
+    * reads before that dispatch. */
+   if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, dep))
       return false;
 
    VkPipelineStageFlags2 dst_stages = 0;
