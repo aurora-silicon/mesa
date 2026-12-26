@@ -1507,7 +1507,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * skip recording an alias patch site so hoisted render-pack pre_cs streams
     * remain copy-eligible for submit-time coalescing. */
    if (cs->robust_index_only) {
-      const bool need_mem = hk_cdm_visible_completion(dev);
+      const bool need_mem =
+         hk_cdm_visible_completion(dev) ||
+         (indirect_vdm_flush_pending && dev->dev.is_d3dkmt);
       if ((robust_flush_pending || indirect_vdm_flush_pending ||
            dgc_prep_flush_pending || pre_gfx_overlap_pending || need_mem) &&
           hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
@@ -1517,9 +1519,15 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
+   /* On WDDM (W^X), HK_CMD_SLAB_IOTO_GPU writes through a writable alias VA
+    * while VDM/USC executes from the RX USC window; publish with memory scope
+    * so aliased USC/VDM reads see the generated programs and submit packing
+    * does not downgrade the trailing flush. */
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool flush_mem_scope =
       alias_scope || gfx_vis_alias ||
+      ((indirect_vdm_flush_pending || cs->pre_gfx_writes_preamble) &&
+       dev->dev.is_d3dkmt) ||
       ((indirect_vdm_flush_pending || dgc_prep_flush_pending ||
         pre_gfx_overlap_pending || cs->pre_gfx_writes_preamble) &&
        hk_cdm_visible_completion(dev));
@@ -3419,7 +3427,8 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_indirect_vdm_flush &&
       cur_overlap_class != HK_PRE_GFX_OVERLAP_VDM;
    if (flush_indirect_vdm) {
-      const bool need_mem = hk_cdm_visible_completion(dev);
+      const bool need_mem =
+         hk_cdm_visible_completion(dev) || dev->dev.is_d3dkmt;
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, need_mem);

@@ -41108,16 +41108,21 @@ hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
       hk_frame_anatomy_note_m5_fragment(cs);
    }
 
+   const bool overlap = hk_pre_gfx_can_overlap(dev);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
    hk_primary_private_begin(cmd, true);
    libagx_build_indirect_vdm(
       cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
-      AGX_BARRIER_OVERLAP | AGX_PREGFX, desc_gpu);
+      barrier, desc_gpu);
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (cmd->current_cs.pre_gfx) {
       cmd->current_cs.pre_gfx->pre_gfx_writes_preamble = true;
       cmd->current_cs.pre_gfx->cdm_flush_pending = true;
+      if (overlap)
+         cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
    }
    hk_primary_private_end(cmd);
 
