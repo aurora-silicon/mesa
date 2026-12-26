@@ -30846,16 +30846,22 @@ agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
 
    /* Entering from a spill-free post-NIR RT shader: allow bounded outer-loop
     * static TPS (enforced by agx_m5_rt_step_up_worthwhile) only when zero
-    * allocator spills land inside an innermost loop and memory, loop drain,
+    * allocator spills land inside an innermost loop and memory, scoreboard,
     * fixed scratch, and size budgets hold. */
    const unsigned air_slack = MAX2(8u, current->stats.instrs / 32u);
    const unsigned nat_slack = MAX2(8u, current->stats.native / 32u);
+   const unsigned max_carriers =
+      current->ra_spill_ops == 0
+         ? current->stats.carriers + trial->ra_spill_ops / 4u
+         : current->stats.carriers;
    return trial->innermost_loop_ra_spill_ops == 0 &&
           trial->spill_base_B <= current->spill_base_B &&
           trial->device_loads <= current->device_loads &&
           trial->shared_loads <= current->shared_loads &&
           trial->stats.texture_operations <= current->stats.texture_operations &&
+          trial->stats.cf_drains <= current->stats.cf_drains &&
           trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->stats.carriers <= max_carriers &&
           trial->stats.instrs <= current->stats.instrs + air_slack &&
           trial->stats.native <= current->stats.native + nat_slack;
 }
@@ -33308,9 +33314,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.texture_operations <= out->stats.texture_operations) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
-               /* The carrier count does not say which carriers are in loops, so
-                * only straight-line shaders trade spills for them. */
-               if (!agx_nir_has_loop(cand_nir))
+               /* Extra wait carriers are safe to trade for removed spills as
+                * long as they stay outside loops (loop_carriers and CF drains
+                * do not grow). */
+               if (!agx_nir_has_loop(cand_nir) ||
+                   (info.loop_carriers <= out->loop_carriers &&
+                    info.stats.cf_drains <= out->stats.cf_drains &&
+                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains))
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
@@ -33957,7 +33967,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const bool spill_eliminated =
             spilling && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info);
-         const unsigned carrier_slack =
+         unsigned carrier_slack =
             !info.stats.loop_cf_drains &&
                info.stats.cf_drains <= out->stats.cf_drains &&
                ((target != 0 && cand_threads > threads) ||
@@ -33966,6 +33976,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                                                                           : 1u,
                       clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)
                : 0u;
+         if (target == 0 && spilling &&
+             info.loop_carriers <= out->loop_carriers &&
+             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+             info.stats.cf_drains <= out->stats.cf_drains) {
+            carrier_slack =
+               MAX2(carrier_slack, agx_spill_saving_wait_slack(out, &info));
+         }
          const bool clean_occ_better =
             clean_big_occ_lift &&
             (!m5_fragment ||
@@ -33973,6 +33990,24 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             info.stats.staging_copies <=
                out->stats.staging_copies +
                   MAX2(8u, out->stats.staging_copies / 8u);
+         const bool spill_drain_better =
+            target == 0 && spilling &&
+            cand_threads >= threads &&
+            agx_spill_ops(&info.stats) == agx_spill_ops(&out->stats) &&
+            agx_effective_scratch_B(&info) == agx_effective_scratch_B(out) &&
+            info.loop_ra_spill_ops <= out->loop_ra_spill_ops &&
+            info.innermost_loop_ra_spill_ops <=
+               out->innermost_loop_ra_spill_ops &&
+            info.device_loads <= out->device_loads &&
+            info.shared_loads <= out->shared_loads &&
+            info.stats.texture_operations <= out->stats.texture_operations &&
+            info.stats.staging_copies <=
+               out->stats.staging_copies +
+                  MAX2(8u, out->stats.staging_copies / 8u) &&
+            info.loop_carriers <= out->loop_carriers &&
+            info.stats.carriers <= out->stats.carriers &&
+            info.stats.cf_drains <= out->stats.cf_drains &&
+            info.stats.loop_cf_drains < out->stats.loop_cf_drains;
          const bool remat_better =
             (m5_fragment && target != 0)
                ? (agx_m5_fragment_remat_better(out, &info) ||
@@ -33986,7 +34021,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                    info.stats.carriers <= out->stats.carriers + carrier_slack &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    agx_m5_sampled_sched_better(out, &info)))
-               : (clean_occ_better || agx_m5_sampled_sched_better(out, &info)) &&
+               : (clean_occ_better || spill_drain_better ||
+                  agx_m5_sampled_sched_better(out, &info)) &&
                  (!m5_fragment ||
                   info.stats.texture_operations ==
                      out->stats.texture_operations) &&

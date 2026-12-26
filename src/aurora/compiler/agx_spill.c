@@ -194,6 +194,13 @@ struct spill_block {
 
 struct candidate;
 
+struct remat_alu_leaves {
+   uint32_t leaves[3];
+   uint8_t count;
+   bool has_sfu;
+   bool is_collect;
+};
+
 struct spill_ctx {
    void *memctx;
    agx_context *shader;
@@ -258,7 +265,9 @@ struct spill_ctx {
    uint32_t *last_use_blk;
    uint32_t *def_blk;
    BITSET_WORD *remat_pinned;
+   BITSET_WORD *remat_evicted;
    const BITSET_WORD *remat_src_covers;
+   const struct remat_alu_leaves *remat_leaves;
    const BITSET_WORD *used_in_loop;
 
    /* Maximum register pressure allowed */
@@ -1120,10 +1129,28 @@ plan_repeat_dag(const struct spill_ctx *ctx, unsigned node,
  */
 
 static bool
+is_sfu_repeat_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_SIN_PT_1:
+   case AGX_OPCODE_SIN_PT_2:
+   case AGX_OPCODE_SINC_AGX3:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
                            unsigned tree[AGX_REMAT_TREE_MAX_ALU],
                            uint8_t *len, unsigned *leaf_peak, bool *has_sr,
-                           unsigned depth)
+                           bool *has_sfu, unsigned depth)
 {
    for (unsigned i = 0; i < *len; ++i) {
       if (tree[i] == node)
@@ -1150,6 +1177,9 @@ collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
          node_size(ctx, I->src[0].value) > 4)))
       return false;
 
+   if (has_sfu && is_sfu_repeat_op(I->op))
+      *has_sfu = true;
+
    unsigned remat_leaves = 0;
    agx_foreach_ssa_src(I, s) {
       unsigned v = I->src[s].value;
@@ -1172,7 +1202,7 @@ collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
          }
          remat_leaves += node_size(ctx, v);
       } else if (!collect_remat_alu_tree_rec(ctx, v, tree, len, leaf_peak,
-                                             has_sr, depth + 1)) {
+                                             has_sr, has_sfu, depth + 1)) {
          return false;
       }
    }
@@ -1196,7 +1226,7 @@ plan_remat_alu_tree(const struct spill_ctx *ctx, unsigned node, unsigned room,
    unsigned leaf_peak = 0;
    bool has_sr = false;
    if (!collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
-                                   0) ||
+                                   NULL, 0) ||
        len == 0)
       return false;
 
@@ -1236,8 +1266,21 @@ is_remat_alu_tree(const struct spill_ctx *ctx, unsigned node)
    unsigned leaf_peak = 0;
    bool has_sr = false;
    return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
-                                     0) &&
+                                     NULL, 0) &&
           len > 0;
+}
+
+static bool
+is_remat_alu_tree_inloop_safe(const struct spill_ctx *ctx, unsigned node)
+{
+   unsigned tree[AGX_REMAT_TREE_MAX_ALU];
+   uint8_t len = 0;
+   unsigned leaf_peak = 0;
+   bool has_sr = false;
+   bool has_sfu = false;
+   return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
+                                     &has_sfu, 0) &&
+          len > 0 && !has_sfu;
 }
 
 static bool
@@ -1615,54 +1658,64 @@ candidate_next_use_dist(const struct spill_ctx *ctx, bool use_entry_nu,
 }
 
 static bool
-is_safe_remat_only_repeat_alu(const struct spill_ctx *ctx, unsigned node)
+is_safe_remat_only_repeat_alu(const struct spill_ctx *ctx, unsigned node,
+                              dist_t dist, bool loop_header_entry)
 {
    if (!ctx->allow_remat_only_repeat || ctx->remat[node])
       return false;
    if (ctx->remat_pinned && BITSET_TEST(ctx->remat_pinned, node))
       return false;
-   if (ctx->remat_src_covers && !BITSET_TEST(ctx->remat_src_covers, node))
+   if (!ctx->remat_src_covers || !BITSET_TEST(ctx->remat_src_covers, node))
+      return false;
+   if (!ctx->remat_leaves)
       return false;
 
-   const agx_instr *I = ctx->repeat[node];
-   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_SPLIT)
+   const struct remat_alu_leaves *rl = &ctx->remat_leaves[node];
+   if (rl->count == 0 || rl->count > 3)
       return false;
 
-   /* Every non-remat SSA source must stay resident wherever `node` can be
-    * reloaded. Non-evictable sources stay live across the whole shader; an
-    * evictable ALU source is safe when `node` is only reloaded in this block or
-    * the source is defined in this block, and we pin the source on eviction. */
-   unsigned non_remat = 0;
-   agx_foreach_ssa_src(I, s) {
-      unsigned sv = I->src[s].value;
-      if (ctx->remat[sv])
-         continue;
-      if (!keep_in_registers(ctx, sv))
+   const bool in_any_loop =
+      ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, node);
+   const bool in_loop_use =
+      ctx->blocks[ctx->block->index].in_loop
+         ? (dist < AGX_SPILL_LOOP_EXIT_PENALTY)
+         : in_any_loop;
+   if (in_loop_use && (rl->has_sfu || rl->is_collect))
+      return false;
+   if (!in_loop_use && rl->is_collect && rl->count > 2)
+      return false;
+
+   /* Every non-remat leaf source must remain resident across every use of
+    * `node`. Checking `!remat_evicted[lv]` proves `lv` was never evicted in
+    * any earlier block or earlier loop-header decision, and pinning `lv` on
+    * eviction prevents any later eviction. */
+   for (unsigned i = 0; i < rl->count; ++i) {
+      unsigned lv = rl->leaves[i];
+      if (!keep_in_registers(ctx, lv))
          return false;
-      if (!BITSET_TEST(ctx->W, sv) || BITSET_TEST(ctx->S, sv))
+      if (ctx->remat_evicted && BITSET_TEST(ctx->remat_evicted, lv))
          return false;
-      if (ctx->repeat[sv] &&
-          ctx->repeat[sv]->op != AGX_OPCODE_DEVICE_LOAD &&
-          ctx->repeat[sv]->op != AGX_OPCODE_SPLIT) {
-         if (ctx->last_use_blk[node] != ctx->block->index &&
-             (!ctx->def_blk || ctx->def_blk[sv] != ctx->block->index))
+      if (loop_header_entry) {
+         if (!u_sparse_bitset_test(&ctx->block->live_in, lv))
+            return false;
+      } else {
+         if (!BITSET_TEST(ctx->W, lv) || BITSET_TEST(ctx->S, lv))
             return false;
       }
-      non_remat++;
    }
-   return non_remat > 0 && non_remat <= 2;
+   return true;
 }
 
 static void
 pin_remat_only_alu_srcs(struct spill_ctx *ctx, unsigned node)
 {
-   if (!ctx->remat_pinned || !ctx->repeat[node])
+   if (ctx->dry_run || !ctx->remat_pinned || !ctx->remat_leaves)
       return;
-   const agx_instr *I = ctx->repeat[node];
-   agx_foreach_ssa_src(I, s) {
-      unsigned sv = I->src[s].value;
-      if (sv < ctx->n && !ctx->remat[sv] && keep_in_registers(ctx, sv))
-         BITSET_SET(ctx->remat_pinned, sv);
+   const struct remat_alu_leaves *rl = &ctx->remat_leaves[node];
+   for (unsigned i = 0; i < rl->count; ++i) {
+      unsigned lv = rl->leaves[i];
+      if (lv < ctx->n && !ctx->remat[lv] && keep_in_registers(ctx, lv))
+         BITSET_SET(ctx->remat_pinned, lv);
    }
 }
 
@@ -1977,10 +2030,19 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
       return 0;
 
    const struct spill_block *sb = spill_block(ctx, ctx->block);
+   const bool in_any_loop =
+      ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, v);
    if ((!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
        L->op != AGX_OPCODE_DEVICE_LOAD && L->op != AGX_OPCODE_COLLECT &&
-       is_remat_alu_tree(ctx, v))
+       ((ctx->remat_only && in_any_loop) ? is_remat_alu_tree_inloop_safe(ctx, v)
+                                         : is_remat_alu_tree(ctx, v)))
       return 1;
+
+   /* Under remat_only, never evict a memory-loading repeat candidate (direct
+    * device_load or repeat-load DAG) inside a loop: doing so forces the memory
+    * load to re-execute on an in-loop merge or backedge every iteration. */
+   if (ctx->remat_only && sb->in_loop)
+      return 0;
 
    if (is_agx3b(ctx) && is_strict_source_free_uniform_load(ctx, v)) {
       if (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY)
@@ -2015,7 +2077,6 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
     * count, and rejecting the repeat in-loop would force a scratch fill per
     * iteration. Outside loops only, allow uniform descriptor UBO DAGs and
     * bounded source-free repeat DAGs. */
-   const bool in_any_loop = ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, v);
    if (!in_any_loop &&
        is_uniform_descriptor_ubo_dag(ctx, v, AGX_REPEAT_DAG_UBO_MAX_LOADS))
       return 2;
@@ -2035,14 +2096,27 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
    const struct spill_block *sb = spill_block(ctx, ctx->block);
    const uint8_t repeat_load = is_source_free_repeat_load(ctx, node, dist);
    if (ctx->allow_remat_only_repeat) {
-      if (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
-         if (dist > 0 && is_remat_alu_tree(ctx, node))
-            return 2;
-         if (is_safe_remat_only_repeat_alu(ctx, node) &&
-             is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
-            return 2;
+      if (dist == 0)
+         return 0;
+      const bool in_any_loop =
+         ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, node);
+      const bool post_loop =
+         sb->in_loop ? (dist >= AGX_SPILL_LOOP_EXIT_PENALTY) : !in_any_loop;
+      const bool loop_hdr = use_entry_nu && ctx->block->loop_header;
+      if (post_loop) {
+         if (is_remat_alu_tree(ctx, node))
+            return 3;
+         if (is_safe_remat_only_repeat_alu(ctx, node, dist, loop_hdr) &&
+             (sb->in_loop ||
+              is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu)))
+            return 3;
          if (repeat_load >= 1)
             return 1;
+      } else {
+         if (is_remat_alu_tree_inloop_safe(ctx, node))
+            return 2;
+         if (is_safe_remat_only_repeat_alu(ctx, node, dist, loop_hdr))
+            return 2;
       }
       return 0;
    }
@@ -2257,15 +2331,19 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
       } else if (candidates[i].dist == 0 ||
                  (keep_in_registers(ctx, v) &&
                   !(ctx->allow_remat_only_repeat && candidates[i].tier >= 1 &&
-                    (is_safe_remat_only_repeat_alu(ctx, v) ||
+                    (is_safe_remat_only_repeat_alu(ctx, v, candidates[i].dist,
+                                                   false) ||
                      is_source_free_repeat_load(ctx, v, candidates[i].dist) >= 1)) &&
                   candidates[i].dist < DIST_INFINITY)) {
          new_weight += comps;
       } else {
          if (ctx->allow_remat_only_repeat && keep_in_registers(ctx, v) &&
              candidates[i].dist < DIST_INFINITY &&
-             is_safe_remat_only_repeat_alu(ctx, v))
+             is_safe_remat_only_repeat_alu(ctx, v, candidates[i].dist, false))
             pin_remat_only_alu_srcs(ctx, v);
+         if (!ctx->dry_run && ctx->remat_evicted &&
+             candidates[i].dist < DIST_INFINITY)
+            BITSET_SET(ctx->remat_evicted, v);
 
          /* Insert a spill if we haven't spilled before and there is
           * another use
@@ -3288,8 +3366,11 @@ min_algorithm(struct spill_ctx *ctx)
                                 (!ctx->remat_pinned || !BITSET_TEST(ctx->remat_pinned, w)) &&
                                 (!keep_in_registers(ctx, w) ||
                                  (ctx->allow_remat_only_repeat &&
-                                  ((is_safe_remat_only_repeat_alu(ctx, w) &&
-                                    is_cheap_repeat_candidate(ctx, w, wd, false)) ||
+                                  ((is_safe_remat_only_repeat_alu(ctx, w, wd,
+                                                                  false) &&
+                                    (sblock->in_loop ||
+                                     is_cheap_repeat_candidate(ctx, w, wd,
+                                                               false))) ||
                                    is_source_free_repeat_load(ctx, w, wd) >= 1)))) {
                         if (BITSET_TEST(ctx->S, w) &&
                             (!ctx->remat_only ? wd >= 16 : wd > 0)) {
@@ -3302,7 +3383,8 @@ min_algorithm(struct spill_ctx *ctx)
                            else if (rl == 3 ||
                                     (ctx->allow_remat_only_repeat && wd > 0 &&
                                      (!keep_in_registers(ctx, w) ||
-                                      is_safe_remat_only_repeat_alu(ctx, w))))
+                                      is_safe_remat_only_repeat_alu(ctx, w, wd,
+                                                                    false))))
                               prio = 1;
                         }
                      }
@@ -3349,17 +3431,30 @@ min_algorithm(struct spill_ctx *ctx)
                        ++e) {
                      unsigned ew = evict_cand[e];
                      bool newly_pinned = false;
-                     if (ctx->remat_pinned && !ctx->remat[ew] &&
-                         keep_in_registers(ctx, ew)) {
+                     if (ctx->remat_pinned && ctx->remat_leaves &&
+                         !ctx->remat[ew] && keep_in_registers(ctx, ew)) {
                         for (unsigned p = 0; p < n_selected && !newly_pinned; ++p) {
                            unsigned pw = selected[p];
                            if (ctx->allow_remat_only_repeat &&
                                keep_in_registers(ctx, pw) &&
-                               is_safe_remat_only_repeat_alu(ctx, pw) &&
-                               ctx->repeat[pw]) {
-                              const agx_instr *PI = ctx->repeat[pw];
-                              agx_foreach_ssa_src(PI, s) {
-                                 if (PI->src[s].value == ew) {
+                               ctx->remat_src_covers &&
+                               BITSET_TEST(ctx->remat_src_covers, pw)) {
+                              const struct remat_alu_leaves *prl =
+                                 &ctx->remat_leaves[pw];
+                              for (unsigned s = 0; s < prl->count; ++s) {
+                                 if (prl->leaves[s] == ew) {
+                                    newly_pinned = true;
+                                    break;
+                                 }
+                              }
+                           }
+                           if (!newly_pinned && ctx->allow_remat_only_repeat &&
+                               ctx->remat_src_covers &&
+                               BITSET_TEST(ctx->remat_src_covers, ew)) {
+                              const struct remat_alu_leaves *erl =
+                                 &ctx->remat_leaves[ew];
+                              for (unsigned s = 0; s < erl->count; ++s) {
+                                 if (erl->leaves[s] == pw) {
                                     newly_pinned = true;
                                     break;
                                  }
@@ -3377,12 +3472,18 @@ min_algorithm(struct spill_ctx *ctx)
                   if (room + freed >= deficit + needed) {
                      for (unsigned e = 0; e < n_selected; ++e) {
                         unsigned ew = selected[e];
+                        const dist_t ewd =
+                           ctx->next_uses[ew] >= ctx->ip
+                              ? ctx->next_uses[ew] - ctx->ip
+                              : 0;
                         if (ctx->remat_pinned && BITSET_TEST(ctx->remat_pinned, ew))
                            continue;
                         if (ctx->allow_remat_only_repeat &&
                             keep_in_registers(ctx, ew) &&
-                            is_safe_remat_only_repeat_alu(ctx, ew))
+                            is_safe_remat_only_repeat_alu(ctx, ew, ewd, false))
                            pin_remat_only_alu_srcs(ctx, ew);
+                        if (!ctx->dry_run && ctx->remat_evicted)
+                           BITSET_SET(ctx->remat_evicted, ew);
                         if (selected_prio[e] == 4) {
                            insert_S(ctx, ew);
                         } else if ((selected_prio[e] == 1 ||
@@ -3820,13 +3921,24 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
             const bool drop_loop_through_repeat =
                ctx->allow_remat_only_repeat && candidates[i].tier >= 1 &&
-               is_source_free_repeat_load(ctx, node, candidates[i].dist) >= 1;
+               (!ctx->remat_pinned || !BITSET_TEST(ctx->remat_pinned, node)) &&
+               (is_source_free_repeat_load(ctx, node, candidates[i].dist) >= 1 ||
+                is_remat_alu_tree(ctx, node) ||
+                is_safe_remat_only_repeat_alu(ctx, node, candidates[i].dist,
+                                              true));
             if ((ctx->nW + comps) <= ctx->k ||
                 (keep_in_registers(ctx, node) && !drop_loop_through_repeat)) {
                if (used && pass == 1)
                   through += comps;
                insert_W(ctx, node);
                sb->W_entry[sb->nW_entry++] = node;
+            } else if (ctx->allow_remat_only_repeat) {
+               if (keep_in_registers(ctx, node) &&
+                   is_safe_remat_only_repeat_alu(ctx, node, candidates[i].dist,
+                                                 true))
+                  pin_remat_only_alu_srcs(ctx, node);
+               if (!ctx->dry_run && ctx->remat_evicted)
+                  BITSET_SET(ctx->remat_evicted, node);
             }
          }
       }
@@ -4050,9 +4162,25 @@ compute_w_entry(struct spill_ctx *ctx)
       unsigned node = candidates[i].node;
       unsigned comps = node_size(ctx, node);
 
-      if ((ctx->nW + comps) <= ctx->k || keep_in_registers(ctx, node)) {
+      const bool drop_partial_repeat =
+         ctx->allow_remat_only_repeat &&
+         ctx->blocks[ctx->block->index].in_loop &&
+         freq[node] > 0 && freq[node] < n_preds && candidates[i].tier >= 1 &&
+         (!ctx->remat_pinned || !BITSET_TEST(ctx->remat_pinned, node)) &&
+         (is_source_free_repeat_load(ctx, node, candidates[i].dist) >= 1 ||
+          is_remat_alu_tree(ctx, node) ||
+          is_safe_remat_only_repeat_alu(ctx, node, candidates[i].dist, false));
+      if ((ctx->nW + comps) <= ctx->k ||
+          (keep_in_registers(ctx, node) && !drop_partial_repeat)) {
          insert_W(ctx, node);
          sb->W_entry[sb->nW_entry++] = node;
+      } else if (ctx->allow_remat_only_repeat) {
+         if (keep_in_registers(ctx, node) &&
+             is_safe_remat_only_repeat_alu(ctx, node, candidates[i].dist,
+                                           false))
+            pin_remat_only_alu_srcs(ctx, node);
+         if (!ctx->dry_run && ctx->remat_evicted)
+            BITSET_SET(ctx->remat_evicted, node);
       }
    }
 
@@ -6307,76 +6435,228 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       remat_only && ctx->key && ctx->occupancy_remat_cap != 0;
    BITSET_WORD *remat_pinned =
       allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *remat_evicted =
+      allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *remat_src_covers =
       allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
-   if (remat_src_covers) {
-      for (unsigned v = 0; v < n; ++v) {
+   struct remat_alu_leaves *remat_leaves =
+      allow_remat_only_repeat ? rzalloc_array(memctx, struct remat_alu_leaves, n) : NULL;
+   if (remat_src_covers && remat_leaves) {
+      BITSET_WORD *retry_2hop =
+         rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+      uint32_t *blk_last_use = rzalloc_array(memctx, uint32_t, n);
+      for (unsigned v = 0; retry_2hop && blk_last_use && v < n; ++v) {
          if (remat[v] || !repeat[v])
             continue;
-         if (repeat[v]->op == AGX_OPCODE_DEVICE_LOAD ||
-             repeat[v]->op == AGX_OPCODE_SPLIT)
+         const agx_instr *R = repeat[v];
+         if (R->op == AGX_OPCODE_DEVICE_LOAD || R->op == AGX_OPCODE_SPLIT)
             continue;
-         BITSET_SET(remat_src_covers, v);
-      }
-
-      uint32_t *blk_last_use = rzalloc_array(memctx, uint32_t, n);
-      agx_foreach_block(ctx, block) {
-         U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
-            if (lv >= n || !BITSET_TEST(remat_src_covers, lv))
+         struct remat_alu_leaves *rl = &remat_leaves[v];
+         rl->has_sfu = is_sfu_repeat_op(R->op);
+         rl->is_collect = R->op == AGX_OPCODE_COLLECT;
+         bool ok = true;
+         agx_foreach_ssa_src(R, s) {
+            unsigned sv = R->src[s].value;
+            if (sv >= n || remat[sv])
                continue;
-            const agx_instr *R = repeat[lv];
-            agx_foreach_ssa_src(R, s) {
-               unsigned sv = R->src[s].value;
-               if (sv < n && !remat[sv] &&
-                   !u_sparse_bitset_test(&block->live_in, sv)) {
-                  BITSET_CLEAR(remat_src_covers, lv);
+            bool dup = false;
+            for (unsigned q = 0; q < rl->count; ++q) {
+               if (rl->leaves[q] == sv) {
+                  dup = true;
                   break;
                }
             }
-         }
-
-         uint32_t ip = 1;
-         agx_foreach_instr_in_block(block, I) {
-            agx_foreach_ssa_src(I, s) {
-               unsigned v = I->src[s].value;
-               if (v < n)
-                  blk_last_use[v] = ip;
+            if (dup)
+               continue;
+            if (rl->count >= ARRAY_SIZE(rl->leaves)) {
+               ok = false;
+               break;
             }
-            ip++;
+            rl->leaves[rl->count++] = sv;
          }
-         agx_foreach_instr_in_block(block, I) {
-            agx_foreach_ssa_src(I, s) {
-               unsigned v = I->src[s].value;
-               if (v >= n || !BITSET_TEST(remat_src_covers, v))
-                  continue;
-               const uint32_t v_end =
-                  u_sparse_bitset_test(&block->live_out, v) ? UINT32_MAX
-                                                            : blk_last_use[v];
+         if (ok && rl->count > 0)
+            BITSET_SET(remat_src_covers, v);
+         else
+            rl->count = 0;
+      }
+
+      for (unsigned pass = 0;
+           retry_2hop && blk_last_use && pass < (has_loop ? 2u : 1u);
+           ++pass) {
+         BITSET_WORD *check = (pass == 0) ? remat_src_covers : retry_2hop;
+         if (pass == 1) {
+            bool any = false;
+            unsigned v;
+            BITSET_FOREACH_SET(v, retry_2hop, n) {
                const agx_instr *R = repeat[v];
-               agx_foreach_ssa_src(R, rs) {
-                  unsigned sv = R->src[rs].value;
+               struct remat_alu_leaves *rl = &remat_leaves[v];
+               /* Expand at most one dead 1-leaf non-SFU pure-ALU intermediate
+                * (e.g. ffma(m, fadd(base, -0.04), 0.04) where fadd dies before
+                * the loop while base and m remain live across all uses). */
+               unsigned expanded_cnt = 0;
+               uint32_t new_leaves[3];
+               unsigned n_new = 0;
+               bool ok = !rl->is_collect;
+               agx_foreach_ssa_src(R, s) {
+                  unsigned sv = R->src[s].value;
                   if (sv >= n || remat[sv])
                      continue;
-                  const uint32_t sv_end =
-                     u_sparse_bitset_test(&block->live_out, sv)
-                        ? UINT32_MAX
-                        : blk_last_use[sv];
-                  if (sv_end < v_end) {
-                     BITSET_CLEAR(remat_src_covers, v);
+                  unsigned add_lv = sv;
+                  const agx_instr *J = repeat[sv];
+                  if (J && J->op != AGX_OPCODE_DEVICE_LOAD &&
+                      J->op != AGX_OPCODE_SPLIT &&
+                      J->op != AGX_OPCODE_COLLECT &&
+                      !is_sfu_repeat_op(J->op)) {
+                     unsigned j_leaf = ~0u;
+                     bool j_ok = true;
+                     agx_foreach_ssa_src(J, js) {
+                        unsigned jv = J->src[js].value;
+                        if (jv >= n || remat[jv])
+                           continue;
+                        if (j_leaf != ~0u && j_leaf != jv) {
+                           j_ok = false;
+                           break;
+                        }
+                        j_leaf = jv;
+                     }
+                     if (j_ok && j_leaf != ~0u &&
+                         last_use_blk[sv] < last_use_blk[v] &&
+                         expanded_cnt == 0) {
+                        add_lv = j_leaf;
+                        expanded_cnt++;
+                     }
+                  }
+                  bool dup = false;
+                  for (unsigned q = 0; q < n_new; ++q) {
+                     if (new_leaves[q] == add_lv) {
+                        dup = true;
+                        break;
+                     }
+                  }
+                  if (!dup) {
+                     if (n_new >= ARRAY_SIZE(new_leaves)) {
+                        ok = false;
+                        break;
+                     }
+                     new_leaves[n_new++] = add_lv;
+                  }
+               }
+               if (ok && expanded_cnt == 1 && n_new > 0) {
+                  memcpy(rl->leaves, new_leaves, n_new * sizeof(uint32_t));
+                  rl->count = n_new;
+                  any = true;
+               } else {
+                  BITSET_CLEAR(retry_2hop, v);
+               }
+            }
+            if (!any)
+               break;
+         }
+
+         agx_foreach_block(ctx, block) {
+            U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+               if (lv >= n || !BITSET_TEST(check, lv))
+                  continue;
+               const struct remat_alu_leaves *rl = &remat_leaves[lv];
+               for (unsigned i = 0; i < rl->count; ++i) {
+                  if (!u_sparse_bitset_test(&block->live_in, rl->leaves[i])) {
+                     BITSET_CLEAR(check, lv);
+                     if (pass == 0 && !rl->is_collect)
+                        BITSET_SET(retry_2hop, lv);
                      break;
                   }
                }
             }
-         }
-         agx_foreach_instr_in_block(block, I) {
-            agx_foreach_ssa_src(I, s) {
-               unsigned v = I->src[s].value;
-               if (v < n)
-                  blk_last_use[v] = 0;
+
+            U_SPARSE_BITSET_FOREACH_SET(&block->live_out, lv) {
+               if (lv >= n || !BITSET_TEST(check, lv))
+                  continue;
+               const struct remat_alu_leaves *rl = &remat_leaves[lv];
+               for (unsigned i = 0; i < rl->count; ++i) {
+                  if (!u_sparse_bitset_test(&block->live_out, rl->leaves[i])) {
+                     BITSET_CLEAR(check, lv);
+                     if (pass == 0 && !rl->is_collect)
+                        BITSET_SET(retry_2hop, lv);
+                     break;
+                  }
+               }
             }
+
+            agx_foreach_phi_in_block(block, phi) {
+               agx_foreach_ssa_src(phi, s) {
+                  unsigned v = phi->src[s].value;
+                  if (v >= n || !BITSET_TEST(check, v))
+                     continue;
+                  const struct remat_alu_leaves *rl = &remat_leaves[v];
+                  for (unsigned i = 0; i < rl->count; ++i) {
+                     if (!u_sparse_bitset_test(&block->live_in,
+                                               rl->leaves[i])) {
+                        BITSET_CLEAR(check, v);
+                        if (pass == 0 && !rl->is_collect)
+                           BITSET_SET(retry_2hop, v);
+                        break;
+                     }
+                  }
+               }
+            }
+
+            uint32_t ip = 1;
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op != AGX_OPCODE_PHI) {
+                  agx_foreach_ssa_src(I, s) {
+                     unsigned v = I->src[s].value;
+                     if (v < n)
+                        blk_last_use[v] = ip;
+                  }
+               }
+               ip++;
+            }
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op == AGX_OPCODE_PHI)
+                  continue;
+               agx_foreach_ssa_src(I, s) {
+                  unsigned v = I->src[s].value;
+                  if (v >= n || !BITSET_TEST(check, v))
+                     continue;
+                  const uint32_t v_end =
+                     u_sparse_bitset_test(&block->live_out, v)
+                        ? UINT32_MAX
+                        : blk_last_use[v];
+                  const struct remat_alu_leaves *rl = &remat_leaves[v];
+                  for (unsigned i = 0; i < rl->count; ++i) {
+                     unsigned sv = rl->leaves[i];
+                     const uint32_t sv_end =
+                        u_sparse_bitset_test(&block->live_out, sv)
+                           ? UINT32_MAX
+                           : blk_last_use[sv];
+                     if (sv_end < v_end) {
+                        BITSET_CLEAR(check, v);
+                        if (pass == 0 && !rl->is_collect)
+                           BITSET_SET(retry_2hop, v);
+                        break;
+                     }
+                  }
+               }
+            }
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op != AGX_OPCODE_PHI) {
+                  agx_foreach_ssa_src(I, s) {
+                     unsigned v = I->src[s].value;
+                     if (v < n)
+                        blk_last_use[v] = 0;
+                  }
+               }
+            }
+         }
+
+         if (pass == 1) {
+            unsigned v;
+            BITSET_FOREACH_SET(v, retry_2hop, n)
+               BITSET_SET(remat_src_covers, v);
          }
       }
       ralloc_free(blk_last_use);
+      ralloc_free(retry_2hop);
    }
    BITSET_WORD *used_in_loop =
       has_loop ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
@@ -6553,7 +6833,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                   .last_use_blk = last_use_blk,
                   .def_blk = def_blk,
                   .remat_pinned = remat_pinned,
+                  .remat_evicted = remat_evicted,
                   .remat_src_covers = remat_src_covers,
+                  .remat_leaves = remat_leaves,
                   .used_in_loop = used_in_loop,
                   .local_nu = local_nu,
                   .freq = freq,
@@ -6753,7 +7035,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                      .last_use_blk = last_use_blk,
                      .def_blk = def_blk,
                      .remat_pinned = remat_pinned,
+                     .remat_evicted = remat_evicted,
                      .remat_src_covers = remat_src_covers,
+                     .remat_leaves = remat_leaves,
                      .used_in_loop = used_in_loop,
                      .local_nu = local_nu,
                      .freq = freq,
@@ -6866,7 +7150,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .last_use_blk = last_use_blk,
          .def_blk = def_blk,
          .remat_pinned = remat_pinned,
+         .remat_evicted = remat_evicted,
          .remat_src_covers = remat_src_covers,
+         .remat_leaves = remat_leaves,
          .used_in_loop = used_in_loop,
          .next_uses = NULL,
          .local_nu = local_nu,
