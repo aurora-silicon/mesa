@@ -110,7 +110,8 @@ count_nir(nir_shader *nir)
 }
 
 static bool
-compile_chip(nir_shader *nir, enum agx_isa_encoding enc, enum agx_chip chip)
+compile_chip_info(nir_shader *nir, enum agx_isa_encoding enc, enum agx_chip chip,
+                  struct agx_shader_info *info_out)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (enc == AGX_ISA_ENCODING_AGX2)
@@ -128,9 +129,17 @@ compile_chip(nir_shader *nir, enum agx_isa_encoding enc, enum agx_chip chip)
    };
    struct agx_shader_part part = {0};
    bool ok = agx_compile_shader_nir(clone, &key, &part);
+   if (ok && info_out)
+      *info_out = part.info;
    free(part.binary);
    ralloc_free(clone);
    return ok;
+}
+
+static bool
+compile_chip(nir_shader *nir, enum agx_isa_encoding enc, enum agx_chip chip)
+{
+   return compile_chip_info(nir, enc, chip, NULL);
 }
 
 /* Replace load_vulkan_descriptor(vulkan_resource_index(set, binding)) with
@@ -1336,6 +1345,133 @@ test_per_element_coalesced_vector_stores(void)
    }
 }
 
+static void
+test_soft_fault_cluster_g15s_compile(void)
+{
+   /* Verify end-to-end soft-fault buffer-bounds lowering + AGX3B (G15S) /
+    * AGX2 (G13G) / AGX3C (G17S) compilation on 132B wrapping and 128B mixed
+    * 32/16-bit structured-buffer clusters. */
+   const struct {
+      const char *name;
+      uint32_t stride;
+      bool shift;
+      unsigned nr;
+      struct {
+         uint32_t off;
+         unsigned nc;
+         unsigned bits;
+         unsigned align;
+      } fields[12];
+   } shapes[3] = {
+      {
+         .name = "sf-g15s-132b-wrapping",
+         .stride = 0x84u,
+         .shift = false,
+         .nr = 12,
+         .fields = {
+            {0x00, 3, 32, 4}, {0x10, 3, 32, 4}, {0x1c, 1, 32, 4},
+            {0x20, 3, 32, 4}, {0x2c, 1, 32, 4}, {0x30, 3, 32, 4},
+            {0x3c, 1, 32, 4}, {0x44, 1, 32, 4}, {0x48, 1, 32, 4},
+            {0x50, 3, 32, 4}, {0x60, 3, 32, 4}, {0x80, 1, 32, 4},
+         },
+      },
+      {
+         .name = "sf-g15s-128b-mixed-32-16",
+         .stride = 7u,
+         .shift = true,
+         .nr = 12,
+         .fields = {
+            {0x00, 3, 32, 16}, {0x10, 3, 32, 16}, {0x20, 3, 32, 16},
+            {0x30, 3, 32, 16}, {0x40, 3, 32, 16}, {0x50, 3, 32, 16},
+            {0x60, 2, 32, 8},  {0x68, 2, 32, 8},  {0x70, 2, 32, 8},
+            {0x78, 1, 32, 4},  {0x7c, 1, 16, 4},  {0x7e, 1, 16, 2},
+         },
+      },
+      {
+         .name = "sf-g15s-24b-wrapping",
+         .stride = 0x18u,
+         .shift = false,
+         .nr = 3,
+         .fields = {
+            {0x00, 2, 32, 4}, {0x08, 2, 32, 4}, {0x10, 2, 32, 4},
+         },
+      },
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(shapes); s++) {
+      nir_builder b = make_shader(shapes[s].name);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *x = shapes[s].shift ? nir_ishl_imm(&b, tid, shapes[s].stride)
+                                   : nir_imul_imm(&b, tid, shapes[s].stride);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < shapes[s].nr; i++) {
+         const uint32_t off_k = shapes[s].fields[i].off;
+         nir_def *off = off_k ? nir_iadd_imm(&b, x, off_k) : x;
+         const enum gl_access_qualifier qa =
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+            ((i & 1u) ? ACCESS_ROBUST_PER_COMPONENT : ACCESS_ROBUST_PER_ELEMENT);
+         nir_def *v = nir_load_global_bounded(
+            &b, shapes[s].fields[i].nc, shapes[s].fields[i].bits, base, off,
+            size, .align_mul = shapes[s].fields[i].align, .access = qa);
+         for (unsigned c = 0; c < shapes[s].fields[i].nc; c++) {
+            nir_def *e =
+               shapes[s].fields[i].nc == 1 ? v : nir_channel(&b, v, c);
+            if (shapes[s].fields[i].bits == 16)
+               e = nir_u2u32(&b, e);
+            acc = nir_iadd(&b, acc, e);
+         }
+      }
+      nir_store_global(&b, acc, nir_iadd(&b, dst, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+                       .align_mul = 4, .write_mask = 1);
+
+      struct hk_device dev = {0};
+      dev.dev.chip = AGX_CHIP_G15S;
+      dev.dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      struct vk_pipeline_robustness_state rs = {
+         .storage_buffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         .uniform_buffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      };
+      /* Baseline clone: soft-fault lowering without cluster versioning. */
+      nir_shader *base_nir = nir_shader_clone(NULL, b.shader);
+      NIR_PASS(_, base_nir, nir_opt_cse);
+      NIR_PASS(_, base_nir, hk_nir_merge_buffer_words);
+      struct global_load_lowering base_gl = {
+         .soft_fault = true,
+         .storage_result_select = true,
+      };
+      NIR_PASS(_, base_nir, nir_shader_intrinsics_pass,
+               lower_load_global_constant_offset_instr, nir_metadata_none,
+               &base_gl);
+      NIR_PASS(_, base_nir, hk_nir_share_bound_limits);
+      NIR_PASS(_, base_nir, hk_nir_lower_aligned_uadd_sat);
+
+      hk_lower_nir_buffer_bounds(&dev, b.shader, &rs, true, false);
+      nir_validate_shader(b.shader, shapes[s].name);
+
+      struct lower_counts c = count_nir(b.shader);
+      CHECK(c.ifs == 1);
+      CHECK(c.zero_page_refs == 0);
+
+      struct agx_shader_info base_info = {0}, opt_info = {0};
+      CHECK(compile_chip_info(base_nir, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S,
+                              &base_info));
+      CHECK(compile_chip_info(b.shader, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S,
+                              &opt_info));
+      CHECK(opt_info.stats.instrs > 0 && base_info.stats.instrs > 0);
+      CHECK(opt_info.scratch_size <= base_info.scratch_size);
+      CHECK(compile_chip(b.shader, AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G));
+      CHECK(compile_chip(b.shader, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S));
+      ralloc_free(base_nir);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1350,6 +1486,7 @@ main(void)
    test_select_and_phi_mixed_robustness_prefers_per_component();
    test_aliased_decoration_clears_inherited_restrict();
    test_per_element_coalesced_vector_stores();
+   test_soft_fault_cluster_g15s_compile();
    glsl_type_singleton_decref();
    return 0;
 }

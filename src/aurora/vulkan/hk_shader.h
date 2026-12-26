@@ -2549,6 +2549,10 @@ bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
 
+/* Version dynamic multi-component/mixed-width robust buffer load clusters on
+ * soft-fault targets under one coarse bounds check with fast-path coalescing. */
+bool hk_nir_version_soft_fault_buffer_clusters(nir_shader *nir);
+
 /* Canonicalize usub_sat(bound, 3) limits and rewrite sibling main-program
  * bounds checks to reuse them so the raw descriptor size can die. */
 bool hk_nir_share_bound_limits(nir_shader *nir);
