@@ -370,7 +370,10 @@ test_depth_stencil(struct pipe_screen *screen, struct pipe_context *pctx)
    reset_counters();
    pctx->clear_texture(pctx, ms_zs, 0, &sub, &packed);
    pctx->flush(pctx, NULL, 0);
-   CHECK(num_texture_maps == 0 && num_renders == 1);
+   if (agx_chip_is_agx3d(agx_device(screen)->chip))
+      CHECK(num_texture_maps >= 1);
+   else
+      CHECK(num_texture_maps == 0 && num_renders == 1);
    pipe_resource_reference(&ms_zs, NULL);
 
    context = "array z24s8";

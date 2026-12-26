@@ -2401,6 +2401,17 @@ agx_clear_texture_gpu(struct pipe_context *pctx, struct pipe_resource *res,
                                        PIPE_BIND_DEPTH_STENCIL))
          return false;
 
+      /* On Beta 4, G18G's native draw profile does not admit colourless MSAA
+       * depth/stencil draws (util_blitter_clear_depth_stencil). Full-surface
+       * clears still use hardware background fast clears; fall back to SW for
+       * G18G MSAA depth/stencil sub-box clears. */
+      unsigned surf_w, surf_h;
+      pipe_surface_size(&tmpl, &surf_w, &surf_h);
+      if (agx_chip_is_agx3d(agx_device(screen)->chip) && res->nr_samples > 1 &&
+          (box->x != 0 || box->y != 0 || box->width < (int)surf_w ||
+           box->height < (int)surf_h))
+         return false;
+
       float depth = 0.0f;
       uint8_t stencil = 0;
       unsigned clear_flags = 0;
