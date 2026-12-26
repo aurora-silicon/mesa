@@ -1929,6 +1929,14 @@ if with_tests
     link_args : [hk_wrap_test_link_args, '-Wl,--wrap=hk_sampler_heap_add',
       '-Wl,--wrap=hk_sampler_heap_remove']),
     timeout : 30, suite : ['asahi'])
+  test('hk_filter_cubic', executable('hk_filter_cubic_test',
+    files('tests/test-hk-filter-cubic.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args, '-Wl,--wrap=hk_sampler_heap_add',
+      '-Wl,--wrap=hk_sampler_heap_remove']),
+    timeout : 30, suite : ['asahi'])
   test('hk_descriptor_crawl', executable('hk_descriptor_crawl_test',
     files('tests/test-hk-descriptor-crawl.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
