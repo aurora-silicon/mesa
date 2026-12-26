@@ -34353,3 +34353,167 @@ TEST_F(AGX3PackBinary, G18GFsParityRoundtripLiftedConstraints)
       verify_agx3d_roundtrip(b, "g18g-cube-own-scratch");
    }
 }
+
+TEST_F(AGX3PackBinary, ComplementBitopImmediateEncodesNatively)
+{
+   struct Case {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      enum agx_size size;
+   };
+   const Case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3B, false, AGX_SIZE_16},
+      {AGX_ISA_ENCODING_AGX3C, false, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3C, false, AGX_SIZE_16},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_SIZE_32},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_SIZE_16},
+   };
+
+   for (const Case &c : cases) {
+      agx_builder *b = builder(c.enc);
+      b->shader->key->dev.emit_agx3d = c.emit_agx3d;
+      b->shader->max_reg = 160;
+      const bool narrow = c.size == AGX_SIZE_16;
+      const uint16_t dst_andc = narrow ? 131 : 132;
+      const uint16_t dst_orc = narrow ? 133 : 134;
+      const uint16_t dst_xnor = narrow ? 135 : 136;
+      const uint16_t src = narrow ? 145 : 146;
+
+      agx_index s = agx_register(src, c.size);
+      agx_bitop_to(b, agx_register(dst_andc, c.size), s, agx_immediate(0x80),
+                   0x2 /* ANDC */);
+      agx_bitop_to(b, agx_register(dst_orc, c.size), s, agx_immediate(0x1f),
+                   0xb /* ORC */);
+      agx_bitop_to(b, agx_register(dst_xnor, c.size), s, agx_immediate(0xff),
+                   0x9 /* XNOR */);
+      agx_stop(b);
+
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      if (c.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+      const size_t code_size = bin.size;
+
+      const agx3_table *tab =
+         c.emit_agx3d                      ? &agx3d_table
+         : c.enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table
+                                           : &agx3c_table;
+      unsigned saw_andc = 0, saw_orc = 0, saw_xnor = 0;
+      for (size_t at = 0; at < code_size;) {
+         const signed len =
+            c.emit_agx3d
+               ? agx3d_instr_length(code + at, code_size - at, NULL)
+            : c.enc == AGX_ISA_ENCODING_AGX3B
+               ? agx3b_instr_length(code + at, code_size - at, NULL)
+               : agx3c_instr_length(code + at, code_size - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(tab, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = tab->forms[form].mnemonic;
+            if (mn == AGX3_MN_bit_andc && f[37] == 1 && f[29] == 0x80 &&
+                f[2] == dst_andc && f[16] == src)
+               saw_andc++;
+            else if (mn == AGX3_MN_bit_orc && f[37] == 1 && f[29] == 0x1f &&
+                     f[2] == dst_orc && f[16] == src)
+               saw_orc++;
+            else if (mn == AGX3_MN_bit_xnor && f[37] == 1 && f[29] == 0xff &&
+                     f[2] == dst_xnor && f[16] == src)
+               saw_xnor++;
+         }
+         at += len;
+      }
+      util_dynarray_fini(&bin);
+      EXPECT_EQ(saw_andc, 1u);
+      EXPECT_EQ(saw_orc, 1u);
+      EXPECT_EQ(saw_xnor, 1u);
+   }
+}
+
+TEST_F(AGX3PackBinary, OptimizerFoldsComplementedImmediateBitops)
+{
+   for (enum agx_size sz : {AGX_SIZE_16, AGX_SIZE_32}) {
+      const uint64_t mask = sz == AGX_SIZE_16 ? 0xffffull : 0xffffffffull;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->key->dev.emit_agx3d = true;
+      agx_index x = agx_preload(b, agx_register(0, sz));
+      agx_index c_and = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x1fu);
+      agx_index c_or = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x80u);
+      agx_index c_xor = agx_mov_imm(b, sz == AGX_SIZE_16 ? 16 : 32, mask ^ 0x55u);
+      agx_index a = agx_and(b, x, c_and);
+      agx_index o = agx_or(b, a, c_or);
+      agx_index n = agx_xor(b, o, c_xor);
+      agx_unit_test(b, n);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, false);
+
+      unsigned n_mov_imm = 0, saw_andc = 0, saw_orc = 0, saw_xnor = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM)
+            n_mov_imm++;
+         if (I->op == AGX_OPCODE_BITOP && I->src[1].type == AGX_INDEX_IMMEDIATE) {
+            if (I->truth_table == 0x2u && I->src[1].value == 0x1fu)
+               saw_andc++;
+            else if (I->truth_table == 0xbu && I->src[1].value == 0x80u)
+               saw_orc++;
+            else if (I->truth_table == 0x9u && I->src[1].value == 0x55u)
+               saw_xnor++;
+         }
+      }
+      EXPECT_EQ(n_mov_imm, 0u);
+      EXPECT_EQ(saw_andc, 1u);
+      EXPECT_EQ(saw_orc, 1u);
+      EXPECT_EQ(saw_xnor, 1u);
+   }
+
+   /* Verify agx_optimizer_bitop() NOT-fusion immediate index guard on AGX3B:
+    * - AND(imm, ~x) has imm in src[0] (s == 1), so fusing NOT would produce
+    *   ANDC(imm, x) with immediate_first=true; must NOT fuse.
+    * - NOR(~x, imm) has imm in src[1] (s == 0), so fusing NOT produces valid
+    *   ANDC(x, imm); MUST fuse.
+    * - XOR(~x, imm) fuses into commutative XNOR(x, imm). */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index nx = agx_not(b, x);
+      agx_index keep_and = agx_bitop(b, agx_immediate(0x1f), nx, 0x8 /* AND */);
+      agx_index fold_andc = agx_bitop(b, nx, agx_immediate(0x3f), 0x1 /* NOR */);
+      agx_index fold_xnor = agx_bitop(b, nx, agx_immediate(0x55), 0x6 /* XOR */);
+      agx_unit_test(b, keep_and);
+      agx_unit_test(b, fold_andc);
+      agx_unit_test(b, fold_xnor);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, false);
+
+      unsigned saw_and_not_fused = 0, saw_andc_s0 = 0, saw_xnor_imm = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_BITOP)
+            continue;
+         if (I->truth_table == 0x8u && I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[0].value == 0x1fu && I->src[1].value == nx.value)
+            saw_and_not_fused++;
+         else if (I->truth_table == 0x2u && I->src[0].value == x.value &&
+                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[1].value == 0x3fu)
+            saw_andc_s0++;
+         else if (I->truth_table == 0x9u && I->src[0].value == x.value &&
+                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[1].value == 0x55u)
+            saw_xnor_imm++;
+      }
+      EXPECT_EQ(saw_and_not_fused, 1u);
+      EXPECT_EQ(saw_andc_s0, 1u);
+      EXPECT_EQ(saw_xnor_imm, 1u);
+   }
+}

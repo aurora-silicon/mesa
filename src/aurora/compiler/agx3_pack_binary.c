@@ -28505,6 +28505,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
                continue;
             }
+            if ((tt == 0x2u /* ANDC */ || tt == 0xbu /* ORC */ ||
+                 tt == 0x9u /* XNOR */) &&
+                (!immediate_first || tt == 0x9u) &&
+                imm.type == AGX_INDEX_IMMEDIATE && imm.value <= 0xff &&
+                !imm.abs && !imm.neg && !imm.memory &&
+                agx3_src_is_register(reg) && !reg.memory && !reg.abs &&
+                !reg.neg && !reg.kill && agx_channels(reg) == 1 &&
+                !(reg.cache && reg.discard) &&
+                reg.size == I->dest[0].size) {
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+               if (!agx3_alu_bit_complement_imm(
+                      enc, tt, narrow, I->dest[0].value, reg.value,
+                      (uint8_t)imm.value, agx3_post_ra_hint(reg),
+                      I->dest[0].cache, wait, bytes, &len) ||
+                   !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               continue;
+            }
          }
 
          /* The generic selector's original f32-to-i32 vector had a fixed

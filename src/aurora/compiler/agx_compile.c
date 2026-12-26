@@ -8882,12 +8882,15 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
       return false;
 
    const unsigned tt = I->truth_table & 0xfu;
-   if (tt != 0x8 /* AND */ && tt != 0xe /* OR */ && tt != 0x6 /* XOR */)
+   const bool comm = tt == 0x8 /* AND */ || tt == 0xe /* OR */ ||
+                     tt == 0x6 /* XOR */ || tt == 0x9 /* XNOR */;
+   const bool noncomm_imm1 = tt == 0x2 /* ANDC */ || tt == 0xb /* ORC */;
+   if (!comm && !noncomm_imm1)
       return false;
 
    const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
    const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
-   if (imm0 == imm1)
+   if (imm0 == imm1 || (noncomm_imm1 && !imm1))
       return false;
 
    const agx_index imm = I->src[imm0 ? 0 : 1];
@@ -10694,12 +10697,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                  (I->dest[0].size == AGX_SIZE_32 ||
                   (I->dest[0].size == AGX_SIZE_16 &&
                    (I->truth_table == 0x8 || I->truth_table == 0xe ||
-                    I->truth_table == 0x6 ||
+                    I->truth_table == 0x6 || I->truth_table == 0x2 ||
+                    I->truth_table == 0xb || I->truth_table == 0x9 ||
                     (agx_is_agx3d(&ctx->key->dev) &&
-                     (I->truth_table == 0x1 || I->truth_table == 0x2 ||
-                      I->truth_table == 0x4 || I->truth_table == 0x7 ||
-                      I->truth_table == 0x9 || I->truth_table == 0xb ||
-                      I->truth_table == 0xd)))))) {
+                     (I->truth_table == 0x1 || I->truth_table == 0x4 ||
+                      I->truth_table == 0x7 || I->truth_table == 0xd)))))) {
          /* G18G's seven complemented halfword tables are grounded for
           * register operands. Sample-mask lowering retains constants in
           * XNOR and ANDC; materialize them before RA without changing the

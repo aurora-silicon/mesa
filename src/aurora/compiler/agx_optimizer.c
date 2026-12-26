@@ -788,93 +788,129 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 
    /* Nested constant bitwise op: (inner op m1) op m2. */
-   if (v.type != AGX_INDEX_NORMAL || v.size != size)
-      return NULL;
+   const bool can_complement_imm =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   if (v.type == AGX_INDEX_NORMAL && v.size == size) {
+      const agx_instr *def = defs[v.value];
+      if (def && def->op == AGX_OPCODE_BITOP && def->truth_table == tt &&
+          !def->saturate && def->nr_dests == 1 && def->nr_srcs == 2 &&
+          def->dest[0].size == size) {
+         unsigned inner_const_idx = 2;
+         uint64_t m1_raw = 0;
+         for (unsigned s = 0; s < 2; ++s) {
+            if (agx_bitop_constant(defs, def->src[s], &m1_raw)) {
+               inner_const_idx = s;
+               break;
+            }
+         }
+         if (inner_const_idx != 2) {
+            const agx_index inner = def->src[1 - inner_const_idx];
+            const uint64_t m1 = m1_raw & width_mask;
 
-   const agx_instr *def = defs[v.value];
-   if (!def || def->op != AGX_OPCODE_BITOP || def->truth_table != tt ||
-       def->saturate || def->nr_dests != 1 || def->nr_srcs != 2 ||
-       def->dest[0].size != size)
-      return NULL;
-
-   unsigned inner_const_idx = 2;
-   uint64_t m1_raw = 0;
-   for (unsigned s = 0; s < 2; ++s) {
-      if (agx_bitop_constant(defs, def->src[s], &m1_raw)) {
-         inner_const_idx = s;
-         break;
-      }
-   }
-   if (inner_const_idx == 2)
-      return NULL;
-
-   const agx_index inner = def->src[1 - inner_const_idx];
-   const uint64_t m1 = m1_raw & width_mask;
-
-   if (tt == UTIL_LUT2(a & b)) {
-      const uint64_t combined = m1 & m2;
-      if (combined == 0) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
-         agx_remove_instruction(I);
-         return mov;
-      }
-      if (combined == m1) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
-         agx_remove_instruction(I);
-         return mov;
-      }
-      if (agx_bitop_plain_reg(inner, size)) {
-         if (combined <= 0xff) {
-            I->src[0] = inner;
-            I->src[1] = agx_immediate(combined);
-         } else if (combined == m2) {
-            I->src[1 - const_idx] = inner;
+            if (tt == UTIL_LUT2(a & b)) {
+               const uint64_t combined = m1 & m2;
+               if (combined == 0) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (combined == m1) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(a & ~b);
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+                  if (combined == m2) {
+                     I->src[1 - const_idx] = inner;
+                  }
+               }
+            } else if (tt == UTIL_LUT2(a | b)) {
+               const uint64_t combined = (m1 | m2) & width_mask;
+               if (combined == width_mask) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (combined == m1) {
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+                  agx_remove_instruction(I);
+                  return mov;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(a | ~b);
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+                  if (combined == m2) {
+                     I->src[1 - const_idx] = inner;
+                  }
+               }
+            } else {
+               /* tt == UTIL_LUT2(a ^ b) */
+               const uint64_t combined = (m1 ^ m2) & width_mask;
+               if (combined == 0) {
+                  if (agx_bitop_plain_reg(inner, size)) {
+                     agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                     agx_instr *mov = agx_mov_to(&b, I->dest[0], inner);
+                     agx_remove_instruction(I);
+                     return mov;
+                  }
+                  return NULL;
+               }
+               if (agx_bitop_plain_reg(inner, size)) {
+                  if (combined <= 0xff) {
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined);
+                     return NULL;
+                  }
+                  if (can_complement_imm && inner.type == AGX_INDEX_NORMAL &&
+                      (combined ^ width_mask) <= 0xff) {
+                     I->truth_table = UTIL_LUT2(~(a ^ b));
+                     I->src[0] = inner;
+                     I->src[1] = agx_immediate(combined ^ width_mask);
+                     return NULL;
+                  }
+               }
+            }
          }
       }
-      return NULL;
    }
 
-   if (tt == UTIL_LUT2(a | b)) {
-      const uint64_t combined = (m1 | m2) & width_mask;
-      if (combined == width_mask) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
-         agx_remove_instruction(I);
-         return mov;
-      }
-      if (combined == m1) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
-         agx_remove_instruction(I);
-         return mov;
-      }
-      if (agx_bitop_plain_reg(inner, size)) {
-         if (combined <= 0xff) {
-            I->src[0] = inner;
-            I->src[1] = agx_immediate(combined);
-         } else if (combined == m2) {
-            I->src[1 - const_idx] = inner;
-         }
-      }
-      return NULL;
-   }
-
-   /* tt == UTIL_LUT2(a ^ b) */
-   const uint64_t combined = (m1 ^ m2) & width_mask;
-   if (combined == 0) {
-      if (agx_bitop_plain_reg(inner, size)) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *mov = agx_mov_to(&b, I->dest[0], inner);
-         agx_remove_instruction(I);
-         return mov;
-      }
-      return NULL;
-   }
-   if (combined <= 0xff && agx_bitop_plain_reg(inner, size)) {
-      I->src[0] = inner;
-      I->src[1] = agx_immediate(combined);
+   /* On AGX3, `x & ~u8`, `x | ~u8`, and `x ^ ~u8` (for 1 <= u8 <= 255) pack
+    * directly into native bit_andc / bit_orc / bit_xnor with an 8-bit
+    * immediate, eliminating the materialized ~u8 MOV_IMM and its register. */
+   if (can_complement_imm && I->src[const_idx].type == AGX_INDEX_NORMAL &&
+       v.type == AGX_INDEX_NORMAL && agx_bitop_plain_reg(v, size) &&
+       (m2 ^ width_mask) <= 0xff) {
+      I->truth_table = tt == UTIL_LUT2(a & b)   ? UTIL_LUT2(a & ~b)
+                       : tt == UTIL_LUT2(a | b) ? UTIL_LUT2(a | ~b)
+                                                : UTIL_LUT2(~(a ^ b));
+      I->src[0] = v;
+      I->src[1] = agx_immediate(m2 ^ width_mask);
    }
    return NULL;
 }
@@ -3089,12 +3125,33 @@ agx_optimizer_bitop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             def->src[0].size == AGX_SIZE_32 &&
             (def->src[0].type == AGX_INDEX_UNIFORM ||
              other.type == AGX_INDEX_UNIFORM);
+         const bool valid_comp_imm_fold =
+            other.type == AGX_INDEX_IMMEDIATE && !I->saturate &&
+            agx_channels(I->dest[0]) == 1 &&
+            (I->dest[0].size == AGX_SIZE_16 ||
+             I->dest[0].size == AGX_SIZE_32) &&
+            other.value <= 0xff && !other.abs && !other.neg &&
+            !other.memory && def->src[0].type == AGX_INDEX_NORMAL &&
+            !def->src[0].abs && !def->src[0].neg && !def->src[0].memory &&
+            agx_channels(def->src[0]) == 1 &&
+            def->src[0].size == I->dest[0].size &&
+            (truth_table == 0x9u /* XNOR */ ||
+             (s == 0 && (truth_table == 0x2u /* ANDC */ ||
+                         truth_table == 0xbu /* ORC */)));
+         if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+             other.type == AGX_INDEX_IMMEDIATE &&
+             truth_table != AGX3_SEL_TT_AND &&
+             truth_table != AGX3_SEL_TT_OR &&
+             truth_table != AGX3_SEL_TT_XOR &&
+             !valid_comp_imm_fold)
+            continue;
          if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
              !native_uniform_word &&
              truth_table != AGX3_SEL_TT_AND &&
              truth_table != AGX3_SEL_TT_OR &&
              truth_table != AGX3_SEL_TT_XOR &&
-             truth_table != AGX3_SEL_TT_NOT)
+             truth_table != AGX3_SEL_TT_NOT &&
+             !valid_comp_imm_fold)
             continue;
 
          I->truth_table = truth_table;

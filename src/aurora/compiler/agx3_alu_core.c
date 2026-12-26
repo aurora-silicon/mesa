@@ -2258,6 +2258,57 @@ agx3_alu_bit_reg16(enum agx_isa_encoding enc, enum agx3_alu_op op,
    return agx3_alu_bit_width(enc, op, true, dest, src, hints, wait_mask, out, len);
 }
 
+bool
+agx3_alu_bit_complement_imm(enum agx_isa_encoding enc, unsigned truth_table,
+                            bool narrow, uint16_t dest, uint16_t src,
+                            uint8_t immediate, enum agx3_alu_hint hint,
+                            bool dest_cache, uint16_t wait_mask,
+                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const uint16_t waits = m5 ? 0xff : 0x3f;
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || !out || !len ||
+       dest >= 256 || (!narrow && (dest & 1)) || src >= 256 ||
+       (!narrow && (src & 1)) || (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~waits))
+      return false;
+
+   enum agx3_mnemonic mnemonic;
+   unsigned table;
+   switch (truth_table & 0xfu) {
+   case 0x2u: /* a & ~b */
+      mnemonic = AGX3_MN_bit_andc;
+      table = 11;
+      break;
+   case 0xbu: /* a | ~b */
+      mnemonic = AGX3_MN_bit_orc;
+      table = 17;
+      break;
+   case 0x9u: /* ~(a ^ b) == a ^ ~b */
+      mnemonic = AGX3_MN_bit_xnor;
+      table = 18;
+      break;
+   default:
+      return false;
+   }
+
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, narrow ? 1 : 2}, {23, 2}, {24, narrow ? 1 : 2},
+      {37, 1}, {38, 2}, {42, 3}, {43, table},
+   };
+   struct agx3_field_kv fields[15] = {
+      {2, dest}, {11, dest_cache}, {16, src}, {29, immediate},
+      {25, hint == AGX3_ALU_HINT_CACHE},
+      {27, hint == AGX3_ALU_HINT_DISCARD},
+   };
+   unsigned n = 6;
+   for (unsigned slot = 0; slot < (m5 ? 8 : 6); ++slot)
+      fields[n++] = (struct agx3_field_kv){44 + slot,
+                                           !!(wait_mask & (1u << slot))};
+   return agx3_bind_compose(enc, mnemonic, 0, base, m5 ? 8 : 6, fields, n, out,
+                            len);
+}
+
 /* Native G17G multisample DEPTHF payloads select a low coverage bit with
  * AND and retain SR39's API byte with ANDC(0xff). Both are half operations;
  * their destination/source lifetime and eight wait fields are independent. */

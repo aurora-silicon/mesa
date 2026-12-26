@@ -132,6 +132,20 @@ bool agx3_alu_bit_imm(enum agx_isa_encoding enc, enum agx3_alu_op op,
                       uint16_t wait_mask,
                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+/*
+ * Complemented bitwise ANDC (a & ~u8, tt=0x2), ORC (a | ~u8, tt=0xb), and
+ * XNOR (~(a ^ u8) == a ^ ~u8, tt=0x9) with an 8-bit zero-extended immediate
+ * second operand (f37=1, f38=2, f29=imm) on AGX3B and AGX3C (and AGX3D via
+ * transcoding).
+ */
+bool agx3_alu_bit_complement_imm(enum agx_isa_encoding enc,
+                                 unsigned truth_table, bool narrow,
+                                 uint16_t dest, uint16_t src,
+                                 uint8_t immediate, enum agx3_alu_hint hint,
+                                 bool dest_cache, uint16_t wait_mask,
+                                 uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                 uint8_t *len);
+
 /* G17P unary bitwise NOT (`inv`) of a half or a 32-bit register: dest cache
  * f11, src f16 (cache/discard f25/f27), and producer slot waits f30..f35. */
 bool agx3_alu_bit_not(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,

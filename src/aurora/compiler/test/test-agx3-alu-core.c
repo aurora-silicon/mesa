@@ -7338,6 +7338,75 @@ test_agx3b_unary_float_uniform(void)
    }
 }
 
+static void
+test_bit_complement_imm(void)
+{
+   const struct {
+      unsigned tt;
+      enum agx3_mnemonic mn;
+   } ops[] = {
+      {0x2u, AGX3_MN_bit_andc},
+      {0xbu, AGX3_MN_bit_orc},
+      {0x9u, AGX3_MN_bit_xnor},
+   };
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   const uint8_t imms[] = {0u, 1u, 3u, 31u, 127u, 128u, 254u, 255u};
+
+   for (size_t ei = 0; ei < sizeof(encs) / sizeof(encs[0]); ++ei) {
+      const enum agx_isa_encoding enc = encs[ei];
+      const agx3_table *tab =
+         enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+      const unsigned max_slots = enc == AGX_ISA_ENCODING_AGX3B ? 6u : 8u;
+      const uint16_t wait = enc == AGX_ISA_ENCODING_AGX3B ? 0x25u : 0x85u;
+
+      for (size_t oi = 0; oi < sizeof(ops) / sizeof(ops[0]); ++oi) {
+         for (int narrow = 0; narrow <= 1; ++narrow) {
+            const uint16_t dest = narrow ? 131u : 132u;
+            const uint16_t src = narrow ? 145u : 146u;
+            for (size_t ii = 0; ii < sizeof(imms) / sizeof(imms[0]); ++ii) {
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+               assert(agx3_alu_bit_complement_imm(
+                  enc, ops[oi].tt, narrow != 0, dest, src, imms[ii],
+                  AGX3_ALU_HINT_DISCARD, true, wait, bytes, &len));
+               assert(len == 10u);
+
+               uint64_t f[AGX3_MAX_FIELDS] = {0};
+               int32_t form = agx3_decode(tab, bytes, len, ops[oi].mn, f);
+               assert(form >= 0);
+               assert(f[2] == dest);
+               assert(f[10] == (narrow ? 1u : 2u));
+               assert(f[11] == 1u);
+               assert(f[16] == src);
+               assert(f[24] == (narrow ? 1u : 2u));
+               assert(f[27] == 1u);
+               assert(f[29] == imms[ii]);
+               assert(f[37] == 1u);
+               assert(f[38] == 2u);
+               for (unsigned s = 0; s < max_slots; ++s)
+                  assert(f[44 + s] == (uint64_t)!!(wait & (1u << s)));
+            }
+         }
+         /* Invalid truth tables, unaligned 32-bit regs, and OOB wait slots fail closed. */
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+         assert(!agx3_alu_bit_complement_imm(enc, 0x8u, false, 0, 2, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(enc, ops[oi].tt, false, 1, 2, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(enc, ops[oi].tt, false, 0, 3, 1,
+                                             AGX3_ALU_HINT_NONE, false, 0,
+                                             bytes, &len));
+         assert(!agx3_alu_bit_complement_imm(
+            enc, ops[oi].tt, false, 0, 2, 1, AGX3_ALU_HINT_NONE, false,
+            (uint16_t)(1u << max_slots), bytes, &len));
+      }
+   }
+}
+
 int main(void){
    test_native_fmax_abs();
    test_gpu1_minifloat_scale();
@@ -7436,6 +7505,7 @@ int main(void){
    test_agx3b_multislot_wait_fmul_hmul();
    test_native_bf16_narrow();
    test_agx3b_unary_float_uniform();
+   test_bit_complement_imm();
    unsigned pass=0,fail=0,unsupported=0;
    for(size_t i=0;i<avn;i++){
       const struct av*v=&avs[i];
