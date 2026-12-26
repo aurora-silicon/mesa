@@ -218,10 +218,12 @@ struct agx_bo {
     * submit). Stored outside bo->flags so agx_bo_cache matching is unchanged. */
    bool d3dkmt_ww_tracked;
 
-   /* Windows D3DKMT only: true once a newly allocated WB WriteWatch BO has had
-    * its initial OS-zeroed MmCached pages cleaned+invalidated to PoC before
-    * ResetWriteWatch(), avoiding a second InvalidateCache on unmap/remap. */
-   bool d3dkmt_wb_initial_cleaned;
+   /* Windows D3DKMT only: true once a CPU-mappable WRITEBACK BO has either
+    * been CPU-mapped without WriteWatch (or with EXTERNAL_CPU_MAP) or had
+    * dirty CPU pages reported by GetWriteWatch. Unmapped and read-only
+    * WriteWatch WB BOs keep this false so direct-WB table-saturation
+    * InvalidateCache sweeps never touch unmapped or GPU-only WB BOs. */
+   bool d3dkmt_wb_cpu_dirty;
 
    /* Creation attributes */
    enum agx_bo_flags flags;

@@ -1326,7 +1326,7 @@ agx_d3dkmt_bo_wants_write_watch(
       AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE | AGX_D3DKMT_BO_PRIMARY |
       AGX_D3DKMT_BO_NO_CPU_MAP | AGX_D3DKMT_BO_READONLY | AGX_D3DKMT_BO_EXEC |
       AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC | AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ |
-      AGX_D3DKMT_BO_GPU_CACHED;
+      AGX_D3DKMT_BO_GPU_CACHED | AGX_D3DKMT_BO_EXTERNAL_CPU_MAP;
    if ((agx_bo_flags & forbidden) != 0u)
       return false;
    const uint64_t min_size = (agx_bo_flags & AGX_D3DKMT_BO_WRITEBACK) != 0u

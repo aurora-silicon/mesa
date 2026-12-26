@@ -301,9 +301,6 @@ struct agx_d3dkmt_winsys {
    uint64_t explicit_dirty_overflow_wc_gen;
    uint64_t ws_instance_id;
    uint64_t explicit_dirty_cache_epoch;
-   /* Monotonic count of GPU SubmitCommand calls on this winsys; sampled at
-    * allocation time to detect lazy CPU maps after intervening GPU submits. */
-   uint64_t submit_seq;
 
    /* Native WDDM WriteWatch (D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch) mapped
     * BO tracker. Lock order: dev->bo_map_lock -> ws->ww_lock ->

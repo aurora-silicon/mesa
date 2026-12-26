@@ -2071,6 +2071,12 @@ test_write_watch_and_granular_sync(void)
    CHECK(!agx_d3dkmt_bo_wants_write_watch(
       4u * 1024u * 1024u, AGX_D3DKMT_BO_GPU_CACHED,
       AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_EXTERNAL_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
+   CHECK(!agx_d3dkmt_bo_wants_write_watch(
+      4u * 1024u * 1024u, AGX_D3DKMT_BO_WRITEBACK | AGX_D3DKMT_BO_EXTERNAL_CPU_MAP,
+      AGX_D3DKMT_EXTERNAL_MEMORY_NONE));
 
    /* Granular shadow-sync submit flag selection & legacy fallback. */
    CHECK(agx_d3dkmt_submit_sync_flags(false, false, false, false) == 0u);
