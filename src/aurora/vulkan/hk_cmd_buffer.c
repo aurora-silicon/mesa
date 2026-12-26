@@ -2149,6 +2149,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (cmd->g17p_cs_cache_used) {
       cmd->g17p_cs_cache.valid = false;
       cmd->g17p_cs_fast.valid = false;
+      cmd->agx2_cs_fast.valid = false;
       cmd->g17p_cs_tex_cache.write_control_va = 0;
       cmd->g17p_cs_tex_cache.rw_control_va = 0;
       cmd->g17p_cs_tex_cache.pointers_va = 0;
@@ -2311,6 +2312,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    }
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
+   cmd->agx2_cs_fast.valid = false;
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    /* Secondary command buffers are materialized by replaying their common

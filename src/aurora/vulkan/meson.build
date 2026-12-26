@@ -4784,6 +4784,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
+  test('hk_agx2_fast_dispatch', executable('hk_agx2_fast_dispatch_test',
+    files('tests/test-hk-agx2-fast-dispatch.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
   test('hk_depth_bias', executable('hk_depth_bias_test',
     files('tests/test-hk-depth-bias.c'),
     hk_entrypoints[0],

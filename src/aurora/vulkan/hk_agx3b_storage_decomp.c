@@ -2860,6 +2860,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
       cmd->render_pack.tail_open = false;
       cmd->render_pack.tail_why = "storage decompress";
       cmd->g17p_cs_fast.valid = false;
+      cmd->agx2_cs_fast.valid = false;
    }
 
    cmd_record_dormant_intra_cb(cmd, false);
