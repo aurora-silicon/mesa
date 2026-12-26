@@ -110,6 +110,7 @@ find_first_global_atomic_agx(const nir_shader *s)
 
 struct sim_state {
    uint64_t def_val[SIM_MAX_DEFS][32];
+   nir_block *last_block[32];
    uint32_t mem[SIM_MEM_WORDS];
    uint32_t lane_idx[32];
    uint32_t lane_val[32];
@@ -194,18 +195,51 @@ sim_apply_reduce(nir_op op, uint32_t a, uint32_t b, unsigned bit_size)
 }
 
 static void sim_exec_cf_list(struct sim_state *st, struct exec_list *cf_list,
-                             uint32_t active_mask, nir_block *pred_then,
-                             nir_block *pred_else, uint32_t then_mask);
+                             uint32_t active_mask, uint32_t *break_mask);
 
 static void
 sim_exec_block(struct sim_state *st, nir_block *block, uint32_t active_mask,
-               nir_block *pred_then, nir_block *pred_else, uint32_t then_mask)
+               uint32_t *break_mask)
 {
    if (active_mask == 0)
       return;
 
+   /* Evaluate all block phis in parallel before updating def_val. */
+   nir_phi_instr *phis[64];
+   uint64_t phi_vals[64][32];
+   unsigned n_phis = 0;
+
+   nir_foreach_phi(phi, block) {
+      assert(n_phis < ARRAY_SIZE(phis));
+      phis[n_phis] = phi;
+      for (unsigned l = 0; l < 32; ++l) {
+         if (!(active_mask & (1u << l)))
+            continue;
+         nir_def *d = NULL;
+         nir_foreach_phi_src(ps, phi) {
+            if (ps->pred == st->last_block[l]) {
+               d = ps->src.ssa;
+               break;
+            }
+         }
+         assert(d != NULL);
+         phi_vals[n_phis][l] = st->def_val[d->index][l];
+      }
+      n_phis++;
+   }
+
+   for (unsigned p = 0; p < n_phis; ++p) {
+      for (unsigned l = 0; l < 32; ++l) {
+         if (active_mask & (1u << l))
+            st->def_val[phis[p]->def.index][l] = phi_vals[p][l];
+      }
+   }
+
    nir_foreach_instr(instr, block) {
       switch (instr->type) {
+      case nir_instr_type_phi:
+         break;
+
       case nir_instr_type_load_const: {
          nir_load_const_instr *lc = nir_instr_as_load_const(instr);
          uint64_t v =
@@ -214,25 +248,6 @@ sim_exec_block(struct sim_state *st, nir_block *block, uint32_t active_mask,
          for (unsigned l = 0; l < 32; ++l)
             if (active_mask & (1u << l))
                st->def_val[lc->def.index][l] = v;
-         break;
-      }
-
-      case nir_instr_type_phi: {
-         nir_phi_instr *phi = nir_instr_as_phi(instr);
-         nir_def *then_def = NULL, *else_def = NULL;
-         nir_foreach_phi_src(ps, phi) {
-            if (ps->pred == pred_then)
-               then_def = ps->src.ssa;
-            else if (ps->pred == pred_else)
-               else_def = ps->src.ssa;
-         }
-         assert(then_def && else_def);
-         for (unsigned l = 0; l < 32; ++l) {
-            if (!(active_mask & (1u << l)))
-               continue;
-            nir_def *d = (then_mask & (1u << l)) ? then_def : else_def;
-            st->def_val[phi->def.index][l] = st->def_val[d->index][l];
-         }
          break;
       }
 
@@ -278,6 +293,12 @@ sim_exec_block(struct sim_state *st, nir_block *block, uint32_t active_mask,
             case nir_op_imul:
                r = s0 * s1;
                break;
+            case nir_op_ishl:
+               r = s0 << (s1 & (bs - 1u));
+               break;
+            case nir_op_ushr:
+               r = sim_mask_bits(s0, bs) >> (s1 & (bs - 1u));
+               break;
             case nir_op_iand:
                r = s0 & s1;
                break;
@@ -310,6 +331,16 @@ sim_exec_block(struct sim_state *st, nir_block *block, uint32_t active_mask,
             st->def_val[alu->def.index][l] = sim_mask_bits(r, bs);
          }
          break;
+      }
+
+      case nir_instr_type_jump: {
+         nir_jump_instr *jump = nir_instr_as_jump(instr);
+         assert(jump->type == nir_jump_break && break_mask != NULL);
+         for (unsigned l = 0; l < 32; ++l)
+            if (active_mask & (1u << l))
+               st->last_block[l] = block;
+         *break_mask |= active_mask;
+         return;
       }
 
       case nir_instr_type_intrinsic: {
@@ -416,36 +447,49 @@ sim_exec_block(struct sim_state *st, nir_block *block, uint32_t active_mask,
          abort();
       }
    }
+
+   for (unsigned l = 0; l < 32; ++l)
+      if (active_mask & (1u << l))
+         st->last_block[l] = block;
 }
 
 static void
 sim_exec_cf_list(struct sim_state *st, struct exec_list *cf_list,
-                 uint32_t active_mask, nir_block *pred_then,
-                 nir_block *pred_else, uint32_t then_mask)
+                 uint32_t active_mask, uint32_t *break_mask)
 {
-   bool first_block = true;
+   uint32_t cur_mask = active_mask;
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (cur_mask == 0)
+         break;
+
       if (node->type == nir_cf_node_block) {
          nir_block *blk = nir_cf_node_as_block(node);
-         sim_exec_block(st, blk, active_mask, first_block ? pred_then : NULL,
-                        first_block ? pred_else : NULL,
-                        first_block ? then_mask : 0);
-         first_block = false;
+         sim_exec_block(st, blk, cur_mask, break_mask);
+         if (break_mask)
+            cur_mask &= ~(*break_mask);
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          uint32_t tmask = 0;
          for (unsigned l = 0; l < 32; ++l) {
-            if ((active_mask & (1u << l)) &&
+            if ((cur_mask & (1u << l)) &&
                 (sim_src(st, &nif->condition, l) & 1u))
                tmask |= 1u << l;
          }
-         uint32_t emask = active_mask & ~tmask;
-         sim_exec_cf_list(st, &nif->then_list, tmask, NULL, NULL, 0);
-         sim_exec_cf_list(st, &nif->else_list, emask, NULL, NULL, 0);
-         pred_then = nir_if_last_then_block(nif);
-         pred_else = nir_if_last_else_block(nif);
-         then_mask = tmask;
-         first_block = true;
+         uint32_t emask = cur_mask & ~tmask;
+         sim_exec_cf_list(st, &nif->then_list, tmask, break_mask);
+         sim_exec_cf_list(st, &nif->else_list, emask, break_mask);
+         if (break_mask)
+            cur_mask &= ~(*break_mask);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         uint32_t loop_active = cur_mask;
+         unsigned iter = 0;
+         while (loop_active != 0) {
+            assert(++iter <= 1024);
+            uint32_t broke = 0;
+            sim_exec_cf_list(st, &loop->body, loop_active, &broke);
+            loop_active &= ~broke;
+         }
       } else {
          abort();
       }
@@ -458,9 +502,10 @@ sim_run(nir_shader *s, struct sim_state *st, uint32_t active_mask)
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
    nir_index_ssa_defs(impl);
    assert(impl->ssa_alloc < SIM_MAX_DEFS);
+   memset(st->last_block, 0, sizeof(st->last_block));
    st->atomic_lane_ops = 0;
    st->atomic_wave_ops = 0;
-   sim_exec_cf_list(st, &impl->body, active_mask, NULL, NULL, 0);
+   sim_exec_cf_list(st, &impl->body, active_mask, NULL);
 }
 
 /* -------------------------------------------------------------------------
@@ -936,6 +981,263 @@ test_sim_equivalence_matrix(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Divergent-loop-exit use-site divergence regressions
+ * ------------------------------------------------------------------------- */
+
+static nir_def *
+build_divergent_loop_exit_counter(nir_builder *b, nir_def *target)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_loop *loop = nir_push_loop(b);
+   nir_block *preheader = nir_cf_node_cf_tree_prev(&loop->cf_node);
+
+   nir_phi_instr *counter_phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&counter_phi->instr, &counter_phi->def, 1, 32);
+   nir_phi_instr_add_src(counter_phi, preheader, zero);
+
+   nir_def *counter = &counter_phi->def;
+   nir_push_if(b, nir_ieq(b, counter, target));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+
+   nir_def *next = nir_iadd_imm(b, counter, 1);
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(counter_phi, latch, next);
+   nir_pop_loop(b, loop);
+
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                    &counter_phi->instr);
+   return counter;
+}
+
+static void
+test_divergent_loop_exit_index_key(void)
+{
+   static const uint32_t masks[] = {
+      0xffffffffu,
+      0x0000000fu, /* lanes 0..3 share u2u16(lane >> 2) == 0, differ by counter */
+      0x0f0f0f0fu,
+      0xaaaaaaaau,
+   };
+
+   /* Test iadd (both operand orders), isub, and ixor with a counter defined
+    * uniformly inside a loop that lanes exit after (lane & 3) rounds. */
+   for (unsigned variant = 0; variant < 4; ++variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "div_loop_exit_key");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *counter =
+         build_divergent_loop_exit_counter(&b, nir_iand_imm(&b, lane, 3));
+
+      nir_def *idx16 = nir_u2u16(&b, nir_ushr_imm(&b, lane, 2));
+      nir_def *ext = nir_u2u32(&b, idx16);
+      nir_def *idx32;
+      if (variant == 0)
+         idx32 = nir_iadd(&b, ext, counter);
+      else if (variant == 1)
+         idx32 = nir_iadd(&b, counter, ext);
+      else if (variant == 2)
+         idx32 = nir_isub(&b, ext, counter);
+      else
+         idx32 = nir_ixor(&b, ext, counter);
+
+      nir_global_atomic_agx(&b, 32, base, idx32, nir_imm_int(&b, 1),
+                            .access = ACCESS_COHERENT,
+                            .atomic_op = nir_atomic_op_iadd,
+                            .sign_extend = false);
+
+      nir_shader *ref = b.shader;
+      nir_validate_shader(ref, "div_loop_exit_key_ref");
+
+      /* Confirm this reproducer genuinely exercises def-uniform / use-divergent. */
+      nir_divergence_analysis(ref);
+      nir_intrinsic_instr *ref_atom = find_first_global_atomic_agx(ref);
+      CHECK(ref_atom != NULL);
+      CHECK(!counter->divergent);
+      CHECK(nir_def_is_divergent_at_use_block(counter, ref_atom->instr.block));
+
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      CHECK(agx_nir_opt_divergent_atomics(opt));
+      nir_validate_shader(opt, "div_loop_exit_key_opt");
+
+      /* Must NOT drop counter and narrow to 16-bit key. */
+      CHECK(count_intrinsic(opt, nir_intrinsic_global_atomic_agx) == 1);
+      CHECK(count_reduce_bitsize(opt, 16, nir_op_iadd) == 0);
+      CHECK(count_reduce_bitsize(opt, 32, nir_op_iadd) == 2);
+
+      for (unsigned mi = 0; mi < ARRAY_SIZE(masks); ++mi) {
+         struct sim_state s_ref = {0};
+         struct sim_state s_opt = {0};
+         s_ref.uniform_base = 0;
+         s_opt = s_ref;
+
+         sim_run(ref, &s_ref, masks[mi]);
+         sim_run(opt, &s_opt, masks[mi]);
+
+         if (memcmp(s_ref.mem, s_opt.mem, sizeof(s_ref.mem)) != 0) {
+            fprintf(stderr,
+                    "SIM mismatch in div_loop_exit_key: variant=%u mask=0x%x\n",
+                    variant, masks[mi]);
+            failures++;
+         }
+
+         if (variant == 0 && masks[mi] == 0x0000000fu) {
+            /* Lanes 0..3 must hit indices 0, 1, 2, 3 with +1 each (never +4 on 0). */
+            CHECK(s_opt.mem[0] == 1u);
+            CHECK(s_opt.mem[1] == 1u);
+            CHECK(s_opt.mem[2] == 1u);
+            CHECK(s_opt.mem[3] == 1u);
+         }
+      }
+
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+
+   /* Positive companion: when the atomic is INSIDE the loop (same loop as the
+    * counter), counter IS uniform at the use block so 16-bit narrowing remains
+    * legal and bit-exact. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "in_loop_uniform_counter");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *target = nir_iand_imm(&b, lane, 3);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *preheader = nir_cf_node_cf_tree_prev(&loop->cf_node);
+      nir_phi_instr *counter_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&counter_phi->instr, &counter_phi->def, 1, 32);
+      nir_phi_instr_add_src(counter_phi, preheader, zero);
+
+      nir_def *counter = &counter_phi->def;
+      nir_def *idx16 = nir_u2u16(&b, nir_ushr_imm(&b, lane, 2));
+      nir_def *idx32 = nir_iadd(&b, nir_u2u32(&b, idx16), counter);
+      nir_global_atomic_agx(&b, 32, base, idx32, nir_imm_int(&b, 1),
+                            .access = ACCESS_COHERENT,
+                            .atomic_op = nir_atomic_op_iadd,
+                            .sign_extend = false);
+
+      nir_push_if(&b, nir_ieq(&b, counter, target));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next = nir_iadd_imm(&b, counter, 1);
+      nir_phi_instr_add_src(counter_phi, nir_loop_last_block(loop), next);
+      nir_pop_loop(&b, loop);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &counter_phi->instr);
+
+      nir_shader *ref = b.shader;
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      CHECK(agx_nir_opt_divergent_atomics(opt));
+      nir_validate_shader(opt, "in_loop_uniform_counter_opt");
+      CHECK(count_reduce_bitsize(opt, 16, nir_op_iadd) == 2);
+      CHECK(count_reduce_bitsize(opt, 32, nir_op_iadd) == 0);
+
+      struct sim_state s_ref = {0};
+      struct sim_state s_opt = {0};
+      sim_run(ref, &s_ref, 0xffffffffu);
+      sim_run(opt, &s_opt, 0xffffffffu);
+      CHECK(memcmp(s_ref.mem, s_opt.mem, sizeof(s_ref.mem)) == 0);
+
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+}
+
+static void
+test_divergent_loop_exit_single_lane_guards(void)
+{
+   /* Verify is_atomic_single_lane() evaluates divergence at nif's condition
+    * block (and checks loop-exit execution for elect), so multi-lane guards
+    * referencing a divergent-loop-exit value are NOT misclassified as single
+    * lane. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "div_loop_exit_guard");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *cond = NULL;
+
+      if (mode == 0) {
+         /* lane == counter: lanes 0..3 all satisfy it. */
+         nir_def *counter =
+            build_divergent_loop_exit_counter(&b, nir_iand_imm(&b, lane, 3));
+         cond = nir_ieq(&b, lane, counter);
+      } else if (mode == 1) {
+         /* counter == lane (swapped operands): lanes 0..3 all satisfy it. */
+         nir_def *counter =
+            build_divergent_loop_exit_counter(&b, nir_iand_imm(&b, lane, 3));
+         cond = nir_ieq(&b, counter, lane);
+      } else if (mode == 2) {
+         /* (lane + counter) == 3 with target = 3 - (lane & 3): lanes 0..3. */
+         nir_def *target =
+            nir_isub(&b, nir_imm_int(&b, 3), nir_iand_imm(&b, lane, 3));
+         nir_def *counter = build_divergent_loop_exit_counter(&b, target);
+         cond = nir_ieq_imm(&b, nir_iadd(&b, lane, counter), 3);
+      } else if (mode == 3) {
+         /* (lane << counter) == 8 with target = lane & 3: lanes 2 and 8. */
+         nir_def *counter =
+            build_divergent_loop_exit_counter(&b, nir_iand_imm(&b, lane, 3));
+         cond = nir_ieq_imm(&b, nir_ishl(&b, lane, counter), 8);
+      } else {
+         /* elect() inside a divergent-exit loop: every lane breaks once
+          * elected, so all 32 lanes have e == true after the loop. */
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *e = nir_elect(&b, 1);
+         nir_push_if(&b, e);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_pop_loop(&b, loop);
+         cond = e;
+      }
+
+      nir_push_if(&b, cond);
+      nir_global_atomic_agx(&b, 32, base, nir_iand_imm(&b, lane, 1),
+                            nir_imm_int(&b, 1), .access = ACCESS_COHERENT,
+                            .atomic_op = nir_atomic_op_iadd,
+                            .sign_extend = false);
+      nir_pop_if(&b, NULL);
+
+      nir_shader *ref = b.shader;
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      CHECK(agx_nir_opt_divergent_atomics(opt));
+      nir_validate_shader(opt, "div_loop_exit_guard_opt");
+
+      struct sim_state s_ref = {0};
+      struct sim_state s_opt = {0};
+      sim_run(ref, &s_ref, 0xffffffffu);
+      sim_run(opt, &s_opt, 0xffffffffu);
+
+      if (memcmp(s_ref.mem, s_opt.mem, sizeof(s_ref.mem)) != 0) {
+         fprintf(stderr, "SIM mismatch in div_loop_exit_guard: mode=%u\n",
+                 mode);
+         failures++;
+      }
+      CHECK(s_ref.atomic_lane_ops >= 2u);
+      CHECK(s_opt.atomic_lane_ops <= 2u);
+
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+}
+
+/* -------------------------------------------------------------------------
  * End-to-end compile tests across AGX2, AGX3B, AGX3C, and AGX3D (G18G)
  * ------------------------------------------------------------------------- */
 
@@ -1121,6 +1423,28 @@ test_compile_all_targets_compute(void)
          }
          compile_and_check(b.shader, t, true, true);
       }
+
+      /* Case 5: Divergent-loop-exit counter offset after loop. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cs_div_loop_exit");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *lane = nir_load_subgroup_invocation(&b);
+         nir_def *counter =
+            build_divergent_loop_exit_counter(&b, nir_iand_imm(&b, lane, 3));
+         nir_def *idx16 = nir_u2u16(&b, nir_ushr_imm(&b, lane, 2));
+         nir_def *idx = nir_iadd(&b, nir_u2u32(&b, idx16), counter);
+         nir_def *addr =
+            nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 2));
+         nir_global_atomic(&b, 32, addr, nir_imm_int(&b, 1),
+                           .access = ACCESS_COHERENT,
+                           .atomic_op = nir_atomic_op_iadd);
+         compile_and_check(b.shader, t, true, true);
+      }
    }
 }
 
@@ -1167,6 +1491,8 @@ main(void)
    test_divergent_val_reduces_with_exact_op();
    test_negative_guards();
    test_sim_equivalence_matrix();
+   test_divergent_loop_exit_index_key();
+   test_divergent_loop_exit_single_lane_guards();
    test_compile_all_targets_compute();
    test_compile_all_targets_fragment();
 

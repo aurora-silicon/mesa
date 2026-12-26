@@ -73,9 +73,10 @@ same_execution_at_if(const nir_instr *def_instr, const nir_if *nif)
 }
 
 static unsigned
-get_invocation_dim(nir_scalar scalar, const nir_if *nif)
+get_invocation_dim(nir_scalar scalar, const nir_if *nif,
+                   const nir_block *cond_block)
 {
-   if (!scalar.def->divergent)
+   if (!nir_def_is_divergent_at_use_block(scalar.def, cond_block))
       return 0;
 
    if (nir_scalar_is_intrinsic(scalar)) {
@@ -98,23 +99,25 @@ get_invocation_dim(nir_scalar scalar, const nir_if *nif)
       if (op == nir_op_iadd || op == nir_op_imul) {
          nir_scalar s0 = nir_scalar_chase_alu_src(scalar, 0);
          nir_scalar s1 = nir_scalar_chase_alu_src(scalar, 1);
-         unsigned d0 = get_invocation_dim(s0, nif);
-         if (!d0 && s0.def->divergent)
+         unsigned d0 = get_invocation_dim(s0, nif, cond_block);
+         if (!d0 && nir_def_is_divergent_at_use_block(s0.def, cond_block))
             return 0;
-         unsigned d1 = get_invocation_dim(s1, nif);
-         if (!d1 && s1.def->divergent)
+         unsigned d1 = get_invocation_dim(s1, nif, cond_block);
+         if (!d1 && nir_def_is_divergent_at_use_block(s1.def, cond_block))
             return 0;
          return d0 | d1;
       } else if (op == nir_op_ishl) {
          nir_scalar s0 = nir_scalar_chase_alu_src(scalar, 0);
          nir_scalar s1 = nir_scalar_chase_alu_src(scalar, 1);
-         return s1.def->divergent ? 0 : get_invocation_dim(s0, nif);
+         return nir_def_is_divergent_at_use_block(s1.def, cond_block)
+                   ? 0
+                   : get_invocation_dim(s0, nif, cond_block);
       } else if (op == nir_op_mov || op == nir_op_u2u16 || op == nir_op_u2u32 ||
                  op == nir_op_u2u64 || op == nir_op_i2i16 ||
                  op == nir_op_i2i32 || op == nir_op_i2i64) {
          nir_scalar s0 = nir_scalar_chase_alu_src(scalar, 0);
          if (scalar.def->bit_size >= s0.def->bit_size)
-            return get_invocation_dim(s0, nif);
+            return get_invocation_dim(s0, nif, cond_block);
       }
    }
 
@@ -123,7 +126,8 @@ get_invocation_dim(nir_scalar scalar, const nir_if *nif)
 
 static unsigned
 match_invocation_comparison(nir_scalar scalar, const nir_if *nif,
-                            bool expect_true, unsigned depth)
+                            const nir_block *cond_block, bool expect_true,
+                            unsigned depth)
 {
    if (depth == 0)
       return 0;
@@ -133,49 +137,60 @@ match_invocation_comparison(nir_scalar scalar, const nir_if *nif,
       nir_op op = nir_scalar_alu_op(scalar);
       if (op == nir_op_inot) {
          return match_invocation_comparison(nir_scalar_chase_alu_src(scalar, 0),
-                                            nif, !expect_true, depth - 1);
+                                            nif, cond_block, !expect_true,
+                                            depth - 1);
       } else if ((expect_true && op == nir_op_iand) ||
                  (!expect_true && op == nir_op_ior)) {
          return match_invocation_comparison(nir_scalar_chase_alu_src(scalar, 0),
-                                            nif, expect_true, depth - 1) |
+                                            nif, cond_block, expect_true,
+                                            depth - 1) |
                 match_invocation_comparison(nir_scalar_chase_alu_src(scalar, 1),
-                                            nif, expect_true, depth - 1);
+                                            nif, cond_block, expect_true,
+                                            depth - 1);
       } else if (op == nir_op_bcsel && scalar.def->bit_size == 1) {
          nir_scalar s0 = nir_scalar_chase_alu_src(scalar, 0);
          nir_scalar s1 = nir_scalar_chase_alu_src(scalar, 1);
          nir_scalar s2 = nir_scalar_chase_alu_src(scalar, 2);
          if (expect_true) {
             if (nir_scalar_is_const(s2) && !nir_scalar_as_bool(s2)) {
-               return match_invocation_comparison(s0, nif, true, depth - 1) |
-                      match_invocation_comparison(s1, nif, true, depth - 1);
+               return match_invocation_comparison(s0, nif, cond_block, true,
+                                                  depth - 1) |
+                      match_invocation_comparison(s1, nif, cond_block, true,
+                                                  depth - 1);
             }
             if (nir_scalar_is_const(s1) && !nir_scalar_as_bool(s1)) {
-               return match_invocation_comparison(s0, nif, false, depth - 1) |
-                      match_invocation_comparison(s2, nif, true, depth - 1);
+               return match_invocation_comparison(s0, nif, cond_block, false,
+                                                  depth - 1) |
+                      match_invocation_comparison(s2, nif, cond_block, true,
+                                                  depth - 1);
             }
          } else {
             if (nir_scalar_is_const(s1) && nir_scalar_as_bool(s1)) {
-               return match_invocation_comparison(s0, nif, false, depth - 1) |
-                      match_invocation_comparison(s2, nif, false, depth - 1);
+               return match_invocation_comparison(s0, nif, cond_block, false,
+                                                  depth - 1) |
+                      match_invocation_comparison(s2, nif, cond_block, false,
+                                                  depth - 1);
             }
             if (nir_scalar_is_const(s2) && nir_scalar_as_bool(s2)) {
-               return match_invocation_comparison(s0, nif, true, depth - 1) |
-                      match_invocation_comparison(s1, nif, false, depth - 1);
+               return match_invocation_comparison(s0, nif, cond_block, true,
+                                                  depth - 1) |
+                      match_invocation_comparison(s1, nif, cond_block, false,
+                                                  depth - 1);
             }
          }
       } else if ((expect_true && op == nir_op_ieq) ||
                  (!expect_true && op == nir_op_ine)) {
          nir_scalar s0 = nir_scalar_chase_alu_src(scalar, 0);
          nir_scalar s1 = nir_scalar_chase_alu_src(scalar, 1);
-         if (!s0.def->divergent)
-            return get_invocation_dim(s1, nif);
-         if (!s1.def->divergent)
-            return get_invocation_dim(s0, nif);
+         if (!nir_def_is_divergent_at_use_block(s0.def, cond_block))
+            return get_invocation_dim(s1, nif, cond_block);
+         if (!nir_def_is_divergent_at_use_block(s1.def, cond_block))
+            return get_invocation_dim(s0, nif, cond_block);
       }
    } else if (expect_true && nir_def_is_intrinsic(scalar.def)) {
       nir_intrinsic_instr *intr = nir_def_as_intrinsic(scalar.def);
       if (intr->intrinsic == nir_intrinsic_elect) {
-         return 0x8;
+         return same_execution_at_if(nir_def_instr(scalar.def), nif) ? 0x8 : 0;
       } else if (intr->intrinsic == nir_intrinsic_inverse_ballot) {
          unsigned bitcount = 0;
          for (unsigned i = 0; i < intr->src[0].ssa->num_components; i++) {
@@ -204,9 +219,11 @@ is_atomic_single_lane(const nir_shader *shader, const nir_intrinsic_instr *intr)
          const nir_block *last_then = nir_if_last_then_block((nir_if *)nif);
          bool within_then = intr->instr.block->index >= first_then->index &&
                             intr->instr.block->index <= last_then->index;
+         const nir_block *cond_block = nir_src_get_block(&nif->condition);
 
          nir_scalar cond = {nif->condition.ssa, 0};
-         dims |= match_invocation_comparison(cond, nif, within_then, 16);
+         dims |=
+            match_invocation_comparison(cond, nif, cond_block, within_then, 16);
       }
    }
 
@@ -266,13 +283,13 @@ atomic_op_identity(nir_atomic_op op)
 }
 
 /* Narrow a 32-bit divergent index to an injective 16-bit comparison key when
- * it is a zero- or sign-extension from 16-bit (optionally offset by a
- * subgroup-uniform add/sub/xor). Comparing the 16-bit key halves register
- * footprint on the broadcast reduction and comparison while preserving exact
- * address equality.
+ * it is a zero- or sign-extension from 16-bit (optionally offset by an
+ * add/sub/xor operand that is subgroup-uniform at the atomic's use block).
+ * Comparing the 16-bit key halves register footprint on the broadcast reduction
+ * and comparison while preserving exact address equality.
  */
 static nir_scalar
-select_index_key(nir_def *idx)
+select_index_key(nir_def *idx, const nir_block *use_block)
 {
    nir_scalar orig = nir_get_scalar(idx, 0);
    nir_scalar s = nir_scalar_chase_movs(orig);
@@ -289,11 +306,15 @@ select_index_key(nir_def *idx)
       if (op == nir_op_iadd || op == nir_op_ixor || op == nir_op_isub) {
          nir_scalar a = nir_scalar_chase_alu_src(s, 0);
          nir_scalar c = nir_scalar_chase_alu_src(s, 1);
-         if (!a.def->divergent && c.def->divergent) {
+         const bool a_div =
+            nir_def_is_divergent_at_use_block(a.def, use_block);
+         const bool c_div =
+            nir_def_is_divergent_at_use_block(c.def, use_block);
+         if (!a_div && c_div) {
             s = nir_scalar_chase_movs(c);
             continue;
          }
-         if (!c.def->divergent && a.def->divergent) {
+         if (!c_div && a_div) {
             s = nir_scalar_chase_movs(a);
             continue;
          }
@@ -517,7 +538,7 @@ opt_divergent_atomics_impl(nir_function_impl *impl, unsigned max_peels)
 
          struct divergent_atomic_cand cand = {
             .intr = intr,
-            .key_idx = idx_div ? select_index_key(intr->src[1].ssa)
+            .key_idx = idx_div ? select_index_key(intr->src[1].ssa, block)
                                : (nir_scalar){0},
             .base_div = base_div,
             .idx_div = idx_div,
