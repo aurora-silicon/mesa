@@ -2754,6 +2754,15 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
          } else {
             assert((tex->layout.tiling != AIL_TILING_LINEAR) || (layers == 1));
             cfg.layers = layers;
+
+            /* The depth of a 3D store is that of level zero and halves with
+             * every level, while a view's layers are those of its own level:
+             * all of them for an array, the minified depth for a 3D texture.
+             * Scale them so that, at this level, they bound the whole view.
+             */
+            if (agx_chip_g17_m5(dev->chip) && !block_access &&
+                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+               cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 
          if (tex->layout.tiling == AIL_TILING_LINEAR) {
@@ -12620,6 +12629,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
             .program_va = program.gpu,
             .shader_va = shader_va,
             .launch_sources = launch_sources,
+            .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
          };
          if (!agx3_g17g_compute_program_generate(dev->chip, &g17g_desc,
                                                  &g17g_program) ||
@@ -13704,6 +13714,7 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
    struct agx3_g17p_native_compute_program_desc bind_desc = {
       .program_va = program.gpu,
       .shader_va = shader_va,
+      .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
    };
    struct agx3_g17p_graphics_program generated;
    struct agx3_compute_program launch;
@@ -16679,9 +16690,9 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                       batch->tilebuffer_layout.nr_samples != 2 &&
                       batch->tilebuffer_layout.nr_samples != 4,
                    "multisampled");
-   M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
-   M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
-                   "depth clip disabled");
+   M5_DRAW_OUTSIDE(rast->base.depth_clip_near != rast->base.depth_clip_far ||
+                      rast->base.depth_clamp != !rast->base.depth_clip_near,
+                   "unmatched depth clip/clamp");
 #undef M5_DRAW_OUTSIDE
 
    if (outside_profile) {
@@ -16921,6 +16932,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             ((cf && cf->reads_z) ? 0x200000 : 0) |
             ((UINT32_C(1) << clip_dist_words) - 1),
          .cull_mode = rast->base.cull_face,
+         .depth_clip_disable = !rast->base.depth_clip_near,
          .primitive_msaa = agx_multisample_off(batch),
          .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
          /* The same provoking vertex as the VDM selector above. Honeykrisp
@@ -18072,9 +18084,9 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
    M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
-   M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
-   M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
-                   "depth clip disabled");
+   M5_DRAW_OUTSIDE(rast->base.depth_clip_near != rast->base.depth_clip_far ||
+                      rast->base.depth_clamp != !rast->base.depth_clip_near,
+                   "unmatched depth clip/clamp");
    M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
                       (ctx->zs->base.stencil[0].enabled ||
                        ctx->zs->base.stencil[1].enabled),
@@ -18246,6 +18258,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
+      .depth_clip_disable = !rast->base.depth_clip_near,
       .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,

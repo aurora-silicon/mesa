@@ -24,6 +24,8 @@ libasahi_agx_files = files(
   'agx_nir_lower_shared_atomic64.c',
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
+  'agx_nir_opt_factor_offset_minmax.c',
+  'agx_nir_opt_factor_switch.c',
   'agx_nir_opt_run_length_threshold.c',
   'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_hoist_if_loads.c',
@@ -1148,6 +1150,7 @@ if with_tests
          'test/test-agx-tile-read-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
+         'test/test-factor-offset-minmax.cpp',
          'test/test-run-length-threshold.cpp',
          'test/test-factor-blends.cpp',
          'test/test-nonneg-idiv.cpp',
@@ -1586,6 +1589,19 @@ if with_tests
     executable(
       'agx_nir_opt_select_load_test',
       files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_factor_switch',
+    executable(
+      'agx_nir_opt_factor_switch_test',
+      files('test/test-opt-factor-switch.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

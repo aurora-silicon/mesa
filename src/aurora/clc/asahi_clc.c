@@ -382,9 +382,6 @@ target_supports_program(const char *target, const nir_function *func)
    if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
       return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
-   if (!strcmp(target, "g17g") &&
-       !strncmp(func->name, "libagx_d3d12_", strlen("libagx_d3d12_")))
-      return false;
    /* The range copy uses the native query command's producer ordering and
     * volatile WAIT loop. Never select this program for the AGX2/G13 path. */
    if (!strcmp(func->name, "libagx_copy_query_g17p"))

@@ -40,7 +40,7 @@ SCAN_DIRS = [
 
 # Not built for the Windows targets at all.
 SKIP_PARTS = ("/tests/", "/test/", "/drm-shim/", "/tools/", "/win/",
-              "/agx_device_win.", "/agx_device_d3dkmt.", "/agx_sync_",
+              "/agx_device_d3dkmt.", "/agx_sync_",
               "/agx_d3dkmt", "/agx_bridge_vma", "/agxw_")
 
 # Built for the build machine or only as Linux debug tools, never for the

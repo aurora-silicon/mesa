@@ -30,8 +30,35 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
                               uint32_t *count)
 {
    (void)out, (void)capacity;
-   *count = 0;
+   if (count)
+      *count = 0;
    return false;
+}
+
+bool
+agx_d3dkmt_enumerate_adapters_ex(struct agx_d3dkmt_adapter_desc *out,
+                                 uint32_t capacity, uint32_t *count)
+{
+   (void)out, (void)capacity;
+   if (count)
+      *count = 0;
+   return false;
+}
+
+bool
+agx_d3dkmt_adapter_identity_matches(const struct agx_d3dkmt_adapter_desc *cand,
+                                    uint32_t chip_id, uint32_t gpu_generation,
+                                    uint32_t gpu_variant, uint32_t gpu_revision)
+{
+   (void)cand, (void)chip_id, (void)gpu_generation, (void)gpu_variant,
+      (void)gpu_revision;
+   return false;
+}
+
+uint32_t
+agx_d3dkmt_d3d11_gpuva_bits(bool has_identity, uint32_t gpu_generation)
+{
+   return (has_identity && gpu_generation >= 15u) ? 39u : 36u;
 }
 
 bool

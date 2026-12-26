@@ -85,6 +85,17 @@ struct agx_kmt_luid {
    int32_t HighPart;
 };
 
+/* Adapter LUID + KMD UMDRIVERPRIVATE identity returned by
+ * agx_d3dkmt_enumerate_adapters_ex(). */
+struct agx_d3dkmt_adapter_desc {
+   struct agx_kmt_luid luid;
+   uint32_t chip_id;
+   uint32_t gpu_generation;
+   uint32_t gpu_variant;
+   uint32_t gpu_revision;
+   uint64_t features;
+};
+
 /* d3dukmdt.h:343, 2072 */
 #define AGX_KMT_MAX_WRITTEN_PRIMARIES 16
 #define AGX_KMT_MAX_BROADCAST_CONTEXT 64

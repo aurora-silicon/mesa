@@ -3,9 +3,9 @@
 
 An `agx_device_ops_t` transport for the Windows render node of the g18win
 kernel driver (the G18 backend), next to native DRM (`agx_device.c`), virtio
-native context (`agx_device_virtio.c`) and the D3DKMT and AGXKMD Windows
-backends (`agx_device_d3dkmt.c`, `agx_device_win.c`; those two build only
-when the cross file names their drivers tree, see `../meson.build`). hk (Vulkan) builds and links for
+native context (`agx_device_virtio.c`) and the D3DKMT Windows backend
+(`agx_device_d3dkmt.c`, which builds only when the cross file names its
+drivers tree, see `../meson.build`). hk (Vulkan) builds and links for
 aarch64-w64-mingw32 as `vulkan_asahi.dll`; it has run in WinPE under QEMU on
 the stub node (below), not yet on hardware.
 
@@ -17,7 +17,7 @@ the stub node (below), not yet on hardware.
 | `agx_win_kmd_stub.c` | In-process stub render node (`AGX_WIN_KMD_STUB=fake`): the kernel's frame rules and G4 semantics, GET_PARAMS as the kernel builds it, SUBMIT checked but not executed, every call recorded as G18R |
 | `agx_win_g18r.c/.h` | G18R v1 writer for the stub's record (`AGX_WIN_KMD_STUB_LOG=<file>`) |
 | `agx_device_g18.c/.h` | The backend: ops table, `agx_g18_open_device()`, host-pointer import, user-mode `util_sync_provider` |
-| `agx_win_no_d3dkmt.c`, `agx_win_no_agxkmd.c` | Entry points of the other two Windows backends for builds without them |
+| `agx_win_no_d3dkmt.c` | Entry points of the D3DKMT Windows backend for builds without it |
 | `check-dll.sh` | Link gates on the built DLL: imports on the WinPE list only, no libc++/libunwind/winpthread DLL, exactly the three ICD exports |
 | `include/win32_stub/sys/ioccom.h` | Stand-in for the BSD header `drm-uapi/drm.h` includes off Linux (`_IO*` encoders and `_IOC_*` accessors) |
 | `cross/aarch64-w64-mingw32.ini`, `cross/build-machine.ini` | Meson cross and native files |

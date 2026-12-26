@@ -22,9 +22,9 @@
  *   GEM handle DRM GEM handles are dense small integers; D3DKMT handles are
  *              not, and agx_device.c iterates the handle space.
  *
- * NOT RUNTIME-VERIFIED: there is no WDDM miniport for this GPU yet and no
- * hardware available this session. Everything here cross-compiles for
- * aarch64-w64-mingw32 as part of the real ICD; nothing here has executed.
+ * Runtime-verified on Windows ARM64 against AppleAgxWddm.sys (M1-M6); the
+ * pure state-machine core in agx_d3dkmt_core.c is additionally covered by the
+ * native host tests in agx_d3dkmt_core_tests.c.
  */
 
 #include "agx_device_d3dkmt.h"
@@ -7604,15 +7604,20 @@ query_identity(const struct agx_d3dkmt_fns *fns, agx_kmt_handle adapter,
    return parsed == AGX_D3DKMT_OK;
 }
 
-bool
-agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
-                              uint32_t *count)
+static bool
+d3dkmt_enumerate_adapters_common(struct agx_kmt_luid *luids_out,
+                                 struct agx_d3dkmt_adapter_desc *descs_out,
+                                 uint32_t capacity, uint32_t *count)
 {
    struct agx_d3dkmt_fns fns;
    struct agx_kmt_adapterinfo *infos = NULL;
    uint32_t found = 0;
 
+   if (count == NULL)
+      return false;
    *count = 0;
+   if (capacity > 0 && luids_out == NULL && descs_out == NULL)
+      return false;
 
    if (!agx_d3dkmt_load(&fns)) {
       if (enum_log_enabled())
@@ -7682,8 +7687,20 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
       if (!query_identity(&fns, infos[i].hAdapter, &policy, &id))
          continue;
 
-      if (found < capacity)
-         out[found] = infos[i].AdapterLuid;
+      if (found < capacity) {
+         if (luids_out != NULL)
+            luids_out[found] = infos[i].AdapterLuid;
+         if (descs_out != NULL) {
+            descs_out[found] = (struct agx_d3dkmt_adapter_desc){
+               .luid = infos[i].AdapterLuid,
+               .chip_id = id.chip_id,
+               .gpu_generation = id.gpu_generation,
+               .gpu_variant = id.gpu_variant,
+               .gpu_revision = id.gpu_revision,
+               .features = id.features,
+            };
+         }
+      }
       found++;
    }
 
@@ -7700,6 +7717,20 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
       d3dkmt_log_flushed("NTAGX_ENUM accepted=%u capacity=%u\n", found,
               capacity);
    return true;
+}
+
+bool
+agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+                              uint32_t *count)
+{
+   return d3dkmt_enumerate_adapters_common(out, NULL, capacity, count);
+}
+
+bool
+agx_d3dkmt_enumerate_adapters_ex(struct agx_d3dkmt_adapter_desc *out,
+                                 uint32_t capacity, uint32_t *count)
+{
+   return d3dkmt_enumerate_adapters_common(NULL, out, capacity, count);
 }
 
 static bool

@@ -70,7 +70,6 @@
 #include <windows.h>
 #include "aurora/lib/agx_bridge_vma.h"
 #include "aurora/lib/agx_device_d3dkmt.h"
-#include "aurora/lib/agx_device_win.h"
 #include "aurora/lib/win/agx_device_g18.h"
 #endif
 
@@ -1215,9 +1214,9 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
    return status == VK_SUCCESS ? result : status;
 }
 
-/* The winsys is a run-time property: one Windows build carries the D3DKMT
- * winsys and the private AGXKMD backend, and enumeration picks one per
- * physical device (hk_physical_device.d3dkmt). */
+/* The winsys is a run-time property: a Windows build carries the WDDM D3DKMT
+ * winsys and the G18 render-node backend, and enumeration picks one per
+ * physical device (hk_physical_device.d3dkmt / .g18). */
 bool
 hk_own_timestamps(struct hk_device *dev)
 {
@@ -1712,21 +1711,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       hk_device_trace_alias_reasons(dev, instance);
 
    /*
-    * honeykrisp-h1-execution.md SS2.2 row P4: per-logical-device re-open.
-    * The physical device already opened the KMD device once (for
-    * VK_EXT_memory_budget queries, hk_physical_device.h comment); this
-    * opens a second, independent handle for the logical device -- Linux
-    * re-derives the DRM render-node path from pdev->render_dev
-    * (drmGetDeviceFromDevId), Windows re-opens pdev->device_path (stashed
-    * by hk_create_win_physical_device, SS2.2 row P1) instead.
+    * Per-logical-device re-open: the physical device already opened the GPU
+    * once (for VK_EXT_memory_budget queries); this opens an independent
+    * instance for the logical device -- Linux re-derives the DRM render-node
+    * path from pdev->render_dev, while Windows opens either the G18 render
+    * node or a second D3DKMT device on pdev->adapter_luid.
     */
 #ifdef _WIN32
-   /*
-    * The D3DKMT path opens a second, independent D3DKMT device on the same
-    * adapter LUID -- which is exactly the WDDM analogue of re-opening the
-    * render node, and the reason agx_d3dkmt_open_device() is keyed on LUID
-    * rather than on a handle the caller already holds.
-    */
    if (pdev->g18) {
       /* The render node again: the logical device has its own file, VM and
        * handles, as on Linux. */
@@ -1736,15 +1727,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          goto fail_init;
       }
    } else if (!pdev->d3dkmt) {
-      dev->dev.hdev =
-         CreateFileA(pdev->device_path, GENERIC_READ | GENERIC_WRITE,
-                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                     FILE_ATTRIBUTE_NORMAL, NULL);
-      if (dev->dev.hdev == INVALID_HANDLE_VALUE) {
-         result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                            "failed to open device %s", pdev->device_path);
-         goto fail_init;
-      }
+      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                         "unknown Windows physical device backend");
+      goto fail_init;
    }
 #else
    drmDevicePtr drm_device = NULL;
@@ -1826,7 +1811,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          goto fail_init;
       }
    } else {
-      agx_win_open_device(&dev->dev, dev->dev.hdev);
+      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                         "unknown Windows physical device backend");
+      goto fail_init;
    }
 
    bool succ = agx_open_device(NULL, &dev->dev);
@@ -1876,9 +1863,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.sync = agx_g18_sync_provider_create(dev->dev.fd);
       dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
    } else {
-      dev->vk.sync = pdev->d3dkmt ? util_sync_provider_d3dkmt(&dev->dev)
-                                  : util_sync_provider_ntagx(dev->dev.hdev);
-      /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT/ntagx:
+      dev->vk.sync = util_sync_provider_d3dkmt(&dev->dev);
+      /* Leave dev->vk.copy_sync_payloads NULL on Windows D3DKMT:
        * activating d3dkmt_syncobj_transfer() funnels unordered WSI/vkd3d
        * payload transfers through a single FIFO ws->xfer_ctx, causing
        * head-of-line FIFO contention/deadlock under multi-queue Direct3D 12
@@ -2332,14 +2318,12 @@ fail_fd:
    /* agx_close_device() (fail_dev, above) already closed dev->dev.fd/hdev
     * on paths that reach it; this label is only reached directly (skipping
     * agx_close_device) when agx_open_device() itself failed, so the raw
-    * handle from the open()/CreateFileA() above is still live here. */
+    * winsys state from the open above is still live here. */
 #ifdef _WIN32
    if (pdev->g18)
       agx_g18_close_fd(dev->dev.fd);
    else if (pdev->d3dkmt)
       agx_d3dkmt_close_device(&dev->dev);
-   else
-      CloseHandle((HANDLE)dev->dev.hdev);
 #else
    close(dev->dev.fd);
 #endif

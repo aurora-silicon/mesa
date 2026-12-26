@@ -531,28 +531,46 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    struct hk_instance *hk_inst = hk_instance_from_handle(dev->vk_instance);
    dev->vki = &hk_inst->vk.dispatch_table;
 
-   uint32_t pd_count = 4;
-   VkPhysicalDevice pds[4];
+   uint32_t pd_count = 8;
+   VkPhysicalDevice pds[8];
    res = dev->vki->EnumeratePhysicalDevices(dev->vk_instance, &pd_count, pds);
    if ((res != VK_SUCCESS && res != VK_INCOMPLETE) || pd_count == 0) {
       aurora_d3d12_log("EnumeratePhysicalDevices failed: res=%d count=%u",
                        (int)res, pd_count);
       return false;
    }
-   dev->vk_pdev = pds[0];
-   if (dev->adapter && dev->adapter->has_identity &&
-       dev->adapter->identity.chip_id != 0u && pd_count > 1u) {
-      for (uint32_t i = 0; i < pd_count; i++) {
-         struct hk_physical_device *cand = hk_physical_device_from_handle(pds[i]);
-         VkPhysicalDeviceProperties cand_props;
-         memset(&cand_props, 0, sizeof(cand_props));
-         cand->vk.dispatch_table.GetPhysicalDeviceProperties(pds[i], &cand_props);
-         if (cand_props.deviceID == dev->adapter->identity.chip_id) {
-            dev->vk_pdev = pds[i];
-            break;
-         }
-      }
+   if (pd_count > ARRAY_SIZE(pds))
+      pd_count = (uint32_t)ARRAY_SIZE(pds);
+
+   struct agx_d3dkmt_pdev_candidate cands[8];
+   for (uint32_t i = 0; i < pd_count; i++) {
+      struct hk_physical_device *cand = hk_physical_device_from_handle(pds[i]);
+      cands[i] = (struct agx_d3dkmt_pdev_candidate){
+         .is_d3dkmt = cand->d3dkmt,
+         .chip_id = cand->dev.params.chip_id,
+         .gpu_generation = cand->dev.params.gpu_generation,
+         .gpu_variant = cand->dev.params.gpu_variant,
+         .gpu_revision = cand->dev.params.gpu_revision,
+      };
    }
+   const bool has_identity = dev->adapter && dev->adapter->has_identity;
+   int chosen = agx_d3dkmt_select_pdev(
+      cands, pd_count, has_identity,
+      has_identity ? dev->adapter->identity.chip_id : 0u,
+      has_identity ? dev->adapter->identity.gpu_generation : 0u,
+      has_identity ? dev->adapter->identity.gpu_variant : 0u,
+      has_identity ? dev->adapter->identity.gpu_revision : 0u);
+   if (chosen < 0) {
+      aurora_d3d12_log("No VkPhysicalDevice matches adapter identity "
+                       "chip=0x%04x gen=%u var=0x%02x rev=0x%02x (count=%u)",
+                       has_identity ? dev->adapter->identity.chip_id : 0u,
+                       has_identity ? dev->adapter->identity.gpu_generation : 0u,
+                       has_identity ? dev->adapter->identity.gpu_variant : 0u,
+                       has_identity ? dev->adapter->identity.gpu_revision : 0u,
+                       pd_count);
+      return false;
+   }
+   dev->vk_pdev = pds[chosen];
 
    struct hk_physical_device *hk_pdev = hk_physical_device_from_handle(dev->vk_pdev);
 
@@ -1736,17 +1754,18 @@ aurora_d3d12_GetSupportedVersions(
    return S_OK;
 }
 
-/* DXR Tier 1.1 (aurora_d3d12_rt.c, aurora_d3d12_rt_pipeline.c): gen 15
- * only, and opt-in with AURORA_D3D12_DXR=1 until hardware runs prove it.
- * GetCaps can run before CreateDevice, so with no device yet the adapter
- * reports what Honeykrisp exposes on G15; once a device of this adapter is
- * up without the Vulkan ray tracing pipeline, ray query or ray tracing
- * maintenance1 (indirect DispatchRays) features, DXR is not reported. */
+/* DXR Tier 1.1 (aurora_d3d12_rt.c, aurora_d3d12_rt_pipeline.c): native G15
+ * only, gated on adapter->has_identity and opt-in AURORA_D3D12_DXR=1. Once a
+ * device of this adapter is up without the Vulkan ray tracing pipeline, ray
+ * query or ray tracing maintenance1 (indirect DispatchRays) features, DXR is
+ * not reported. */
 static bool
-aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter,
-                           uint32_t gpu_gen)
+aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter)
 {
-   if (!aurora_d3d12_dxr_env_enabled() || gpu_gen != 15u)
+   if (!adapter ||
+       !agx_d3dkmt_d3d12_dxr_supported_pre_device(
+          adapter->has_identity, aurora_d3d12_dxr_env_enabled(),
+          adapter->identity.gpu_generation, adapter->identity.gpu_variant))
       return false;
 
    bool ok = true;
@@ -1763,10 +1782,12 @@ aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter,
 }
 
 static bool
-aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter,
-                            uint32_t gpu_gen)
+aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter)
 {
-   if (gpu_gen < 15u || gpu_gen >= 18u)
+   if (!adapter ||
+       !agx_d3dkmt_d3d12_mesh_supported_pre_device(
+          adapter->has_identity, adapter->identity.gpu_generation,
+          adapter->identity.gpu_variant, adapter->identity.features))
       return false;
 
    bool ok = true;
@@ -1774,7 +1795,7 @@ aurora_d3d12_mesh_supported(const struct aurora_d3d12_adapter *adapter,
    for (uint32_t i = 0; i < AURORA_MAX_DEVICES; i++) {
       const struct aurora_d3d12_device *dev = g_dev_table[i];
       if (dev && dev->adapter == adapter && dev->hk_ready &&
-          !dev->vk_caps.ext_mesh_shader)
+          !(dev->vk_caps.ext_mesh_shader && dev->vk_caps.ext_task_shader))
          ok = false;
    }
    ReleaseSRWLockShared(&g_dev_table_lock);
@@ -1840,7 +1861,7 @@ aurora_d3d12_GetCaps(
    struct aurora_d3d12_adapter *adapter =
       (struct aurora_d3d12_adapter *)hAdapter.pDrvPrivate;
    uint32_t gpu_gen = (adapter && adapter->has_identity)
-                         ? adapter->identity.gpu_generation : 15u;
+                         ? adapter->identity.gpu_generation : 0u;
    bool is_agx3 = (gpu_gen >= 15u);
 
    if (!pArgs || !pArgs->pData)
@@ -1908,7 +1929,7 @@ aurora_d3d12_GetCaps(
       full.AtomicInt64OnTypedResource = FALSE;
       full.AtomicInt64OnGroupShared = is_agx3 ? TRUE : FALSE;
       full.DerivativesInMeshAndAmplificationShaders =
-         aurora_d3d12_mesh_supported(adapter, gpu_gen) ? TRUE : FALSE;
+         aurora_d3d12_mesh_supported(adapter) ? TRUE : FALSE;
       full.WaveMMATier = D3D12DDI_WAVE_MMA_TIER_NOT_SUPPORTED;
       full.AtomicInt64OnDescriptorHeapResource = FALSE;
 
@@ -1980,7 +2001,7 @@ aurora_d3d12_GetCaps(
        * DispatchRays, indirect DispatchRays, AddToStateObject and inline
        * RayQuery (aurora_d3d12_rt_pipeline.c, dxil-spirv): Tier 1.1 when
        * aurora_d3d12_dxr_supported() allows it. */
-      o.RaytracingTier = aurora_d3d12_dxr_supported(adapter, gpu_gen)
+      o.RaytracingTier = aurora_d3d12_dxr_supported(adapter)
                             ? D3D12DDI_RAYTRACING_TIER_1_1
                             : D3D12DDI_RAYTRACING_TIER_NOT_SUPPORTED;
       o.VariableShadingRateTier = D3D12DDI_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
@@ -1988,7 +2009,7 @@ aurora_d3d12_GetCaps(
       o.AdditionalShadingRatesSupported = FALSE;
       o.ShadingRateImageTileSize = 0;
       o.BackgroundProcessingSupported = FALSE;
-      o.MeshShaderTier = aurora_d3d12_mesh_supported(adapter, gpu_gen)
+      o.MeshShaderTier = aurora_d3d12_mesh_supported(adapter)
                             ? D3D12DDI_MESH_SHADER_TIER_1
                             : D3D12DDI_MESH_SHADER_TIER_NOT_SUPPORTED;
       o.SamplerFeedbackTier = D3D12DDI_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
@@ -2767,7 +2788,9 @@ OpenAdapter12(D3D12DDIARG_OPENADAPTER *pOpenData)
       HRESULT hr = adapter->callbacks.pfnQueryAdapterInfoCb(
          adapter->rt_adapter.handle, &qai);
       if (SUCCEEDED(hr) &&
-          adapter->identity.magic == AURORA_AGXW_IDENTITY_MAGIC) {
+          adapter->identity.magic == AURORA_AGXW_IDENTITY_MAGIC &&
+          adapter->identity.version == AGXW_ADAPTER_IDENTITY_VERSION &&
+          adapter->identity.struct_size == sizeof(adapter->identity)) {
          adapter->has_identity = true;
          aurora_d3d12_log("OpenAdapter12 AGXW chip=0x%x gen=%u var=%u rev=%u",
                           adapter->identity.chip_id,
