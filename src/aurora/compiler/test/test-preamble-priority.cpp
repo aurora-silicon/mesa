@@ -1937,3 +1937,332 @@ TEST_F(PreamblePriority, NestedComputeEarlyReturnGuardsNotPenalized)
       ralloc_free(b.shader);
    }
 }
+
+/* When multiple preamble storage classes are active (e.g. a bindless image in
+ * the texture-state class alongside general-class uniforms), component
+ * trimming must still converge and alignment-gap/tail backfill must still pack
+ * general storage cleanly without leaking alignment padding past the cap. */
+TEST_F(PreamblePriority, MultiClassTrimmingAndGapBackfill)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multiclass_gap_fill");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *lid64 = nir_u2u64(&b, lid);
+
+      /* 32-bit offset bindless image (desc_set < 32) activates the image
+       * preamble storage class (multiple_classes == true). */
+      nir_def *img_idx = ubo_load(&b, 1, 0);
+      nir_def *img_handle = agx_test_bindless_image_agx(&b, img_idx, 0);
+      nir_def *icoords = nir_vec4(&b, lid, nir_imm_int(&b, 0),
+                                  nir_undef(&b, 1, 32), nir_undef(&b, 1, 32));
+      consume(&b,
+              agx_test_bindless_image_load(
+                 &b, 4, 32, img_handle, icoords, nir_imm_int(&b, 0),
+                 nir_imm_int(&b, 0), GLSL_SAMPLER_DIM_2D, PIPE_FORMAT_R32_UINT,
+                 (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                            ACCESS_CAN_REORDER),
+                 nir_type_uint32));
+
+      /* High-priority loop loads creating a 2-half alignment gap [6..8) and
+       * stopping linear allocation on an overflowing 8-half vec4 at [20..28). */
+      nir_push_loop(&b);
+      nir_def *acc = lid;
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *s32 = ubo_load(&b, 1, 16 + i * 32);
+         nir_def *s64 = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 24 + i * 32),
+                                     .align_mul = 8, .range = 1 << 16);
+         nir_def *m64 = nir_iadd(&b, lid64, s64);
+         nir_def *lo = nir_unpack_64_2x32_split_x(&b, m64);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&b, m64);
+         acc = nir_iadd(&b, acc, nir_imul(&b, lid, s32));
+         acc = nir_iadd(&b, acc, nir_iadd(&b, lo, hi));
+      }
+      nir_def *wide = ubo_load(&b, 4, 256);
+      nir_def *wp = nir_imul(&b, nir_replicate(&b, lid, 4), wide);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = nir_iadd(&b, acc, nir_channel(&b, wp, c));
+      consume(&b, acc);
+      nir_break_if(&b, nir_ieq_imm(&b, lid, 0));
+      nir_pop_loop(&b, NULL);
+
+      /* Top-level partially-read vec4 (only .x used -> trims from 8 to 2
+       * halves) plus scalar 32-bit loads that backfill [6..8) and [20..26). */
+      nir_def *partial_v4 = ubo_load(&b, 4, 384);
+      consume(&b, nir_imul(&b, lid, nir_channel(&b, partial_v4, 0)));
+      for (unsigned i = 0; i < 5; ++i)
+         consume(&b, nir_imul(&b, lid, ubo_load(&b, 1, 512 + i * 4)));
+      fold_channels(b.shader);
+
+      unsigned sizes[] = {0, 0, 0};
+      const unsigned cap = 26;
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, agx3c,
+                                              false, false, cap, &flatten));
+      nir_validate_shader(b.shader, "after multiclass gap fill");
+
+      EXPECT_LE(sizes[0], cap);
+      EXPECT_GT(sizes[1], 0u);
+
+      bool used[cap] = {};
+      unsigned used_halves = 0;
+      bool filled_gap = false;
+      bool filled_tail = false;
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      ASSERT_NE(pre, nullptr);
+      nir_foreach_block(block, pre) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+            if (I->intrinsic != nir_intrinsic_store_preamble ||
+                nir_intrinsic_preamble_class(I) != nir_preamble_class_general)
+               continue;
+            const unsigned base = nir_intrinsic_base(I);
+            const unsigned sz =
+               (MAX2(I->src[0].ssa->bit_size, 16u) *
+                I->src[0].ssa->num_components) /
+               16u;
+            ASSERT_LE(base + sz, cap);
+            if (base == 6 && sz == 2)
+               filled_gap = true;
+            if (base >= 20 && sz == 2)
+               filled_tail = true;
+            for (unsigned h = base; h < base + sz; ++h) {
+               EXPECT_FALSE(used[h]) << "overlapping halfword slot " << h;
+               used[h] = true;
+               used_halves++;
+            }
+         }
+      }
+      EXPECT_EQ(used_halves, cap);
+      EXPECT_TRUE(filled_gap);
+      EXPECT_TRUE(filled_tail);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Under a saturated preamble, a staying uniform if/else phi that merges branch
+ * UBO loads and feeds multiple unreplaced uniform ALU consumers (so the phi
+ * was skipped as an initial candidate) must be promoted over low-density
+ * single-use tail ALU, eliminating the branch loads from main. */
+TEST_F(PreamblePriority, SaturatedUniformPhiPromotesOverLowDensityTail)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sat_uniform_phi");
+      nir_def *u0 = ubo_load(&b, 1, 0);
+      nir_def *div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+      /* Saturate the fragment budget with single-use cheap top-level fmul. */
+      nir_def *acc = div;
+      for (unsigned i = 0; i < 255; ++i)
+         acc = nir_fadd(&b, acc, nir_fmul_imm(&b, u0, 1.5f + (float)i * 0.25f));
+
+      /* Uniform if/else diamond with branch UBO loads merged by a uniform phi
+       * whose only uses are movable bitmask ALU ops (skipped as initial
+       * candidate because all uses are movable). */
+      nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 4), 0);
+      nir_push_if(&b, cond);
+      nir_def *a0 = ubo_load(&b, 1, 64);
+      nir_def *a1 = ubo_load(&b, 1, 68);
+      nir_def *arm_t = nir_iadd(&b, a0, a1);
+      nir_push_else(&b, NULL);
+      nir_def *b0 = ubo_load(&b, 1, 72);
+      nir_def *b1 = ubo_load(&b, 1, 76);
+      nir_def *arm_e = nir_iadd(&b, b0, b1);
+      nir_pop_if(&b, NULL);
+      nir_def *phi_val = nir_if_phi(&b, arm_t, arm_e);
+
+      for (unsigned k = 0; k < 12; ++k) {
+         nir_def *bit = nir_iand_imm(&b, phi_val, 1u << k);
+         acc = nir_fadd(&b, acc, nir_u2f32(&b, bit));
+      }
+      consume(&b, acc);
+
+      nir_validate_shader(b.shader, "before sat uniform phi");
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, NULL));
+      nir_validate_shader(b.shader, "after sat uniform phi");
+
+      /* All 4 branch loads (offsets 64..76) must be eliminated from main, while
+       * low-density fmul tail instructions stay in main. */
+      unsigned branch_loads_left = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                nir_src_is_const(intr->src[1]) &&
+                nir_src_as_uint(intr->src[1]) >= 64)
+               branch_loads_left++;
+         }
+      }
+      EXPECT_EQ(branch_loads_left, 0u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Saturated ancestor promotion and multi-class gap filling must never hoist or
+ * speculate a non-speculatable load guarded by a divergent branch. */
+TEST_F(PreamblePriority, SaturatedPreambleNeverSpeculatesNonSpeculatableDivergentLoad)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "no_spec_div_load");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *dims = ubo_load(&b, 1, 0);
+
+      /* Saturate preamble with top-level scalar loads. */
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 64 + 4 * i));
+
+      /* Non-speculatable global constant load inside a divergent if. */
+      const enum gl_access_qualifier nospec =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_push_if(&b, nir_ult(&b, gid, dims));
+      nir_def *guarded = nir_load_global_constant(
+         &b, 1, 32, ptr, .access = nospec, .align_mul = 4);
+      nir_def *derived = nir_iadd_imm(&b, guarded, 7);
+      consume(&b, nir_iadd(&b, gid, derived));
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before no spec div load");
+      unsigned sizes[] = {4, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after no spec div load");
+
+      unsigned main_gloads = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global_constant)
+               main_gloads++;
+         }
+      }
+      unsigned pre_gloads = 0;
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      ASSERT_NE(pre, nullptr);
+      nir_foreach_block(block, pre) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global_constant)
+               pre_gloads++;
+         }
+      }
+      EXPECT_EQ(main_gloads, 1u);
+      EXPECT_EQ(pre_gloads, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Saturated ancestor promotion must protect partial ACCESS_BUFFER_DESCRIPTOR_AGX
+ * slices and pure address-chain ALU feeding staying memory loads from Phase B
+ * backfill, and protect 64-bit candidates from Phase A eviction. */
+TEST_F(PreamblePriority, SaturatedAncestorPromotionProtectsBufferDescAndAddressChains)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "protect_desc_and_addr");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      /* Fill general storage [12..36) with 6 high-priority loop 64-bit loads
+       * (24 halves, align 4), leaving a 2-half tail [36..38) under cap=38. */
+      nir_push_loop(&b);
+      nir_def *acc = gid;
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *s64 = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 16 + i * 8),
+                                     .align_mul = 8, .range = 1 << 16);
+         nir_def *m = nir_iadd(&b, nir_u2u64(&b, gid), s64);
+         acc = nir_iadd(&b, acc, nir_unpack_64_2x32_split_x(&b, m));
+      }
+      consume(&b, acc);
+      nir_break_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_pop_loop(&b, NULL);
+
+      /* Staying vec4 buffer descriptor load whose only staying consumer reads
+       * channel .z (a partial slice that would fit the 2-half tail if trimmed),
+       * feeding a non-promoted uniform load_constant_agx chain. */
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, base, nir_imm_int(&b, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      /* Pure address-chain ALU feeding only a staying memory load. */
+      nir_def *addr_off = nir_iadd_imm(&b, nir_channel(&b, desc, 2), 16);
+      nir_def *tail_load = nir_load_constant_agx(
+         &b, 4, 32, base, addr_off,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      /* Make tail_load indivisible (8 halves > 2-half tail) so it stays in main. */
+      nir_def *vp = nir_imul(&b, nir_replicate(&b, gid, 4), tail_load);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = nir_iadd(&b, acc, nir_channel(&b, vp, c));
+
+      /* Uniform if/else phi competing for space when only 64-bit candidates
+       * sit in the general prefix: 64-bit candidates must not be evicted. */
+      nir_push_if(&b, nir_ine_imm(&b, u0, 0));
+      nir_def *pt = nir_iadd(&b, ubo_load(&b, 1, 256), ubo_load(&b, 1, 260));
+      nir_push_else(&b, NULL);
+      nir_def *pe = nir_iadd(&b, ubo_load(&b, 1, 264), ubo_load(&b, 1, 268));
+      nir_pop_if(&b, NULL);
+      nir_def *phi_v = nir_if_phi(&b, pt, pe);
+      /* Use phi_v through wide vec4 loads that won't fit, leaving phi_v staying. */
+      nir_def *phi_load = nir_load_constant_agx(
+         &b, 4, 32, base, phi_v,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      consume(&b, nir_iadd(&b, nir_replicate(&b, acc, 4), phi_load));
+      fold_channels(b.shader);
+
+      unsigned sizes[] = {12, 1000, 1000};
+      const unsigned cap = 38;
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, agx3c,
+                                              false, false, cap, NULL));
+      nir_validate_shader(b.shader, "after protect desc and addr");
+
+      /* All 6 loop 64-bit UBO loads must remain hoisted (none evicted). */
+      unsigned loop_64_left = 0;
+      unsigned desc_loads_left = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                intr->def.bit_size == 64)
+               loop_64_left++;
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+                (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+               desc_loads_left++;
+         }
+      }
+      EXPECT_EQ(loop_64_left, 0u);
+      EXPECT_EQ(desc_loads_left, 1u);
+      /* Pure address-chain iadd feeding only tail_load must not be backfilled. */
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_iadd), 0u);
+      ralloc_free(b.shader);
+   }
+}
