@@ -247,7 +247,9 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
                                        : 0) |
-      (gpu_only ? AGX_BO_NO_CPU_MAP : 0) |
+      (gpu_only ? ((dev->dev.is_d3dkmt ? AGX_BO_NO_CPU_MAP : 0) |
+                   hk_device_gpu_only_bo_flags(dev))
+                : 0) |
       explicit_sync |
       (!gpu_only &&
        (hk_g17p_cached_cmd_memory(&dev->dev) ||
@@ -297,7 +299,8 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    if (need_vdm_alias) {
       slab->alias = hk_g17p_vdm_alias_alloc(&dev->dev, slab->bo->size);
       const uint32_t bind =
-         DRM_ASAHI_BIND_READ | (gpu_only ? DRM_ASAHI_BIND_WRITE : 0);
+         DRM_ASAHI_BIND_READ | (gpu_only ? DRM_ASAHI_BIND_WRITE : 0) |
+         agx_aurora_bind_cache_flags(&dev->dev, slab->bo);
       if (!slab->alias || agx_bo_bind(&dev->dev, slab->bo, slab->alias,
                                       slab->bo->size, 0, bind)) {
          if (slab->alias)

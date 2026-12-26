@@ -10,6 +10,7 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
@@ -724,6 +725,7 @@ hk_SetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
+   hk_desc_drain_flush_fence();
    hk_event_host_write(dev, event, true);
    return VK_SUCCESS;
 }
@@ -837,7 +839,7 @@ hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
 
 /*
  * The general compute stream, for what has to run behind the last launch in
- * `prev`. That launch may have sealed its stream (HK_G18_BATCH_LAUNCHES), and
+ * `prev`. That launch may have sealed its stream (HK_AGX3D_BATCH_LAUNCHES), and
  * nothing orders the next one after it: that one waits on the sealed stream,
  * as in hk_cmd_buffer_m5_window_cs().
  */

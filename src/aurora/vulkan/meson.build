@@ -38,7 +38,7 @@ hk_files = files(
   'hk_nir_fs2cs.c',
   'hk_nir_single_instance.c',
   'hk_nir_single_instance.h',
-  'hk_g16_host_use.c',
+  'hk_host_unif.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
   'hk_cmd_pool.c',
@@ -156,7 +156,7 @@ hk_files = files(
   'hk_execution_allowance.h',
   'hk_gpu_waits.c',
   'hk_gpu_waits.h',
-  'hk_g18_batch.h',
+  'hk_agx3d_batch.h',
   'hk_pack.c',
   'hk_pack.h',
   'hk_render_pack.c',
@@ -347,7 +347,8 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
-    include_directories : include_directories('.')),
+    include_directories : include_directories('.'),
+    dependencies : [dep_thread]),
     suite : ['asahi'])
   test('hk_write_watch', executable('hk_write_watch_test',
     files('tests/test-hk-write-watch.c', 'hk_write_watch.c'),
@@ -419,8 +420,8 @@ if with_tests
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil, idep_agx_pack]), suite : ['asahi'])
 
-  test('hk_g16_host_use', executable('hk_g16_host_use_test',
-    files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
+  test('hk_host_unif', executable('hk_host_unif_test',
+    files('tests/test-hk-host-unif.c', 'hk_host_unif.c'),
     include_directories : [include_directories('.'), inc_include, inc_src,
                            inc_asahi],
     dependencies : [idep_nir, idep_mesautil, dep_m]),
@@ -2396,6 +2397,13 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_get_bg_eot_shader_checked']), suite : ['asahi'])
+  test('hk_attachmentless_sidefx', executable('hk_attachmentless_sidefx_test',
+    files('tests/test-hk-attachmentless-sidefx.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
   test('hk_agx3c_vs_cprog', executable('hk_agx3c_vs_cprog_test',
     files('tests/test-hk-agx3c-vs-cprog.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2733,6 +2741,11 @@ if with_tests and ld_args_gc_sections.length() > 0
       files('tests/test-hk-agx3c-direct-refit.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
+      env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi', 'lavapipe'], timeout : 120)
+    test('hk_gen1_direct_refit', executable('hk_gen1_direct_refit_test',
+      files('tests/test-hk-gen1-direct-refit.c'), hk_bvh_spv,
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi', 'lavapipe'], timeout : 120)
     # Node encoding, the fused leaf shader, and the common builder need eight
     # lanes, which llvmpipe has on Arm if told.
@@ -4537,6 +4550,18 @@ if with_tests
       '-Wl,--wrap=hk_cmd_buffer_upload_root',
       '-Wl,--wrap=hk_cmd_buffer_upload_compute_root',
       '-Wl,-u,hk_CmdExecuteGeneratedCommandsEXT'])
+
+  hk_dgc_gpu_vdm_test = executable(
+    'hk_dgc_gpu_vdm_test',
+    [files('tests/test-hk-dgc-gpu-vdm.c'), libagx[1], libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
 
   hk_pass_merge_subset_remap_device_test = executable(
     'hk_pass_merge_subset_remap_device_test',

@@ -23,9 +23,11 @@
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
+#include "hk_sparse_alias.h"
 #include "hk_sync.h"
 #include "util/cache_ops.h"
 #include "util/u_atomic.h"
+#include "util/u_dynarray.h"
 
 VkResult
 hk_update_physical_sparse_map(struct hk_device *dev, uint64_t address,
@@ -239,6 +241,25 @@ hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
    return sparse;
 }
 
+bool
+hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
+                         uint64_t size, bool tail)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   bool covered = false;
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   if (buffer) {
+      const uint64_t off = address - buffer->va->addr;
+      covered = tail || size == VK_WHOLE_SIZE ||
+                size <= buffer->vk.size - off;
+   }
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return covered;
+}
+
 static bool
 hk_buffer_in_sparse_list(const struct hk_buffer *buffer)
 {
@@ -354,8 +375,8 @@ hk_get_buffer_replay_addrs(const VkBufferCreateInfo *pCreateInfo,
 }
 
 VkResult
-hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
-                size_t size_B)
+hk_bind_scratch_primary(struct hk_device *dev, struct agx_va *va,
+                        unsigned offset_B, size_t size_B)
 {
    uint64_t addr = va->addr + offset_B;
    uint32_t flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev);
@@ -368,9 +389,23 @@ hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
    if (ret)
       return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN;
 
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
+                size_t size_B)
+{
+   VkResult res = hk_bind_scratch_primary(dev, va, offset_B, size_B);
+   if (res != VK_SUCCESS)
+      return res;
+
+   uint64_t addr = va->addr + offset_B;
+   uint32_t flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev);
+
    /* Map read-only scratch to the secondary (top half) VA range */
-   ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
-                     addr + dev->dev.sparse_ro_offset, size_B, 0, flags);
+   int ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
+                         addr + dev->dev.sparse_ro_offset, size_B, 0, flags);
    if (ret)
       return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN;
 
@@ -562,16 +597,23 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
       buffer->vk.device_address = buffer->va->addr;
 
-      /* Binding-only sparse buffers must be fully bound before GPU use.
-       * On G17P and M5, reserve their VA without eagerly populating both views with
-       * scratch pages through SPTM. Partially resident buffers still need
-       * safe unbound accesses.
+      if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
+          p_atomic_read(&dev->sparse_alias.overflowed))
+         buffer->ro_shadow_active = true;
+
+      /* Single-VA sparse buffers on soft-fault chips leave unbound primary
+       * pages unmapped (hardware zero-read / dropped-write) without eagerly
+       * populating an RO shadow view through SPTM. Binding-only buffers stay
+       * single-VA for life; residency buffers with dynamic host-alias tracking
+       * lazily materialize their RO shadow on first fixed-function hardware
+       * read (hk_buffer_ensure_ro_shadow()).
        */
-      const bool binding_only =
-         agx_sparse_map_scheme(&dev->dev) &&
-         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
-         !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
-      if (!binding_only) {
+      const bool skip_eager_ro_bind =
+         hk_buffer_single_va_sparse(dev, buffer) ||
+         (agx_sparse_map_scheme(&dev->dev) &&
+          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
+          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT));
+      if (!skip_eager_ro_bind) {
          VkResult result = hk_reserve_sparse_scratch(dev, vma_size_B);
          if (result != VK_SUCCESS) {
             agx_va_free(&dev->dev, buffer->va, true);
@@ -725,6 +767,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
     * before memory can be bound to it. */
    if (buffer->va) {
       if (dev->host_alias.dynamic && hk_buffer_single_va_sparse(dev, buffer)) {
+         if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) {
+            simple_mtx_init(&buffer->ro_shadow_lock, mtx_plain);
+            buffer->ro_shadow_lock_init = true;
+         }
          buffer->sparse_alias_tracked = true;
          p_atomic_inc(&dev->sparse_alias.active_objects);
       } else {
@@ -822,6 +868,10 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       } else {
          hk_device_va_alias_put(dev);
       }
+   }
+   if (buffer->ro_shadow_lock_init) {
+      simple_mtx_destroy(&buffer->ro_shadow_lock);
+      buffer->ro_shadow_lock_init = false;
    }
    hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
 
@@ -955,10 +1005,6 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "no_independent_map";
    }
-   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
-      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
-      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
-   }
    if (!mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
@@ -966,12 +1012,20 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "allocation_bounds";
    }
+   if (buffer->va) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
 
    const struct hk_physical_device *pdev = hk_device_physical(dev);
-   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
-      ? "memory_type"
-      : hk_cover_memory_reject(mem,
-           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const char *reject = NULL;
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags)
+      reject = buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   else if (!pdev || mem->vk.memory_type_index >= pdev->mem_type_count)
+      reject = "memory_type";
+   else
+      reject = hk_cover_memory_reject(
+         mem, pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
    const VkBufferUsageFlags2 usage = buffer->vk.usage;
    const VkBufferUsageFlags2 allowed =
       VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
@@ -1304,13 +1358,114 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
    return hk_buffer_address_rw(buffer, 0);
 }
 
+VkResult
+hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
+                                  struct hk_buffer *buffer)
+{
+   if (!buffer || !buffer->va ||
+       !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
+       __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_RELAXED))
+      return VK_SUCCESS;
+
+   const uint64_t vma_size_B = align64(buffer->vk.size, AIL_PAGESIZE);
+   const uint64_t ro_addr = agx_rw_addr_to_ro(&dev->dev, buffer->va->addr);
+   if (agx_va_overlaps_runtime_graph_hole(dev->dev.chip, ro_addr, vma_size_B)) {
+      errno = EINVAL;
+      return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                       "Sparse RO shadow overlaps runtime graph hole");
+   }
+
+   VkResult result = hk_reserve_sparse_scratch(dev, vma_size_B);
+   if (result != VK_SUCCESS)
+      return result;
+   const uint64_t scratch_B = agx_chip_g17_m5(dev->dev.chip) ? vma_size_B : 0;
+
+   struct util_dynarray ops = UTIL_DYNARRAY_INIT;
+   struct util_dynarray refs = UTIL_DYNARRAY_INIT;
+   struct drm_asahi_gem_bind_op *zero_op =
+      util_dynarray_grow_bytes(&ops, 1, sizeof(*zero_op));
+   if (!zero_op) {
+      util_dynarray_fini(&ops);
+      util_dynarray_fini(&refs);
+      hk_release_sparse_scratch(dev, scratch_B);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Sparse RO shadow op allocation failed");
+   }
+   *zero_op = (struct drm_asahi_gem_bind_op){
+      .handle = dev->dev.zero_bo->uapi_handle,
+      .flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev),
+      .addr = ro_addr,
+      .offset = 0,
+      .range = vma_size_B,
+   };
+
+   if (!hk_sparse_alias_collect_ro_binds(dev, buffer, ro_addr, vma_size_B,
+                                         &ops, &refs)) {
+      util_dynarray_foreach(&refs, struct agx_bo *, bo_ptr)
+         agx_bo_unreference(&dev->dev, *bo_ptr);
+      util_dynarray_fini(&ops);
+      util_dynarray_fini(&refs);
+      hk_release_sparse_scratch(dev, scratch_B);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Sparse RO shadow replay collection failed");
+   }
+
+   const unsigned op_count =
+      util_dynarray_num_elements(&ops, struct drm_asahi_gem_bind_op);
+   int ret = dev->dev.ops.bo_bind(&dev->dev, ops.data, op_count);
+   const int err = ret ? (errno ? errno : EIO) : 0;
+
+   util_dynarray_foreach(&refs, struct agx_bo *, bo_ptr)
+      agx_bo_unreference(&dev->dev, *bo_ptr);
+   util_dynarray_fini(&ops);
+   util_dynarray_fini(&refs);
+
+   if (ret == AGX_BO_BIND_PARTIAL) {
+      hk_release_sparse_scratch(dev, scratch_B);
+      return vk_device_set_lost(&dev->vk,
+                                "Partial sparse RO shadow VM_BIND: %m");
+   } else if (ret) {
+      hk_release_sparse_scratch(dev, scratch_B);
+      return vk_errorf(
+         dev, err == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN,
+         "Sparse RO shadow VM_BIND failed: %s", strerror(err));
+   }
+
+   buffer->sparse_scratch_B = scratch_B;
+   /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so
+    * alias_live never transiently drops to 0 while the new RO shadow is live. */
+   hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+   __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
+
+   if (buffer->sparse_alias_tracked) {
+      hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
+      p_atomic_dec(&dev->sparse_alias.active_objects);
+      buffer->sparse_alias_tracked = false;
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_buffer_ensure_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (!buffer || !buffer->va || !buffer->ro_shadow_lock_init ||
+       __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+
+   simple_mtx_lock(&buffer->ro_shadow_lock);
+   VkResult result = hk_buffer_ensure_ro_shadow_locked(dev, buffer);
+   simple_mtx_unlock(&buffer->ro_shadow_lock);
+   return result;
+}
+
 uint64_t
 hk_buffer_address_sparse_ro(const struct hk_buffer *buffer, uint64_t offset)
 {
    struct hk_device *dev = (struct hk_device *)buffer->vk.base.device;
 
-   /* Sparse resident buffers read through the read-only shadow mapping so
-    * non-resident pages return zeroes. */
+   /* Single-VA sparse buffers read through the primary VA; dual-VA buffers
+    * read through the read-only zero-page shadow mapping. */
    assert(buffer->va != NULL);
    if (hk_buffer_single_va_sparse(dev, buffer))
       return vk_buffer_address(&buffer->vk, offset);

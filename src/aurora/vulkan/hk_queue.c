@@ -26,6 +26,7 @@
 #include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
 #include "hk_draw_coverage.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_compute_pair.h"
@@ -2769,6 +2770,8 @@ struct hk_bind_builder {
    struct agx_va *va;
    struct hk_buffer *buffer;
    struct hk_image *image;
+   struct hk_sparse_va_table *alias_table;
+   bool single_va;
 
    /* State */
    struct hk_device_memory *mem;
@@ -2779,12 +2782,14 @@ struct hk_bind_builder {
 
    /* Array of drm_asahi_gem_bind_op's */
    struct util_dynarray binds;
+   /* Array of hk_sparse_alias_bind_op's (populated iff alias_table != NULL) */
+   struct util_dynarray alias_ops;
 };
 
 static inline struct hk_bind_builder
 hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
                 struct agx_va *va, struct hk_buffer *buffer,
-                struct hk_image *image)
+                struct hk_image *image, struct hk_sparse_va_table *alias_table)
 {
    struct hk_bind_builder b = {
       .dev = dev,
@@ -2792,9 +2797,13 @@ hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
       .va = va,
       .buffer = buffer,
       .image = image,
+      .alias_table = alias_table,
+      .single_va = (buffer && hk_buffer_single_va_sparse(dev, buffer)) ||
+                   (image && hk_image_single_va_sparse(dev, image)),
    };
 
    b.binds = UTIL_DYNARRAY_INIT;
+   b.alias_ops = UTIL_DYNARRAY_INIT;
    return b;
 }
 
@@ -2846,11 +2855,22 @@ hk_flush_bind(struct hk_bind_builder *b)
 
    util_dynarray_append(&b->binds, op);
 
-   /* Single-VA binding-only sparse buffers on soft-fault chips route both RW
-    * and RO accesses through the primary VA (hk_buffer_address_sparse_ro()),
-    * so the read-only shadow mapping is never addressed. Skip it to make that
-    * true by construction and halve the VM_BIND op count. */
-   if (b->buffer && hk_buffer_single_va_sparse(b->dev, b->buffer))
+   if (b->alias_table) {
+      struct hk_sparse_alias_bind_op alias_op = {
+         .resource_offset = b->resourceOffset,
+         .size = b->size,
+         .mem = b->mem,
+         .memory_offset = b->memoryOffset,
+      };
+      util_dynarray_append(&b->alias_ops, alias_op);
+   }
+
+   /* Single-VA sparse buffers on soft-fault chips and single-VA sparse images
+    * do not populate the +sparse_ro_offset shadow mapping (buffers promote
+    * lazily if a fixed-function reader requires it; images never address
+    * +sparse_ro_offset). Skip it to avoid creating an internal VA alias and
+    * halve the VM_BIND op count. */
+   if (b->single_va)
       return VK_SUCCESS;
 
    /* Shadow a read-only mapping to the upper half */
@@ -2880,12 +2900,13 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
    struct drm_asahi_gem_bind_op *ops = b->binds.data;
    const unsigned count = util_dynarray_num_elements(
       &b->binds, struct drm_asahi_gem_bind_op);
-   assert((count % 2) == 0);
+   const unsigned stride = b->single_va ? 1u : 2u;
+   assert((count % stride) == 0);
 
    uint64_t dirty_first = UINT64_MAX;
    uint64_t dirty_end = 0;
 
-   for (unsigned i = 0; i < count; i += 2) {
+   for (unsigned i = 0; i < count; i += stride) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
       const uint64_t first = (op->addr - b->va->addr) / AIL_PAGESIZE;
@@ -2946,11 +2967,13 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
    struct drm_asahi_gem_bind_op *ops = b->binds.data;
    const unsigned count = util_dynarray_num_elements(
       &b->binds, struct drm_asahi_gem_bind_op);
-   assert((count % 2) == 0);
+   const unsigned stride = b->single_va ? 1u : 2u;
+   assert((count % stride) == 0);
 
-   /* Each logical sparse bind is followed by its read-only shadow.  Publish
-    * residency metadata only after the atomic kernel batch succeeded. */
-   for (unsigned i = 0; i < count; i += 2) {
+   /* Dual-VA sparse binds follow each logical bind with its read-only shadow;
+    * single-VA sparse images emit one op per logical bind. Publish residency
+    * metadata only after the atomic kernel batch succeeded. */
+   for (unsigned i = 0; i < count; i += stride) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
       const uint64_t resource_offset = op->addr - b->va->addr;
@@ -2989,9 +3012,18 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
    if (b->result == VK_SUCCESS && b->binds.size > 0) {
       const unsigned op_count =
          util_dynarray_num_elements(&b->binds, struct drm_asahi_gem_bind_op);
+      bool deferred_alias_drop = false;
 
-      /* One op per hardware tile plus its read-only shadow, so a large
-       * layered mip chain submits thousands. Log the total even if the
+      if (b->alias_table) {
+         hk_sparse_alias_bind_ops(
+            b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
+            util_dynarray_num_elements(&b->alias_ops,
+                                       struct hk_sparse_alias_bind_op),
+            &deferred_alias_drop);
+      }
+
+      /* One op per hardware tile (plus its read-only shadow on dual-VA), so a
+       * large layered mip chain submits thousands. Log the total even if the
        * backend splits the array across multiple VM_BIND ioctls. */
       perf_debug_dev(&b->dev->dev, "Sparse bind batch: %u ops (%u bytes)",
                      op_count, (unsigned)b->binds.size);
@@ -3013,8 +3045,18 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
          if (b->result == VK_SUCCESS)
             hk_sparse_image_map_commit(b);
       }
+
+      if (b->alias_table) {
+         if (b->result == VK_SUCCESS) {
+            if (deferred_alias_drop)
+               hk_sparse_alias_commit_drop(b->dev);
+         } else {
+            hk_sparse_alias_mark_overflow(b->dev, deferred_alias_drop);
+         }
+      }
    }
 
+   util_dynarray_fini(&b->alias_ops);
    util_dynarray_fini(&b->binds);
    return b->result;
 }
@@ -3054,12 +3096,18 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
-   hk_sync_note_memory_va_alias_all(dev, mem);
-   if (!dev->host_qcopy_enabled)
+   hk_sync_note_memory_va_alias_all_ex(dev, mem, !is_image);
+
+   /* Clear tracking needs the second-address veto even without host query
+    * copies. Mark the allocation before VM_BIND, including on partial failure.
+    */
+   if (!dev->host_qcopy_enabled) {
+      p_atomic_set(&mem->has_sparse_binding, true);
       return;
+   }
    const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);
    bool bumped = false;
-   if (!p_atomic_xchg(&mem->has_sparse_qcopy_alias, true)) {
+   if (!p_atomic_xchg(&mem->has_sparse_binding, true)) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
          p_atomic_inc(&dev->qcopy_alias_gen);
@@ -3091,14 +3139,29 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                              const VkSparseBufferMemoryBindInfo *bind)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
+   const bool lock_ro = buffer->ro_shadow_lock_init;
+   if (lock_ro)
+      simple_mtx_lock(&buffer->ro_shadow_lock);
 
    bool deferred_alias_drop = false;
-   if (buffer->sparse_alias_tracked) {
-      hk_sparse_alias_bind_buffer(device, buffer, bind, &deferred_alias_drop);
+   bool tracked = buffer->sparse_alias_tracked;
+   if (tracked) {
+      if (!hk_sparse_alias_bind_buffer(device, buffer, bind,
+                                       &deferred_alias_drop)) {
+         if (lock_ro && !__atomic_load_n(&buffer->ro_shadow_active,
+                                         __ATOMIC_RELAXED)) {
+            VkResult prom = hk_buffer_ensure_ro_shadow_locked(device, buffer);
+            if (prom != VK_SUCCESS) {
+               simple_mtx_unlock(&buffer->ro_shadow_lock);
+               return prom;
+            }
+            tracked = false;
+         }
+      }
    }
 
    struct hk_bind_builder b =
-      hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL);
+      hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL, NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *cur_mem = NULL;
@@ -3115,7 +3178,7 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 
    VkResult result = hk_bind_builder_finish(&b);
 
-   if (buffer->sparse_alias_tracked) {
+   if (tracked) {
       if (result == VK_SUCCESS) {
          if (deferred_alias_drop)
             hk_sparse_alias_commit_drop(device);
@@ -3123,6 +3186,9 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
          hk_sparse_alias_mark_overflow(device, deferred_alias_drop);
       }
    }
+
+   if (lock_ro)
+      simple_mtx_unlock(&buffer->ro_shadow_lock);
    return result;
 }
 
@@ -3137,8 +3203,9 @@ hk_sparse_image_opaque_bind_memory(
       const uint64_t plane_start = plane->offset_B;
       const uint64_t plane_end = plane_start + plane->va->size_B;
 
-      struct hk_bind_builder b =
-         hk_bind_builder(device, &image->vk.base, plane->va, NULL, image);
+      struct hk_bind_builder b = hk_bind_builder(
+         device, &image->vk.base, plane->va, NULL, image,
+         plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
       for (uint32_t i = 0; i < bind->bindCount; ++i) {
          struct hk_device_memory *mem = NULL;
@@ -3245,9 +3312,10 @@ hk_sparse_image_bind_memory(struct hk_device *device,
    VK_FROM_HANDLE(hk_image, image, bind->image);
    struct ail_layout *layout = &image->planes[0].layout;
 
-   struct hk_bind_builder b =
-      hk_bind_builder(device, &image->vk.base, image->planes[0].va, NULL,
-                      image);
+   struct hk_image_plane *plane = &image->planes[0];
+   struct hk_bind_builder b = hk_bind_builder(
+      device, &image->vk.base, plane->va, NULL, image,
+      plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *mem = NULL;
@@ -3619,6 +3687,11 @@ hk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
 
+   /* Complete any deferred descriptor dc civac issued on this thread (for
+    * example UPDATE_AFTER_BIND writes or updates to reusable command buffers)
+    * on this PE before handing the submission off to the queue/kernel. */
+   hk_desc_drain_flush_fence();
+
    if (hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
          return VK_ERROR_DEVICE_LOST;
@@ -3665,6 +3738,10 @@ hk_QueueBindSparse(VkQueue _queue, uint32_t bindInfoCount,
    VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
+
+   /* Drain any deferred descriptor dc civac on this PE before signaling
+    * sparse bind semaphores that may release waiting GPU submissions. */
+   hk_desc_drain_flush_fence();
 
    if (hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
@@ -4746,7 +4823,7 @@ hk_host_qcopy_ops_live_eligible(struct hk_device *dev,
       if (!mem)
          continue;
       if (p_atomic_read(&mem->has_image_binding) ||
-          p_atomic_read(&mem->has_sparse_qcopy_alias) ||
+          p_atomic_read(&mem->has_sparse_binding) ||
           p_atomic_read(&mem->has_qcopy_disallowed_usage) ||
           p_atomic_read(&mem->qcopy_unflushed_gpu_write) ||
           p_atomic_read(&mem->qcopy_gpu_conflict_demoted))
@@ -7446,8 +7523,9 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   out->bos[0] = agx_bo_create(&dev->dev, stack_total, AIL_PAGESIZE, 0,
-                               "RT global stack submit");
+   out->bos[0] =
+      agx_bo_create(&dev->dev, stack_total, AIL_PAGESIZE,
+                    hk_device_gpu_only_bo_flags(dev), "RT global stack submit");
    out->bos[1] = agx_bo_create(&dev->dev, root_total, AIL_PAGESIZE, cpu_flags,
                                "RT global stack root");
    out->bos[2] = agx_bo_create(&dev->dev, ioto_total, AIL_PAGESIZE,
@@ -7505,6 +7583,7 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
       util_flush_inval_range_no_fence(ioto_map, (size_t)count * ioto_stride);
       util_flush_inval_range_no_fence(stream_map, (size_t)count * stream_stride);
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
    }
 
    out->count = count;
@@ -14423,7 +14502,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       .max_dispatches =
          (agx_chip_g17_m5(dev->dev.chip) || agx_chip_native_g15(dev->dev.chip))
             ? 1480u
-            : (non_m5_hal300 ? HK_G18_BATCH_LAUNCHES : HK_PACK_MAX_DISPATCHES),
+            : (non_m5_hal300 ? HK_AGX3D_BATCH_LAUNCHES : HK_PACK_MAX_DISPATCHES),
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
       .max_static_work =
@@ -14434,7 +14513,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        * G15C executes full arbitrary-length CDM streams. */
       .max_bytes = agx_chip_g17_m5(dev->dev.chip) ? 65536u : 0u,
 #else
-      .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
+      .max_dispatches = non_m5_hal300 ? HK_AGX3D_BATCH_LAUNCHES
                                       : HK_PACK_MAX_DISPATCHES,
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH +
@@ -16875,6 +16954,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (root_map && root_off > 0)
          util_flush_inval_range_no_fence(root_map, root_off);
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
    }
 #ifdef _WIN32
    else {
@@ -18517,6 +18597,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                      if (pre_cached) {
                         util_flush_inval_range_no_fence(pre_map, pre_total_bytes);
                         util_post_flush_fence();
+                        hk_desc_clear_unfence_flush();
                      }
 #ifdef _WIN32
                      if (dev->dev.primary_write_contract)
@@ -18553,6 +18634,25 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       memset(targets, 0, n * sizeof(*targets));
    const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
    bool written = table_bo != NULL && table_cached;
+   if (run_count) {
+      for (unsigned r = 0; r < run_count; ++r) {
+         struct hk_cmd_buffer *first_cb = cmds[runs[r].first];
+         struct hk_cs *first_cs = (struct hk_cs *)hk_render_pack_edge_streams(
+            first_cb, true, NULL, NULL, NULL);
+         if (first_cs && first_cs->sync.usc_inval_elided) {
+            uint32_t *bar_ptr = first_cs->agx3_vdm_barrier_ptr;
+            hk_sync_restore_usc_inval(first_cb, first_cs);
+            if (cached && bar_ptr)
+               util_flush_inval_range_no_fence(bar_ptr, sizeof(*bar_ptr));
+#ifdef _WIN32
+            if (dev->dev.primary_write_contract && bar_ptr)
+               agx_device_mark_va_cpu_written(&dev->dev, first_cs->addr,
+                                              sizeof(*bar_ptr), true);
+#endif
+            written = true;
+         }
+      }
+   }
    for (unsigned i = 0; i < n; ++i) {
       struct hk_render_pack_edges *e = &cmds[i]->render_pack;
       const uint64_t target = targets ? targets[i] : 0;
@@ -18602,9 +18702,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       __sync_synchronize();
 #ifdef _WIN32
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
 #else
-      if (util_has_cache_ops())
+      if (util_has_cache_ops()) {
          util_post_flush_fence();
+         hk_desc_clear_unfence_flush();
+      }
 #endif
    }
 
@@ -19297,15 +19400,17 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit, bool allow_gpu_waits,
                      uint32_t submit_flags, bool *untouched)
 {
-   /* Before anything copies or packs the recorded streams: which passes
-    * start their depth tiles from a value their layer holds. */
+   /* Decide before packing. Even when bindings are unknown, reset any
+    * clear decisions left over from an earlier submission.
+    */
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ZCLEAR)) {
       hk_zclear_resolve(dev, submit->command_buffers,
-                        submit->command_buffer_count);
+                        submit->command_buffer_count,
+                        queue->clear_bindings_ready);
    }
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_CCLEAR)) {
-      hk_cclear_resolve(dev, submit->command_buffers,
-                        submit->command_buffer_count);
+      hk_cclear_resolve(submit->command_buffers, submit->command_buffer_count,
+                        queue->clear_bindings_ready);
    }
 
    /* Render packing first: it also writes back the tails of command
@@ -20125,15 +20230,21 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * to signal, even a materialized one. Keep the original LOAD if this
     * submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it.
-    * Skip the cross-queue syncobj scan when no command buffer in this
-    * submission carries a cover consumer (cover draws, cover copies, or
-    * cover/affine fused copies). */
-   queue->cover_inputs_ready =
-      effective_submit == submit &&
-      (submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0 &&
-      !force_full_lazy_twins &&
-      !submit_has_external_wait &&
-      !hk_device_has_unsignalled_wait(dev, queue);
+    *
+    * A sparse bind can also be ordered before this work by a signal
+    * submitted later. Use the same proof before relying on the allocation's
+    * current bindings, even for the first sparse resource on the device.
+    * Resolve every segment with the original submission's decision.
+    */
+   const bool cover = submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
+   const bool check_bindings =
+      dev->vk.enabled_features.sparseBinding &&
+      (submit_flags & (HK_CMD_SUBMIT_HAS_CCLEAR | HK_CMD_SUBMIT_HAS_ZCLEAR));
+   const bool ready = (cover || check_bindings) && effective_submit == submit &&
+                      !force_full_lazy_twins && !submit_has_external_wait &&
+                      !hk_device_has_unsignalled_wait(dev, queue);
+   queue->cover_inputs_ready = cover && ready;
+   queue->clear_bindings_ready = !check_bindings || ready;
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -20152,6 +20263,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       prev_external_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
    }
+   hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->force_full_agx2_barriers = false;
@@ -20159,6 +20271,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_submit = NULL;
    hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
    queue->cover_inputs_ready = false;
+   queue->clear_bindings_ready = false;
    queue->waits_classified_active = false;
    queue->waits_known_internal_active = false;
    queue->waits_internal_mask = 0;
