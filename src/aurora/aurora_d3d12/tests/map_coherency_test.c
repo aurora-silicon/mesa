@@ -13,6 +13,7 @@
 #undef NDEBUG
 #include "aurora_d3d12.h"
 #include "hk_cmd_buffer.h"
+#include "vk_drm_syncobj.h"
 
 #include <stdio.h>
 
@@ -98,6 +99,13 @@ hk_CmdDrawIndirectStateAURORA(VkCommandBuffer cmd,
 }
 
 void
+vk_drm_syncobj_finish(struct vk_device *device, struct vk_sync *sync)
+{
+   (void)device; (void)sync;
+   abort();
+}
+
+void
 agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
                                    bool enable, bool mark_dirty_once)
 {
@@ -122,8 +130,14 @@ static struct {
    struct agx_device *agx;
    struct agx_bo bo;
    struct agx_va va;
-   uint8_t *alloc;     /* What the GPU sees */
+   uint8_t *alloc;     /* What the GPU sees (or CPU-cached wc_ptr on WB test) */
    uint8_t *src_alloc;
+   uint8_t *wb_ram;    /* Backing RAM for write-back cache-line model test */
+   uint8_t *wb_snap;   /* Last clean snapshot of w.alloc for 64B DC CIVAC */
+   uint64_t wb_watch_off;
+   uint32_t wb_watch_expected_pre;
+   bool wb_watch_active;
+   bool wb_pre_invalidate_seen;
    int locks;
    uint64_t marked_lo, marked_hi; /* Bytes reported to the KMD as CPU writes */
 } w;
@@ -355,9 +369,55 @@ fake_Unlock2(HANDLE dev, CONST D3DDDICB_UNLOCK2 *args)
 }
 
 static void
-fake_mark_va_cpu_written(struct agx_device *dev, uint64_t va, uint64_t size,
-                         uint64_t bo_va, uint64_t bo_end, bool explicit_sync)
+wb_clean_and_invalidate(uint64_t off, uint64_t len)
 {
+   /* Model ARM64 DC CIVAC at 64-byte cache-line granularity: dirty CPU lines
+    * (where w.alloc diverged from w.wb_snap) write their full 64-byte line
+    * back to w.wb_ram, while clean lines are discarded and reload from
+    * w.wb_ram. */
+   const uint64_t start = off & ~UINT64_C(63);
+   uint64_t end = (off + len + 63u) & ~UINT64_C(63);
+   if (end > HEAP_SIZE)
+      end = HEAP_SIZE;
+   for (uint64_t l = start; l < end; l += 64u) {
+      if (memcmp(w.alloc + l, w.wb_snap + l, 64u) != 0)
+         memcpy(w.wb_ram + l, w.alloc + l, 64u);
+      else
+         memcpy(w.alloc + l, w.wb_ram + l, 64u);
+      memcpy(w.wb_snap + l, w.alloc + l, 64u);
+   }
+}
+
+static HRESULT APIENTRY CALLBACK
+fake_InvalidateCache(HANDLE dev, CONST D3DDDICB_INVALIDATECACHE *args)
+{
+   assert(args->hAllocation == w.heap.km_alloc);
+   if (w.wb_ram && w.wb_snap && args->Offset < HEAP_SIZE) {
+      const uint64_t off = (uint64_t)args->Offset;
+      uint64_t len = (uint64_t)args->Length;
+      if (len > HEAP_SIZE - off)
+         len = HEAP_SIZE - off;
+      if (w.wb_watch_active &&
+          w.wb_watch_off >= off && w.wb_watch_off + 4u <= off + len) {
+         uint32_t cur = 0;
+         memcpy(&cur, w.alloc + w.wb_watch_off, sizeof(cur));
+         /* InvalidateCache must run BEFORE aurora_ww_push_words() stores the
+          * CPU word into the cached line. */
+         CHECK(cur == w.wb_watch_expected_pre);
+         w.wb_pre_invalidate_seen = true;
+         w.wb_watch_active = false;
+      }
+      wb_clean_and_invalidate(off, len);
+   }
+   return S_OK;
+}
+
+static void
+fake_mark_va_cpu_written(struct agx_device *dev, uint64_t va, uint64_t size,
+                         uint64_t bo_va, uint64_t bo_end, bool explicit_sync,
+                         bool is_writeback)
+{
+   (void)dev; (void)bo_va; (void)bo_end; (void)explicit_sync; (void)is_writeback;
    assert(va >= HEAP_VA && va + size <= HEAP_VA + HEAP_SIZE);
    w.marked_lo = MIN2(w.marked_lo, va - HEAP_VA);
    w.marked_hi = MAX2(w.marked_hi, va - HEAP_VA + size);
@@ -417,6 +477,7 @@ setup(const char *name)
    w.dev->vk_caps.ext_accel_struct = true;
    w.dev->kt_callbacks.pfnLock2Cb = fake_Lock2;
    w.dev->kt_callbacks.pfnUnlock2Cb = fake_Unlock2;
+   w.dev->kt_callbacks.pfnInvalidateCacheCb = fake_InvalidateCache;
    w.cmd->dev = w.dev;
    w.cmd->vk_cmd = (VkCommandBuffer)(uintptr_t)1;
 
@@ -456,6 +517,8 @@ teardown(void)
    free(w.cmd);
    free(w.dev);
    free(w.src_alloc);
+   free(w.wb_snap);
+   free(w.wb_ram);
    free(w.alloc);
 }
 
@@ -784,6 +847,90 @@ test_destroy_while_mapped(void)
    teardown();
 }
 
+/* On AURORA_AGXW_ALLOC_WRITEBACK heaps, wc_ptr is CPU-cached memory. Verify
+ * that tracked dirty pages are invalidated BEFORE aurora_ww_push_words() stores
+ * CPU updates into wc_ptr on submit, nested Map, and UnmapHeap, so a GPU write
+ * to word A and a CPU write to word B in the same 64-byte cache line both
+ * survive. */
+static void
+test_writeback_cacheline_pre_invalidate(void)
+{
+   setup("write-back cache-line pre-invalidate");
+   w.heap.kmd_flags |= AURORA_AGXW_ALLOC_WRITEBACK;
+   w.wb_ram = calloc(1, HEAP_SIZE);
+   w.wb_snap = calloc(1, HEAP_SIZE);
+   assert(w.wb_ram && w.wb_snap);
+
+   volatile uint8_t *p = map();
+   write32(p + 0, 0x11111111u);
+   write32(p + 4, 0x22222222u);
+   /* Track page 0 of res as GPU-writable and sync initial values to wb_ram. */
+   copy_from_src(0, 0, 4);
+   submit();
+   memcpy(w.wb_ram, w.alloc, HEAP_SIZE);
+   memcpy(w.wb_snap, w.alloc, HEAP_SIZE);
+   /* Nested Map pulls page 0 into CPU cache (w.alloc holds clean cached copy). */
+   map();
+   const uint32_t init_a = read32(p + 0);
+   CHECK(read32(p + 4) == 0x22222222u);
+
+   /* 1. Submit path: GPU writes word A to RAM (stale init_a remains in w.alloc),
+    *    CPU writes word B (same 64B cache line, +4) to ww_ptr, then submits. */
+   const uint32_t gpu_a1 = 0xaaaa1111u;
+   const uint32_t cpu_b1 = 0xbbbb1111u;
+   memcpy(w.wb_ram + RES_OFFSET + 0, &gpu_a1, 4);
+   CHECK(read32(w.alloc + RES_OFFSET + 0) == init_a);
+   write32(p + 4, cpu_b1);
+   w.wb_watch_off = RES_OFFSET + 4;
+   w.wb_watch_expected_pre = 0x22222222u;
+   w.wb_watch_active = true;
+   w.wb_pre_invalidate_seen = false;
+   aurora_d3d12_flush_ww_heaps(w.dev);
+   CHECK(w.wb_pre_invalidate_seen);
+   /* Simulate KMD EL1 DC CVAC cleaning dirty CPU lines to RAM on submit. */
+   wb_clean_and_invalidate(RES_OFFSET, AURORA_WW_PAGE);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 0) == gpu_a1);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 4) == cpu_b1);
+
+   /* 2. Nested Map path: GPU writes word A in RAM, CPU writes word B in the
+    *    same 64B cache line, then calls nested Map. */
+   const uint32_t gpu_a2 = 0xaaaa2222u;
+   const uint32_t cpu_b2 = 0xbbbb2222u;
+   memcpy(w.wb_ram + RES_OFFSET + 0, &gpu_a2, 4);
+   CHECK(read32(w.alloc + RES_OFFSET + 0) == gpu_a1);
+   write32(p + 4, cpu_b2);
+   w.wb_watch_off = RES_OFFSET + 4;
+   w.wb_watch_expected_pre = cpu_b1;
+   w.wb_watch_active = true;
+   w.wb_pre_invalidate_seen = false;
+   map();
+   CHECK(w.wb_pre_invalidate_seen);
+   CHECK(read32(p + 0) == gpu_a2);
+   CHECK(read32(p + 4) == cpu_b2);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 0) == gpu_a2);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 4) == cpu_b2);
+
+   /* 3. UnmapHeap path: GPU writes word A in RAM, CPU writes word B in the
+    *    same 64B cache line, then performs final UnmapHeap. */
+   const uint32_t gpu_a3 = 0xaaaa3333u;
+   const uint32_t cpu_b3 = 0xbbbb3333u;
+   memcpy(w.wb_ram + RES_OFFSET + 0, &gpu_a3, 4);
+   CHECK(read32(w.alloc + RES_OFFSET + 0) == gpu_a2);
+   write32(p + 4, cpu_b3);
+   w.wb_watch_off = RES_OFFSET + 4;
+   w.wb_watch_expected_pre = cpu_b2;
+   w.wb_watch_active = true;
+   w.wb_pre_invalidate_seen = false;
+   unmap();
+   unmap();
+   unmap();
+   CHECK(w.wb_pre_invalidate_seen);
+   wb_clean_and_invalidate(RES_OFFSET, AURORA_WW_PAGE);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 0) == gpu_a3);
+   CHECK(read32(w.wb_ram + RES_OFFSET + 4) == cpu_b3);
+   teardown();
+}
+
 /* Every kind of GPU write. Each records its commands; the whole allocation
  * must then be visible through the mapping, so a write whose range is reported
  * too small, or not at all, shows up as a difference. */
@@ -1086,6 +1233,7 @@ main(void)
    test_gpu_write_before_map();
    test_driver_reads_do_not_pull();
    test_destroy_while_mapped();
+   test_writeback_cacheline_pre_invalidate();
    for (unsigned i = 0; i < ARRAY_SIZE(gpu_writes); i++)
       test_gpu_write(gpu_writes[i].name, gpu_writes[i].record);
 

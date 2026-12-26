@@ -2594,6 +2594,58 @@ aurora_d3d12_mark_bo_dirty_chunked(struct agx_bo *bo, uint64_t off,
    }
 }
 
+static void
+aurora_d3d12_invalidate_heap_cache_range_locked(struct aurora_d3d12_device *dev,
+                                                struct aurora_d3d12_heap *heap,
+                                                uint64_t offset,
+                                                uint64_t length);
+
+static void
+flush_ww_upload_run(struct aurora_d3d12_heap *heap, uint64_t copy_start,
+                    uint64_t copy_end)
+{
+   struct aurora_ww_track *t = &heap->ww_track;
+   if (heap->ww_demoted &&
+       (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) &&
+       t->pages && t->base && copy_start < copy_end) {
+      /* On WRITEBACK heaps, wc_ptr is CPU-cached memory. If a prior nested Map
+       * pulled a tracked page into the CPU cache and the GPU later wrote word A
+       * in a cache line while the CPU wrote word B in the same line, storing B
+       * via aurora_ww_push_words() before invalidating would dirty the stale
+       * line and overwrite word A when cleaned back to RAM. Invalidate tracked
+       * dirty pages before storing modified words into wc_ptr (covering submit,
+       * nested Map, and UnmapHeap alike). */
+      uint32_t p = (uint32_t)(copy_start / AURORA_WW_PAGE);
+      uint32_t p_end =
+         (uint32_t)((copy_end + AURORA_WW_PAGE - 1u) / AURORA_WW_PAGE);
+      if (p_end > t->page_count)
+         p_end = t->page_count;
+      bool invalidated = false;
+      while (p < p_end) {
+         if (!BITSET_TEST(t->pages, p)) {
+            p++;
+            continue;
+         }
+         uint32_t run_end = p + 1u;
+         while (run_end < p_end && BITSET_TEST(t->pages, run_end))
+            run_end++;
+         const uint64_t inv_start = (uint64_t)p * AURORA_WW_PAGE;
+         uint64_t inv_end = (uint64_t)run_end * AURORA_WW_PAGE;
+         if (inv_end > heap->size)
+            inv_end = heap->size;
+         if (inv_end > inv_start) {
+            aurora_d3d12_invalidate_heap_cache_range_locked(
+               heap->dev, heap, inv_start, inv_end - inv_start);
+            invalidated = true;
+         }
+         p = run_end;
+      }
+      if (invalidated)
+         aurora_d3d12_cpu_dsb();
+   }
+   aurora_ww_track_upload(t, heap->ww_ptr, heap->wc_ptr, copy_start, copy_end);
+}
+
 /* Caller holds heap->map_lock Exclusive and owns `addrs`, scratch space for
  * `cap` page addresses. Returns true if any bytes were written into
  * heap->wc_ptr. */
@@ -2666,8 +2718,7 @@ flush_ww_heap_with(struct aurora_d3d12_heap *heap, void **addrs, ULONG_PTR cap)
             if (end > copy_end)
                copy_end = end;
          } else {
-            aurora_ww_track_upload(&heap->ww_track, heap->ww_ptr, heap->wc_ptr,
-                                   copy_start, copy_end);
+            flush_ww_upload_run(heap, copy_start, copy_end);
             copy_start = off;
             copy_end = end;
          }
@@ -2694,8 +2745,7 @@ flush_ww_heap_with(struct aurora_d3d12_heap *heap, void **addrs, ULONG_PTR cap)
          }
       }
       if (have_copy) {
-         aurora_ww_track_upload(&heap->ww_track, heap->ww_ptr, heap->wc_ptr,
-                                copy_start, copy_end);
+         flush_ww_upload_run(heap, copy_start, copy_end);
          flushed_any = true;
       }
       if (have_mark) {
@@ -2990,17 +3040,22 @@ aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap)
 }
 
 static void
-aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
-                                          struct aurora_d3d12_heap *heap)
+aurora_d3d12_invalidate_heap_cache_range_locked(struct aurora_d3d12_device *dev,
+                                                struct aurora_d3d12_heap *heap,
+                                                uint64_t offset,
+                                                uint64_t length)
 {
    if (!dev || !heap || !heap->ww_demoted ||
        !(heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) ||
        !heap->km_alloc || !dev->kt_callbacks.pfnInvalidateCacheCb ||
-       heap->size == 0)
+       heap->size == 0 || offset >= heap->size || length == 0)
       return;
-   uint64_t off = 0;
-   while (off < heap->size) {
-      uint64_t rem = heap->size - off;
+   if (length > heap->size - offset)
+      length = heap->size - offset;
+   uint64_t off = offset;
+   const uint64_t end = offset + length;
+   while (off < end) {
+      uint64_t rem = end - off;
       SIZE_T chunk = (rem > (uint64_t)SIZE_MAX) ? SIZE_MAX : (SIZE_T)rem;
       D3DDDICB_INVALIDATECACHE ic;
       memset(&ic, 0, sizeof(ic));
@@ -3016,6 +3071,15 @@ aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
       }
       off += chunk;
    }
+}
+
+static void
+aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
+                                          struct aurora_d3d12_heap *heap)
+{
+   if (!heap)
+      return;
+   aurora_d3d12_invalidate_heap_cache_range_locked(dev, heap, 0, heap->size);
 }
 
 void

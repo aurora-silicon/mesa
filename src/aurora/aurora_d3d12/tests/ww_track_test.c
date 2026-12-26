@@ -604,6 +604,74 @@ test_out_of_memory(void)
 #endif
 }
 
+static void
+wb_dc_civac(uint8_t *cache, uint8_t *snap, uint8_t *ram, uint64_t off,
+            uint64_t len)
+{
+   for (uint64_t l = off; l < off + len; l += 64u) {
+      if (memcmp(cache + l, snap + l, 64u) != 0)
+         memcpy(ram + l, cache + l, 64u);
+      else
+         memcpy(cache + l, ram + l, 64u);
+      memcpy(snap + l, cache + l, 64u);
+   }
+}
+
+/* On a write-back heap, wc is CPU-cached: invalidating tracked dirty pages
+ * before aurora_ww_track_upload() keeps a GPU write to word A intact when the
+ * CPU writes word B in the same 64-byte cache line. */
+static void
+test_writeback_cacheline_pre_invalidate(void)
+{
+   heap_create();
+   uint8_t *ram = calloc(1, HEAP_SIZE);
+   uint8_t *snap = calloc(1, HEAP_SIZE);
+   assert(ram && snap);
+
+   cpu_write(0, 0x11111111u);
+   cpu_write(4, 0x22222222u);
+   submit();
+   gpu_may_write(0, AURORA_WW_PAGE);
+   memcpy(ram, heap.wc, HEAP_SIZE);
+   memcpy(snap, heap.wc, HEAP_SIZE);
+
+   /* GPU writes word A to RAM while CPU cache still holds stale 0x11111111u;
+    * CPU writes word B in the same 64-byte cache line (+4). */
+   const uint32_t gpu_a = 0xaaaa1111u;
+   const uint32_t cpu_b = 0xbbbb1111u;
+   memcpy(ram + 0, &gpu_a, 4);
+   cpu_write(4, cpu_b);
+
+   /* Pre-invalidate tracked dirty page before uploading CPU words, then clean. */
+   static void *addrs[PAGES];
+   ULONG_PTR count = PAGES;
+   DWORD gran = 0;
+   assert(GetWriteWatch(WRITE_WATCH_FLAG_RESET, heap.ww, HEAP_SIZE, addrs,
+                        &count, &gran) == 0);
+   assert(count == 1);
+   const uint64_t off = (uint64_t)((uint8_t *)addrs[0] - heap.ww);
+   assert(BITSET_TEST(heap.track.pages, off / AURORA_WW_PAGE));
+   wb_dc_civac(heap.wc, snap, ram, off, AURORA_WW_PAGE);
+   aurora_ww_track_upload(&heap.track, heap.ww, heap.wc, off,
+                          off + AURORA_WW_PAGE);
+   wb_dc_civac(heap.wc, snap, ram, off, AURORA_WW_PAGE);
+
+   uint32_t ram_a = 0, ram_b = 0;
+   memcpy(&ram_a, ram + 0, 4);
+   memcpy(&ram_b, ram + 4, 4);
+   assert(ram_a == gpu_a);
+   assert(ram_b == cpu_b);
+
+   /* Subsequent nested Map pulls both fresh values cleanly. */
+   assert(!aurora_ww_track_pull(&heap.track, heap.ww, heap.wc, uploaded, &heap));
+   assert(cpu_read(0) == gpu_a);
+   assert(cpu_read(4) == cpu_b);
+
+   free(snap);
+   free(ram);
+   heap_destroy();
+}
+
 int
 main(void)
 {
@@ -619,6 +687,7 @@ main(void)
    test_ranges();
    test_concurrent_cpu_writes();
    test_out_of_memory();
+   test_writeback_cacheline_pre_invalidate();
    puts("ok");
    return 0;
 }

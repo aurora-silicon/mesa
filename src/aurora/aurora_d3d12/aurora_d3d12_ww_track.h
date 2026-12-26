@@ -28,7 +28,11 @@
  * the GPU's value if other data in its page changed. Under rule 2, a GPU write
  * is lost if the CPU rewrote only unchanged data next to it, or wrote while an
  * earlier upload was copying the page. A nested Map between the GPU write and
- * the CPU write avoids all of these.
+ * the CPU write avoids all of these. On a CPU-cached (write-back) heap, the
+ * caller invalidates tracked dirty pages before uploading so a stale cached
+ * line does not overwrite completed GPU writes in the same line; while the GPU
+ * is still concurrently writing on a write-back heap, coherency granularity is
+ * one cache line rather than one 32-bit word.
  *
  * Only VirtualAlloc, VirtualFree, GetWriteWatch and ResetWriteWatch are used
  * from the OS; tests/ww_track_test.c supplies them on other hosts.
