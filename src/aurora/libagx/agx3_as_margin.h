@@ -53,6 +53,23 @@ agx3_as_widen_box(inout vec3 lo, inout vec3 hi)
    hi += two_axes * AGX3_AS_BOX_SLACK;
 }
 
+/* Widen the node's grid step when a far base puts the last grid line on or
+ * within AGX3_AS_STEP_SLACK of node_hi, so clamping in agx3_as_widen_child()
+ * never strips the slack. */
+void
+agx3_as_widen_grid(vec3 base, vec3 node_hi, inout uvec3 exponent)
+{
+   for (uint a = 0u; a < 3u; ++a) {
+      if (abs(base[a]) > AGX3_AS_BOX_NEAR && exponent[a] < 254u) {
+         float unit = uintBitsToFloat(exponent[a] << 23);
+         precise float last = base[a] + 127.0 * unit;
+         precise float hi = node_hi[a] + unit * AGX3_AS_STEP_SLACK;
+         if (hi > last)
+            ++exponent[a];
+      }
+   }
+}
+
 /* Widen the bounds of a child before they are rounded to its node's grid. They
  * stay on the grid, which holds them. */
 void

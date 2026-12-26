@@ -4328,6 +4328,261 @@ check_far_nodes(struct context *ctx)
          assert(hits > 1000 && (encoders[e].instances ? lost == 0 : lost > 0));
       }
    }
+
+   /* One-sided far-negative instance, symmetric far-positive, and high-exponent
+    * FLT_MAX boundary cases. When a far base puts the last grid line on or
+    * within AGX3_AS_STEP_SLACK of a child's upper bound, top-level nodes must
+    * take the next exponent so clamping to `last` does not drop the slack. */
+   static const struct {
+      const char *name;
+      float boxes[2][6];
+      float expect_base_x;
+      float base_step_x;
+      bool expect_bump;
+      unsigned near_child; /* child index to test rays against, or UINT32_MAX */
+      bool check_exact_ray;
+      bool plain_misses_ray;
+      float ray_o[3], ray_d[3];
+      bool sweep_rays;
+      bool plain_loses_sweep;
+   } edge_cases[] = {
+      {
+         /* Exact counterexample: base = -127 * 2^20 = -133169152, step = 2^20,
+          * last = 0 sits right on near_hi.x = 0. */
+         .name = "one-sided last=0",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Strictly below last=0, within unit * AGX3_AS_STEP_SLACK (64.0). */
+         .name = "one-sided within slack",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, -1.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-4.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Exact boundary: near_hi.x + 64 == 0 == last; full slack fits on
+          * line 127 without bumping the exponent. */
+         .name = "one-sided exact boundary (-64)",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-100.0f, 10.0f, 0.0f, -64.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-67.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Symmetric one-sided far-positive with near box at origin: base = 0
+          * (<= AGX3_AS_BOX_NEAR), so base - o is exact and no bump is needed. */
+         .name = "one-sided far-positive near origin",
+         .boxes = {{0.0f, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f},
+                   {1000.0f, 0.0f, 0.0f, 133000000.0f, 10.0f, 10.0f}},
+         .expect_base_x = 0.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 0,
+         .check_exact_ray = false,
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Far-positive base > AGX3_AS_BOX_NEAR (65280) with widened node_hi
+          * landing on last = 65280 + 127 * 2^20 = 133234432. */
+         .name = "far-positive base > near at last",
+         .boxes = {{65281.0f, 0.0f, 0.0f, 65546.0f, 10.0f, 10.0f},
+                   {100000.0f, 0.0f, 0.0f, 133234384.0f, 10.0f, 10.0f}},
+         .expect_base_x = 65280.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* High-exponent one-sided far-negative: base = -127 * 2^121, e = 248,
+          * last = 0. Top-level bumps e = 248 -> 249 cleanly without overflow. */
+         .name = "far-negative e=248->249",
+         .boxes = {{-3.37e38f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fcp127f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+      {
+         /* Near-FLT_MAX finite last at e = 248: base = 0x7bff0000,
+          * last = 0x7f7ffe00 < FLT_MAX. Top-level bumps e = 248 -> 249. */
+         .name = "far-positive near-FLT_MAX e=248->249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, 0x1.fffcp127f, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* FLT_MAX upper bound: fit_root already selects e = 249 (last = +inf,
+          * hi + slack = +inf). Must stay at e = 249 with no overflow. */
+         .name = "far-positive FLT_MAX e=249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, FLT_MAX, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* Most negative valid bf16 base (-0x1.fep127f): fit_root selects
+          * e = 249 (last = +inf). Must stay at e = 249 and hit cleanly. */
+         .name = "far-negative most-negative base e=249",
+         .boxes = {{-0x1.fep127f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fep127f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(edge_cases); ++s) {
+      float root[6];
+      for (unsigned a = 0; a < 3; ++a) {
+         root[a] = fminf(edge_cases[s].boxes[0][a], edge_cases[s].boxes[1][a]);
+         root[a + 3] = fmaxf(edge_cases[s].boxes[0][a + 3], edge_cases[s].boxes[1][a + 3]);
+      }
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         ctx->used = 0;
+         uint64_t ir_gpu, job_gpu, node_gpu, status_gpu, state_gpu;
+         struct vk_ir_instance_node *ir =
+            alloc_arena(ctx, 2 * sizeof(*ir), 64, &ir_gpu);
+         struct hk_agx3_leaf_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+         uint64_t *node = alloc_arena(ctx, 1024, 1024, &node_gpu);
+         uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+         struct hk_agx3_plan_state *state =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+         *state = (struct hk_agx3_plan_state){.job_count = 1};
+         memset(ir, 0, 2 * sizeof(*ir));
+         memset(node, 0xee, 1024);
+         *status = NONE;
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = ir_gpu, .output_bvh = node_gpu,
+            .child_slot = 3, .child_count = 2, .node_kind = HK_AGX3_NODE_INNER,
+         };
+         for (unsigned c = 0; c < 2; ++c) {
+            memcpy(&ir[c].base.aabb, edge_cases[s].boxes[c], sizeof(edge_cases[s].boxes[c]));
+            job->triangle_offsets[c] = c * sizeof(*ir);
+         }
+         const struct hk_agx3_leaf_args args = {
+            .jobs = job_gpu, .status = status_gpu, .job_count = 1, .counts = state_gpu,
+            .flags = !encoders[e].gen1 && encoders[e].instances
+                        ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
+         };
+         dispatch(ctx,
+                  !encoders[e].gen1        ? ctx->node
+                  : encoders[e].instances ? ctx->gen1_node_instances
+                                          : ctx->gen1_node,
+                  &args, sizeof(args), 1);
+         assert(*status == HK_AGX3_LEAF_SUCCESS);
+
+         uint32_t kind, count, child_slot;
+         float base[3], step[3];
+         decode_node_header(node, &kind, &count, &child_slot, base, step);
+         assert(kind == HK_AGX3_NODE_INNER && count == 2);
+         assert(base[0] == edge_cases[s].expect_base_x);
+         assert(isfinite(step[0]));
+         for (unsigned c = 0; c < 2; ++c) {
+            float lo[3], hi[3];
+            decode_child_bounds(node[c], base, step, lo, hi);
+            for (unsigned a = 0; a < 3; ++a)
+               assert(lo[a] <= edge_cases[s].boxes[c][a] &&
+                      hi[a] >= edge_cases[s].boxes[c][a + 3]);
+         }
+
+         if (edge_cases[s].check_exact_ray) {
+            const unsigned c = edge_cases[s].near_child;
+            const float inv_d0[3] = {
+               1.0f / edge_cases[s].ray_d[0],
+               1.0f / edge_cases[s].ray_d[1],
+               1.0f / edge_cases[s].ray_d[2],
+            };
+            float t = 0.0f;
+            assert(ray_shell_hit(edge_cases[s].ray_o, inv_d0, edge_cases[s].boxes[c], &t));
+            const float margin0 =
+               ray_margin(!encoders[e].gen1, edge_cases[s].ray_o, 1, root, root + 3, AGX3_AS_NEAR);
+            const bool hit0 = ray_grid_hit(edge_cases[s].ray_o, inv_d0, 1, margin0,
+                                           base, step, node[c], INFINITY, &t);
+            const bool want_hit = encoders[e].instances || !edge_cases[s].plain_misses_ray;
+            assert(hit0 == want_hit);
+         }
+
+         const float want_step =
+            edge_cases[s].expect_bump && encoders[e].instances
+               ? edge_cases[s].base_step_x * 2.0f
+               : edge_cases[s].base_step_x;
+         assert(step[0] == want_step);
+
+         if (edge_cases[s].sweep_rays) {
+            const unsigned c = edge_cases[s].near_child;
+            const float *box = edge_cases[s].boxes[c];
+            uint32_t lost = 0, hits = 0;
+            for (uint32_t r = 0; r < 4000; ++r) {
+               const float o[3] = {
+                  box[3] - 8.0f * (hash(r * 4) * 0x1p-32f), 0.0f,
+                  1.0f + 8.0f * (hash(r * 4 + 1) * 0x1p-32f),
+               };
+               const float d[3] = {
+                  0.4f * (hash(r * 4 + 2) * 0x1p-32f) - 0.2f, 1.0f,
+                  0.4f * (hash(r * 4 + 3) * 0x1p-32f) - 0.2f,
+               };
+               const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+               float t;
+               if (!d[0] || !d[2] || !ray_shell_hit(o, inv_d, box, &t))
+                  continue;
+               const float margin =
+                  ray_margin(!encoders[e].gen1, o, 1, root, root + 3, AGX3_AS_NEAR);
+               ++hits;
+               lost += !ray_grid_hit(o, inv_d, 1, margin, base, step, node[c],
+                                     INFINITY, &t);
+            }
+            printf("far node (%s), %s: %u of %u hits lost\n",
+                   edge_cases[s].name, encoders[e].name, lost, hits);
+            fflush(stdout);
+            const bool expect_lost = !encoders[e].instances && edge_cases[s].plain_loses_sweep;
+            assert(hits > 500 && (expect_lost ? lost > 0 : lost == 0));
+         }
+      }
+   }
 }
 
 int

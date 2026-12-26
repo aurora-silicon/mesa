@@ -2387,6 +2387,193 @@ test_envelope(struct context *ctx, VkGeometryTypeKHR type)
    }
 }
 
+/* All four inner-node encoding sites in agx3_refit.comp (refit_inner,
+ * refit_propagate, refit_top level loop, and refit_top propagate_top) must
+ * bump exponent.x on top-level far nodes where node_hi + slack > last, and
+ * must not overflow at e = 249 / FLT_MAX. */
+static void
+test_refit_far_one_sided(struct context *ctx)
+{
+   if (!can_update(ctx))
+      return;
+
+   enum { JOBS = 3, LEAVES = 2, END_SLOT = 9 };
+   const VkGeometryTypeKHR types[2] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+   };
+   static const struct {
+      struct vk_aabb leaves[2];
+      float expect_base_x;
+      uint32_t plain_exp_x;
+      uint32_t inst_exp_x;
+      uint32_t plain_qhi_x;
+      uint32_t inst_qhi_x;
+   } cases[] = {
+      {
+         /* One-sided far-negative instance + near box at last = 0. */
+         .leaves = {
+            {{-133000048.0f, 0.0f, 0.0f}, {-952.0f, 10.0f, 10.0f}},
+            {{-10.0f, 10.0f, 0.0f}, {0.0f, 20.0f, 10.0f}},
+         },
+         .expect_base_x = -133169152.0f,
+         .plain_exp_x = 147u,
+         .inst_exp_x = 148u,
+         .plain_qhi_x = 127u,
+         .inst_qhi_x = 64u,
+      },
+      {
+         /* FLT_MAX upper bound at e = 249 (last = +inf): no overflow. */
+         .leaves = {
+            {{0x1.fep120f, 0.0f, 0.0f}, {0x1p121f, 10.0f, 10.0f}},
+            {{0x1.ep127f, 0.0f, 0.0f}, {FLT_MAX, 10.0f, 10.0f}},
+         },
+         .expect_base_x = 0x1.fep120f,
+         .plain_exp_x = 249u,
+         .inst_exp_x = 249u,
+         .plain_qhi_x = 64u,
+         .inst_qhi_x = 64u,
+      },
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      for (unsigned t = 0; t < 2; ++t) {
+         const bool instances = types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+         const uint32_t want_exp = instances ? cases[c].inst_exp_x : cases[c].plain_exp_x;
+         const uint32_t want_qhi = instances ? cases[c].inst_qhi_x : cases[c].plain_qhi_x;
+
+         for (unsigned mode = 0; mode < 4; ++mode) {
+            /* mode 0: refit_inner, 1: refit_propagate,
+             * mode 2: refit_top (level loop), 3: refit_top (propagate_top) */
+            const bool deep = mode == 3;
+            if (deep && ctx->subgroup_size < HK_AGX3_REFIT_LEVELS)
+               continue;
+            const uint32_t inner_level = deep ? HK_AGX3_REFIT_LEVELS : 0u;
+            ctx->used = 0;
+
+            uint64_t retained_gpu, refit_gpu, counters_gpu, bounds_gpu, status_gpu;
+            uint64_t image_gpu, header_gpu;
+            uint8_t *retained = alloc_arena(ctx, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES),
+                                            64, &retained_gpu);
+            struct hk_agx3_refit_state *refit =
+               alloc_arena(ctx, sizeof(*refit), 64, &refit_gpu);
+            uint32_t *counters =
+               alloc_arena(ctx, JOBS * sizeof(*counters), 64, &counters_gpu);
+            struct vk_aabb *bounds =
+               alloc_arena(ctx, JOBS * sizeof(*bounds), 64, &bounds_gpu);
+            uint32_t *status =
+               alloc_arena(ctx, (JOBS + 1) * sizeof(*status), 64, &status_gpu);
+            uint64_t *image = alloc_arena(ctx, 2048, 1024, &image_gpu);
+            struct vk_ir_header *header =
+               alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+
+            memset(retained, 0, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES));
+            memset(counters, 0, JOBS * sizeof(*counters));
+            memset(bounds, 0xff, JOBS * sizeof(*bounds));
+            memset(status, 0xff, (JOBS + 1) * sizeof(*status));
+            memset(image, 0xee, 2048);
+            memset(header, 0, sizeof(*header));
+            header->active_leaf_count = LEAVES;
+
+            struct hk_agx3_retained_state *saved =
+               (struct hk_agx3_retained_state *)retained;
+            *saved = (struct hk_agx3_retained_state){
+               .job_count = JOBS,
+               .root_job = 2u,
+               .end_slot = END_SLOT,
+               .depth = 2u,
+               .deepest_level = inner_level,
+               .active_leaves = LEAVES,
+               .leaf_jobs = 2u,
+               .inner_jobs = 1u,
+            };
+            struct hk_agx3_retained_job *records =
+               (struct hk_agx3_retained_job *)(retained + HK_AGX3_RETAINED_STATE_BYTES);
+            const uint32_t leaf_kind =
+               instances ? HK_AGX3_NODE_INSTANCES : HK_AGX3_NODE_LEAF;
+            for (uint32_t i = 0; i < 2; ++i) {
+               records[i] = (struct hk_agx3_retained_job){
+                  .root_slot = 3u + i,
+                  .child_slot = 5u + i,
+                  .kind_count = 1u | (leaf_kind << 4),
+                  .first = i,
+                  .parent = 2u,
+                  .position = i,
+               };
+               bounds[i] = cases[c].leaves[i];
+            }
+            records[2] = (struct hk_agx3_retained_job){
+               .root_slot = 0u,
+               .child_slot = 3u,
+               .kind_count = 2u | (HK_AGX3_NODE_INNER << 4) | (inner_level << 8),
+               .first = 0u,
+               .parent = UINT32_MAX,
+               .position = 2u,
+            };
+            uint32_t *table =
+               (uint32_t *)(retained + HK_AGX3_RETAINED_LEVELS(JOBS, LEAVES));
+            if (!deep) {
+               table[0] = 1u;
+               table[HK_AGX3_REFIT_LEVELS * 2u] = 2u;
+            }
+            *refit = (struct hk_agx3_refit_state){
+               .job_count = JOBS,
+               .retained = retained_gpu,
+               .end_slot = END_SLOT,
+               .leaf_bound = LEAVES,
+            };
+
+            if (mode == 0 || mode == 1) {
+               const struct hk_agx3_refit_args args = {
+                  .retained = retained_gpu,
+                  .header = header_gpu,
+                  .refit = refit_gpu,
+                  .counters = counters_gpu,
+                  .bounds = bounds_gpu,
+                  .output_bvh = image_gpu,
+                  .leaf_bound = LEAVES,
+                  .node_bound = JOBS,
+                  .phase = mode == 0 ? HK_AGX3_REFIT_INNER : HK_AGX3_REFIT_PROPAGATE,
+                  .geometry_type = types[t],
+                  .status = status_gpu,
+                  .level = 0u,
+               };
+               run_refit(ctx, mode == 0 ? ctx->refit_inner : ctx->refit_propagate,
+                         &args, sizeof(args), 1);
+            } else {
+               const struct hk_agx3_refit_top_args top_args = {
+                  .refit = refit_gpu,
+                  .counters = counters_gpu,
+                  .bounds = bounds_gpu,
+                  .output_bvh = image_gpu,
+                  .status = status_gpu,
+                  .envelope_status = status_gpu + JOBS * sizeof(*status),
+                  .header = header_gpu,
+                  .leaf_bound = LEAVES,
+                  .node_bound = JOBS,
+                  .resource_id = 9u,
+                  .geometry_type = types[t],
+                  .top_levels = deep ? HK_AGX3_REFIT_LEVELS : 1u,
+                  .flags = HK_AGX3_REFIT_TOP_NO_LEAVES,
+               };
+               run_refit(ctx, ctx->refit_top, &top_args, sizeof(top_args), 1);
+               assert(status[JOBS] == HK_AGX3_LEAF_SUCCESS);
+            }
+
+            assert(status[2] == HK_AGX3_LEAF_SUCCESS);
+            const uint32_t exp_x = (uint32_t)((image[0] >> 8) & 0xffu);
+            const uint32_t base_x_bits = (uint32_t)((image[1] & 0xffffu) << 16);
+            const uint32_t qhi_x = (uint32_t)((image[1] >> 36) & 127u);
+            float base_x;
+            memcpy(&base_x, &base_x_bits, sizeof(base_x));
+            assert(base_x == cases[c].expect_base_x);
+            assert(exp_x == want_exp);
+            assert(qhi_x == want_qhi);
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2418,6 +2605,7 @@ main(void)
    test_negative_controls(&ctx);
    test_envelope(&ctx, VK_GEOMETRY_TYPE_TRIANGLES_KHR);
    test_envelope(&ctx, VK_GEOMETRY_TYPE_INSTANCES_KHR);
+   test_refit_far_one_sided(&ctx);
 
    printf("hk_gen1_plan_fused: all fused-vs-unfused parity, reference, error and envelope checks passed\n");
    fini(&ctx);

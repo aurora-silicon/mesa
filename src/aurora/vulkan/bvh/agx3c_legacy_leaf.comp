@@ -568,8 +568,10 @@ main()
       bool ok = fit_root(node_lo, node_hi, base, exponent);
       if (ok) {
          vec3 child_lo = my_lo, child_hi = my_hi;
-         if (top_level)
+         if (top_level) {
+            agx3_as_widen_grid(base, node_hi, exponent);
             agx3_as_widen_child(base, exponent, child_lo, child_hi);
+         }
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
                              aabb_kind, base, exponent, child_lo, child_hi, ok);
       }
