@@ -10856,6 +10856,554 @@ test_agx3_trig_branch(unsigned waves)
    return ok;
 }
 
+static nir_def *
+build_heavy_vec4_body(nir_builder *b, nir_def *v, nir_def *seed,
+                      unsigned iters)
+{
+   for (unsigned k = 0; k < iters; ++k) {
+      nir_def *c = nir_imm_float(b, 1.0f + 0.01f * (float)k);
+      v = nir_ffma(b, v, seed, nir_fadd(b, v, c));
+   }
+   return v;
+}
+
+static bool
+test_agx_loop_unroll_options(void)
+{
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3B,
+   };
+   const mesa_shader_stage stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned e = 0; e < ARRAY_SIZE(encs); ++e) {
+      for (unsigned s = 0; s < ARRAY_SIZE(stages); ++s) {
+         if (!agx_get_nir_options(encs[e], stages[s])->keep_loop) {
+            fprintf(stderr, "keep_loop unset for enc=%u stage=%u\n",
+                    encs[e], stages[s]);
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* Heavy 4-iter fragment loop reading <= 32 B of function_temp arrays
+ * (uint[4] + float[4]) stays rolled and compiles with zero scratch/spills.
+ */
+static bool
+test_agx_loop_unroll_small_ro_arrays(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, options, "agx loop small ro arrays");
+   b.shader->info.internal = false;
+
+   nir_variable *ids = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_uint_type(), 4, 0), "ids");
+   nir_variable *wts = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_float_type(), 4, 0), "wts");
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+
+   nir_def *uv = nir_u2f32(&b, nir_load_pixel_coord(&b));
+   nir_def *z = nir_load_frag_coord_z(&b);
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_store_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, ids), k),
+         nir_iadd_imm(&b, nir_f2u32(&b, z), k), 1);
+      nir_store_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, wts), k),
+         nir_fadd_imm(&b, z, 0.25f * (float)k), 1);
+   }
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, z, z, z, z), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *id_v = nir_load_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, ids), i));
+      nir_def *wt_v = nir_load_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, wts), i));
+      nir_def *coord = nir_fadd(&b, uv, nir_u2f32(&b, id_v));
+      nir_def *samp = nir_tex(&b, coord, .dim = GLSL_SAMPLER_DIM_2D,
+                              .dest_type = nir_type_float32);
+      nir_def *v = nir_ffma(&b, samp, wt_v, nir_load_var(&b, acc));
+      v = build_heavy_vec4_body(&b, v, samp, 40);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   fs_store_colour(&b, nir_load_var(&b, acc));
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = agx_nir_has_loop(b.shader) &&
+             loop->control == nir_loop_control_dont_unroll;
+   if (ok) {
+      NIR_PASS(_, b.shader, agx_nir_lower_texture);
+      agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3B);
+      fs_lower(b.shader);
+      NIR_PASS(_, b.shader, agx_nir_lower_texture);
+      struct agx_shader_key key = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part = {0};
+      ok &= agx_compile_shader_nir(b.shader, &key, &part);
+      const struct agx2_stats *st = &part.info.stats;
+      ok &= st->loops == 1 && !st->spills && !st->fills && !st->scratch;
+      if (!ok)
+         agx2_stats_fprintf(stderr, "small_ro_arrays compile", st);
+      free(part.binary);
+   } else {
+      fprintf(stderr, "small_ro_arrays unexpectedly unrolled\n");
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Indexing a > 32 B non-constant-table function_temp array via an affine IV
+ * (i * 3) must allow unrolling so indexed temps don't emit a huge select tree.
+ */
+static bool
+test_agx_loop_unroll_large_nonconst_array(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, options, "agx loop large nonconst array");
+   b.shader->info.internal = false;
+
+   nir_variable *arr = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_float_type(), 48, 0), "arr");
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+
+   nir_def *z = nir_load_frag_coord_z(&b);
+   for (unsigned k = 0; k < 48; ++k) {
+      nir_store_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), k),
+         nir_fadd_imm(&b, z, (float)k), 1);
+   }
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, z, z, z, z), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_imul_imm(&b, i, 3);
+      nir_def *elem = nir_load_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx));
+      nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, acc), elem, 40);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   fs_store_colour(&b, nir_load_var(&b, acc));
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = !agx_nir_has_loop(b.shader);
+   if (!ok)
+      fprintf(stderr, "large_nonconst_array unexpectedly kept rolled\n");
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Dynamically-indexed store_deref to a function_temp array must unroll. */
+static bool
+test_agx_loop_unroll_temp_array_store(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, options, "agx loop temp array store");
+   b.shader->info.internal = false;
+
+   nir_variable *arr = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_float_type(), 4, 0), "arr");
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+
+   nir_def *z = nir_load_frag_coord_z(&b);
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, z, z, z, z), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, acc), z, 40);
+      nir_store_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), i),
+         nir_channel(&b, v, 0), 1);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *s = nir_load_deref(
+      &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 2));
+   fs_store_colour(&b, nir_fadd(&b, nir_load_var(&b, acc), s));
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = !agx_nir_has_loop(b.shader);
+   if (!ok)
+      fprintf(stderr, "temp_array_store unexpectedly kept rolled\n");
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Heavy compute loop reading a > 32 B constant-initialized function_temp table
+ * (which nir_opt_large_constants lowers to load_constant) stays rolled on both
+ * AGX2 and AGX3.
+ */
+static bool
+test_agx_loop_unroll_const_table_compute(enum agx_isa_encoding enc)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(enc, MESA_SHADER_COMPUTE);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, options, "agx loop const table compute");
+   b.shader->info.internal = false;
+
+   nir_variable *tbl = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_float_type(), 64, 0), "tbl");
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+
+   for (unsigned k = 0; k < 64; ++k) {
+      nir_store_deref(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tbl), k),
+         nir_imm_float(&b, 0.125f * (float)(k + 1)), 1);
+   }
+   nir_def *gid = nir_u2f32(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, gid, gid, gid, gid), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *c = nir_load_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, tbl),
+                                   nir_imul_imm(&b, i, 2)));
+      nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, acc), c, 40);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x1000));
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = agx_nir_has_loop(b.shader) &&
+             loop->control == nir_loop_control_dont_unroll;
+   if (!ok)
+      fprintf(stderr, "const_table_compute(enc=%u) unexpectedly unrolled\n", enc);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Loops with >= 32 loop-carried header PHI scalar components must unroll to
+ * avoid spilling across the back-edge.
+ */
+static bool
+test_agx_loop_unroll_header_phis(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX2, MESA_SHADER_COMPUTE);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, options, "agx loop header phis");
+   b.shader->info.internal = false;
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *accs[9];
+   nir_def *gid = nir_u2f32(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   for (unsigned a = 0; a < ARRAY_SIZE(accs); ++a) {
+      accs[a] = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+      nir_def *init = nir_fadd_imm(&b, gid, (float)a);
+      nir_store_var(&b, accs[a], nir_vec4(&b, init, init, init, init), 0xf);
+   }
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      for (unsigned a = 0; a < ARRAY_SIZE(accs); ++a) {
+         nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, accs[a]), gid, 5);
+         nir_store_var(&b, accs[a], v, 0xf);
+      }
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *sum = nir_load_var(&b, accs[0]);
+   for (unsigned a = 1; a < ARRAY_SIZE(accs); ++a)
+      sum = nir_fadd(&b, sum, nir_load_var(&b, accs[a]));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000));
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = !agx_nir_has_loop(b.shader);
+   if (!ok)
+      fprintf(stderr, "header_phis unexpectedly kept rolled\n");
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Loops with >= 12 IV-switched runtime-value bcsels must unroll, whereas
+ * IV-switched constant-leaf select trees do not count against the budget.
+ */
+static bool
+test_agx_loop_unroll_iv_bcsels(bool const_leaves)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, options, "agx loop iv bcsels");
+   b.shader->info.internal = false;
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_def *gid = nir_u2f32(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, gid, gid, gid, gid), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *sel_sum = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < 16; ++k) {
+         nir_def *a = const_leaves ? nir_imm_float(&b, 1.0f + (float)k)
+                                   : nir_fadd_imm(&b, gid, (float)k);
+         nir_def *c = const_leaves ? nir_imm_float(&b, 2.0f + (float)k)
+                                   : nir_fadd_imm(&b, gid, 100.0f + (float)k);
+         nir_def *picked = nir_bcsel(&b, nir_ieq_imm(&b, i, k & 3), a, c);
+         sel_sum = nir_fadd(&b, sel_sum, picked);
+      }
+      nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, acc), sel_sum, 40);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x1000));
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = agx_nir_has_loop(b.shader) == const_leaves;
+   if (ok && const_leaves)
+      ok &= loop->control == nir_loop_control_dont_unroll;
+   if (!ok)
+      fprintf(stderr, "iv_bcsels(const=%d) mismatch\n", const_leaves);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Short exact loop (<= 4 trips) with >= 8 loop-IV-indexed UBO loads must
+ * unroll so preamble hoisting sees constant UBO offsets.
+ */
+static bool
+test_agx_loop_unroll_preamble_ubo(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, options, "agx loop preamble ubo");
+   b.shader->info.internal = false;
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_def *z = nir_load_frag_coord_z(&b);
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, z, z, z, z), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *base_off = nir_imul_imm(&b, i, 128);
+      nir_def *v = nir_load_var(&b, acc);
+      for (unsigned k = 0; k < 8; ++k) {
+         nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                   nir_iadd_imm(&b, base_off, k * 16),
+                                   .align_mul = 16, .range_base = 0,
+                                   .range = ~0u);
+         v = nir_fadd(&b, v, u);
+      }
+      v = build_heavy_vec4_body(&b, v, z, 40);
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   fs_store_colour(&b, nir_load_var(&b, acc));
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+
+   bool ok = !agx_nir_has_loop(b.shader);
+   if (!ok)
+      fprintf(stderr, "preamble_ubo unexpectedly kept rolled\n");
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Complex (early-exit) loops use tighter caps on compute too, while 1-trip
+ * do { ... } while (false) wrapper loops always unroll.
+ */
+static bool
+test_agx_loop_unroll_complex_and_wrapper(void)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX2, MESA_SHADER_COMPUTE);
+
+   /* 1. Complex early-exit loop (~640 ops > 512 complex cap, < 1024 exact). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, options, "agx loop complex early exit");
+   b.shader->info.internal = false;
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_def *gid = nir_u2f32(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_vec4(&b, gid, gid, gid, gid), 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge_imm(&b, i, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *v = build_heavy_vec4_body(&b, nir_load_var(&b, acc), gid, 20);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, v, 0), 0.0f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_store_var(&b, acc, v, 0xf);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x1000));
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+   bool complex_ok = agx_nir_has_loop(b.shader) &&
+                     loop->control == nir_loop_control_dont_unroll;
+   if (!complex_ok)
+      fprintf(stderr, "complex early-exit loop unexpectedly unrolled\n");
+   ralloc_free(b.shader);
+   if (!complex_ok)
+      return false;
+
+   /* 2. Single-trip do { ... break; } while (true) wrapper always unrolls. */
+   nir_builder b2 = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, options, "agx loop wrapper");
+   b2.shader->info.internal = false;
+   nir_variable *acc2 = nir_local_variable_create(b2.impl, glsl_vec4_type(), "acc");
+   nir_def *gid2 = nir_u2f32(&b2, nir_channel(&b2, nir_load_global_invocation_id(&b2, 32), 0));
+   nir_store_var(&b2, acc2, nir_vec4(&b2, gid2, gid2, gid2, gid2), 0xf);
+   nir_loop *wloop = nir_push_loop(&b2);
+   {
+      nir_def *v = build_heavy_vec4_body(&b2, nir_load_var(&b2, acc2), gid2, 60);
+      nir_store_var(&b2, acc2, v, 0xf);
+      nir_jump(&b2, nir_jump_break);
+   }
+   nir_pop_loop(&b2, wloop);
+   nir_store_global(&b2, nir_load_var(&b2, acc2), nir_imm_int64(&b2, 0x1000));
+
+   nir_lower_vars_to_ssa(b2.shader);
+   nir_opt_copy_prop(b2.shader);
+   nir_opt_dce(b2.shader);
+   nir_opt_loop_unroll(b2.shader);
+   bool wrapper_ok = !agx_nir_has_loop(b2.shader);
+   if (!wrapper_ok)
+      fprintf(stderr, "single-trip wrapper loop unexpectedly kept rolled\n");
+   ralloc_free(b2.shader);
+   return wrapper_ok;
+}
+
+static bool
+test_agx_loop_unroll_bounds(void)
+{
+   glsl_type_singleton_init_or_ref();
+   bool ok = test_agx_loop_unroll_options() &&
+             test_agx_loop_unroll_small_ro_arrays() &&
+             test_agx_loop_unroll_large_nonconst_array() &&
+             test_agx_loop_unroll_temp_array_store() &&
+             test_agx_loop_unroll_const_table_compute(AGX_ISA_ENCODING_AGX2) &&
+             test_agx_loop_unroll_const_table_compute(AGX_ISA_ENCODING_AGX3B) &&
+             test_agx_loop_unroll_header_phis() &&
+             test_agx_loop_unroll_iv_bcsels(false) &&
+             test_agx_loop_unroll_iv_bcsels(true) &&
+             test_agx_loop_unroll_preamble_ubo() &&
+             test_agx_loop_unroll_complex_and_wrapper();
+   glsl_type_singleton_decref();
+   return ok;
+}
+
 static bool
 test_agx3_graphics_costs(void)
 {
@@ -13033,6 +13581,7 @@ main(int argc, char **argv)
    RUN(test_agx3_heavy_branch_loop_unroll_limit);
    RUN(test_agx3b_quadrant_fold);
    RUN(test_agx3_graphics_costs);
+   RUN(test_agx_loop_unroll_bounds);
    RUN(test_g17c_txf_layer_saturation);
    RUN(test_gen9_hw_txf_bounds);
    RUN(test_gen10_and_gen9_image_load_layer_bounds);
