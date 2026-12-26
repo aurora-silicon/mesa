@@ -721,7 +721,8 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        uniform >= 256)
       return false;
 
-   if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   if (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
         I->op == AGX_OPCODE_ST_VARY && s == 1) ||
        ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&

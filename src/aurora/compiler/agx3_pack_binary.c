@@ -1251,7 +1251,8 @@ agx3_map_vary_location(enum agx_interpolation interpolation,
 static bool
 agx3_vary_uniform32(enum agx_isa_encoding enc, agx_index index)
 {
-   return enc == AGX_ISA_ENCODING_AGX3B && index.type == AGX_INDEX_UNIFORM &&
+   return (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+          index.type == AGX_INDEX_UNIFORM &&
           index.size == AGX_SIZE_32 && agx_channels(index) == 1 &&
           !index.memory && !index.abs && !index.neg && !(index.value & 1) &&
           index.value < 512;
@@ -1260,7 +1261,8 @@ agx3_vary_uniform32(enum agx_isa_encoding enc, agx_index index)
 static bool
 agx3_vary_imm32(enum agx_isa_encoding enc, agx_index index)
 {
-   return enc == AGX_ISA_ENCODING_AGX3B && index.type == AGX_INDEX_IMMEDIATE &&
+   return (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+          index.type == AGX_INDEX_IMMEDIATE &&
           index.size == AGX_SIZE_32 && agx_channels(index) == 1 &&
           !index.memory && !index.abs && !index.neg;
 }
@@ -1597,9 +1599,10 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       if ((I->op != AGX_OPCODE_ST_VARY_MUL_AGX3 && !fma) ||
           I->nr_srcs != (fma ? 4 : 3))
          return false;
-      const bool agx3b = enc == AGX_ISA_ENCODING_AGX3B;
+      const bool agx3_full = enc == AGX_ISA_ENCODING_AGX3B ||
+                             enc == AGX_ISA_ENCODING_AGX3C;
       bool ok = false;
-      if (agx3b) {
+      if (agx3_full) {
          const bool is_fadd =
             fma && I->src[1].type == AGX_INDEX_IMMEDIATE && !I->src[1].abs &&
             !I->src[1].neg && !I->src[1].memory &&

@@ -20932,35 +20932,19 @@ agx3_sink_vertex_outputs(agx_context *ctx)
    return true;
 }
 
-static bool
-agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
-{
-   if (agx_channels(x) != 1 || x.abs || x.neg || x.memory)
-      return false;
-   if (x.size != AGX_SIZE_32)
-      return false;
-   /* The staged FFMA names its aligned 32-bit uniform with an 8-bit half index. */
-   return x.type == AGX_INDEX_NORMAL ||
-          (allow_uniform && x.type == AGX_INDEX_UNIFORM &&
-           !(x.value & 1) && x.value < 256);
-}
-
-/* Write a vertex output's FMUL or FFMA straight into the staging file and
- * store it from there, as native vertex programs do (agx3_stage_vertex_alu:
- * a staged FMUL, a uniform*register+register FFMA and an all-register FFMA),
+/* Write a vertex output's immediate, FADD, FMUL, or FFMA straight into the
+ * staging file and store it from there, as native vertex programs do,
  * instead of computing it into a GPR and copying that into the staging file.
- * Each fusion removes one COPY. The ALU moves down to the store, where its
- * register sources are still available: SSA sources dominate their use.
+ * Each fusion removes one COPY (and for immediates, one mov_imm + GPR). The
+ * ALU moves down to the store, where its register sources are still
+ * available: SSA sources dominate their use.
  *
  * Only a producer whose sole use is the store is fused, and only operands the
- * native forms take: scalar 32-bit registers without modifiers, and for FFMA
- * a uniform first multiplicand (the multiplicands commute). Run after
- * agx3_sink_vertex_outputs, which recognizes plain stores only. */
+ * native staging forms take. Run after agx3_sink_vertex_outputs, which
+ * recognizes plain stores only. */
 static bool
 agx3_fuse_vertex_output_alu(agx_context *ctx)
 {
-   /* ST_VARY_FMA/MUL_AGX3 are the G17P vertex-output forms; native M5
-    * terrain vertex mains use the same three (agx3_stage_vertex_alu). */
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
        ctx->stage != MESA_SHADER_VERTEX || ctx->is_preamble)
@@ -20997,9 +20981,8 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
           value.memory)
          continue;
 
-      const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       agx_instr *P = defs[value.value];
-      if (is_agx3b && P && P->op == AGX_OPCODE_MOV_IMM && P->nr_dests == 1 &&
+      if (P && P->op == AGX_OPCODE_MOV_IMM && P->nr_dests == 1 &&
           P->dest[0].size == AGX_SIZE_32 && agx_channels(P->dest[0]) == 1) {
          I->src[1] = agx_immediate32((uint32_t)P->imm);
          if (--uses[value.value] == 0)
@@ -21012,8 +20995,9 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
          continue;
       if (!P ||
           (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA &&
-           (!is_agx3b || P->op != AGX_OPCODE_FADD)) ||
-          P->nr_dests != 1 || (!is_agx3b && P->saturate) ||
+           P->op != AGX_OPCODE_FADD) ||
+          (P->op == AGX_OPCODE_FADD && P->round_toward_zero) ||
+          P->nr_dests != 1 ||
           P->dest[0].size != AGX_SIZE_32 || agx_channels(P->dest[0]) != 1)
          continue;
 
@@ -21022,53 +21006,40 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
       agx_index b = add ? P->src[0] : P->src[1];
       agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
-      if (is_agx3b) {
-         const unsigned count = P->op == AGX_OPCODE_FFMA ? 3 : 2;
-         unsigned regs = 0, uniforms = 0, imms = 0;
-         bool ok = P->nr_srcs == count;
-         for (unsigned s = 0; ok && s < count; ++s) {
-            const agx_index src = P->src[s];
-            if (agx_channels(src) != 1 || src.memory) {
-               ok = false;
-            } else if (src.type == AGX_INDEX_IMMEDIATE) {
-               ok = src.size == AGX_SIZE_16 && !src.abs && !src.neg &&
-                    src.value < 256;
-               imms++;
-            } else if (src.type == AGX_INDEX_UNIFORM) {
-               ok = immutable_uniforms && src.size == AGX_SIZE_32 &&
-                    !(src.value & 1) && src.value < 512;
-               uniforms++;
-            } else if (src.type == AGX_INDEX_NORMAL) {
-               ok = src.size == AGX_SIZE_32;
-               regs++;
-            } else {
-               ok = false;
-            }
-         }
-         if (!ok || regs == 0)
-            continue;
-         if (add) {
-            if (uniforms > 1 || imms > 1)
-               continue;
-         } else if (P->op == AGX_OPCODE_FMUL) {
-            if (imms > 1)
-               continue;
+      const unsigned count = P->op == AGX_OPCODE_FFMA ? 3 : 2;
+      unsigned regs = 0, uniforms = 0, imms = 0;
+      bool ok = P->nr_srcs == count;
+      for (unsigned s = 0; ok && s < count; ++s) {
+         const agx_index src = P->src[s];
+         if (agx_channels(src) != 1 || src.memory) {
+            ok = false;
+         } else if (src.type == AGX_INDEX_IMMEDIATE) {
+            ok = src.size == AGX_SIZE_16 && !src.abs && !src.neg &&
+                 src.value < 256;
+            imms++;
+         } else if (src.type == AGX_INDEX_UNIFORM) {
+            ok = immutable_uniforms && src.size == AGX_SIZE_32 &&
+                 !(src.value & 1) && src.value < 512;
+            uniforms++;
+         } else if (src.type == AGX_INDEX_NORMAL) {
+            ok = src.size == AGX_SIZE_32;
+            regs++;
          } else {
-            if (imms > 2 ||
-                (P->src[0].type != AGX_INDEX_NORMAL &&
-                 P->src[1].type != AGX_INDEX_NORMAL))
-               continue;
+            ok = false;
          }
+      }
+      if (!ok || regs == 0)
+         continue;
+      if (add) {
+         if (uniforms > 1 || imms > 1)
+            continue;
+      } else if (P->op == AGX_OPCODE_FMUL) {
+         if (imms > 1)
+            continue;
       } else {
-         if (P->op == AGX_OPCODE_FFMA && b.type == AGX_INDEX_UNIFORM &&
-             a.type == AGX_INDEX_NORMAL) {
-            agx_index t = a;
-            a = b;
-            b = t;
-         }
-         if (!agx3_vertex_alu_operand(a, fma) ||
-             !agx3_vertex_alu_operand(b, false) ||
-             (fma && !agx3_vertex_alu_operand(c, false)))
+         if (imms > 2 ||
+             (P->src[0].type != AGX_INDEX_NORMAL &&
+              P->src[1].type != AGX_INDEX_NORMAL))
             continue;
       }
 
