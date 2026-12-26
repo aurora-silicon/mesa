@@ -242,6 +242,7 @@ struct hk_device {
    /* Sticky across queues and recordings, including cached shaders. */
    uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
    bool cover_physical_writes;
+   uint32_t cover_physical_writes_causes; /* Atomic bitmask of hk_cover_phys_cause. */
    bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
@@ -497,6 +498,16 @@ struct hk_device {
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
+      /* Hotness-prioritized Tier-1 scheduler state (lists and next_seq are
+       * guarded by pause_mtx; use_epoch and hot_*_pending are also read
+       * locklessly by command recording and cooperative preemption checks). */
+      bool sched_lists_init;
+      struct list_head new_pending;
+      struct list_head recover_pending;
+      uint64_t next_seq;
+      uint32_t use_epoch;
+      uint32_t hot_new_pending;
+      uint32_t hot_recover_pending;
    } reopt;
 
    struct hk_descriptor_table occlusion_queries;
@@ -1301,6 +1312,15 @@ void hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
                                          int delta);
 bool hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev,
                                        uint16_t raw_index);
+
+/* GPU-private internal allocations (never CPU-mapped and never accessed by
+ * ASC firmware) opt into GPU L2 + SLC write-back caching whenever the kernel
+ * UAPI supports cached VM binds. */
+static inline enum agx_bo_flags
+hk_device_gpu_only_bo_flags(const struct hk_device *dev)
+{
+   return agx_has_gpu_cached_binds(&dev->dev) ? AGX_BO_GPU_CACHED : 0;
+}
 
 static inline struct agx_scratch *
 hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)

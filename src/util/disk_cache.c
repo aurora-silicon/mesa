@@ -36,33 +36,78 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "util/compress.h"
 #include "util/crc32.h"
+#include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_queue.h"
 #include "disk_cache.h"
 
-#define WIN_CACHE_MAGIC   0x31435341u /* "ASC1" */
-#define WIN_CACHE_VERSION 1u
+#define WIN_DB_MAGIC              0x32445341u /* "ASD2" */
+#define WIN_DB_VERSION            2u
+#define WIN_DB_NUM_SHARDS         8u
+#define WIN_DB_FLAG_COMPRESSED    (1u << 0)
+#define WIN_CACHE_DEFAULT_SIZE    (UINT64_C(1) << 30) /* 1 GiB */
+#define WIN_CACHE_MIN_SIZE        (UINT64_C(256) * 1024u)
 #define WIN_CACHE_MAX_ENTRY_BYTES (16u * 1024u * 1024u)
 
-struct win_cache_header {
+struct win_db_file_header {
    uint32_t magic;
    uint32_t version;
+   uint64_t uuid;
+};
+
+struct win_db_idx_entry {
+   cache_key key;
+   uint64_t db_offset;
+   uint64_t atime_ns;
+   uint32_t db_record_size;
+   uint32_t entry_crc;
+};
+
+struct win_db_data_header {
+   uint32_t magic;
+   uint32_t flags;
    uint32_t driver_blob_size;
-   uint32_t payload_size;
-   uint32_t crc32;
-   uint32_t reserved;
+   uint32_t uncompressed_size;
+   uint32_t stored_size;
+   uint32_t payload_crc32;
+   cache_key key;
+};
+
+struct win_db_mem_entry {
+   cache_key key;
+   uint64_t db_offset;
+   uint64_t idx_offset;
+   uint64_t atime_ns;
+   uint32_t db_record_size;
+   bool evicted;
+};
+
+struct win_db_shard {
+   SRWLOCK lock;
+   HANDLE h_idx;
+   HANDLE h_db;
+   uint64_t uuid;
+   uint64_t loaded_idx_offset;
+   void *mem_ctx;
+   struct hash_table *index_ht;
 };
 
 struct disk_cache {
    WCHAR root_dir[MAX_PATH];
    bool has_disk;
+   uint64_t max_size;
    SRWLOCK queue_lock;
    struct util_queue cache_queue;
    bool queue_init;
+   SRWLOCK in_flight_lock;
+   struct hash_table *in_flight_table;
+   struct win_db_shard shards[WIN_DB_NUM_SHARDS];
    uint8_t *driver_keys_blob;
    size_t driver_keys_blob_size;
    disk_cache_put_cb blob_put_cb;
@@ -75,7 +120,49 @@ struct win_put_job {
    void *data;
    size_t size;
    bool free_data;
+   bool cancelled;
 };
+
+static uint32_t
+win_cache_key_hash(const void *key)
+{
+   uint32_t h;
+   memcpy(&h, key, sizeof(h));
+   return h;
+}
+
+static bool
+win_cache_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(cache_key)) == 0;
+}
+
+static bool
+win_cache_key_is_zero(const cache_key key)
+{
+   for (size_t i = 0; i < sizeof(cache_key); ++i) {
+      if (key[i] != 0)
+         return false;
+   }
+   return true;
+}
+
+static uint32_t
+win_idx_entry_crc(const struct win_db_idx_entry *e)
+{
+   return util_hash_crc32(e, offsetof(struct win_db_idx_entry, entry_crc));
+}
+
+static uint64_t
+win_db_generate_uuid(void)
+{
+   static volatile LONG64 seq = 0;
+   uint64_t n = (uint64_t)InterlockedIncrement64(&seq);
+   uint64_t t = (uint64_t)os_time_get_nano();
+   uint64_t pid = (uint64_t)GetCurrentProcessId();
+   uint64_t u = t ^ (pid << 32) ^ (n * UINT64_C(0x9e3779b97f4a7c15));
+   return u ? u : 1u;
+}
 
 static bool
 win_cache_disabled(void)
@@ -87,6 +174,51 @@ win_cache_disabled(void)
    if (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0))
       return true;
    return false;
+}
+
+static uint64_t
+win_parse_max_size(uint64_t default_size)
+{
+   const char *s = getenv("MESA_SHADER_CACHE_MAX_SIZE");
+   if (!s || !s[0])
+      s = getenv("MESA_GLSL_CACHE_MAX_SIZE");
+#ifdef MESA_SHADER_CACHE_MAX_SIZE
+   if (!s || !s[0])
+      s = MESA_SHADER_CACHE_MAX_SIZE;
+#endif
+   uint64_t max_size = 0;
+   if (s && s[0]) {
+      char *end = NULL;
+      unsigned long long val = strtoull(s, &end, 10);
+      if (end != s && val > 0) {
+         uint64_t mult;
+         switch (*end) {
+         case 'K':
+         case 'k':
+            mult = UINT64_C(1024);
+            break;
+         case 'M':
+         case 'm':
+            mult = UINT64_C(1024) * 1024u;
+            break;
+         case '\0':
+         case 'G':
+         case 'g':
+         default:
+            mult = UINT64_C(1024) * 1024u * 1024u;
+            break;
+         }
+         if (val > UINT64_MAX / mult)
+            max_size = UINT64_MAX;
+         else
+            max_size = (uint64_t)val * mult;
+      }
+   }
+   if (max_size == 0)
+      max_size = default_size ? default_size : WIN_CACHE_DEFAULT_SIZE;
+   if (max_size < WIN_CACHE_MIN_SIZE)
+      max_size = WIN_CACHE_MIN_SIZE;
+   return max_size;
 }
 
 static PSECURITY_DESCRIPTOR
@@ -242,14 +374,11 @@ win_mkdir_recursive_sa(const WCHAR *dir, LPSECURITY_ATTRIBUTES sa)
 }
 
 static bool
-win_mkdir_recursive(const WCHAR *dir)
+win_dir_writable_ex(const WCHAR *dir, bool shared_appcontainer,
+                    HANDLE *out_shard0_idx)
 {
-   return win_mkdir_recursive_sa(dir, NULL);
-}
-
-static bool
-win_dir_writable_ex(const WCHAR *dir, bool shared_appcontainer)
-{
+   if (out_shard0_idx)
+      *out_shard0_idx = INVALID_HANDLE_VALUE;
    PSECURITY_DESCRIPTOR sd = shared_appcontainer ? win_create_shared_dir_sd() : NULL;
    SECURITY_ATTRIBUTES sa;
    LPSECURITY_ATTRIBUTES psa = NULL;
@@ -264,28 +393,36 @@ win_dir_writable_ex(const WCHAR *dir, bool shared_appcontainer)
       LocalFree(sd);
    if (!created)
       return false;
-   WCHAR probe[MAX_PATH];
-   int n = _snwprintf(probe, MAX_PATH, L"%ls\\.probe_%lu_%lu",
-                      dir, (unsigned long)GetCurrentProcessId(),
-                      (unsigned long)GetCurrentThreadId());
+
+   /* Open the persistent shard-0 index directly instead of creating and
+    * deleting a transient .probe_* file on every process init, eliminating
+    * NTFS/Defender churn while still validating real write access under
+    * AppContainer/LPAC sandboxes. */
+   WCHAR idx0[MAX_PATH];
+   int n = _snwprintf(idx0, MAX_PATH, L"%ls\\aurora_cache_0.idx", dir);
    if (n <= 0 || n >= MAX_PATH)
       return false;
-   HANDLE h = CreateFileW(probe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+   HANDLE h = CreateFileW(idx0, GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
    if (h == INVALID_HANDLE_VALUE)
       return false;
-   CloseHandle(h);
+   if (out_shard0_idx)
+      *out_shard0_idx = h;
+   else
+      CloseHandle(h);
    return true;
 }
 
 static bool
-win_dir_writable(const WCHAR *dir)
+win_dir_writable(const WCHAR *dir, HANDLE *out_shard0_idx)
 {
-   return win_dir_writable_ex(dir, false);
+   return win_dir_writable_ex(dir, false, out_shard0_idx);
 }
 
 static bool
-win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
+win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name,
+                   HANDLE *out_shard0_idx)
 {
    const WCHAR *leaf = L"AuroraShaderCache";
    WCHAR custom_w[96];
@@ -298,7 +435,7 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
    WCHAR env_dir[MAX_PATH];
    DWORD n = GetEnvironmentVariableW(L"MESA_SHADER_CACHE_DIR", env_dir, MAX_PATH);
    if (n > 0 && n < MAX_PATH - 40) {
-      if (win_dir_writable(env_dir)) {
+      if (win_dir_writable(env_dir, out_shard0_idx)) {
          wcscpy(out, env_dir);
          return true;
       }
@@ -313,7 +450,7 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
    if (n > 0 && n < MAX_PATH - 64) {
       WCHAR cand[MAX_PATH];
       int wn = _snwprintf(cand, MAX_PATH, L"%ls\\%ls", env_dir, leaf);
-      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand, out_shard0_idx)) {
          wcscpy(out, cand);
          return true;
       }
@@ -324,13 +461,15 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
    if (n > 0 && n < MAX_PATH - 80) {
       WCHAR cand[MAX_PATH];
       int wn = _snwprintf(cand, MAX_PATH, L"%ls\\AuroraSilicon\\%ls", progdata, leaf);
-      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable_ex(cand, true)) {
+      if (wn > 0 && wn < MAX_PATH - 80 &&
+          win_dir_writable_ex(cand, true, out_shard0_idx)) {
          wcscpy(out, cand);
          return true;
       }
    }
 
-   if (win_dir_writable_ex(L"C:\\ProgramData\\AuroraSilicon\\ShaderCache", true)) {
+   if (win_dir_writable_ex(L"C:\\ProgramData\\AuroraSilicon\\ShaderCache",
+                           true, out_shard0_idx)) {
       wcscpy(out, L"C:\\ProgramData\\AuroraSilicon\\ShaderCache");
       return true;
    }
@@ -342,7 +481,7 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
          temp_dir[--n] = L'\0';
       WCHAR cand[MAX_PATH];
       int wn = _snwprintf(cand, MAX_PATH, L"%ls\\%ls", temp_dir, leaf);
-      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand)) {
+      if (wn > 0 && wn < MAX_PATH - 80 && win_dir_writable(cand, out_shard0_idx)) {
          wcscpy(out, cand);
          return true;
       }
@@ -351,26 +490,44 @@ win_pick_cache_dir(WCHAR out[MAX_PATH], const char *custom_name)
 }
 
 static bool
-win_key_path(const struct disk_cache *cache, const cache_key key,
-             WCHAR bucket_out[MAX_PATH], WCHAR file_out[MAX_PATH])
+win_file_seek(HANDLE h, uint64_t offset)
 {
-   static const WCHAR hex[16] = L"0123456789abcdef";
-   WCHAR khex[CACHE_KEY_SIZE * 2 + 1];
-   for (size_t i = 0; i < CACHE_KEY_SIZE; ++i) {
-      khex[i * 2]     = hex[(key[i] >> 4) & 0xf];
-      khex[i * 2 + 1] = hex[key[i] & 0xf];
-   }
-   khex[CACHE_KEY_SIZE * 2] = L'\0';
+   LARGE_INTEGER li;
+   li.QuadPart = (LONGLONG)offset;
+   return SetFilePointerEx(h, li, NULL, FILE_BEGIN) != 0;
+}
 
-   if (bucket_out) {
-      int bn = _snwprintf(bucket_out, MAX_PATH, L"%ls\\%lc%lc",
-                          cache->root_dir, khex[0], khex[1]);
-      if (bn <= 0 || bn >= MAX_PATH)
-         return false;
-   }
-   int fn = _snwprintf(file_out, MAX_PATH, L"%ls\\%lc%lc\\%ls.bin",
-                       cache->root_dir, khex[0], khex[1], khex + 2);
-   return fn > 0 && fn < MAX_PATH - 32;
+static bool
+win_file_size(HANDLE h, uint64_t *out_size)
+{
+   LARGE_INTEGER li;
+   if (!GetFileSizeEx(h, &li) || li.QuadPart < 0)
+      return false;
+   *out_size = (uint64_t)li.QuadPart;
+   return true;
+}
+
+static bool
+win_file_truncate(HANDLE h, uint64_t size)
+{
+   return win_file_seek(h, size) && SetEndOfFile(h) != 0;
+}
+
+static bool
+win_file_lock(HANDLE h, bool exclusive)
+{
+   OVERLAPPED ov;
+   memset(&ov, 0, sizeof(ov));
+   return LockFileEx(h, exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u,
+                     0u, MAXDWORD, MAXDWORD, &ov) != 0;
+}
+
+static void
+win_file_unlock(HANDLE h)
+{
+   OVERLAPPED ov;
+   memset(&ov, 0, sizeof(ov));
+   (void)UnlockFileEx(h, 0u, MAXDWORD, MAXDWORD, &ov);
 }
 
 static bool
@@ -404,12 +561,513 @@ win_read_all(HANDLE h, void *buf, size_t size)
 }
 
 static void
+win_db_shard_clear_index_locked(struct win_db_shard *shard)
+{
+   if (shard->index_ht)
+      _mesa_hash_table_clear(shard->index_ht, NULL);
+   if (shard->mem_ctx) {
+      ralloc_free(shard->mem_ctx);
+      shard->mem_ctx = NULL;
+   }
+   shard->loaded_idx_offset = sizeof(struct win_db_file_header);
+}
+
+static bool
+win_db_shard_ensure_handles_locked(struct disk_cache *cache, unsigned shard_idx)
+{
+   struct win_db_shard *shard = &cache->shards[shard_idx];
+   if (shard->h_idx == INVALID_HANDLE_VALUE) {
+      WCHAR path[MAX_PATH];
+      int n = _snwprintf(path, MAX_PATH, L"%ls\\aurora_cache_%u.idx",
+                         cache->root_dir, shard_idx);
+      if (n <= 0 || n >= MAX_PATH)
+         return false;
+      shard->h_idx = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (shard->h_idx == INVALID_HANDLE_VALUE)
+         return false;
+   }
+   if (shard->h_db == INVALID_HANDLE_VALUE) {
+      WCHAR path[MAX_PATH];
+      int n = _snwprintf(path, MAX_PATH, L"%ls\\aurora_cache_%u.db",
+                         cache->root_dir, shard_idx);
+      if (n <= 0 || n >= MAX_PATH)
+         return false;
+      shard->h_db = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (shard->h_db == INVALID_HANDLE_VALUE)
+         return false;
+   }
+   if (!shard->index_ht) {
+      shard->index_ht = _mesa_hash_table_create(NULL, win_cache_key_hash,
+                                                win_cache_key_equal);
+      if (!shard->index_ht)
+         return false;
+   }
+   return true;
+}
+
+static bool
+win_db_write_header(HANDLE h, uint64_t uuid, bool truncate)
+{
+   struct win_db_file_header hdr = {
+      .magic = WIN_DB_MAGIC,
+      .version = WIN_DB_VERSION,
+      .uuid = uuid,
+   };
+   if (!win_file_seek(h, 0) || !win_write_all(h, &hdr, sizeof(hdr)))
+      return false;
+   if (truncate && !win_file_truncate(h, sizeof(hdr)))
+      return false;
+   return true;
+}
+
+static bool
+win_db_read_header(HANDLE h, struct win_db_file_header *hdr)
+{
+   if (!win_file_seek(h, 0) || !win_read_all(h, hdr, sizeof(*hdr)))
+      return false;
+   return hdr->magic == WIN_DB_MAGIC &&
+          hdr->version == WIN_DB_VERSION &&
+          hdr->uuid != 0u;
+}
+
+static bool
+win_db_shard_reset_locked(struct win_db_shard *shard)
+{
+   uint64_t new_uuid = win_db_generate_uuid();
+   win_db_shard_clear_index_locked(shard);
+   shard->uuid = 0;
+   if (!win_db_write_header(shard->h_db, new_uuid, true) ||
+       !win_db_write_header(shard->h_idx, new_uuid, true))
+      return false;
+   shard->uuid = new_uuid;
+   shard->loaded_idx_offset = sizeof(struct win_db_file_header);
+   return true;
+}
+
+static bool
+win_db_shard_load_entries_locked(struct win_db_shard *shard,
+                                 uint64_t idx_size, uint64_t db_size,
+                                 bool full_reload)
+{
+   if (full_reload)
+      win_db_shard_clear_index_locked(shard);
+
+   if (!shard->mem_ctx) {
+      shard->mem_ctx = ralloc_context(NULL);
+      if (!shard->mem_ctx)
+         return false;
+   }
+
+   if (idx_size < shard->loaded_idx_offset)
+      return false;
+
+   uint64_t remaining = idx_size - shard->loaded_idx_offset;
+   uint64_t count = remaining / sizeof(struct win_db_idx_entry);
+   if (count == 0)
+      return true;
+
+   if (!win_file_seek(shard->h_idx, shard->loaded_idx_offset))
+      return false;
+
+   struct win_db_idx_entry batch[256];
+   uint64_t cur_off = shard->loaded_idx_offset;
+   while (count > 0) {
+      uint64_t n = count > 256u ? 256u : count;
+      if (!win_read_all(shard->h_idx, batch, (size_t)(n * sizeof(batch[0]))))
+         return false;
+      for (uint64_t i = 0; i < n; ++i) {
+         const struct win_db_idx_entry *e = &batch[i];
+         if (e->entry_crc != win_idx_entry_crc(e))
+            return false;
+         if (e->db_record_size == 0 ||
+             e->db_offset < sizeof(struct win_db_file_header) ||
+             e->db_offset > db_size ||
+             e->db_record_size > db_size - e->db_offset)
+            return false;
+
+         if (!win_cache_key_is_zero(e->key)) {
+            struct win_db_mem_entry *me =
+               ralloc(shard->mem_ctx, struct win_db_mem_entry);
+            if (!me)
+               return false;
+            memcpy(me->key, e->key, sizeof(cache_key));
+            me->db_offset = e->db_offset;
+            me->idx_offset = cur_off;
+            me->atime_ns = e->atime_ns;
+            me->db_record_size = e->db_record_size;
+            me->evicted = false;
+            _mesa_hash_table_insert(shard->index_ht, me->key, me);
+         }
+         cur_off += sizeof(struct win_db_idx_entry);
+      }
+      count -= n;
+   }
+   shard->loaded_idx_offset = cur_off;
+   return true;
+}
+
+static bool
+win_db_shard_sync_locked(struct win_db_shard *shard, bool exclusive,
+                         uint64_t *out_db_size, uint64_t *out_idx_size)
+{
+   uint64_t db_size = 0, idx_size = 0;
+   if (!win_file_size(shard->h_db, &db_size) ||
+       !win_file_size(shard->h_idx, &idx_size))
+      return false;
+
+   struct win_db_file_header db_hdr, idx_hdr;
+   bool headers_ok =
+      db_size >= sizeof(db_hdr) &&
+      idx_size >= sizeof(idx_hdr) &&
+      win_db_read_header(shard->h_db, &db_hdr) &&
+      win_db_read_header(shard->h_idx, &idx_hdr) &&
+      db_hdr.uuid == idx_hdr.uuid;
+
+   if (!headers_ok) {
+      if (!exclusive)
+         return false;
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      if (out_db_size)
+         *out_db_size = sizeof(struct win_db_file_header);
+      if (out_idx_size)
+         *out_idx_size = sizeof(struct win_db_file_header);
+      return true;
+   }
+
+   bool full_reload = (shard->uuid != idx_hdr.uuid) ||
+                      (idx_size < shard->loaded_idx_offset);
+   if (full_reload)
+      shard->uuid = idx_hdr.uuid;
+
+   /* Trim any trailing partial index record left by a crashed writer. */
+   uint64_t tail_rem = (idx_size - sizeof(idx_hdr)) % sizeof(struct win_db_idx_entry);
+   if (tail_rem != 0) {
+      idx_size -= tail_rem;
+      if (exclusive)
+         (void)win_file_truncate(shard->h_idx, idx_size);
+   }
+
+   if (!win_db_shard_load_entries_locked(shard, idx_size, db_size, full_reload)) {
+      if (!exclusive)
+         return false;
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      db_size = sizeof(struct win_db_file_header);
+      idx_size = sizeof(struct win_db_file_header);
+   }
+
+   if (out_db_size)
+      *out_db_size = db_size;
+   if (out_idx_size)
+      *out_idx_size = idx_size;
+   return true;
+}
+
+static int
+win_db_cmp_lru(const void *a, const void *b)
+{
+   const struct win_db_mem_entry *ea = *(const struct win_db_mem_entry *const *)a;
+   const struct win_db_mem_entry *eb = *(const struct win_db_mem_entry *const *)b;
+   if (ea->atime_ns < eb->atime_ns)
+      return -1;
+   if (ea->atime_ns > eb->atime_ns)
+      return 1;
+   return 0;
+}
+
+static int
+win_db_cmp_offset(const void *a, const void *b)
+{
+   const struct win_db_mem_entry *ea = *(const struct win_db_mem_entry *const *)a;
+   const struct win_db_mem_entry *eb = *(const struct win_db_mem_entry *const *)b;
+   if (ea->db_offset < eb->db_offset)
+      return -1;
+   if (ea->db_offset > eb->db_offset)
+      return 1;
+   return 0;
+}
+
+static bool
+win_db_shard_compact_locked(struct win_db_shard *shard,
+                            uint64_t shard_max_size,
+                            uint64_t need_bytes,
+                            uint64_t *out_db_size)
+{
+   uint64_t db_size = 0, idx_size = 0;
+   if (!win_file_size(shard->h_db, &db_size) ||
+       !win_file_size(shard->h_idx, &idx_size)) {
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      *out_db_size = sizeof(struct win_db_file_header);
+      return true;
+   }
+
+   /* Reload the full index so tombstones written by other processes are
+    * excluded, while preserving in-process LRU atime updates from recent
+    * disk_cache_get() hits. */
+   struct hash_table *old_ht = shard->index_ht;
+   void *old_ctx = shard->mem_ctx;
+   struct hash_table *new_ht =
+      _mesa_hash_table_create(NULL, win_cache_key_hash, win_cache_key_equal);
+   if (!new_ht)
+      return false;
+   shard->index_ht = new_ht;
+   shard->mem_ctx = NULL;
+   shard->loaded_idx_offset = sizeof(struct win_db_file_header);
+
+   if (!win_db_shard_load_entries_locked(shard, idx_size, db_size, false)) {
+      if (old_ht)
+         _mesa_hash_table_destroy(old_ht, NULL);
+      if (old_ctx)
+         ralloc_free(old_ctx);
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      *out_db_size = sizeof(struct win_db_file_header);
+      return true;
+   }
+
+   if (old_ht) {
+      hash_table_foreach(shard->index_ht, he) {
+         struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
+         struct hash_entry *ohe = _mesa_hash_table_search(old_ht, me->key);
+         if (ohe) {
+            const struct win_db_mem_entry *ome =
+               (const struct win_db_mem_entry *)ohe->data;
+            if (ome->atime_ns > me->atime_ns)
+               me->atime_ns = ome->atime_ns;
+         }
+      }
+      _mesa_hash_table_destroy(old_ht, NULL);
+   }
+   if (old_ctx)
+      ralloc_free(old_ctx);
+
+   uint32_t num_entries = _mesa_hash_table_num_entries(shard->index_ht);
+   if (num_entries == 0) {
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      *out_db_size = sizeof(struct win_db_file_header);
+      return true;
+   }
+
+   struct win_db_mem_entry **entries =
+      (struct win_db_mem_entry **)malloc(num_entries * sizeof(*entries));
+   if (!entries)
+      return false;
+
+   uint32_t i = 0;
+   uint64_t live_bytes = 0;
+   uint32_t max_rec = 0;
+   hash_table_foreach(shard->index_ht, he) {
+      struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
+      me->evicted = false;
+      entries[i++] = me;
+      live_bytes += me->db_record_size;
+      if (me->db_record_size > max_rec)
+         max_rec = me->db_record_size;
+   }
+   num_entries = i;
+
+   /* Target freeing at least 1/3 of shard_max_size (or need_bytes) so
+    * compaction amortizes to O(1) per entry. */
+   uint64_t target_limit = shard_max_size - (shard_max_size / 3u);
+   if (shard_max_size > need_bytes + sizeof(struct win_db_file_header)) {
+      uint64_t fit_limit = shard_max_size - need_bytes - sizeof(struct win_db_file_header);
+      if (fit_limit < target_limit)
+         target_limit = fit_limit;
+   } else {
+      target_limit = 0;
+   }
+
+   qsort(entries, num_entries, sizeof(*entries), win_db_cmp_lru);
+   uint64_t keep_bytes = live_bytes;
+   for (i = 0; i < num_entries && keep_bytes > target_limit; ++i) {
+      entries[i]->evicted = true;
+      keep_bytes -= entries[i]->db_record_size;
+   }
+
+   qsort(entries, num_entries, sizeof(*entries), win_db_cmp_offset);
+
+   uint8_t *copy_buf = max_rec ? (uint8_t *)malloc(max_rec) : NULL;
+   if (max_rec && !copy_buf) {
+      free(entries);
+      return false;
+   }
+
+   /* Invalidate headers (uuid = 0) before in-place compaction so any crash
+    * mid-compaction auto-repairs cleanly on next access. */
+   if (!win_db_write_header(shard->h_db, 0u, false) ||
+       !win_db_write_header(shard->h_idx, 0u, false)) {
+      free(copy_buf);
+      free(entries);
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      *out_db_size = sizeof(struct win_db_file_header);
+      return true;
+   }
+
+   uint64_t write_db_off = sizeof(struct win_db_file_header);
+   uint64_t write_idx_off = sizeof(struct win_db_file_header);
+   bool ok = true;
+
+   for (i = 0; i < num_entries; ++i) {
+      struct win_db_mem_entry *me = entries[i];
+      if (me->evicted)
+         continue;
+      if (me->db_offset < write_db_off) {
+         ok = false;
+         break;
+      }
+      if (me->db_offset != write_db_off) {
+         if (!win_file_seek(shard->h_db, me->db_offset) ||
+             !win_read_all(shard->h_db, copy_buf, me->db_record_size) ||
+             !win_file_seek(shard->h_db, write_db_off) ||
+             !win_write_all(shard->h_db, copy_buf, me->db_record_size)) {
+            ok = false;
+            break;
+         }
+      }
+
+      struct win_db_idx_entry ie;
+      memcpy(ie.key, me->key, sizeof(cache_key));
+      ie.db_offset = write_db_off;
+      ie.atime_ns = me->atime_ns;
+      ie.db_record_size = me->db_record_size;
+      ie.entry_crc = win_idx_entry_crc(&ie);
+      if (!win_file_seek(shard->h_idx, write_idx_off) ||
+          !win_write_all(shard->h_idx, &ie, sizeof(ie))) {
+         ok = false;
+         break;
+      }
+
+      write_db_off += me->db_record_size;
+      write_idx_off += sizeof(ie);
+   }
+
+   free(copy_buf);
+   free(entries);
+
+   if (ok) {
+      ok = win_file_truncate(shard->h_db, write_db_off) &&
+           win_file_truncate(shard->h_idx, write_idx_off);
+   }
+
+   if (ok) {
+      uint64_t new_uuid = win_db_generate_uuid();
+      ok = win_db_write_header(shard->h_db, new_uuid, false) &&
+           win_db_write_header(shard->h_idx, new_uuid, false);
+      if (ok) {
+         shard->uuid = new_uuid;
+         if (!win_db_shard_load_entries_locked(shard, write_idx_off, write_db_off, true))
+            ok = false;
+      }
+   }
+
+   if (!ok) {
+      if (!win_db_shard_reset_locked(shard))
+         return false;
+      write_db_off = sizeof(struct win_db_file_header);
+   }
+
+   *out_db_size = write_db_off;
+   return true;
+}
+
+static void
+win_in_flight_add(struct disk_cache *cache, struct win_put_job *j)
+{
+   if (cache->blob_put_cb || !j->data || j->size == 0)
+      return;
+   AcquireSRWLockExclusive(&cache->in_flight_lock);
+   if (!cache->in_flight_table) {
+      cache->in_flight_table =
+         _mesa_hash_table_create(NULL, win_cache_key_hash, win_cache_key_equal);
+   }
+   if (cache->in_flight_table) {
+      struct hash_entry *he = _mesa_hash_table_search(cache->in_flight_table, j->key);
+      if (he) {
+         struct win_put_job *prev = (struct win_put_job *)he->data;
+         p_atomic_set(&prev->cancelled, true);
+      }
+      _mesa_hash_table_insert(cache->in_flight_table, j->key, j);
+   }
+   ReleaseSRWLockExclusive(&cache->in_flight_lock);
+}
+
+static void
+win_in_flight_remove_job(struct disk_cache *cache, struct win_put_job *j)
+{
+   AcquireSRWLockExclusive(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he = _mesa_hash_table_search(cache->in_flight_table, j->key);
+      if (he && he->data == j)
+         _mesa_hash_table_remove(cache->in_flight_table, he);
+   }
+   ReleaseSRWLockExclusive(&cache->in_flight_lock);
+}
+
+static void
+win_in_flight_remove_key(struct disk_cache *cache, const cache_key key)
+{
+   AcquireSRWLockExclusive(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he = _mesa_hash_table_search(cache->in_flight_table, key);
+      if (he) {
+         struct win_put_job *j = (struct win_put_job *)he->data;
+         p_atomic_set(&j->cancelled, true);
+         _mesa_hash_table_remove(cache->in_flight_table, he);
+      }
+   }
+   ReleaseSRWLockExclusive(&cache->in_flight_lock);
+}
+
+static void *
+win_in_flight_get(struct disk_cache *cache, const cache_key key, size_t *size)
+{
+   void *buf = NULL;
+   AcquireSRWLockShared(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he = _mesa_hash_table_search(cache->in_flight_table, key);
+      if (he) {
+         struct win_put_job *j = (struct win_put_job *)he->data;
+         buf = malloc(j->size);
+         if (buf) {
+            memcpy(buf, j->data, j->size);
+            if (size)
+               *size = j->size;
+         }
+      }
+   }
+   ReleaseSRWLockShared(&cache->in_flight_lock);
+   return buf;
+}
+
+static bool
+win_in_flight_has_key(struct disk_cache *cache, const cache_key key)
+{
+   bool found = false;
+   AcquireSRWLockShared(&cache->in_flight_lock);
+   if (cache->in_flight_table)
+      found = _mesa_hash_table_search(cache->in_flight_table, key) != NULL;
+   ReleaseSRWLockShared(&cache->in_flight_lock);
+   return found;
+}
+
+static void
 win_cache_put_exec(void *job, void *gdata, int thread_index)
 {
    (void)gdata;
    (void)thread_index;
    struct win_put_job *j = (struct win_put_job *)job;
    struct disk_cache *cache = j->cache;
+
+   if (p_atomic_read(&j->cancelled))
+      return;
 
    if (cache->blob_put_cb) {
       cache->blob_put_cb(j->key, CACHE_KEY_SIZE, j->data, (signed long)j->size);
@@ -418,42 +1076,144 @@ win_cache_put_exec(void *job, void *gdata, int thread_index)
    if (!cache->has_disk || j->size == 0 || j->size > WIN_CACHE_MAX_ENTRY_BYTES)
       return;
 
-   WCHAR bucket[MAX_PATH], dst_path[MAX_PATH], tmp_path[MAX_PATH];
-   if (!win_key_path(cache, j->key, bucket, dst_path))
-      return;
-   CreateDirectoryW(bucket, NULL);
+   /* Compress payload outside the shard lock so writer threads scale cleanly. */
+   const void *stored_ptr = j->data;
+   size_t stored_size = j->size;
+   uint32_t flags = 0u;
+   uint8_t *compressed = NULL;
 
-   int tn = _snwprintf(tmp_path, MAX_PATH, L"%ls.%lu.%lu.tmp",
-                       dst_path, (unsigned long)GetCurrentProcessId(),
-                       (unsigned long)GetCurrentThreadId());
-   if (tn <= 0 || tn >= MAX_PATH)
-      return;
-
-   struct win_cache_header hdr;
-   hdr.magic = WIN_CACHE_MAGIC;
-   hdr.version = WIN_CACHE_VERSION;
-   hdr.driver_blob_size = (uint32_t)cache->driver_keys_blob_size;
-   hdr.payload_size = (uint32_t)j->size;
-   hdr.crc32 = util_hash_crc32(j->data, j->size);
-   hdr.reserved = 0u;
-
-   HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                          FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h == INVALID_HANDLE_VALUE)
-      return;
-
-   bool ok = win_write_all(h, &hdr, sizeof(hdr)) &&
-             (cache->driver_keys_blob_size == 0 ||
-              win_write_all(h, cache->driver_keys_blob, cache->driver_keys_blob_size)) &&
-             win_write_all(h, j->data, j->size);
-   CloseHandle(h);
-
-   if (ok) {
-      if (!MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING))
-         DeleteFileW(tmp_path);
-   } else {
-      DeleteFileW(tmp_path);
+#ifdef HAVE_COMPRESSION
+   if (j->size >= 64u) {
+      size_t max_buf = util_compress_max_compressed_len(j->size);
+      compressed = (uint8_t *)malloc(max_buf);
+      if (compressed) {
+         size_t csz = util_compress_deflate((const uint8_t *)j->data, j->size,
+                                            compressed, max_buf);
+         if (csz > 0 && csz < j->size) {
+            stored_ptr = compressed;
+            stored_size = csz;
+            flags |= WIN_DB_FLAG_COMPRESSED;
+         } else {
+            free(compressed);
+            compressed = NULL;
+         }
+      }
    }
+#endif
+
+   struct win_db_data_header dhdr;
+   dhdr.magic = WIN_DB_MAGIC;
+   dhdr.flags = flags;
+   dhdr.driver_blob_size = (uint32_t)cache->driver_keys_blob_size;
+   dhdr.uncompressed_size = (uint32_t)j->size;
+   dhdr.stored_size = (uint32_t)stored_size;
+   dhdr.payload_crc32 = util_hash_crc32(stored_ptr, stored_size);
+   memcpy(dhdr.key, j->key, sizeof(cache_key));
+
+   uint64_t record_size = sizeof(dhdr) + cache->driver_keys_blob_size + stored_size;
+   uint64_t shard_max = cache->max_size / WIN_DB_NUM_SHARDS;
+   if (record_size > UINT32_MAX ||
+       sizeof(struct win_db_file_header) + record_size > shard_max) {
+      free(compressed);
+      return;
+   }
+
+   unsigned shard_idx = j->key[0] & (WIN_DB_NUM_SHARDS - 1u);
+   struct win_db_shard *shard = &cache->shards[shard_idx];
+
+   AcquireSRWLockExclusive(&shard->lock);
+   if (p_atomic_read(&j->cancelled) ||
+       !win_db_shard_ensure_handles_locked(cache, shard_idx)) {
+      ReleaseSRWLockExclusive(&shard->lock);
+      free(compressed);
+      return;
+   }
+
+   if (!win_file_lock(shard->h_idx, true)) {
+      ReleaseSRWLockExclusive(&shard->lock);
+      free(compressed);
+      return;
+   }
+
+   uint64_t db_size = 0, idx_size = 0;
+   if (!win_db_shard_sync_locked(shard, true, &db_size, &idx_size))
+      goto out_unlock;
+
+   /* If an entry with this key already exists (e.g. Borealis Tier-1 reopt
+    * replacing a Tier-0 binary under the same key), tombstone the old slot
+    * before appending the updated record (matching POSIX atomic rename). */
+   struct hash_entry *existing = _mesa_hash_table_search(shard->index_ht, j->key);
+   if (existing) {
+      struct win_db_mem_entry *old_me = (struct win_db_mem_entry *)existing->data;
+      struct win_db_idx_entry tomb;
+      memset(&tomb, 0, sizeof(tomb));
+      tomb.db_offset = old_me->db_offset;
+      tomb.db_record_size = old_me->db_record_size;
+      tomb.entry_crc = win_idx_entry_crc(&tomb);
+      if (win_file_seek(shard->h_idx, old_me->idx_offset))
+         (void)win_write_all(shard->h_idx, &tomb, sizeof(tomb));
+      uint32_t zero_magic = 0u;
+      if (win_file_seek(shard->h_db, old_me->db_offset))
+         (void)win_write_all(shard->h_db, &zero_magic, sizeof(zero_magic));
+      _mesa_hash_table_remove(shard->index_ht, existing);
+   }
+
+   if (db_size + record_size > shard_max) {
+      if (!win_db_shard_compact_locked(shard, shard_max, record_size, &db_size))
+         goto out_unlock;
+      if (!win_file_size(shard->h_idx, &idx_size))
+         goto out_unlock;
+      if (db_size + record_size > shard_max)
+         goto out_unlock;
+   }
+
+   /* Write data record first, then append fixed-size CRC'd index entry last
+    * so a mid-write crash leaves no dangling index reference. */
+   if (!win_file_seek(shard->h_db, db_size) ||
+       !win_write_all(shard->h_db, &dhdr, sizeof(dhdr)) ||
+       (cache->driver_keys_blob_size > 0 &&
+        !win_write_all(shard->h_db, cache->driver_keys_blob,
+                       cache->driver_keys_blob_size)) ||
+       !win_write_all(shard->h_db, stored_ptr, stored_size)) {
+      (void)win_file_truncate(shard->h_db, db_size);
+      goto out_unlock;
+   }
+
+   struct win_db_idx_entry ie;
+   memcpy(ie.key, j->key, sizeof(cache_key));
+   ie.db_offset = db_size;
+   ie.atime_ns = (uint64_t)os_time_get_nano();
+   ie.db_record_size = (uint32_t)record_size;
+   ie.entry_crc = win_idx_entry_crc(&ie);
+
+   if (!win_file_seek(shard->h_idx, idx_size) ||
+       !win_write_all(shard->h_idx, &ie, sizeof(ie))) {
+      (void)win_file_truncate(shard->h_idx, idx_size);
+      (void)win_file_truncate(shard->h_db, db_size);
+      goto out_unlock;
+   }
+
+   if (!shard->mem_ctx)
+      shard->mem_ctx = ralloc_context(NULL);
+   if (shard->mem_ctx) {
+      struct win_db_mem_entry *me =
+         ralloc(shard->mem_ctx, struct win_db_mem_entry);
+      if (me) {
+         memcpy(me->key, ie.key, sizeof(cache_key));
+         me->db_offset = ie.db_offset;
+         me->idx_offset = idx_size;
+         me->atime_ns = ie.atime_ns;
+         me->db_record_size = ie.db_record_size;
+         me->evicted = false;
+         _mesa_hash_table_insert(shard->index_ht, me->key, me);
+      }
+   }
+   shard->loaded_idx_offset = idx_size + sizeof(ie);
+
+out_unlock:
+   win_file_unlock(shard->h_idx);
+   ReleaseSRWLockExclusive(&shard->lock);
+   free(compressed);
 }
 
 static void
@@ -462,6 +1222,7 @@ win_cache_put_cleanup(void *job, void *gdata, int thread_index)
    (void)gdata;
    (void)thread_index;
    struct win_put_job *j = (struct win_put_job *)job;
+   win_in_flight_remove_job(j->cache, j);
    if (j->free_data)
       free(j->data);
    free(j);
@@ -486,12 +1247,12 @@ win_cache_ensure_queue(struct disk_cache *cache)
    return ok;
 }
 
-struct disk_cache *
-disk_cache_create_custom(const char *gpu_name, const char *driver_id,
-                         uint64_t driver_flags, const char *cache_dir_name,
-                         uint32_t max_size)
+static struct disk_cache *
+win_disk_cache_create_internal(const char *gpu_name, const char *driver_id,
+                               uint64_t driver_flags,
+                               const char *cache_dir_name,
+                               uint64_t default_size)
 {
-   (void)max_size;
    if (win_cache_disabled())
       return NULL;
 
@@ -499,12 +1260,21 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
    if (!cache)
       return NULL;
    InitializeSRWLock(&cache->queue_lock);
+   InitializeSRWLock(&cache->in_flight_lock);
+   for (unsigned s = 0; s < WIN_DB_NUM_SHARDS; ++s) {
+      InitializeSRWLock(&cache->shards[s].lock);
+      cache->shards[s].h_idx = INVALID_HANDLE_VALUE;
+      cache->shards[s].h_db = INVALID_HANDLE_VALUE;
+      cache->shards[s].loaded_idx_offset = sizeof(struct win_db_file_header);
+   }
+
+   cache->max_size = win_parse_max_size(default_size);
 
    const char *gpu = gpu_name ? gpu_name : "";
    const char *drv = driver_id ? driver_id : "";
    size_t gpu_sz = strlen(gpu) + 1;
    size_t drv_sz = strlen(drv) + 1;
-   uint8_t ver = 1;
+   uint8_t ver = WIN_DB_VERSION;
    uint8_t ptr_sz = (uint8_t)sizeof(void *);
    size_t blob_sz = sizeof(ver) + sizeof(ptr_sz) + gpu_sz + drv_sz + sizeof(driver_flags);
    cache->driver_keys_blob = ralloc_size(cache, blob_sz);
@@ -520,7 +1290,13 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
    memcpy(p, &driver_flags, sizeof(driver_flags));
    cache->driver_keys_blob_size = blob_sz;
 
-   cache->has_disk = win_pick_cache_dir(cache->root_dir, cache_dir_name);
+   HANDLE shard0_idx = INVALID_HANDLE_VALUE;
+   cache->has_disk = win_pick_cache_dir(cache->root_dir, cache_dir_name, &shard0_idx);
+   if (cache->has_disk && shard0_idx != INVALID_HANDLE_VALUE)
+      cache->shards[0].h_idx = shard0_idx;
+   else if (shard0_idx != INVALID_HANDLE_VALUE)
+      CloseHandle(shard0_idx);
+
    /* Defer cache_queue thread creation until the first disk_cache_put() so
     * read-only tools (e.g. vulkaninfo / furmark --vkinfo) spawn zero extra
     * threads that could race DLL_PROCESS_DETACH on abrupt process exit. */
@@ -528,18 +1304,30 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
 }
 
 struct disk_cache *
+disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+                         uint64_t driver_flags, const char *cache_dir_name,
+                         uint32_t max_size)
+{
+   return win_disk_cache_create_internal(gpu_name, driver_id, driver_flags,
+                                         cache_dir_name,
+                                         max_size ? (uint64_t)max_size : WIN_CACHE_DEFAULT_SIZE);
+}
+
+struct disk_cache *
 disk_cache_create(const char *gpu_name, const char *driver_id,
                   uint64_t driver_flags)
 {
-   return disk_cache_create_custom(gpu_name, driver_id, driver_flags, NULL, 0);
+   return win_disk_cache_create_internal(gpu_name, driver_id, driver_flags,
+                                         NULL, WIN_CACHE_DEFAULT_SIZE);
 }
 
 struct disk_cache *
 disk_cache_create_with_default_size(const char *gpu_name, const char *driver_id,
                                     uint64_t driver_flags, uint64_t default_size)
 {
-   (void)default_size;
-   return disk_cache_create_custom(gpu_name, driver_id, driver_flags, NULL, 0);
+   return win_disk_cache_create_internal(gpu_name, driver_id, driver_flags,
+                                         NULL,
+                                         default_size ? default_size : WIN_CACHE_DEFAULT_SIZE);
 }
 
 void
@@ -551,6 +1339,34 @@ disk_cache_destroy(struct disk_cache *cache)
       util_queue_finish(&cache->cache_queue);
       util_queue_destroy(&cache->cache_queue);
       cache->queue_init = false;
+   }
+   AcquireSRWLockExclusive(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      _mesa_hash_table_destroy(cache->in_flight_table, NULL);
+      cache->in_flight_table = NULL;
+   }
+   ReleaseSRWLockExclusive(&cache->in_flight_lock);
+
+   for (unsigned s = 0; s < WIN_DB_NUM_SHARDS; ++s) {
+      struct win_db_shard *shard = &cache->shards[s];
+      AcquireSRWLockExclusive(&shard->lock);
+      if (shard->index_ht) {
+         _mesa_hash_table_destroy(shard->index_ht, NULL);
+         shard->index_ht = NULL;
+      }
+      if (shard->mem_ctx) {
+         ralloc_free(shard->mem_ctx);
+         shard->mem_ctx = NULL;
+      }
+      if (shard->h_db != INVALID_HANDLE_VALUE) {
+         CloseHandle(shard->h_db);
+         shard->h_db = INVALID_HANDLE_VALUE;
+      }
+      if (shard->h_idx != INVALID_HANDLE_VALUE) {
+         CloseHandle(shard->h_idx);
+         shard->h_idx = INVALID_HANDLE_VALUE;
+      }
+      ReleaseSRWLockExclusive(&shard->lock);
    }
    ralloc_free(cache);
 }
@@ -565,11 +1381,45 @@ disk_cache_wait_for_idle(struct disk_cache *cache)
 void
 disk_cache_remove(struct disk_cache *cache, const cache_key key)
 {
-   if (!cache || !cache->has_disk)
+   if (!cache)
       return;
-   WCHAR dst_path[MAX_PATH];
-   if (win_key_path(cache, key, NULL, dst_path))
-      DeleteFileW(dst_path);
+   win_in_flight_remove_key(cache, key);
+   if (!cache->has_disk)
+      return;
+
+   unsigned shard_idx = key[0] & (WIN_DB_NUM_SHARDS - 1u);
+   struct win_db_shard *shard = &cache->shards[shard_idx];
+
+   AcquireSRWLockExclusive(&shard->lock);
+   if (!win_db_shard_ensure_handles_locked(cache, shard_idx) ||
+       !win_file_lock(shard->h_idx, true)) {
+      ReleaseSRWLockExclusive(&shard->lock);
+      return;
+   }
+
+   if (win_db_shard_sync_locked(shard, true, NULL, NULL)) {
+      struct hash_entry *he = _mesa_hash_table_search(shard->index_ht, key);
+      if (he) {
+         struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
+         /* Write an all-zero tombstone in .idx and clear the 4-byte magic in
+          * .db so other processes with a cached index entry immediately see a
+          * miss without forcing a full index reload. */
+         struct win_db_idx_entry tomb;
+         memset(&tomb, 0, sizeof(tomb));
+         tomb.db_offset = me->db_offset;
+         tomb.db_record_size = me->db_record_size;
+         tomb.entry_crc = win_idx_entry_crc(&tomb);
+         if (win_file_seek(shard->h_idx, me->idx_offset))
+            (void)win_write_all(shard->h_idx, &tomb, sizeof(tomb));
+         uint32_t zero_magic = 0u;
+         if (win_file_seek(shard->h_db, me->db_offset))
+            (void)win_write_all(shard->h_db, &zero_magic, sizeof(zero_magic));
+         _mesa_hash_table_remove(shard->index_ht, he);
+      }
+   }
+
+   win_file_unlock(shard->h_idx);
+   ReleaseSRWLockExclusive(&shard->lock);
 }
 
 static void
@@ -596,6 +1446,7 @@ win_cache_put_common(struct disk_cache *cache, const cache_key key,
    j->cache = cache;
    memcpy(j->key, key, CACHE_KEY_SIZE);
    j->size = size;
+   j->cancelled = false;
    if (take_ownership) {
       j->data = data;
       j->free_data = true;
@@ -604,6 +1455,7 @@ win_cache_put_common(struct disk_cache *cache, const cache_key key,
       memcpy(j->data, data, size);
       j->free_data = false;
    }
+   win_in_flight_add(cache, j);
    util_queue_add_job(&cache->cache_queue, j, NULL,
                       win_cache_put_exec, win_cache_put_cleanup, size);
 }
@@ -650,64 +1502,119 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
       return buf;
    }
 
+   /* Fast RAM hit for entries still queued on the async disk$ writer queue. */
+   void *in_flight = win_in_flight_get(cache, key, size);
+   if (in_flight)
+      return in_flight;
+
    if (!cache->has_disk)
       return NULL;
 
-   WCHAR dst_path[MAX_PATH];
-   if (!win_key_path(cache, key, NULL, dst_path))
-      return NULL;
+   unsigned shard_idx = key[0] & (WIN_DB_NUM_SHARDS - 1u);
+   struct win_db_shard *shard = &cache->shards[shard_idx];
+   void *result = NULL;
+   uint32_t out_uncomp_size = 0;
 
-   HANDLE h = CreateFileW(dst_path, GENERIC_READ,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                          NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h == INVALID_HANDLE_VALUE)
-      return NULL;
-
-   struct win_cache_header hdr;
-   if (!win_read_all(h, &hdr, sizeof(hdr)) ||
-       hdr.magic != WIN_CACHE_MAGIC ||
-       hdr.version != WIN_CACHE_VERSION ||
-       hdr.driver_blob_size != cache->driver_keys_blob_size ||
-       hdr.payload_size == 0 ||
-       hdr.payload_size > WIN_CACHE_MAX_ENTRY_BYTES) {
-      CloseHandle(h);
+   AcquireSRWLockExclusive(&shard->lock);
+   if (!win_db_shard_ensure_handles_locked(cache, shard_idx) ||
+       !win_file_lock(shard->h_idx, false)) {
+      ReleaseSRWLockExclusive(&shard->lock);
       return NULL;
    }
 
-   if (hdr.driver_blob_size > 0) {
+   uint64_t db_size = 0, idx_size = 0;
+   if (!win_db_shard_sync_locked(shard, false, &db_size, &idx_size))
+      goto out_unlock;
+
+   struct hash_entry *he = _mesa_hash_table_search(shard->index_ht, key);
+   if (!he)
+      goto out_unlock;
+
+   struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
+   if (me->db_offset + me->db_record_size > db_size ||
+       me->db_record_size < sizeof(struct win_db_data_header)) {
+      _mesa_hash_table_remove(shard->index_ht, he);
+      goto out_unlock;
+   }
+
+   struct win_db_data_header dhdr;
+   if (!win_file_seek(shard->h_db, me->db_offset) ||
+       !win_read_all(shard->h_db, &dhdr, sizeof(dhdr)) ||
+       dhdr.magic != WIN_DB_MAGIC ||
+       memcmp(dhdr.key, key, sizeof(cache_key)) != 0 ||
+       dhdr.driver_blob_size != cache->driver_keys_blob_size ||
+       dhdr.uncompressed_size == 0 ||
+       dhdr.uncompressed_size > WIN_CACHE_MAX_ENTRY_BYTES ||
+       dhdr.stored_size == 0 ||
+       dhdr.stored_size > WIN_CACHE_MAX_ENTRY_BYTES ||
+       (uint64_t)sizeof(dhdr) + dhdr.driver_blob_size + dhdr.stored_size != me->db_record_size) {
+      /* Tombstoned or invalidated entry: drop stale in-memory entry. */
+      _mesa_hash_table_remove(shard->index_ht, he);
+      goto out_unlock;
+   }
+
+   if (dhdr.driver_blob_size > 0) {
       uint8_t stack_blob[256];
-      uint8_t *blob_buf = (hdr.driver_blob_size <= sizeof(stack_blob))
+      uint8_t *blob_buf = (dhdr.driver_blob_size <= sizeof(stack_blob))
                              ? stack_blob
-                             : (uint8_t *)malloc(hdr.driver_blob_size);
-      if (!blob_buf) {
-         CloseHandle(h);
-         return NULL;
-      }
-      bool ok = win_read_all(h, blob_buf, hdr.driver_blob_size) &&
-                memcmp(blob_buf, cache->driver_keys_blob, hdr.driver_blob_size) == 0;
+                             : (uint8_t *)malloc(dhdr.driver_blob_size);
+      if (!blob_buf)
+         goto out_unlock;
+      bool blob_ok = win_read_all(shard->h_db, blob_buf, dhdr.driver_blob_size) &&
+                     memcmp(blob_buf, cache->driver_keys_blob, dhdr.driver_blob_size) == 0;
       if (blob_buf != stack_blob)
          free(blob_buf);
-      if (!ok) {
-         CloseHandle(h);
-         return NULL;
+      if (!blob_ok)
+         goto out_unlock;
+   }
+
+   uint8_t *stored_buf = (uint8_t *)malloc(dhdr.stored_size);
+   if (!stored_buf)
+      goto out_unlock;
+
+   bool read_ok = win_read_all(shard->h_db, stored_buf, dhdr.stored_size) &&
+                  util_hash_crc32(stored_buf, dhdr.stored_size) == dhdr.payload_crc32;
+   if (!read_ok) {
+      free(stored_buf);
+      goto out_unlock;
+   }
+
+   me->atime_ns = (uint64_t)os_time_get_nano();
+
+   /* Release file and shard locks before inflating on CPU. */
+   win_file_unlock(shard->h_idx);
+   ReleaseSRWLockExclusive(&shard->lock);
+
+   if (dhdr.flags & WIN_DB_FLAG_COMPRESSED) {
+#ifdef HAVE_COMPRESSION
+      uint8_t *uncomp = (uint8_t *)malloc(dhdr.uncompressed_size);
+      if (uncomp &&
+          util_compress_inflate(stored_buf, dhdr.stored_size,
+                                uncomp, dhdr.uncompressed_size)) {
+         result = uncomp;
+         out_uncomp_size = dhdr.uncompressed_size;
+      } else {
+         free(uncomp);
+      }
+#endif
+      free(stored_buf);
+   } else {
+      if (dhdr.stored_size == dhdr.uncompressed_size) {
+         result = stored_buf;
+         out_uncomp_size = dhdr.uncompressed_size;
+      } else {
+         free(stored_buf);
       }
    }
 
-   void *payload = malloc(hdr.payload_size);
-   if (!payload) {
-      CloseHandle(h);
-      return NULL;
-   }
-   bool ok = win_read_all(h, payload, hdr.payload_size);
-   CloseHandle(h);
-   if (!ok || util_hash_crc32(payload, hdr.payload_size) != hdr.crc32) {
-      free(payload);
-      return NULL;
-   }
+   if (result && size)
+      *size = out_uncomp_size;
+   return result;
 
-   if (size)
-      *size = hdr.payload_size;
-   return payload;
+out_unlock:
+   win_file_unlock(shard->h_idx);
+   ReleaseSRWLockExclusive(&shard->lock);
+   return NULL;
 }
 
 void
@@ -720,12 +1627,44 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
 bool
 disk_cache_has_key(struct disk_cache *cache, const cache_key key)
 {
-   if (!cache || !cache->has_disk)
+   if (!cache)
       return false;
-   WCHAR dst_path[MAX_PATH];
-   if (!win_key_path(cache, key, NULL, dst_path))
+   if (cache->blob_get_cb) {
+      uint8_t marker = 0;
+      return cache->blob_get_cb(key, CACHE_KEY_SIZE, &marker, sizeof(marker)) > 0;
+   }
+   if (win_in_flight_has_key(cache, key))
+      return true;
+   if (!cache->has_disk)
       return false;
-   return GetFileAttributesW(dst_path) != INVALID_FILE_ATTRIBUTES;
+
+   unsigned shard_idx = key[0] & (WIN_DB_NUM_SHARDS - 1u);
+   struct win_db_shard *shard = &cache->shards[shard_idx];
+   bool found = false;
+
+   AcquireSRWLockExclusive(&shard->lock);
+   if (win_db_shard_ensure_handles_locked(cache, shard_idx) &&
+       win_file_lock(shard->h_idx, false)) {
+      uint64_t db_size = 0, idx_size = 0;
+      if (win_db_shard_sync_locked(shard, false, &db_size, &idx_size)) {
+         struct hash_entry *he = _mesa_hash_table_search(shard->index_ht, key);
+         if (he) {
+            struct win_db_mem_entry *me = (struct win_db_mem_entry *)he->data;
+            uint32_t magic = 0;
+            if (me->db_offset + sizeof(magic) <= db_size &&
+                win_file_seek(shard->h_db, me->db_offset) &&
+                win_read_all(shard->h_db, &magic, sizeof(magic)) &&
+                magic == WIN_DB_MAGIC) {
+               found = true;
+            } else {
+               _mesa_hash_table_remove(shard->index_ht, he);
+            }
+         }
+      }
+      win_file_unlock(shard->h_idx);
+   }
+   ReleaseSRWLockExclusive(&shard->lock);
+   return found;
 }
 
 void

@@ -1834,6 +1834,9 @@ void hk_sync_note_buffer_va_bind(struct hk_device *dev,
                                  uint64_t offset);
 void hk_sync_note_buffer_destroy(struct hk_device *dev,
                                  struct hk_buffer *buffer);
+void hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
+                                         struct hk_device_memory *mem,
+                                         bool poison_buf);
 void hk_sync_note_memory_va_alias_all(struct hk_device *dev,
                                       struct hk_device_memory *mem);
 void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
@@ -1943,6 +1946,9 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
     : (cmd)->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT            \
                            : HK_SYNC_COMPUTE)
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_dep_forget_stream(struct hk_cmd_buffer *cmd,
+                               struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
+                               struct hk_cs *cs);
 void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,

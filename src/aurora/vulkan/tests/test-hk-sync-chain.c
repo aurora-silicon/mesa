@@ -926,12 +926,50 @@ test_fused_copy_in_chain(void)
    }
 }
 
+/* When chain_first is true (!PER_COMMAND_INPUT_SYNCS with wait_count > 0) and
+ * the first recorded stream is a deferrable heap-reset CDM deferred to the
+ * tail, first_sq must follow the actual first emitted command (VDM), not the
+ * deferred CDM, so later commands do not emit barrier[HK_SYNC_CDM]=1 before
+ * any CDM has been emitted. */
+static void
+test_chain_first_sq_with_deferred_heap_reset(void)
+{
+   struct hk_device *dev = new_device(AGX_CHIP_G15S);
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *cmd = new_cmd(dev);
+
+   struct hk_cs *heap_reset = test_alloc(sizeof(*heap_reset));
+   heap_reset->type = HK_CS_CDM;
+   list_addtail(&heap_reset->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, heap_reset, &heap_reset, true);
+   heap_reset->sync.heap_reset_only = true;
+   heap_reset->sync.heap_slot = 1;
+   heap_reset->sync.kind = 0;
+
+   struct hk_cs *vdm1 = record_with(cmd, RENDER, &images[0], NULL);
+   struct hk_cs *vdm2 = record_with(cmd, RENDER, &images[1], NULL);
+   finish(cmd);
+
+   struct hk_sync_resolved resolved[3] = {0};
+   q->drm.timeline_value++;
+   bool ok = hk_sync_resolve_submit(q, &cmd, 1, false, true, 0, resolved);
+   T("resolve_submit with leading deferrable heap-reset CDM succeeds", ok);
+   T("first emitted command is VDM1 (index 1)",
+     vdm1->sync.resolved.index == 1 &&
+        vdm1->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   T("VDM2 chains to VDM1, not a future deferred CDM",
+     vdm2->sync.resolved.index == 2 &&
+        vdm2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        vdm2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+}
+
 int
 main(void)
 {
    init_images();
    test_dropped_midpass_pre_gfx();
    test_fused_copy_in_chain();
+   test_chain_first_sq_with_deferred_heap_reset();
    test_split_programs(AGX_CHIP_G17C, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17P, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17C, false, MEMORY, MEMORY, false);

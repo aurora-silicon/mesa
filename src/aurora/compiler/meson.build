@@ -66,6 +66,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_pack_byte_lut_select.c',
   'agx_nir_opt_select_load.c',
   'agx_nir_pair_record_loads.c',
+  'agx_nir_opt_selected_gradient.c',
   'agx_nir_fold_coord_mode.c',
   'agx_nir_unswitch_wrapped_coords.c',
   'agx_nir_unswitch_uniform_mode.c',
@@ -80,6 +81,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_guard_selected_loads.c',
   'agx_nir_opt_guard_mix.c',
   'agx_nir_opt_guard_zero_blend.c',
+  'agx_nir_opt_guard_zero_product.c',
   'agx_nir_opt_u8x4_hsum.c',
   'agx_nir_opt_licm.c',
   'agx_nir_opt_phi_loads.c',
@@ -96,6 +98,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_batch_guarded_txf.c',
   'agx_nir_opt_16bit_tex.c',
   'agx_nir_opt_sink_conditional_loads.c',
+  'agx_nir_opt_sink_load_diamonds.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_viewport_remap.c',
@@ -132,6 +135,7 @@ libasahi_agx_files = files(
   'agx_nir_gen1_mesh.c',
   'agx3_mesh_core.c',
   'agx_nir_opt_preamble.c',
+  'agx_nir_unflatten_wide_selects.c',
   'agx_nir_opt_bcsel_guard.c',
   'agx_nir_clamp_unorm16_unit_z.c',
   'agx_nir_opt_log_sqrt.c',
@@ -1028,6 +1032,8 @@ if with_tests
          'test/test-ubo-zero-page-and-postdom-hoist.cpp',
          'test/test-spill-edge-scratch.cpp',
          'test/test-spill-phi-sources.cpp',
+         'test/test-spill-loop-phi-fanout.cpp',
+         'test/test-unflatten-wide-selects.cpp',
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
          'test/test-dce-device-load.cpp',
@@ -1046,6 +1052,7 @@ if with_tests
          'test/test-guard-alu.cpp',
          'test/test-guard-mix.cpp',
          'test/test-guard-zero-blend.cpp',
+         'test/test-guard-zero-product.cpp',
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
          'test/test-register-stats.cpp',
@@ -1077,6 +1084,7 @@ if with_tests
          'test/test-preamble-hoist.cpp',
          'test/test-quad-control.cpp',
          'test/test-preamble-priority.cpp',
+         'test/test-sink-load-diamonds.cpp',
          'test/test-signed-zero-fma.cpp',
          'test/test-negated-minifloat.cpp',
          'test/test-dual-absolute-select.cpp',
@@ -1572,6 +1580,19 @@ if with_tests
   )
 
   test(
+    'agx_selected_gradient',
+    executable(
+      'agx_selected_gradient_test',
+      files('test/test-selected-gradient.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx_unswitch_affine_bounds',
     executable(
       'agx_unswitch_affine_bounds_test',
@@ -1753,6 +1774,34 @@ if with_tests
     ),
     suite : ['asahi'],
     protocol : 'gtest',
+  )
+
+  test(
+    'agx_morton_twiddle_gen9',
+    executable(
+      'agx_morton_twiddle_gen9_test',
+      files('test/test-morton-twiddle-gen9.c', '../lib/agx_chip.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_frag_sidefx_helper_writes',
+    executable(
+      'agx_frag_sidefx_helper_writes_test',
+      files('test/test-frag-sidefx-helper-writes.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
   )
 
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU

@@ -247,7 +247,9 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
                                        : 0) |
-      (gpu_only ? AGX_BO_NO_CPU_MAP : 0) |
+      (gpu_only ? ((dev->dev.is_d3dkmt ? AGX_BO_NO_CPU_MAP : 0) |
+                   hk_device_gpu_only_bo_flags(dev))
+                : 0) |
       explicit_sync |
       (!gpu_only &&
        (hk_g17p_cached_cmd_memory(&dev->dev) ||
@@ -297,7 +299,8 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    if (need_vdm_alias) {
       slab->alias = hk_g17p_vdm_alias_alloc(&dev->dev, slab->bo->size);
       const uint32_t bind =
-         DRM_ASAHI_BIND_READ | (gpu_only ? DRM_ASAHI_BIND_WRITE : 0);
+         DRM_ASAHI_BIND_READ | (gpu_only ? DRM_ASAHI_BIND_WRITE : 0) |
+         agx_aurora_bind_cache_flags(&dev->dev, slab->bo);
       if (!slab->alias || agx_bo_bind(&dev->dev, slab->bo, slab->alias,
                                       slab->bo->size, 0, bind)) {
          if (slab->alias)
@@ -715,10 +718,30 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
     * synchronous D3DKMTUpdateGpuVirtualAddress + va_fence waits on WDDM). */
    if (!--slab->spans) {
       const bool gpu_only = hk_cmd_slab_is_gpu_only(slab->class);
-      const uint64_t idle_budget =
 #ifdef _WIN32
-         gpu_only ? (128ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull);
+      /* Scale idle slab retention with unified RAM so 8 GiB Macs stay bounded
+       * while 16-24 GiB Macs keep 2x 128 MiB IOTO slabs (256 MiB) and >= 32 GiB
+       * Macs (> 24 GiB usable after firmware carveout) keep 3x 128 MiB slabs
+       * (384 MiB) resident across frames in flight without per-frame destroy/
+       * UNMAP + recreate/MAP thrash. */
+      uint64_t idle_budget;
+      if (dev->dev.total_ram_B > 0 &&
+          dev->dev.total_ram_B <= 8ull * 1024ull * 1024ull * 1024ull) {
+         idle_budget = gpu_only ? (128ull * 1024ull * 1024ull)
+                                : (8ull * 1024ull * 1024ull);
+      } else if (dev->dev.total_ram_B > 0 &&
+                 dev->dev.total_ram_B <= 16ull * 1024ull * 1024ull * 1024ull) {
+         idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
+                                : (16ull * 1024ull * 1024ull);
+      } else if (dev->dev.total_ram_B > 24ull * 1024ull * 1024ull * 1024ull) {
+         idle_budget = gpu_only ? (384ull * 1024ull * 1024ull)
+                                : (32ull * 1024ull * 1024ull);
+      } else {
+         idle_budget = gpu_only ? (256ull * 1024ull * 1024ull)
+                                : (32ull * 1024ull * 1024ull);
+      }
 #else
+      const uint64_t idle_budget =
          gpu_only ? (256ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
 #endif
       uint64_t idle_bytes = 0;

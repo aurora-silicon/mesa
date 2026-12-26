@@ -77,6 +77,9 @@ agx_bo_cache_set_stale_floor(uint64_t bytes)
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
+#ifdef _WIN32
+#define AGX_BO_CACHE_MAX_SIZE_WIN32_32G (512ull * 1024 * 1024)
+#endif
 #define AGX_BO_CACHE_MAX_SIZE          (256ull * 1024 * 1024)
 #define AGX_BO_CACHE_MAX_SIZE_16G      (128ull * 1024 * 1024)
 #define AGX_BO_CACHE_MAX_SIZE_8G       (64ull * 1024 * 1024)
@@ -96,6 +99,14 @@ agx_bo_cache_max_size(const struct agx_device *dev)
       if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
          return AGX_BO_CACHE_MAX_SIZE_16G;
    }
+#ifdef _WIN32
+   /* On >= 32 GiB Windows UMA systems (> 24 GiB usable after firmware carveout),
+    * allow a 512 MiB idle-trimmed BO cache so 128 MiB indirect GPU slabs and
+    * 32 MiB high-DPI DWM surfaces reuse cached allocations without thrashing
+    * VidMm paging / UpdateGpuVirtualAddress. */
+   if (dev->total_ram_B > 24ull * 1024 * 1024 * 1024)
+      return AGX_BO_CACHE_MAX_SIZE_WIN32_32G;
+#endif
    return AGX_BO_CACHE_MAX_SIZE;
 }
 
@@ -622,7 +633,7 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
       if (floor && dev->bo_cache.size <= floor)
          break;
       /* Retain cached BOs across normal desktop pauses (up to 10 s, still
-       * capped by AGX_BO_CACHE_MAX_SIZE = 256 MiB) so active compositor
+       * capped by agx_bo_cache_max_size()) so active compositor
        * transitions avoid synchronous UpdateGpuVirtualAddress(UNMAP) drains
        * while releasing dead game BOs promptly under UMA pressure.
        */

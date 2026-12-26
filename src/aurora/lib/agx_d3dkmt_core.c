@@ -618,6 +618,111 @@ agx_d3dkmt_sync_table_remove(struct agx_d3dkmt_sync_table *t, uint32_t handle)
    return kmt;
 }
 
+bool
+agx_d3dkmt_sync_table_kmt_in_use(const struct agx_d3dkmt_sync_table *t,
+                                 agx_kmt_handle kmt)
+{
+   if (t == NULL || kmt == 0)
+      return false;
+
+   uint32_t limit = t->next < t->capacity ? t->next : t->capacity;
+   for (uint32_t h = 1; h < limit; ++h) {
+      if (t->slots[h].kmt == kmt)
+         return true;
+   }
+   return false;
+}
+
+int
+agx_d3dkmt_sync_table_move_binary(struct agx_d3dkmt_sync_table *t,
+                                  uint32_t dst_handle, uint32_t src_handle,
+                                  bool dst_is_shared,
+                                  struct agx_d3dkmt_sync_move_result *res)
+{
+   if (t == NULL || res == NULL)
+      return AGX_D3DKMT_ERR_INVAL;
+
+   memset(res, 0, sizeof(*res));
+
+   struct agx_d3dkmt_sync *dst = agx_d3dkmt_sync_table_get(t, dst_handle);
+   struct agx_d3dkmt_sync *src = agx_d3dkmt_sync_table_get(t, src_handle);
+   if (dst == NULL || src == NULL)
+      return AGX_D3DKMT_ERR_INVAL;
+
+   if (dst == src)
+      return AGX_D3DKMT_OK;
+
+   /* If dst is a distinct shared syncobj whose kernel fence handle may
+    * already be exported to another process/API, never overwrite dst->kmt;
+    * let the caller transfer src's binary payload into dst and reset src. */
+   if (dst_is_shared && dst->kmt != src->kmt) {
+      res->need_transfer = true;
+      return AGX_D3DKMT_OK;
+   }
+
+   const uint64_t src_base = src->base;
+   const uint64_t src_wait = agx_d3dkmt_binary_wait_value(src);
+   uint64_t src_reset = agx_d3dkmt_binary_reset_base(src);
+   if (src_reset < src_wait)
+      src_reset = src_wait;
+
+   if (dst->kmt == src->kmt) {
+      /* Same underlying monitored fence (e.g. vk_queue_submit_reject restoring
+       * a shared binary semaphore from its wait temporary): restore dst's
+       * epoch to src's current binary point and reset src. */
+      dst->base = src_base;
+      dst->timeline_offset = 0;
+      if (src->last_request > dst->last_request)
+         dst->last_request = src->last_request;
+      if (src->submitted > dst->submitted)
+         dst->submitted = src->submitted;
+      dst->last_signal_ctx = 0;
+      dst->last_signal_val = 0;
+      dst->foreign_signal_val = 0;
+      dst->shared = dst->shared || dst_is_shared || src->shared;
+
+      src->base = src_reset;
+      src->last_signal_ctx = 0;
+      src->last_signal_val = 0;
+      src->foreign_signal_val = 0;
+      return AGX_D3DKMT_OK;
+   }
+
+   /* Forward move into a non-shared temporary: alias dst onto src's monitored
+    * fence at src's current binary epoch, reset src, and retire dst's old
+    * kernel handle if no other live slot references it. */
+   const agx_kmt_handle old_dst_kmt = dst->kmt;
+   const volatile uint64_t *old_dst_cpu_va = dst->cpu_va;
+   const uint64_t old_dst_min_ready =
+      dst->last_request > dst->base ? dst->last_request : dst->base;
+   const bool old_dst_shared = dst->shared;
+
+   dst->kmt = src->kmt;
+   dst->cpu_va = src->cpu_va;
+   dst->base = src_base;
+   dst->timeline_offset = 0;
+   dst->last_request = src->last_request;
+   dst->submitted = src->submitted;
+   dst->last_signal_ctx = 0;
+   dst->last_signal_val = 0;
+   dst->foreign_signal_val = 0;
+   dst->shared = true;
+
+   src->base = src_reset;
+   src->last_signal_ctx = 0;
+   src->last_signal_val = 0;
+   src->foreign_signal_val = 0;
+   src->shared = true;
+
+   if (old_dst_kmt != 0 && !agx_d3dkmt_sync_table_kmt_in_use(t, old_dst_kmt)) {
+      res->retired_kmt = old_dst_kmt;
+      res->retired_cpu_va = old_dst_cpu_va;
+      res->retired_min_ready = old_dst_min_ready;
+      res->retired_shared = old_dst_shared;
+   }
+   return AGX_D3DKMT_OK;
+}
+
 uint64_t
 agx_d3dkmt_sync_current(const struct agx_d3dkmt_sync *s)
 {
@@ -1293,14 +1398,31 @@ agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
    return false;
 }
 
+static bool
+d3d12_is_agx3_dxr_variant(uint32_t gpu_generation, uint32_t gpu_variant)
+{
+   if (gpu_generation == 15u || gpu_generation == 16u)
+      return d3d12_is_native_g15_variant(gpu_variant);
+
+   if (gpu_generation == 17u)
+      return gpu_variant == 'P' || gpu_variant == 'G' || gpu_variant == 'S' ||
+             gpu_variant == 'C' || gpu_variant == 'D';
+
+   if (gpu_generation >= 18u)
+      return gpu_variant == 'G' || gpu_variant == 'S' || gpu_variant == 'C' ||
+             gpu_variant == 'D';
+
+   return false;
+}
+
 bool
 agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity, bool env_enabled,
                                           uint32_t gpu_generation,
                                           uint32_t gpu_variant)
 {
-   if (!env_enabled || !has_identity)
+   if (!env_enabled || !has_identity || gpu_generation < 15u)
       return false;
-   return gpu_generation == 15u && d3d12_is_native_g15_variant(gpu_variant);
+   return d3d12_is_agx3_dxr_variant(gpu_generation, gpu_variant);
 }
 
 bool

@@ -460,6 +460,7 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
       if (util_has_cache_ops())
          util_flush_inval_range(map, size);
       agx_bo_assert_range(bo, 0, size);
+      agx_bo_sync_for_device(bo, 0, size);
       layout->embedded_samplers_bo = bo;
    }
    return VK_SUCCESS;

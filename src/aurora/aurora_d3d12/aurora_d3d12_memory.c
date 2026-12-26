@@ -976,13 +976,58 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       kmd_flags |= AURORA_AGXW_ALLOC_EXPLICIT_CPU_SYNC;
    bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
 
+   /* Match AuroraD3D11Triton (tritonOpenResourceNow) and AuroraD3D12
+    * OpenResource: only allocations tagged AGXW_ALLOC_PRIMARY |
+    * AGXW_ALLOC_DIRECT_SCANOUT use linear layout (TRITON_D3D11_MISC_LINEAR_EXPORT).
+    * Composed non-BGRA or padded swapchain buffers stay ordinary SHAREABLE
+    * allocations without PRIMARY/DIRECT_SCANOUT, so DWM opens them as plain
+    * tiled (VK_IMAGE_TILING_OPTIMAL) via CreateTexture2DFromD3DKMTAllocation.
+    * Creating them linear with a smaller linear byte_size than the tiled
+    * VkMemoryRequirements caused dwm.exe to fail OpenResource (0x8898008d)
+    * and crash-loop on every R8G8B8A8_UNORM D3D12 swapchain. */
+   bool linear_primary = false;
+   uint32_t primary_row_bytes = 0u;
+   if (want_primary && rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
+      bool bgra_primary =
+         (rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+      bool need_align128 = false;
+      uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
+      if (row_bytes == 0u) {
+         uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
+         if (bpp == 0u)
+            bpp = 4u;
+         uint64_t rb = rdesc->Width * bpp;
+         if ((rb & 15u) != 0u) {
+            need_align128 = true;
+            rb = align_up_u64(rb, 128u);
+         }
+         row_bytes = (uint32_t)rb;
+      }
+      uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
+      uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
+      uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
+      bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
+                            mips == 1u && layers == 1u && samples <= 1u;
+      if (direct_scanout) {
+         linear_primary = true;
+         primary_row_bytes = row_bytes;
+         kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
+         kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
+                      AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                      AURORA_AGXW_ALLOC_NO_CPU_MAP;
+      }
+   }
+
    uint64_t byte_size = hdesc ? hdesc->ByteSize : 0;
    /* Always check Borealis's layout size for committed resources so the
     * implicit heap is never smaller than the bound VkImage requirement even if
     * the runtime passed a non-zero initial ByteSize. */
    if (rdesc) {
       uint64_t layout_size = 0;
-      calc_resource_layout(dev, rdesc, want_primary, is_shareable, false,
+      calc_resource_layout(dev, rdesc, linear_primary, is_shareable, false,
                            num_castable, castable,
                            &layout_size, NULL, NULL, NULL);
       if (byte_size == 0 || byte_size >= (UINT64_C(1) << 40) ||
@@ -993,49 +1038,11 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       byte_size = 65536u;
    byte_size = align_up_u64(byte_size, 65536u);
    heap->size = byte_size;
-   if (want_primary) {
+   if (linear_primary) {
       heap->is_primary = true;
-      bool bgra_primary = rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
-         (rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-          rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
-      if (rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
-         bool need_align128 = false;
-         uint32_t row_bytes = calc_shared_linear_pitch(rdesc, &need_align128);
-         if (row_bytes == 0u) {
-            uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
-            if (bpp == 0u)
-               bpp = 4u;
-            uint64_t rb = rdesc->Width * bpp;
-            if ((rb & 15u) != 0u) {
-               need_align128 = true;
-               rb = align_up_u64(rb, 128u);
-            }
-            row_bytes = (uint32_t)rb;
-         }
-         uint32_t mips = rdesc->MipLevels ? rdesc->MipLevels : 1u;
-         uint32_t layers = rdesc->DepthOrArraySize ? rdesc->DepthOrArraySize : 1u;
-         uint32_t samples = rdesc->SampleDesc.Count ? rdesc->SampleDesc.Count : 1u;
-         /* Match aurora_d3d11: GPU-only 1x single-mip tight-pitch BGRA primaries
-          * use DIRECT_SCANOUT | NO_CPU_MAP so KMD backs them directly in the G17
-          * primary pool (bypassing the boot standard-primary snapshot size limit
-          * and eliminating per-flip CPU snapshot copies). Non-BGRA or padded
-          * primaries stay composed SHAREABLE surfaces with matching linear pitch. */
-         bool direct_scanout = bgra_primary && gpu_only && !need_align128 &&
-                               mips == 1u && layers == 1u && samples <= 1u;
-         if (direct_scanout) {
-            kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
-            kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY |
-                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
-                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
-         } else if (need_align128) {
-            kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
-         }
-         byte_size = align_up_u64((uint64_t)row_bytes * rdesc->Height, 65536u);
-         heap->size = byte_size;
-         heap->linear_row_pitch = row_bytes;
-      }
+      byte_size = align_up_u64((uint64_t)primary_row_bytes * rdesc->Height, 65536u);
+      heap->size = byte_size;
+      heap->linear_row_pitch = primary_row_bytes;
    } else if ((kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) && rdesc &&
               rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
               rdesc->Layout == D3D12DDI_TL_ROW_MAJOR) {
@@ -1114,13 +1121,26 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
       if (FAILED(hr) && (kmd_flags & AURORA_AGXW_ALLOC_DIRECT_SCANOUT)) {
          /* If KMD rejects DIRECT_SCANOUT (e.g. primary pool exhausted or legacy
-          * profile), retry as a composed SHAREABLE allocation with the same
-          * linear row pitch so swapchain creation never triggers device removal. */
+          * profile), retry as a composed SHAREABLE plain-tiled allocation so
+          * DWM opens it with matching tiled layout and memory size. */
          aurora_d3d12_log("p12UM DIRECT_SCANOUT AllocateCb hr=0x%08x size=%llu; retrying composed",
                           (unsigned)hr, (unsigned long long)byte_size);
          kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         heap->is_primary = false;
+         heap->linear_row_pitch = 0u;
+         if (rdesc) {
+            uint64_t tiled_sz = 0;
+            calc_resource_layout(dev, rdesc, false, true, false,
+                                 num_castable, castable,
+                                 &tiled_sz, NULL, NULL, NULL);
+            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+            if (tiled_sz > byte_size)
+               byte_size = tiled_sz;
+         }
+         heap->size = byte_size;
+         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai.Flags = D3D12DDI_ALLOCATION_INFO_FLAGS_0022_NONE;
@@ -1170,6 +1190,19 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
          kmd_flags &= ~(AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP);
+         heap->is_primary = false;
+         heap->linear_row_pitch = 0u;
+         if (rdesc) {
+            uint64_t tiled_sz = 0;
+            calc_resource_layout(dev, rdesc, false, true, false,
+                                 num_castable, castable,
+                                 &tiled_sz, NULL, NULL, NULL);
+            tiled_sz = align_up_u64(tiled_sz ? tiled_sz : byte_size, 65536u);
+            if (tiled_sz > byte_size)
+               byte_size = tiled_sz;
+         }
+         heap->size = byte_size;
+         ap.size = byte_size;
          ap.flags = kmd_flags;
          heap->kmd_flags = kmd_flags;
          ai2.Flags.Primary = 0;
@@ -1982,53 +2015,219 @@ create_heap_and_resource_common(
             return hr;
          }
       } else {
-         /* Reserved (tiled) resource: back eagerly with a full private DEFAULT
-          * allocation and real VkImage/VkBuffer so apps that use Tiled
-          * Resources Tier 2 (CreateReservedResource + CopyTiles / shaders)
-          * read and write real GPU memory instead of null handles. */
-         struct aurora_d3d12_heap *synth =
-            (struct aurora_d3d12_heap *)calloc(1, sizeof(*synth));
-         if (!synth) {
-            free(res->castable_formats);
-            res->castable_formats = NULL;
-            return E_OUTOFMEMORY;
-         }
-         D3D12DDIARG_CREATEHEAP_0001 synth_hdesc;
-         memset(&synth_hdesc, 0, sizeof(synth_hdesc));
-         synth_hdesc.ByteSize = align_up_u64(res->size ? res->size : 65536u, 65536u);
-         synth_hdesc.Alignment = 65536u;
-         synth_hdesc.MemoryPool = D3D12DDI_MEMORY_POOL_L1;
-         synth_hdesc.CPUPageProperty = D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-         synth_hdesc.Flags = D3D12DDI_HEAP_FLAG_NONE;
+         /* Real VA-only sparse reserved resource whenever Borealis reports
+          * sparse residency for this resource type (zero eager physical memory
+          * allocation; tiles are bound lazily via vkQueueBindSparse in
+          * UpdateTileMappings/CopyTileMappings). Falls back to eager backing
+          * only when Borealis reports that sparse type unsupported (e.g. Win32
+          * KMD writable SINGLE_PAGE scratch pending for sparse images). */
+         const bool is_buf = (pCreateResource->ResourceType == D3D12DDI_RT_BUFFER);
+         const bool is_3d = (pCreateResource->ResourceType == D3D12DDI_RT_TEXTURE3D);
+         const bool can_sparse_buf =
+            is_buf && dev->hk_ready && dev->vkt &&
+            dev->vk_caps.sparse_binding &&
+            dev->vk_caps.sparse_residency_buffer &&
+            dev->vk_caps.has_sparse_queue;
+         const bool can_sparse_img =
+            !is_buf && dev->hk_ready && dev->vkt &&
+            dev->vk_caps.sparse_binding &&
+            dev->vk_caps.has_sparse_queue &&
+            pCreateResource->SampleDesc.Count <= 1 &&
+            ((is_3d && dev->vk_caps.sparse_residency_image_3d) ||
+             (!is_3d && dev->vk_caps.sparse_residency_image_2d));
 
-         InitializeSRWLock(&synth->map_lock);
-         synth->dev = dev;
-         synth->desc = synth_hdesc;
-         D3D12DDI_HRTRESOURCE null_rt = { NULL };
-         HRESULT hr = aurora_d3d12_alloc_heap_backing(
-            dev, synth, &synth_hdesc, pCreateResource, is_barrier_layout,
-            res->num_castable_formats, res->castable_formats, null_rt);
-         if (FAILED(hr)) {
-            free(synth);
-            free(res->castable_formats);
-            res->castable_formats = NULL;
-            return hr;
+         bool created_sparse = false;
+         if (can_sparse_buf) {
+            uint64_t vk_sz = align_up_u64(res->size ? res->size : 65536u, 65536u);
+            VkBufferCreateInfo bci = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+               .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                        VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                        (dev->vk_caps.sparse_residency_aliased
+                            ? VK_BUFFER_CREATE_SPARSE_ALIASED_BIT : 0u),
+               .size = vk_sz,
+               .usage = default_vk_buffer_usage(dev),
+               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            VkBuffer sbuf = VK_NULL_HANDLE;
+            if (dev->vkt->CreateBuffer(dev->vk_device, &bci, NULL, &sbuf) == VK_SUCCESS &&
+                sbuf) {
+               uint64_t tc64 = vk_sz / 65536u;
+               uint32_t tc = tc64 > UINT32_MAX ? UINT32_MAX : (uint32_t)tc64;
+               struct aurora_d3d12_tile_binding *tb =
+                  tc ? (struct aurora_d3d12_tile_binding *)calloc(tc, sizeof(*tb))
+                     : NULL;
+               if (tc == 0 || tb != NULL) {
+                  VkBufferDeviceAddressInfo bdai = {
+                     .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                     .buffer = sbuf,
+                  };
+                  uint64_t va = dev->vkt->GetBufferDeviceAddress
+                                   ? dev->vkt->GetBufferDeviceAddress(dev->vk_device, &bdai)
+                                   : 0u;
+                  res->is_buffer = true;
+                  res->is_reserved = true;
+                  res->is_sparse_vk = true;
+                  res->owns_reserved_heap = false;
+                  res->heap = NULL;
+                  res->vk_buffer = sbuf;
+                  res->vk_buffer_size = vk_sz;
+                  res->gpu_va = va;
+                  InitializeSRWLock(&res->tile_lock);
+                  res->tile_bindings = tb;
+                  res->tile_count = tc;
+                  created_sparse = true;
+               } else {
+                  dev->vkt->DestroyBuffer(dev->vk_device, sbuf, NULL);
+               }
+            }
+         } else if (can_sparse_img) {
+            res->is_buffer = false;
+            res->vk_format = pick_image_vk_format(pCreateResource);
+            VkImageCreateInfo ici;
+            VkImageFormatListCreateInfo flist;
+            struct wsi_image_create_info wsi_ci;
+            VkFormat fmts[32];
+            build_vk_image_ci(dev, pCreateResource, false, false, 0,
+                              res->num_castable_formats, res->castable_formats,
+                              &ici, &flist, &wsi_ci, fmts, 32);
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                         (dev->vk_caps.sparse_residency_aliased
+                             ? VK_IMAGE_CREATE_SPARSE_ALIASED_BIT : 0u);
+            VkBaseInStructure runtime_tag = {
+               .sType = (VkStructureType)0x7ff84159u,
+               .pNext = (const VkBaseInStructure *)ici.pNext,
+            };
+            ici.pNext = &runtime_tag;
+
+            VkImage simg = VK_NULL_HANDLE;
+            if (dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &simg) == VK_SUCCESS &&
+                simg) {
+               uint32_t req_cnt = 0;
+               dev->vkt->GetImageSparseMemoryRequirements(
+                  dev->vk_device, simg, &req_cnt, NULL);
+               VkSparseImageMemoryRequirements sreq;
+               memset(&sreq, 0, sizeof(sreq));
+               if (req_cnt > 0) {
+                  uint32_t take = 1;
+                  dev->vkt->GetImageSparseMemoryRequirements(
+                     dev->vk_device, simg, &take, &sreq);
+               }
+               uint32_t tw = sreq.formatProperties.imageGranularity.width;
+               uint32_t th = sreq.formatProperties.imageGranularity.height;
+               uint32_t td = sreq.formatProperties.imageGranularity.depth;
+               if (tw == 0 || th == 0 || td == 0) {
+                  aurora_d3d12_tile_shape(pCreateResource->ResourceType,
+                                          pCreateResource->Format,
+                                          pCreateResource->SampleDesc.Count
+                                             ? pCreateResource->SampleDesc.Count : 1u,
+                                          &tw, &th, &td);
+               }
+               const uint32_t mips = ici.mipLevels ? ici.mipLevels : 1u;
+               const uint32_t arrays = is_3d ? 1u : (ici.arrayLayers ? ici.arrayLayers : 1u);
+               const uint32_t first_packed =
+                  sreq.imageMipTailFirstLod < mips ? sreq.imageMipTailFirstLod : mips;
+               const uint32_t packed_tiles =
+                  sreq.imageMipTailSize
+                     ? (uint32_t)((sreq.imageMipTailSize + 65535u) / 65536u)
+                     : 0u;
+               const bool single_tail =
+                  (sreq.formatProperties.flags &
+                   VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
+
+               uint64_t std_per_slice = 0;
+               for (uint32_t m = 0; m < first_packed; m++) {
+                  uint32_t mw = ici.extent.width >> m; if (mw < 1u) mw = 1u;
+                  uint32_t mh = ici.extent.height >> m; if (mh < 1u) mh = 1u;
+                  uint32_t md = is_3d ? (ici.extent.depth >> m) : 1u;
+                  if (md < 1u) md = 1u;
+                  uint64_t tx = (mw + tw - 1u) / tw;
+                  uint64_t ty = (mh + th - 1u) / th;
+                  uint64_t tz = (md + td - 1u) / td;
+                  std_per_slice += tx * ty * tz;
+               }
+               uint64_t total_tiles =
+                  std_per_slice * arrays +
+                  (uint64_t)packed_tiles * (single_tail ? 1u : arrays);
+               uint32_t tc = total_tiles > UINT32_MAX ? UINT32_MAX : (uint32_t)total_tiles;
+               struct aurora_d3d12_tile_binding *tb =
+                  tc ? (struct aurora_d3d12_tile_binding *)calloc(tc, sizeof(*tb))
+                     : NULL;
+               if (tc == 0 || tb != NULL) {
+                  res->is_reserved = true;
+                  res->is_sparse_vk = true;
+                  res->owns_reserved_heap = false;
+                  res->heap = NULL;
+                  res->vk_image = simg;
+                  res->current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                  InitializeSRWLock(&res->tile_lock);
+                  res->tile_bindings = tb;
+                  res->tile_count = tc;
+                  res->sparse_tile_w = tw;
+                  res->sparse_tile_h = th;
+                  res->sparse_tile_d = td;
+                  res->sparse_first_packed_mip = first_packed;
+                  res->sparse_packed_tiles = packed_tiles;
+                  res->sparse_mip_tail_offset = sreq.imageMipTailOffset;
+                  res->sparse_mip_tail_stride = sreq.imageMipTailStride;
+                  res->sparse_mip_tail_single = single_tail;
+                  created_sparse = true;
+               } else {
+                  dev->vkt->DestroyImage(dev->vk_device, simg, NULL);
+               }
+            }
          }
-         heap_list_add(dev, synth);
-         res->heap = synth;
-         res->km_alloc = synth->km_alloc;
-         res->is_primary = synth->is_primary;
-         res->is_reserved = true;
-         res->owns_reserved_heap = true;
-         hr = aurora_d3d12_bind_resource_vk(dev, res, synth);
-         if (FAILED(hr)) {
-            res->heap = NULL;
-            res->owns_reserved_heap = false;
-            destroy_heap_internal(dev, synth);
-            free(synth);
-            free(res->castable_formats);
-            res->castable_formats = NULL;
-            return hr;
+
+         if (!created_sparse) {
+            /* Eager fallback when Borealis does not expose sparse residency
+             * for this resource type (e.g. non-M5 buffers or Win32 sparse
+             * images pending KMD writable SINGLE_PAGE support). */
+            struct aurora_d3d12_heap *synth =
+               (struct aurora_d3d12_heap *)calloc(1, sizeof(*synth));
+            if (!synth) {
+               free(res->castable_formats);
+               res->castable_formats = NULL;
+               return E_OUTOFMEMORY;
+            }
+            D3D12DDIARG_CREATEHEAP_0001 synth_hdesc;
+            memset(&synth_hdesc, 0, sizeof(synth_hdesc));
+            synth_hdesc.ByteSize = align_up_u64(res->size ? res->size : 65536u, 65536u);
+            synth_hdesc.Alignment = 65536u;
+            synth_hdesc.MemoryPool = D3D12DDI_MEMORY_POOL_L1;
+            synth_hdesc.CPUPageProperty = D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+            synth_hdesc.Flags = D3D12DDI_HEAP_FLAG_NONE;
+
+            InitializeSRWLock(&synth->map_lock);
+            synth->dev = dev;
+            synth->desc = synth_hdesc;
+            D3D12DDI_HRTRESOURCE null_rt = { NULL };
+            HRESULT hr = aurora_d3d12_alloc_heap_backing(
+               dev, synth, &synth_hdesc, pCreateResource, is_barrier_layout,
+               res->num_castable_formats, res->castable_formats, null_rt);
+            if (FAILED(hr)) {
+               free(synth);
+               free(res->castable_formats);
+               res->castable_formats = NULL;
+               return hr;
+            }
+            heap_list_add(dev, synth);
+            res->heap = synth;
+            res->km_alloc = synth->km_alloc;
+            res->is_primary = synth->is_primary;
+            res->is_reserved = true;
+            res->owns_reserved_heap = true;
+            hr = aurora_d3d12_bind_resource_vk(dev, res, synth);
+            if (FAILED(hr)) {
+               res->heap = NULL;
+               res->owns_reserved_heap = false;
+               destroy_heap_internal(dev, synth);
+               free(synth);
+               free(res->castable_formats);
+               res->castable_formats = NULL;
+               return hr;
+            }
          }
       }
 
@@ -2646,6 +2845,9 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
       }
       res->vk_image = VK_NULL_HANDLE;
       res->vk_buffer = VK_NULL_HANDLE;
+      free(res->tile_bindings);
+      res->tile_bindings = NULL;
+      res->tile_count = 0;
       free(res->castable_formats);
       res->castable_formats = NULL;
       aurora_d3d12_res_ref_release(res->ref);
