@@ -33486,3 +33486,84 @@ TEST_F(AGX3PackBinary, StVaryDirectAndFusedStagingPacksAndTranscodesOnAgx3cAndAg
       }
    }
 }
+
+TEST_F(AGX3PackBinary, MixedWidthHalfRegUniformFaluPacksAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 5; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_index d0 = agx_register(0, AGX_SIZE_32);
+         agx_index r2 = agx_register(2, AGX_SIZE_32);
+         agx_index h5 = agx_register(5, AGX_SIZE_16);
+         agx_index u10 = agx_uniform(10, AGX_SIZE_32);
+         agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+         r2.discard = true;
+         h5.discard = true;
+
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         if (kind == 0) {
+            /* ffma f32, r32, h16, u32 */
+            agx_ffma_to(b, d0, r2, h5, u10);
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 1) {
+            /* ffma f32, h16, u32, u32 */
+            agx_ffma_to(b, d0, h5, u10, u12);
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 2) {
+            /* ffma.sat f32, r32, -h16, u32 */
+            agx_instr *I = agx_ffma_to(b, d0, r2, agx_neg(h5), u10);
+            I->saturate = true;
+            expect_mn = AGX3_MN_f32fma;
+         } else if (kind == 3) {
+            /* fadd f32, |h16|, u32 */
+            agx_fadd_to(b, d0, agx_abs(h5), u10);
+            expect_mn = AGX3_MN_f32add;
+         } else {
+            /* fmul.sat f32, h16, u32 */
+            agx_instr *I = agx_fmul_to(b, d0, h5, u10);
+            I->saturate = true;
+            expect_mn = AGX3_MN_f32mul;
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               expect_mn, f) >= 0) {
+                  const bool has_h = f[26] == 1 || f[43] == 1 ||
+                                     (expect_mn == AGX3_MN_f32fma && f[60] == 1);
+                  const bool has_u = f[25] == 3 || f[42] == 3 ||
+                                     (expect_mn == AGX3_MN_f32fma && f[59] == 3);
+                  if (has_h && has_u)
+                     saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}

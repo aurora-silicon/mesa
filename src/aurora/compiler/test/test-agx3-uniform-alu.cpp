@@ -3634,8 +3634,9 @@ TEST(AGX3UniformALU, Agx3bHalfGprInF32Fma)
       }
    }
 
-   /* M5 refuses mixed half-GPR uniform FMA; AGX3B refuses combining a half GPR
-    * with a half uniform or saturate. */
+   /* M5 (AGX3C) also encodes mixed half-GPR uniform FMA (and saturate);
+    * AGX3B still refuses combining a half GPR with a half uniform or
+    * saturate. */
    agx3_uniform_float_src src[3] = {};
    src[0].kind = AGX3_FLOAT_REGISTER;
    src[0].value = 1;
@@ -3644,14 +3645,18 @@ TEST(AGX3UniformALU, Agx3bHalfGprInF32Fma)
    src[1].value = 12;
    src[2].value = 14;
    uint8_t bytes[16], length = 0;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FMA, 0, src, false,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FMA, 0, src, false,
+                                         false, 0, bytes, &length));
+   EXPECT_GT(length, 0u);
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
                                           AGX3_UNIFORM_FMA, 0, src, true,
                                           false, 0, bytes, &length));
    src[1].half = true;
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                          AGX3_UNIFORM_FMA, 0, src, false,
+                                          false, 0, bytes, &length));
+   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
                                           AGX3_UNIFORM_FMA, 0, src, false,
                                           false, 0, bytes, &length));
 }

@@ -2811,8 +2811,14 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFfma)
        false, false, false, false, true},
       {"g18g_fmul_plain", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FMUL,
        false, false, false, false, true},
-      {"g18g_ffma_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
-       AGX_OPCODE_FFMA, false, false, false, true, false},
+      {"g18g_ffma_uniform_half", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FFMA, false, false, false, true, true},
+      {"g18g_ffma_uniform_half_sat_neg", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FFMA, true, true, false, true, true},
+      {"g18g_fmul_uniform_half", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FMUL, false, false, false, true, true},
+      {"g18g_fmul_uniform_half_sat_neg", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FMUL, true, true, false, true, true},
    };
 
    for (const Case &c : cases) {
@@ -2922,8 +2928,10 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFadd)
        false, false, false, false, false, false, true},
       {"g18g_fadd_both_half_keeps_one_wide", AGX_ISA_ENCODING_AGX3C, true,
        AGX_OPCODE_FADD, false, true, false, false, false, false, true},
-      {"g18g_fadd_uniform_blocked", AGX_ISA_ENCODING_AGX3C, true,
-       AGX_OPCODE_FADD, false, false, false, false, false, true, false},
+      {"g18g_fadd_uniform_half", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, false, false, false, false, true, true},
+      {"g18g_fadd_uniform_half_sat_neg", AGX_ISA_ENCODING_AGX3C, true,
+       AGX_OPCODE_FADD, false, false, true, true, false, true, true},
    };
 
    for (const Case &c : cases) {
@@ -4388,7 +4396,7 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
          agx_unit_test(b, res);
 
          agx_optimize_and_dce(b->shader);
-         EXPECT_EQ(I->src[0].size, shape == 0 ? AGX_SIZE_16 : AGX_SIZE_32)
+         EXPECT_EQ(I->src[0].size, shape != 2 ? AGX_SIZE_16 : AGX_SIZE_32)
             << "g18g shape " << shape;
       }
    }
