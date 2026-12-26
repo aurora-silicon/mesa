@@ -7500,3 +7500,262 @@ agx3_alu_hfma_immediates_m5(uint16_t dest, uint16_t src,
          return true;
    return false;
 }
+
+bool
+agx3c_stage_int_to_float(uint16_t stage_dest, uint8_t stage_slot,
+                         uint16_t src, bool src_16, bool is_signed,
+                         enum agx3_alu_hint hint, uint16_t wait_mask,
+                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len || stage_dest >= 256 || (stage_dest & 1) ||
+       stage_slot < 1 || stage_slot > 8 || src >= 256 ||
+       (!src_16 && (src & 1)) || (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~0xffu))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 5}, {10, 2}, {25, 2}, {26, src_16 ? 1 : 2}, {31, 1}, {32, 91},
+   };
+   struct agx3_field_kv fields[16] = {
+      {5, stage_dest}, {12, stage_slot}, {13, 0}, {18, src},
+      {27, hint == AGX3_ALU_HINT_CACHE},
+      {29, hint == AGX3_ALU_HINT_DISCARD},
+      {30, is_signed},
+   };
+   unsigned n = 7;
+   for (unsigned slot = 0; slot < 8; ++slot)
+      fields[n++] = (struct agx3_field_kv){33 + slot, !!(wait_mask & (1u << slot))};
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_int2flt, 0, base, 6,
+                            fields, n, out, len);
+}
+
+bool
+agx3c_stage_float_to_int32(uint16_t stage_dest, uint8_t stage_slot,
+                           uint16_t src, bool src_16, bool is_signed,
+                           enum agx3_alu_hint hint, uint16_t wait_mask,
+                           uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len || stage_dest >= 256 || (stage_dest & 1) ||
+       stage_slot < 1 || stage_slot > 8 || src >= 256 ||
+       (!src_16 && (src & 1)) || (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~0xffu))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 5}, {10, 2}, {23, 2}, {24, src_16 ? 1 : 2},
+      {41, is_signed ? 5 : 4}, {42, 1}, {31, 1}, {32, 71},
+   };
+   struct agx3_field_kv fields[16] = {
+      {5, stage_dest}, {12, stage_slot}, {13, 0}, {16, src},
+      {25, hint == AGX3_ALU_HINT_CACHE},
+      {27, hint == AGX3_ALU_HINT_DISCARD},
+   };
+   unsigned n = 6;
+   for (unsigned slot = 0; slot < 8; ++slot)
+      fields[n++] = (struct agx3_field_kv){33 + slot, !!(wait_mask & (1u << slot))};
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_flt2int, 0, base, 8,
+                            fields, n, out, len);
+}
+
+bool
+agx3c_stage_unary_float(enum agx3_funop op, bool is_rcp,
+                        uint16_t stage_dest, uint8_t stage_slot,
+                        uint16_t src, bool src_half, bool src_uniform,
+                        bool src_abs, bool src_neg, bool saturate,
+                        enum agx3_alu_hint hint, uint16_t wait_mask,
+                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len || stage_dest >= 256 || (stage_dest & 1) ||
+       stage_slot < 1 || stage_slot > 8 || (wait_mask & ~0xffu) ||
+       (unsigned)hint > AGX3_ALU_HINT_CACHE)
+      return false;
+   if (src_uniform) {
+      if (src >= 512 || (!src_half && (src & 1)) || hint != AGX3_ALU_HINT_NONE)
+         return false;
+   } else {
+      if (src >= 256 || (!src_half && (src & 1)))
+         return false;
+   }
+
+   enum agx3_mnemonic mn;
+   unsigned opcode;
+   unsigned stage_flag_field = 33, opcode_field = 34, wait_base = 35;
+   bool rounding = false;
+   if (is_rcp) {
+      mn = AGX3_MN_f32rcp;
+      opcode = 64;
+      stage_flag_field = 47;
+      opcode_field = 48;
+      wait_base = 49;
+   } else if (op <= AGX3_FUNOP_RINT) {
+      mn = AGX3_MN_f32rint;
+      opcode = 65;
+      rounding = true;
+   } else if (op == AGX3_FUNOP_LOG2) {
+      mn = AGX3_MN_f32log2;
+      opcode = 59;
+   } else if (op == AGX3_FUNOP_EXP2) {
+      mn = AGX3_MN_f32exp2;
+      opcode = 52;
+   } else if (op == AGX3_FUNOP_RSQRT) {
+      mn = AGX3_MN_f32rsqrt;
+      opcode = 66;
+   } else {
+      return false;
+   }
+
+   struct agx3_field_kv base[8] = {
+      {9, 5}, {10, 2}, {25, src_uniform ? 3 : 2}, {26, src_half ? 1 : 2},
+      {stage_flag_field, 1}, {opcode_field, opcode},
+   };
+   unsigned nbase = 6;
+   if (is_rcp)
+      base[nbase++] = (struct agx3_field_kv){43, 2};
+   else if (rounding)
+      base[nbase++] = (struct agx3_field_kv){43, 3 - op};
+
+   struct agx3_field_kv fields[18] = {
+      {5, stage_dest}, {12, stage_slot}, {13, 0}, {14, saturate},
+      {src_uniform ? 19 : 18, src}, {30, src_abs}, {31, src_neg},
+   };
+   unsigned n = 7;
+   if (!src_uniform) {
+      fields[n++] = (struct agx3_field_kv){27, hint == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){29, hint == AGX3_ALU_HINT_DISCARD};
+   }
+   for (unsigned slot = 0; slot < 8; ++slot)
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){wait_base + slot, 1};
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, mn, 0, base, nbase,
+                            fields, n, out, len);
+}
+
+bool
+agx3c_stage_iadd32(bool subtract, uint16_t stage_dest, uint8_t stage_slot,
+                   const uint8_t kind[2], const uint16_t val[2],
+                   const bool src_16[2], const bool src_signed[2],
+                   const enum agx3_alu_hint hints[2], uint8_t shift,
+                   uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                   uint8_t *len)
+{
+   if (!kind || !val || !src_16 || !src_signed || !hints || !out || !len ||
+       stage_dest >= 256 || (stage_dest & 1) ||
+       stage_slot < 1 || stage_slot > 8 || shift > 4 || (wait_mask & ~0xffu))
+      return false;
+   if ((kind[0] == 3 && kind[1] == 3) || (kind[0] == 1 && kind[1] == 1))
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (kind[i] < 1 || kind[i] > 3 || (unsigned)hints[i] > AGX3_ALU_HINT_CACHE)
+         return false;
+      if (kind[i] == 1) {
+         if (val[i] > 255 || hints[i] != AGX3_ALU_HINT_NONE || src_signed[i])
+            return false;
+      } else if (kind[i] == 2) {
+         if (val[i] >= 256 || (!src_16[i] && (val[i] & 1)))
+            return false;
+      } else {
+         if (val[i] >= 512 || (!src_16[i] && (val[i] & 1)) ||
+             hints[i] != AGX3_ALU_HINT_NONE)
+            return false;
+      }
+   }
+
+   const struct agx3_field_kv base[] = {
+      {9, 5}, {10, 2}, {23, kind[0]}, {24, (kind[0] == 1 || src_16[0]) ? 1 : 2},
+      {38, kind[1]}, {39, (kind[1] == 1 || src_16[1]) ? 1 : 2},
+      {44, 1}, {45, subtract ? 100 : 80},
+   };
+   struct agx3_field_kv fields[24] = {
+      {5, stage_dest}, {12, stage_slot}, {13, 0},
+      {15 + kind[0] - 1, val[0]}, {30 + kind[1] - 1, val[1]},
+   };
+   unsigned n = 5;
+   if (kind[0] == 2) {
+      fields[n++] = (struct agx3_field_kv){25, hints[0] == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){27, hints[0] == AGX3_ALU_HINT_DISCARD};
+   }
+   if (src_16[0] && src_signed[0])
+      fields[n++] = (struct agx3_field_kv){28, 1};
+   if (kind[1] == 2) {
+      fields[n++] = (struct agx3_field_kv){40, hints[1] == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){42, hints[1] == AGX3_ALU_HINT_DISCARD};
+   }
+   if (src_16[1] && src_signed[1])
+      fields[n++] = (struct agx3_field_kv){43, 1};
+   if (shift)
+      fields[n++] = (struct agx3_field_kv){55, shift};
+   for (unsigned slot = 0; slot < 8; ++slot)
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){46 + slot, 1};
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
+                            subtract ? AGX3_MN_isub32 : AGX3_MN_iadd32, 0,
+                            base, 8, fields, n, out, len);
+}
+
+bool
+agx3c_stage_bit32(unsigned truth_table, uint16_t stage_dest,
+                  uint8_t stage_slot, const uint8_t kind[2],
+                  const uint16_t val[2], const enum agx3_alu_hint hints[2],
+                  uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                  uint8_t *len)
+{
+   if (!kind || !val || !hints || !out || !len ||
+       stage_dest >= 256 || (stage_dest & 1) ||
+       stage_slot < 1 || stage_slot > 8 || (wait_mask & ~0xffu))
+      return false;
+   if ((kind[0] == 3 && kind[1] == 3) || (kind[0] == 1 && kind[1] == 1))
+      return false;
+
+   enum agx3_mnemonic mn;
+   unsigned ep = 0, table = 0;
+   switch (truth_table) {
+   case 0x8u: mn = AGX3_MN_bit_and;  ep = 1; table = 10; break;
+   case 0x2u: mn = AGX3_MN_bit_andc; ep = 0; table = 11; break;
+   case 0x7u: mn = AGX3_MN_bit_nand; ep = 0; table = 12; break;
+   case 0x1u: mn = AGX3_MN_bit_nor;  ep = 0; table = 14; break;
+   case 0xeu: mn = AGX3_MN_bit_or;   ep = 1; table = 16; break;
+   case 0xbu: mn = AGX3_MN_bit_orc;  ep = 0; table = 17; break;
+   case 0x9u: mn = AGX3_MN_bit_xnor; ep = 0; table = 18; break;
+   case 0x6u: mn = AGX3_MN_bit_xor;  ep = 1; table = 19; break;
+   default: return false;
+   }
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (kind[i] < 1 || kind[i] > 3 || (unsigned)hints[i] > AGX3_ALU_HINT_CACHE)
+         return false;
+      if (kind[i] == 1) {
+         if (val[i] > 255 || hints[i] != AGX3_ALU_HINT_NONE)
+            return false;
+      } else if (kind[i] == 2) {
+         if (val[i] >= 256 || (val[i] & 1))
+            return false;
+      } else {
+         if (val[i] >= 512 || (val[i] & 1) || hints[i] != AGX3_ALU_HINT_NONE)
+            return false;
+      }
+   }
+
+   const struct agx3_field_kv base[] = {
+      {9, 5}, {10, 2}, {23, kind[0]}, {24, kind[0] == 1 ? 1 : 2},
+      {37, kind[1]}, {38, kind[1] == 1 ? 1 : 2}, {42, 1}, {43, table},
+   };
+   struct agx3_field_kv fields[22] = {
+      {5, stage_dest}, {12, stage_slot}, {13, 0},
+      {15 + kind[0] - 1, val[0]}, {29 + kind[1] - 1, val[1]},
+   };
+   unsigned n = 5;
+   if (kind[0] == 2) {
+      fields[n++] = (struct agx3_field_kv){25, hints[0] == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){27, hints[0] == AGX3_ALU_HINT_DISCARD};
+   }
+   if (kind[1] == 2) {
+      fields[n++] = (struct agx3_field_kv){39, hints[1] == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){41, hints[1] == AGX3_ALU_HINT_DISCARD};
+   }
+   for (unsigned slot = 0; slot < 8; ++slot)
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){44 + slot, 1};
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, mn, ep, base, 8, fields, n,
+                            out, len);
+}

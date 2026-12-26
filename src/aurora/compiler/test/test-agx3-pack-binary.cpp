@@ -33269,3 +33269,128 @@ TEST_F(AGX3PackBinary, Isel16BitAndLeftUniformPackAndTranscodeOnAgx3cAndAgx3d)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, AluInlineStagingEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   for (bool emit_agx3d : {false, true}) {
+      for (unsigned kind = 0; kind < 6; ++kind) {
+         SCOPED_TRACE(::testing::Message()
+                      << "emit_agx3d=" << emit_agx3d << " kind=" << kind);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         agx_instr *p0 = nullptr;
+         enum agx3_mnemonic expect_mn = AGX3_MN_NONE;
+         agx_index r0 = agx_register(0, AGX_SIZE_32);
+         r0.kill = r0.discard = true;
+         agx_index r1h = agx_register(1, AGX_SIZE_16);
+         r1h.kill = r1h.discard = true;
+         if (kind == 0) {
+            /* int2flt (u16 -> f32) with killed source */
+            p0 = agx_convert_to(b, agx_null(),
+                                agx_immediate(AGX_CONVERT_U16_TO_F),
+                                r1h, AGX_ROUND_RTE);
+            expect_mn = AGX3_MN_int2flt;
+         } else if (kind == 1) {
+            /* flt2int (f32 -> s32) with killed source */
+            p0 = agx_convert_to(b, agx_null(),
+                                agx_immediate(AGX_CONVERT_F_TO_S32),
+                                r0, AGX_ROUND_RTZ);
+            expect_mn = AGX3_MN_flt2int;
+         } else if (kind == 2) {
+            /* f32rcp with killed source */
+            p0 = agx_rcp_to(b, agx_null(), r0);
+            expect_mn = AGX3_MN_f32rcp;
+         } else if (kind == 3) {
+            /* f32rint (floor) with uniform f32 source */
+            p0 = agx_floor_to(b, agx_null(), agx_uniform(10, AGX_SIZE_32));
+            expect_mn = AGX3_MN_f32rint;
+         } else if (kind == 4) {
+            /* iadd32 (killed reg + imm8 << 2) */
+            p0 = agx_iadd_to(b, agx_null(), r0, agx_immediate(7), 2);
+            expect_mn = AGX3_MN_iadd32;
+         } else {
+            /* bit_or (killed reg | uniform) */
+            p0 = agx_bitop_to(b, agx_null(), r0,
+                              agx_uniform(12, AGX_SIZE_32), AGX3_SEL_TT_OR);
+            expect_mn = AGX3_MN_bit_or;
+         }
+         /* Also verify SSA probe admits killed normal sources. */
+         agx_instr probe = *p0;
+         agx_index probe_dest = agx_get_index(100, AGX_SIZE_32);
+         agx_index probe_srcs[4] = {};
+         probe.dest = &probe_dest;
+         probe.src = probe_srcs;
+         for (unsigned s = 0; s < p0->nr_srcs; ++s) {
+            probe_srcs[s] = p0->src[s];
+            if (probe_srcs[s].type == AGX_INDEX_REGISTER) {
+               const enum agx_size sz = probe_srcs[s].size;
+               const bool kill = probe_srcs[s].kill;
+               probe_srcs[s] = agx_get_index(101 + s, sz);
+               probe_srcs[s].kill = kill;
+            }
+         }
+         uint8_t probe_bytes[16], probe_len = 0;
+         ASSERT_TRUE(agx3c_encode_inline_stage_alu(b->shader, &probe, true,
+                                                   true, 0, 2, 0xff,
+                                                   probe_bytes, &probe_len));
+         p0->dest[0].size = AGX_SIZE_32;
+         p0->agx3_tex_coord_stage = true;
+         p0->agx3_inline_stage = true;
+         p0->agx3_tex_coord_start = true;
+         p0->agx3_tex_coord_component = 0;
+
+         agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                        AGX3_SPLIT_WRITE_SRCS);
+         w->dim = AGX_DIM_2D;
+         w->format = AGX_FORMAT_I8;
+         w->agx3_split_write_data = true;
+         w->agx3_split_write_coords = true;
+         w->agx3_inline_stage = true;
+         w->src[0] = agx_null();
+         w->src[1] = agx_register(10, AGX_SIZE_32);
+         w->src[2] = agx_immediate(0);
+         w->src[3] = agx_uniform(20, AGX_SIZE_64);
+         w->src[4] = agx_uniform(24, AGX_SIZE_32);
+         w->src[5] = agx_register(4, AGX_SIZE_32);
+         w->src[6] = agx_register(6, AGX_SIZE_32);
+         w->src[7] = agx_register(8, AGX_SIZE_32);
+         w->src[8] = agx_immediate32(0);
+         w->src[9] = agx_null();
+         agx_builder_insert(&b->cursor, w);
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         if (emit_agx3d) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            const uint8_t *p = (const uint8_t *)bin.data;
+            const size_t n = bin.size;
+            bool saw = false;
+            for (size_t off = 0; off < n;) {
+               const int len = agx3d_instr_length(p + off, n - off, NULL);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, p + off, (unsigned)len,
+                               expect_mn, f) >= 0 &&
+                   f[9] == 5 && f[12] >= 1) {
+                  saw = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_TRUE(saw);
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}
