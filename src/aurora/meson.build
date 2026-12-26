@@ -39,6 +39,18 @@ if with_aurora_vk
    endif
 endif
 
+if with_tests
+  # Coherency of the D3D12 driver's write-watched heaps; runs on any host.
+  test('aurora-d3d12-ww-track',
+    executable('aurora-d3d12-ww-track',
+      'aurora_d3d12/tests/ww_track_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_mesautil],
+    ),
+    suite : ['asahi'],
+  )
+endif
+
 if with_tools.contains('drm-shim')
   subdir('drm-shim')
 

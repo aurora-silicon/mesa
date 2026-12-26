@@ -551,6 +551,7 @@ rt_emit_postbuild(struct aurora_d3d12_cmdlist *cmd,
                        (unsigned)d->InfoType);
       break;
    }
+   aurora_d3d12_resource_note_gpu_write(dst, dst_off, n * stride);
 
    for (unsigned k = 0; k < nk; k++) {
       uint32_t first = 0;
@@ -615,6 +616,12 @@ aurora_d3d12_BuildRaytracingAccelerationStructure(
    b.info.dstAccelerationStructure = dst;
    b.info.srcAccelerationStructure = src;
    b.info.scratchData.deviceAddress = pArgs->ScratchAccelerationStructureData;
+   aurora_d3d12_note_gpu_write_va(dev, pArgs->DestAccelerationStructureData,
+                                  sz.accelerationStructureSize);
+   aurora_d3d12_note_gpu_write_va(
+      dev, pArgs->ScratchAccelerationStructureData,
+      mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+         ? sz.updateScratchSize : sz.buildScratchSize);
 
    /* Inputs (vertex/instance data written by earlier copies or shaders) must
     * be visible to the build. */
@@ -659,6 +666,9 @@ aurora_d3d12_CopyRaytracingAccelerationStructure(
    struct aurora_d3d12_device *dev = cmd->dev;
    uint64_t dst_va = pArgs->DestAccelerationStructureData;
    uint64_t src_va = pArgs->SourceAccelerationStructureData;
+
+   /* The GPU decides how much it writes. */
+   aurora_d3d12_note_gpu_write_va(dev, dst_va, AURORA_WHOLE_RESOURCE);
 
    rt_full_barrier(cmd);
    switch (pArgs->Mode) {

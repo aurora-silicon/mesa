@@ -1453,10 +1453,14 @@ aurora_d3d12_CreateUnorderedAccessView(
       tmp.byte_size = (uint64_t)pDesc->Buffer.NumElements * (uint64_t)elem_size;
       tmp.gpu_va = res->gpu_va + tmp.byte_offset;
       tmp.is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_UAV_FLAG_RAW) != 0;
+      aurora_d3d12_resource_note_gpu_write(
+         res, tmp.byte_offset,
+         tmp.byte_size ? tmp.byte_size : AURORA_WHOLE_RESOURCE);
       struct aurora_d3d12_resource *counter =
          (struct aurora_d3d12_resource *)pDesc->Buffer.hDrvCounterResource.pDrvPrivate;
       if (counter && counter->heap) {
-         aurora_d3d12_heap_disable_write_watch(counter->heap);
+         aurora_d3d12_resource_note_gpu_write(
+            counter, pDesc->Buffer.CounterOffsetInBytes, sizeof(uint32_t));
          aurora_d3d12_heap_promote_cpu_write(counter->heap);
       }
       tmp.counter_res_ref = counter ? counter->ref : NULL;

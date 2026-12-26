@@ -2908,7 +2908,8 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
          if (root_heap) {
             aurora_d3d12_heap_promote_cpu_write(root_heap);
             if (root_is_uav)
-               aurora_d3d12_heap_disable_write_watch(root_heap);
+               aurora_d3d12_resource_note_gpu_write(res, off,
+                                                    AURORA_WHOLE_RESOURCE);
          }
          ReleaseSRWLockShared(&dev->res_lock);
          continue;
@@ -3681,8 +3682,8 @@ begin_xfb_if_needed(struct aurora_d3d12_cmdlist *cmd)
          aurora_d3d12_find_resource_by_va(cmd->dev, cmd->so_targets[i].BufferLocation, &off);
       if (!r || !r->vk_buffer)
          break;
-      if (r->heap)
-         aurora_d3d12_heap_disable_write_watch(r->heap);
+      aurora_d3d12_resource_note_gpu_write(r, off,
+                                           cmd->so_targets[i].SizeInBytes);
       bufs[i] = r->vk_buffer;
       offs[i] = off;
       sizes[i] = cmd->so_targets[i].SizeInBytes;
@@ -3693,8 +3694,7 @@ begin_xfb_if_needed(struct aurora_d3d12_cmdlist *cmd)
          struct aurora_d3d12_resource *cr = aurora_d3d12_find_resource_by_va(
             cmd->dev, cmd->so_targets[i].BufferFilledSizeLocation, &coff);
          if (cr && cr->vk_buffer) {
-            if (cr->heap)
-               aurora_d3d12_heap_disable_write_watch(cr->heap);
+            aurora_d3d12_resource_note_gpu_write(cr, coff, sizeof(UINT64));
             cnt_bufs[i] = cr->vk_buffer;
             cnt_offs[i] = coff;
             has_cnt = true;
@@ -4521,8 +4521,8 @@ aurora_d3d12_CopyBufferRegion(D3D12DDI_HCOMMANDLIST hCmd,
       return;
    if (src_res->heap)
       aurora_d3d12_heap_promote_cpu_write(src_res->heap);
-   if (dst_res->heap)
-      aurora_d3d12_heap_disable_write_watch(dst_res->heap);
+   aurora_d3d12_resource_note_gpu_write(dst_res, Dst.BaseAddress.UMD.Offset,
+                                        SrcBytes);
 
    end_render_pass_if_active(cmd);
    flush_pending_uav_barrier_all(cmd);
@@ -4700,6 +4700,11 @@ aurora_d3d12_CopyTextureRegion(
          .imageOffset = { sx, sy, sz },
          .imageExtent = { w ? w : 1u, h ? h : 1u, d ? d : 1u },
       };
+      const uint64_t rows = DIV_ROUND_UP(bic.imageExtent.height, bdim);
+      const uint64_t slice = MAX2((uint64_t)slice_pitch,
+                                  (uint64_t)pitch * DIV_ROUND_UP(img_h, bdim));
+      aurora_d3d12_resource_note_gpu_write(
+         dst, buf_off, slice * (bic.imageExtent.depth - 1u) + pitch * rows);
       cmd->dev->vkt->CmdCopyImageToBuffer(
          cmd->vk_cmd, src->vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
          dst->vk_buffer, 1, &bic);
@@ -4829,8 +4834,8 @@ aurora_d3d12_ResourceCopy(D3D12DDI_HCOMMANDLIST hCmd,
       return;
    if (src->heap)
       aurora_d3d12_heap_promote_cpu_write(src->heap);
-   if (dst->heap)
-      aurora_d3d12_heap_disable_write_watch(dst->heap);
+   aurora_d3d12_resource_note_gpu_write(
+      dst, 0, dst->is_buffer ? src->desc.Width : AURORA_WHOLE_RESOURCE);
 
    end_render_pass_if_active(cmd);
    flush_pending_clears_for_res(cmd, src);
@@ -6045,6 +6050,13 @@ aurora_d3d12_ResourceBarrier(
                  D3D12DDI_RESOURCE_STATE_RESOLVE_DEST)) {
                aurora_d3d12_heap_disable_write_watch(res->heap);
             }
+            /* Copies, queries and stream output name their range when they are
+             * recorded. Shaders can also reach a UAV by address. Leaving the
+             * state counts too: nothing in this list has run yet. */
+            if ((b->Transition.StateBefore | b->Transition.StateAfter) &
+                D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS)
+               aurora_d3d12_resource_note_gpu_write(res, 0,
+                                                    AURORA_WHOLE_RESOURCE);
          }
          if (res && res->vk_image) {
             if (cmd->num_pending_clears > 0)
@@ -6127,6 +6139,9 @@ aurora_d3d12_ResourceBarrier(
             need_mem_barrier = true;
          }
       } else if (b->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+         aurora_d3d12_resource_note_gpu_write(
+            (struct aurora_d3d12_resource *)b->UAV.hResource.pDrvPrivate, 0,
+            AURORA_WHOLE_RESOURCE);
          has_uav_barrier = true;
       } else {
          /* Aliasing or ranged barrier */
@@ -6323,6 +6338,10 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
                  D3D12DDI_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE)) {
                aurora_d3d12_heap_disable_write_watch(res->heap);
             }
+            if ((b->BufferBarrier.AccessBefore | b->BufferBarrier.AccessAfter) &
+                D3D12DDI_BARRIER_ACCESS_UNORDERED_ACCESS)
+               aurora_d3d12_resource_note_gpu_write(res, 0,
+                                                    AURORA_WHOLE_RESOURCE);
          }
          VkPipelineStageFlags2 ss = d3d12_barrier_sync_to_vk(cmd, b->BufferBarrier.SyncBefore);
          VkPipelineStageFlags2 ds = d3d12_barrier_sync_to_vk(cmd, b->BufferBarrier.SyncAfter);
@@ -7463,8 +7482,6 @@ aurora_d3d12_ResolveQueryData(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQ
    if (!cmd || !cmd->vk_cmd || !qh || !qh->vk_pool || !dst || !dst->vk_buffer ||
        Count == 0 || Start >= qh->count || Count > qh->count - Start)
       return;
-   if (dst->heap)
-      aurora_d3d12_heap_disable_write_watch(dst->heap);
 
    end_render_pass_if_active(cmd);
    flush_pending_clears(cmd);
@@ -7485,6 +7502,7 @@ aurora_d3d12_ResolveQueryData(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQ
     * slot untouched, but D3D12 resolves a never-issued query to zero
     * (test_resolve_non_issued_query_data), so clear the range first. */
    const VkDeviceSize span = stride * (VkDeviceSize)Count;
+   aurora_d3d12_resource_note_gpu_write(dst, DstOff, span);
    if ((DstOff & 3u) == 0 && DstOff < dst->vk_buffer_size &&
        span <= dst->vk_buffer_size - DstOff) {
       cmd->dev->vkt->CmdFillBuffer(cmd->vk_cmd, dst->vk_buffer, DstOff, span, 0);
@@ -7712,8 +7730,7 @@ aurora_d3d12_WriteBufferImmediate_0032(
          aurora_d3d12_find_resource_by_va(dev, pParams[i].Dst, &off);
       if (!res || !res->vk_buffer)
          continue;
-      if (res->heap)
-         aurora_d3d12_heap_disable_write_watch(res->heap);
+      aurora_d3d12_resource_note_gpu_write(res, off, sizeof(uint32_t));
       if (dev->vk_caps.ext_buffer_marker) {
          D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 mode =
             pModes ? pModes[i] : D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
@@ -9052,13 +9069,11 @@ aurora_d3d12_CopyTiles(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hRes,
    if (buf_to_res) {
       if (buf->heap)
          aurora_d3d12_heap_promote_cpu_write(buf->heap);
-      if (res->heap)
-         aurora_d3d12_heap_disable_write_watch(res->heap);
+      aurora_d3d12_resource_note_gpu_write(res, 0, AURORA_WHOLE_RESOURCE);
    } else {
       if (res->heap)
          aurora_d3d12_heap_promote_cpu_write(res->heap);
-      if (buf->heap)
-         aurora_d3d12_heap_disable_write_watch(buf->heap);
+      aurora_d3d12_resource_note_gpu_write(buf, Off, AURORA_WHOLE_RESOURCE);
    }
 
    end_render_pass_if_active(cmd);

@@ -1974,6 +1974,15 @@ create_heap_and_resource_common(
                     is_barrier_layout))) {
                aurora_d3d12_heap_disable_write_watch(res_heap);
             }
+            /* Render targets, clears and resolves reach a texture without
+             * naming a range, and a buffer that starts out as a UAV can be
+             * written by address with no view and no barrier. */
+            if (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
+                (!is_barrier_layout &&
+                 ((uint32_t)pCreateResource->InitialResourceState &
+                  D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS)))
+               aurora_d3d12_resource_note_gpu_write(res, 0,
+                                                    AURORA_WHOLE_RESOURCE);
          }
          HRESULT hr = aurora_d3d12_bind_resource_vk(dev, res, res_heap);
          if (FAILED(hr)) {
@@ -2386,18 +2395,15 @@ aurora_d3d12_mark_bo_dirty_chunked(struct agx_bo *bo, uint64_t off,
    }
 }
 
-/* Caller holds dev->ww_lock Exclusive and heap->map_lock Exclusive.
- * Returns true if any bytes were written into heap->wc_ptr. */
+/* Caller holds heap->map_lock Exclusive and owns `addrs`, scratch space for
+ * `cap` page addresses. Returns true if any bytes were written into
+ * heap->wc_ptr. */
 static bool
-aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
-                                  struct aurora_d3d12_heap *heap)
+flush_ww_heap_with(struct aurora_d3d12_heap *heap, void **addrs, ULONG_PTR cap)
 {
    if (!heap->ww_ptr || !heap->wc_ptr || heap->size == 0)
       return false;
 
-   void *stack_addrs[512];
-   void **addrs = dev->ww_addrs ? dev->ww_addrs : stack_addrs;
-   const ULONG_PTR cap = dev->ww_addrs ? 16384u : 512u;
    bool flushed_any = false;
 
    /* Drain dirty 4 KiB pages in chunks of `cap` until GetWriteWatch returns
@@ -2461,9 +2467,8 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
             if (end > copy_end)
                copy_end = end;
          } else {
-            memcpy((uint8_t *)heap->wc_ptr + copy_start,
-                   (const uint8_t *)heap->ww_ptr + copy_start,
-                   (size_t)(copy_end - copy_start));
+            aurora_ww_track_upload(&heap->ww_track, heap->ww_ptr, heap->wc_ptr,
+                                   copy_start, copy_end);
             copy_start = off;
             copy_end = end;
          }
@@ -2490,9 +2495,8 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
          }
       }
       if (have_copy) {
-         memcpy((uint8_t *)heap->wc_ptr + copy_start,
-                (const uint8_t *)heap->ww_ptr + copy_start,
-                (size_t)(copy_end - copy_start));
+         aurora_ww_track_upload(&heap->ww_track, heap->ww_ptr, heap->wc_ptr,
+                                copy_start, copy_end);
          flushed_any = true;
       }
       if (have_mark) {
@@ -2514,12 +2518,108 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
    return true;
 }
 
+/* Caller holds dev->ww_lock Exclusive and heap->map_lock Exclusive. */
+static bool
+aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
+                                  struct aurora_d3d12_heap *heap)
+{
+   void *stack_addrs[512];
+   if (dev->ww_addrs)
+      return flush_ww_heap_with(heap, dev->ww_addrs, 16384u);
+   return flush_ww_heap_with(heap, stack_addrs, ARRAY_SIZE(stack_addrs));
+}
+
+/* Whether the GPU has finished everything submitted so far. */
+static bool
+all_submits_retired(struct aurora_d3d12_device *dev)
+{
+   if (!dev->vkt || !dev->vk_device || dev->retire_timeline_count == 0)
+      return false;
+   for (uint32_t t = 0; t < dev->retire_timeline_count; t++) {
+      struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+      AcquireSRWLockExclusive(&tl->prep_lock);
+      const bool preparing =
+         tl->active_prep_count != 0u || tl->oom_active_preps != 0u;
+      const uint64_t submitted = tl->submitted_seq;
+      ReleaseSRWLockExclusive(&tl->prep_lock);
+
+      uint64_t done = 0;
+      if (preparing || !tl->sem ||
+          dev->vkt->GetSemaphoreCounterValue(dev->vk_device, tl->sem, &done) !=
+             VK_SUCCESS ||
+          done < submitted)
+         return false;
+   }
+   return true;
+}
+
+static void
+ww_heap_uploaded(void *data, uint64_t off, uint64_t size)
+{
+   struct aurora_d3d12_heap *heap = (struct aurora_d3d12_heap *)data;
+   const uint64_t start = off & ~UINT64_C(0x3fff);
+   uint64_t end = align_up_u64(off + size, UINT64_C(0x4000));
+   if (end > heap->size)
+      end = heap->size;
+   aurora_d3d12_mark_bo_dirty_chunked(heap->agx_bo, start, end - start);
+}
+
+static void
+aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
+                                          struct aurora_d3d12_heap *heap);
+
+/* Map a heap that already has a CPU pointer. Caller holds heap->map_lock
+ * Exclusive. */
+static HRESULT
+map_heap_again_locked(struct aurora_d3d12_device *dev,
+                      struct aurora_d3d12_heap *heap, bool see_gpu_writes,
+                      VOID **ppData)
+{
+   struct aurora_ww_track *track = &heap->ww_track;
+   if (see_gpu_writes && heap->ww_demoted && heap->ww_ptr &&
+       heap->cpu_ptr == heap->ww_ptr) {
+      /* Better no pointer than one that shows stale data. */
+      if (track->failed)
+         return E_OUTOFMEMORY;
+
+      /* Reading wc is slow. Once a Map has seen the results of all GPU work,
+       * there is nothing new to read until more is submitted. Take the count
+       * first: work submitted while we look then counts as new. */
+      const uint64_t submits =
+         __atomic_load_n(&dev->ww_submits, __ATOMIC_SEQ_CST) + 1u;
+      if (track->pages && track->idle_at != submits) {
+         track->idle_at = all_submits_retired(dev) ? submits : 0u;
+         aurora_d3d12_cpu_dsb();
+         void *addrs[512];
+         bool stored = flush_ww_heap_with(heap, addrs, ARRAY_SIZE(addrs));
+         if (heap->kmd_flags & AURORA_AGXW_ALLOC_WRITEBACK) {
+            if (stored)
+               aurora_d3d12_cpu_dsb();
+            aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+            aurora_d3d12_cpu_dsb();
+         }
+         if (aurora_ww_track_pull(track, heap->ww_ptr, heap->wc_ptr,
+                                  ww_heap_uploaded, heap))
+            stored = true;
+         if (stored)
+            aurora_d3d12_cpu_dsb();
+      }
+   } else if (heap->cpu_ptr != heap->ww_ptr) {
+      aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
+   }
+   heap->map_count++;
+   if (ppData)
+      *ppData = heap->cpu_ptr;
+   return S_OK;
+}
+
 void
 aurora_d3d12_flush_ww_heaps(struct aurora_d3d12_device *dev)
 {
    if (!dev)
       return;
    bool flushed_any = false;
+   __atomic_fetch_add(&dev->ww_submits, 1u, __ATOMIC_SEQ_CST);
    AcquireSRWLockExclusive(&dev->ww_lock);
    for (struct aurora_d3d12_heap *h = dev->ww_heaps; h; h = h->ww_next) {
       AcquireSRWLockExclusive(&h->map_lock);
@@ -2580,8 +2680,9 @@ destroy_heap_internal(struct aurora_d3d12_device *dev,
    }
    if (heap->ww_ptr) {
       VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
-      heap->ww_ptr = NULL;
+      __atomic_store_n(&heap->ww_ptr, NULL, __ATOMIC_RELEASE);
    }
+   aurora_ww_track_free(&heap->ww_track);
    heap->cpu_ptr = NULL;
    heap->cpu_via_vk = false;
    heap->map_count = 0;
@@ -2715,22 +2816,6 @@ aurora_d3d12_invalidate_heap_cache_locked(struct aurora_d3d12_device *dev,
    }
 }
 
-static void
-aurora_d3d12_resync_demoted_ww_locked(struct aurora_d3d12_device *dev,
-                                      struct aurora_d3d12_heap *heap)
-{
-   if (!dev || !heap || !heap->ww_demoted || !heap->ww_ptr ||
-       heap->cpu_ptr != heap->ww_ptr || !heap->wc_ptr || heap->size == 0 ||
-       (uint64_t)(SIZE_T)heap->size != heap->size)
-      return;
-   if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
-      aurora_d3d12_cpu_dsb();
-   aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-   aurora_d3d12_cpu_dsb();
-   memcpy(heap->ww_ptr, heap->wc_ptr, (size_t)heap->size);
-   ResetWriteWatch(heap->ww_ptr, (SIZE_T)heap->size);
-}
-
 void
 aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
 {
@@ -2754,13 +2839,15 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
           * dev->ww_heaps while the persistent ww_ptr mapping stays live so
           * future CPU writes are still synced page-by-page without ever
           * overwriting untouched GPU-written pages (ww_demoted forbids full
-          * fallback memcpy). Once unmapped, subsequent MapHeap calls map
-          * directly to wc_ptr with AGX_BO_EXTERNAL_CPU_MAP. */
+          * fallback memcpy). aurora_d3d12_resource_note_gpu_write() records
+          * which pages a nested MapHeap must read back. Once unmapped,
+          * subsequent MapHeap calls map directly to wc_ptr with
+          * AGX_BO_EXTERNAL_CPU_MAP. */
          if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
             aurora_d3d12_cpu_dsb();
       } else if (heap->ww_ptr) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
-         heap->ww_ptr = NULL;
+         __atomic_store_n(&heap->ww_ptr, NULL, __ATOMIC_RELEASE);
       }
       if (heap->agx_bo && heap->agx_bo->dev) {
          agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev, heap->agx_bo,
@@ -2781,15 +2868,61 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
    ReleaseSRWLockExclusive(&dev->ww_lock);
 }
 
-static HRESULT APIENTRY
-aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
-                     D3D12DDI_HHEAP hHeap,
-                     VOID **ppData)
+void
+aurora_d3d12_resource_note_gpu_write(struct aurora_d3d12_resource *res,
+                                     uint64_t offset, uint64_t size)
 {
-   struct aurora_d3d12_device *dev =
-      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
-   struct aurora_d3d12_heap *heap =
-      (struct aurora_d3d12_heap *)hHeap.pDrvPrivate;
+   struct aurora_d3d12_heap *heap = res ? res->heap : NULL;
+   if (!heap)
+      return;
+
+   aurora_d3d12_heap_disable_write_watch(heap);
+   /* A demoted heap never gets a new shadow, so without one every mapping is
+    * the allocation itself. */
+   if (!__atomic_load_n(&heap->ww_ptr, __ATOMIC_ACQUIRE))
+      return;
+
+   if (res->size) {
+      if (offset >= res->size)
+         return;
+      size = size < res->size - offset ? size : res->size - offset;
+   }
+
+   AcquireSRWLockExclusive(&heap->map_lock);
+   if (heap->ww_demoted && heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr &&
+       offset < heap->size && res->heap_offset < heap->size - offset) {
+      const bool had_failed = heap->ww_track.failed;
+      if (!aurora_ww_track_add(&heap->ww_track, heap->ww_ptr, heap->wc_ptr,
+                               heap->size, res->heap_offset + offset, size) &&
+          !had_failed)
+         aurora_d3d12_log("out of memory tracking GPU writes to mapped heap "
+                          "%p; mapping it again will fail", (void *)heap);
+   }
+   ReleaseSRWLockExclusive(&heap->map_lock);
+}
+
+void
+aurora_d3d12_note_gpu_write_va(struct aurora_d3d12_device *dev,
+                               uint64_t gpu_va, uint64_t size)
+{
+   if (!dev || gpu_va == 0)
+      return;
+   /* res_lock keeps DestroyHeapAndResource() from freeing the heap. */
+   AcquireSRWLockShared(&dev->res_lock);
+   uint64_t off = 0;
+   struct aurora_d3d12_resource *res =
+      aurora_d3d12_find_resource_by_va_locked(dev, gpu_va, &off);
+   aurora_d3d12_resource_note_gpu_write(res, off, size);
+   ReleaseSRWLockShared(&dev->res_lock);
+}
+
+/* `see_gpu_writes` is false for the driver's own reads while recording: no
+ * GPU work ran on their behalf, and bytes the application rewrote with an
+ * unchanged value must not turn into older GPU data before the next submit. */
+static HRESULT
+map_heap(struct aurora_d3d12_device *dev, struct aurora_d3d12_heap *heap,
+         bool see_gpu_writes, VOID **ppData)
+{
    if (!dev || !heap)
       return E_INVALIDARG;
 
@@ -2798,35 +2931,9 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
    /* Fast path: already mapped. */
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->cpu_ptr) {
-      if (heap->cpu_ptr == heap->ww_ptr && heap->ww_demoted) {
-         /* Preserve ww_lock -> map_lock ordering while pulling GPU writes
-          * back into a still-live write-watch mirror. */
-         ReleaseSRWLockExclusive(&heap->map_lock);
-         AcquireSRWLockExclusive(&dev->ww_lock);
-         AcquireSRWLockExclusive(&heap->map_lock);
-         if (heap->cpu_ptr) {
-            if (heap->cpu_ptr == heap->ww_ptr)
-               aurora_d3d12_resync_demoted_ww_locked(dev, heap);
-            else
-               aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-            heap->map_count++;
-            if (ppData)
-               *ppData = heap->cpu_ptr;
-            ReleaseSRWLockExclusive(&heap->map_lock);
-            ReleaseSRWLockExclusive(&dev->ww_lock);
-            return S_OK;
-         }
-         ReleaseSRWLockExclusive(&heap->map_lock);
-         ReleaseSRWLockExclusive(&dev->ww_lock);
-         goto direct_map;
-      }
-      if (heap->cpu_ptr != heap->ww_ptr)
-         aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-      heap->map_count++;
-      if (ppData)
-         *ppData = heap->cpu_ptr;
+      HRESULT hr = map_heap_again_locked(dev, heap, see_gpu_writes, ppData);
       ReleaseSRWLockExclusive(&heap->map_lock);
-      return S_OK;
+      return hr;
    }
    bool want_ww = __atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE);
    ReleaseSRWLockExclusive(&heap->map_lock);
@@ -2835,16 +2942,10 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
       AcquireSRWLockExclusive(&dev->ww_lock);
       AcquireSRWLockExclusive(&heap->map_lock);
       if (heap->cpu_ptr) {
-         if (heap->cpu_ptr == heap->ww_ptr)
-            aurora_d3d12_resync_demoted_ww_locked(dev, heap);
-         else
-            aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-         heap->map_count++;
-         if (ppData)
-            *ppData = heap->cpu_ptr;
+         HRESULT hr = map_heap_again_locked(dev, heap, see_gpu_writes, ppData);
          ReleaseSRWLockExclusive(&heap->map_lock);
          ReleaseSRWLockExclusive(&dev->ww_lock);
-         return S_OK;
+         return hr;
       }
       if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE)) {
          ReleaseSRWLockExclusive(&heap->map_lock);
@@ -2919,34 +3020,9 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
 direct_map:
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->cpu_ptr) {
-      if (heap->cpu_ptr == heap->ww_ptr && heap->ww_demoted) {
-         ReleaseSRWLockExclusive(&heap->map_lock);
-         AcquireSRWLockExclusive(&dev->ww_lock);
-         AcquireSRWLockExclusive(&heap->map_lock);
-         if (heap->cpu_ptr) {
-            if (heap->cpu_ptr == heap->ww_ptr)
-               aurora_d3d12_resync_demoted_ww_locked(dev, heap);
-            else
-               aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-            heap->map_count++;
-            if (ppData)
-               *ppData = heap->cpu_ptr;
-            ReleaseSRWLockExclusive(&heap->map_lock);
-            ReleaseSRWLockExclusive(&dev->ww_lock);
-            return S_OK;
-         }
-         ReleaseSRWLockExclusive(&heap->map_lock);
-         ReleaseSRWLockExclusive(&dev->ww_lock);
-         goto direct_map;
-      } else {
-         if (heap->cpu_ptr != heap->ww_ptr)
-            aurora_d3d12_invalidate_heap_cache_locked(dev, heap);
-         heap->map_count++;
-         if (ppData)
-            *ppData = heap->cpu_ptr;
-         ReleaseSRWLockExclusive(&heap->map_lock);
-         return S_OK;
-      }
+      HRESULT hr = map_heap_again_locked(dev, heap, see_gpu_writes, ppData);
+      ReleaseSRWLockExclusive(&heap->map_lock);
+      return hr;
    }
 
    /* If HK is running standalone (diagnostic fallback), map via VkDeviceMemory */
@@ -3013,6 +3089,16 @@ direct_map:
    return E_FAIL;
 }
 
+static HRESULT APIENTRY
+aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
+                     D3D12DDI_HHEAP hHeap,
+                     VOID **ppData)
+{
+   return map_heap((struct aurora_d3d12_device *)hDevice.pDrvPrivate,
+                   (struct aurora_d3d12_heap *)hHeap.pDrvPrivate,
+                   true, ppData);
+}
+
 static VOID APIENTRY
 aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
 {
@@ -3048,7 +3134,8 @@ aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
       heap->cpu_via_vk = false;
       if (!still_ww) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
-         heap->ww_ptr = NULL;
+         __atomic_store_n(&heap->ww_ptr, NULL, __ATOMIC_RELEASE);
+         aurora_ww_track_free(&heap->ww_track);
       }
       ReleaseSRWLockExclusive(&heap->map_lock);
       ReleaseSRWLockExclusive(&dev->ww_lock);
@@ -3113,7 +3200,7 @@ aurora_d3d12_resource_map_cpu(struct aurora_d3d12_device *dev,
    D3D12DDI_HDEVICE hDev = { dev };
    D3D12DDI_HHEAP hHeap = { res->heap };
    void *base = NULL;
-   if (FAILED(aurora_d3d12_MapHeap(hDev, hHeap, &base)) || !base)
+   if (FAILED(map_heap(dev, res->heap, false, &base)) || !base)
       return NULL;
    if (res->heap_offset > res->heap->size ||
        res->vk_buffer_size > res->heap->size - res->heap_offset) {

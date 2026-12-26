@@ -34,6 +34,7 @@
 
 #define AURORA_GPU_BRIDGE_API
 #include "aurora_gpu_bridge.h"
+#include "aurora_d3d12_ww_track.h"
 
 /* =========================================================================
  * Wire-compatible structs matching AppleAgxWddm KMD contract (agxw_contract.h)
@@ -472,6 +473,7 @@ struct aurora_d3d12_device {
    SRWLOCK ww_lock;
    struct aurora_d3d12_heap *ww_heaps;
    void **ww_addrs;
+   uint64_t ww_submits; /* Atomic. ExecuteCommandLists calls so far */
 
    /* Set once D3D12Core invokes pfnSignalFence / pfnWaitForFence on this
     * device, proving single-adapter fence DDIs are live so ExecuteCommandLists
@@ -505,6 +507,8 @@ struct aurora_d3d12_heap {
    void *cpu_ptr;
    void *wc_ptr;
    void *ww_ptr;
+   /* Keeps ww_ptr coherent with GPU writes once ww_demoted (map_lock). */
+   struct aurora_ww_track ww_track;
    LONG map_count;
 
    /* Zero-copy Honeykrisp backing for this WDDM allocation. */
@@ -1505,6 +1509,20 @@ void aurora_d3d12_rt_set_pso1(struct aurora_d3d12_cmdlist *cmd,
 void aurora_d3d12_flush_ww_heaps(struct aurora_d3d12_device *dev);
 void aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap);
 void aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap);
+/* Every command, view or address through which the GPU may write a resource
+ * must be announced here before it is submitted. `offset` is relative to the
+ * resource; the size is clamped, so AURORA_WHOLE_RESOURCE means "to the end".
+ *
+ * Shader writes are announced by views, root descriptors and barriers that name
+ * the resource. The driver misses a buffer that has none of these: its address
+ * is only in a shader record (local root signature) or in arguments the GPU
+ * wrote, and it was promoted from COMMON or is covered by a barrier without a
+ * resource. */
+#define AURORA_WHOLE_RESOURCE UINT64_MAX
+void aurora_d3d12_resource_note_gpu_write(struct aurora_d3d12_resource *res,
+                                          uint64_t offset, uint64_t size);
+void aurora_d3d12_note_gpu_write_va(struct aurora_d3d12_device *dev,
+                                    uint64_t gpu_va, uint64_t size);
 void aurora_d3d12_rt_pipeline_fill_device_0054(D3D12DDI_DEVICE_FUNCS_CORE_0054 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);

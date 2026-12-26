@@ -48,6 +48,7 @@ aurora_d3d12_link_args += [
 
 aurora_d3d12_files = files(
   'aurora_d3d12.h',
+  'aurora_d3d12_ww_track.h',
   'aurora_d3d12_adapter.c',
   'aurora_d3d12_format.c',
   'aurora_d3d12_memory.c',
@@ -60,26 +61,30 @@ aurora_d3d12_files = files(
   'aurora_d3d12_rt_pipeline.c',
 )
 
+aurora_d3d12_inc = [
+  inc_gallium,
+  inc_gallium_aux,
+  inc_include,
+  inc_src,
+  inc_asahi,
+  include_directories('../vulkan'),
+  include_directories('../libagx'),
+  include_directories('../../vulkan/wsi'),
+]
+
+aurora_d3d12_deps = [
+  idep_mesautil,
+  idep_nir_headers,
+  idep_agx_pack,
+  idep_vulkan_runtime_headers,
+  idep_vulkan_util_headers,
+]
+
 libaurora_d3d12 = static_library(
   'aurora_d3d12',
   [aurora_d3d12_files, hk_entrypoints[0], libagx_shaders[0]],
-  include_directories : [
-    inc_gallium,
-    inc_gallium_aux,
-    inc_include,
-    inc_src,
-    inc_asahi,
-    include_directories('../vulkan'),
-    include_directories('../libagx'),
-    include_directories('../../vulkan/wsi'),
-  ],
-  dependencies : [
-    idep_mesautil,
-    idep_nir_headers,
-    idep_agx_pack,
-    idep_vulkan_runtime_headers,
-    idep_vulkan_util_headers,
-  ],
+  include_directories : aurora_d3d12_inc,
+  dependencies : aurora_d3d12_deps,
   c_args : aurora_d3d12_c_args,
   gnu_symbol_visibility : 'hidden',
 )
@@ -96,3 +101,25 @@ libaurora_d3d12_dll = shared_library(
   name_prefix : '',
   install : true,
 )
+
+if with_tests
+  # The real Map, Unmap and command recording code against a fake GPU.
+  test('aurora-d3d12-map-coherency',
+    executable('aurora-d3d12-map-coherency',
+      ['tests/map_coherency_test.c', hk_entrypoints[0], libagx_shaders[0]],
+      objects : libaurora_d3d12.extract_objects(
+        'aurora_d3d12_cmdlist.c',
+        'aurora_d3d12_descriptors.c',
+        'aurora_d3d12_format.c',
+        'aurora_d3d12_memory.c',
+        'aurora_d3d12_rt.c',
+      ),
+      include_directories : aurora_d3d12_inc,
+      dependencies : aurora_d3d12_deps,
+      c_args : aurora_d3d12_c_args,
+      # d3d10umddi.h defines its constants in every C file that includes it.
+      link_args : ['-Wl,--allow-multiple-definition'],
+    ),
+    suite : ['asahi'],
+  )
+endif

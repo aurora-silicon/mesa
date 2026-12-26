@@ -1,0 +1,624 @@
+/*
+ * Copyright 2026 Aurora Silicon contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Host test of aurora_d3d12_ww_track.h: a persistently mapped write-watched
+ * shadow must show GPU writes on a nested Map without losing or resurrecting
+ * CPU writes. Runs on any host; on Windows it uses the real write watch.
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "c11/threads.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+/* Write watch without an MMU: a page is dirty when it was marked or when it no
+ * longer matches the copy taken at the last reset. Every store is therefore
+ * either in that copy, so before the reset, or reported. */
+typedef size_t SIZE_T;
+typedef uintptr_t ULONG_PTR;
+typedef uint32_t DWORD;
+#define MEM_COMMIT              0x1000u
+#define MEM_RESERVE             0x2000u
+#define MEM_RELEASE             0x8000u
+#define MEM_WRITE_WATCH         0x200000u
+#define PAGE_READWRITE          4u
+#define WRITE_WATCH_FLAG_RESET  1u
+#define EMU_PAGE                4096u
+
+static struct {
+   uint8_t *mem, *clean;
+   bool *marked;
+   size_t size;
+} emu;
+static int emu_allocs;
+static bool emu_out_of_memory;
+
+static void *
+VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect)
+{
+   assert(protect == PAGE_READWRITE);
+   if (emu_out_of_memory)
+      return NULL;
+   if (addr) {
+      assert(type == MEM_COMMIT);
+      memset(addr, 0, size);
+      return addr;
+   }
+   /* Reserved but uncommitted memory must not be relied on: poison it. */
+   uint8_t *p = malloc(size);
+   assert(p);
+   memset(p, (type & MEM_COMMIT) ? 0 : 0xcd, size);
+   emu_allocs++;
+   if (type & MEM_WRITE_WATCH) {
+      assert(!emu.mem);
+      emu.mem = p;
+      emu.clean = calloc(1, size);
+      emu.marked = calloc(size / EMU_PAGE, sizeof(bool));
+      emu.size = size;
+      assert(emu.clean && emu.marked);
+   }
+   return p;
+}
+
+static int
+VirtualFree(void *addr, SIZE_T size, DWORD type)
+{
+   assert(size == 0 && type == MEM_RELEASE);
+   if (addr == emu.mem) {
+      free(emu.clean);
+      free(emu.marked);
+      memset(&emu, 0, sizeof(emu));
+   }
+   free(addr);
+   emu_allocs--;
+   return 1;
+}
+
+static bool
+emu_dirty(size_t page)
+{
+   return __atomic_load_n(&emu.marked[page], __ATOMIC_ACQUIRE) ||
+          memcmp(emu.mem + page * EMU_PAGE, emu.clean + page * EMU_PAGE,
+                 EMU_PAGE) != 0;
+}
+
+static void
+emu_reset(size_t page)
+{
+   __atomic_store_n(&emu.marked[page], false, __ATOMIC_RELEASE);
+   memcpy(emu.clean + page * EMU_PAGE, emu.mem + page * EMU_PAGE, EMU_PAGE);
+}
+
+static unsigned
+GetWriteWatch(DWORD flags, void *addr, SIZE_T size, void **out,
+              ULONG_PTR *count, DWORD *gran)
+{
+   const size_t first = (size_t)((uint8_t *)addr - emu.mem) / EMU_PAGE;
+   ULONG_PTR n = 0;
+   assert(size % EMU_PAGE == 0 && first * EMU_PAGE + size <= emu.size);
+   for (size_t p = first; p < first + size / EMU_PAGE && n < *count; p++) {
+      if (!emu_dirty(p))
+         continue;
+      out[n++] = emu.mem + p * EMU_PAGE;
+      if (flags & WRITE_WATCH_FLAG_RESET)
+         emu_reset(p);
+   }
+   *count = n;
+   *gran = EMU_PAGE;
+   return 0;
+}
+
+static unsigned
+ResetWriteWatch(void *addr, SIZE_T size)
+{
+   const size_t first = (size_t)((uint8_t *)addr - emu.mem) / EMU_PAGE;
+   assert(size % EMU_PAGE == 0 && first * EMU_PAGE + size <= emu.size);
+   for (size_t p = first; p < first + size / EMU_PAGE; p++)
+      emu_reset(p);
+   return 0;
+}
+#endif
+
+#include "../aurora_d3d12_ww_track.h"
+
+#define PAGES 1024u
+#define HEAP_SIZE ((uint64_t)PAGES * AURORA_WW_PAGE)
+
+static struct {
+   uint8_t *ww, *wc;
+   struct aurora_ww_track track;
+   uint32_t uploads; /* Pages reported by the last pull */
+   uint64_t last_upload;
+} heap;
+
+static void
+heap_create(void)
+{
+   memset(&heap, 0, sizeof(heap));
+   heap.ww = VirtualAlloc(NULL, HEAP_SIZE,
+                          MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                          PAGE_READWRITE);
+   heap.wc = calloc(1, HEAP_SIZE);
+   assert(heap.ww && heap.wc);
+}
+
+static void
+heap_destroy(void)
+{
+   aurora_ww_track_free(&heap.track);
+   assert(!heap.track.base && !heap.track.pages);
+   VirtualFree(heap.ww, 0, MEM_RELEASE);
+   free(heap.wc);
+#ifndef _WIN32
+   assert(emu_allocs == 0);
+#endif
+}
+
+static void
+cpu_write(uint64_t off, uint32_t value)
+{
+   __atomic_store_n((uint32_t *)(heap.ww + off), value, __ATOMIC_RELAXED);
+#ifndef _WIN32
+   __atomic_store_n(&emu.marked[off / EMU_PAGE], true, __ATOMIC_RELEASE);
+#endif
+}
+
+static uint32_t
+cpu_read(uint64_t off)
+{
+   return __atomic_load_n((uint32_t *)(heap.ww + off), __ATOMIC_RELAXED);
+}
+
+static void
+gpu_write(uint64_t off, uint32_t value)
+{
+   memcpy(heap.wc + off, &value, sizeof(value));
+}
+
+static uint32_t
+gpu_read(uint64_t off)
+{
+   uint32_t value;
+   memcpy(&value, heap.wc + off, sizeof(value));
+   return value;
+}
+
+static void
+gpu_may_write(uint64_t off, uint64_t size)
+{
+   assert(aurora_ww_track_add(&heap.track, heap.ww, heap.wc, HEAP_SIZE, off,
+                              size));
+}
+
+static uint32_t
+dirty_pages(void)
+{
+   static void *addrs[PAGES];
+   ULONG_PTR count = PAGES;
+   DWORD gran;
+   assert(GetWriteWatch(0, heap.ww, HEAP_SIZE, addrs, &count, &gran) == 0);
+   return (uint32_t)count;
+}
+
+/* What ExecuteCommandLists and the last Unmap do: upload the dirty pages. */
+static void
+submit(void)
+{
+   static void *addrs[PAGES];
+   ULONG_PTR count = PAGES;
+   DWORD gran;
+   assert(GetWriteWatch(WRITE_WATCH_FLAG_RESET, heap.ww, HEAP_SIZE, addrs,
+                        &count, &gran) == 0);
+   for (ULONG_PTR i = 0; i < count; i++) {
+      const uint64_t off = (uint64_t)((uint8_t *)addrs[i] - heap.ww);
+      aurora_ww_track_upload(&heap.track, heap.ww, heap.wc, off, off + gran);
+   }
+}
+
+static void
+uploaded(void *data, uint64_t off, uint64_t size)
+{
+   assert(data == &heap && size == AURORA_WW_PAGE && off % AURORA_WW_PAGE == 0);
+   heap.uploads++;
+   heap.last_upload = off;
+}
+
+static bool
+pull(void)
+{
+   heap.uploads = 0;
+   const bool any =
+      aurora_ww_track_pull(&heap.track, heap.ww, heap.wc, uploaded, &heap);
+   assert(any == (heap.uploads != 0));
+   return any;
+}
+
+/* What a nested Map does. Returns true if the pull had to upload something. */
+static bool
+nested_map(void)
+{
+   submit();
+   return pull();
+}
+
+/* mesa#3694: Map, write 0, GPU copies nonzero over it, Map again and read. */
+static void
+test_gpu_copy_is_visible(void)
+{
+   heap_create();
+   cpu_write(0, 0);
+   gpu_may_write(0, 4);
+   submit();
+   gpu_write(0, 0xdeadbeef);
+   assert(cpu_read(0) == 0); /* The shadow alone is stale */
+   assert(!nested_map());
+   assert(cpu_read(0) == 0xdeadbeef);
+
+   /* The merged bytes are not CPU writes: nothing goes back up, now or later,
+    * so the next GPU write is not overwritten with this one. */
+   assert(dirty_pages() == 0);
+   gpu_write(0, 0xcafef00d);
+   submit();
+   assert(gpu_read(0) == 0xcafef00d);
+   nested_map();
+   assert(cpu_read(0) == 0xcafef00d);
+   heap_destroy();
+}
+
+static void
+test_cpu_write_in_same_page_survives(void)
+{
+   heap_create();
+   cpu_write(0, 0);
+   gpu_may_write(0, 4);
+   submit();
+   gpu_write(0, 0x11111111);
+   cpu_write(4, 0x22222222); /* Not uploaded yet */
+   cpu_write(256, 0x33333333);
+   nested_map();
+   assert(cpu_read(0) == 0x11111111 && gpu_read(0) == 0x11111111);
+   assert(cpu_read(4) == 0x22222222 && gpu_read(4) == 0x22222222);
+   assert(cpu_read(256) == 0x33333333 && gpu_read(256) == 0x33333333);
+
+   /* The CPU has the last word on a value both sides changed. */
+   gpu_write(0, 0x44444444);
+   cpu_write(0, 0x55555555);
+   nested_map();
+   submit();
+   assert(cpu_read(0) == 0x55555555 && gpu_read(0) == 0x55555555);
+   heap_destroy();
+}
+
+/* Rule 1: a value both sides wrote is the one or the other, never bytes of
+ * each (0x507). */
+static void
+test_words_do_not_tear(void)
+{
+   for (unsigned with_map = 0; with_map < 2; with_map++) {
+      heap_create();
+      gpu_may_write(0, 4);
+      gpu_write(0, 0x500);
+      cpu_write(0, 7);
+      if (with_map)
+         nested_map();
+      submit();
+      assert(cpu_read(0) == 7 && gpu_read(0) == 7);
+      heap_destroy();
+   }
+}
+
+/* Rule 1: uploading CPU data leaves what the GPU wrote next to it alone. */
+static void
+test_submit_keeps_gpu_data_in_page(void)
+{
+   heap_create();
+   cpu_write(0, 0);
+   gpu_may_write(0, 512);
+   submit();
+   gpu_write(0, 5);
+   cpu_write(256, 1);
+   submit();
+   assert(gpu_read(0) == 5 && gpu_read(256) == 1);
+   nested_map();
+   assert(cpu_read(0) == 5 && cpu_read(256) == 1);
+
+   /* Again, with a value that was read back before. */
+   gpu_write(0, 6);
+   cpu_write(256, 2);
+   submit();
+   assert(gpu_read(0) == 6 && gpu_read(256) == 2);
+   nested_map();
+   assert(cpu_read(0) == 6 && cpu_read(256) == 2);
+
+   /* What the CPU uploaded is no longer newer than the GPU's next write. */
+   gpu_write(256, 3);
+   nested_map();
+   assert(cpu_read(256) == 3);
+   heap_destroy();
+}
+
+/* Rule 2: resetting a counter to the value the shadow still has. */
+static void
+test_silent_rewrite_is_uploaded(void)
+{
+   heap_create();
+   cpu_write(0, 0);
+   gpu_may_write(0, 4);
+   for (unsigned frame = 1; frame < 4; frame++) {
+      cpu_write(0, 0);
+      submit();
+      assert(gpu_read(0) == 0);
+      gpu_write(0, frame);
+      if (frame & 1) {
+         nested_map();
+         assert(cpu_read(0) == frame);
+      }
+   }
+   heap_destroy();
+}
+
+/* Rule 2 again: a Map, of any resource in the heap, between the reset and the
+ * submit must neither show the GPU's older value nor forget the reset. */
+static void
+test_silent_rewrite_survives_map(void)
+{
+   heap_create();
+   cpu_write(0, 0);
+   gpu_may_write(0, 4);
+   submit();
+   gpu_write(0, 5);
+   cpu_write(0, 0);
+   nested_map();
+   assert(cpu_read(0) == 0);
+   submit();
+   assert(gpu_read(0) == 0);
+   nested_map();
+   assert(cpu_read(0) == 0);
+   heap_destroy();
+}
+
+/* What page granularity cannot tell apart. These are not wanted, but they are
+ * what the rules lead to; an application that maps first is safe from both. */
+static void
+test_wrong_guesses(void)
+{
+   for (unsigned map_first = 0; map_first < 2; map_first++) {
+      /* Rule 3: a silent reset next to changed data is not noticed. */
+      heap_create();
+      cpu_write(0, 0);
+      gpu_may_write(0, 4);
+      submit();
+      gpu_write(0, 5);
+      if (map_first)
+         nested_map();
+      cpu_write(0, 0);
+      cpu_write(256, 1);
+      submit();
+      assert(gpu_read(256) == 1);
+      assert(gpu_read(0) == (map_first ? 0 : 5));
+      heap_destroy();
+
+      /* Rule 2: silently rewriting data next to a GPU write undoes it. */
+      heap_create();
+      cpu_write(256, 1);
+      gpu_may_write(0, 4);
+      submit();
+      gpu_write(0, 5);
+      if (map_first)
+         nested_map();
+      cpu_write(256, 1);
+      submit();
+      assert(gpu_read(256) == 1);
+      assert(gpu_read(0) == (map_first ? 5 : 0));
+      heap_destroy();
+   }
+}
+
+/* The application writes from another thread after a Map uploaded the dirty
+ * pages, but before it reads the GPU's words back. */
+static void
+test_write_during_map(void)
+{
+   heap_create();
+   gpu_may_write(0, 8);
+   gpu_write(0, 5);
+   cpu_write(4, 7);
+   assert(pull());
+   assert(heap.uploads == 1 && heap.last_upload == 0);
+   assert(cpu_read(0) == 5 && gpu_read(0) == 5);
+   assert(cpu_read(4) == 7 && gpu_read(4) == 7);
+   assert(dirty_pages() == 0);
+
+   gpu_write(0, 6);
+   cpu_write(0, 8);
+   pull();
+   assert(cpu_read(0) == 8);
+   submit();
+   assert(gpu_read(0) == 8);
+   heap_destroy();
+}
+
+/* CPU writes still waiting for a submit when tracking starts are not mistaken
+ * for data both sides agree on. */
+static void
+test_pending_upload_when_tracking_starts(void)
+{
+   heap_create();
+   cpu_write(0, 1);
+   cpu_write(2 * AURORA_WW_PAGE, 2);
+   gpu_may_write(0, 3 * AURORA_WW_PAGE);
+   cpu_write(8, 3); /* Rule 3 must not leave out the pending write at 0 */
+   submit();
+   assert(gpu_read(0) == 1 && gpu_read(8) == 3);
+   assert(gpu_read(2 * AURORA_WW_PAGE) == 2);
+   nested_map();
+   assert(cpu_read(0) == 1 && cpu_read(2 * AURORA_WW_PAGE) == 2);
+   heap_destroy();
+}
+
+static void
+test_ranges(void)
+{
+   heap_create();
+   /* Crosses bitset words and the 256-page limit of one snapshot. */
+   const uint64_t first = 31, last = 600;
+   gpu_may_write(first * AURORA_WW_PAGE + 4092, 4);
+   gpu_may_write(64 * AURORA_WW_PAGE, 1); /* First of a bitset word */
+   gpu_may_write(300 * AURORA_WW_PAGE, 1);
+   gpu_may_write((first + 1) * AURORA_WW_PAGE - 1,
+                 (last - first) * AURORA_WW_PAGE + 1);
+   for (uint32_t p = 0; p < PAGES; p++)
+      assert(!!BITSET_TEST(heap.track.pages, p) == (p >= first && p <= last));
+
+   for (uint32_t p = 0; p < PAGES; p++)
+      gpu_write((uint64_t)p * AURORA_WW_PAGE + 8, p + 1);
+   nested_map();
+   for (uint32_t p = 0; p < PAGES; p++)
+      assert(cpu_read((uint64_t)p * AURORA_WW_PAGE + 8) ==
+             (p >= first && p <= last ? p + 1 : 0));
+
+   /* Dirty runs with tracked and untracked pages upload both. */
+   for (uint32_t p = 20; p < 40; p++)
+      cpu_write((uint64_t)p * AURORA_WW_PAGE + 16, ~p);
+   aurora_ww_track_upload(&heap.track, heap.ww, heap.wc, 20 * AURORA_WW_PAGE,
+                          40 * AURORA_WW_PAGE);
+   for (uint32_t p = 20; p < 40; p++)
+      assert(gpu_read((uint64_t)p * AURORA_WW_PAGE + 16) == ~p);
+
+   /* Clamped to the heap. */
+   gpu_may_write(HEAP_SIZE - 1, UINT64_MAX);
+   gpu_may_write(HEAP_SIZE, 4);
+   gpu_may_write(UINT64_MAX, UINT64_MAX);
+   gpu_may_write(0, 0);
+   assert(BITSET_TEST(heap.track.pages, PAGES - 1));
+   assert(!BITSET_TEST(heap.track.pages, 0));
+   gpu_write(HEAP_SIZE - 4, 7);
+   nested_map();
+   assert(cpu_read(HEAP_SIZE - 4) == 7);
+   heap_destroy();
+}
+
+/* An application thread writes even words while this thread keeps mapping and
+ * submitting; the GPU owns the odd words in between.
+ *
+ * A write that lands while its page is being uploaded leaves the page marked,
+ * with nothing left to upload: rule 2, which would undo a GPU write. Waiting
+ * for the writer to get through both pages once more keeps that out of here. */
+#define STRESS_WORDS 2048u
+#define STRESS_ROUNDS 300u
+static bool stress_stop;
+static uint32_t stress_sweeps;
+static uint32_t stress_last[STRESS_WORDS];
+
+static int
+stress_writer(void *arg)
+{
+   (void)arg;
+   uint32_t value = 1;
+   while (!__atomic_load_n(&stress_stop, __ATOMIC_ACQUIRE)) {
+      for (uint32_t i = 0; i < STRESS_WORDS; i += 2) {
+         /* Nobody else writes this word: another value here means a merge
+          * stored an old copy of it over the last write. */
+         assert(cpu_read(i * 4) == stress_last[i]);
+         stress_last[i] = value;
+         cpu_write(i * 4, value++);
+      }
+      __atomic_fetch_add(&stress_sweeps, 1, __ATOMIC_RELEASE);
+   }
+   return 0;
+}
+
+static void
+stress_wait_for_sweep(void)
+{
+   const uint32_t now = __atomic_load_n(&stress_sweeps, __ATOMIC_ACQUIRE);
+   while (__atomic_load_n(&stress_sweeps, __ATOMIC_ACQUIRE) - now < 2)
+      thrd_yield();
+}
+
+static void
+test_concurrent_cpu_writes(void)
+{
+   heap_create();
+   gpu_may_write(0, STRESS_WORDS * 4);
+   thrd_t thread;
+   assert(thrd_create(&thread, stress_writer, NULL) == thrd_success);
+   for (uint32_t round = 1; round <= STRESS_ROUNDS; round++) {
+      for (uint32_t i = 1; i < STRESS_WORDS; i += 2)
+         gpu_write(i * 4, round * 4099 + i);
+      stress_wait_for_sweep();
+      nested_map();
+      for (uint32_t i = 1; i < STRESS_WORDS; i += 2)
+         assert(cpu_read(i * 4) == round * 4099 + i);
+      if (round % 3 == 0) {
+         submit();
+         for (uint32_t i = 1; i < STRESS_WORDS; i += 2)
+            assert(gpu_read(i * 4) == round * 4099 + i);
+      }
+   }
+   __atomic_store_n(&stress_stop, true, __ATOMIC_RELEASE);
+   thrd_join(thread, NULL);
+   nested_map();
+   submit();
+   for (uint32_t i = 0; i < STRESS_WORDS; i += 2) {
+      assert(cpu_read(i * 4) == stress_last[i]);
+      assert(gpu_read(i * 4) == stress_last[i]);
+   }
+   heap_destroy();
+}
+
+static void
+test_out_of_memory(void)
+{
+#ifndef _WIN32
+   heap_create();
+   emu_out_of_memory = true;
+   assert(!aurora_ww_track_add(&heap.track, heap.ww, heap.wc, HEAP_SIZE, 0, 4));
+   emu_out_of_memory = false;
+   assert(heap.track.failed);
+   assert(!aurora_ww_track_add(&heap.track, heap.ww, heap.wc, HEAP_SIZE, 0, 4));
+   /* Uploads and unmapping still work. */
+   cpu_write(0, 9);
+   submit();
+   assert(gpu_read(0) == 9);
+   nested_map();
+   heap_destroy();
+
+   heap_create();
+   gpu_may_write(0, 4);
+   emu_out_of_memory = true;
+   assert(!aurora_ww_track_add(&heap.track, heap.ww, heap.wc, HEAP_SIZE,
+                               5 * AURORA_WW_PAGE, 4));
+   emu_out_of_memory = false;
+   assert(!BITSET_TEST(heap.track.pages, 5));
+   heap_destroy();
+#endif
+}
+
+int
+main(void)
+{
+   test_gpu_copy_is_visible();
+   test_cpu_write_in_same_page_survives();
+   test_words_do_not_tear();
+   test_submit_keeps_gpu_data_in_page();
+   test_silent_rewrite_is_uploaded();
+   test_silent_rewrite_survives_map();
+   test_wrong_guesses();
+   test_write_during_map();
+   test_pending_upload_when_tracking_starts();
+   test_ranges();
+   test_concurrent_cpu_writes();
+   test_out_of_memory();
+   puts("ok");
+   return 0;
+}
