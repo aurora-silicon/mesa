@@ -611,6 +611,9 @@ static void
 agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (unlikely(ctx->force_clear_ds_rast) && cso && ctx->clear_ds_rast)
+      cso = ctx->clear_ds_rast;
+
    struct agx_rasterizer *so = cso;
 
    bool base_cso_changed = (cso == NULL) || (ctx->rast == NULL);
@@ -2753,6 +2756,22 @@ agx_level_renderable(struct agx_context *ctx, struct pipe_resource *prsc,
       .u.tex.last_layer = layer,
       .u.tex.level = level,
    };
+
+   return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
+                               false);
+}
+
+bool
+agx_surface_renderable(struct agx_context *ctx,
+                       const struct pipe_surface *surf)
+{
+   if (!ctx || !surf || !surf->texture)
+      return false;
+
+   struct agx_batch scratch = {.ctx = ctx};
+   struct agx_gallium_pbe_descriptor pbe;
+   struct pipe_image_view view = image_view_for_surface(surf);
+   view.format = util_format_linear(view.format);
 
    return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
                                false);
