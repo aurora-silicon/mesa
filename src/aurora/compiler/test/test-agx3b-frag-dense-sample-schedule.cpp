@@ -785,4 +785,123 @@ TEST(Agx3FragLatencyRecovery, PlainCube184HalfBudgetVsCubeArray112)
    }
 }
 
+TEST(Agx3VertexLatencyRecovery,
+     AcceptanceGateForbidsCarriersCfDrainsAndMemDistDrops)
+{
+   struct agx_shader_info base =
+      make_info(136, 1200, 1240, 20, 4, 2, 0, 0, 0, 0);
+   base.device_loads = 48;
+   base.nonloop_mem_overlaps = 20;
+   base.nonloop_mem_issue_dist = 180;
+
+   /* Ties keep baseline. */
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &base, 136));
+
+   /* Pure non-loop memory overlap + issue-distance win inside the tier with
+    * unchanged carriers and CF drains is accepted. */
+   struct agx_shader_info clean_win = base;
+   clean_win.stats.instrs = 1204;
+   clean_win.stats.native = 1244;
+   clean_win.nonloop_mem_overlaps = 68;
+   clean_win.nonloop_mem_issue_dist = 640;
+   EXPECT_TRUE(agx3_vertex_latency_recovery_better(&base, &clean_win, 136));
+
+   /* Unlike fragment recovery, vertex recovery strictly forbids any CF drain
+    * increase even when base already has cf_drains > 0 and carriers drop. */
+   struct agx_shader_info extra_cfd = clean_win;
+   extra_cfd.stats.cf_drains = 3;
+   extra_cfd.stats.carriers = 0;
+   extra_cfd.nonloop_mem_overlaps = 120;
+   extra_cfd.nonloop_mem_issue_dist = 1200;
+   EXPECT_TRUE(agx3_frag_latency_recovery_better(&base, &extra_cfd, 136));
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &extra_cfd, 136));
+
+   /* Vertex recovery strictly forbids any wait-carrier increase even for a
+    * large overlap gain that fragment recovery accepts. */
+   struct agx_shader_info extra_car = clean_win;
+   extra_car.stats.carriers = 5;
+   extra_car.nonloop_mem_overlaps = 100;
+   extra_car.nonloop_mem_issue_dist = 960;
+   EXPECT_TRUE(agx3_frag_latency_recovery_better(&base, &extra_car, 136));
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &extra_car, 136));
+
+   /* Memory issue distance must not regress even when raw overlaps grow. */
+   struct agx_shader_info shorter_dist = clean_win;
+   shorter_dist.nonloop_mem_issue_dist = 170;
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &shorter_dist, 136));
+
+   /* Tier-limit overflow or spill/scratch introduction is rejected. */
+   struct agx_shader_info over_tier = clean_win;
+   over_tier.nr_gprs = 138;
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &over_tier, 136));
+
+   struct agx_shader_info spill_reg = clean_win;
+   spill_reg.stats.spills = 1;
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &spill_reg, 136));
+
+   struct agx_shader_info scratch_reg = clean_win;
+   scratch_reg.scratch_size = 16;
+   EXPECT_FALSE(agx3_vertex_latency_recovery_better(&base, &scratch_reg, 136));
+}
+
+TEST(Agx3VertexLatencyRecovery, DenseDevLoadBatchingOnVertexStage)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(agx_chip_name(c.chip));
+      frag_dense_shader s;
+      frag_dense_init(&s, c.enc, c.chip, false, true);
+      s.b->shader->stage = MESA_SHADER_VERTEX;
+      s.b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.entry);
+      agx_index live[24];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(i * 4), AGX_FORMAT_I32, 0x1, 0,
+                            false);
+         sum = agx_fadd(b, sum, v);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = agx_fadd(b, sum, live[i]);
+      agx_unit_test(b, sum);
+
+      struct agx_sample_overlap_stats before = {};
+      agx_measure_sample_overlaps(s.b->shader, &before);
+      EXPECT_EQ(before.nonloop_mem_overlaps, 0u);
+      EXPECT_TRUE(before.has_multi_mem_block);
+
+      s.b->shader->sample_sched_mode =
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      s.b->shader->m5_dense_sample_cap = 104;
+      agx_ilp_schedule(s.b->shader);
+
+      struct agx_sample_overlap_stats after = {};
+      agx_measure_sample_overlaps(s.b->shader, &after);
+      EXPECT_GE(after.nonloop_mem_overlaps, 12u);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 104u);
+      EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+      ralloc_free(s.mem);
+   }
+}
+
 } /* namespace */

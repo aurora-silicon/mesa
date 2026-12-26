@@ -2113,7 +2113,9 @@ ilp_is_sample(const agx_context *ctx, const agx_instr *I)
       return ilp_agx3b_sample_relocatable(I);
    if (ctx->key->dev.emit_agx3d &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
-        (ctx->stage == MESA_SHADER_FRAGMENT && ctx->m5_dense_sample_cap > 0)))
+        ((ctx->stage == MESA_SHADER_FRAGMENT ||
+          ctx->stage == MESA_SHADER_VERTEX) &&
+         ctx->m5_dense_sample_cap > 0)))
       return ilp_g18g_sample_relocatable(I);
 
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -5548,10 +5550,13 @@ agx_ilp_schedule(agx_context *ctx)
       }
       m5_dense_sample_trial = total_samples >= 4;
    }
-   const bool agx3_frag_dense_stage =
-      !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT && is_agx3;
-   bool agx3_frag_dense_trial = false;
-   if (agx3_frag_dense_stage &&
+   const bool agx3_gfx_dense_stage =
+      !ctx->is_preamble &&
+      (ctx->stage == MESA_SHADER_FRAGMENT ||
+       ctx->stage == MESA_SHADER_VERTEX) &&
+      is_agx3;
+   bool agx3_gfx_dense_trial = false;
+   if (agx3_gfx_dense_stage &&
        ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
        !(ctx->out && ctx->out->uses_ray_traversal) && !ctx->any_interlock) {
       unsigned total_samples = 0;
@@ -5562,14 +5567,14 @@ agx_ilp_schedule(agx_context *ctx)
          else if (I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
             total_dev_loads++;
       }
-      agx3_frag_dense_trial = total_samples >= 2 || total_dev_loads >= 4;
+      agx3_gfx_dense_trial = total_samples >= 2 || total_dev_loads >= 4;
    }
    const bool pf_subpeak_only =
       ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT &&
       !ctx->is_preamble;
    const bool agx3_pf_compute =
       agx3b_compute || (m5_compute && !ctx->key->dev.emit_agx3d);
-   if (pf_subpeak_only && !m5_dense_sample_trial && !agx3_frag_dense_trial &&
+   if (pf_subpeak_only && !m5_dense_sample_trial && !agx3_gfx_dense_trial &&
        (!dynamic || ctx->key->dev.emit_agx3d || ctx->ra_budget_cut ||
         !agx3_pf_compute)) {
       ralloc_free(memctx);
@@ -5678,7 +5683,7 @@ agx_ilp_schedule(agx_context *ctx)
    signed program_step_ra_peak = 0;
    const bool measure_peak =
       m5_compute || shared_compute_loads || geometry_copy || m5_fragment ||
-      agx3b_fragment_ilp || agx3b_vertex_ilp ||
+      agx3b_fragment_ilp || agx3b_vertex_ilp || agx3_gfx_dense_trial ||
       agx2_fragment_ilp || agx2_vertex_ilp;
    if (measure_peak || ctx->is_preamble) {
       size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
@@ -5811,7 +5816,7 @@ agx_ilp_schedule(agx_context *ctx)
     * rather than walking every instruction for each fragment block.
     */
    const signed file_budget =
-      (dynamic || m5_fragment_ilp || agx3b_fragment_ilp)
+      (dynamic || m5_fragment_ilp || agx3b_fragment_ilp || agx3_gfx_dense_trial)
          ? (signed)agx3_register_budget(ctx)
          : 0;
    const signed agx3b_frag_max =
@@ -6074,15 +6079,15 @@ agx_ilp_schedule(agx_context *ctx)
       const unsigned loads =
          compute_loads ? ilp_block_compute_loads(block, &device_loads) : 0;
       const unsigned samples = ilp_block_samples(ctx, block);
-      if (agx3_frag_dense_trial) {
-         unsigned frag_dev_loads = 0;
+      if (agx3_gfx_dense_trial) {
+         unsigned gfx_dev_loads = 0;
          if (!in_loop[block->index])
-            ilp_block_compute_loads(block, &frag_dev_loads);
+            ilp_block_compute_loads(block, &gfx_dev_loads);
          const bool dense_sample_blk = samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES;
          const bool dense_devload_blk =
             !dense_sample_blk &&
             (pf_subpeak_only || ctx->m5_hoist_window == 0) &&
-            frag_dev_loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
+            gfx_dev_loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
             !ilp_block_has_wait_pix_or_zs(block);
          if (!in_loop[block->index] &&
              (dense_sample_blk || dense_devload_blk) &&
@@ -6102,14 +6107,14 @@ agx_ilp_schedule(agx_context *ctx)
              * budget (184h for plain cube, 112h for unreserved cube-array /
              * bias-min) so plain-cube shaders already at 184h can still batch
              * inside their tier while trial[0] keeps its conservative 160h cap. */
-            const signed frag_max =
-               agx3b_fragment_ilp
+            const signed gfx_max =
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
                   ? MIN2(AGX_ILP_AGX3B_MAX_HALVES, file_budget)
                   : file_budget;
             ilp_schedule_agx3_frag_dense_sample_block(
                ctx, block, memctx, native_uniforms, alu_latency, blk_peak,
-               samples, blk_sample_halves, frag_dev_loads, dense_ra_sizes,
-               frag_max, file_budget, &dag_state);
+               samples, blk_sample_halves, gfx_dev_loads, dense_ra_sizes,
+               gfx_max, file_budget, &dag_state);
             continue;
          }
          if (pf_subpeak_only)
@@ -8454,7 +8459,8 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
              instr->op != AGX_OPCODE_IMAGE_LOAD &&
              (instr->op != AGX_OPCODE_DEVICE_LOAD ||
               instr->memory_can_reorder);
-   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
+   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE ||
+       P->op == AGX_OPCODE_ST_VARY)
       return true;
 
    /* On AGX3, same-base non-coherent loads stay in ascending address order so
