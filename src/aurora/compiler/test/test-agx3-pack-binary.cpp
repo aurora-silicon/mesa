@@ -15422,6 +15422,134 @@ TEST_F(AGX3PackBinary, M5PixelCoordinateZeroExtendUsesCopyAndClear)
    EXPECT_EQ(pack(b), want);
 }
 
+TEST_F(AGX3PackBinary, ZeroExtendHalfInPlaceUsesClrAndHighOrWaitUsesIadd)
+{
+   struct target {
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, "AGX3B"},
+      {AGX_ISA_ENCODING_AGX3C, false, "AGX3C"},
+      {AGX_ISA_ENCODING_AGX3C, true, "AGX3D"},
+   };
+
+   for (const target &t : targets) {
+      SCOPED_TRACE(t.name);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(t.enc, &end));
+
+      /* 1. In-place low-half zero-extension (dest == src, wait == 0): emits a
+       *    single CLR of the upper half on AGX3B (<128) and AGX3C/AGX3D (<256). */
+      for (unsigned dest : {0u, 34u, 128u}) {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_index dst = agx_register(dest, AGX_SIZE_32);
+         agx_index src = agx_register(dest, AGX_SIZE_16);
+         agx_bitop_to(b, dst, src, agx_zero(), AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         std::vector<uint8_t> want;
+         uint8_t hi[AGX3_STAGE_MAX_LENGTH], hi_len = 0;
+         if (agx3_clr(t.enc, dest + 1, true, false, hi, &hi_len)) {
+            append(want, hi, hi_len);
+         } else {
+            struct agx3_iadd_desc d = {};
+            d.dest = (uint16_t)dest;
+            d.dest_cache = true;
+            d.src = (uint16_t)dest;
+            d.src_16 = true;
+            uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
+            ASSERT_TRUE((t.emit_agx3d ? agx3_iadd_encode_g18g
+                                      : agx3_iadd_encode)(t.enc, &d, bytes,
+                                                          &len));
+            append(want, bytes, len);
+         }
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want) << "dest=" << dest;
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << "dest=" << dest << " why=" << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+
+      /* 2. High source (src >= 128) into low dest (< 128) on AGX3C/AGX3D uses a
+       *    single native iadd32 instead of 2-op copy.ep1 + clr. */
+      if (t.enc == AGX_ISA_ENCODING_AGX3C) {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_index src = agx_register(130, AGX_SIZE_16);
+         src.discard = true;
+         agx_bitop_to(b, agx_register(4, AGX_SIZE_32), src, agx_zero(),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         struct agx3_iadd_desc d = {};
+         d.dest = 4;
+         d.dest_cache = true;
+         d.src = 130;
+         d.src_kill = true;
+         d.src_16 = true;
+         uint8_t bytes[AGX3_IADD_MAX_LENGTH], len = 0;
+         ASSERT_TRUE((t.emit_agx3d ? agx3_iadd_encode_g18g
+                                   : agx3_iadd_encode)(t.enc, &d, bytes, &len));
+         std::vector<uint8_t> want(bytes, bytes + len);
+         append(want, end.bytes, end.length);
+         const auto packed = pack(b);
+         EXPECT_EQ(packed, want);
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+
+      /* 3. Waiting zero-extend (even in-place dest == src) must carry the
+       *    scoreboard wait via single iadd32 with zero wait carriers. */
+      {
+         agx_builder *b = builder(t.enc);
+         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_16),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I16, 1, 0, 0);
+         agx_bitop_to(b, agx_register(6, AGX_SIZE_32),
+                      agx_register(6, AGX_SIZE_16), agx_zero(),
+                      AGX3_SEL_TT_MOV);
+         agx_stop(b);
+
+         const auto packed = pack(b);
+         EXPECT_GT(packed.size(), 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (t.emit_agx3d) {
+            util_dynarray transcoded;
+            util_dynarray_init(&transcoded, NULL);
+            memcpy(util_dynarray_grow_bytes(&transcoded, 1, packed.size()),
+                   packed.data(), packed.size());
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&transcoded, 0, &why, &fail_off))
+               << (why ? why : "");
+            util_dynarray_fini(&transcoded);
+         }
+      }
+   }
+   key.dev.emit_agx3d = false;
+}
+
 
 /* SIGNEXT lowers this exact Firefox vertex-shader shape to IADD after RA.
  * A bare half is signed in AGX IR, while ABS denotes zero extension. */

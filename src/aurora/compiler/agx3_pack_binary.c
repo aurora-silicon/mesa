@@ -26182,8 +26182,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1 &&
              (I->dest[0].value & 1) == 0) {
+            if (I->dest[0].value == I->src[0].value && wait == 0) {
+               uint8_t hi[AGX3_STAGE_MAX_LENGTH];
+               uint8_t hi_len = 0;
+               if (agx3_clr(enc, I->dest[0].value + 1, true, false, hi,
+                            &hi_len)) {
+                  if (!agx3_append(emission, hi, hi_len))
+                     AGX3_REFUSE(I);
+                  continue;
+               }
+            }
             const bool high = I->dest[0].value >= AGX3_COPY_REG16_DEST_HALVES;
-            if (enc == AGX_ISA_ENCODING_AGX3B || high) {
+            const bool prefer_iadd =
+               enc == AGX_ISA_ENCODING_AGX3B || high ||
+               I->src[0].value >= AGX3_COPY_REG16_DEST_HALVES || wait != 0;
+            if (prefer_iadd) {
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
                if (agx3_encode_zext_half(ctx, enc, I->dest[0].value,
@@ -26191,6 +26204,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                          wait, bytes, &len)) {
                   if (!agx3_append(emission, bytes, len))
                      AGX3_REFUSE(I);
+                  outstanding &= (uint16_t)~wait;
                   continue;
                }
                if (high)
