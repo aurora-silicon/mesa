@@ -1827,6 +1827,18 @@ create_buffer(struct zink_screen *screen, struct zink_resource_object *obj,
                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
    else if (templ->usage == PIPE_USAGE_IMMUTABLE)
       alloc_info->flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#ifdef _WIN32
+   else if (templ->usage == PIPE_USAGE_DEFAULT &&
+            zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS &&
+            !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                              PIPE_RESOURCE_FLAG_MAP_COHERENT |
+                              PIPE_RESOURCE_FLAG_SPARSE)) &&
+            !(templ->bind & (PIPE_BIND_SHARED | ZINK_BIND_DESCRIPTOR)))
+      /* On non-coherent WDDM UMA, static DEFAULT buffers (e.g. GL_STATIC_DRAW
+       * CAD VBOs/IBOs) stay out of host-visible WC slabs so fragmented UMA
+       * submits do not shadow-copy untouched vertex pools every frame. */
+      alloc_info->flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#endif
    else
       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
@@ -2613,6 +2625,8 @@ resource_create(struct pipe_screen *pscreen,
 
    if (!res->obj->host_visible) {
       res->base.b.flags |= PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY;
+      if (res->obj->is_buffer)
+         res->base.b.flags |= PIPE_RESOURCE_FLAG_UNMAPPABLE;
       res->base.allow_cpu_storage = false;
    }
    if (res->obj->is_buffer) {
@@ -3382,6 +3396,7 @@ zink_buffer_map(struct pipe_context *pctx,
     */
    bool force_staging = res->base.b.clientptr_heap &&
                         !(usage & (PIPE_MAP_CLIENT_POINTER | PIPE_MAP_SHORT_LIVED));
+   bool staging_copied = false;
 
    /* If a buffer in VRAM is too large and the range is discarded, don't
     * map it directly. This makes sure that the buffer stays in VRAM.
@@ -3493,8 +3508,11 @@ overwrite:
                goto fail;
             ctx = screen->copy_context;
          }
-         if (usage & PIPE_MAP_READ)
+         if ((usage & PIPE_MAP_READ) ||
+             !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE))) {
             zink_copy_buffer(ctx, staging_res, res, trans->offset, box->x, box->width, false);
+            staging_copied = true;
+         }
          res = staging_res;
          usage &= ~PIPE_MAP_UNSYNCHRONIZED;
       }
@@ -3502,7 +3520,7 @@ overwrite:
 
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (usage & PIPE_MAP_WRITE) {
-         if (!(usage & PIPE_MAP_READ)) {
+         if (!(usage & PIPE_MAP_READ) && !staging_copied) {
             zink_resource_usage_try_wait(ctx, res, ZINK_RESOURCE_ACCESS_RW);
             if (zink_resource_has_unflushed_usage(res))
                goto overwrite;
