@@ -212,6 +212,19 @@ struct agx_bo {
    /* True while this BO's size is accounted in dev->live_bo_size_counter. */
    bool live_counted;
 
+   /* Windows D3DKMT only: true while this BO's Lock2 CPU mapping is actively
+    * tracked via native WDDM WriteWatch (excluded from whole-BO ambient
+    * read_ranges; dirty 16 KiB UAT pages are drained via GetWriteWatch before
+    * submit). Stored outside bo->flags so agx_bo_cache matching is unchanged. */
+   bool d3dkmt_ww_tracked;
+
+   /* Windows D3DKMT only: true once a CPU-mappable WRITEBACK BO has either
+    * been CPU-mapped without WriteWatch (or with EXTERNAL_CPU_MAP) or had
+    * dirty CPU pages reported by GetWriteWatch. Unmapped and read-only
+    * WriteWatch WB BOs keep this false so direct-WB table-saturation
+    * InvalidateCache sweeps never touch unmapped or GPU-only WB BOs. */
+   bool d3dkmt_wb_cpu_dirty;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;

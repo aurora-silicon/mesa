@@ -36,6 +36,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <winternl.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -345,11 +348,15 @@ static_assert(AGX_D3DKMT_BO_PRIMARY == AGX_BO_PRIMARY, "BO_PRIMARY");
 static_assert(AGX_D3DKMT_BO_NO_CPU_MAP == AGX_BO_NO_CPU_MAP, "BO_NO_CPU_MAP");
 static_assert(AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC == AGX_BO_EXPLICIT_CPU_SYNC,
               "BO_EXPLICIT_CPU_SYNC");
+static_assert(AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ == AGX_BO_NO_AMBIENT_CPU_READ,
+              "BO_NO_AMBIENT_CPU_READ");
 static_assert(AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE ==
                  AGX_BO_NO_CONSERVATIVE_WRITE,
               "BO_NO_CONSERVATIVE_WRITE");
 static_assert(AGX_D3DKMT_BO_EXTERNAL_CPU_MAP == AGX_BO_EXTERNAL_CPU_MAP,
               "BO_EXTERNAL_CPU_MAP");
+static_assert(AGX_D3DKMT_BO_GPU_CACHED == AGX_BO_GPU_CACHED,
+              "BO_GPU_CACHED");
 static_assert(AGX_D3DKMT_PAGE_SIZE == AIL_PAGESIZE, "page size");
 static_assert(
    AGX_D3DKMT_PARAMS_GLOBAL_SIZE ==
@@ -1593,6 +1600,24 @@ d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws, agx_kmt_handle allocation)
 }
 
 static bool
+d3dkmt_ww_invalidate_wb_fallback(struct agx_d3dkmt_winsys *ws,
+                                 agx_kmt_handle uapi_handle, size_t offset,
+                                 size_t length, size_t bo_size);
+
+static bool
+d3dkmt_bo_try_reference(struct agx_bo *bo)
+{
+   int32_t cur = p_atomic_read(&bo->refcnt);
+   while (cur > 0) {
+      int32_t prev = p_atomic_cmpxchg(&bo->refcnt, cur, cur + 1);
+      if (prev == cur)
+         return true;
+      cur = prev;
+   }
+   return false;
+}
+
+static bool
 d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
                          enum agx_bo_flags flags,
                          enum agx_d3dkmt_external_memory_type external_type,
@@ -1628,12 +1653,18 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
 
    /* Honeykrisp has no resource/allocation split at this layer, so the
     * resource-level blob is absent -- explicitly legal (CONTRACT.md SS3.2). */
+   const uint32_t base_create_flags =
+      agx_d3dkmt_create_flags_external((uint32_t)flags, external_type);
+   bool want_ww =
+      ws->dev != NULL && ws->dev->primary_write_contract &&
+      !agxw_bridge_is_sentinel(ws->device) &&
+      agx_d3dkmt_bo_wants_write_watch(size, (uint32_t)flags, external_type);
    struct agx_kmt_createallocation create = {
       .hDevice = ws->device,
       .NumAllocations = 1,
       .pAllocationInfo2 = &info,
-      .Flags = agx_d3dkmt_create_flags_external((uint32_t)flags,
-                                                external_type),
+      .Flags = base_create_flags |
+               (want_ww ? AGX_KMT_CREATEALLOC_WRITEWATCH : 0u),
    };
 
    /* Reclaim any already-retired deferred BO destroys before asking VidMm for
@@ -1643,6 +1674,14 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
    (void)d3dkmt_deferred_reap(ws, false);
 
    agx_kmt_status st = ws->fns.CreateAllocation2(&create);
+   if (!AGX_KMT_SUCCESS(st) && want_ww) {
+      want_ww = false;
+      info.hAllocation = 0;
+      create.hResource = 0;
+      create.hGlobalShare = 0;
+      create.Flags = base_create_flags;
+      st = ws->fns.CreateAllocation2(&create);
+   }
    AGX_PERF_INC(create_allocation);
    if (!AGX_KMT_SUCCESS(st) &&
        (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE ||
@@ -1670,6 +1709,8 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
       .global_share = create.hGlobalShare,
       .external_type = external_type,
       .cpu_mapping_forbidden = (priv.flags & AGXW_ALLOC_NO_CPU_MAP) != 0,
+      .write_watch = want_ww,
+      .wb_initial_cleaned = false,
    };
 
    bool expected_resource =
@@ -1706,14 +1747,47 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
       return false;
    }
 
+   const bool need_wb_init_clean =
+      (flags & AGX_BO_WRITEBACK) != 0 &&
+      (flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) == 0 &&
+      ws->fns.InvalidateCache != NULL && size <= SIZE_MAX;
+
    /* Private allocations only: an exportable one can be opened elsewhere
-    * before this process submits anything. */
+    * before this process submits anything. Also wait synchronously when we
+    * are about to clean newly allocated OS-zeroed WB pages to PoC before GPU
+    * VA bind / BO publication. */
    if (!d3dkmt_make_resident_ex(ws, record->allocation,
                                 external_type ==
-                                   AGX_D3DKMT_EXTERNAL_MEMORY_NONE)) {
+                                   AGX_D3DKMT_EXTERNAL_MEMORY_NONE &&
+                                !need_wb_init_clean)) {
       d3dkmt_destroy_record(ws, record);
       memset(record, 0, sizeof(*record));
       return false;
+   }
+
+   if (need_wb_init_clean) {
+      /* AppleAgxWddm's direct paging path (AGXW_LEAF_TRANSACTION_DIRECT) does
+       * not clean newly allocated OS-zeroed MmCached pages to PoC on create or
+       * map. Clean+invalidate the fresh allocation once here, BEFORE GPU VA
+       * bind / BO publication, so:
+       *  1. No unmapped or lazily-mapped WB BO can ever carry stale OS-zeroed
+       *     dirty CPU cache lines over later GPU writes (no TOCTOU race
+       *     against concurrent submits).
+       *  2. d3dkmt_bo_mmap() can safely ResetWriteWatch() on WB WriteWatch
+       *     allocations without issuing DC CIVAC after GPU work may already
+       *     have targeted the BO. */
+      if (d3dkmt_ww_invalidate_wb_fallback(ws, record->allocation, 0u,
+                                           (size_t)size, (size_t)size)) {
+         record->wb_initial_cleaned = true;
+      } else {
+         static bool logged_init_clean_fail = false;
+         if (!logged_init_clean_fail) {
+            logged_init_clean_fail = true;
+            d3dkmt_log_flushed(
+               "agxw-v6: initial WB InvalidateCache failed alloc=0x%08x size=0x%llx\n",
+               (unsigned)record->allocation, (unsigned long long)size);
+         }
+      }
    }
 
    return true;
@@ -1776,6 +1850,12 @@ d3dkmt_adopt_allocation(
    bo->handle = handle;
    bo->uapi_handle = record->allocation;
    bo->prime_fd = -1;
+   if ((flags & AGX_BO_WRITEBACK) != 0 &&
+       (flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) == 0 &&
+       (!record->wb_initial_cleaned ||
+        (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                  AGX_BO_EXTERNAL_CPU_MAP)) != 0))
+      bo->d3dkmt_wb_cpu_dirty = true;
 
    /* Separate GPU read-only BOs (command streams, descriptors, rodata) into the
     * bottom-up AGX_VA_LOW end of main_heap so they can never reuse a recently
@@ -1887,6 +1967,20 @@ static void
 d3dkmt_bo_free(struct agx_device *dev, uint32_t handle)
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+
+   if (__atomic_load_n(&ws->ww_active_count, __ATOMIC_ACQUIRE) != 0u) {
+      simple_mtx_lock(&ws->ww_lock);
+      for (uint32_t i = 0; i < ws->ww_count; ++i) {
+         if (ws->ww_entries[i].handle == handle) {
+            ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+            ws->ww_count--;
+            __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                             __ATOMIC_RELEASE);
+            break;
+         }
+      }
+      simple_mtx_unlock(&ws->ww_lock);
+   }
 
    simple_mtx_lock(&ws->lock);
    struct agx_d3dkmt_allocation_record record;
@@ -2983,6 +3077,209 @@ out:
  * patch 0007) -- agx_bo_map_placed()'s fixed_addr is unusable here and is
  * asserted away rather than silently ignored.
  * ------------------------------------------------------------------------- */
+static bool d3dkmt_mark_va_cpu_written_tracked(struct agx_device *dev,
+                                               uint64_t gpu_va, uint64_t size,
+                                               uint64_t bo_va, uint64_t bo_end,
+                                               bool is_explicit_sync,
+                                               bool is_writeback);
+static void d3dkmt_mark_va_cpu_written(struct agx_device *dev, uint64_t gpu_va,
+                                       uint64_t size, uint64_t bo_va,
+                                       uint64_t bo_end, bool is_explicit_sync,
+                                       bool is_writeback);
+
+static inline void
+d3dkmt_ww_publish_barrier(bool is_wb)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+   if (is_wb)
+      __dsb(_ARM64_BARRIER_ISHST);
+   else
+      __dsb(_ARM64_BARRIER_SY);
+#else
+   (void)is_wb;
+   MemoryBarrier();
+#endif
+#elif defined(__aarch64__) || defined(__arm64ec__)
+   if (is_wb)
+      __asm__ volatile("dsb ishst" ::: "memory");
+   else
+      __asm__ volatile("dsb sy" ::: "memory");
+#else
+   (void)is_wb;
+   MemoryBarrier();
+#endif
+}
+
+static bool
+d3dkmt_ww_invalidate_wb_fallback(struct agx_d3dkmt_winsys *ws,
+                                 agx_kmt_handle uapi_handle, size_t offset,
+                                 size_t length, size_t bo_size)
+{
+   if (ws == NULL || ws->fns.InvalidateCache == NULL || uapi_handle == 0 ||
+       bo_size == 0 || offset >= bo_size || length == 0)
+      return false;
+   if (length > bo_size - offset)
+      length = bo_size - offset;
+   const struct agx_kmt_invalidatecache inv = {
+      .hDevice = ws->device,
+      .hAllocation = uapi_handle,
+      .Offset = offset,
+      .Length = length,
+   };
+   return AGX_KMT_SUCCESS(ws->fns.InvalidateCache(&inv));
+}
+
+/* Caller holds ws->ww_lock. Drains dirty 4 KiB pages from a native WDDM
+ * WriteWatch mapping into ws->explicit_dirty (coalesced to 16 KiB UAT pages).
+ * WriteWatch bits are reset in d3dkmt_bo_mmap() before bo->_map is published,
+ * so Submit #1 drains only pages the CPU actually dirtied. If ws->explicit_dirty
+ * overflows on a WB BO after WRITE_WATCH_FLAG_RESET, clean the dropped WB range
+ * directly via D3DKMTInvalidateCache so direct-mapped WB pages never lose EL1
+ * DC CVAC. */
+static int
+d3dkmt_ww_ptr_cmp(const void *a, const void *b)
+{
+   const uintptr_t pa = (uintptr_t)(*(void *const *)a);
+   const uintptr_t pb = (uintptr_t)(*(void *const *)b);
+   return (pa > pb) - (pa < pb);
+}
+
+static void
+d3dkmt_ww_drain_entry_locked(struct agx_device *dev,
+                             struct agx_d3dkmt_winsys *ws,
+                             struct agx_d3dkmt_ww_entry *e, bool unmapping)
+{
+   struct agx_bo *bo = e->bo;
+   if (bo == NULL || e->map == NULL || e->size == 0u || e->bo_end <= e->bo_va)
+      return;
+   /* bo cannot be freed while registered in ws->ww_entries because
+    * d3dkmt_bo_munmap() acquires ws->ww_lock to unregister it before freeing.
+    * Avoid reading bo->va, bo->_map, or bo->flags without dev->bo_map_lock;
+    * use only the immutable geometry/attributes snapshotted at registration
+    * and an atomic refcnt load to skip idle BO-cache entries on submits. */
+   if (!unmapping && p_atomic_read(&bo->refcnt) <= 0)
+      return;
+
+   const uint64_t bo_va = e->bo_va;
+   const uint64_t bo_sz = e->bo_end - e->bo_va;
+   const uint64_t bo_end = e->bo_end;
+
+   if (ws->ww_addrs == NULL) {
+      const size_t want_cap = 16384u;
+      void **buf = malloc(want_cap * sizeof(*buf));
+      if (buf != NULL) {
+         ws->ww_addrs = buf;
+         ws->ww_addrs_cap = want_cap;
+      }
+   }
+   void *stack_addrs[512];
+   void **addrs = ws->ww_addrs ? ws->ww_addrs : stack_addrs;
+   const size_t cap = ws->ww_addrs ? ws->ww_addrs_cap : ARRAY_SIZE(stack_addrs);
+
+   const unsigned max_passes =
+      (unsigned)((uint64_t)e->size / ((uint64_t)cap * UINT64_C(4096))) + 4u;
+   bool fenced = false;
+   bool completed = false;
+   for (unsigned pass = 0u; pass < max_passes; ++pass) {
+      ULONG_PTR count = (ULONG_PTR)cap;
+      DWORD gran = 0u;
+      UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, e->map, (SIZE_T)e->size,
+                              addrs, &count, &gran);
+      if (rc != 0u) {
+         (void)ResetWriteWatch(e->map, (SIZE_T)e->size);
+         if (e->is_wb)
+            __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+         d3dkmt_ww_publish_barrier(e->is_wb);
+         if (!d3dkmt_mark_va_cpu_written_tracked(dev, bo_va, bo_sz, bo_va,
+                                                 bo_end, false, e->is_wb) &&
+             e->is_wb) {
+            d3dkmt_ww_invalidate_wb_fallback(ws, e->uapi_handle, 0u, e->size,
+                                             e->size);
+         }
+         return;
+      }
+      if (count == 0u) {
+         completed = true;
+         break;
+      }
+      if (e->is_wb)
+         __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+      if (!fenced) {
+         d3dkmt_ww_publish_barrier(e->is_wb);
+         fenced = true;
+      }
+      bool addrs_sorted = true;
+      for (size_t i = 1u; i < (size_t)count; ++i) {
+         if ((uintptr_t)addrs[i] < (uintptr_t)addrs[i - 1u]) {
+            addrs_sorted = false;
+            break;
+         }
+      }
+      if (!addrs_sorted)
+         qsort(addrs, (size_t)count, sizeof(void *), d3dkmt_ww_ptr_cmp);
+      /* Coalesce in chunks of <= 256 addresses so agx_d3dkmt_coalesce_write_watch_pages()
+       * never folds trailing disjoint 16 KiB UAT spans across untouched
+       * suballocation gaps. */
+      bool dirty_table_full = false;
+      for (size_t off = 0u; off < (size_t)count; ) {
+         struct agx_d3dkmt_ww_span spans[256];
+         const size_t chunk = MIN2(ARRAY_SIZE(spans), (size_t)count - off);
+         size_t nspans = agx_d3dkmt_coalesce_write_watch_pages(
+            (uintptr_t)e->map, bo_sz, (uint32_t)gran, addrs + off, chunk,
+            spans, ARRAY_SIZE(spans));
+         off += chunk;
+         for (size_t s = 0u; s < nspans; ++s) {
+            if (!dirty_table_full &&
+                !d3dkmt_mark_va_cpu_written_tracked(
+                   dev, bo_va + spans[s].offset, spans[s].length, bo_va, bo_end,
+                   false, e->is_wb)) {
+               dirty_table_full = true;
+            }
+            if (dirty_table_full) {
+               if (e->is_wb) {
+                  d3dkmt_ww_invalidate_wb_fallback(ws, e->uapi_handle,
+                                                   (size_t)spans[s].offset,
+                                                   (size_t)spans[s].length,
+                                                   e->size);
+               } else {
+                  off = (size_t)count;
+                  break;
+               }
+            }
+         }
+      }
+      if ((size_t)count < cap) {
+         completed = true;
+         break;
+      }
+   }
+   if (!completed) {
+      (void)ResetWriteWatch(e->map, (SIZE_T)e->size);
+      if (e->is_wb)
+         __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+      d3dkmt_ww_publish_barrier(e->is_wb);
+      if (!d3dkmt_mark_va_cpu_written_tracked(dev, bo_va, bo_sz, bo_va, bo_end,
+                                              false, e->is_wb) &&
+          e->is_wb) {
+         d3dkmt_ww_invalidate_wb_fallback(ws, e->uapi_handle, 0u, e->size,
+                                          e->size);
+      }
+   }
+}
+
+static void
+d3dkmt_ww_drain_all(struct agx_device *dev, struct agx_d3dkmt_winsys *ws)
+{
+   if (__atomic_load_n(&ws->ww_active_count, __ATOMIC_ACQUIRE) == 0u)
+      return;
+
+   simple_mtx_lock(&ws->ww_lock);
+   for (uint32_t i = 0u; i < ws->ww_count; ++i)
+      d3dkmt_ww_drain_entry_locked(dev, ws, &ws->ww_entries[i], false);
+   simple_mtx_unlock(&ws->ww_lock);
+}
+
 static void
 d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
                size_t length)
@@ -3042,14 +3339,193 @@ d3dkmt_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
    }
 
    bo->_map_size = bo->size;
+
+   const enum agx_bo_flags bo_flags =
+      __atomic_load_n(&bo->flags, __ATOMIC_ACQUIRE);
+   const bool is_wb = (bo_flags & AGX_BO_WRITEBACK) != 0;
+   bool ww_registered = false;
+   if (record.write_watch && lock.pData != NULL && bo->va != NULL &&
+       bo->size >= 4096u &&
+       (bo_flags & (AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_EXPLICIT_CPU_SYNC |
+                    AGX_BO_READONLY | AGX_BO_EXEC | AGX_BO_SHARED |
+                    AGX_BO_SHAREABLE | AGX_BO_EXTERNAL_CPU_MAP)) == 0) {
+      void *probe_addr = NULL;
+      ULONG_PTR probe_cnt = 1u;
+      DWORD probe_gran = 0u;
+      /* Probe WriteWatch and clear initial all-dirty bits BEFORE publishing
+       * bo->_map so Submit #1 drains only pages actually dirtied by the CPU
+       * (avoiding > 256 MiB untouched-page publishes that could defer past the
+       * v6 read_ranges cap). For WRITEBACK BOs, require that freshly allocated
+       * OS-zeroed MmCached pages were already cleaned+invalidated in
+       * d3dkmt_create_allocation() before GPU VA bind; never issue DC CIVAC
+       * here where concurrent submits could already have targeted this BO. If
+       * initial clean failed or WriteWatch probe/reset fails, keep ambient
+       * tracking. */
+      const bool wb_ready = !is_wb || record.wb_initial_cleaned;
+      if (wb_ready &&
+          GetWriteWatch(0u, lock.pData, 4096u, &probe_addr, &probe_cnt,
+                        &probe_gran) == 0u &&
+          ResetWriteWatch(lock.pData, (SIZE_T)bo->size) == 0u) {
+         const struct agx_d3dkmt_ww_entry new_entry = {
+            .bo = bo,
+            .handle = bo->handle,
+            .uapi_handle = bo->uapi_handle,
+            .map = lock.pData,
+            .size = bo->size,
+            .bo_va = bo->va->addr,
+            .bo_end = bo->va->addr + bo->size,
+            .is_wb = is_wb,
+         };
+         simple_mtx_lock(&ws->ww_lock);
+         if ((__atomic_load_n(&bo->flags, __ATOMIC_ACQUIRE) &
+              (AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_SHARED | AGX_BO_SHAREABLE |
+               AGX_BO_EXTERNAL_CPU_MAP)) == 0) {
+            bool registered = false;
+            for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+               if (ws->ww_entries[i].handle == bo->handle) {
+                  ws->ww_entries[i] = new_entry;
+                  registered = true;
+                  break;
+               }
+            }
+            if (!registered) {
+               if (ws->ww_count == ws->ww_cap) {
+                  uint32_t next_cap = 0u;
+                  if (ws->ww_cap == 0u)
+                     next_cap = 16u;
+                  else if (ws->ww_cap <= UINT32_MAX / 2u)
+                     next_cap = ws->ww_cap * 2u;
+                  if (next_cap > ws->ww_cap &&
+                      (size_t)next_cap <= SIZE_MAX / sizeof(*ws->ww_entries)) {
+                     struct agx_d3dkmt_ww_entry *p =
+                        realloc(ws->ww_entries, (size_t)next_cap * sizeof(*p));
+                     if (p != NULL) {
+                        ws->ww_entries = p;
+                        ws->ww_cap = next_cap;
+                     }
+                  }
+               }
+               if (ws->ww_count < ws->ww_cap) {
+                  ws->ww_entries[ws->ww_count++] = new_entry;
+                  __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                                   __ATOMIC_RELEASE);
+                  registered = true;
+               }
+            }
+            if (registered) {
+               __atomic_store_n(&bo->d3dkmt_ww_tracked, true, __ATOMIC_RELEASE);
+               ww_registered = true;
+            }
+         }
+         simple_mtx_unlock(&ws->ww_lock);
+      }
+   }
+
+   if (is_wb && !ww_registered)
+      __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+
    p_atomic_set(&bo->_map, lock.pData);
    __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
+}
+
+static int
+d3dkmt_bo_reuse_prepare(struct agx_device *dev, struct agx_bo *bo)
+{
+   if (bo == NULL || (bo->flags & AGX_BO_WRITEBACK) == 0 ||
+       (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
+      return 0;
+
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   bool ww = __atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE);
+   bool need_clean =
+      __atomic_load_n(&bo->d3dkmt_wb_cpu_dirty, __ATOMIC_ACQUIRE);
+   const bool ext_dirty =
+      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                    AGX_BO_EXTERNAL_CPU_MAP)) != 0;
+   if (!need_clean && !ww) {
+      if (bo->_map != NULL || ext_dirty)
+         __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+      return 0;
+   }
+
+   /* Exclusively owned, unreferenced BO being recycled from agx_bo_cache before
+    * agx_bo_publish(). Probe and reset any prior-lifetime WriteWatch dirty bits
+    * and clean+invalidate to PoC while no GPU submit can reference this BO, so:
+    *  1. Skipping refcnt==0 cached BOs during overflow_wb_direct can never leak
+    *     uncleaned dirty WB lines across cache reuse.
+    *  2. Recycled WriteWatch/unmapped WB BOs start with d3dkmt_wb_cpu_dirty =
+    *     false so GPU-only or read-only reuse is not whole-BO DC CIVAC'd on
+    *     table saturation. */
+   if (ww) {
+      simple_mtx_lock(&ws->ww_lock);
+      for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+         if (ws->ww_entries[i].handle == bo->handle) {
+            if (ws->ww_entries[i].map != NULL && ws->ww_entries[i].size > 0u) {
+               void *probe = NULL;
+               ULONG_PTR cnt = 1u;
+               DWORD gran = 0u;
+               UINT rc = GetWriteWatch(0u, ws->ww_entries[i].map,
+                                       (SIZE_T)ws->ww_entries[i].size,
+                                       &probe, &cnt, &gran);
+               if (rc != 0u || cnt > 0u)
+                  need_clean = true;
+               if (ResetWriteWatch(ws->ww_entries[i].map,
+                                   (SIZE_T)ws->ww_entries[i].size) != 0u) {
+                  need_clean = true;
+                  ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+                  ws->ww_count--;
+                  __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                                   __ATOMIC_RELEASE);
+                  __atomic_store_n(&bo->d3dkmt_ww_tracked, false,
+                                   __ATOMIC_RELEASE);
+                  ww = false;
+               }
+            }
+            break;
+         }
+      }
+      simple_mtx_unlock(&ws->ww_lock);
+   }
+
+   if (need_clean && bo->size > 0u) {
+      d3dkmt_ww_publish_barrier(true);
+      if (!d3dkmt_ww_invalidate_wb_fallback(ws, bo->uapi_handle, 0u,
+                                            bo->size, bo->size)) {
+         errno = EIO;
+         return -1;
+      }
+   }
+
+   const bool keep_dirty =
+      (bo->_map != NULL && !ww) || ext_dirty;
+   __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, keep_dirty, __ATOMIC_RELEASE);
+   return 0;
 }
 
 static void
 d3dkmt_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+
+   if (__atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE)) {
+      simple_mtx_lock(&ws->ww_lock);
+      for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+         if (ws->ww_entries[i].handle == bo->handle) {
+            /* Drain and publish the final dirty pages BEFORE removing the entry
+             * and storing ww_active_count so a concurrent submit in
+             * d3dkmt_ww_drain_all() cannot observe ww_active_count == 0 and
+             * bypass ws->ww_lock before those pages reach explicit_dirty. */
+            d3dkmt_ww_drain_entry_locked(dev, ws, &ws->ww_entries[i], true);
+            ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+            ws->ww_count--;
+            __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&bo->d3dkmt_ww_tracked, false, __ATOMIC_RELEASE);
+            break;
+         }
+      }
+      simple_mtx_unlock(&ws->ww_lock);
+   }
 
    struct agx_kmt_unlock2 unlock = {
       .hDevice = ws->device,
@@ -3061,11 +3537,6 @@ d3dkmt_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
    bo->_map_size = 0;
    __atomic_add_fetch(&dev->bo_table_gen, 1u, __ATOMIC_RELEASE);
 }
-
-static void d3dkmt_mark_va_cpu_written(struct agx_device *dev, uint64_t gpu_va,
-                                       uint64_t size, uint64_t bo_va,
-                                       uint64_t bo_end, bool is_explicit_sync,
-                                       bool is_writeback);
 
 static int
 d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
@@ -3084,29 +3555,42 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
    /* Write-combined BOs (everything without AGX_BO_WRITEBACK) are guaranteed
     * uncached (FlagsWddm2.Cached == 0) in KMD across all segments/chips.
     * When KMD advertises AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN alongside v6
-    * primary_write_contract, EXPLICIT_CPU_SYNC WRITEBACK BOs also skip the
-    * per-flush D3DKMTInvalidateCache syscall: KMD reads MmCached shadow
-    * sources directly via Inner Shareable snoop and batch-cleans direct WB
-    * pages in EL1 (DC CVAC) from v6 read_ranges on submit. Older KMDs and
-    * non-explicit WRITEBACK BOs keep D3DKMTInvalidateCache. */
+    * primary_write_contract, live (refcnt > 0) EXPLICIT_CPU_SYNC WRITEBACK BOs
+    * also skip the per-flush D3DKMTInvalidateCache syscall: KMD reads MmCached
+    * shadow sources directly via Inner Shareable snoop and batch-cleans direct
+    * WB pages in EL1 (DC CVAC) from v6 read_ranges on submit. Unreferenced BOs
+    * (refcnt <= 0, e.g. zero_on_reuse before agx_bo_publish()) must clean
+    * immediately via D3DKMTInvalidateCache so a concurrent overflow_wb_direct
+    * submit cannot skip refcnt==0 while pruning their explicit_dirty gen.
+    * Older KMDs and non-explicit WRITEBACK BOs also keep D3DKMTInvalidateCache. */
+   const bool bo_live = p_atomic_read(&bo->refcnt) > 0;
    if ((bo->flags & AGX_BO_WRITEBACK) == 0 ||
        (dev->direct_wb_clean_supported &&
-        (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0)) {
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
+        (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 && bo_live)) {
       if ((bo->flags & AGX_BO_WRITEBACK) != 0)
-         __asm__ volatile("dsb ishst" ::: "memory");
-      else
-         __asm__ volatile("dsb sy" ::: "memory");
-#else
-      MemoryBarrier();
-#endif
-      if ((bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 && bo->va != NULL)
-         d3dkmt_mark_va_cpu_written(dev, bo->va->addr + offset, size,
-                                    bo->va->addr, bo->va->addr + bo->size, true,
-                                    (bo->flags & AGX_BO_WRITEBACK) != 0);
+         __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+      d3dkmt_ww_publish_barrier((bo->flags & AGX_BO_WRITEBACK) != 0);
+      if (((bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 ||
+           __atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE)) &&
+          bo->va != NULL) {
+         if (!d3dkmt_mark_va_cpu_written_tracked(
+                dev, bo->va->addr + offset, size, bo->va->addr,
+                bo->va->addr + bo->size,
+                (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0,
+                (bo->flags & AGX_BO_WRITEBACK) != 0) &&
+             (bo->flags & AGX_BO_WRITEBACK) != 0) {
+            d3dkmt_ww_invalidate_wb_fallback(ws, bo->uapi_handle, offset, size,
+                                             bo->size);
+         }
+      }
       return 0;
    }
 
+   if (ws->fns.InvalidateCache == NULL) {
+      errno = EIO;
+      return -1;
+   }
+   d3dkmt_ww_publish_barrier(true);
    const struct agx_kmt_invalidatecache invalidate = {
       .hDevice = ws->device,
       .hAllocation = bo->uapi_handle,
@@ -3118,9 +3602,41 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
       agx_d3dkmt_mark_device_lost(ws, NULL);
       return agx_d3dkmt_fail(st);
    }
-   if ((bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 && bo->va != NULL)
+   if (!bo_live && offset == 0u && size == bo->size) {
+      /* Entire unreferenced WB BO was just cleaned to PoC (e.g. zero_on_reuse
+       * before publication): clear WriteWatch dirty bits from zero-fill and
+       * d3dkmt_wb_cpu_dirty so bo_reuse_prepare() does not issue a redundant
+       * second D3DKMTInvalidateCache. */
+      bool reset_failed = false;
+      if (__atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE)) {
+         simple_mtx_lock(&ws->ww_lock);
+         for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+            if (ws->ww_entries[i].handle == bo->handle) {
+               if (ws->ww_entries[i].map != NULL &&
+                   ws->ww_entries[i].size > 0u &&
+                   ResetWriteWatch(ws->ww_entries[i].map,
+                                   (SIZE_T)ws->ww_entries[i].size) != 0u) {
+                  reset_failed = true;
+                  ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+                  ws->ww_count--;
+                  __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                                   __ATOMIC_RELEASE);
+                  __atomic_store_n(&bo->d3dkmt_ww_tracked, false,
+                                   __ATOMIC_RELEASE);
+               }
+               break;
+            }
+         }
+         simple_mtx_unlock(&ws->ww_lock);
+      }
+      __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, reset_failed, __ATOMIC_RELEASE);
+   }
+   if (((bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0 ||
+        __atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE)) &&
+       bo->va != NULL)
       d3dkmt_mark_va_cpu_written(dev, bo->va->addr + offset, size,
-                                 bo->va->addr, bo->va->addr + bo->size, true,
+                                 bo->va->addr, bo->va->addr + bo->size,
+                                 (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0,
                                  (bo->flags & AGX_BO_WRITEBACK) != 0);
    return 0;
 }
@@ -3582,6 +4098,7 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
       if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC |
                         AGX_BO_EXPLICIT_CPU_SYNC |
                         AGX_BO_NO_AMBIENT_CPU_READ)) == 0 &&
+          !__atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE) &&
           (mapped || shared)) {
          if ((bo->flags & AGX_BO_WRITEBACK) != 0) {
             const bool private_wb =
@@ -3757,6 +4274,7 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
 {
    if (dev == NULL || bo == NULL || dev->hdev == NULL)
       return;
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    uint64_t dirty_va = 0;
    uint64_t dirty_sz = 0;
    bool dirty_wb = false;
@@ -3764,27 +4282,55 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
 
    simple_mtx_lock(&dev->bo_map_lock);
    if (enable) {
-      if ((bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) != 0) {
-         bo->flags &= ~AGX_BO_NO_AMBIENT_CPU_READ;
+      enum agx_bo_flags next_flags = bo->flags;
+      if ((next_flags & AGX_BO_NO_AMBIENT_CPU_READ) != 0) {
+         next_flags &= ~AGX_BO_NO_AMBIENT_CPU_READ;
          changed = true;
       }
-      if ((bo->flags & AGX_BO_EXTERNAL_CPU_MAP) == 0) {
-         bo->flags |= AGX_BO_EXTERNAL_CPU_MAP;
+      if ((next_flags & AGX_BO_EXTERNAL_CPU_MAP) == 0) {
+         next_flags |= AGX_BO_EXTERNAL_CPU_MAP;
          changed = true;
       }
+      if (changed)
+         __atomic_store_n(&bo->flags, next_flags, __ATOMIC_RELEASE);
+      if ((next_flags & AGX_BO_WRITEBACK) != 0)
+         __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
+      /* Serialize with d3dkmt_bo_mmap()'s WriteWatch registration under
+       * ws->ww_lock (legal order: dev->bo_map_lock -> ws->ww_lock ->
+       * ws->explicit_dirty_lock) so an externally CPU-mapped BO can never
+       * stay WriteWatch-tracked and suppress ambient tracking. */
+      simple_mtx_lock(&ws->ww_lock);
+      for (uint32_t i = 0u; i < ws->ww_count; ++i) {
+         if (ws->ww_entries[i].handle == bo->handle) {
+            d3dkmt_ww_drain_entry_locked(dev, ws, &ws->ww_entries[i], true);
+            ws->ww_entries[i] = ws->ww_entries[ws->ww_count - 1u];
+            ws->ww_count--;
+            __atomic_store_n(&ws->ww_active_count, ws->ww_count,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&bo->d3dkmt_ww_tracked, false, __ATOMIC_RELEASE);
+            changed = true;
+            break;
+         }
+      }
+      simple_mtx_unlock(&ws->ww_lock);
    } else {
-      if ((bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) == 0) {
-         bo->flags |= AGX_BO_NO_AMBIENT_CPU_READ;
+      enum agx_bo_flags next_flags = bo->flags;
+      if ((next_flags & AGX_BO_NO_AMBIENT_CPU_READ) == 0) {
+         next_flags |= AGX_BO_NO_AMBIENT_CPU_READ;
          changed = true;
       }
-      if ((bo->flags & AGX_BO_EXTERNAL_CPU_MAP) != 0) {
-         bo->flags &= ~AGX_BO_EXTERNAL_CPU_MAP;
+      if ((next_flags & AGX_BO_EXTERNAL_CPU_MAP) != 0) {
+         next_flags &= ~AGX_BO_EXTERNAL_CPU_MAP;
          changed = true;
       }
+      if (changed)
+         __atomic_store_n(&bo->flags, next_flags, __ATOMIC_RELEASE);
       if (mark_dirty_once && bo->va != NULL && bo->size > 0) {
          dirty_va = bo->va->addr;
          dirty_sz = bo->size;
-         dirty_wb = (bo->flags & AGX_BO_WRITEBACK) != 0;
+         dirty_wb = (next_flags & AGX_BO_WRITEBACK) != 0;
+         if (dirty_wb)
+            __atomic_store_n(&bo->d3dkmt_wb_cpu_dirty, true, __ATOMIC_RELEASE);
       }
    }
    if (changed)
@@ -3860,6 +4406,25 @@ d3dkmt_wb_sync_commit(struct agx_device *dev,
    simple_mtx_unlock(&dev->bo_map_lock);
 }
 
+static inline void
+d3dkmt_explicit_dirty_note_overflow_locked(struct agx_d3dkmt_winsys *ws,
+                                           bool explicit_sync,
+                                           bool is_writeback, uint64_t gen)
+{
+   if (explicit_sync) {
+      if (gen > ws->explicit_dirty_overflow_explicit_gen)
+         ws->explicit_dirty_overflow_explicit_gen = gen;
+   } else if (is_writeback) {
+      if (gen > ws->explicit_dirty_overflow_wb_gen)
+         ws->explicit_dirty_overflow_wb_gen = gen;
+   } else {
+      if (gen > ws->explicit_dirty_overflow_wc_gen)
+         ws->explicit_dirty_overflow_wc_gen = gen;
+   }
+   if (is_writeback && gen > ws->explicit_dirty_overflow_wb_direct_gen)
+      ws->explicit_dirty_overflow_wb_direct_gen = gen;
+}
+
 static void
 d3dkmt_explicit_dirty_invalidate(struct agx_d3dkmt_winsys *ws,
                                  uint64_t gpu_va, uint64_t size)
@@ -3914,8 +4479,9 @@ d3dkmt_explicit_dirty_invalidate(struct agx_d3dkmt_winsys *ws,
                .explicit_sync = e.explicit_sync,
                .is_writeback = e.is_writeback,
             };
-         } else if (e.gen > ws->explicit_dirty_overflow_gen) {
-            ws->explicit_dirty_overflow_gen = e.gen;
+         } else {
+            d3dkmt_explicit_dirty_note_overflow_locked(
+               ws, e.explicit_sync, e.is_writeback, e.gen);
          }
       }
    }
@@ -3931,8 +4497,9 @@ d3dkmt_explicit_dirty_invalidate(struct agx_d3dkmt_winsys *ws,
          }
          ws->explicit_dirty[pos] = splits[s];
          w++;
-      } else if (splits[s].gen > ws->explicit_dirty_overflow_gen) {
-         ws->explicit_dirty_overflow_gen = splits[s].gen;
+      } else {
+         d3dkmt_explicit_dirty_note_overflow_locked(
+            ws, splits[s].explicit_sync, splits[s].is_writeback, splits[s].gen);
       }
    }
    ws->explicit_dirty_count = w;
@@ -3949,6 +4516,7 @@ struct d3dkmt_tls_dirty_slot {
    uint64_t start;
    uint64_t end;
    uint8_t explicit_sync;
+   uint8_t is_writeback;
 };
 
 static uint64_t g_d3dkmt_ws_instance_seq = 0;
@@ -3959,13 +4527,14 @@ static __thread uint32_t tls_dirty_next = 0;
 static inline bool
 d3dkmt_tls_dirty_cache_hit(uint64_t ws_id, uint64_t epoch,
                            uint64_t start, uint64_t end,
-                           bool is_explicit_sync)
+                           bool is_explicit_sync, bool is_writeback)
 {
    uint8_t ex = is_explicit_sync ? 1u : 0u;
+   uint8_t wb = is_writeback ? 1u : 0u;
    for (uint32_t i = 0; i < D3DKMT_TLS_DIRTY_SLOTS; i++) {
       const struct d3dkmt_tls_dirty_slot *s = &tls_dirty_cache[i];
       if (s->ws_id == ws_id && s->epoch == epoch && s->explicit_sync == ex &&
-          start >= s->start && end <= s->end)
+          s->is_writeback == wb && start >= s->start && end <= s->end)
          return true;
    }
    return false;
@@ -3974,13 +4543,14 @@ d3dkmt_tls_dirty_cache_hit(uint64_t ws_id, uint64_t epoch,
 static inline void
 d3dkmt_tls_dirty_cache_store(uint64_t ws_id, uint64_t epoch,
                              uint64_t start, uint64_t end,
-                             bool is_explicit_sync)
+                             bool is_explicit_sync, bool is_writeback)
 {
    uint8_t ex = is_explicit_sync ? 1u : 0u;
+   uint8_t wb = is_writeback ? 1u : 0u;
    for (uint32_t i = 0; i < D3DKMT_TLS_DIRTY_SLOTS; i++) {
       struct d3dkmt_tls_dirty_slot *s = &tls_dirty_cache[i];
       if (s->ws_id == ws_id && s->epoch == epoch && s->explicit_sync == ex &&
-          !(end < s->start || start > s->end)) {
+          s->is_writeback == wb && !(end < s->start || start > s->end)) {
          if (start < s->start) s->start = start;
          if (end > s->end) s->end = end;
          return;
@@ -3993,10 +4563,35 @@ d3dkmt_tls_dirty_cache_store(uint64_t ws_id, uint64_t epoch,
       .start = start,
       .end = end,
       .explicit_sync = ex,
+      .is_writeback = wb,
    };
 }
 
-static void
+static int
+d3dkmt_dirty_cmp_bo(const void *pa, const void *pb)
+{
+   const struct agx_d3dkmt_dirty_range *a = pa;
+   const struct agx_d3dkmt_dirty_range *b = pb;
+   if (a->explicit_sync != b->explicit_sync)
+      return a->explicit_sync ? -1 : 1;
+   if (a->bo_va != b->bo_va)
+      return (a->bo_va < b->bo_va) ? -1 : 1;
+   if (a->bo_end != b->bo_end)
+      return (a->bo_end < b->bo_end) ? -1 : 1;
+   if (a->gpu_va != b->gpu_va)
+      return (a->gpu_va < b->gpu_va) ? -1 : 1;
+   return (a->gen < b->gen) ? -1 : (a->gen > b->gen ? 1 : 0);
+}
+
+static int
+d3dkmt_dirty_cmp_gen(const void *pa, const void *pb)
+{
+   const struct agx_d3dkmt_dirty_range *a = pa;
+   const struct agx_d3dkmt_dirty_range *b = pb;
+   return (a->gen < b->gen) ? -1 : (a->gen > b->gen ? 1 : 0);
+}
+
+static bool
 d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                                  uint64_t size, uint64_t bo_va,
                                  uint64_t bo_end, bool is_explicit_sync,
@@ -4004,16 +4599,16 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (gpu_va > UINT64_MAX - size)
-      return;
+      return true;
    const uint64_t start = gpu_va & ~UINT64_C(0x3fff);
    const uint64_t raw_end = gpu_va + size;
    if (raw_end > UINT64_MAX - UINT64_C(0x3fff))
-      return;
+      return true;
    const uint64_t end = (raw_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff);
    const uint64_t length = end - start;
    if (length == 0 ||
        !agxw_va_layout_range_is_user(&ws->policy.layout, start, length))
-      return;
+      return true;
 
    /* Lock-free TLS fast path: if this thread already marked [start, end) in
     * the current drain/invalidate epoch, the unsubmitted entry is already live
@@ -4024,28 +4619,34 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
    const uint64_t cur_epoch =
       __atomic_load_n(&ws->explicit_dirty_cache_epoch, __ATOMIC_ACQUIRE);
    if (d3dkmt_tls_dirty_cache_hit(ws->ws_instance_id, cur_epoch, start, end,
-                                  is_explicit_sync))
-      return;
+                                  is_explicit_sync, is_writeback))
+      return true;
 
-   uint64_t norm_bo_va = bo_va & ~UINT64_C(0x3fff);
-   uint64_t norm_bo_end = (bo_end > bo_va && bo_end <= UINT64_MAX - UINT64_C(0x3fff))
-      ? ((bo_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff))
-      : end;
-   if (norm_bo_va > start)
-      norm_bo_va = start;
-   if (norm_bo_end < end)
-      norm_bo_end = end;
+   uint64_t norm_bo_va = 0u;
+   uint64_t norm_bo_end = 0u;
+   if (bo_end > bo_va) {
+      norm_bo_va = bo_va & ~UINT64_C(0x3fff);
+      norm_bo_end = (bo_end <= UINT64_MAX - UINT64_C(0x3fff))
+                       ? ((bo_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff))
+                       : end;
+      if (norm_bo_va > start)
+         norm_bo_va = start;
+      if (norm_bo_end < end)
+         norm_bo_end = end;
+   }
 
    simple_mtx_lock(&ws->explicit_dirty_lock);
    const uint64_t retired = ws->explicit_dirty_retired_gen;
-   const uint64_t submitted = ws->explicit_dirty_submitted_gen;
+   const uint64_t freeze = MAX2(ws->explicit_dirty_submitted_gen,
+                                ws->explicit_dirty_clean_freeze_gen);
    /* In-lock fast path: if another thread already recorded an unsubmitted
-    * entry covering [start, end) in the same sync class, cache it in TLS and
-    * return without bumping explicit_dirty_gen or compacting the table. */
+    * entry covering [start, end) in the same sync/cache class, cache it in TLS
+    * and return without bumping explicit_dirty_gen or compacting the table. */
    for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
       const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-      if (e->gen > retired && e->gen > submitted &&
+      if (e->gen > retired && e->gen > freeze &&
           e->explicit_sync == is_explicit_sync &&
+          e->is_writeback == is_writeback &&
           e->gpu_va <= start && e->gpu_va + e->length >= end) {
          const uint64_t post_epoch =
             __atomic_load_n(&ws->explicit_dirty_cache_epoch, __ATOMIC_RELAXED);
@@ -4053,8 +4654,9 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
          const uint64_t e_end = e->gpu_va + e->length;
          simple_mtx_unlock(&ws->explicit_dirty_lock);
          d3dkmt_tls_dirty_cache_store(ws->ws_instance_id, post_epoch,
-                                      e_start, e_end, is_explicit_sync);
-         return;
+                                      e_start, e_end, is_explicit_sync,
+                                      is_writeback);
+         return true;
       }
    }
    const uint64_t gen = ++ws->explicit_dirty_gen;
@@ -4070,16 +4672,19 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
       grew = false;
       for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
          struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-         if (e->gen <= retired || e->gen <= submitted ||
+         if (e->gen <= retired || e->gen <= freeze ||
              e->explicit_sync != is_explicit_sync ||
              e->is_writeback != is_writeback)
             continue;
          const uint64_t e_end = e->gpu_va + e->length;
          if (e->gpu_va > m_end || m_start > e_end)
             continue;
-         const bool same_bo = (e->bo_va == norm_bo_va && e->bo_end == norm_bo_end);
-         const bool e_is_point = (e->bo_va == e->gpu_va && e->bo_end == e_end);
-         const bool m_is_point = (norm_bo_va == m_start && norm_bo_end == m_end);
+         const bool same_bo = (norm_bo_end > norm_bo_va &&
+                               e->bo_va == norm_bo_va && e->bo_end == norm_bo_end);
+         const bool e_is_point = (e->bo_end <= e->bo_va ||
+                                  (e->bo_va == e->gpu_va && e->bo_end == e_end));
+         const bool m_is_point = (norm_bo_end <= norm_bo_va ||
+                                  (norm_bo_va == m_start && norm_bo_end == m_end));
          if (!same_bo && !e_is_point && !m_is_point)
             continue;
          uint64_t new_start = MIN2(m_start, e->gpu_va);
@@ -4093,8 +4698,8 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                norm_bo_va = e->bo_va;
                norm_bo_end = e->bo_end;
             } else {
-               norm_bo_va = new_start;
-               norm_bo_end = new_end;
+               norm_bo_va = 0u;
+               norm_bo_end = 0u;
             }
          }
          if (new_start != m_start || new_end != m_end) {
@@ -4125,6 +4730,7 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
    ws->explicit_dirty_count = write_idx;
 
    bool cache_in_tls = false;
+   bool recorded = true;
    if (ws->explicit_dirty_count < AGX_D3DKMT_EXPLICIT_DIRTY_MAX) {
       ws->explicit_dirty[ws->explicit_dirty_count++] =
          (struct agx_d3dkmt_dirty_range){
@@ -4146,22 +4752,24 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
        * d3dkmt_explicit_dirty_drain() can never starve an older gen. */
       uint32_t same_idx = UINT32_MAX;
       uint64_t same_gap = UINT64_MAX;
-      for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
-         struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-         if (e->explicit_sync != is_explicit_sync ||
-             e->is_writeback != is_writeback ||
-             e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
-            continue;
-         uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
-         uint64_t lo = MIN2(e0, m_start);
-         uint64_t hi = MAX2(e1, m_end);
-         if (hi - lo > D3DKMT_DIRTY_MAX_ENTRY_BYTES)
-            continue;
-         uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
-                        ((m_end <= e0) ? (e0 - m_end) : 0);
-         if (gap < same_gap) {
-            same_gap = gap;
-            same_idx = i;
+      if (norm_bo_end > norm_bo_va) {
+         for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+            struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+            if (e->explicit_sync != is_explicit_sync ||
+                e->is_writeback != is_writeback ||
+                e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
+               continue;
+            uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
+            uint64_t lo = MIN2(e0, m_start);
+            uint64_t hi = MAX2(e1, m_end);
+            if (hi - lo > D3DKMT_DIRTY_MAX_ENTRY_BYTES)
+               continue;
+            uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
+                           ((m_end <= e0) ? (e0 - m_end) : 0);
+            if (gap < same_gap) {
+               same_gap = gap;
+               same_idx = i;
+            }
          }
       }
       if (same_idx != UINT32_MAX) {
@@ -4236,24 +4844,37 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
             };
          } else if (!is_writeback) {
             /* Non-WB (WC) ranges do not need EL1 DC CVAC on direct pages;
-             * failing closed via explicit_dirty_overflow_gen causes the next
-             * submit to set AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS so KMD
-             * sweeps all CPU-visible shadow slabs without evicting WB ranges. */
-            ws->explicit_dirty_overflow_gen = gen;
+             * failing closed via the class-specific overflow generation causes
+             * the next submit to request only the matching KMD shadow sweep
+             * without evicting WB ranges. */
+            if (is_explicit_sync)
+               ws->explicit_dirty_overflow_explicit_gen = gen;
+            else
+               ws->explicit_dirty_overflow_wc_gen = gen;
+            recorded = false;
          } else {
             /* WB ranges may reside on direct-mapped WB pages that require EL1
              * DC CVAC via read_ranges: evict non-WB entries (which are covered
-             * by explicit_dirty_overflow_gen's KMD shadow sweep) to make room
-             * for this WB entry while keeping WB entries in gen order. */
+             * by the matching KMD shadow sweep) to make room for this WB entry
+             * while keeping WB entries in gen order. */
             uint32_t kept = 0;
+            bool evicted_explicit = false;
+            bool evicted_wc = false;
             for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
                if (ws->explicit_dirty[i].is_writeback) {
                   if (kept != i)
                      ws->explicit_dirty[kept] = ws->explicit_dirty[i];
                   kept++;
+               } else if (ws->explicit_dirty[i].explicit_sync) {
+                  evicted_explicit = true;
+               } else {
+                  evicted_wc = true;
                }
             }
-            ws->explicit_dirty_overflow_gen = gen;
+            if (evicted_explicit)
+               ws->explicit_dirty_overflow_explicit_gen = gen;
+            if (evicted_wc)
+               ws->explicit_dirty_overflow_wc_gen = gen;
             if (kept < ws->explicit_dirty_count) {
                ws->explicit_dirty_count = kept;
                ws->explicit_dirty[ws->explicit_dirty_count++] =
@@ -4266,6 +4887,106 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                      .explicit_sync = is_explicit_sync,
                      .is_writeback = true,
                   };
+            } else {
+               /* All AGX_D3DKMT_EXPLICIT_DIRTY_MAX slots hold WB entries.
+                * Under WB saturation, relax the same-BO merge cap from 64 MiB
+                * to 128 MiB (half the 256 MiB v6 read_ranges budget so a single
+                * entry still coexists with primary/command ranges) and collapse
+                * scattered same-BO WB ranges in O(N log N) instead of dropping
+                * direct-mapped WB spans after WRITE_WATCH_FLAG_RESET. */
+               const uint64_t wb_collapse_max =
+                  D3DKMT_DIRTY_MAX_ENTRY_BYTES * UINT64_C(2);
+               uint32_t wb_same_idx = UINT32_MAX;
+               uint64_t wb_same_gap = UINT64_MAX;
+               if (norm_bo_end > norm_bo_va) {
+                  for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+                     const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+                     if (e->explicit_sync != is_explicit_sync ||
+                         e->bo_va != norm_bo_va || e->bo_end != norm_bo_end)
+                        continue;
+                     uint64_t e0 = e->gpu_va, e1 = e0 + e->length;
+                     uint64_t lo = MIN2(e0, m_start);
+                     uint64_t hi = MAX2(e1, m_end);
+                     if (hi - lo > wb_collapse_max)
+                        continue;
+                     uint64_t gap = (e1 <= m_start) ? (m_start - e1) :
+                                    ((m_end <= e0) ? (e0 - m_end) : 0);
+                     if (gap < wb_same_gap) {
+                        wb_same_gap = gap;
+                        wb_same_idx = i;
+                     }
+                  }
+               }
+               if (wb_same_idx != UINT32_MAX) {
+                  struct agx_d3dkmt_dirty_range merged =
+                     ws->explicit_dirty[wb_same_idx];
+                  uint64_t lo = MIN2(merged.gpu_va, m_start);
+                  uint64_t hi = MAX2(merged.gpu_va + merged.length, m_end);
+                  merged.gpu_va = lo;
+                  merged.length = hi - lo;
+                  merged.gen = gen;
+                  const uint32_t cnt = ws->explicit_dirty_count;
+                  if (wb_same_idx + 1u < cnt) {
+                     memmove(&ws->explicit_dirty[wb_same_idx],
+                             &ws->explicit_dirty[wb_same_idx + 1u],
+                             (size_t)(cnt - wb_same_idx - 1u) *
+                                sizeof(ws->explicit_dirty[0]));
+                  }
+                  ws->explicit_dirty[cnt - 1u] = merged;
+               } else {
+                  qsort(ws->explicit_dirty, ws->explicit_dirty_count,
+                        sizeof(ws->explicit_dirty[0]), d3dkmt_dirty_cmp_bo);
+                  uint32_t out = 0;
+                  for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+                     struct agx_d3dkmt_dirty_range cur = ws->explicit_dirty[i];
+                     if (out > 0) {
+                        struct agx_d3dkmt_dirty_range *prev =
+                           &ws->explicit_dirty[out - 1u];
+                        if (prev->explicit_sync == cur.explicit_sync &&
+                            prev->bo_end > prev->bo_va &&
+                            prev->bo_va == cur.bo_va &&
+                            prev->bo_end == cur.bo_end) {
+                           uint64_t p0 = prev->gpu_va;
+                           uint64_t p1 = p0 + prev->length;
+                           uint64_t c1 = cur.gpu_va + cur.length;
+                           uint64_t hi = MAX2(p1, c1);
+                           if (hi - p0 <= wb_collapse_max) {
+                              prev->length = hi - p0;
+                              if (cur.gen > prev->gen)
+                                 prev->gen = cur.gen;
+                              continue;
+                           }
+                        }
+                     }
+                     ws->explicit_dirty[out++] = cur;
+                  }
+                  ws->explicit_dirty_count = out;
+                  qsort(ws->explicit_dirty, ws->explicit_dirty_count,
+                        sizeof(ws->explicit_dirty[0]), d3dkmt_dirty_cmp_gen);
+                  if (ws->explicit_dirty_count < AGX_D3DKMT_EXPLICIT_DIRTY_MAX) {
+                     ws->explicit_dirty[ws->explicit_dirty_count++] =
+                        (struct agx_d3dkmt_dirty_range){
+                           .gpu_va = m_start,
+                           .length = m_end - m_start,
+                           .bo_va = norm_bo_va,
+                           .bo_end = norm_bo_end,
+                           .gen = gen,
+                           .explicit_sync = is_explicit_sync,
+                           .is_writeback = true,
+                        };
+                  } else {
+                     /* > 4096 distinct WB BOs/128 MiB buckets saturated the
+                      * table: flag direct-WB overflow so callers and the next
+                      * submit clean direct-mapped WB pages via InvalidateCache
+                      * in addition to KMD's shadow sweep. */
+                     ws->explicit_dirty_overflow_wb_direct_gen = gen;
+                     if (is_explicit_sync)
+                        ws->explicit_dirty_overflow_explicit_gen = gen;
+                     else
+                        ws->explicit_dirty_overflow_wb_gen = gen;
+                     recorded = false;
+                  }
+               }
             }
          }
       }
@@ -4275,8 +4996,39 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
    simple_mtx_unlock(&ws->explicit_dirty_lock);
    if (cache_in_tls) {
       d3dkmt_tls_dirty_cache_store(ws->ws_instance_id, post_epoch,
-                                   m_start, m_end, is_explicit_sync);
+                                   m_start, m_end, is_explicit_sync,
+                                   is_writeback);
    }
+   return recorded;
+}
+
+static bool
+d3dkmt_mark_va_cpu_written_tracked(struct agx_device *dev, uint64_t gpu_va,
+                                   uint64_t size, uint64_t bo_va,
+                                   uint64_t bo_end, bool is_explicit_sync,
+                                   bool is_writeback)
+{
+   if (dev == NULL || !dev->primary_write_contract || dev->hdev == NULL ||
+       size == 0 || gpu_va > UINT64_MAX - size)
+      return true;
+   const uint64_t start = gpu_va & ~UINT64_C(0x3fff);
+   const uint64_t raw_end = gpu_va + size;
+   if (raw_end > UINT64_MAX - UINT64_C(0x3fff))
+      return true;
+   const uint64_t end = (raw_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff);
+   uint64_t cur = start;
+   bool all_recorded = true;
+   while (cur < end) {
+      uint64_t rem = end - cur;
+      uint64_t chunk = rem > D3DKMT_DIRTY_MAX_ENTRY_BYTES
+                          ? D3DKMT_DIRTY_MAX_ENTRY_BYTES
+                          : rem;
+      if (!d3dkmt_mark_va_cpu_written_chunk(dev, cur, chunk, bo_va, bo_end,
+                                            is_explicit_sync, is_writeback))
+         all_recorded = false;
+      cur += chunk;
+   }
+   return all_recorded;
 }
 
 static void
@@ -4284,24 +5036,109 @@ d3dkmt_mark_va_cpu_written(struct agx_device *dev, uint64_t gpu_va,
                            uint64_t size, uint64_t bo_va, uint64_t bo_end,
                            bool is_explicit_sync, bool is_writeback)
 {
-   if (dev == NULL || !dev->primary_write_contract || dev->hdev == NULL ||
-       size == 0 || gpu_va > UINT64_MAX - size)
-      return;
-   const uint64_t start = gpu_va & ~UINT64_C(0x3fff);
-   const uint64_t raw_end = gpu_va + size;
-   if (raw_end > UINT64_MAX - UINT64_C(0x3fff))
-      return;
-   const uint64_t end = (raw_end + UINT64_C(0x3fff)) & ~UINT64_C(0x3fff);
-   uint64_t cur = start;
-   while (cur < end) {
-      uint64_t rem = end - cur;
-      uint64_t chunk = rem > D3DKMT_DIRTY_MAX_ENTRY_BYTES
-                          ? D3DKMT_DIRTY_MAX_ENTRY_BYTES
-                          : rem;
-      d3dkmt_mark_va_cpu_written_chunk(dev, cur, chunk, bo_va, bo_end,
-                                       is_explicit_sync, is_writeback);
-      cur += chunk;
+   (void)d3dkmt_mark_va_cpu_written_tracked(dev, gpu_va, size, bo_va, bo_end,
+                                            is_explicit_sync, is_writeback);
+}
+
+struct d3dkmt_skipped_wb_span {
+   uint64_t gpu_va;
+   uint64_t length;
+   uint64_t bo_va;
+   uint64_t bo_end;
+   uint64_t gen;
+};
+
+struct d3dkmt_skipped_wb_list {
+   struct d3dkmt_skipped_wb_span *items;
+   uint32_t count;
+   uint32_t cap;
+   bool oom;
+};
+
+static bool
+d3dkmt_skipped_wb_push(struct d3dkmt_skipped_wb_list *list,
+                       const struct agx_d3dkmt_dirty_range *e)
+{
+   if (list->count == list->cap) {
+      uint32_t next_cap = list->cap ? (list->cap * 2u) : 64u;
+      if (next_cap <= list->cap ||
+          (size_t)next_cap > SIZE_MAX / sizeof(*list->items)) {
+         list->oom = true;
+         return false;
+      }
+      struct d3dkmt_skipped_wb_span *p =
+         realloc(list->items, (size_t)next_cap * sizeof(*p));
+      if (p == NULL) {
+         list->oom = true;
+         return false;
+      }
+      list->items = p;
+      list->cap = next_cap;
    }
+   list->items[list->count++] = (struct d3dkmt_skipped_wb_span){
+      .gpu_va = e->gpu_va,
+      .length = e->length,
+      .bo_va = e->bo_va,
+      .bo_end = e->bo_end,
+      .gen = e->gen,
+   };
+   return true;
+}
+
+static int
+d3dkmt_skipped_wb_cmp_va(const void *a_, const void *b_)
+{
+   const struct d3dkmt_skipped_wb_span *a = a_;
+   const struct d3dkmt_skipped_wb_span *b = b_;
+   if (a->gpu_va < b->gpu_va)
+      return -1;
+   if (a->gpu_va > b->gpu_va)
+      return 1;
+   if (a->length < b->length)
+      return -1;
+   if (a->length > b->length)
+      return 1;
+   return 0;
+}
+
+struct d3dkmt_wb_clean_req {
+   agx_kmt_handle uapi_handle;
+   size_t offset;
+   size_t length;
+   size_t bo_size;
+};
+
+static bool
+d3dkmt_bo_ptr_reserve(struct agx_bo ***ptrs, size_t count, size_t *cap)
+{
+   if (count < *cap)
+      return true;
+   size_t next_cap = (*cap != 0u) ? (*cap * 2u) : 64u;
+   if (next_cap <= *cap || next_cap > SIZE_MAX / sizeof(**ptrs))
+      return false;
+   struct agx_bo **p = realloc(*ptrs, next_cap * sizeof(*p));
+   if (p == NULL)
+      return false;
+   *ptrs = p;
+   *cap = next_cap;
+   return true;
+}
+
+static bool
+d3dkmt_wb_clean_req_reserve(struct d3dkmt_wb_clean_req **reqs, size_t count,
+                            size_t *cap)
+{
+   if (count < *cap)
+      return true;
+   size_t next_cap = (*cap != 0u) ? (*cap * 2u) : 32u;
+   if (next_cap <= *cap || next_cap > SIZE_MAX / sizeof(**reqs))
+      return false;
+   struct d3dkmt_wb_clean_req *p = realloc(*reqs, next_cap * sizeof(*p));
+   if (p == NULL)
+      return false;
+   *reqs = p;
+   *cap = next_cap;
+   return true;
 }
 
 static void
@@ -4310,20 +5147,31 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
                             struct agxw_submit_read_range *ranges,
                             struct d3dkmt_read_bo_bounds *range_bo,
                             uint32_t *count, uint64_t *read_pages,
-                            uint32_t *named, bool *explicit_sync_fallback,
+                            uint32_t *named,
+                            bool *overflow_explicit,
+                            bool *overflow_wb,
+                            bool *overflow_wb_direct,
+                            bool *overflow_wb_direct_table,
+                            bool *overflow_wc,
                             uint32_t *fallback_reason,
                             uint32_t *exp_dirty_out,
                             uint32_t *nonexp_dirty_out,
-                            uint64_t *snapshot_gen_out)
+                            uint64_t *snapshot_gen_out,
+                            uint64_t *full_snapshot_gen_out,
+                            struct d3dkmt_skipped_wb_list *skipped_wb)
 {
    simple_mtx_lock(&ws->explicit_dirty_lock);
    const uint64_t snap = ws->explicit_dirty_gen;
    if (snapshot_gen_out)
       *snapshot_gen_out = snap;
+   if (full_snapshot_gen_out)
+      *full_snapshot_gen_out = snap;
    if (exp_dirty_out)
       *exp_dirty_out = 0;
    if (nonexp_dirty_out)
       *nonexp_dirty_out = 0;
+   if (overflow_wb_direct_table)
+      *overflow_wb_direct_table = false;
    uint64_t synced = ctx ? ctx->explicit_dirty_synced_gen : 0u;
    if (ws->explicit_dirty_retired_gen > synced)
       synced = ws->explicit_dirty_retired_gen;
@@ -4331,52 +5179,68 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
       simple_mtx_unlock(&ws->explicit_dirty_lock);
       return;
    }
-   if (ws->explicit_dirty_overflow_gen > synced && explicit_sync_fallback) {
-      *explicit_sync_fallback = true;
+   uint64_t min_skipped_wb_gen = UINT64_MAX;
+   uint64_t min_skipped_nonwb_gen = UINT64_MAX;
+   if (ws->explicit_dirty_overflow_explicit_gen > synced && overflow_explicit) {
+      *overflow_explicit = true;
+      if (fallback_reason)
+         *fallback_reason |= (1u << 2);
+   }
+   if (ws->explicit_dirty_overflow_wb_gen > synced && overflow_wb) {
+      *overflow_wb = true;
+      if (fallback_reason)
+         *fallback_reason |= (1u << 2);
+   }
+   if (ws->explicit_dirty_overflow_wb_direct_gen > synced) {
+      if (overflow_wb_direct)
+         *overflow_wb_direct = true;
+      if (overflow_wb_direct_table)
+         *overflow_wb_direct_table = true;
+      /* Cap snapshot_gen below explicit_dirty_overflow_wb_direct_gen until
+       * D3DKMTInvalidateCache succeeds in d3dkmt_build_read_set() so a missing
+       * or failing InvalidateCache can never retire table-saturation overflow. */
+      if (ws->explicit_dirty_overflow_wb_direct_gen < min_skipped_wb_gen)
+         min_skipped_wb_gen = ws->explicit_dirty_overflow_wb_direct_gen;
+   }
+   if (ws->explicit_dirty_overflow_wc_gen > synced && overflow_wc) {
+      *overflow_wc = true;
       if (fallback_reason)
          *fallback_reason |= (1u << 2);
    }
 
-   /* Pass 1: Drain AGX_BO_WRITEBACK dirty ranges FIRST in strictly ascending
-    * gen order. Direct-mapped WB pages require v6 read_ranges for EL1 DC CVAC
-    * (AgxwFlushDirectWbCleanBatchLocked), which AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS
-    * alone does not cover. Breaking on the first WB entry that cannot fit and
-    * capping snapshot_gen to (min_skipped_wb_gen - 1) guarantees every earlier
-    * WB entry retires and strict monotonic forward progress without livelock. */
+   /* Pass 1A: Drain AGX_BO_WRITEBACK + explicit_sync ranges FIRST so a large
+    * non-explicit WB WriteWatch pool (e.g. > 256 MiB published whole on first
+    * submit) can never starve or hold back newer explicit descriptor writes.
+    * Pass 1B: Drain non-WB explicit_sync ranges next for the same reason.
+    * Pass 2: Drain non-explicit WB ranges in ascending gen order, collecting
+    * any skipped WB spans for targeted unlocked D3DKMTInvalidateCache before
+    * the current submit runs.
+    * Pass 3: Drain non-explicit WC ranges without capping snapshot_gen. */
    uint32_t exp_cnt = 0, nonexp_cnt = 0;
-   uint64_t min_skipped_wb_gen = UINT64_MAX;
+   uint32_t pass1a_fail_idx = ws->explicit_dirty_count;
+   uint32_t pass2_fail_idx = ws->explicit_dirty_count;
    for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
       const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
-      if (!e->is_writeback || e->gen <= synced)
+      if (!e->is_writeback || !e->explicit_sync || e->gen <= synced)
          continue;
-      if (e->explicit_sync)
-         exp_cnt++;
-      else
-         nonexp_cnt++;
+      exp_cnt++;
       if (d3dkmt_tracked_read_add(&ws->policy.layout, ranges, range_bo, count,
                                   read_pages, e->gpu_va, e->length, e->bo_va,
                                   e->bo_end)) {
          (*named)++;
       } else {
-         if (explicit_sync_fallback) {
-            *explicit_sync_fallback = true;
-            if (fallback_reason)
-               *fallback_reason |= (e->explicit_sync ? (1u << 3) : (1u << 4));
-         }
-         min_skipped_wb_gen = e->gen;
+         pass1a_fail_idx = i;
+         if (overflow_explicit)
+            *overflow_explicit = true;
+         if (fallback_reason)
+            *fallback_reason |= (1u << 3);
+         if (e->gen < min_skipped_wb_gen)
+            min_skipped_wb_gen = e->gen;
          break;
       }
    }
 
-   /* Pass 2 & 3: Drain non-WB (write-combined) ranges — explicit_sync first,
-    * then non-explicit upload/unmap ranges — only while we have not already
-    * armed AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS. Direct-mapped WC pages need
-    * no EL1 DC CVAC (ordered by dsb sy in d3dkmt_submit), and any shadowed WC
-    * pages are swept completely by KMD when explicit_sync_fallback is set.
-    * Do NOT cap snapshot_gen on non-WB overflow so a single burst upload frame
-    * triggers at most one KMD shadow sweep and immediately advances synced_gen
-    * instead of livelocking subsequent frames. */
-   if (!(explicit_sync_fallback && *explicit_sync_fallback)) {
+   if (!(overflow_explicit && *overflow_explicit)) {
       for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
          const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
          if (e->is_writeback || !e->explicit_sync || e->gen <= synced)
@@ -4386,18 +5250,41 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
                                      count, read_pages, e->gpu_va, e->length,
                                      e->bo_va, e->bo_end)) {
             (*named)++;
-         } else if (explicit_sync_fallback) {
-            *explicit_sync_fallback = true;
+         } else if (overflow_explicit) {
+            *overflow_explicit = true;
             if (fallback_reason)
                *fallback_reason |= (1u << 3);
             break;
          } else {
-            min_skipped_wb_gen = e->gen;
+            if (e->gen < min_skipped_nonwb_gen)
+               min_skipped_nonwb_gen = e->gen;
             break;
          }
       }
    }
-   if (!(explicit_sync_fallback && *explicit_sync_fallback)) {
+
+   for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
+      const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+      if (!e->is_writeback || e->explicit_sync || e->gen <= synced)
+         continue;
+      nonexp_cnt++;
+      if (d3dkmt_tracked_read_add(&ws->policy.layout, ranges, range_bo, count,
+                                  read_pages, e->gpu_va, e->length, e->bo_va,
+                                  e->bo_end)) {
+         (*named)++;
+      } else {
+         pass2_fail_idx = i;
+         if (overflow_wb)
+            *overflow_wb = true;
+         if (fallback_reason)
+            *fallback_reason |= (1u << 4);
+         if (e->gen < min_skipped_wb_gen)
+            min_skipped_wb_gen = e->gen;
+         break;
+      }
+   }
+
+   if (!(overflow_wc && *overflow_wc)) {
       for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
          const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
          if (e->is_writeback || e->explicit_sync || e->gen <= synced)
@@ -4407,27 +5294,43 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
                                      count, read_pages, e->gpu_va, e->length,
                                      e->bo_va, e->bo_end)) {
             (*named)++;
-         } else if (explicit_sync_fallback) {
-            *explicit_sync_fallback = true;
+         } else if (overflow_wc) {
+            *overflow_wc = true;
             if (fallback_reason)
                *fallback_reason |= (1u << 4);
             break;
          } else {
-            min_skipped_wb_gen = e->gen;
+            if (e->gen < min_skipped_nonwb_gen)
+               min_skipped_nonwb_gen = e->gen;
             break;
          }
       }
    }
+
+   if (skipped_wb != NULL &&
+       !(overflow_wb_direct_table && *overflow_wb_direct_table) &&
+       (pass1a_fail_idx < ws->explicit_dirty_count ||
+        pass2_fail_idx < ws->explicit_dirty_count)) {
+      uint32_t start_idx = MIN2(pass1a_fail_idx, pass2_fail_idx);
+      for (uint32_t i = start_idx; i < ws->explicit_dirty_count; ++i) {
+         const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
+         if (!e->is_writeback || e->gen <= synced)
+            continue;
+         if ((e->explicit_sync && i >= pass1a_fail_idx) ||
+             (!e->explicit_sync && i >= pass2_fail_idx)) {
+            if (!d3dkmt_skipped_wb_push(skipped_wb, e))
+               break;
+         }
+      }
+   }
+
    if (exp_dirty_out)
       *exp_dirty_out = exp_cnt;
    if (nonexp_dirty_out)
       *nonexp_dirty_out = nonexp_cnt;
    if (min_skipped_wb_gen != UINT64_MAX) {
-      if (snapshot_gen_out) {
-         uint64_t capped = min_skipped_wb_gen > 0 ? min_skipped_wb_gen - 1 : 0;
-         if (capped < *snapshot_gen_out)
-            *snapshot_gen_out = capped;
-      }
+      if (overflow_wb_direct)
+         *overflow_wb_direct = true;
       static bool logged_skip = false;
       if (!logged_skip) {
          logged_skip = true;
@@ -4435,6 +5338,13 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
             "agxw-v6: deferred wb dirty drain: ranges=%u pages=%llu exp=%u nonexp=%u\n",
             *count, (unsigned long long)*read_pages, exp_cnt, nonexp_cnt);
       }
+   }
+   const uint64_t min_skipped_cap_gen =
+      MIN2(min_skipped_wb_gen, min_skipped_nonwb_gen);
+   if (min_skipped_cap_gen != UINT64_MAX && snapshot_gen_out) {
+      uint64_t capped = min_skipped_cap_gen > 0 ? min_skipped_cap_gen - 1 : 0;
+      if (capped < *snapshot_gen_out)
+         *snapshot_gen_out = capped;
    }
    uint64_t eff_snap = snapshot_gen_out ? *snapshot_gen_out : snap;
    if (eff_snap > ws->explicit_dirty_submitted_gen)
@@ -4453,7 +5363,10 @@ d3dkmt_explicit_dirty_commit_locked(struct agx_d3dkmt_winsys *ws,
                                     uint64_t snapshot_gen, uint64_t retire)
 {
    if (snapshot_gen == 0 && ws->explicit_dirty_count == 0 &&
-       ws->explicit_dirty_overflow_gen <= ws->explicit_dirty_retired_gen)
+       ws->explicit_dirty_overflow_explicit_gen <= ws->explicit_dirty_retired_gen &&
+       ws->explicit_dirty_overflow_wb_gen <= ws->explicit_dirty_retired_gen &&
+       ws->explicit_dirty_overflow_wb_direct_gen <= ws->explicit_dirty_retired_gen &&
+       ws->explicit_dirty_overflow_wc_gen <= ws->explicit_dirty_retired_gen)
       return;
 
    uint64_t max_retired = 0;
@@ -4482,6 +5395,11 @@ d3dkmt_explicit_dirty_commit_locked(struct agx_d3dkmt_winsys *ws,
    }
    if (ctx != NULL && snapshot_gen > ctx->explicit_dirty_synced_gen) {
       ctx->explicit_dirty_synced_gen = snapshot_gen;
+      if (snapshot_gen > ws->explicit_dirty_submitted_gen) {
+         ws->explicit_dirty_submitted_gen = snapshot_gen;
+         __atomic_add_fetch(&ws->explicit_dirty_cache_epoch, 1u,
+                            __ATOMIC_SEQ_CST);
+      }
       if (snapshot_gen > ws->explicit_dirty_retired_gen) {
          if (ctx->explicit_dirty_pending_count < AGX_D3DKMT_DIRTY_PENDING_RING) {
             uint32_t tail =
@@ -4528,7 +5446,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                       uint32_t *range_count, uint32_t *named_bos,
                       struct d3dkmt_wb_sync_entry *wb_syncs,
                       uint32_t *wb_sync_count, uint32_t wb_sync_cap,
-                      bool *explicit_sync_fallback,
+                      uint32_t *sync_flags_out,
                       uint64_t *dirty_snapshot_gen)
 {
    const bool v6 = dev->primary_write_contract;
@@ -4536,13 +5454,19 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
    uint32_t count = 0, named = 0;
    uint64_t staging_va = staging->va->addr;
    uint32_t fallback_reason = cpu_reads_overflow ? 1u : 0u;
+   bool overflow_explicit = cpu_reads_overflow;
+   bool overflow_wb = cpu_reads_overflow;
+   bool overflow_wb_direct = cpu_reads_overflow;
+   bool overflow_wb_direct_table = cpu_reads_overflow;
+   bool overflow_wc = cpu_reads_overflow;
 
-   if (explicit_sync_fallback)
-      *explicit_sync_fallback = cpu_reads_overflow;
+   if (sync_flags_out)
+      *sync_flags_out = 0u;
    if (dirty_snapshot_gen)
       *dirty_snapshot_gen = 0;
 
    if (v6) {
+      d3dkmt_ww_drain_all(dev, ws);
       const bool have_primaries =
          __atomic_load_n(&ws->primary_bo_count, __ATOMIC_ACQUIRE) != 0u;
       if (have_primaries) {
@@ -4645,26 +5569,233 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
       memset(range_bo, 0, sizeof(range_bo));
       uint64_t read_pages = d3dkmt_v6_pages(ranges, count);
       const uint64_t prim_pages = read_pages;
+      struct d3dkmt_skipped_wb_list skipped_wb = {0};
       for (uint32_t i = 0; i < cpu_read_count; i++) {
          if (d3dkmt_tracked_read_add(
                 &ws->policy.layout, ranges, range_bo, &count, &read_pages,
                 cpu_reads[i].address, cpu_reads[i].size,
                 cpu_reads[i].bo_va, cpu_reads[i].bo_end)) {
             named++;
-         } else if ((cpu_reads[i].explicit_sync ||
-                     (primary_reads && primary_reads->observed)) &&
-                    explicit_sync_fallback) {
-            *explicit_sync_fallback = true;
-            fallback_reason |= (1u << 1);
+         } else {
+            const struct agx_d3dkmt_dirty_range dropped = {
+               .gpu_va = cpu_reads[i].address,
+               .length = cpu_reads[i].size,
+               .bo_va = cpu_reads[i].bo_va,
+               .bo_end = cpu_reads[i].bo_end,
+            };
+            overflow_wb_direct = true;
+            d3dkmt_skipped_wb_push(&skipped_wb, &dropped);
+            if (sync_flags_out != NULL) {
+               if (cpu_reads[i].explicit_sync) {
+                  overflow_explicit = true;
+               } else {
+                  overflow_wb = true;
+                  overflow_wc = true;
+               }
+               fallback_reason |= (1u << 1);
+            }
          }
       }
       const uint64_t after_cpu_pages = read_pages;
       uint32_t exp_dirty = 0, nonexp_dirty = 0;
+      uint64_t full_dirty_snap = 0;
       d3dkmt_explicit_dirty_drain(ws, ctx, ranges, range_bo, &count,
-                                  &read_pages, &named, explicit_sync_fallback,
+                                  &read_pages, &named,
+                                  sync_flags_out ? &overflow_explicit : NULL,
+                                  sync_flags_out ? &overflow_wb : NULL,
+                                  &overflow_wb_direct,
+                                  &overflow_wb_direct_table,
+                                  sync_flags_out ? &overflow_wc : NULL,
                                   &fallback_reason, &exp_dirty, &nonexp_dirty,
-                                  dirty_snapshot_gen);
+                                  dirty_snapshot_gen, &full_dirty_snap,
+                                  &skipped_wb);
+      if (overflow_wb_direct) {
+         /* Either cpu_reads[]/ws->explicit_dirty saturated (or dropped a split
+          * WB fragment) or >256 MiB / >256 ranges of dirty data exceeded this
+          * submit's v6 read_ranges cap. Clean only the exact skipped WB
+          * subranges (on read_ranges cap overflow) or live CPU-dirty WB BOs
+          * (on table/split/cpu_reads saturation) via unlocked
+          * D3DKMTInvalidateCache calls before this submit executes, and fail
+          * closed if InvalidateCache is unavailable or fails. */
+
+         /* Freeze in-lock fast-path reuse for gens <= full_dirty_snap BEFORE
+          * cleaning CPU caches so concurrent writes after InvalidateCache
+          * must allocate a fresh gen > full_dirty_snap. Do NOT advance
+          * explicit_dirty_submitted_gen here: it advances only once this
+          * submit commits in d3dkmt_explicit_dirty_commit_locked(). */
+         simple_mtx_lock(&ws->explicit_dirty_lock);
+         if (full_dirty_snap > ws->explicit_dirty_clean_freeze_gen) {
+            ws->explicit_dirty_clean_freeze_gen = full_dirty_snap;
+            __atomic_add_fetch(&ws->explicit_dirty_cache_epoch, 1u,
+                               __ATOMIC_SEQ_CST);
+         }
+         simple_mtx_unlock(&ws->explicit_dirty_lock);
+
+         d3dkmt_ww_publish_barrier(true);
+
+         const bool use_exact_spans =
+            !overflow_wb_direct_table && !skipped_wb.oom &&
+            skipped_wb.count > 0u;
+         if (use_exact_spans) {
+            qsort(skipped_wb.items, skipped_wb.count,
+                  sizeof(*skipped_wb.items), d3dkmt_skipped_wb_cmp_va);
+            uint32_t out = 0u;
+            for (uint32_t i = 0u; i < skipped_wb.count; ++i) {
+               struct d3dkmt_skipped_wb_span cur = skipped_wb.items[i];
+               if (cur.length == 0u || cur.gpu_va > UINT64_MAX - cur.length)
+                  continue;
+               if (out > 0u) {
+                  struct d3dkmt_skipped_wb_span *prev =
+                     &skipped_wb.items[out - 1u];
+                  const uint64_t prev_end = prev->gpu_va + prev->length;
+                  const uint64_t cur_end = cur.gpu_va + cur.length;
+                  const bool same_bo =
+                     prev->bo_end > prev->bo_va && prev->bo_va == cur.bo_va &&
+                     prev->bo_end == cur.bo_end;
+                  if (cur.gpu_va < prev_end ||
+                      (same_bo && cur.gpu_va == prev_end)) {
+                     if (cur_end > prev_end)
+                        prev->length = cur_end - prev->gpu_va;
+                     if (cur.gen < prev->gen)
+                        prev->gen = cur.gen;
+                     continue;
+                  }
+               }
+               skipped_wb.items[out++] = cur;
+            }
+            skipped_wb.count = out;
+         }
+
+         struct agx_bo **pinned = NULL;
+         size_t pinned_count = 0u;
+         size_t pinned_cap = 0u;
+         struct d3dkmt_wb_clean_req *reqs = NULL;
+         size_t req_count = 0u;
+         size_t req_cap = 0u;
+         bool alloc_failed = false;
+
+         /* Pin each live BO with CAS try-ref FIRST before reading bo->va,
+          * bo->flags, bo->size, or bo->uapi_handle (preventing UAF or races
+          * against concurrent adoption/free of refcnt==0 BOs). Refcnt==0 BOs
+          * sitting in agx_bo_cache cannot be referenced by this submit and are
+          * cleaned by d3dkmt_bo_reuse_prepare() before any future publication. */
+         simple_mtx_lock(&dev->bo_map_lock);
+         for (uint32_t handle = 0; handle < dev->max_handle && !alloc_failed;
+              handle++) {
+            struct agx_bo *bo = agx_lookup_bo(dev, handle);
+            if (p_atomic_read(&bo->refcnt) <= 0)
+               continue;
+            if (!d3dkmt_bo_ptr_reserve(&pinned, pinned_count, &pinned_cap)) {
+               alloc_failed = true;
+               break;
+            }
+            if (!d3dkmt_bo_try_reference(bo))
+               continue;
+            pinned[pinned_count++] = bo;
+
+            if (bo->uapi_handle == 0 || bo->size == 0 ||
+                (bo->flags & AGX_BO_WRITEBACK) == 0 ||
+                (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
+               continue;
+            if (use_exact_spans) {
+               if (bo->va == NULL || bo->va->addr > UINT64_MAX - bo->size)
+                  continue;
+               const uint64_t bo_start = bo->va->addr;
+               const uint64_t bo_end = bo_start + bo->size;
+               uint32_t lo = 0u, hi = skipped_wb.count;
+               while (lo < hi) {
+                  uint32_t mid = lo + (hi - lo) / 2u;
+                  if (skipped_wb.items[mid].gpu_va +
+                         skipped_wb.items[mid].length <=
+                      bo_start)
+                     lo = mid + 1u;
+                  else
+                     hi = mid;
+               }
+               for (uint32_t s = lo; s < skipped_wb.count; ++s) {
+                  const struct d3dkmt_skipped_wb_span *sp =
+                     &skipped_wb.items[s];
+                  if (sp->gpu_va >= bo_end)
+                     break;
+                  const uint64_t span_start = MAX2(sp->gpu_va, bo_start);
+                  const uint64_t span_end =
+                     MIN2(sp->gpu_va + sp->length, bo_end);
+                  if (span_end <= span_start)
+                     continue;
+                  if (!d3dkmt_wb_clean_req_reserve(&reqs, req_count,
+                                                   &req_cap)) {
+                     alloc_failed = true;
+                     break;
+                  }
+                  reqs[req_count++] = (struct d3dkmt_wb_clean_req){
+                     .uapi_handle = bo->uapi_handle,
+                     .offset = (size_t)(span_start - bo_start),
+                     .length = (size_t)(span_end - span_start),
+                     .bo_size = bo->size,
+                  };
+               }
+            } else {
+               if (!__atomic_load_n(&bo->d3dkmt_wb_cpu_dirty,
+                                    __ATOMIC_ACQUIRE) &&
+                   (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                 AGX_BO_EXTERNAL_CPU_MAP)) == 0)
+                  continue;
+               if (!d3dkmt_wb_clean_req_reserve(&reqs, req_count, &req_cap)) {
+                  alloc_failed = true;
+                  break;
+               }
+               reqs[req_count++] = (struct d3dkmt_wb_clean_req){
+                  .uapi_handle = bo->uapi_handle,
+                  .offset = 0u,
+                  .length = bo->size,
+                  .bo_size = bo->size,
+               };
+            }
+         }
+         simple_mtx_unlock(&dev->bo_map_lock);
+
+         bool all_cleaned =
+            !alloc_failed && (req_count == 0u || ws->fns.InvalidateCache != NULL);
+         for (size_t i = 0u; i < req_count && all_cleaned; ++i) {
+            if (!d3dkmt_ww_invalidate_wb_fallback(ws, reqs[i].uapi_handle,
+                                                  reqs[i].offset,
+                                                  reqs[i].length,
+                                                  reqs[i].bo_size)) {
+               all_cleaned = false;
+            }
+         }
+         for (size_t i = 0u; i < pinned_count; ++i)
+            agx_bo_unreference(dev, pinned[i]);
+         free(pinned);
+         free(reqs);
+         free(skipped_wb.items);
+
+         if (!all_cleaned) {
+            /* Direct-mapped WB spans were either dropped from
+             * ws->explicit_dirty[] or exceeded the v6 read_ranges cap and
+             * could not be cleaned via D3DKMTInvalidateCache before this
+             * submit. Fail closed so the current submit never executes on the
+             * GPU with uncleaned direct-WB dirty pages and explicit_dirty
+             * watermarks remain unretired. */
+            errno = EIO;
+            return -1;
+         }
+         if (sync_flags_out != NULL && dirty_snapshot_gen != NULL &&
+             full_dirty_snap > *dirty_snapshot_gen) {
+            *dirty_snapshot_gen = full_dirty_snap;
+         }
+      } else {
+         free(skipped_wb.items);
+      }
       if (include_ambient_reads || !(primary_reads && primary_reads->observed)) {
+         struct agx_bo **amb_pinned = NULL;
+         size_t amb_pinned_count = 0u;
+         size_t amb_pinned_cap = 0u;
+         struct d3dkmt_wb_clean_req *amb_reqs = NULL;
+         size_t amb_req_count = 0u;
+         size_t amb_req_cap = 0u;
+         bool amb_alloc_failed = false;
+
          simple_mtx_lock(&dev->bo_map_lock);
          uint32_t dropped_wb = 0;
          uint32_t dropped_wc = 0;
@@ -4672,20 +5803,34 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
          uint32_t wc_total_count = 0;
          if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
             wc_total_count = ws->cached_mappable_wc_count;
-            if (ws->cached_ambient_valid && ws->wb_track_cap == 0u) {
+            /* Only use the merged GPU-VA-sorted cached_ambient_ranges array
+             * when either no ambient WB BOs exist or 100% of WB + WC + prior
+             * ranges fit without dropping anything; otherwise run the two-pass
+             * WB-before-WC loop below so lower-VA ambient WC BOs can never
+             * starve higher-VA ambient WB BOs and every dropped ambient WB BO
+             * is pinned for unlocked D3DKMTInvalidateCache. */
+            const bool can_use_cached_ambient =
+               ws->cached_ambient_valid && ws->wb_track_cap == 0u &&
+               (ws->cached_mappable_wb_count == 0u ||
+                (ws->cached_ambient_dropped_wb == 0u &&
+                 ws->cached_ambient_dropped_wc == 0u &&
+                 count + ws->cached_ambient_count <=
+                    AGXW_MAX_READ_RANGES_PER_SUBMIT &&
+                 read_pages + ws->cached_ambient_pages <=
+                    AGXW_MAX_PRIMARY_WRITE_PAGES));
+            if (can_use_cached_ambient) {
                wc_total_pages = ws->cached_ambient_wc_pages;
                dropped_wb = ws->cached_ambient_dropped_wb;
                dropped_wc = ws->cached_ambient_dropped_wc;
                if ((dropped_wb > 0u || dropped_wc > 0u) &&
-                   explicit_sync_fallback != NULL &&
+                   ws->cached_mappable_wb_count == 0u &&
+                   sync_flags_out != NULL &&
                    dev->params.gpu_generation >= 13u) {
-                  /* Ambient non-primary BOs already exceed the 256-slot cap so
-                   * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS will be armed below,
-                   * causing unified KMD to sweep all non-primary CPU-visible
-                   * shadow slabs directly (O(1) no-op when zero shadows exist).
-                   * Preserve high-priority primaries / cpu_reads / explicit
-                   * dirty ranges in ranges[0..count-1] and skip packing 256
-                   * redundant ambient entries into every micro-dispatch. */
+                  /* Zero ambient WB BOs exist and ambient WC BOs exceed the
+                   * v6 read_ranges budget; let KMD's WC shadow sweep handle
+                   * any shadowed WC pages without packing redundant ambient
+                   * WC entries. Direct-mapped WB BOs never enter this skip
+                   * branch because they require EL1 DC CVAC via read_ranges. */
                } else if (count == 0u) {
                   if (ws->cached_ambient_count > 0u) {
                      memcpy(ranges, ws->cached_ambient_ranges,
@@ -4755,7 +5900,10 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                               if (!take_a)
                                  named++;
                            } else {
-                              dropped_wb++;
+                              if (ws->cached_mappable_wb_count > 0u)
+                                 dropped_wb++;
+                              if (ws->cached_mappable_wc_count > 0u)
+                                 dropped_wc++;
                            }
                         } else if (take_a) {
                            merged[out_n++] = r;
@@ -4769,7 +5917,10 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                               out_pages += r_pages;
                               named++;
                            } else {
-                              dropped_wb++;
+                              if (ws->cached_mappable_wb_count > 0u)
+                                 dropped_wb++;
+                              if (ws->cached_mappable_wc_count > 0u)
+                                 dropped_wc++;
                            }
                         }
                      }
@@ -4777,10 +5928,9 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      count = out_n;
                      read_pages = out_pages;
                   } else {
-                     /* Near the 256-slot cap: insert ambient ranges through
-                      * d3dkmt_tracked_read_add so same-BO slab spans in ranges[]
-                      * coalesce using range_bo[] instead of dropping an ambient
-                      * BO and triggering a full-GPU CpuAuthShadow sweep. */
+                     /* Near the 256-slot cap (zero ambient WB BOs): insert
+                      * ambient WC ranges through d3dkmt_tracked_read_add so
+                      * same-BO slab spans in ranges[] coalesce using range_bo[]. */
                      for (uint32_t ib = 0u; ib < ws->cached_ambient_count; ib++) {
                         const struct agxw_submit_read_range r =
                            ws->cached_ambient_ranges[ib];
@@ -4790,7 +5940,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                                r.gpu_va + r.length)) {
                            named++;
                         } else {
-                           dropped_wb++;
+                           if (ws->cached_mappable_wc_count > 0u)
+                              dropped_wc++;
                         }
                      }
                   }
@@ -4824,6 +5975,35 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      named++;
                   } else {
                      dropped_wb++;
+                     struct agx_bo *bo = agx_lookup_bo(dev, handle);
+                     if (p_atomic_read(&bo->refcnt) > 0) {
+                        if (!d3dkmt_bo_ptr_reserve(&amb_pinned,
+                                                   amb_pinned_count,
+                                                   &amb_pinned_cap) ||
+                            !d3dkmt_wb_clean_req_reserve(&amb_reqs,
+                                                         amb_req_count,
+                                                         &amb_req_cap)) {
+                           amb_alloc_failed = true;
+                        } else if (d3dkmt_bo_try_reference(bo)) {
+                           amb_pinned[amb_pinned_count++] = bo;
+                           if (bo->uapi_handle != 0 && bo->size > 0) {
+                              amb_reqs[amb_req_count++] =
+                                 (struct d3dkmt_wb_clean_req){
+                                    .uapi_handle = bo->uapi_handle,
+                                    .offset = 0u,
+                                    .length = bo->size,
+                                    .bo_size = bo->size,
+                                 };
+                              if (wb_tracked && wb_syncs != NULL &&
+                                  wb_sync_count != NULL &&
+                                  *wb_sync_count < wb_sync_cap) {
+                                 wb_syncs[*wb_sync_count].handle = handle;
+                                 wb_syncs[*wb_sync_count].gen = wb_fgen;
+                                 (*wb_sync_count)++;
+                              }
+                           }
+                        }
+                     }
                   }
                }
                /* Walk newest WC mappable BOs first so recently allocated command/upload
@@ -4849,11 +6029,13 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
             for (int pass = 0; pass < 2; pass++) {
                for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
                   struct agx_bo *bo = agx_lookup_bo(dev, handle);
-                  if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                  if (p_atomic_read(&bo->refcnt) <= 0 || bo->va == NULL ||
+                      bo->size == 0 ||
                       (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP |
                                     AGX_BO_READONLY | AGX_BO_EXEC |
                                     AGX_BO_EXPLICIT_CPU_SYNC |
-                                    AGX_BO_NO_AMBIENT_CPU_READ)) != 0)
+                                    AGX_BO_NO_AMBIENT_CPU_READ)) != 0 ||
+                      __atomic_load_n(&bo->d3dkmt_ww_tracked, __ATOMIC_ACQUIRE))
                      continue;
                   if (bo->_map == NULL &&
                       (bo->flags & (AGX_BO_SHARED | AGX_BO_EXTERNAL_CPU_MAP)) == 0)
@@ -4888,6 +6070,30 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      named++;
                   } else if (is_wb) {
                      dropped_wb++;
+                     if (!d3dkmt_bo_ptr_reserve(&amb_pinned, amb_pinned_count,
+                                                &amb_pinned_cap) ||
+                         !d3dkmt_wb_clean_req_reserve(&amb_reqs, amb_req_count,
+                                                      &amb_req_cap)) {
+                        amb_alloc_failed = true;
+                     } else if (d3dkmt_bo_try_reference(bo)) {
+                        amb_pinned[amb_pinned_count++] = bo;
+                        if (bo->uapi_handle != 0 && bo->size > 0) {
+                           amb_reqs[amb_req_count++] =
+                              (struct d3dkmt_wb_clean_req){
+                                 .uapi_handle = bo->uapi_handle,
+                                 .offset = 0u,
+                                 .length = bo->size,
+                                 .bo_size = bo->size,
+                              };
+                           if (wb_tracked && wb_syncs != NULL &&
+                               wb_sync_count != NULL &&
+                               *wb_sync_count < wb_sync_cap) {
+                              wb_syncs[*wb_sync_count].handle = handle;
+                              wb_syncs[*wb_sync_count].gen = wb_fgen;
+                              (*wb_sync_count)++;
+                           }
+                        }
+                     }
                   } else {
                      dropped_wc++;
                   }
@@ -4895,14 +6101,44 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
             }
          }
          simple_mtx_unlock(&dev->bo_map_lock);
+
+         if (dropped_wb > 0u || amb_alloc_failed) {
+            /* Dropped ambient WB BOs may reside on direct-mapped WB pages that
+             * require EL1 DC CVAC in addition to KMD's shadow sweep. Clean all
+             * pinned dropped ambient WB BOs unlocked via D3DKMTInvalidateCache
+             * and fail closed if InvalidateCache is unavailable, OOM, or fails. */
+            bool amb_cleaned =
+               !amb_alloc_failed && ws->fns.InvalidateCache != NULL;
+            if (amb_cleaned && amb_req_count > 0u)
+               d3dkmt_ww_publish_barrier(true);
+            for (size_t i = 0u; i < amb_req_count && amb_cleaned; ++i) {
+               if (!d3dkmt_ww_invalidate_wb_fallback(
+                      ws, amb_reqs[i].uapi_handle, amb_reqs[i].offset,
+                      amb_reqs[i].length, amb_reqs[i].bo_size)) {
+                  amb_cleaned = false;
+               }
+            }
+            for (size_t i = 0u; i < amb_pinned_count; ++i)
+               agx_bo_unreference(dev, amb_pinned[i]);
+            free(amb_pinned);
+            free(amb_reqs);
+            if (!amb_cleaned) {
+               errno = EIO;
+               return -1;
+            }
+         } else {
+            free(amb_pinned);
+            free(amb_reqs);
+         }
          if (dropped_wb > 0 || dropped_wc > 0) {
             /* Fail closed: never drop CPU-visible mapped WC/WB BOs from the
              * shadow sync set when read_ranges hits its 256-range or 16384-page
-             * cap. Request KMD's explicit shadow sweep for this submit instead. */
-            if (explicit_sync_fallback) {
-               *explicit_sync_fallback = true;
-               fallback_reason |= (1u << 5);
-            }
+             * cap. Request only the overflowing cache class's shadow sweep. */
+            if (dropped_wb > 0)
+               overflow_wb = true;
+            if (dropped_wc > 0)
+               overflow_wc = true;
+            fallback_reason |= (1u << 5);
             static bool logged_drop = false;
             if (!logged_drop) {
                logged_drop = true;
@@ -4914,12 +6150,18 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
          }
       }
 
-      if (explicit_sync_fallback && *explicit_sync_fallback) {
+      const uint32_t sync_flags = agx_d3dkmt_submit_sync_flags(
+         ws->granular_shadow_sync, overflow_explicit, overflow_wb, overflow_wc);
+      if (sync_flags_out)
+         *sync_flags_out = sync_flags;
+
+      if (sync_flags != 0u) {
          static uint32_t logged_fb = 0;
          if (logged_fb < 4u || (unlikely(agx_perfstats_on) && (logged_fb & 31u) == 0u)) {
             d3dkmt_log_flushed(
-               "agxw-v6: explicit_sync_fallback #%u reason=0x%x ranges=%u pages=%llu (prim=%llu cpu=%llu) cpu_reads=%u exp=%u nonexp=%u\n",
-               logged_fb, fallback_reason, count, (unsigned long long)read_pages,
+               "agxw-v6: shadow_sync_fallback #%u flags=0x%x reason=0x%x ranges=%u pages=%llu (prim=%llu cpu=%llu) cpu_reads=%u exp=%u nonexp=%u\n",
+               logged_fb, sync_flags, fallback_reason, count,
+               (unsigned long long)read_pages,
                (unsigned long long)prim_pages,
                (unsigned long long)(after_cpu_pages - prim_pages),
                cpu_read_count, exp_dirty, nonexp_dirty);
@@ -5534,14 +6776,14 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    uint32_t named_bos = 0;
    struct d3dkmt_wb_sync_entry wb_syncs[64];
    uint32_t wb_sync_count = 0;
-   bool explicit_sync_fallback = false;
+   uint32_t submit_sync_flags = 0u;
    uint64_t dirty_snapshot_gen = 0;
    if (d3dkmt_build_read_set(
           dev, ctx, staging, primary_reads.observed ? &primary_reads : NULL,
           include_ambient_reads,
           ctx->defer_cpu_reads, cpu_read_count, false,
           read_ranges, &priv->read_range_count, &named_bos,
-          wb_syncs, &wb_sync_count, 64u, &explicit_sync_fallback,
+          wb_syncs, &wb_sync_count, 64u, &submit_sync_flags,
           &dirty_snapshot_gen) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
@@ -5562,7 +6804,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
       struct agxw_submit_private_v6 *v6 = (void *)priv;
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
       v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED |
-         (explicit_sync_fallback ? AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS : 0u);
+         submit_sync_flags;
       v6->primary_write_range_count = primary_writes.count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary_writes.count; i++)
@@ -6489,7 +7731,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t named_bos = 0;
    struct d3dkmt_wb_sync_entry wb_syncs[64];
    uint32_t wb_sync_count = 0;
-   bool explicit_sync_fallback = false;
+   uint32_t submit_sync_flags = 0u;
    uint64_t dirty_snapshot_gen = 0;
    if (d3dkmt_build_read_set(
           dev, ctx, staging, virt ? virt->primary_reads : NULL,
@@ -6498,7 +7740,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
           virt ? virt->cpu_read_count : 0u,
           virt ? virt->cpu_reads_overflow : false,
           read_ranges, &priv->read_range_count, &named_bos,
-          wb_syncs, &wb_sync_count, 64u, &explicit_sync_fallback,
+          wb_syncs, &wb_sync_count, 64u, &submit_sync_flags,
           &dirty_snapshot_gen) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
@@ -6528,7 +7770,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 2. */
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
       v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED |
-         (explicit_sync_fallback ? AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS : 0u);
+         submit_sync_flags;
       v6->primary_write_range_count = primary->count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary->count; i++)
@@ -8108,6 +9350,7 @@ const agx_device_ops_t agx_device_d3dkmt_ops = {
    .bo_sync_for_device = d3dkmt_bo_sync_for_device,
    .mark_va_cpu_written = d3dkmt_mark_va_cpu_written,
    .bo_normalize_flags = d3dkmt_bo_normalize_flags,
+   .bo_reuse_prepare = d3dkmt_bo_reuse_prepare,
    .bo_free = d3dkmt_bo_free,
 };
 
@@ -8594,6 +9837,7 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
       (const volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
 
    simple_mtx_init(&ws->lock, mtx_plain);
+   simple_mtx_init(&ws->ww_lock, mtx_plain);
    simple_mtx_init(&ws->explicit_dirty_lock, mtx_plain);
    ws->ws_instance_id =
       __atomic_add_fetch(&g_d3dkmt_ws_instance_seq, 1u, __ATOMIC_RELAXED);
@@ -8628,6 +9872,9 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    dev->direct_wb_clean_supported =
       dev->primary_write_contract &&
       (identity.features & AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN) != 0;
+   ws->granular_shadow_sync =
+      dev->primary_write_contract &&
+      (identity.features & AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC) != 0;
    {
       const char *v6_env = getenv("AGX_D3DKMT_V6_LOG");
       ws->v6_log = dev->primary_write_contract && v6_env && v6_env[0] && v6_env[0] != '0';
@@ -8777,7 +10024,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
    simple_mtx_destroy(&ext->deferred_destroy_lock);
    simple_mtx_destroy(&ext->va_op_lock);
    simple_mtx_destroy(&ws->explicit_dirty_lock);
+   simple_mtx_destroy(&ws->ww_lock);
    simple_mtx_destroy(&ws->lock);
+   free(ws->ww_entries);
+   free(ws->ww_addrs);
    free(ws->cached_primaries);
    free(ws->cached_shader_readable_primaries);
    free(ws->cached_mappable_wb);

@@ -55,8 +55,20 @@ extern "C" {
 /* Fallback definition when built against a Glass contract header predating
  * Glass#195 (bit 58 of agxw_adapter_identity.features advertises EL1 DC CVAC
  * cleaning of direct-mapped MmCached pages listed in v6 submit read_ranges). */
+#ifndef AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC
+#define AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC (UINT64_C(1) << 57)
+#endif
 #ifndef AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN
 #define AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN (UINT64_C(1) << 58)
+#endif
+#ifndef AGXW_SUBMIT_SYNC_WC_SHADOWS
+#define AGXW_SUBMIT_SYNC_WC_SHADOWS    0x00000040u
+#endif
+#ifndef AGXW_SUBMIT_SYNC_WB_SHADOWS
+#define AGXW_SUBMIT_SYNC_WB_SHADOWS    0x00000080u
+#endif
+#ifndef AGXW_SUBMIT_SYNC_EXPLICIT_ONLY
+#define AGXW_SUBMIT_SYNC_EXPLICIT_ONLY 0x00000100u
 #endif
 
 /* sizeof(struct drm_asahi_params_global) in the Mesa UAPI this winsys is
@@ -221,6 +233,11 @@ struct agx_d3dkmt_allocation_record {
    /* Validated KMD metadata, never an importer-provided mapping hint. */
    bool cpu_mapping_forbidden;
    bool is_primary;
+   /* Created with D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch. */
+   bool write_watch;
+   /* True once freshly allocated OS-zeroed MmCached pages were cleaned+invalidated
+    * to PoC in d3dkmt_create_allocation() prior to GPU VA bind / publication. */
+   bool wb_initial_cleaned;
 };
 
 struct agx_d3dkmt_handle_pool {
@@ -288,8 +305,10 @@ bool agx_d3dkmt_pool_release_record(
 #define AGX_D3DKMT_BO_PRIMARY               (1u << 10)
 #define AGX_D3DKMT_BO_NO_CPU_MAP            (1u << 11)
 #define AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC     (1u << 12)
+#define AGX_D3DKMT_BO_NO_AMBIENT_CPU_READ   (1u << 13)
 #define AGX_D3DKMT_BO_NO_CONSERVATIVE_WRITE (1u << 14)
 #define AGX_D3DKMT_BO_EXTERNAL_CPU_MAP      (1u << 15)
+#define AGX_D3DKMT_BO_GPU_CACHED            (1u << 18)
 
 /* A drm_asahi_gem_bind_op with the GEM handle already resolved to D3DKMT. */
 struct agx_d3dkmt_bind {
@@ -1055,6 +1074,38 @@ bool agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity,
 bool agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
                                                  uint32_t gpu_generation,
                                                  uint64_t kmd_features);
+
+/* Minimum sizes for opting private CPU-mappable WDDM allocations into native
+ * D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch dirty-page tracking. Smaller BOs fit
+ * trivially in v6 read_ranges without a GetWriteWatch syscall. */
+#define AGX_D3DKMT_WW_MIN_WB_BYTES (UINT64_C(256) * 1024u)
+#define AGX_D3DKMT_WW_MIN_WC_BYTES (UINT64_C(1024) * 1024u)
+
+bool agx_d3dkmt_bo_wants_write_watch(
+   uint64_t size, uint32_t agx_bo_flags,
+   enum agx_d3dkmt_external_memory_type external_type);
+
+/* Compute the v6 submit shadow-sweep flags for the exact overflow classes
+ * observed while building read_ranges. Falls back to legacy all-inclusive
+ * AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS when the KMD does not advertise
+ * AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC. */
+uint32_t agx_d3dkmt_submit_sync_flags(bool granular_supported,
+                                      bool overflow_explicit,
+                                      bool overflow_wb, bool overflow_wc);
+
+struct agx_d3dkmt_ww_span {
+   uint64_t offset;
+   uint64_t length;
+};
+
+/* Sort (when needed) and coalesce Win32 GetWriteWatch() page addresses into
+ * sorted, disjoint, 16 KiB UAT-aligned spans clamped to [0, bo_size). Returns
+ * the number of spans written (at most out_cap; if more spans exist, the tail
+ * span is extended to cover remaining pages so no dirty page is ever lost). */
+size_t agx_d3dkmt_coalesce_write_watch_pages(
+   uintptr_t base, uint64_t bo_size, uint32_t granularity,
+   void **addrs, size_t addr_count,
+   struct agx_d3dkmt_ww_span *out_spans, size_t out_cap);
 
 #ifdef __cplusplus
 }

@@ -231,6 +231,7 @@ struct agx_d3dkmt_winsys {
     * device that negotiated the primary-write contract; nothing is logged and
     * nothing changes on any other device. Counters are updated atomically. */
    bool v6_log;
+   bool granular_shadow_sync; /* KMD advertises AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC */
    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
@@ -289,10 +290,37 @@ struct agx_d3dkmt_winsys {
    uint32_t explicit_dirty_count;
    uint64_t explicit_dirty_gen;
    uint64_t explicit_dirty_submitted_gen;
+   /* Freeze watermark for d3dkmt_mark_va_cpu_written_chunk() dedup/merge while
+    * D3DKMTInvalidateCache cleans direct-WB pages during read-set build; never
+    * read by drains or commits to skip dirty entries. */
+   uint64_t explicit_dirty_clean_freeze_gen;
    uint64_t explicit_dirty_retired_gen;
-   uint64_t explicit_dirty_overflow_gen;
+   uint64_t explicit_dirty_overflow_explicit_gen;
+   uint64_t explicit_dirty_overflow_wb_gen;
+   uint64_t explicit_dirty_overflow_wb_direct_gen;
+   uint64_t explicit_dirty_overflow_wc_gen;
    uint64_t ws_instance_id;
    uint64_t explicit_dirty_cache_epoch;
+
+   /* Native WDDM WriteWatch (D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch) mapped
+    * BO tracker. Lock order: dev->bo_map_lock -> ws->ww_lock ->
+    * ws->explicit_dirty_lock (never reversed). */
+   simple_mtx_t ww_lock;
+   struct agx_d3dkmt_ww_entry {
+      struct agx_bo *bo;
+      uint32_t handle;
+      agx_kmt_handle uapi_handle;
+      void *map;
+      size_t size;
+      uint64_t bo_va;
+      uint64_t bo_end;
+      bool is_wb;
+   } *ww_entries;
+   uint32_t ww_count;
+   uint32_t ww_cap;
+   uint32_t ww_active_count; /* atomic mirror of ww_count for lockless fast skip */
+   void **ww_addrs;
+   size_t ww_addrs_cap;
 
    /* Max output syncobjs accepted by agx_d3dkmt_async_empty_submit(). */
 #define AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS 8u
