@@ -8922,6 +8922,9 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
        I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1)
       return false;
 
+   if (agx3c_fcmpsel_native_uniform(ctx, I))
+      return true;
+
    for (unsigned s = 0; s < 4; ++s) {
       if (I->src[s].abs || I->src[s].neg || I->src[s].memory ||
           agx_channels(I->src[s]) != 1)
@@ -33444,9 +33447,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.texture_operations <= out->stats.texture_operations) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
-               /* The carrier count does not say which carriers are in loops, so
-                * only straight-line shaders trade spills for them. */
-               if (!agx_nir_has_loop(cand_nir))
+               /* Allow trading stack accesses for non-loop scoreboard waits
+                * when no loop wait carrier is added. */
+               if (!agx_nir_has_loop(cand_nir) ||
+                   info.loop_carriers <= out->loop_carriers)
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
