@@ -95,13 +95,15 @@ struct context {
    VkPipeline refit;
    VkPipeline direct_grid;
    VkPipeline direct[2][MODE_COUNT];
+   VkPipeline tiny[2][MODE_COUNT];
    uint8_t *map;
    uint64_t address;
    size_t used;
 };
 
 static VkPipeline
-make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+make_pipeline_variant(struct context *ctx, const uint32_t *spv, size_t bytes,
+                      bool tiny)
 {
    const VkShaderModuleCreateInfo module_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -109,11 +111,20 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
    };
    VkShaderModule module;
    VK_OK(vkCreateShaderModule(ctx->device, &module_info, NULL, &module));
+   const VkBool32 enabled = VK_TRUE;
+   const VkSpecializationMapEntry entry = {
+      .constantID = HK_AGX3_REFIT_TINY_ID, .size = sizeof(enabled),
+   };
+   const VkSpecializationInfo spec = {
+      .mapEntryCount = 1, .pMapEntries = &entry,
+      .dataSize = sizeof(enabled), .pData = &enabled,
+   };
    const VkComputePipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main",
+         .pSpecializationInfo = tiny ? &spec : NULL,
       },
       .layout = ctx->layout,
    };
@@ -122,6 +133,12 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
                                   NULL, &result));
    vkDestroyShaderModule(ctx->device, module, NULL);
    return result;
+}
+
+static VkPipeline
+make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+{
+   return make_pipeline_variant(ctx, spv, bytes, false);
 }
 
 static bool
@@ -316,18 +333,29 @@ init(struct context *ctx)
    ctx->refit = make_pipeline(ctx, gen1_refit_spv, sizeof(gen1_refit_spv));
    ctx->direct_grid =
       make_pipeline(ctx, gen1_direct_grid_spv, sizeof(gen1_direct_grid_spv));
-   ctx->direct[0][MODE_GENERIC] =
-      make_pipeline(ctx, gen1_direct_generic_spv, sizeof(gen1_direct_generic_spv));
-   ctx->direct[0][MODE_F32] =
-      make_pipeline(ctx, gen1_direct_f32_spv, sizeof(gen1_direct_f32_spv));
-   ctx->direct[0][MODE_F16] =
-      make_pipeline(ctx, gen1_direct_f16_spv, sizeof(gen1_direct_f16_spv));
-   ctx->direct[1][MODE_GENERIC] = make_pipeline(
-      ctx, gen1_direct_rf_generic_spv, sizeof(gen1_direct_rf_generic_spv));
-   ctx->direct[1][MODE_F32] =
-      make_pipeline(ctx, gen1_direct_rf_f32_spv, sizeof(gen1_direct_rf_f32_spv));
-   ctx->direct[1][MODE_F16] =
-      make_pipeline(ctx, gen1_direct_rf_f16_spv, sizeof(gen1_direct_rf_f16_spv));
+   const struct {
+      const uint32_t *spv;
+      size_t size;
+   } variants[2][MODE_COUNT] = {
+      {
+         {gen1_direct_generic_spv, sizeof(gen1_direct_generic_spv)},
+         {gen1_direct_f32_spv, sizeof(gen1_direct_f32_spv)},
+         {gen1_direct_f16_spv, sizeof(gen1_direct_f16_spv)},
+      },
+      {
+         {gen1_direct_rf_generic_spv, sizeof(gen1_direct_rf_generic_spv)},
+         {gen1_direct_rf_f32_spv, sizeof(gen1_direct_rf_f32_spv)},
+         {gen1_direct_rf_f16_spv, sizeof(gen1_direct_rf_f16_spv)},
+      },
+   };
+   for (unsigned rf = 0; rf < 2; ++rf) {
+      for (unsigned m = 0; m < MODE_COUNT; ++m) {
+         ctx->direct[rf][m] = make_pipeline_variant(
+            ctx, variants[rf][m].spv, variants[rf][m].size, false);
+         ctx->tiny[rf][m] = make_pipeline_variant(
+            ctx, variants[rf][m].spv, variants[rf][m].size, true);
+      }
+   }
    return true;
 }
 
@@ -336,8 +364,10 @@ finish(struct context *ctx)
 {
    for (unsigned rf = 0; rf < 2; ++rf) {
       vkDestroyPipeline(ctx->device, ctx->leaf[rf], NULL);
-      for (unsigned m = 0; m < MODE_COUNT; ++m)
+      for (unsigned m = 0; m < MODE_COUNT; ++m) {
          vkDestroyPipeline(ctx->device, ctx->direct[rf][m], NULL);
+         vkDestroyPipeline(ctx->device, ctx->tiny[rf][m], NULL);
+      }
    }
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
    vkDestroyPipeline(ctx->device, ctx->refit, NULL);
@@ -966,15 +996,14 @@ run_batch_refit(struct context *ctx, struct gen1_as *ases, uint32_t count,
 
    if (!use_grid) {
       assert(count == 1u);
-      group_ends[0] = 1u;
       const struct hk_agx3_refit_direct_batch_args push = {
          .tasks = va(ctx, tasks),
-         .group_ends = va(ctx, group_ends),
+         .group_ends = 0,
          .count = 1u,
          .base_group = 0u,
       };
       begin(ctx);
-      bind_push(ctx, ctx->direct[records_first][mode], &push, sizeof(push));
+      bind_push(ctx, ctx->tiny[records_first][mode], &push, sizeof(push));
       vkCmdDispatch(ctx->cmd, 1, 1, 1);
       submit(ctx);
       return;
@@ -1000,6 +1029,14 @@ run_batch_refit(struct context *ctx, struct gen1_as *ases, uint32_t count,
    for (uint32_t i = 0; i < count; ++i) {
       const uint32_t expected =
          MAX2(1u, DIV_ROUND_UP(ases[i].clusters, HK_AGX3_NODE_JOBS_PER_GROUP));
+      const struct hk_agx3_refit_direct_source *src = &tasks[i].source;
+      assert(src->first_group == expected_total);
+      assert(src->retained == (ases[i].meta->retained_bytes
+                                 ? va(ctx, ases[i].image) + ases[i].retained_offset
+                                 : 0));
+      assert(src->job_count == ases[i].jobs);
+      assert(src->active_leaves == ases[i].active);
+      assert(src->leaf_jobs == ases[i].clusters);
       expected_total += expected;
       assert(group_ends[i] == expected_total);
    }
@@ -1102,6 +1139,27 @@ test_mixed_size_batch(struct context *ctx, enum refit_mode mode,
           records_first, mode);
 }
 
+/* Cross both the subgroup search window and the 64-task grid scan.
+ * Uneven work counts and slices exercise starts in the middle of a task. */
+static void
+test_multi_chunk_batch(struct context *ctx)
+{
+   ctx->used = 0;
+   enum { NUM = HK_AGX3_REFIT_GROUP_SIZE + 3 };
+   struct gen1_as ases[NUM];
+   for (unsigned i = 0; i < NUM; ++i) {
+      const uint32_t n = 1 + (i * 17) % 97;
+      setup_as(ctx, &ases[i], MODE_F32, n, n, false, false, i, i + 1, true);
+      update_vertices(&ases[i], 1, 1.0f, false);
+      run_reference_build(ctx, &ases[i], true);
+   }
+   run_batch_refit(ctx, ases, NUM, MODE_F32, true, true, true, REFIT_GROUP_LIMIT);
+   for (unsigned i = 0; i < NUM; ++i) {
+      verify_arrivals_zero(&ases[i]);
+      verify_image_matches_ref(ctx, &ases[i]);
+   }
+}
+
 static void
 test_refused_and_recovery(struct context *ctx, bool records_first)
 {
@@ -1153,6 +1211,7 @@ main(void)
       test_refused_and_recovery(&ctx, rf != 0);
    }
 
+   test_multi_chunk_batch(&ctx);
    finish(&ctx);
    puts("PASS hk_gen1_direct_refit");
    return 0;

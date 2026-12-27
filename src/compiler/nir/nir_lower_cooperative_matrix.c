@@ -956,6 +956,7 @@ split_cmat_call_tensor_load_store(nir_builder *b,
       split_tensor_load.tensor_view = tensor_load.tensor_view;
       split_tensor_load.view_has_dims = tensor_load.view_has_dims;
       split_tensor_load.layout_clamp_mode = tensor_load.layout_clamp_mode;
+      split_tensor_load.access = tensor_load.access;
       for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
          split_tensor_load.view_permutations[p] = tensor_load.view_permutations[p];
 

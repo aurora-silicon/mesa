@@ -1015,6 +1015,7 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    case GLSL_SAMPLER_DIM_1D:
    case GLSL_SAMPLER_DIM_2D:
    case GLSL_SAMPLER_DIM_3D:
+   case GLSL_SAMPLER_DIM_CUBE:
       break;
    default:
       return false;
@@ -1264,8 +1265,9 @@ memory_image_may_use_store_window(nir_builder *b, nir_deref_instr *deref,
                                   enum glsl_sampler_dim dim, bool array,
                                   const struct lower_descriptors_ctx *ctx)
 {
-   if (ctx->descriptor_generation != AGX_DESCRIPTOR_GENERATION_10 || !array ||
-       (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D))
+   if (ctx->descriptor_generation != AGX_DESCRIPTOR_GENERATION_10 ||
+       (dim != GLSL_SAMPLER_DIM_CUBE &&
+        !(array && (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D))))
       return false;
 
    uint32_t set, binding;
@@ -1284,10 +1286,17 @@ memory_image_in_bounds(nir_builder *b, nir_deref_instr *deref,
                        struct memory_image_window_info *win)
 {
    memset(win, 0, sizeof(*win));
+   /* Cube and cube-array storage views are packed as 2D arrays of faces
+    * (cubes_to_2d in hk_image_view.c). Querying the texture descriptor as a 2D
+    * array directly returns (width, height, total_faces) without dividing the
+    * layer count by 6 or dropping the 3rd component on non-array cubes. */
+   const enum glsl_sampler_dim size_dim =
+      dim == GLSL_SAMPLER_DIM_CUBE ? GLSL_SAMPLER_DIM_2D : dim;
+   const bool size_array = dim == GLSL_SAMPLER_DIM_CUBE ? true : array;
    nir_def *size = nir_bindless_image_size(b, coord_comps, 32, texture,
                                            nir_imm_int(b, 0),
-                                           .image_dim = dim,
-                                           .image_array = array);
+                                           .image_dim = size_dim,
+                                           .image_array = size_array);
    nir_def *tex_in_bounds = nir_ball(b, nir_ult(b, coord, size));
    if (!memory_image_may_use_store_window(b, deref, dim, array, ctx))
       return tex_in_bounds;
@@ -1367,8 +1376,7 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool array = nir_intrinsic_image_array(intr);
-   const unsigned coord_comps =
-      glsl_get_sampler_dim_coordinate_components(dim) + (array ? 1 : 0);
+   const unsigned coord_comps = nir_image_intrinsic_coord_components(intr);
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    nir_variable *var = nir_intrinsic_get_var(intr, 0);
    const enum gl_access_qualifier access =
@@ -1561,8 +1569,7 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool array = nir_intrinsic_image_array(intr);
-   const unsigned coord_comps =
-      glsl_get_sampler_dim_coordinate_components(dim) + (array ? 1 : 0);
+   const unsigned coord_comps = nir_image_intrinsic_coord_components(intr);
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    nir_variable *var = nir_intrinsic_get_var(intr, 0);
    const enum gl_access_qualifier access =

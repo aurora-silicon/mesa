@@ -94,6 +94,18 @@
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)
 
+/* Unmapped base address for null storage-buffer descriptors on soft-fault
+ * targets, placed at 32 GiB inside the unmapped [4 GiB + 80 KiB, 64 GiB)
+ * low VA reservation (above AGX_SCRATCH_PAGE_ADDRESS and below
+ * LIBAGX_PRINTF_BUFFER_ADDRESS, G17P's render context, M5's driver window,
+ * and all user/USC heaps). Redirecting only the high 32 bits to
+ * AGX_NULL_BUFFER_ADDRESS >> 32 places any null descriptor in [32 GiB, 36 GiB);
+ * with checked_offsets enabled for null-only soft-fault SSBO shaders, every
+ * 32-bit unsigned offset [0, 4 GiB), signed index [-2 GiB, +2 GiB), and ±32 KiB
+ * hardware displacement stays inside [30 GiB - 32 KiB, 40 GiB + 32 KiB),
+ * leaving >= 23 GiB unmapped on either side on all chips. */
+#define AGX_NULL_BUFFER_ADDRESS (UINT64_C(8) << 32)
+
 /* Honeykrisp G17P texel-buffer metadata follows the native texture/PBE and
  * heap-index records. These are software ABI fields, not Gen9 hardware bits.
  */

@@ -74,6 +74,9 @@ static struct {
    bool library;
    /* Raygen casts no ray, but runs callable shaders that call each other. */
    bool callables;
+   /* Deep recursive callable stack-sizing modes (1: split multi-call spill,
+    * 2: unaligned leaf larger than caller, 3: null-record push at depth 31). */
+   unsigned deep_callables;
    /* The record that the innermost of them calls is all zero. */
    bool null_record;
 } test;
@@ -375,6 +378,60 @@ run_callables_reference(uint32_t launch)
    for (unsigned i = 0; i < CALLABLES; ++i)
       acc = acc * 31 + callable(acc, i);
    return acc;
+}
+
+#define DEEP_CALLABLE_SPILLS 12
+#define DEEP_LEAF_LOCALS 9
+
+static uint32_t
+deep_leaf_reference(uint32_t val, unsigned locals_count)
+{
+   uint32_t arr[DEEP_LEAF_LOCALS];
+   for (unsigned i = 0; i < locals_count; ++i)
+      arr[i] = ANY_HIT_SEED + i;
+   arr[(val >> 4) & 3] = val * 7;
+   uint32_t sum = arr[locals_count - 1];
+   for (unsigned i = 0; i < 4; ++i)
+      sum += arr[(val + i) & 3] * (2 * i + 3);
+   return val ^ sum;
+}
+
+static uint32_t
+deep_callable_reference(unsigned depth, uint32_t val)
+{
+   if (test.deep_callables == 1) {
+      if (depth < 29) {
+         uint32_t spilled[DEEP_CALLABLE_SPILLS];
+         for (unsigned k = 0; k < DEEP_CALLABLE_SPILLS; ++k)
+            spilled[k] = val * (2 * k + 3) + (depth ^ (k * 17));
+         uint32_t sub = deep_callable_reference(depth + 1, val * 5 + depth + 1);
+         uint32_t acc = sub;
+         for (unsigned k = 0; k < DEEP_CALLABLE_SPILLS; ++k)
+            acc = (acc * 13 + spilled[k]) ^ (k + 1);
+         return deep_leaf_reference(acc, LOCALS);
+      }
+      return deep_leaf_reference(val, LOCALS);
+   }
+   if (test.deep_callables == 2) {
+      if (depth < 30)
+         return deep_callable_reference(depth + 1, val * 5 + depth + 1) ^ (depth + 1);
+      return deep_leaf_reference(val, DEEP_LEAF_LOCALS);
+   }
+   /* mode 3: depth 0..29 recurse into record 0; depth 30 (31st callable frame)
+    * calls all-zero record 1, leaving payload untouched. */
+   if (depth < 30)
+      return deep_callable_reference(depth + 1, val * 5 + depth + 1) + 0x100;
+   return val + 7;
+}
+
+static uint32_t
+run_deep_callables_reference(uint32_t launch)
+{
+   uint32_t acc = launch * 7 + 1;
+   uint32_t rg[LOCALS];
+   fill_locals(rg, BOX_SEED, acc);
+   uint32_t out = deep_callable_reference(0, acc);
+   return out ^ sum_locals(rg, acc);
 }
 
 static const struct glsl_type *
@@ -695,6 +752,120 @@ emit_callables(nir_builder *b, mesa_shader_stage stage, unsigned which)
    nir_store_var(b, in, x, 1);
 }
 
+static nir_def *
+emit_deep_callable_call(nir_builder *b, nir_variable *data, nir_def *depth,
+                        nir_def *val, unsigned record)
+{
+   nir_store_var(b, data, nir_vec2(b, depth, val), 3);
+   nir_execute_callable(b, nir_imm_int(b, record),
+                        &nir_build_deref_var(b, data)->def);
+   return nir_channel(b, nir_load_var(b, data), 1);
+}
+
+static nir_def *
+emit_deep_leaf_locals(nir_builder *b, nir_def *val, unsigned locals_count)
+{
+   nir_variable *array = nir_local_variable_create(
+      b->impl, glsl_array_type(glsl_uint_type(), locals_count, 0), "leaf_arr");
+   nir_deref_instr *deref = nir_build_deref_var(b, array);
+   for (unsigned i = 0; i < locals_count; ++i)
+      nir_store_deref(b, nir_build_deref_array_imm(b, deref, i),
+                      nir_imm_int(b, ANY_HIT_SEED + i), 1);
+   nir_store_deref(b,
+      nir_build_deref_array(b, deref, nir_ubitfield_extract_imm(b, val, 4, 2)),
+      nir_imul_imm(b, val, 7), 1);
+   nir_def *sum =
+      nir_load_deref(b, nir_build_deref_array_imm(b, deref, locals_count - 1));
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *index = nir_iand_imm(b, nir_iadd_imm(b, val, i), 3);
+      nir_def *local = nir_load_deref(b, nir_build_deref_array(b, deref, index));
+      sum = nir_iadd(b, sum, nir_imul_imm(b, local, 2 * i + 3));
+   }
+   return nir_ixor(b, val, sum);
+}
+
+static void
+emit_deep_callables(nir_builder *b, mesa_shader_stage stage, unsigned which)
+{
+   const struct glsl_type *pair = glsl_vector_type(GLSL_TYPE_UINT, 2);
+   nir_variable *out =
+      nir_variable_create(b->shader, nir_var_shader_call_data_out, pair, "out");
+
+   if (stage == MESA_SHADER_RAYGEN) {
+      nir_def *acc = nir_iadd_imm(b, nir_imul_imm(
+         b, nir_channel(b, nir_load_ray_launch_id(b), 0), 7), 1);
+      /* Unaligned 20-byte local scratch frame on the outer caller. */
+      nir_variable *rg = emit_fill_locals(b, BOX_SEED, acc);
+      nir_def *res = emit_deep_callable_call(b, out, nir_imm_int(b, 0), acc, 0);
+      res = nir_ixor(b, res, emit_sum_locals(b, rg, acc));
+      nir_store_global(b, res, nir_imm_int64(b, (uintptr_t)&result),
+                       .align_mul = 4);
+      return;
+   }
+
+   CHECK(stage == MESA_SHADER_CALLABLE);
+   nir_variable *in =
+      nir_variable_create(b->shader, nir_var_shader_call_data_in, pair, "in");
+   nir_def *in_v = nir_load_var(b, in);
+   nir_def *depth = nir_channel(b, in_v, 0);
+   nir_def *val = nir_channel(b, in_v, 1);
+
+   if (which == 1) {
+      const unsigned locals_count =
+         test.deep_callables == 2 ? DEEP_LEAF_LOCALS : LOCALS;
+      nir_def *res = emit_deep_leaf_locals(b, val, locals_count);
+      nir_store_var(b, in, nir_vec2(b, depth, res), 3);
+      return;
+   }
+
+   CHECK(which == 0);
+   if (test.deep_callables == 1) {
+      /* Split multi-call callable: Call 0 spills 12 live uint32s across the
+       * recursive call while Call 1 keeps nothing live afterwards, leaving
+       * nir_lower_shader_calls' final scratch_size at Call 1's small frame. */
+      nir_push_if(b, nir_ult_imm(b, depth, 29));
+      nir_def *spilled[DEEP_CALLABLE_SPILLS];
+      for (unsigned k = 0; k < DEEP_CALLABLE_SPILLS; ++k) {
+         spilled[k] = nir_iadd(b, nir_imul_imm(b, val, 2 * k + 3),
+                               nir_ixor(b, depth, nir_imm_int(b, k * 17)));
+      }
+      nir_def *sub = emit_deep_callable_call(
+         b, out, nir_iadd_imm(b, depth, 1),
+         nir_iadd(b, nir_imul_imm(b, val, 5), nir_iadd_imm(b, depth, 1)), 0);
+      nir_def *acc = sub;
+      for (unsigned k = 0; k < DEEP_CALLABLE_SPILLS; ++k) {
+         acc = nir_ixor(b, nir_iadd(b, nir_imul_imm(b, acc, 13), spilled[k]),
+                        nir_imm_int(b, k + 1));
+      }
+      nir_def *res_rec = emit_deep_callable_call(b, out, nir_imm_int(b, 0), acc, 1);
+      nir_push_else(b, NULL);
+      nir_def *res_base = emit_deep_callable_call(b, out, depth, val, 1);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, in, nir_vec2(b, depth, nir_if_phi(b, res_rec, res_base)), 3);
+   } else if (test.deep_callables == 2) {
+      nir_push_if(b, nir_ult_imm(b, depth, 30));
+      nir_def *sub = emit_deep_callable_call(
+         b, out, nir_iadd_imm(b, depth, 1),
+         nir_iadd(b, nir_imul_imm(b, val, 5), nir_iadd_imm(b, depth, 1)), 0);
+      nir_def *res_rec = nir_ixor(b, sub, nir_iadd_imm(b, depth, 1));
+      nir_push_else(b, NULL);
+      nir_def *res_base = emit_deep_callable_call(b, out, depth, val, 1);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, in, nir_vec2(b, depth, nir_if_phi(b, res_rec, res_base)), 3);
+   } else {
+      nir_push_if(b, nir_ult_imm(b, depth, 30));
+      nir_def *sub = emit_deep_callable_call(
+         b, out, nir_iadd_imm(b, depth, 1),
+         nir_iadd(b, nir_imul_imm(b, val, 5), nir_iadd_imm(b, depth, 1)), 0);
+      nir_def *res_rec = nir_iadd_imm(b, sub, 0x100);
+      nir_push_else(b, NULL);
+      nir_def *res_null =
+         emit_deep_callable_call(b, out, depth, nir_iadd_imm(b, val, 7), 1);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, in, nir_vec2(b, depth, nir_if_phi(b, res_rec, res_null)), 3);
+   }
+}
+
 VkResult __wrap_vk_pipeline_shader_stage_to_nir(
    struct vk_device *dev, VkPipelineCreateFlags2KHR flags,
    const VkPipelineShaderStageCreateInfo *stage,
@@ -710,7 +881,9 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 {
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
-   if (test.callables)
+   if (test.deep_callables)
+      emit_deep_callables(&b, stage, info->pName[0] - '0');
+   else if (test.callables)
       emit_callables(&b, stage, info->pName[0] - '0');
    else if (stage == MESA_SHADER_RAYGEN)
       emit_raygen(&b);
@@ -728,7 +901,7 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 
 struct interp {
    nir_const_value (*vals)[NIR_MAX_VEC_COMPONENTS];
-   uint8_t scratch[8192];
+   uint8_t *scratch;
    uint32_t scratch_size;
    struct hk_root_descriptor_table root;
    uint32_t workgroup[3], local_index;
@@ -982,7 +1155,8 @@ create_interp(void)
    s->vals = calloc(impl->ssa_alloc, sizeof(*s->vals));
    CHECK(s->vals);
    s->scratch_size = kernel->scratch_size;
-   CHECK(s->scratch_size <= sizeof(s->scratch));
+   s->scratch = calloc(1, MAX2(s->scratch_size, 1u));
+   CHECK(s->scratch);
    return s;
 }
 
@@ -991,7 +1165,8 @@ run_launch(struct interp *s, const VkTraceRaysIndirectCommand2KHR *command,
            unsigned x)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(kernel);
-   memset(s->scratch, 0xa5, sizeof(s->scratch));
+   if (s->scratch_size)
+      memset(s->scratch, 0xa5, s->scratch_size);
    memset(s->vals, 0xa5, impl->ssa_alloc * sizeof(*s->vals));
    s->root.cs.trace_rays_addr = (uintptr_t)command;
    s->workgroup[0] = x / 8;
@@ -1004,6 +1179,7 @@ run_launch(struct interp *s, const VkTraceRaysIndirectCommand2KHR *command,
 static void
 destroy_interp(struct interp *s)
 {
+   free(s->scratch);
    free(s->vals);
    free(s);
 }
@@ -1339,6 +1515,89 @@ check_callables(unsigned depth, bool null_record)
    vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
 }
 
+/* Full 31-level non-continuation callable dispatch: verifies max-frame
+ * aggregation across multi-call splits, per-level 16-byte alignment, and
+ * outer-caller push overhead without any out-of-bounds scratch accesses. */
+static void
+check_deep_callables(unsigned mode)
+{
+   static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+
+   memset(&test, 0, sizeof(test));
+   test.deep_callables = mode;
+   test.depth = 1;
+
+   VkShaderModule module;
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(code), .pCode = code,
+   };
+   CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev), &module_info,
+                                      NULL, &module) == VK_SUCCESS);
+   const uint32_t none = VK_SHADER_UNUSED_KHR;
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      STAGE(RAYGEN, "0"), STAGE(CALLABLE, "0"), STAGE(CALLABLE, "1"),
+   };
+   const VkRayTracingShaderGroupCreateInfoKHR groups[] = {
+      GROUP(GENERAL, 0, none, none, none),
+      GROUP(GENERAL, 1, none, none, none),
+      GROUP(GENERAL, 2, none, none, none),
+   };
+   const VkRayTracingPipelineCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+      .stageCount = ARRAY_SIZE(stages), .pStages = stages,
+      .groupCount = ARRAY_SIZE(groups), .pGroups = groups,
+      .maxPipelineRayRecursionDepth = 1,
+      .layout = vk_pipeline_layout_to_handle(layout),
+   };
+   VkPipeline handle;
+   kernel = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev), VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE, 1, &info, NULL,
+                                         &handle) == VK_SUCCESS);
+   CHECK(kernel);
+   nir_validate_shader(kernel, "deep callable kernel");
+
+   struct hk_ray_tracing_pipeline *pipeline =
+      hk_ray_tracing_pipeline_from_handle(handle);
+   if (mode == 2) {
+      /* Leaf callable has 36 bytes (9 uints) of scratch; aligned to 16 + 16
+       * return record gives 64 bytes per level. */
+      CHECK(pipeline->stack_sizes.callable >= 64);
+      CHECK((pipeline->stack_sizes.callable & 15) == 0);
+   }
+
+   uint8_t records[ARRAY_SIZE(groups)][64] = {0};
+   /* Mode 3 leaves callable record 1 all-zero so depth 31 pushes a null call. */
+   for (unsigned i = 0; i < ARRAY_SIZE(groups) - (mode == 3); ++i)
+      memcpy(records[i], &pipeline->groups[i].handle, sizeof(pipeline->groups[i].handle));
+   const VkTraceRaysIndirectCommand2KHR command = {
+      .raygenShaderRecordAddress = (uintptr_t)records[0],
+      .raygenShaderRecordSize = 64,
+      .callableShaderBindingTableAddress = (uintptr_t)records[1],
+      .callableShaderBindingTableSize = 2 * 64,
+      .callableShaderBindingTableStride = 64,
+      .width = 1024, .height = 4, .depth = 1,
+   };
+
+   struct interp *s = create_interp();
+   for (unsigned x = 0; x < 16; ++x) {
+      const uint32_t expected = run_deep_callables_reference(x);
+      run_launch(s, &command, x);
+      if (result != expected) {
+         fprintf(stderr, "launch %u: %08x, expected %08x (deep callables mode %u, chip %u)\n",
+                 x, result, expected, mode, dev.dev.chip);
+         ++failures;
+         break;
+      }
+   }
+   destroy_interp(s);
+
+   ralloc_free(kernel);
+   pipeline->base.ops->destroy(&dev.vk, &pipeline->base, NULL);
+   vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+}
+
 /* An any-hit shader must leave the locals of the intersection shader that
  * reported the hit alone.  It does not run for opaque boxes, so those are a
  * control. */
@@ -1483,6 +1742,8 @@ main(void)
          check_callables(1, null_record);
          check_callables(31, null_record);
       }
+      for (unsigned mode = 1; mode <= 3; ++mode)
+         check_deep_callables(mode);
 
       if (gen1)
          continue;

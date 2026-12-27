@@ -1046,6 +1046,200 @@ TEST(Agx3FragLatencyRecovery,
    bad.loop_sample_overlaps = base.loop_sample_overlaps - 1;
    bad.nonloop_mem_overlaps += 64;
    EXPECT_FALSE(agx3_frag_spill_hoist_recovery_better(&base, &bad));
+
+   /* Per-byte spill volume and loop-local spill op count must not regress even
+    * when aggregate spill/fill instruction counts and scratch size stay flat. */
+   base.ra_spill_bytes = 64;
+   base.loop_ra_spill_ops = 4;
+   loop_sample_win.ra_spill_bytes = 64;
+   loop_sample_win.loop_ra_spill_ops = 4;
+   EXPECT_TRUE(agx3_frag_spill_hoist_recovery_better(&base, &loop_sample_win));
+
+   bad = loop_sample_win;
+   bad.ra_spill_bytes = base.ra_spill_bytes + 4;
+   EXPECT_FALSE(agx3_frag_spill_hoist_recovery_better(&base, &bad));
+
+   bad = loop_sample_win;
+   bad.loop_ra_spill_ops = base.loop_ra_spill_ops + 1;
+   EXPECT_FALSE(agx3_frag_spill_hoist_recovery_better(&base, &bad));
+}
+
+TEST(Agx3BFragDenseSampleSchedule,
+     HighPressureSubpeakFlagRecoversStraightLineDevLoadOverlap)
+{
+   auto run_case = [](unsigned dense_cap, unsigned *out_mem_ovl,
+                      unsigned *out_max_reg, unsigned *out_scratch) {
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true);
+      agx_builder *b = s.b;
+
+      /* High-pressure peak in entry (>= 184 halves) so agx3b_frag_spilling is
+       * true and conservative trial[0] disables straight-line sub-peak growth. */
+      b->cursor = agx_after_block(s.entry);
+      agx_index peak_vals[94];
+      for (unsigned i = 0; i < ARRAY_SIZE(peak_vals); ++i)
+         peak_vals[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      agx_index entry_acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(peak_vals); ++i)
+         entry_acc = agx_fadd(b, entry_acc, peak_vals[i]);
+
+      /* Sub-peak straight-line block with 6 serialized non-coherent device
+       * loads and minimal live-in pressure. */
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = entry_acc;
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(i * 4), AGX_FORMAT_I32, 0x1, 0,
+                            false);
+         sum = agx_fadd(b, sum, v);
+      }
+      agx_unit_test(b, sum);
+
+      s.b->shader->m5_hoist_window = 32;
+      s.b->shader->m5_dense_sample_cap = dense_cap;
+      agx_ilp_schedule(s.b->shader);
+
+      struct agx_sample_overlap_stats st = {};
+      agx_measure_sample_overlaps(s.b->shader, &st);
+      *out_mem_ovl = st.nonloop_mem_overlaps;
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      *out_max_reg = s.b->shader->max_reg + 1u;
+      *out_scratch = s.b->shader->scratch_size_B;
+      ralloc_free(s.mem);
+   };
+
+   unsigned base_ovl = 0, base_reg = 0, base_sc = 0;
+   run_case(0, &base_ovl, &base_reg, &base_sc);
+   EXPECT_EQ(base_ovl, 0u);
+
+   /* Unflagged m5_dense_sample_cap leaves baseline straight-line behavior
+    * unchanged when m5_hoist_window > 0. */
+   unsigned unflagged_ovl = 0, unflagged_reg = 0, unflagged_sc = 0;
+   run_case(152, &unflagged_ovl, &unflagged_reg, &unflagged_sc);
+   EXPECT_EQ(unflagged_ovl, 0u);
+
+   /* AGX_DENSE_CAP_AGX3B_SUBPEAK recovers straight-line sub-peak device_load
+    * batching cleanly without raising peak register count or spilling. */
+   unsigned subpeak_ovl = 0, subpeak_reg = 0, subpeak_sc = 0;
+   run_case(152 | AGX_DENSE_CAP_AGX3B_SUBPEAK, &subpeak_ovl, &subpeak_reg,
+            &subpeak_sc);
+   EXPECT_GE(subpeak_ovl, 6u);
+   EXPECT_LE(subpeak_reg, base_reg);
+   EXPECT_EQ(subpeak_sc, base_sc);
+}
+
+TEST(Agx3BFragDenseSampleSchedule, HighPressureSubpeakFlagSkipsOverCapPeakBlock)
+{
+   frag_dense_shader s;
+   frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true);
+   agx_block *sub_blk = agx_test_block(s.b->shader);
+   agx_block_add_successor(s.body, sub_blk);
+
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.entry);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* Carry 78 32-bit values (156 halves > 144 cap) into s.body so s.body is an
+    * over-cap peak block, then collapse them down to 1 scalar entering sub_blk. */
+   agx_index live[78];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+   b->cursor = agx_after_block(s.body);
+   agx_index peak_sum = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_load_to(b, s_dst, coords, agx_immediate(0), agx_immediate(0),
+                          agx_immediate(i), agx_zero(), agx_null(),
+                          AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      peak_sum = agx_fadd(b, peak_sum, s_dst);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      peak_sum = agx_fadd(b, peak_sum, live[i]);
+
+   b->cursor = agx_after_block(sub_blk);
+   agx_index sub_sum = peak_sum;
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_load_to(b, s_dst, coords, agx_immediate(0), agx_immediate(0),
+                          agx_immediate(i), agx_zero(), agx_null(),
+                          AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      sub_sum = agx_fadd(b, sub_sum, s_dst);
+   }
+   agx_unit_test(b, sub_sum);
+
+   s.b->shader->m5_dense_sample_cap = 144 | AGX_DENSE_CAP_AGX3B_SUBPEAK;
+   agx_ilp_schedule(s.b->shader);
+
+   /* Over-cap peak block (ra_peak > 144) is skipped while sub-peak block
+    * (ra_peak <= 144) batches samples cleanly. */
+   EXPECT_EQ(samples_before_first_fadd(s.body), 1u);
+   EXPECT_FALSE(s.body->no_hoist_loads);
+   EXPECT_GE(samples_before_first_fadd(sub_blk), 4u);
+   EXPECT_TRUE(sub_blk->no_hoist_loads);
+   ralloc_free(s.mem);
+}
+
+TEST(Agx3BFragDenseSampleSchedule,
+     HighPressureSubpeakFlagRecoversLoopSampleOverlap)
+{
+   auto run_case = [](unsigned dense_cap, unsigned *out_batch,
+                      unsigned *out_loop_ovl) {
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, true);
+      agx_builder *b = s.b;
+
+      b->cursor = agx_after_block(s.entry);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      /* High-pressure peak (> 184 halves) in entry so program_ra_peak exceeds
+       * AGX_ILP_AGX3B_MAX_HALVES while the loop body stays sub-peak. */
+      agx_index peak_vals[94];
+      for (unsigned i = 0; i < ARRAY_SIZE(peak_vals); ++i)
+         peak_vals[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      agx_index entry_acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(peak_vals); ++i)
+         entry_acc = agx_fadd(b, entry_acc, peak_vals[i]);
+
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = entry_acc;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_load_to(b, s_dst, coords, agx_immediate(0),
+                             agx_immediate(0), agx_immediate(i), agx_zero(),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                             false, false);
+         sum = agx_fadd(b, sum, s_dst);
+      }
+      agx_unit_test(b, sum);
+
+      s.b->shader->m5_dense_sample_cap = dense_cap;
+      agx_ilp_schedule(s.b->shader);
+
+      *out_batch = samples_before_first_fadd(s.body);
+      struct agx_sample_overlap_stats st = {};
+      agx_measure_sample_overlaps(s.b->shader, &st);
+      *out_loop_ovl = st.loop_overlaps;
+      ralloc_free(s.mem);
+   };
+
+   unsigned sub_batch = 0, sub_ovl = 0;
+   run_case(152 | AGX_DENSE_CAP_AGX3B_SUBPEAK, &sub_batch, &sub_ovl);
+   EXPECT_GE(sub_batch, 3u);
+   EXPECT_GT(sub_ovl, 0u);
 }
 
 TEST(Agx3VertexLatencyRecovery,

@@ -1559,7 +1559,16 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                               !key->link.sample_shading &&
                               !key->defer_monolithic_msaa;
 
-   if ((manual_msaa_mask || m5_zs_mask || agx3b_zs_mask) &&
+   /* A single-sample epilog that spills an attachment emits spilled stores
+    * ahead of RT0's store_output (rt_order above), while
+    * nir_lower_alpha_to_coverage inserts its demote_samples right before
+    * RT0's store_output. Fold 1x alpha-to-coverage into write_samples before
+    * first_store so both the spilled store_memory() predicates and the 1x
+    * hardware kill emitted below execute ahead of every store. */
+   const bool spill_1x_a2c =
+      key->nr_samples == 1 && agx_tilebuffer_spills(&tib);
+
+   if ((manual_msaa_mask || m5_zs_mask || agx3b_zs_mask || spill_1x_a2c) &&
        key->blend.alpha_to_coverage && !key->a2c_in_main) {
       nir_block *start = nir_start_block(b->impl);
       nir_instr *first_store = NULL;
@@ -1745,6 +1754,12 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             preserve_zero_mask, key->lower_srgb, key->lower_r11g11b10,
             key->ms_whole_sample, key->g17p_tile_formats, key->native_epilog,
             runs_per_pixel, &tib_info);
+   if (single_sample_coverage_applied && agx_tilebuffer_spills(&tib)) {
+      /* Resident 1x tile stores already observe the hardware kill above, so
+       * keep their immediate whole-pixel sample mask while spilled image
+       * stores retain their explicit write_samples predicate. */
+      NIR_PASS(_, b->shader, agx_nir_lower_g17p_1x_tile_samples);
+   }
    non_unwritten_translucent |= tib_info.translucent_other;
    const bool native_spills = key->native_spills && agx_tilebuffer_spills(&tib);
    const unsigned spill_generation = native_spills

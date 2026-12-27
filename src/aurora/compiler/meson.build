@@ -114,6 +114,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_fp16_ftz.c',
   'agx_nir_lower_fp32_rtz.c',
   'agx_nir_lower_word_bounds.c',
+  'agx_nir_opt_coarse_dynamic_bounds.c',
   'agx_nir_opt_coarse_ubo_bounds.c',
   'agx_nir_opt_ubo_granule_zero_page.c',
   'agx_nir_opt_ubo_zero_page.c',
@@ -146,6 +147,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_log_sqrt.c',
   'agx_nir_opt_sink_varyings.c',
   'agx_nir_opt_sqrt_threshold_guards.c',
+  'agx_nir_opt_narrow_widening_phis.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -1036,6 +1038,7 @@ if with_tests
          'test/test-spill-far-clean-evict.cpp',
          'test/test-spill-repeat-varying.cpp',
          'test/test-agx3-spill-split-occupancy.cpp',
+         'test/test-coarse-dynamic-bounds.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-ubo-zero-page-and-postdom-hoist.cpp',
          'test/test-spill-edge-scratch.cpp',
@@ -1047,6 +1050,7 @@ if with_tests
          'test/test-dce-device-load.cpp',
          'test/test-opt-licm.cpp',
          'test/test-licm-cutset.cpp',
+         'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
@@ -1188,6 +1192,7 @@ if with_tests
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          'test/test-opt-log-sqrt-sink-varyings.cpp',
+         'test/test-ra-mov-modifiers.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
          # in libasahi_lib, which this test does not link.
          '../lib/agx_chip.c',
@@ -1811,6 +1816,19 @@ if with_tests
       include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_narrow_widening_phis',
+    executable(
+      'agx_nir_opt_narrow_widening_phis_test',
+      files('test/test-narrow-widening-phis.cpp', '../lib/agx_chip.c'),
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
   )

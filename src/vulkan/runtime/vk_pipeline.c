@@ -45,6 +45,7 @@
 #include "util/hash_table.h"
 
 #include "shader_enums.h"
+#include "compiler/spirv/GLSL.std.450.h"
 #include "compiler/spirv/spirv.h"
 
 #include "util/mesa-blake3.h"
@@ -1824,6 +1825,8 @@ vk_spirv_fs_hash_hints(const uint32_t *code, size_t size)
    bool may_preserve_sz = false;
    bool unknown_color_locs = false;
 
+   uint32_t glsl450_ids[8];
+   unsigned n_glsl450_ids = 0;
    uint32_t float_types[32];
    unsigned n_float_types = 0;
    uint32_t nonfloat_types[32];
@@ -1855,6 +1858,29 @@ vk_spirv_fs_hash_hints(const uint32_t *code, size_t size)
          return 0;
 
       switch (op) {
+      case SpvOpExtInstImport:
+         /* Match "GLSL.std.450" (12 chars + NUL across 4 little-endian words). */
+         if (word_count >= 6 &&
+             code[i + 2] == 0x4c534c47u &&
+             code[i + 3] == 0x6474732eu &&
+             code[i + 4] == 0x3035342eu &&
+             (code[i + 5] & 0xffu) == 0u) {
+            if (n_glsl450_ids < ARRAY_SIZE(glsl450_ids))
+               glsl450_ids[n_glsl450_ids++] = code[i + 1];
+            else
+               may_preserve_sz = true;
+         }
+         break;
+
+      case SpvOpExtInst:
+      case SpvOpExtInstWithForwardRefsKHR:
+         /* spirv_to_nir lowers GLSLstd450Atan2 via nir_atan2(), which
+          * unconditionally sets nir_fp_preserve_signed_zero. */
+         if (word_count >= 5 && code[i + 4] == GLSLstd450Atan2 &&
+             vk_spirv_id_in_list(glsl450_ids, n_glsl450_ids, code[i + 3]))
+            may_preserve_sz = true;
+         break;
+
       case SpvOpKill:
       case SpvOpDemoteToHelperInvocation:
       case SpvOpTerminateInvocation:

@@ -297,9 +297,9 @@ bool
 hk_queue_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t desc_gpu,
                  uint32_t max_count, bool recycled_ioto_block)
 {
-   assert(desc_gpu != 0);
+   assert(desc_gpu != 0 && max_count > 0);
    const uint32_t total_wgs =
-      DIV_ROUND_UP(max_count + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      DIV_ROUND_UP(max_count, LIBAGX_DGC_VDM_SEQS_PER_WG);
    uint32_t wg_done = 0;
 
    while (wg_done < total_wgs) {
@@ -862,10 +862,18 @@ hk_CmdExecuteGeneratedCommandsEXT(
    uint32_t args_stride_B = layout->stride;
    const uint64_t args_size_B =
       (uint64_t)(count - 1) * args_stride_B + action.words * 4;
+   const uint64_t avail_size_B =
+      info->indirectAddressSize >= action.offset_B
+         ? info->indirectAddressSize - action.offset_B
+         : 0;
+   const uint64_t seq_size_B =
+      layout->stride ? MIN2(info->indirectAddressSize,
+                            MAX2((uint64_t)count * layout->stride,
+                                 action.offset_B + args_size_B))
+                     : info->indirectAddressSize;
 
    if (graphics) {
-      hk_cmd_begin_generated_draws(cmd, info->indirectAddress,
-                                   action.offset_B + args_size_B,
+      hk_cmd_begin_generated_draws(cmd, info->indirectAddress, seq_size_B,
                                    info->sequenceCountAddress);
    } else {
       hk_copy_pending_drain(cmd);
@@ -875,7 +883,7 @@ hk_CmdExecuteGeneratedCommandsEXT(
    if (action.only && (action.action == HK_GENERATED_DRAW ||
                        action.action == HK_GENERATED_DRAW_INDEXED) &&
        hk_cmd_multi_draw_generated(
-          cmd, args, args_size_B, args_stride_B, count,
+          cmd, args, avail_size_B, args_stride_B, count,
           info->sequenceCountAddress,
           action.action == HK_GENERATED_DRAW_INDEXED))
       return;
@@ -896,8 +904,7 @@ hk_CmdExecuteGeneratedCommandsEXT(
        (action.action == HK_GENERATED_DRAW ||
         action.action == HK_GENERATED_DRAW_INDEXED) &&
        !(layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB)) &&
-       info->indirectAddressSize >= action.offset_B) {
-      const uint64_t avail_size_B = info->indirectAddressSize - action.offset_B;
+       avail_size_B > 0) {
       hk_cmd_dgc_vdm_truncate_begin(
          cmd, &trunc, args, args_size_B, avail_size_B, args_stride_B,
          action.words, count, action.action == HK_GENERATED_DRAW_INDEXED);
@@ -906,8 +913,16 @@ hk_CmdExecuteGeneratedCommandsEXT(
    }
 
    if (info->sequenceCountAddress && !trunc.active) {
+      uint64_t selected_size_B;
+      if (__builtin_mul_overflow((uint64_t)action.words * 4u, count,
+                                 &selected_size_B) ||
+          selected_size_B > UINT32_MAX) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+         return;
+      }
+
       const uint64_t selected =
-         hk_pool_alloc(cmd, count * action.words * 4, 4).gpu;
+         hk_pool_alloc(cmd, (uint32_t)selected_size_B, 4).gpu;
       if (!selected)
          return;
 

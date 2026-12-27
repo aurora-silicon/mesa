@@ -86,7 +86,7 @@ vk_common_CreateShaderModule(VkDevice _device,
     return VK_SUCCESS;
 }
 
-const uint8_t vk_shaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE] = "MESA-BLAKE3-H1";
+const uint8_t vk_shaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE] = "MESA-BLAKE3-H2";
 
 VKAPI_ATTR void VKAPI_CALL
 vk_common_GetShaderModuleIdentifierEXT(VkDevice _device,

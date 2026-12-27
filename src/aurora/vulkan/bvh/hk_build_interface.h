@@ -535,6 +535,45 @@ struct hk_agx3_refit_encode_batch_args {
    uint32_t base_group;
 };
 
+/* Snapshot the live structure once while sizing the direct refit. The
+ * encoder can then read its task without following metadata that its last
+ * workgroup will overwrite. These fields are private to the dispatch.
+ */
+struct hk_agx3_refit_direct_source {
+   uint64_t retained;
+   uint32_t job_count;
+   uint32_t active_leaves;
+   uint32_t leaf_jobs;
+   uint32_t first_group;
+};
+
+#ifndef VULKAN
+typedef struct hk_agx3_refit_direct_source hk_agx3_refit_direct_source;
+#else
+hk_agx3_refit_direct_source
+hk_agx3_refit_direct_load(uint64_t metadata)
+{
+   hk_agx3_refit_direct_source src =
+      hk_agx3_refit_direct_source(0ul, 0u, 0u, 0u, 0u);
+   if (metadata != 0ul) {
+      libagx_gen1_as_metadata live =
+         DEREF(REF(libagx_gen1_as_metadata)(metadata));
+      if (live.retained_bytes != 0ul) {
+         src.retained = live.native_base + live.retained_offset;
+         hk_agx3_retained_state saved =
+            DEREF(REF(hk_agx3_retained_state)(src.retained));
+         src.job_count = saved.job_count;
+         src.active_leaves = saved.active_leaves;
+         src.leaf_jobs = saved.leaf_jobs;
+         if (src.leaf_jobs > src.job_count ||
+             src.leaf_jobs + saved.inner_jobs != src.job_count)
+            src.leaf_jobs = src.job_count;
+      }
+   }
+   return src;
+}
+#endif
+
 /* Direct-to-native in-place GEN1 triangle refit task (agx3_direct_refit.comp):
  * loads vertices directly from the application's geometry buffers, encodes
  * native GEN1 leaf and inner nodes bottom-up via retained self-resetting
@@ -553,6 +592,7 @@ struct hk_agx3_refit_direct_task {
    uint32_t node_bound;
    uint32_t resource_id;
    uint32_t build_flags;
+   hk_agx3_refit_direct_source source;
 };
 
 #ifdef VULKAN
@@ -570,8 +610,12 @@ struct hk_agx3_refit_direct_grid_args {
    uint32_t padding;
 };
 
+/* Specialization IDs 0 through 6 belong to the common BVH builder. */
+#define HK_AGX3_REFIT_TINY_ID 16
+
 struct hk_agx3_refit_direct_batch_args {
    REF(hk_agx3_refit_direct_task) tasks;
+   /* Zero for the single workgroup path without a sizing pass. */
    REF(uint32_t) group_ends;
    uint32_t count;
    uint32_t base_group;

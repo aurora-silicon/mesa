@@ -6751,6 +6751,187 @@ test_g18g_native_indirect_dispatch_coalescing(void)
    free(f);
 }
 
+static void
+test_fs2cs_deferred_emulation_twin_after_fast_bind_only(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   nir_shader *fs_nir = build_fs2cs_sampled_and_tbuf_fs(false);
+   nir_foreach_function_impl(impl, fs_nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op == nir_texop_tex) {
+               b.cursor = nir_before_instr(instr);
+               tex->op = nir_texop_txb;
+               nir_tex_instr_add_src(tex, nir_tex_src_bias,
+                                     nir_imm_float(&b, 0.5f));
+            }
+         }
+      }
+   }
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+
+   /* Plain fast_bind_only FS that zeroes gfx->*_free_stages and trigger masks
+    * when bound after D1. */
+   nir_builder pb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs fast_bind_only fs");
+   pb.shader->info.internal = false;
+   nir_variable *out = nir_variable_create(pb.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&pb, out, nir_imm_vec4(&pb, 1.0f, 0.0f, 0.0f, 1.0f), 0xf);
+   struct hk_api_shader *fs_plain =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, pb.shader, 0, NULL);
+
+   CHECK(fs_plain->fast_bind_only);
+   CHECK(!fs_api->fast_bind_only);
+   CHECK(fs_api->border_source != NULL);
+   CHECK(fs_api->min_lod_source != NULL);
+   CHECK(fs_api->lod_bias_source != NULL);
+   CHECK(fs_api->long_texel_source != NULL);
+
+   /* Bind D1's shaders, then bind P2's fast_bind_only FS so gfx->*_free_stages
+    * and trigger/unemulated masks are cleared to 0. */
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_VERTEX, vs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_plain);
+   CHECK(f->cmd.state.gfx.border_free_stages == 0);
+   CHECK(f->cmd.state.gfx.minmax_free_stages == 0);
+   CHECK(f->cmd.state.gfx.min_lod_free_stages == 0);
+   CHECK(f->cmd.state.gfx.sparse_bda_free_stages == 0);
+   CHECK(f->cmd.state.gfx.lod_bias_free_stages == 0);
+   CHECK(f->cmd.state.gfx.long_texel_free_stages == 0);
+   CHECK(f->cmd.state.gfx.store_window_free_stages == 0);
+   CHECK(f->cmd.state.gfx.min_lod_unemulated_mask == 0);
+   CHECK(f->cmd.state.gfx.lod_bias_trigger_mask == 0);
+   CHECK(f->cmd.state.gfx.long_texel_trigger_mask == 0);
+   CHECK(f->cmd.state.gfx.store_window_unemulated_mask == 0);
+
+   /* Simulate fs2cs_prepare_draw() restoring D1's shaders while pending is
+    * true and gfx's cached stage/trigger masks still hold P2's zeroes. */
+   f->cmd.state.fs2cs.pending = true;
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   /* Baseline: no emulation active -> returns unpromoted fs_api. */
+   struct hk_shader *vs_s = NULL, *fs_s = NULL;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(vs_s == &vs_api->variants[HK_VS_VARIANT_HW] &&
+         fs_s == &fs_api->variants[0]);
+
+   /* 1. minLod activation must still promote fs_api despite zero gfx masks. */
+   __atomic_store_n(&f->pdev.min_lod_emulation_mask,
+                    fs_api->min_lod_candidate_mask, __ATOMIC_RELEASE);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   __atomic_store_n(&f->pdev.min_lod_emulation_mask, 0u, __ATOMIC_RELEASE);
+
+   /* 2. lod_bias activation must still promote fs_api despite zero gfx masks. */
+   p_atomic_set(&f->pdev.lod_bias_emulation, fs_api->lod_bias_trigger_mask);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+
+   /* 3. long_texel activation must still promote fs_api despite zero gfx masks. */
+   p_atomic_set(&f->pdev.long_texel_buffer, fs_api->long_texel_trigger_mask);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+
+   /* 4. border activation with a bound border descriptor set must still promote
+    *    fs_api despite gfx->border_free_stages == 0. */
+   struct hk_descriptor_set border_set = {
+      .layout = late_layout,
+      .border_sampler_flags = HK_BORDER_SAMPLER_CUSTOM,
+   };
+   f->cmd.state.gfx.descriptors.sets[0] = &border_set;
+   f->cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f->cmd.state.gfx.descriptors.border_sets_mask = BITFIELD_BIT(0);
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   f->cmd.state.gfx.descriptors.sets[0] = NULL;
+   f->cmd.state.gfx.descriptors.bound_sets_mask = 0;
+   f->cmd.state.gfx.descriptors.border_sets_mask = 0;
+
+   /* 5. fast_bind_only pair resolves cleanly without touching emulation paths. */
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_plain;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s == &fs_plain->variants[0]);
+
+   f->cmd.state.fs2cs.pending = false;
+   hk_api_shader_destroy(&f->dev.vk, &fs_plain->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_g18g_combined_tables_rejects_uab_pool_layout(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G18G);
+   /* Image UAB and descriptor-buffer device features disabled; uab_layout
+    * carries UPDATE_AFTER_BIND_POOL_BIT. */
+   f->dev.vk.enabled_features.descriptorBuffer = false;
+   f->dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = false;
+   f->dev.vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind = false;
+
+   static const VkDescriptorType types[2] = {
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   };
+   struct hk_descriptor_set_layout *static_layout =
+      create_late_layout_bindings(&f->pdev, types, ARRAY_SIZE(types), 0, 0);
+   struct hk_descriptor_set_layout *uab_layout = create_late_layout_bindings(
+      &f->pdev, types, ARRAY_SIZE(types),
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, 0);
+   struct vk_descriptor_set_layout *static_sets[1] = {&static_layout->vk};
+   struct vk_descriptor_set_layout *uab_sets[1] = {&uab_layout->vk};
+
+   struct hk_api_shader *cs_static = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_image_write_compute_shader(), 1, static_sets);
+   struct hk_api_shader *cs_uab = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_image_write_compute_shader(), 1, uab_sets);
+
+   CHECK(cs_static->variants[0].info.agx3_g18_tables_valid);
+   CHECK(!cs_uab->variants[0].info.agx3_g18_tables_valid);
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_uab->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &cs_static->vk, &f->dev.vk.alloc);
+   free(uab_layout);
+   free(static_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6854,6 +7035,8 @@ main(int argc, char **argv)
    test_local_read_fs_disables_late_desc_lazy_twin();
    test_g17p_dma_indexed_address_and_valid();
    test_g18g_native_indirect_dispatch_coalescing();
+   test_fs2cs_deferred_emulation_twin_after_fast_bind_only();
+   test_g18g_combined_tables_rejects_uab_pool_layout();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

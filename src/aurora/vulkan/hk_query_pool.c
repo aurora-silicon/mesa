@@ -311,8 +311,10 @@ hk_query_publish_avail_addrs(struct hk_cmd_buffer *cmd, const uint64_t *addrs,
 
    cmd->state.xfer_global_store_recording = was_global_store;
    if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.cs &&
-       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end)
+       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end) {
       cmd->current_cs.cs->has_unflushed_xfer_write = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+   }
 }
 
 void
@@ -709,6 +711,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             hk_query_flush_stream(cmd, dst);
          } else if (dst && dst->current == dst->weak_barrier_end) {
             dst->has_unflushed_xfer_write = true;
+            dst->has_unflushed_xfer_buffer_only = false;
          }
       }
       cmd->current_cs.cs = (saved == cs) ? dst : saved;
@@ -754,6 +757,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          hk_query_flush_stream(cmd, dst);
       } else if (dst && dst->current == dst->weak_barrier_end) {
          dst->has_unflushed_xfer_write = true;
+         dst->has_unflushed_xfer_buffer_only = false;
       }
    }
    cmd->state.imm_write_recording = saved_imm_rec;
@@ -894,8 +898,10 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    }
    cmd->state.xfer_global_store_recording = was_global_store;
    if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.cs &&
-       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end)
+       cmd->current_cs.cs->current == cmd->current_cs.cs->weak_barrier_end) {
       cmd->current_cs.cs->has_unflushed_xfer_write = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+   }
 }
 
 /* Publish @value after the pre-graphics helpers already recorded for the
@@ -924,8 +930,10 @@ hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
    hk_zclear_internal_end(cmd);
    if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.pre_gfx &&
        cmd->current_cs.pre_gfx->current ==
-          cmd->current_cs.pre_gfx->weak_barrier_end)
+          cmd->current_cs.pre_gfx->weak_barrier_end) {
       cmd->current_cs.pre_gfx->has_unflushed_xfer_write = true;
+      cmd->current_cs.pre_gfx->has_unflushed_xfer_buffer_only = false;
+   }
 }
 
 static void
@@ -4312,8 +4320,10 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          return;
 
       cs = cmd->current_cs.cs;
-      if (cs && cs->current == cs->weak_barrier_end)
+      if (cs && cs->current == cs->weak_barrier_end) {
          cs->has_unflushed_xfer_write = true;
+         cs->has_unflushed_xfer_buffer_only = false;
+      }
       for (uint32_t i = 0; i < span_count; ++i) {
          hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
                                    spans[i].size);
@@ -4359,8 +4369,10 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       cs = cmd->current_cs.cs;
-      if (cs && cs->current == cs->weak_barrier_end)
+      if (cs && cs->current == cs->weak_barrier_end) {
          cs->has_unflushed_xfer_write = true;
+         cs->has_unflushed_xfer_buffer_only = false;
+      }
    }
 
    struct hk_cs *cs = cmd->current_cs.cs;
@@ -4722,8 +4734,10 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->overlap_precomp_end = NULL;
          if (cmd->current_cs.cs->current ==
-             cmd->current_cs.cs->weak_barrier_end)
+             cmd->current_cs.cs->weak_barrier_end) {
             cmd->current_cs.cs->has_unflushed_xfer_write = true;
+            cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+         }
       }
    }
    cmd->sync.kind_override = 0;

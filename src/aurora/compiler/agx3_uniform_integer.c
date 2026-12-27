@@ -5,18 +5,24 @@
 
 static bool
 source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
-              unsigned gprs)
+             bool mad, bool saturate, unsigned gprs)
 {
+   const bool eff_half = half || s.half;
+   if (s.half && (!m5 || !mad || addend || s.kind != AGX3_UI_REGISTER))
+      return false;
+   if (s.sign_extend && !saturate &&
+       (!m5 || !mad || addend || !s.half || s.kind != AGX3_UI_REGISTER))
+      return false;
    if (s.kind == AGX3_UI_IMMEDIATE) {
       if (s.cache || s.discard)
          return false;
-      return m5 ? s.value <= 255 : (addend && !s.value);
+      return s.value <= (saturate && s.sign_extend ? 127u : 255u);
    }
    if (s.kind != AGX3_UI_REGISTER && s.kind != AGX3_UI_UNIFORM)
       return false;
    if (s.value >=
           (s.kind == AGX3_UI_REGISTER ? gprs : 512) ||
-       (!half && (s.value & 1)) || (s.cache && s.discard))
+       (!eff_half && (s.value & 1)) || (s.cache && s.discard))
       return false;
    return s.kind != AGX3_UI_UNIFORM || (!s.cache && !s.discard);
 }
@@ -33,6 +39,10 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
        d->op > AGX3_UI_ANDC || (int)d->op < 0 ||
        d->dest >= gprs || (!d->half && (d->dest & 1)) ||
        (!m5 && d->wait_mask >= 64) ||
+       (d->saturate &&
+        (!m5 || d->half || d->shift ||
+         (d->op != AGX3_UI_ADD && d->op != AGX3_UI_SUB) ||
+         d->src[0].sign_extend != d->src[1].sign_extend)) ||
        !agx3_uniform_integer_operands_valid(encoding, d))
       return false;
 
@@ -42,12 +52,16 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
-      if (!source_valid(src[i], m5, d->half, mad && i == 2, gprs))
+      if (!source_valid(src[i], m5, d->half, mad && i == 2, mad, d->saturate,
+                        gprs))
          return false;
 
-   /* Canonicalize commutative AGX3B forms with a uniform multiplier or
-    * binary operand. Keep the registers in R/R/U in their original order. */
-   if (!m5 && src[1].kind == AGX3_UI_UNIFORM && d->op != AGX3_UI_SUB) {
+   /* Canonicalize commutative unshifted AGX3B forms with a uniform multiplier
+    * or binary register+uniform operand. Never swap SUB, ANDC, or shifted
+    * operations (where shift applies only to src[1]). Keep R/R/U registers in
+    * their original order. */
+   if (!m5 && !d->shift && d->op != AGX3_UI_SUB && d->op != AGX3_UI_ANDC &&
+       src[1].kind == AGX3_UI_UNIFORM && src[0].kind == AGX3_UI_REGISTER) {
       struct agx3_uniform_integer_src tmp = src[0];
       src[0] = src[1];
       src[1] = tmp;
@@ -113,14 +127,19 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       unsigned base = 15 + i * (bitwise ? 14 : 15);
       FIELD(base + src[i].kind - 1, src[i].value);
       FIELD(base + 8, src[i].kind);
-      FIELD(base + 9, src[i].kind == AGX3_UI_ZERO ? 1 : width);
+      FIELD(base + 9,
+            src[i].kind == AGX3_UI_ZERO ? 1 : (src[i].half ? 1 : width));
       if (src[i].kind == AGX3_UI_REGISTER) {
          FIELD(base + 10, src[i].cache);
          FIELD(base + 12, src[i].discard);
       }
+      if (!bitwise && src[i].sign_extend)
+         FIELD(base + 13, 1);
    }
    if (d->shift)
       FIELD(m5 ? 55 : 54, d->shift);
+   else if (d->saturate)
+      FIELD(54, 1);
    if (m5) {
       if (bitwise) {
          const unsigned table =

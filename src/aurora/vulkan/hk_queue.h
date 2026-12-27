@@ -229,6 +229,23 @@ struct hk_queue {
        * empty submission that also signalled outputs. */
       uint64_t empty_wait_folded_point;
 
+      /* Lazily created timeline syncobj holding waits from empty batches of
+       * vkQueueBindSparse() (queue_submit_empty()). Keeping them separate from
+       * empty_wait_syncobj lets sparse image SSTT flushes honor earlier-batch
+       * sparse waits (and signals) without pulling in unrelated vkQueueSubmit()
+       * empty waits or renders. */
+      uint32_t sparse_wait_syncobj;
+      uint64_t sparse_wait_value;
+      uint64_t sparse_wait_point;
+      uint64_t sparse_wait_folded_point;
+      uint64_t sparse_wait_external_point;
+
+      /* Latest queue->drm.syncobj timeline point that an empty sparse batch
+       * signalled from (for example, while an earlier SSTT flush was still
+       * pending). A following non-cumulative flush_sstt waits on it so a final
+       * fence cannot overtake an earlier batch's semaphore signal. */
+      uint64_t sparse_signal_point;
+
       /* Highest queue->drm.syncobj timeline point installed outside a primary
        * queue KICK (e.g. queue_submit_empty transfer or sibling kernel queue);
        * while signalled_value < non_kick_timeline_point, timeline queries fall
@@ -316,12 +333,14 @@ struct hk_queue {
        * such a submission is being made. */
       uint64_t pending_external_wait_point;
       uint64_t pending_empty_external_wait_point;
+      uint64_t pending_sparse_external_wait_point;
 
       /* The same for any unsignalled wait not proven pure device-internal GPU
        * work, whether or not the kernel had its fence. While live,
        * cover_inputs_ready stays off on every device queue. */
       uint64_t unsignalled_wait_point;
       uint64_t unsignalled_empty_wait_point;
+      uint64_t unsignalled_sparse_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -388,6 +407,10 @@ struct hk_queue {
    /* AGX2: unresolved host/external wait with may_alias_memory; force full
     * CDM barrier words on any submit-time fused AGX2 dispatch too. */
    bool force_full_agx2_barriers;
+   /* Sparse bind inputs (and any pending earlier-batch sparse waits) were
+    * already waited to completion before re-acquiring the backing queue lock
+    * in hk_queue_submit(). */
+   bool sparse_inputs_waited;
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
    uint64_t waits_internal_mask;
@@ -405,6 +428,11 @@ struct hk_queue {
    struct util_dynarray fused_prod_mask;
    struct util_dynarray fused_skip_mask;
    struct util_dynarray fused_vdm_remap;
+   /* Scratch for submit-time dead zero-draw clear VDM stripping. */
+   struct util_dynarray dead_clear_vdm_mask;
+   struct util_dynarray dead_clear_pet_mask;
+   struct util_dynarray dead_clear_skip_mask;
+   struct util_dynarray dead_clear_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it
@@ -918,6 +946,13 @@ void hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
 
+VkResult hk_queue_wait_sparse_bind_inputs_for_submit(
+   struct hk_device *device, struct hk_queue *queue,
+   struct vk_queue_submit *submission);
+
+VkResult hk_queue_wait_sparse_bind_inputs(struct vk_queue *vk_queue,
+                                          uint64_t abs_timeout_ns);
+
 VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
                                         struct hk_queue *queue,
                                         struct vk_queue_submit *submit,
@@ -1000,6 +1035,19 @@ bool hk_queue_route_ts_aliases(struct hk_queue *queue,
                                unsigned stream_count, const bool *strip_mask,
                                bool host_ok, bool *mat_mask,
                                unsigned *copy_count);
+
+/* Submit-time selection of standalone/coalesced zero-draw clear VDM streams
+ * whose stored attachment planes are wholly overwritten by later render passes
+ * in the same submission before any non-attachment exposure or read. Marks
+ * stripped producers in dead_clear_vdm_mask[] and consumers needing
+ * PROCESS_EMPTY_TILES | SPLIT_EMPTY_TILES in dead_clear_pet_mask[]. */
+unsigned hk_queue_select_dead_clear_vdms(
+   struct hk_device *dev, const struct vk_queue_submit *submit,
+   const struct hk_cs *uts_cs, bool clear_bindings_ready,
+   unsigned stripped_total, const bool *combined_strip_mask,
+   unsigned fused_vdm_stripped, const bool *fused_prod_mask,
+   const bool *fused_vdm_mask, unsigned stream_count,
+   bool *dead_clear_vdm_mask, bool *dead_clear_pet_mask);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

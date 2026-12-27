@@ -213,9 +213,11 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       CHECK(submit->out_sync_count == 0 || submit->out_sync_count == 1 ||
             submit->out_sync_count == 3);
    }
+   const bool split_hal200 = agx_chip_native_hal200(dev->chip);
    if (submit->out_sync_count == 1) {
-      first_output = syncs[submit->in_sync_count].handle;
-      CHECK(first_output);
+      CHECK(syncs[submit->in_sync_count].handle);
+      if (split_hal200)
+         first_output = syncs[submit->in_sync_count].handle;
    } else if (submit->out_sync_count >= 3) {
       CHECK(syncs[submit->in_sync_count].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
       CHECK(syncs[submit->in_sync_count + 1].sync_type ==
@@ -272,8 +274,12 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       cursor += sizeof(*h) + h->size;
    }
    CHECK(prefix[0] <= 1 && prefix[1] <= 1);
-   if (submit->out_sync_count == 1)
-      expected_inputs++;
+   if (submit->out_sync_count == 1) {
+      if (split_hal200)
+         expected_inputs++;
+      else
+         expected_inputs = 0;
+   }
    return fail_submit ? -EINVAL : 0;
 }
 
@@ -3347,9 +3353,9 @@ run_g18_indirect_sync(struct pipe_screen *screen)
    current_ctx = ctx;
 
    /* 1. Direct -> Direct -> Indirect (local) -> Indirect (local) + Render
-    * (models tessellation + geometry shader prepass on G18G). Indirect grids
-    * start zeroed and are populated only when the driver waits on an explicit
-    * out_sync_count == 1 syncobj. Direct -> Direct keeps out_sync_count == 0. */
+    * (models tessellation + geometry shader prepass on G18G). Every split
+    * prepass submission carries a private out_sync_count == 1 for safe failed
+    * submit retirement, while only Indirect reads wait on it (wait_calls == 2). */
    {
       memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
       g18_indirect_state.active = true;
@@ -3389,18 +3395,18 @@ run_g18_indirect_sync(struct pipe_screen *screen)
       CHECK(!ctx->any_faults);
       CHECK(g18_indirect_state.wait_calls == 2);
       CHECK(g18_indirect_state.submit_calls == 5);
-      /* Direct -> Direct: async, zero extra wait. */
+      /* Direct -> Direct: async (private out_sync for failure retirement, zero CPU wait). */
       CHECK(g18_indirect_state.submits[0].computes == 1 &&
-            g18_indirect_state.submits[0].out_sync_count == 0);
+            g18_indirect_state.submits[0].out_sync_count == 1);
       /* Direct -> Indirect: explicit out_sync wait before reading ind2. */
       CHECK(g18_indirect_state.submits[1].computes == 1 &&
             g18_indirect_state.submits[1].out_sync_count == 1);
       /* Indirect -> Indirect: non-empty after wait, explicit wait before ind3. */
       CHECK(g18_indirect_state.submits[2].computes == 1 &&
             g18_indirect_state.submits[2].out_sync_count == 1);
-      /* Indirect -> Render: non-empty after wait, no extra wait needed. */
+      /* Indirect -> Render: non-empty after wait, private out_sync, no extra wait. */
       CHECK(g18_indirect_state.submits[3].computes == 1 &&
-            g18_indirect_state.submits[3].out_sync_count == 0);
+            g18_indirect_state.submits[3].out_sync_count == 1);
       /* Final render tail carries batch output syncs. */
       CHECK(g18_indirect_state.submits[4].renders == 1 &&
             g18_indirect_state.submits[4].out_sync_count >= 3);
@@ -3486,7 +3492,8 @@ run_g18_indirect_sync(struct pipe_screen *screen)
       agx_sync_all(ctx, "g18 empty indirect retirement");
    }
 
-   /* 4. Contrasting all-direct fast path: zero extra waits or out_sync_count == 1. */
+   /* 4. Contrasting all-direct fast path: zero CPU waits while each prepass
+    * still carries a private out_sync for safe failure retirement. */
    {
       memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
       g18_indirect_state.active = true;
@@ -3507,8 +3514,8 @@ run_g18_indirect_sync(struct pipe_screen *screen)
       CHECK(!ctx->any_faults);
       CHECK(g18_indirect_state.wait_calls == 0);
       CHECK(g18_indirect_state.submit_calls == 3);
-      CHECK(g18_indirect_state.submits[0].out_sync_count == 0);
-      CHECK(g18_indirect_state.submits[1].out_sync_count == 0);
+      CHECK(g18_indirect_state.submits[0].out_sync_count == 1);
+      CHECK(g18_indirect_state.submits[1].out_sync_count == 1);
       CHECK(g18_indirect_state.submits[2].out_sync_count >= 3);
 
       g18_indirect_state.active = false;

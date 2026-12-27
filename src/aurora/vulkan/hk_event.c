@@ -992,8 +992,13 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    if (unlikely(pDependencyInfo->pNext)) {
       VkDependencyInfo lowered;
-      VkBufferMemoryBarrier2 *b =
-         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      VkBufferMemoryBarrier2 *b = NULL;
+      VkResult lower_res =
+         hk_lower_range_barriers(pDependencyInfo, &lowered, &b);
+      if (unlikely(lower_res != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, lower_res);
+         return;
+      }
       if (b) {
          hk_CmdSetEvent2(commandBuffer, _event, &lowered);
          free(b);
@@ -1147,27 +1152,38 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (likely(!pDependencyInfos[i].pNext))
          continue;
 
-      VkDependencyInfo *deps = malloc(eventCount * sizeof(*deps));
+      const VkMemoryRangeBarriersInfoKHR *ranges = vk_find_struct_const(
+         pDependencyInfos[i].pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+      if (!ranges || !ranges->memoryRangeBarrierCount)
+         continue;
+
+      VkDependencyInfo *deps = malloc((size_t)eventCount * sizeof(*deps));
       VkBufferMemoryBarrier2 **bs = calloc(eventCount, sizeof(*bs));
-      bool any = false;
-      if (deps && bs) {
+      VkResult lower_res =
+         (deps && bs) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (lower_res == VK_SUCCESS) {
          for (uint32_t j = 0; j < eventCount; ++j) {
-            bs[j] = hk_lower_range_barriers(&pDependencyInfos[j], &deps[j]);
-            if (bs[j])
-               any = true;
-            else
+            if (likely(!pDependencyInfos[j].pNext)) {
+               deps[j] = pDependencyInfos[j];
+               continue;
+            }
+            lower_res =
+               hk_lower_range_barriers(&pDependencyInfos[j], &deps[j], &bs[j]);
+            if (unlikely(lower_res != VK_SUCCESS))
+               break;
+            if (!bs[j])
                deps[j] = pDependencyInfos[j];
          }
-         if (any)
+         if (lower_res == VK_SUCCESS)
             hk_CmdWaitEvents2(commandBuffer, eventCount, pEvents, deps);
          for (uint32_t j = 0; j < eventCount; ++j)
             free(bs[j]);
       }
       free(deps);
       free(bs);
-      if (any)
-         return;
-      break;
+      if (unlikely(lower_res != VK_SUCCESS))
+         vk_command_buffer_set_error(&cmd->vk, lower_res);
+      return;
    }
 
    hk_flush_deferred_clears(cmd);

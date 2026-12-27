@@ -496,10 +496,46 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
 
-         cfg.mode = AGX_IMAGE_MODE_SPARSE;
-         cfg.address = plane->sparse_map_addr +
-                       ail_page_to_sparse_index_el(layout, layer, page) *
-                          (uint64_t)AIL_SPARSE_ELSIZE_B;
+         if ((page % AIL_PAGES_PER_FOLIO) == 0) {
+            cfg.mode = AGX_IMAGE_MODE_SPARSE;
+            cfg.address = plane->sparse_map_addr +
+                          ail_page_to_sparse_index_el(layout, layer, page) *
+                             (uint64_t)AIL_SPARSE_ELSIZE_B;
+         } else {
+            /* A hardware sparse table address must start on a folio boundary
+             * (2048 B); sub-folio offsets are misaligned for Gen10 (64 B) and
+             * even AGX2/Gen9 (16 B), and would walk into the folio counter
+             * half. When the uncompressed block-grid layout matches the
+             * compressed image at `level`, address from level 0 with a
+             * folio-aligned sparse table base and first_level = level;
+             * otherwise keep the page-aligned direct VA in normal mode. */
+            const unsigned w_el = DIV_ROUND_UP(layout->width_px, denom.x);
+            const unsigned h_el = DIV_ROUND_UP(layout->height_px, denom.y);
+            const struct ail_tile tile =
+               ail_get_max_tile_size(ail_get_blocksize_B(layout));
+            const unsigned stx_tiles = DIV_ROUND_UP(w_el, tile.width_el);
+            const unsigned sty_tiles = DIV_ROUND_UP(h_el, tile.height_el);
+            if (layout->tiling == AIL_TILING_GPU && !layout->compressed &&
+                !packed_ycbcr && !layout->mipmapped_z &&
+                (cfg.dimension == AGX_TEXTURE_DIMENSION_2D ||
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY) &&
+                level > 0 && level < 32 &&
+                (stx_tiles & BITFIELD_MASK(level)) == 0 &&
+                (sty_tiles & BITFIELD_MASK(level)) == 0 &&
+                u_minify(w_el, level) >= tile.width_el &&
+                u_minify(h_el, level) >= tile.height_el &&
+                u_minify(w_el, level) == cfg.width &&
+                u_minify(h_el, level) == cfg.height) {
+               cfg.width = w_el;
+               cfg.height = h_el;
+               cfg.first_level = level;
+               cfg.last_level = level;
+               cfg.mode = AGX_IMAGE_MODE_SPARSE;
+               cfg.address = plane->sparse_map_addr +
+                             ail_page_to_sparse_index_el(layout, layer, 0) *
+                                (uint64_t)AIL_SPARSE_ELSIZE_B;
+            }
+         }
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);

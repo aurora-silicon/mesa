@@ -4258,11 +4258,13 @@ acquire_prep_slot(struct hk_device *dev, struct hk_queue *queue,
       for (size_t i = 0; i < n_slots; ++i) {
          if (slots[i].done_point <= done) {
             slots[i].done_point = UINT64_MAX;
-            VkResult res = disp->ResetCommandBuffer(slots[i].vk_cb, 0);
-            if (res != VK_SUCCESS) {
-               slots[i].done_point = 0;
-               return res;
-            }
+            /* The GPU is done with it, and the runtime never queues it: it
+             * only goes into the submission that is being built here. A reset
+             * through the API would wait until no queue of the application
+             * flushes its parked submissions, and this can be called from
+             * such a flush (vk_queue_flush_deferred()). */
+            hk_reset_cmd_buffer_quiesced(
+               hk_cmd_buffer_from_handle(slots[i].vk_cb), 0, false);
             *slot_idx_out = (uint32_t)i;
             *vk_cb_out = slots[i].vk_cb;
             return VK_SUCCESS;

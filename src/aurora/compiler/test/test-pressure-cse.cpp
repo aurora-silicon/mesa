@@ -1598,3 +1598,138 @@ TEST(PressureCSE, NegatedFloatDiffDoesNotSelfMatchAndRespectsAgx3HalfEncodings)
       ralloc_free(mem);
    }
 }
+
+/* AGX3B returning device atomics overwrite src[0] in place, so neither pre-RA
+ * CSE (for cmpxchg COLLECT pairs and sacrificial MOVs) nor post-spill bounded
+ * CSE may merge their private operands. AGX3C encodes separate result and value
+ * registers and remains free to CSE shared cmpxchg COLLECT pairs. */
+TEST(PressureCSE, Agx3bAtomicReturnsKeepPrivateOperands)
+{
+   /* 1. Pre-RA agx_opt_cse() and agx_opt_cse_bounded() on AGX3B keep
+    *    cmpxchg COLLECT pairs private. */
+   for (bool bounded : {false, true}) {
+      SCOPED_TRACE(bounded);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      b->shader->key = &key;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = rep;
+      col0->src[1] = cmp;
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = rep;
+      col1->src[1] = cmp;
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+
+      if (bounded)
+         agx_opt_cse_bounded(b->shader);
+      else
+         agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+
+      EXPECT_FALSE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Post-spill agx_opt_cse_bounded_cap() on AGX3B keeps sacrificial scalar
+    *    atomic MOVs and cmpxchg COLLECTs private. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      b->shader->key = &key;
+
+      agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index m0 = agx_mov(b, val);
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, m0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+
+      agx_index m1 = agx_mov(b, val);
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, m1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_ADD);
+
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = val;
+      col0->src[1] = val;
+      agx_index r2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a2 = agx_atomic_to(b, r2, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(2), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = val;
+      col1->src[1] = val;
+      agx_index r3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a3 = agx_atomic_to(b, r3, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(3), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+      agx_unit_test(b, r2);
+      agx_unit_test(b, r3);
+
+      agx_opt_cse_bounded_cap(b->shader, 192);
+
+      EXPECT_FALSE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_FALSE(agx_is_equiv(a2->src[0], a3->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 3. AGX3C is three-address and may still deduplicate cmpxchg COLLECTs. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      b->shader->key = &key;
+
+      agx_index rep = agx_mov_imm(b, 32, 1);
+      agx_index cmp = agx_mov_imm(b, 32, 0);
+      agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col0 = agx_collect_to(b, c0, 2);
+      col0->src[0] = rep;
+      col0->src[1] = cmp;
+      agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a0 = agx_atomic_to(b, r0, c0, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(0), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col1 = agx_collect_to(b, c1, 2);
+      col1->src[0] = rep;
+      col1->src[1] = cmp;
+      agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a1 = agx_atomic_to(b, r1, c1, agx_uniform(0, AGX_SIZE_64),
+                                    agx_immediate(1), AGX_ATOMIC_OPC_CMPXCHG);
+
+      agx_unit_test(b, r0);
+      agx_unit_test(b, r1);
+
+      agx_opt_cse(b->shader);
+      agx_dce(b->shader, true);
+
+      EXPECT_TRUE(agx_is_equiv(a0->src[0], a1->src[0]));
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_COLLECT), 1u);
+      ralloc_free(mem);
+   }
+}

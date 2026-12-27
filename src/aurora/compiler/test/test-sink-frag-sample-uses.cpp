@@ -7,6 +7,7 @@
 #include "agx_test.h"
 
 extern "C" {
+#include "agx_compile.h"
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/half_float.h"
@@ -478,4 +479,514 @@ TEST(SinkFragSampleUses, PressureCeilingBoundsSinking)
    EXPECT_EQ(nir_def_block(sum0), orig_sum0_blk);
 
    ralloc_free(b.shader);
+}
+
+static void
+assert_all_phis_scalar(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_phi(phi, blk) {
+            EXPECT_EQ(phi->def.num_components, 1u);
+         }
+      }
+   }
+}
+
+/* Phase A: In a compute shader, an independent unconditional texture fetch
+ * (with its pure coordinate slice) hoists across an intervening side-effect-
+ * free `if` into the earlier block alongside earlier textures, even when the
+ * merge block ends with a trailing global store. */
+TEST(SinkFragSampleUses, ComputeCrossIfUnconditionalTexHoist)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_cross_if_hoist");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+   nir_block *b0 = nir_def_block(t0);
+
+   /* Intervening side-effect-free `if` with >= 8 ALU ops. */
+   nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   nir_def *acc = nir_channel(&b, lid, 0);
+   for (unsigned i = 0; i < 10; ++i)
+      acc = nir_ffma(&b, acc, nir_imm_float(&b, 0.9f),
+                     nir_imm_float(&b, 0.1f * (float)(i + 1)));
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p = nir_if_phi(&b, acc, zero);
+
+   /* Merge block: pure coordinate slice + unconditional texture fetch,
+    * followed by a trailing global store (must not block hoisting `t1`). */
+   nir_def *u2 = nir_fadd_imm(&b, nir_channel(&b, lid, 0), 0.25);
+   nir_def *v2 = nir_fadd_imm(&b, nir_channel(&b, lid, 1), 0.5);
+   nir_def *coord2 = nir_vec2(&b, u2, v2);
+   nir_def *t1 = emit_tex2d(&b, coord2, 32, 1);
+   ASSERT_NE(nir_def_block(t1), b0);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, nir_channel(&b, t0, 0),
+                                        nir_channel(&b, t1, 0)), p);
+   nir_store_global(&b, sum, out_addr, .align_mul = 4);
+   nir_validate_shader(b.shader, "before cs cross-if hoist");
+
+   EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+   nir_validate_shader(b.shader, "after cs cross-if hoist");
+
+   EXPECT_EQ(nir_def_block(t1), b0);
+   EXPECT_EQ(nir_def_block(coord2), b0);
+   EXPECT_EQ(nir_def_block(u2), b0);
+   EXPECT_EQ(nir_def_block(v2), b0);
+
+   /* Idempotent on second run. */
+   EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+/* Phase B (flat shape): Adjacent independent guarded texture `if`s with heavy
+ * consumer ALU split into fetch-only `if`s followed by consumer `if`s under
+ * identical lane masks, emit strictly scalar phis, shrink the carried cut by
+ * pulling `x - floor(x)` into fetch, and are idempotent. */
+TEST(SinkFragSampleUses, SplitFlatGuardedTexPair)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cs_split_flat_pair");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   nir_def *c1 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+   nir_def *c2 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0);
+
+   /* First guarded texture `if`: computes `sx` + `fl = floor(sx)` for fetch
+    * coords, then `frac = sx - fl` (2-op cut-shrinkable!) + >= 8 consumer ALU
+    * ops consuming `t0`. */
+   nir_push_if(&b, c1);
+   nir_def *sx = nir_fmul_imm(&b, nir_channel(&b, lid, 0), 0.75);
+   nir_def *fl = nir_ffloor(&b, sx);
+   nir_def *coord1 = nir_vec2(&b, fl, nir_channel(&b, lid, 1));
+   nir_def *t0 = emit_tex2d(&b, coord1, 32, 0);
+   nir_def *neg_fl = nir_fneg(&b, fl);
+   nir_def *frac_x = nir_fadd(&b, sx, neg_fl);
+   nir_def *u1 = nir_fadd(&b, nir_channel(&b, t0, 0), frac_x);
+   for (unsigned i = 0; i < 8; ++i)
+      u1 = nir_ffma(&b, u1, nir_channel(&b, t0, i & 3),
+                    nir_imm_float(&b, 0.125f * (float)(i + 1)));
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p1 = nir_if_phi(&b, u1, zero);
+
+   /* Independent pure ALU in `mid_blk` feeding second guarded texture `if`. */
+   nir_def *m_u = nir_fadd_imm(&b, nir_channel(&b, lid, 0), 1.5);
+   nir_def *m_v = nir_fadd_imm(&b, nir_channel(&b, lid, 1), 2.5);
+   nir_def *coord2 = nir_vec2(&b, m_u, m_v);
+
+   nir_push_if(&b, c2);
+   nir_def *t1 = emit_tex2d(&b, coord2, 32, 1);
+   nir_def *u2 = nir_channel(&b, t1, 0);
+   for (unsigned i = 0; i < 8; ++i)
+      u2 = nir_ffma(&b, u2, nir_channel(&b, t1, i & 3),
+                    nir_imm_float(&b, 0.25f * (float)(i + 1)));
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p2 = nir_if_phi(&b, u2, zero);
+
+   nir_store_global(&b, nir_fadd(&b, p1, p2), out_addr, .align_mul = 4);
+   nir_validate_shader(b.shader, "before split flat pair");
+
+   EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+   nir_validate_shader(b.shader, "after split flat pair");
+   nir_validate_ssa_dominance(b.shader, "after split flat pair");
+   assert_all_phis_scalar(b.shader);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_metadata_require(impl, nir_metadata_block_index);
+
+   /* Both texture fetches execute strictly before consumer `u1`. */
+   EXPECT_LT(nir_def_block(t0)->index, nir_def_block(u1)->index);
+   EXPECT_LT(nir_def_block(t1)->index, nir_def_block(u1)->index);
+   EXPECT_NE(nir_def_block(t0), nir_def_block(u1));
+   EXPECT_NE(nir_def_block(t1), nir_def_block(u2));
+
+   /* Greedy 2-op cut-shrinking pulled `frac_x = sx + (-floor(sx))` into fetch1. */
+   EXPECT_EQ(nir_def_block(frac_x), nir_def_block(t0));
+
+   /* Mirror agx_compile.c post-pass cleanup (eliminates merge-block vecs) and
+    * verify idempotence on a second run. */
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+/* Phase B (nested shape): Adjacent guarded texture `if` followed by a 1-level
+ * nested guarded texture `if` (`if (c2) { pre; if (c3) { 3 tex + ALU }; post }`),
+ * matching GTAO_Main. Verifies scalarized phis, fetch-before-use overlap,
+ * idempotence, and clean end-to-end AGX3B compilation with zero spills. */
+TEST(SinkFragSampleUses, SplitNestedGuardedTexPairAndCompileAgx3b)
+{
+   auto build_nested = []() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_split_nested_pair");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *c1 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+      nir_def *c2 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0);
+
+      nir_push_if(&b, c1);
+      nir_def *ta0 = emit_tex2d(&b, lid, 32, 0);
+      nir_def *ta1 = emit_tex2d(&b, lid, 32, 1);
+      nir_def *ta2 = emit_tex2d(&b, lid, 32, 2);
+      nir_def *u1 = nir_fadd(&b, nir_channel(&b, ta0, 0),
+                             nir_fadd(&b, nir_channel(&b, ta1, 1),
+                                      nir_channel(&b, ta2, 2)));
+      for (unsigned i = 0; i < 8; ++i)
+         u1 = nir_ffma(&b, u1, nir_channel(&b, ta0, i & 3),
+                       nir_channel(&b, ta1, (i + 1) & 3));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, u1, zero);
+
+      nir_push_if(&b, c2);
+      /* pre_blk: defines inner condition `c3` and carried GPR `scale`. */
+      nir_def *scale = nir_fmul_imm(&b, nir_channel(&b, lid, 0), 0.5);
+      nir_def *c3 = nir_flt_imm(&b, scale, 3.5);
+      nir_push_if(&b, c3);
+      nir_def *tb0 = emit_tex2d(&b, lid, 32, 3);
+      nir_def *tb1 = emit_tex2d(&b, lid, 32, 4);
+      nir_def *tb2 = emit_tex2d(&b, lid, 32, 5);
+      nir_def *u2 = nir_fmul(&b, scale,
+                             nir_fadd(&b, nir_channel(&b, tb0, 0),
+                                      nir_fadd(&b, nir_channel(&b, tb1, 1),
+                                               nir_channel(&b, tb2, 2))));
+      for (unsigned i = 0; i < 8; ++i)
+         u2 = nir_ffma(&b, u2, nir_channel(&b, tb0, i & 3),
+                       nir_channel(&b, tb2, (i + 1) & 3));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p_in = nir_if_phi(&b, u2, zero);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, p_in, zero);
+
+      nir_store_global(&b, nir_fadd(&b, p1, p2), out_addr, .align_mul = 4);
+      return b;
+   };
+
+   /* NIR-level check. */
+   {
+      nir_builder b = build_nested();
+      nir_validate_shader(b.shader, "before split nested");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after split nested");
+      nir_validate_ssa_dominance(b.shader, "after split nested");
+      assert_all_phis_scalar(b.shader);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index);
+
+      unsigned max_tex_blk = 0;
+      unsigned min_ffma_blk = UINT32_MAX;
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_tex)
+               max_tex_blk = MAX2(max_tex_blk, blk->index);
+            else if (instr->type == nir_instr_type_alu &&
+                     nir_instr_as_alu(instr)->op == nir_op_ffma)
+               min_ffma_blk = MIN2(min_ffma_blk, blk->index);
+         }
+      }
+      EXPECT_LT(max_tex_blk, min_ffma_blk);
+
+      /* Idempotent on second run. */
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* End-to-end AGX3B (G16G) compile verification. */
+   {
+      nir_builder e2e = build_nested();
+      NIR_PASS(_, e2e.shader, agx_nir_lower_texture);
+      agx_preprocess_nir_native(e2e.shader, AGX_CHIP_G16G);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.reserved_preamble = 16;
+      key.has_scratch = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
+}
+
+/* Negative safety controls for Phase A (cross-if unconditional hoist) and
+ * Phase B (guarded tex-if split): intervening side effects, preceding stores
+ * in merge blocks, phi dependencies, and high live pressure must all reject. */
+TEST(SinkFragSampleUses, CrossIfHoistAndSplitRejectUnsafePatterns)
+{
+   /* 1. Side effect inside intervening `if` blocks cross-if tex hoist. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "neg_if_side_effect");
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 4);
+
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+      nir_store_global(&b, nir_channel(&b, lid, 0), out_addr, .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      nir_def *t1 = emit_tex2d(&b, lid, 32, 1);
+      nir_block *orig_t1_blk = nir_def_block(t1);
+      nir_store_global(&b, nir_fadd(&b, nir_channel(&b, t0, 0),
+                                    nir_channel(&b, t1, 0)),
+                       out_addr, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before neg 1");
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      EXPECT_EQ(nir_def_block(t1), orig_t1_blk);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Store BEFORE `t1` in the merge block prevents hoisting `t1` past it. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "neg_merge_store_before_tex");
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+      nir_def *x = nir_fadd_imm(&b, nir_channel(&b, lid, 0), 1.0);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p = nir_if_phi(&b, x, zero);
+
+      nir_store_global(&b, p, out_addr, .align_mul = 4);
+      nir_def *t1 = emit_tex2d(&b, lid, 32, 1);
+      nir_block *orig_t1_blk = nir_def_block(t1);
+      nir_store_global(&b, nir_fadd(&b, nir_channel(&b, t0, 0),
+                                    nir_channel(&b, t1, 0)),
+                       out_addr, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before neg 2");
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      EXPECT_EQ(nir_def_block(t1), orig_t1_blk);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unconditional `t1` depending on intervening `if` phi cannot hoist. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "neg_tex_dep_on_phi");
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+      nir_def *x = nir_fadd_imm(&b, nir_channel(&b, lid, 0), 1.0);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p = nir_if_phi(&b, x, zero);
+
+      nir_def *t1 = emit_tex2d(&b, nir_vec2(&b, p, nir_channel(&b, lid, 1)), 32, 1);
+      nir_block *orig_t1_blk = nir_def_block(t1);
+      nir_store_global(&b, nir_fadd(&b, nir_channel(&b, t0, 0),
+                                    nir_channel(&b, t1, 0)),
+                       out_addr, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before neg 3");
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      EXPECT_EQ(nir_def_block(t1), orig_t1_blk);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Second guarded tex `if` depending on `mid_blk` phi refuses split. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "neg_split_dep_on_mid_phi");
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0));
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_def *u1 = nir_channel(&b, t0, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u1 = nir_ffma(&b, u1, nir_imm_float(&b, 0.5f),
+                       nir_imm_float(&b, 0.25f));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, u1, zero);
+
+      nir_push_if(&b, nir_flt_imm(&b, p1, 1.0));
+      nir_def *t1 = emit_tex2d(&b, nir_vec2(&b, p1, nir_channel(&b, lid, 1)), 32, 1);
+      nir_def *u2 = nir_channel(&b, t1, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u2 = nir_ffma(&b, u2, nir_imm_float(&b, 0.5f),
+                       nir_imm_float(&b, 0.25f));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, u2, zero);
+
+      nir_store_global(&b, p2, out_addr, .align_mul = 4);
+      nir_validate_shader(b.shader, "before neg 4");
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. High live pressure (> 120 halves) rejects Phase B split. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "neg_split_high_pressure");
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *live[64];
+      for (unsigned i = 0; i < 64; ++i)
+         live[i] = nir_fadd_imm(&b, nir_channel(&b, lid, 0), (double)(i + 1));
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0));
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_def *u1 = nir_channel(&b, t0, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u1 = nir_ffma(&b, u1, nir_channel(&b, t0, i & 3), zero);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, u1, zero);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0));
+      nir_def *t1 = emit_tex2d(&b, lid, 32, 1);
+      nir_def *u2 = nir_channel(&b, t1, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u2 = nir_ffma(&b, u2, nir_channel(&b, t1, i & 3), zero);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, u2, zero);
+
+      nir_def *live_sum = nir_fadd(&b, p1, p2);
+      for (unsigned i = 0; i < 64; ++i)
+         live_sum = nir_fadd(&b, live_sum, live[i]);
+      nir_store_global(&b, live_sum, out_addr, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before neg 5");
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test for cut-shrinking SSA dominance: when `then2` contains a
+ * 1-op or 2-op cut-shrinking candidate whose sources include a phi of
+ * `mid_blk` (which only exists after `use1`), `partition_tex_block` must keep
+ * that ALU in `use2` rather than hoisting it into `fetch2` ahead of the phi. */
+TEST(SinkFragSampleUses, SplitCutShrinkingRefusesMidBlockPhiSources)
+{
+   for (unsigned two_op = 0; two_op < 2; ++two_op) {
+      SCOPED_TRACE(two_op ? "two_op_cut_shrink" : "one_op_cut_shrink");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_split_mid_phi_cut");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid =
+         nir_u2f32(&b, nir_channels(&b, nir_load_local_invocation_id(&b), 0x3));
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *c1 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+      nir_def *c2 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0);
+
+      nir_push_if(&b, c1);
+      nir_def *t0 = emit_tex2d(&b, lid, 32, 0);
+      nir_def *u1 = nir_channel(&b, t0, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         u1 = nir_ffma(&b, u1, nir_channel(&b, t0, i & 3),
+                       nir_imm_float(&b, 0.125f * (float)(i + 1)));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *acc = nir_if_phi(&b, u1, zero);
+
+      nir_push_if(&b, c2);
+      nir_def *cx = nir_fmul_imm(&b, nir_channel(&b, lid, 0), 0.75);
+      nir_def *cy = nir_fmul_imm(&b, nir_channel(&b, lid, 1), 0.5);
+      nir_def *t1 = emit_tex2d(&b, nir_vec2(&b, cx, cy), 32, 1);
+
+      /* Both `cx` and `cy` are killed if `w` (or `neg_cy` + `w`) is pulled into
+       * `fetch2` (`out_h = 2 < killed_h = 4`), so cut-shrinking would hoist it
+       * ahead of `acc` unless `src_not_mid_phi` refuses `acc`. */
+      nir_def *mid_op = two_op ? nir_fneg(&b, cy) : cy;
+      nir_def *w = nir_ffma(&b, cx, mid_op, acc);
+      nir_def *u2 = nir_fadd(&b, nir_channel(&b, t1, 0), w);
+      for (unsigned i = 0; i < 8; ++i)
+         u2 = nir_ffma(&b, u2, nir_channel(&b, t1, i & 3),
+                       nir_imm_float(&b, 0.25f * (float)(i + 1)));
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, u2, acc);
+
+      nir_store_global(&b, p2, out_addr, .align_mul = 4);
+      nir_validate_shader(b.shader, "before mid_blk phi cut test");
+      nir_validate_ssa_dominance(b.shader, "before mid_blk phi cut test");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after mid_blk phi cut test");
+      nir_validate_ssa_dominance(b.shader, "after mid_blk phi cut test");
+      assert_all_phis_scalar(b.shader);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
+
+      /* Fetch2 overlaps with fetch1 before u1, while `w` (and `mid_op` in the
+       * 2-op case) stay in `use2`, strictly dominated by `acc`. */
+      EXPECT_LT(nir_def_block(t1)->index, nir_def_block(u1)->index);
+      EXPECT_NE(nir_def_block(w), nir_def_block(t1));
+      if (two_op) {
+         EXPECT_NE(nir_def_block(mid_op), nir_def_block(t1));
+      }
+      EXPECT_TRUE(nir_block_dominates(nir_def_block(acc), nir_def_block(w)));
+      EXPECT_LT(nir_def_block(acc)->index, nir_def_block(w)->index);
+
+      ralloc_free(b.shader);
+   }
 }

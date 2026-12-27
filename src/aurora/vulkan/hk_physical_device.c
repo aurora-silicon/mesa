@@ -172,7 +172,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    memcpy(disk_cache_id, blake3, sizeof(*disk_cache_id));
 }
 
-static void
+void
 hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
@@ -441,7 +441,7 @@ hk_get_device_extensions(const struct agx_device *dev,
    };
 }
 
-static void
+void
 hk_get_device_features(
    const struct agx_device *dev, const struct hk_instance *instance,
    const struct vk_device_extension_table *supported_extensions,
@@ -914,7 +914,8 @@ hk_get_device_features(
       .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable =
+         supported_extensions->EXT_sample_locations,
       .extendedDynamicState3ColorBlendAdvanced =
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
@@ -1841,7 +1842,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxEmbeddedImmutableSamplerBindings = HK_MAX_DESCRIPTOR_BUFFERS,
-      .maxEmbeddedImmutableSamplers = 2032,
+      /* VK_EXT_descriptor_buffer requires maxEmbeddedImmutableSamplers >= 2032.
+       * AGX2 has 1024 hardware sampler slots and relies on packed-key sampler
+       * deduplication (matching maxSamplerAllocationCount), while AGX3/HAL300
+       * expose their full usable sampler heap capacity (2047 / 4095). */
+      .maxEmbeddedImmutableSamplers =
+         MAX2(2032u, hk_sampler_heap_usable_capacity(dev->chip)),
       /* Capture/replay: memory, buffers and images keep their addresses, an
        * image view its heap textures and a sampler its heap samplers. An
        * acceleration structure descriptor is its buffer's address. */
@@ -2962,12 +2968,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * queues. */
    if ((pdev->dev.params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) &&
        !(pdev->dev.debug & AGX_DBG_1QUEUE)) {
+      /* Sparse binds use the same VM and queue maintenance path on every
+       * family. Let copy queues bind directly instead of serializing through
+       * a shared graphics queue while waiting for their input semaphores.
+       */
+      const VkQueueFlags sparse = queue_flags & VK_QUEUE_SPARSE_BINDING_BIT;
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
    }

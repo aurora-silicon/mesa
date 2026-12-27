@@ -648,84 +648,88 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
 
    /* If an emulation flag activated after vkCmdBindPipeline(), promote the
     * bound VS/FS twin directly here (matching hk_flush_gfx_state()) instead of
-    * refusing FS2CS. */
+    * refusing FS2CS. Inspect the bound/restored shaders' own *_source pointers
+    * and masks rather than gfx->*_free_stages / gfx->*_mask, because
+    * fs2cs_prepare_draw() restores a deferred draw's shaders and descriptors
+    * without restoring those cached stage/trigger masks after a later
+    * pipeline bind. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_physical_device *pdev = hk_device_physical(dev);
-   const uint32_t vs_fs_mask =
-      BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
-   struct hk_api_shader *vs_orig =
-      vs_api->tier0_origin ? vs_api->tier0_origin : vs_api;
-   struct hk_api_shader *fs_orig =
-      fs_api->tier0_origin ? fs_api->tier0_origin : fs_api;
-   const uint16_t border_sets =
-      (unlikely(gfx->border_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->border_emulation))
-         ? hk_descriptor_state_border_mask(pdev, &gfx->descriptors)
-         : 0;
-   const bool vs_need_border =
-      vs_orig->border_source != NULL &&
-      (vs_orig->border_set_mask & border_sets) != 0;
-   const bool fs_need_border =
-      fs_orig->border_source != NULL &&
-      (fs_orig->border_set_mask & border_sets) != 0;
-   const uint16_t minmax_sets =
-      (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->minmax_emulation))
-         ? hk_descriptor_state_minmax_mask(pdev, &gfx->descriptors)
-         : 0;
-   const bool vs_need_minmax =
-      vs_orig->minmax_source != NULL &&
-      (vs_orig->minmax_set_mask & minmax_sets) != 0;
-   const bool fs_need_minmax =
-      fs_orig->minmax_source != NULL &&
-      (fs_orig->minmax_set_mask & minmax_sets) != 0;
-   bool needs_promote =
-      (unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
-      (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
-       (hk_physical_device_lod_bias_mask_relaxed(pdev) &
-        gfx->lod_bias_trigger_mask) &&
-       (hk_api_shader_needs_lod_bias_twin_relaxed(pdev, vs_api) ||
-        hk_api_shader_needs_lod_bias_twin_relaxed(pdev, fs_api))) ||
-      (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
-       (hk_physical_device_long_texel_mask_relaxed(pdev) &
-        gfx->long_texel_trigger_mask) &&
-       (hk_api_shader_needs_long_texel_twin_relaxed(pdev, vs_api) ||
-        hk_api_shader_needs_long_texel_twin_relaxed(pdev, fs_api))) ||
-      (unlikely(gfx->store_window_free_stages & vs_fs_mask) &&
-       (hk_store_window_effective_mask(
-           hk_physical_device_store_window_mask_relaxed(pdev)) &
-        gfx->store_window_unemulated_mask) &&
-       (hk_api_shader_needs_store_window_twin_relaxed(pdev, vs_api) ||
-        hk_api_shader_needs_store_window_twin_relaxed(pdev, fs_api))) ||
-      vs_need_minmax || fs_need_minmax || vs_need_border || fs_need_border;
-   if (!needs_promote && unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
-       (hk_physical_device_min_lod_mask_relaxed(pdev) &
-        gfx->min_lod_unemulated_mask)) {
-      needs_promote =
-         hk_api_shader_needs_min_lod_twin_relaxed(pdev, vs_api) ||
-         hk_api_shader_needs_min_lod_twin_relaxed(pdev, fs_api);
-   }
-   if (unlikely(needs_promote)) {
-      struct hk_api_shader *vs_twin =
-         hk_resolve_emulation_twin_ex(dev, vs_orig, false, vs_need_border,
-                                      vs_need_minmax);
-      struct hk_api_shader *fs_twin =
-         vs_twin ? hk_resolve_emulation_twin_ex(dev, fs_orig, false,
-                                                fs_need_border, fs_need_minmax)
-                 : NULL;
-      if (!vs_twin || !fs_twin)
-         return false;
-      if (!cmd->state.fs2cs.pending) {
-         if (vs_twin != vs_api)
-            hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, vs_twin);
-         if (fs_twin != fs_api)
-            hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_twin);
-         vs_api = gfx->shaders[MESA_SHADER_VERTEX];
-         fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
-      } else {
-         vs_api = vs_twin;
-         fs_api = fs_twin;
+   if (unlikely(!vs_api->fast_bind_only || !fs_api->fast_bind_only)) {
+      struct hk_api_shader *vs_orig =
+         vs_api->tier0_origin ? vs_api->tier0_origin : vs_api;
+      struct hk_api_shader *fs_orig =
+         fs_api->tier0_origin ? fs_api->tier0_origin : fs_api;
+      const uint16_t border_sets =
+         (unlikely(vs_orig->border_source != NULL ||
+                   fs_orig->border_source != NULL) &&
+          p_atomic_read_relaxed(&pdev->border_emulation))
+            ? hk_descriptor_state_border_mask(pdev, &gfx->descriptors)
+            : 0;
+      const bool vs_need_border =
+         vs_orig->border_source != NULL &&
+         (vs_orig->border_set_mask & border_sets) != 0;
+      const bool fs_need_border =
+         fs_orig->border_source != NULL &&
+         (fs_orig->border_set_mask & border_sets) != 0;
+      const uint16_t minmax_sets =
+         (unlikely(vs_orig->minmax_source != NULL ||
+                   fs_orig->minmax_source != NULL) &&
+          p_atomic_read_relaxed(&pdev->minmax_emulation))
+            ? hk_descriptor_state_minmax_mask(pdev, &gfx->descriptors)
+            : 0;
+      const bool vs_need_minmax =
+         vs_orig->minmax_source != NULL &&
+         (vs_orig->minmax_set_mask & minmax_sets) != 0;
+      const bool fs_need_minmax =
+         fs_orig->minmax_source != NULL &&
+         (fs_orig->minmax_set_mask & minmax_sets) != 0;
+      bool needs_promote =
+         (unlikely(vs_orig->sparse_bda_source != NULL ||
+                   fs_orig->sparse_bda_source != NULL) &&
+          p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
+         (unlikely(vs_orig->lod_bias_source != NULL ||
+                   fs_orig->lod_bias_source != NULL) &&
+          (hk_api_shader_needs_lod_bias_twin_relaxed(pdev, vs_orig) ||
+           hk_api_shader_needs_lod_bias_twin_relaxed(pdev, fs_orig))) ||
+         (unlikely(vs_orig->long_texel_source != NULL ||
+                   fs_orig->long_texel_source != NULL) &&
+          (hk_api_shader_needs_long_texel_twin_relaxed(pdev, vs_orig) ||
+           hk_api_shader_needs_long_texel_twin_relaxed(pdev, fs_orig))) ||
+         (unlikely(vs_orig->store_window_source != NULL ||
+                   fs_orig->store_window_source != NULL) &&
+          (hk_api_shader_needs_store_window_twin_relaxed(pdev, vs_orig) ||
+           hk_api_shader_needs_store_window_twin_relaxed(pdev, fs_orig))) ||
+         vs_need_minmax || fs_need_minmax || vs_need_border || fs_need_border;
+      if (!needs_promote &&
+          unlikely(vs_orig->min_lod_source != NULL ||
+                   fs_orig->min_lod_source != NULL)) {
+         needs_promote =
+            hk_api_shader_needs_min_lod_twin_relaxed(pdev, vs_orig) ||
+            hk_api_shader_needs_min_lod_twin_relaxed(pdev, fs_orig);
+      }
+      if (unlikely(needs_promote)) {
+         struct hk_api_shader *vs_twin =
+            hk_resolve_emulation_twin_ex(dev, vs_orig, false, vs_need_border,
+                                         vs_need_minmax);
+         struct hk_api_shader *fs_twin =
+            vs_twin ? hk_resolve_emulation_twin_ex(dev, fs_orig, false,
+                                                   fs_need_border,
+                                                   fs_need_minmax)
+                    : NULL;
+         if (!vs_twin || !fs_twin)
+            return false;
+         if (!cmd->state.fs2cs.pending) {
+            if (vs_twin != vs_api)
+               hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, vs_twin);
+            if (fs_twin != fs_api)
+               hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_twin);
+            vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+            fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
+         } else {
+            vs_api = vs_twin;
+            fs_api = fs_twin;
+         }
       }
    }
 
@@ -908,6 +912,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       open_cs->pending_gfx_visibility_flush = false;
       open_cs->pending_gfx_visibility_alias = false;
       open_cs->pending_image_write_flush = false;
+      open_cs->pending_img_flush_bloom = 0;
       return false;
    }
 
@@ -2710,6 +2715,10 @@ hk_fs2cs_reset_agx2_compressed_meta(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .metadata_layer_stride_tl = layout->compression_layer_stride_B / 8,
          .metadata_width_tl = width_tl,
          .metadata_height_tl = height_tl,
+         .tile_x_off = 0,
+         .tile_y_off = 0,
+         .rect_width_tl = width_tl,
+         .rect_height_tl = height_tl,
       };
       if (!hk_fs2cs_dispatch_precomp_agx2(
              cmd, cs, width_tl, height_tl, 1,

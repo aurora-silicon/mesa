@@ -428,34 +428,157 @@ build_bda_vs(enum bda_use use)
 }
 
 static nir_shader *
-build_sampled_image_vs(void)
+build_sampled_image_dim_vs(enum glsl_sampler_dim dim)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "sampled image vs");
+      MESA_SHADER_VERTEX, &agx_nir_options, "sampled image dim vs");
    b.shader->info.internal = false;
 
    nir_variable *tex = nir_variable_create(
       b.shader, nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
-      "tex");
+      glsl_sampler_type(dim, false, false, GLSL_TYPE_FLOAT), "tex");
    tex->data.descriptor_set = 0;
    tex->data.binding = 0;
 
    nir_def *vid = nir_i2f32(&b, nir_load_vertex_id(&b));
    nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   const unsigned coord_comps = dim == GLSL_SAMPLER_DIM_1D ? 1 :
+                                dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
+   nir_def *coord = coord_comps == 1 ? vid :
+                    coord_comps == 2 ? nir_vec2(&b, vid, vid) :
+                                       nir_vec3(&b, vid, vid, vid);
    nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
    txl->op = nir_texop_txl;
-   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   txl->coord_components = 2;
+   txl->sampler_dim = dim;
+   txl->coord_components = coord_comps;
    txl->dest_type = nir_type_float32;
    txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
    txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
-   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vid, vid));
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
    txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
    nir_def_init(&txl->instr, &txl->def, 4, 32);
    nir_builder_instr_insert(&b, &txl->instr);
 
    emit_pos_out(&b, &txl->def);
+   return b.shader;
+}
+
+static nir_shader *
+build_sampled_image_vs(void)
+{
+   return build_sampled_image_dim_vs(GLSL_SAMPLER_DIM_2D);
+}
+
+static nir_shader *
+build_3d_plus_texel_buf_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "3d + texel buf vs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_3D, false, false, GLSL_TYPE_FLOAT),
+      "tex3d");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *tbuf = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_FLOAT),
+      "tbuf");
+   tbuf->data.descriptor_set = 0;
+   tbuf->data.binding = 1;
+
+   nir_def *vid_i = nir_load_vertex_id(&b);
+   nir_def *vid = nir_i2f32(&b, vid_i);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_3D;
+   txl->coord_components = 3;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec3(&b, vid, vid, vid));
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_deref_instr *buf_deref = nir_build_deref_var(&b, tbuf);
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->coord_components = 1;
+   txf->dest_type = nir_type_float32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &buf_deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, vid_i);
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   emit_pos_out(&b, nir_fadd(&b, &txl->def, &txf->def));
+   return b.shader;
+}
+
+static nir_shader *
+build_cs_image_store(struct fixture *f, enum glsl_sampler_dim dim,
+                     bool do_img_store, bool also_ssbo, bool also_bda)
+{
+   const enum agx_chip chip = f->pdev->dev.chip;
+   const nir_shader_compiler_options *opts =
+      hk_device_shader_ops.get_nir_options(&f->pdev->vk, MESA_SHADER_COMPUTE,
+                                           &vk_robustness_disabled);
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "cs store");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *val = nir_vec4(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)),
+                           nir_u2f32(&b, nir_channel(&b, gid, 1)),
+                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   if (do_img_store) {
+      nir_variable *img = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(dim, false, GLSL_TYPE_FLOAT), "dst_img");
+      img->data.descriptor_set = 0;
+      img->data.binding = 0;
+      img->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      nir_deref_instr *deref = nir_build_deref_var(&b, img);
+      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                nir_channel(&b, gid, 1),
+                                nir_channel(&b, gid, 2), nir_imm_int(&b, 0));
+      nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0), val,
+                            nir_imm_int(&b, 0), .image_dim = dim,
+                            .src_type = nir_type_float32,
+                            .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+   }
+   if (also_ssbo) {
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_ssbo_addr_has_map(chip), false);
+      const unsigned comps = nir_address_format_num_components(ssbo_fmt);
+      const unsigned bits = nir_address_format_bit_size(ssbo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0,
+         .binding = do_img_store ? 1 : 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, comps, bits, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
+         &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+      nir_store_deref(&b, deref, nir_channel(&b, gid, 0), 0x1);
+   }
+   if (also_bda) {
+      nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+      nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
+         &b, ptr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+      nir_store_deref(&b, deref, nir_channel(&b, gid, 0), 0x1);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
    return b.shader;
 }
 
@@ -724,6 +847,31 @@ compile_vs_via_ops(struct fixture *f, nir_shader *nir,
 }
 
 static struct hk_api_shader *
+compile_cs_via_ops(struct fixture *f, nir_shader *nir,
+                   struct hk_descriptor_set_layout *layout)
+{
+   hk_device_shader_ops.preprocess_nir(&f->pdev->vk, nir,
+                                       &vk_robustness_disabled);
+   CHECK(nir->info.io_lowered);
+   struct vk_descriptor_set_layout *layouts[1] = {
+      layout ? &layout->vk : NULL,
+   };
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_COMPUTE,
+      .nir = nir,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = layout ? 1 : 0,
+      .set_layouts = layout ? layouts : NULL,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &f->dev->vk, 1, &info, NULL, &f->dev->vk.enabled_features,
+      &f->dev->vk.alloc, &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+static struct hk_api_shader *
 round_trip(struct fixture *f, struct hk_api_shader *shader)
 {
    struct blob blob;
@@ -867,9 +1015,13 @@ check_chip(enum agx_chip chip)
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_ssbo_vs(chip), ssbo_layout);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_images_only);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_images);
+      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_img_dims == 0);
 
       struct hk_api_shader *copy = round_trip(&f, vs);
       CHECK(copy->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!copy->variants[HK_VS_VARIANT_HW].info.reads_external_images_only);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
       free(ssbo_layout);
@@ -881,40 +1033,67 @@ check_chip(enum agx_chip chip)
       const bool writes = use >= BDA_STORE;
       struct hk_api_shader *vs = compile_vs_via_ops(&f, build_bda_vs(use), NULL);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_images_only);
       struct hk_api_shader *copy = round_trip(&f, vs);
       CHECK(vs->cover_no_physical_writes == !writes);
       CHECK(copy->cover_no_physical_writes == !writes);
+      CHECK(!copy->variants[HK_VS_VARIANT_HW].info.reads_external_images_only);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
    }
 
-   /* 6. Sampled 2D image VS -> true. */
+   /* 6. Sampled 2D/3D/1D image VS -> reads_external_images_only == true and
+    *    exact reads_img_dims, preserved across serialize/deserialize. */
    {
+      const struct {
+         enum glsl_sampler_dim dim;
+         uint8_t expect_bit;
+      } dims[] = {
+         {GLSL_SAMPLER_DIM_2D, HK_IMG_DIM_2D},
+         {GLSL_SAMPLER_DIM_3D, HK_IMG_DIM_3D},
+         {GLSL_SAMPLER_DIM_1D, HK_IMG_DIM_1D},
+      };
       const VkDescriptorType tex_types[] = {
          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
       };
       struct hk_descriptor_set_layout *tex_layout =
          make_layout(&f, 1, tex_types);
-      struct hk_api_shader *vs =
-         compile_vs_via_ops(&f, build_sampled_image_vs(), tex_layout);
-      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
-      hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      for (unsigned i = 0; i < ARRAY_SIZE(dims); ++i) {
+         struct hk_api_shader *vs = compile_vs_via_ops(
+            &f, build_sampled_image_dim_vs(dims[i].dim), tex_layout);
+         const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+         CHECK(si->reads_external_memory);
+         CHECK(si->reads_images);
+         CHECK(si->reads_external_images_only);
+         CHECK(!si->reads_texel_buffers);
+         CHECK(si->reads_img_dims == dims[i].expect_bit);
+         struct hk_api_shader *copy = round_trip(&f, vs);
+         const struct hk_shader_info *ci = &copy->variants[HK_VS_VARIANT_HW].info;
+         CHECK(ci->reads_images && ci->reads_external_images_only);
+         CHECK(ci->reads_img_dims == dims[i].expect_bit);
+         hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      }
       free(tex_layout);
    }
 
-   /* 7. Storage 2D image load VS -> true. */
+   /* 7. Storage 2D image load VS -> pure image read with exact 2D dim. */
    {
       const VkDescriptorType img_types[] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
       struct hk_descriptor_set_layout *img_layout =
          make_layout(&f, 1, img_types);
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_storage_image_vs(), img_layout);
-      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+      CHECK(si->reads_external_memory);
+      CHECK(si->reads_images);
+      CHECK(si->reads_external_images_only);
+      CHECK(si->reads_img_dims == HK_IMG_DIM_2D);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
       free(img_layout);
    }
 
-   /* 8. Uniform texel buffer VS -> true. */
+   /* 8. Uniform texel buffer VS -> buffer read, NOT VkImage (reads_images=false). */
    {
       const VkDescriptorType tbuf_types[] = {
          VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -923,12 +1102,17 @@ check_chip(enum agx_chip chip)
          make_layout(&f, 1, tbuf_types);
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_uniform_texel_buffer_vs(), tbuf_layout);
-      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+      CHECK(si->reads_external_memory);
+      CHECK(si->reads_texel_buffers);
+      CHECK(!si->reads_images);
+      CHECK(si->reads_img_dims == 0);
+      CHECK(!si->reads_external_images_only);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
       free(tbuf_layout);
    }
 
-   /* 9. Storage texel buffer VS -> true. */
+   /* 9. Storage texel buffer VS -> buffer read, NOT VkImage. */
    {
       const VkDescriptorType ibuf_types[] = {
          VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
@@ -937,9 +1121,36 @@ check_chip(enum agx_chip chip)
          make_layout(&f, 1, ibuf_types);
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_storage_texel_buffer_vs(), ibuf_layout);
-      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+      CHECK(si->reads_external_memory);
+      CHECK(si->reads_texel_buffers);
+      CHECK(!si->reads_images);
+      CHECK(si->reads_img_dims == 0);
+      CHECK(!si->reads_external_images_only);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
       free(ibuf_layout);
+   }
+
+   /* 9b. 3D sampled image + uniform texel buffer VS -> reads_images=true with
+    *     strictly HK_IMG_DIM_3D (texel buffer must not pollute 2D), while
+    *     reads_external_images_only=false because of the texel buffer. */
+   {
+      const VkDescriptorType mixed_types[] = {
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      };
+      struct hk_descriptor_set_layout *mixed_layout =
+         make_layout(&f, 2, mixed_types);
+      struct hk_api_shader *vs =
+         compile_vs_via_ops(&f, build_3d_plus_texel_buf_vs(), mixed_layout);
+      const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+      CHECK(si->reads_external_memory);
+      CHECK(si->reads_images);
+      CHECK(si->reads_texel_buffers);
+      CHECK(si->reads_img_dims == HK_IMG_DIM_3D);
+      CHECK(!si->reads_external_images_only);
+      hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      free(mixed_layout);
    }
 
    /* 10. image_deref_samples_identical VS -> true (not misclassified as
@@ -950,12 +1161,94 @@ check_chip(enum agx_chip chip)
       ralloc_free(si_nir);
    }
 
-   /* 11. Ray-query VS -> true. */
+   /* 11. Ray-query VS -> true, NOT pure-image. */
    {
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_ray_query_vs(), NULL);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_images_only);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+   }
+
+   /* 11b. Compute pure-optimal-image write classification & writes_img_dims
+    *      (2D/3D positive + mixed SSBO/BDA/texel-buffer/pure-SSBO negative),
+    *      including shader binary serialize/deserialize round-trip. */
+   {
+      const VkDescriptorType img_only[] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+      const VkDescriptorType img_ssbo[] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      };
+      const VkDescriptorType tbuf_only[] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      };
+      const VkDescriptorType ssbo_only[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+      struct hk_descriptor_set_layout *l_img = make_layout(&f, 1, img_only);
+      struct hk_descriptor_set_layout *l_img_ssbo = make_layout(&f, 2, img_ssbo);
+      struct hk_descriptor_set_layout *l_tbuf = make_layout(&f, 1, tbuf_only);
+      struct hk_descriptor_set_layout *l_ssbo = make_layout(&f, 1, ssbo_only);
+
+      /* Pure 2D imageStore CS -> writes_optimal_images_only == true, 2D. */
+      struct hk_api_shader *cs2d = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_2D, true, false, false),
+         l_img);
+      const struct hk_shader_info *i2d = &hk_only_variant(cs2d)->info;
+      CHECK(i2d->writes_external_memory && i2d->writes_images);
+      CHECK(i2d->writes_optimal_images_only);
+      CHECK(i2d->writes_img_dims == HK_IMG_DIM_2D);
+      struct hk_api_shader *cs2d_rt = round_trip(&f, cs2d);
+      CHECK(hk_only_variant(cs2d_rt)->info.writes_optimal_images_only);
+      CHECK(hk_only_variant(cs2d_rt)->info.writes_img_dims == HK_IMG_DIM_2D);
+      hk_api_shader_destroy(&f.dev->vk, &cs2d_rt->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &cs2d->vk, &f.dev->vk.alloc);
+
+      /* Pure 3D imageStore CS -> writes_optimal_images_only == true, 3D. */
+      struct hk_api_shader *cs3d = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_3D, true, false, false),
+         l_img);
+      CHECK(hk_only_variant(cs3d)->info.writes_optimal_images_only);
+      CHECK(hk_only_variant(cs3d)->info.writes_img_dims == HK_IMG_DIM_3D);
+      hk_api_shader_destroy(&f.dev->vk, &cs3d->vk, &f.dev->vk.alloc);
+
+      /* Mixed 2D imageStore + SSBO store CS -> false. */
+      struct hk_api_shader *cs_mix_ssbo = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_2D, true, true, false),
+         l_img_ssbo);
+      CHECK(hk_only_variant(cs_mix_ssbo)->info.writes_external_memory);
+      CHECK(hk_only_variant(cs_mix_ssbo)->info.writes_images);
+      CHECK(hk_only_variant(cs_mix_ssbo)->info.writes_img_dims == HK_IMG_DIM_2D);
+      CHECK(!hk_only_variant(cs_mix_ssbo)->info.writes_optimal_images_only);
+      hk_api_shader_destroy(&f.dev->vk, &cs_mix_ssbo->vk, &f.dev->vk.alloc);
+
+      /* Mixed 2D imageStore + BDA global store CS -> false. */
+      struct hk_api_shader *cs_mix_bda = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_2D, true, false, true),
+         l_img);
+      CHECK(!hk_only_variant(cs_mix_bda)->info.writes_optimal_images_only);
+      hk_api_shader_destroy(&f.dev->vk, &cs_mix_bda->vk, &f.dev->vk.alloc);
+
+      /* Storage texel buffer imageStore CS -> false, writes_img_dims == 0. */
+      struct hk_api_shader *cs_tbuf = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_BUF, true, false, false),
+         l_tbuf);
+      CHECK(hk_only_variant(cs_tbuf)->info.writes_texel_buffers);
+      CHECK(hk_only_variant(cs_tbuf)->info.writes_img_dims == 0);
+      CHECK(!hk_only_variant(cs_tbuf)->info.writes_optimal_images_only);
+      hk_api_shader_destroy(&f.dev->vk, &cs_tbuf->vk, &f.dev->vk.alloc);
+
+      /* Pure SSBO store CS -> false. */
+      struct hk_api_shader *cs_ssbo = compile_cs_via_ops(
+         &f, build_cs_image_store(&f, GLSL_SAMPLER_DIM_2D, false, true, false),
+         l_ssbo);
+      CHECK(hk_only_variant(cs_ssbo)->info.writes_external_memory);
+      CHECK(!hk_only_variant(cs_ssbo)->info.writes_images);
+      CHECK(!hk_only_variant(cs_ssbo)->info.writes_optimal_images_only);
+      hk_api_shader_destroy(&f.dev->vk, &cs_ssbo->vk, &f.dev->vk.alloc);
+
+      free(l_img);
+      free(l_img_ssbo);
+      free(l_tbuf);
+      free(l_ssbo);
    }
 
    /* 12. Tier-1 background reopt, serialized recovery, and disk-cache reload

@@ -544,6 +544,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
           !strcmp(func->name, "libagx_dgc_select_actions") ||
           !strcmp(func->name, "libagx_dgc_widen_indices") ||
+          !strcmp(func->name, "libagx_dgc_draw_indexed") ||
           !strcmp(func->name, "libagx_build_dgc_vdm_batch");
 }
 

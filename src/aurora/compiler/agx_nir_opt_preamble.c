@@ -2613,117 +2613,476 @@ def_feeds_bounds_check(const nir_def *def, const nir_intrinsic_instr *desc,
    return false;
 }
 
-struct speculative_load_candidate {
-   nir_intrinsic_instr *load;
-   unsigned halves;
-   unsigned order;
-   float score;
+struct spec_promote_ctx {
+   const nir_opt_preamble_options *options;
+   BITSET_WORD *can_move;
+   unsigned alloc;
+   unsigned nonuniform_cf_nesting;
+   bool soft_fault;
+   struct set *promoted;
+   bool progress;
 };
 
-static int
-compare_speculative_candidates(const void *a, const void *b)
+static bool
+spec_src_can_move_cb(nir_src *src, void *state)
 {
-   const struct speculative_load_candidate *ca = a;
-   const struct speculative_load_candidate *cb = b;
-   if (ca->score > cb->score)
-      return -1;
-   if (ca->score < cb->score)
-      return 1;
-   return ca->order < cb->order ? -1 : (ca->order > cb->order ? 1 : 0);
+   const struct spec_promote_ctx *ctx = state;
+   return src->ssa->index < ctx->alloc &&
+          BITSET_TEST(ctx->can_move, src->ssa->index);
 }
 
-/* A load that moves takes its pointer with it, so one that then finds no slot
- * leaves the main program rebuilding that pointer from the descriptor. Allow
- * only what fits in the storage left free by everything that moves anyway,
- * admitting highest-priority loads first rather than blind NIR source order.
- */
 static bool
-allow_speculative_loads(nir_shader *nir,
-                        const nir_opt_preamble_options *options,
-                        unsigned free_halves, bool soft_fault,
-                        struct set *promoted)
+spec_can_move_srcs(nir_instr *instr, struct spec_promote_ctx *ctx)
 {
-   if (!free_halves)
+   return nir_foreach_src(instr, spec_src_can_move_cb, ctx);
+}
+
+static bool
+spec_can_move_intrinsic(nir_intrinsic_instr *instr,
+                        struct spec_promote_ctx *ctx)
+{
+   switch (instr->intrinsic) {
+   case nir_intrinsic_load_work_dim:
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_ray_launch_size:
+   case nir_intrinsic_load_is_indexed_draw:
+   case nir_intrinsic_load_viewport_scale:
+   case nir_intrinsic_load_user_clip_plane:
+   case nir_intrinsic_load_viewport_x_scale:
+   case nir_intrinsic_load_viewport_y_scale:
+   case nir_intrinsic_load_viewport_z_scale:
+   case nir_intrinsic_load_viewport_offset:
+   case nir_intrinsic_load_viewport_x_offset:
+   case nir_intrinsic_load_viewport_y_offset:
+   case nir_intrinsic_load_viewport_z_offset:
+   case nir_intrinsic_load_blend_const_color_a_float:
+   case nir_intrinsic_load_blend_const_color_b_float:
+   case nir_intrinsic_load_blend_const_color_g_float:
+   case nir_intrinsic_load_blend_const_color_r_float:
+   case nir_intrinsic_load_blend_const_color_rgba:
+   case nir_intrinsic_load_blend_const_color_aaaa8888_unorm:
+   case nir_intrinsic_load_blend_const_color_rgba8888_unorm:
+   case nir_intrinsic_load_line_width:
+   case nir_intrinsic_load_aa_line_width:
+   case nir_intrinsic_load_vbo_base_agx:
+      return true;
+
+   case nir_intrinsic_load_base_instance:
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_draw_id:
+      return ctx->options->drawid_uniform;
+
+   case nir_intrinsic_load_subgroup_size:
+   case nir_intrinsic_load_num_subgroups:
+      return ctx->options->subgroup_size_uniform;
+
+   case nir_intrinsic_load_workgroup_size:
+      return ctx->options->load_workgroup_size_allowed;
+
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_ballot_bitfield_extract:
+   case nir_intrinsic_ballot_find_lsb:
+   case nir_intrinsic_ballot_find_msb:
+   case nir_intrinsic_ballot_bit_count_reduce:
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_uniform:
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_constant:
+   case nir_intrinsic_load_sample_pos_from_id:
+   case nir_intrinsic_load_kernel_input:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_image_heap_levels:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_image_heap_samples:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_vulkan_resource_index:
+   case nir_intrinsic_vulkan_resource_reindex:
+   case nir_intrinsic_load_vulkan_descriptor:
+   case nir_intrinsic_load_ssbo_address:
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_sampler_agx:
+      return spec_can_move_srcs(&instr->instr, ctx);
+
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_heap_load:
+      if (ctx->options->no_textures)
+         return false;
+      FALLTHROUGH;
+   case nir_intrinsic_load_global_bounded:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_agx:
+      return (nir_intrinsic_access(instr) & ACCESS_CAN_REORDER) &&
+             spec_can_move_srcs(&instr->instr, ctx);
+
+   default:
+      return false;
+   }
+}
+
+static bool
+spec_can_move_instr(nir_instr *instr, struct spec_promote_ctx *ctx)
+{
+   if (ctx->nonuniform_cf_nesting > 0 && instr->type != nir_instr_type_phi &&
+       !nir_instr_can_speculate(instr))
       return false;
 
-   struct util_dynarray cands;
-   util_dynarray_init(&cands, NULL);
-   unsigned order = 0;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         if (block->cf_node.parent->type == nir_cf_node_function)
-            continue;
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-            const unsigned halves = load->def.num_components * 2u;
-            unsigned start;
-            nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
-            if (!desc ||
-                (!soft_fault && def_feeds_bounds_check(&load->def, desc, 0)) ||
-                (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) ||
-                halves > free_halves)
-               continue;
-
-            const float cost =
-               options->instr_cost_cb(&load->instr, options->cb_data);
-            struct speculative_load_candidate cand = {
-               .load = load,
-               .halves = halves,
-               .order = order++,
-               .score = cost / (float)halves,
-            };
-            util_dynarray_append(&cands, cand);
-         }
-      }
+   switch (instr->type) {
+   case nir_instr_type_tex: {
+      if (ctx->options->no_textures)
+         return false;
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (nir_tex_instr_has_implicit_derivative(tex) &&
+          tex->op != nir_texop_tex)
+         return false;
+      return spec_can_move_srcs(instr, ctx);
    }
-
-   const unsigned n =
-      util_dynarray_num_elements(&cands, struct speculative_load_candidate);
-   if (n > 1) {
-      qsort(cands.data, n, sizeof(struct speculative_load_candidate),
-            compare_speculative_candidates);
+   case nir_instr_type_alu:
+      return spec_can_move_srcs(instr, ctx);
+   case nir_instr_type_intrinsic:
+      return spec_can_move_intrinsic(nir_instr_as_intrinsic(instr), ctx);
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_deref: {
+      nir_deref_instr *deref = nir_instr_as_deref(instr);
+      if (deref->deref_type == nir_deref_type_var)
+         return deref->modes == nir_var_uniform ||
+                deref->modes == nir_var_mem_ubo;
+      return spec_can_move_srcs(instr, ctx);
    }
-
-   bool progress = false;
-   struct speculative_load_candidate *arr = cands.data;
-   for (unsigned i = 0; i < n && free_halves > 0; ++i) {
-      if (arr[i].halves > free_halves)
-         continue;
-      free_halves -= arr[i].halves;
-      nir_intrinsic_set_access(
-         arr[i].load, nir_intrinsic_access(arr[i].load) | ACCESS_CAN_SPECULATE);
-      _mesa_set_add(promoted, arr[i].load);
-      progress = true;
+   case nir_instr_type_phi: {
+      nir_cf_node *prev_node = nir_cf_node_prev(&instr->block->cf_node);
+      if (!prev_node || prev_node->type != nir_cf_node_if)
+         return false;
+      nir_if *nif = nir_cf_node_as_if(prev_node);
+      if (!spec_src_can_move_cb(&nif->condition, ctx))
+         return false;
+      return spec_can_move_srcs(instr, ctx);
    }
-
-   util_dynarray_fini(&cands);
-   return progress;
+   default:
+      return false;
+   }
 }
 
-static unsigned
-speculative_load_demand_halves(const nir_shader *nir, bool soft_fault)
+static bool
+spec_instr_may_abort_loop_header(const nir_instr *instr)
 {
-   unsigned demand = 0;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         if (block->cf_node.parent->type == nir_cf_node_function)
-            continue;
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            unsigned start;
-            nir_intrinsic_instr *desc = speculative_descriptor(intr, &start);
-            if (desc && !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
-                (soft_fault || !def_feeds_bounds_check(&intr->def, desc, 0)))
-               demand += intr->def.num_components * 2u;
-         }
+   switch (instr->type) {
+   case nir_instr_type_jump:
+   case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
+      return true;
+   case nir_instr_type_intrinsic:
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_terminate:
+      case nir_intrinsic_terminate_if:
+      case nir_intrinsic_demote:
+      case nir_intrinsic_demote_if:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static void
+spec_promote_instr(nir_instr *instr, struct spec_promote_ctx *ctx)
+{
+   nir_def *def = nir_instr_def(instr);
+   if (!def || def->index >= ctx->alloc)
+      return;
+
+   if (ctx->nonuniform_cf_nesting > 0 &&
+       instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+      unsigned start;
+      nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
+      if (desc &&
+          (ctx->soft_fault || !def_feeds_bounds_check(&load->def, desc, 0)) &&
+          !(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) &&
+          spec_can_move_srcs(instr, ctx)) {
+         nir_intrinsic_set_access(
+            load, nir_intrinsic_access(load) | ACCESS_CAN_SPECULATE);
+         _mesa_set_add(ctx->promoted, load);
+         BITSET_SET(ctx->can_move, def->index);
+         ctx->progress = true;
+         return;
       }
    }
-   return demand;
+
+   if (spec_can_move_instr(instr, ctx))
+      BITSET_SET(ctx->can_move, def->index);
+}
+
+static void
+spec_promote_cf_list(struct exec_list *list, struct spec_promote_ctx *ctx);
+
+static void
+spec_promote_loop(nir_loop *loop, struct spec_promote_ctx *ctx)
+{
+   nir_block *first = nir_loop_first_block(loop);
+   bool bumped = false;
+
+   nir_foreach_instr(instr, first) {
+      if (!bumped && spec_instr_may_abort_loop_header(instr)) {
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+      }
+      spec_promote_instr(instr, ctx);
+   }
+
+   for (nir_cf_node *node = nir_cf_node_next(&first->cf_node); node != NULL;
+        node = nir_cf_node_next(node)) {
+      if (!bumped && node->type == nir_cf_node_loop) {
+         spec_promote_loop(nir_cf_node_as_loop(node), ctx);
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+         continue;
+      }
+      if (!bumped) {
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+      }
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node))
+            spec_promote_instr(instr, ctx);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool uniform = spec_src_can_move_cb(&nif->condition, ctx);
+         if (!uniform)
+            ctx->nonuniform_cf_nesting++;
+         spec_promote_cf_list(&nif->then_list, ctx);
+         spec_promote_cf_list(&nif->else_list, ctx);
+         if (!uniform)
+            ctx->nonuniform_cf_nesting--;
+      } else if (node->type == nir_cf_node_loop) {
+         spec_promote_loop(nir_cf_node_as_loop(node), ctx);
+      }
+   }
+
+   if (!exec_list_is_empty(&loop->continue_list)) {
+      if (!bumped) {
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+      }
+      spec_promote_cf_list(&loop->continue_list, ctx);
+   }
+
+   if (bumped)
+      ctx->nonuniform_cf_nesting--;
+}
+
+static void
+spec_promote_cf_list(struct exec_list *list, struct spec_promote_ctx *ctx)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node))
+            spec_promote_instr(instr, ctx);
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool uniform = spec_src_can_move_cb(&nif->condition, ctx);
+         if (!uniform)
+            ctx->nonuniform_cf_nesting++;
+         spec_promote_cf_list(&nif->then_list, ctx);
+         spec_promote_cf_list(&nif->else_list, ctx);
+         if (!uniform)
+            ctx->nonuniform_cf_nesting--;
+         break;
+      }
+      case nir_cf_node_loop:
+         spec_promote_loop(nir_cf_node_as_loop(node), ctx);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+/* Mark bounds-guardable speculative buffer-descriptor loads inside non-uniform
+ * control flow (matching nir_opt_preamble's nonuniform_cf_nesting) as
+ * ACCESS_CAN_SPECULATE so trial preamble allocation, post-preamble pressure
+ * feedback, and value sharing see them alongside non-speculative candidates
+ * even when the uniform budget is saturated.
+ *
+ * Loads enclosed solely by movable uniform ifs (or an unconditional loop
+ * header under uniform CF) already move into the preamble via uniform-if
+ * reconstruction with zero speculation; leaving them unpromoted avoids
+ * collapsing reconstructed uniform ifs and adding spurious AGX_ZERO_PAGE_ADDRESS
+ * guards.
+ */
+static bool
+promote_all_speculative_loads(nir_shader *nir,
+                              const nir_opt_preamble_options *options,
+                              bool soft_fault, struct set *promoted)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl || impl->ssa_alloc == 0)
+      return false;
+
+   BITSET_WORD *can_move = BITSET_CALLOC(impl->ssa_alloc);
+   if (!can_move)
+      return false;
+
+   struct spec_promote_ctx ctx = {
+      .options = options,
+      .can_move = can_move,
+      .alloc = impl->ssa_alloc,
+      .nonuniform_cf_nesting = 0,
+      .soft_fault = soft_fault,
+      .promoted = promoted,
+      .progress = false,
+   };
+
+   spec_promote_cf_list(&impl->body, &ctx);
+   free(can_move);
+   return ctx.progress;
+}
+
+struct feeds_preamble_ctx {
+   BITSET_WORD *feeds;
+   unsigned alloc;
+};
+
+static bool
+mark_src_feeds_preamble_cb(nir_src *src, void *state)
+{
+   struct feeds_preamble_ctx *ctx = state;
+   if (src->ssa->index < ctx->alloc)
+      BITSET_SET(ctx->feeds, src->ssa->index);
+   return true;
+}
+
+static bool
+mark_feeds_preamble_cf_list(struct exec_list *list,
+                            const BITSET_WORD *stayed_in_main,
+                            struct feeds_preamble_ctx *ctx)
+{
+   bool any_reconstructed = false;
+
+   foreach_list_typed_reverse(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr_reverse(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def || def->index >= ctx->alloc)
+               continue;
+            if (!BITSET_TEST(stayed_in_main, def->index))
+               BITSET_SET(ctx->feeds, def->index);
+            if (!BITSET_TEST(ctx->feeds, def->index))
+               continue;
+
+            nir_foreach_src(instr, mark_src_feeds_preamble_cb, ctx);
+            if (instr->type == nir_instr_type_phi) {
+               nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+               if (prev && prev->type == nir_cf_node_if) {
+                  nir_if *nif = nir_cf_node_as_if(prev);
+                  if (nif->condition.ssa->index < ctx->alloc)
+                     BITSET_SET(ctx->feeds, nif->condition.ssa->index);
+               }
+            } else if (!nir_instr_can_speculate(instr)) {
+               any_reconstructed = true;
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool child_reconstructed = false;
+         child_reconstructed |=
+            mark_feeds_preamble_cf_list(&nif->else_list, stayed_in_main, ctx);
+         child_reconstructed |=
+            mark_feeds_preamble_cf_list(&nif->then_list, stayed_in_main, ctx);
+         if (child_reconstructed && nif->condition.ssa->index < ctx->alloc)
+            BITSET_SET(ctx->feeds, nif->condition.ssa->index);
+         any_reconstructed |= child_reconstructed;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         any_reconstructed |=
+            mark_feeds_preamble_cf_list(&loop->continue_list, stayed_in_main,
+                                        ctx);
+         any_reconstructed |=
+            mark_feeds_preamble_cf_list(&loop->body, stayed_in_main, ctx);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   return any_reconstructed;
+}
+
+/* Strip ACCESS_CAN_SPECULATE from any promoted speculative load that stayed in
+ * main during the trial pass unless BOTH (a) it feeds a hoisted preamble
+ * expression and (b) its descriptor base pointer was already exported during
+ * the trial pass. Restoring ACCESS_CAN_SPECULATE when the base pointer stayed
+ * in main exposes the base pointer as a staying main() consumer so the pointer
+ * is exported cleanly rather than rebuilt from the descriptor, while preserving
+ * speculation on dual-use staying loads whose base pointer is already exported
+ * and whose uniform consumers were hoisted into the preamble.
+ */
+static bool
+prune_stayed_speculative_loads(nir_shader *nir, struct set *promoted,
+                               const BITSET_WORD *stayed_in_main,
+                               unsigned stayed_alloc)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   const unsigned alloc = impl ? MIN2(impl->ssa_alloc, stayed_alloc) : 0u;
+   BITSET_WORD *feeds_preamble = alloc > 0 ? BITSET_CALLOC(alloc) : NULL;
+   if (feeds_preamble) {
+      struct feeds_preamble_ctx fctx = {
+         .feeds = feeds_preamble,
+         .alloc = alloc,
+      };
+      mark_feeds_preamble_cf_list(&impl->body, stayed_in_main, &fctx);
+   }
+
+   set_foreach(promoted, entry) {
+      nir_intrinsic_instr *load = (nir_intrinsic_instr *)entry->key;
+      const unsigned idx = load->def.index;
+      if (idx >= stayed_alloc || !BITSET_TEST(stayed_in_main, idx))
+         continue;
+
+      const unsigned addr_idx = load->src[0].ssa->index;
+      const bool base_exported =
+         addr_idx < stayed_alloc && !BITSET_TEST(stayed_in_main, addr_idx);
+      const bool keep_for_preamble =
+         base_exported && feeds_preamble && idx < alloc &&
+         BITSET_TEST(feeds_preamble, idx);
+      if (!keep_for_preamble) {
+         nir_intrinsic_set_access(
+            load, nir_intrinsic_access(load) & ~ACCESS_CAN_SPECULATE);
+         _mesa_set_remove(promoted, entry);
+      }
+   }
+
+   free(feeds_preamble);
+   return promoted->entries > 0;
 }
 
 static unsigned
@@ -2787,7 +3146,7 @@ analyze_preamble_trial(nir_shader *nir,
       *stayed_in_main_out = NULL;
       if (stayed_alloc_out)
          *stayed_alloc_out = 0u;
-      if (clone_to_orig && free_halves < sat_threshold) {
+      if (clone_to_orig && free_halves <= sat_threshold) {
          const unsigned words = BITSET_WORDS(orig_alloc);
          BITSET_WORD *stayed = calloc(words, sizeof(BITSET_WORD));
          if (stayed) {
@@ -2811,14 +3170,6 @@ analyze_preamble_trial(nir_shader *nir,
    free(clone_to_orig);
    ralloc_free(clone);
    return free_halves;
-}
-
-static unsigned
-free_preamble_halves(nir_shader *nir,
-                     const nir_opt_preamble_options *options,
-                     const unsigned *sizes)
-{
-   return analyze_preamble_trial(nir, options, sizes, 0u, NULL, NULL);
 }
 
 /* What stayed in the main program must not be flattened past its branch now.
@@ -5088,11 +5439,6 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       nir->info.stage == MESA_SHADER_COMPUTE ||
       nir->info.stage == MESA_SHADER_VERTEX ||
       nir->info.stage == MESA_SHADER_MESH;
-   const unsigned spec_demand =
-      allow_speculative_stage ? speculative_load_demand_halves(nir, soft_fault)
-                              : 0u;
-   bool have_free_halves = false;
-   unsigned cached_free_halves = 0;
    BITSET_WORD *hot_pressure_mid = NULL;
    BITSET_WORD *hot_pressure_peak = NULL;
 
@@ -5139,10 +5485,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
        * reserving the trailing 12 halves below 512 for the fragment epilog
        * tail; 504 halves for compute/vertex) while preserving any caller
        * cap (including the 476-half fog reserve) and reserving room below
-       * AGX_NUM_UNIFORMS (512) for hot promoted constants on compute/vertex. */
+       * each stage's uniform ceiling for hot promoted constants. */
       const bool agx3c_expanded_stage =
          nir->info.stage == MESA_SHADER_COMPUTE ||
          nir->info.stage == MESA_SHADER_VERTEX;
+      const bool agx3c_const_reserve_stage =
+         agx3c_expanded_stage || nir->info.stage == MESA_SHADER_FRAGMENT;
       if (agx3c_expanded_stage)
          options.preamble_storage_size[nir_preamble_class_general] = 504;
       else if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -5152,12 +5500,16 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
                  max_general_uniforms);
-      if (agx3c_expanded_stage) {
+      if (agx3c_const_reserve_stage) {
          const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
-         if (const_reserve && AGX_NUM_UNIFORMS > const_reserve) {
+         const unsigned promote_limit =
+            nir->info.stage == MESA_SHADER_FRAGMENT
+               ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+               : AGX_NUM_UNIFORMS;
+         if (const_reserve && promote_limit > const_reserve) {
             options.preamble_storage_size[nir_preamble_class_general] =
                MIN2(options.preamble_storage_size[nir_preamble_class_general],
-                    AGX_NUM_UNIFORMS - const_reserve);
+                    promote_limit - const_reserve);
          }
       }
       nir_divergence_analysis(nir);
@@ -5175,8 +5527,27 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
    }
 
+   bool speculative = false;
+   struct set *promoted_speculative = NULL;
+   /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
+    * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
+    * in vertex, fragment, compute and mesh shaders can compete directly in
+    * preamble allocation across all generations. Promote after
+    * surviving_branches() so branch-survival analysis reflects staying loads. */
+   if (allow_speculative_stage) {
+      promoted_speculative = _mesa_pointer_set_create(NULL);
+      speculative = promote_all_speculative_loads(
+         nir, &options, soft_fault, promoted_speculative);
+      if (!speculative) {
+         _mesa_set_destroy(promoted_speculative, NULL);
+         promoted_speculative = NULL;
+      }
+   }
+
    if (agx3b || agx3c_non_g18g) {
-      const unsigned sat_threshold = 16u + spec_demand;
+      const unsigned sat_threshold = 16u;
+      const unsigned collect_threshold =
+         speculative ? UINT_MAX : sat_threshold - 1u;
       /* Re-budgeting saturated preambles around pre-scheduling NIR live peaks
        * targets fragment and compute shaders with long divergent shading
        * bodies; vertex shaders have flat transform/varying-export live sets
@@ -5185,13 +5556,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       const bool use_hot_pressure =
          nir->info.stage == MESA_SHADER_FRAGMENT ||
          nir->info.stage == MESA_SHADER_COMPUTE;
+      const bool need_stayed = use_hot_pressure || speculative;
       BITSET_WORD *stayed_in_main = NULL;
       unsigned stayed_alloc = 0;
-      cached_free_halves = analyze_preamble_trial(
-         nir, &options, sizes, sat_threshold,
-         use_hot_pressure ? &stayed_in_main : NULL,
-         use_hot_pressure ? &stayed_alloc : NULL);
-      have_free_halves = true;
+      unsigned cached_free_halves = analyze_preamble_trial(
+         nir, &options, sizes, collect_threshold,
+         need_stayed ? &stayed_in_main : NULL,
+         need_stayed ? &stayed_alloc : NULL);
       bool saturated = cached_free_halves < sat_threshold;
       if (saturated) {
          bool compacted = false;
@@ -5208,33 +5579,39 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
             stayed_in_main = NULL;
             stayed_alloc = 0;
             cached_free_halves = analyze_preamble_trial(
-               nir, &options, sizes, sat_threshold,
-               use_hot_pressure ? &stayed_in_main : NULL,
-               use_hot_pressure ? &stayed_alloc : NULL);
+               nir, &options, sizes, collect_threshold,
+               need_stayed ? &stayed_in_main : NULL,
+               need_stayed ? &stayed_alloc : NULL);
             saturated = cached_free_halves < sat_threshold;
          }
-         if (saturated && stayed_in_main) {
+         if (saturated && use_hot_pressure && stayed_in_main) {
             compute_hot_pressure_defs(nir, stayed_in_main, stayed_alloc,
                                       &weight_ctx, &hot_pressure_mid,
                                       &hot_pressure_peak);
+            if (speculative && (hot_pressure_mid || hot_pressure_peak)) {
+               free(stayed_in_main);
+               stayed_in_main = NULL;
+               stayed_alloc = 0;
+               analyze_preamble_trial(nir, &options, sizes, UINT_MAX,
+                                      &stayed_in_main, &stayed_alloc);
+            }
          }
       }
+      if (speculative && stayed_in_main) {
+         speculative = prune_stayed_speculative_loads(
+            nir, promoted_speculative, stayed_in_main, stayed_alloc);
+      }
       free(stayed_in_main);
-   }
-
-   bool speculative = false;
-   struct set *promoted_speculative = NULL;
-   /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
-    * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
-    * in vertex, fragment, compute and mesh shaders can be hoisted into the
-    * preamble across all generations. */
-   if (spec_demand > 0) {
-      promoted_speculative = _mesa_pointer_set_create(NULL);
-      const unsigned free_halves =
-         have_free_halves ? cached_free_halves
-                          : free_preamble_halves(nir, &options, sizes);
-      speculative = allow_speculative_loads(nir, &options, free_halves,
-                                            soft_fault, promoted_speculative);
+   } else if (speculative) {
+      BITSET_WORD *stayed_in_main = NULL;
+      unsigned stayed_alloc = 0;
+      analyze_preamble_trial(nir, &options, sizes, UINT_MAX, &stayed_in_main,
+                             &stayed_alloc);
+      if (stayed_in_main) {
+         speculative = prune_stayed_speculative_loads(
+            nir, promoted_speculative, stayed_in_main, stayed_alloc);
+      }
+      free(stayed_in_main);
    }
 
    NIR_PASS(progress, nir, nir_opt_preamble, &options, sizes);
@@ -5975,36 +6352,166 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    if (!any_high_handle && !any_high_flag)
       return false;
 
-   /* Handles first, those of the least conditional samples first, then
-    * flags, the most used first, then everything else in its current
-    * order. */
+   /* Sort slots by ascending original base so non-priority slots preserve
+    * nir_opt_preamble's descending benefit order (keeping the hottest 32-bit
+    * uniforms in the low <256 uniform file). */
+   for (unsigned i = 1; i < n; ++i) {
+      struct preamble_slot tmp = slots[i];
+      unsigned j = i;
+      while (j > 0 && slots[j - 1].base > tmp.base) {
+         slots[j] = slots[j - 1];
+         --j;
+      }
+      slots[j] = tmp;
+   }
+
+   /* Handles first (least conditional first), then flags (most used first),
+    * then 2-aligned non-priority slots in original benefit order (keeping hot
+    * 32-bit operands in the low uniform file), and finally 4-aligned
+    * non-priority slots (such as 64-bit load bases that read across u0..u508).
+    * Grouping 4-aligned slots together eliminates interleaved alignment padding
+    * that would otherwise grow saturated preambles past limit. */
    unsigned max_depth = 0;
    for (unsigned i = 0; i < n; ++i) {
       if (slots[i].handle)
          max_depth = MAX2(max_depth, slots[i].depth);
    }
-   uint16_t order[512];
-   unsigned placed = 0;
+
+   uint16_t handles[512], flags[512], rest4[512], rest2[512];
+   unsigned n_handles = 0, n_flags = 0, n_rest4 = 0, n_rest2 = 0;
    for (unsigned depth = 0; depth <= max_depth; ++depth) {
       for (unsigned i = 0; i < n; ++i) {
          if (slots[i].handle && slots[i].depth == depth)
-            order[placed++] = i;
+            handles[n_handles++] = i;
       }
    }
-   const unsigned first_flag = placed;
    for (unsigned i = 0; i < n; ++i) {
       if (slots[i].handle || !slots[i].flag)
          continue;
-      unsigned at = placed++;
-      while (at > first_flag && slots[order[at - 1]].flag < slots[i].flag) {
-         order[at] = order[at - 1];
+      unsigned at = n_flags++;
+      while (at > 0 && slots[flags[at - 1]].flag < slots[i].flag) {
+         flags[at] = flags[at - 1];
          --at;
       }
-      order[at] = i;
+      flags[at] = i;
    }
    for (unsigned i = 0; i < n; ++i) {
-      if (!slots[i].handle && !slots[i].flag)
-         order[placed++] = i;
+      if (slots[i].handle || slots[i].flag)
+         continue;
+      if (slots[i].align >= 4)
+         rest4[n_rest4++] = i;
+      else
+         rest2[n_rest2++] = i;
+   }
+
+   bool used[512] = {false};
+   uint16_t order[512];
+   unsigned placed = 0;
+   unsigned cur = ALIGN_POT(reserved, 2);
+
+   /* If reserved ends at 2 mod 4 and handles exist, pull one odd-pair slot
+    * ahead of handles to avoid a 2-half alignment gap. */
+   if ((cur & 2) && n_handles > 0) {
+      int pick = -1;
+      for (unsigned i = 0; i < n_flags; ++i) {
+         if (slots[flags[i]].align == 2 && (slots[flags[i]].pad_size & 2)) {
+            pick = flags[i];
+            break;
+         }
+      }
+      if (pick < 0) {
+         for (unsigned i = 0; i < n_rest2; ++i) {
+            if (slots[rest2[i]].pad_size & 2) {
+               pick = rest2[i];
+               break;
+            }
+         }
+      }
+      if (pick >= 0) {
+         used[pick] = true;
+         order[placed++] = pick;
+         cur += slots[pick].pad_size;
+      }
+   }
+
+   for (unsigned i = 0; i < n_handles; ++i) {
+      const uint16_t idx = handles[i];
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+
+   int last_odd_flag_pos = -1;
+   for (unsigned i = 0; i < n_flags; ++i) {
+      const uint16_t idx = flags[i];
+      if (used[idx])
+         continue;
+      if (slots[idx].align >= 4 && (cur & 2)) {
+         for (unsigned j = 0; j < n_rest2; ++j) {
+            const uint16_t ridx = rest2[j];
+            if (!used[ridx] && (slots[ridx].pad_size & 2)) {
+               used[ridx] = true;
+               order[placed++] = ridx;
+               cur += slots[ridx].pad_size;
+               break;
+            }
+         }
+      }
+      if (slots[idx].align >= 4)
+         last_odd_flag_pos = -1;
+      else if (slots[idx].pad_size & 2)
+         last_odd_flag_pos = (int)placed;
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+
+   int last_odd_rest2_pos = -1;
+   for (unsigned i = 0; i < n_rest2; ++i) {
+      const uint16_t idx = rest2[i];
+      if (used[idx])
+         continue;
+      if (slots[idx].pad_size & 2)
+         last_odd_rest2_pos = (int)placed;
+      used[idx] = true;
+      order[placed++] = idx;
+      cur += slots[idx].pad_size;
+   }
+
+   /* If rest4 would start at 2 mod 4, defer the single lowest-priority
+    * odd-pair rest2 slot (or flag, only if needed to avoid overflow) until
+    * after rest4 so rest4 starts 4-half aligned with zero padding. */
+   int deferred_slot = -1;
+   if (n_rest4 > 0 && (cur & 2)) {
+      if (last_odd_rest2_pos >= 0) {
+         deferred_slot = order[last_odd_rest2_pos];
+         for (unsigned p = (unsigned)last_odd_rest2_pos; p + 1 < placed; ++p)
+            order[p] = order[p + 1];
+         placed--;
+         cur -= slots[deferred_slot].pad_size;
+      } else if (last_odd_flag_pos >= 0) {
+         unsigned rest4_sum = 0;
+         for (unsigned i = 0; i < n_rest4; ++i)
+            rest4_sum += slots[rest4[i]].pad_size;
+         if (ALIGN_POT(cur, 4) + rest4_sum > limit) {
+            deferred_slot = order[last_odd_flag_pos];
+            for (unsigned p = (unsigned)last_odd_flag_pos; p + 1 < placed; ++p)
+               order[p] = order[p + 1];
+            placed--;
+            cur -= slots[deferred_slot].pad_size;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < n_rest4; ++i) {
+      const uint16_t idx = rest4[i];
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+   if (deferred_slot >= 0) {
+      order[placed++] = (uint16_t)deferred_slot;
+      cur += slots[deferred_slot].pad_size;
    }
    assert(placed == n);
 
@@ -6015,11 +6522,64 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
       slot->new_base = next;
       next += slot->pad_size;
    }
-   /* Alignment can grow the layout by a few halves; stay below the launch's
-    * copies and in the hardware's uniform file. */
-   if (next > limit)
-      return false;
-   *allocated_inout = MAX2(allocated, next);
+   if (next > limit) {
+      /* Even zero-waste repacking exceeded limit (for example, uncoalesced
+       * 1-half slots whose rounded pad_size exceeds exports_end). Fall back
+       * to zero-growth in-place swaps of high handles/flags with low
+       * same-size non-priority slots. */
+      for (unsigned i = 0; i < n; ++i)
+         slots[i].new_base = slots[i].base;
+      bool swapped_any = false;
+      bool swapped[512] = {false};
+      for (unsigned i = 0; i < n_handles; ++i) {
+         const uint16_t hi = handles[i];
+         if (slots[hi].base <= AGX3_SMP_HANDLE_MAX_HALF)
+            continue;
+         for (unsigned j = 0; j < n; ++j) {
+            if (swapped[j] || slots[j].handle || slots[j].flag)
+               continue;
+            if (slots[j].base <= AGX3_SMP_HANDLE_MAX_HALF &&
+                slots[j].size == slots[hi].size &&
+                slots[j].pad_size == slots[hi].pad_size &&
+                (slots[j].base % slots[hi].align) == 0 &&
+                (slots[hi].base % slots[j].align) == 0) {
+               const uint16_t tmp = slots[hi].new_base;
+               slots[hi].new_base = slots[j].new_base;
+               slots[j].new_base = tmp;
+               swapped[j] = true;
+               swapped_any = true;
+               break;
+            }
+         }
+      }
+      for (unsigned i = 0; i < n_flags; ++i) {
+         const uint16_t fi = flags[i];
+         if (slots[fi].base + slots[fi].pad_size <= AGX3_FLAG_LOW_FILE_END)
+            continue;
+         for (unsigned j = 0; j < n; ++j) {
+            if (swapped[j] || slots[j].handle || slots[j].flag)
+               continue;
+            if (slots[j].base + slots[fi].pad_size <= AGX3_FLAG_LOW_FILE_END &&
+                slots[j].size == slots[fi].size &&
+                slots[j].pad_size == slots[fi].pad_size &&
+                (slots[j].base % slots[fi].align) == 0 &&
+                (slots[fi].base % slots[j].align) == 0) {
+               const uint16_t tmp = slots[fi].new_base;
+               slots[fi].new_base = slots[j].new_base;
+               slots[j].new_base = tmp;
+               swapped[j] = true;
+               swapped_any = true;
+               break;
+            }
+         }
+      }
+      if (!swapped_any)
+         return false;
+   } else if (exports_end == allocated) {
+      *allocated_inout = next;
+   } else {
+      *allocated_inout = MAX2(allocated, next);
+   }
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {

@@ -87,6 +87,9 @@ struct hk_buffer {
    bool ro_shadow_lock_init;
    simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
+   /* Exact page-range direct binding record in dev->sparse_alias when bound
+    * without a dedicated VA (!buffer->va). */
+   struct hk_sparse_direct_bind sparse_direct_bind;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
     * for exact ALIAS_BIT image att_bloom (hk_sync.c). Tree linkage and
@@ -96,11 +99,16 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
 
-   /* Live binding link on linear_alias_mem->linear_alias_buffers for
+   /* Live binding link and 128B-quantized byte-range node on
+    * linear_alias_mem->linear_alias_buffers / linear_alias_buf_tree for
     * linear-shader-image / buffer memory-alias tracking, guarded by
     * hk_device::linear_alias_lock. */
    struct hk_device_memory *linear_alias_mem;
    struct list_head linear_alias_link;
+   struct uinterval_node linear_alias_node;
+   uint64_t linear_alias_lo;
+   uint64_t linear_alias_hi;
+   bool linear_alias_bounded;
 
    struct hk_fa_cover_reject *cover_reject;
 

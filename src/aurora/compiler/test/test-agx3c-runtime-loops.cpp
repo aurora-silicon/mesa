@@ -1979,18 +1979,30 @@ TEST(M5NarrowBarriers, Subgroup0ReductionTail)
 /* A buffer flag read before a shared-memory barrier and written after it, by
  * a 64-wide workgroup with no shared traffic around the barrier: the
  * rendezvous orders the read before the write across subgroups, so it keeps
- * workgroup scope. A read-only (reorderable) read cannot observe the write:
- * then the barrier is narrowed. */
+ * workgroup scope for mutable or potentially aliased NonWritable loads. A
+ * restrict NonWritable load or constant load cannot observe the write: then
+ * the barrier is narrowed. */
 TEST(M5NarrowBarriers, Subgroup0OtherMemoryOrdered)
 {
-   for (bool readonly : {false, true}) {
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = compute_shader("flag");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.shared_size = 4;
       nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
-      nir_def *flag =
-         nir_load_global(&b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .access = readonly ? RO_ACCESS : (gl_access_qualifier)0,
-                         .align_mul = 4);
+      nir_def *flag = NULL;
+      if (mode == 3) {
+         flag = nir_load_global_constant(
+            &b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      } else {
+         gl_access_qualifier acc =
+            mode == 0 ? (gl_access_qualifier)0
+            : mode == 1 ? RO_ACCESS
+                        : (gl_access_qualifier)(RO_ACCESS | ACCESS_RESTRICT);
+         flag = nir_load_global(
+            &b, 1, 32, buffer_address(&b, nir_imm_int(&b, 0)), .access = acc,
+            .align_mul = 4);
+      }
       nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
       nir_push_if(&b, nir_ieq_imm(&b, t, 63));
@@ -2003,7 +2015,7 @@ TEST(M5NarrowBarriers, Subgroup0OtherMemoryOrdered)
       nir_validate_shader(b.shader, "flag barrier");
       mesa_scope scope;
       barrier_scopes(b.shader, &scope, 1);
-      EXPECT_EQ(scope, readonly ? SCOPE_SUBGROUP : SCOPE_WORKGROUP) << "readonly " << readonly;
+      EXPECT_EQ(scope, mode >= 2 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP) << "mode " << mode;
       ralloc_free(b.shader);
    }
 }

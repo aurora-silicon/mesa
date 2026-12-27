@@ -263,14 +263,25 @@ test_native_ft1(void)
       bool dest_cache;
       uint8_t bytes[8];
    } witnesses[] = {
-      {2, 0, 1, AGX3_ALU_HINT_NONE, false,
+      {2, 0, 1u << 5, AGX3_ALU_HINT_NONE, false,
        {0xa7, 0x05, 0x56, 0x02, 0x02, 0x00, 0x4c, 0x04}},
-      {0, 0, 0, AGX3_ALU_HINT_CACHE, true,
+      {0, 0, 0, AGX3_ALU_HINT_DISCARD, true,
        {0xa7, 0x05, 0x54, 0x00, 0x03, 0x00, 0x5c, 0x04}},
-      {6, 0, 1, AGX3_ALU_HINT_DISCARD, true,
+      {6, 0, 1u << 5, AGX3_ALU_HINT_CACHE, true,
        {0xa7, 0x05, 0x56, 0x06, 0x03, 0x00, 0x4e, 0x04}},
-      {6, 4, 1, AGX3_ALU_HINT_DISCARD, true,
+      {6, 2, 1u << 5, AGX3_ALU_HINT_CACHE, true,
        {0xa7, 0x05, 0x56, 0x06, 0x03, 0x04, 0x4e, 0x04}},
+      /* High registers (bit 7 in byte 6 bit 0) and shifted low 7 bits in byte 5. */
+      {26, 26, 0, AGX3_ALU_HINT_CACHE, true,
+       {0xa7, 0x05, 0x54, 0x1a, 0x03, 0x34, 0x4e, 0x04}},
+      {26, 24, 0, AGX3_ALU_HINT_CACHE, true,
+       {0xa7, 0x05, 0x54, 0x1a, 0x03, 0x30, 0x4e, 0x04}},
+      {128, 128, 0, AGX3_ALU_HINT_DISCARD, true,
+       {0xa7, 0x05, 0x54, 0x80, 0x03, 0x00, 0x5d, 0x04}},
+      {136, 152, 1u << 0, AGX3_ALU_HINT_DISCARD, true,
+       {0xa7, 0x15, 0x54, 0x88, 0x03, 0x30, 0x5d, 0x04}},
+      {190, 190, 1u << 1, AGX3_ALU_HINT_CACHE, false,
+       {0xa7, 0x25, 0x54, 0xbe, 0x02, 0x7c, 0x4f, 0x04}},
    };
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    for (unsigned i = 0; i < sizeof(witnesses) / sizeof(witnesses[0]); ++i) {
@@ -279,22 +290,63 @@ test_native_ft1(void)
                               witnesses[i].hint, witnesses[i].dest_cache,
                               witnesses[i].wait, bytes, &len));
       assert(len == 8 && !memcmp(bytes, witnesses[i].bytes, len));
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_ft1, fields) >= 0);
+      assert(fields[2] == witnesses[i].dest);
+      assert(fields[11] == (uint64_t)witnesses[i].dest_cache);
+      assert(fields[16] == witnesses[i].src);
+      assert(fields[25] == (witnesses[i].hint == AGX3_ALU_HINT_CACHE));
+      assert(fields[27] == (witnesses[i].hint == AGX3_ALU_HINT_DISCARD));
+      for (unsigned s = 0; s < 6; ++s)
+         assert(fields[31 + s] == !!(witnesses[i].wait & (1u << s)));
    }
 
-   /* This exact post-RA shape is the vkQuake update_lightmap use. */
-   assert(agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 26,
-                           AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
-   assert(len == 8 &&
-          !memcmp(bytes,
-                  (uint8_t[]){0xa7, 0x05, 0x54, 0x1a,
-                              0x03, 0x1a, 0x5c, 0x04},
-                  8));
+   /* Verify parity with AGX3B cbs (identical encoding except byte 0 opcode),
+    * all six scoreboard wait slots 0..5, all hints, and high sources >= 128. */
+   static const uint16_t regs[] = {0, 2, 24, 126, 128, 152, 190};
+   static const uint16_t waits[] = {0, 1, 2, 4, 8, 16, 32, 0x3f};
+   for (unsigned ri = 0; ri < sizeof(regs) / sizeof(regs[0]); ++ri) {
+      const uint16_t src = regs[ri];
+      const uint16_t dest = regs[(ri + 2) % (sizeof(regs) / sizeof(regs[0]))];
+      for (unsigned h = 0; h <= AGX3_ALU_HINT_CACHE; ++h) {
+         for (unsigned wi = 0; wi < sizeof(waits) / sizeof(waits[0]); ++wi) {
+            uint8_t cbs[AGX3_ALU_MAX_LENGTH], cbs_len;
+            assert(agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                    (enum agx3_alu_hint)h, (ri & 1) != 0,
+                                    waits[wi], bytes, &len));
+            assert(agx3_alu_popcount(AGX_ISA_ENCODING_AGX3B, dest, src, false,
+                                     (enum agx3_alu_hint)h, (ri & 1) != 0,
+                                     waits[wi], cbs, &cbs_len));
+            assert(len == 8 && cbs_len == 8);
+            assert(bytes[0] == 0xa7 && cbs[0] == 0x27);
+            assert(!memcmp(bytes + 1, cbs + 1, 7));
+
+            uint64_t fields[AGX3_MAX_FIELDS] = {0};
+            assert(agx3_decode(&agx3b_table, bytes, len, AGX3_MN_ft1,
+                               fields) >= 0);
+            assert(fields[2] == dest);
+            assert(fields[11] == (uint64_t)((ri & 1) != 0));
+            assert(fields[16] == src);
+            assert(fields[25] == (h == AGX3_ALU_HINT_CACHE));
+            assert(fields[27] == (h == AGX3_ALU_HINT_DISCARD));
+            for (unsigned s = 0; s < 6; ++s)
+               assert(fields[31 + s] == !!(waits[wi] & (1u << s)));
+            assert(fields[39] == 0 && fields[40] == 0 && fields[41] == 0);
+         }
+      }
+   }
 
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 27, 26,
                             AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 26,
                             AGX3_ALU_HINT_CACHE, true, 64, bytes, &len));
    assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 27,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 192, 26,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 192,
+                            AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+   assert(!agx3_alu_ft1_u32(AGX_ISA_ENCODING_AGX3B, 26, 254,
                             AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
 }
 

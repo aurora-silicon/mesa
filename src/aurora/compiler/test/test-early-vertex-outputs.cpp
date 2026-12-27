@@ -17,6 +17,7 @@
 extern "C" {
 #include "agx3_vary_core.h"
 #include "agx_compile.h"
+#include "agx_compiler.h"
 #include "agx_nir.h"
 }
 
@@ -478,6 +479,233 @@ TEST_F(EarlyVertexOutputs, OtherRegisterFilesCompileCleanly)
       free(part.binary);
       ralloc_free(nir);
    }
+}
+
+static nir_shader *
+build_252h_dense_sample_and_varying_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "dense-sample-varying-vs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0);
+
+   nir_def *vbuf = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *mbuf = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *iid = nir_load_instance_id(&b);
+
+   /* Compute 40 varying components (80 halves) on the entry spine before a
+    * dense multi-texture block + conditional matrix load, pushing live
+    * pressure well above 104 halves unless early vertex outputs hoists the
+    * spine while keeping the dense texture block overlapped. */
+   nir_def *vbase = nir_u2u64(&b, nir_imul_imm(&b, vid, 64));
+   nir_def *pos = nir_load_global(&b, 4, 32, nir_iadd(&b, vbuf, vbase),
+                                  .align_mul = 16);
+   nir_def *base_a = nir_load_global(
+      &b, 4, 32, nir_iadd(&b, vbuf, nir_iadd_imm(&b, vbase, 16)),
+      .align_mul = 16);
+   nir_def *base_b = nir_load_global(
+      &b, 4, 32, nir_iadd(&b, vbuf, nir_iadd_imm(&b, vbase, 32)),
+      .align_mul = 16);
+   std::vector<nir_def *> spine_vals;
+   for (unsigned v = 0; v < 10; ++v) {
+      nir_def *k = nir_imm_float(&b, 0.125f * (v + 1));
+      nir_def *scaled = nir_ffma(&b, base_a, k, base_b);
+      for (unsigned ch = 0; ch < 4; ++ch)
+         spine_vals.push_back(nir_channel(&b, scaled, ch));
+   }
+
+   /* Dense block of 8 independent texture fetches accumulated into pos. */
+   nir_def *tex_acc = pos;
+   nir_def *u0 = nir_u2f32(&b, vid);
+   for (unsigned t = 0; t < 8; ++t) {
+      nir_def *uv = nir_vec2(
+         &b, nir_fadd_imm(&b, u0, 0.0625f * (t + 1)),
+         nir_imm_float(&b, 0.125f * (t + 1)));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->texture_index = t % 4;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      tex_acc = nir_fadd(&b, tex_acc, &tex->def);
+   }
+
+   nir_def *m_rows[4];
+   nir_push_if(&b, nir_ult(&b, iid, limit));
+   {
+      nir_def *m_then[4];
+      for (unsigned r = 0; r < 4; ++r) {
+         nir_def *moff =
+            nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, iid, 64), r * 16));
+         m_then[r] = nir_load_global(&b, 4, 32, nir_iadd(&b, mbuf, moff),
+                                     .align_mul = 16);
+      }
+      nir_push_else(&b, NULL);
+      nir_def *m_else[4];
+      for (unsigned r = 0; r < 4; ++r) {
+         float id[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+         id[r] = 1.0f;
+         m_else[r] = nir_imm_vec4(&b, id[0], id[1], id[2], id[3]);
+      }
+      nir_pop_if(&b, NULL);
+      for (unsigned r = 0; r < 4; ++r)
+         m_rows[r] = nir_if_phi(&b, m_then[r], m_else[r]);
+   }
+
+   for (unsigned r = 0; r < 4; ++r) {
+      nir_def *d = nir_fdot4(&b, tex_acc, m_rows[r]);
+      nir_store_uvs_agx(&b, d, nir_imm_intN_t(&b, r, 16));
+   }
+   for (unsigned i = 0; i < spine_vals.size(); ++i)
+      nir_store_uvs_agx(&b, spine_vals[i], nir_imm_intN_t(&b, 4 + i, 16));
+
+   return b.shader;
+}
+
+TEST_F(EarlyVertexOutputs, DenseSampleVertexPreservesSampleOverlapsOn252HalfFiles)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_shader *nir = build_252h_dense_sample_and_varying_vs();
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 16;
+
+      agx_nir_lower_texture_for_generation(nir, 10);
+      agx_preprocess_nir_g17p(nir);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 104u);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_EQ(part.info.stats.loop_cf_drains, 0u);
+      EXPECT_GT(part.info.nonloop_sample_overlaps, 0u);
+
+      free(part.binary);
+      ralloc_free(nir);
+   }
+}
+
+static struct agx_shader_info
+make_early_vs_info(unsigned nr_gprs, unsigned instrs, unsigned native,
+                   unsigned carriers, unsigned nm, unsigned ns)
+{
+   struct agx_shader_info info = {};
+   info.nr_gprs = nr_gprs;
+   info.stats.instrs = instrs;
+   info.stats.native = native;
+   info.stats.carriers = carriers;
+   info.nonloop_mem_overlaps = nm;
+   info.nonloop_sample_overlaps = ns;
+   return info;
+}
+
+TEST_F(EarlyVertexOutputs, BetterPredicateBudgetsCarriersAndCumulativeGrowthOn252Half)
+{
+   /* Clean multi-tier lift with +1/+2 carriers and modest native growth
+    * within slack must be accepted, while +3 carriers is rejected. */
+   const struct agx_shader_info orig =
+      make_early_vs_info(184, 1158, 1291, 0, 76, 25);
+   struct agx_shader_info cand_ok =
+      make_early_vs_info(128, 1169, 1303, 1, 76, 25);
+   EXPECT_TRUE(
+      agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig, &orig, &cand_ok));
+
+   struct agx_shader_info cand_two_car =
+      make_early_vs_info(128, 1169, 1303, 2, 76, 25);
+   EXPECT_TRUE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig, &orig,
+                                                &cand_two_car));
+
+   struct agx_shader_info cand_three_car =
+      make_early_vs_info(128, 1169, 1303, 3, 76, 25);
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig, &orig,
+                                                 &cand_three_car));
+
+   /* Step-over-step carrier reduction (2 -> 1) on a single-tier lift with
+    * modest native growth within slack must be accepted, while +2 carriers on
+    * a single-tier step is rejected. */
+   const struct agx_shader_info base_step1 =
+      make_early_vs_info(144, 1406, 1555, 2, 87, 25);
+   const struct agx_shader_info orig_step1 =
+      make_early_vs_info(184, 1418, 1566, 0, 69, 24);
+   struct agx_shader_info cand_drop_car =
+      make_early_vs_info(136, 1427, 1575, 1, 87, 25);
+   EXPECT_TRUE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig_step1,
+                                                &base_step1, &cand_drop_car));
+
+   struct agx_shader_info cand_single_two_car =
+      make_early_vs_info(112, 1190, 1320, 3, 76, 25);
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(
+      AGX3C_NUM_REGS, &orig, &cand_ok, &cand_single_two_car));
+
+   /* When step 0 shrinks instructions, step 1 must not be penalized below
+    * orig's instruction baseline; cumulative growth beyond slack is rejected. */
+   const struct agx_shader_info orig_dip =
+      make_early_vs_info(160, 1151, 1286, 3, 71, 25);
+   const struct agx_shader_info base_dip =
+      make_early_vs_info(128, 1114, 1247, 2, 71, 25);
+   struct agx_shader_info cand_recover =
+      make_early_vs_info(112, 1154, 1288, 2, 71, 25);
+   EXPECT_TRUE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig_dip,
+                                                &base_dip, &cand_recover));
+
+   struct agx_shader_info cand_bloat =
+      make_early_vs_info(104, 1300, 1450, 1, 76, 25);
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig,
+                                                 &cand_ok, &cand_bloat));
+
+   /* Follow-on single-tier step preserving base's memory overlap after a
+    * multi-tier step 0 (within 10% of orig) is accepted, while losing sample
+    * overlap or adding spills is rejected. */
+   const struct agx_shader_info orig_nm =
+      make_early_vs_info(184, 1298, 1444, 1, 85, 25);
+   const struct agx_shader_info base_nm =
+      make_early_vs_info(128, 1243, 1390, 2, 83, 25);
+   struct agx_shader_info cand_nm_ok =
+      make_early_vs_info(112, 1274, 1421, 2, 84, 25);
+   EXPECT_TRUE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig_nm,
+                                                &base_nm, &cand_nm_ok));
+
+   struct agx_shader_info cand_ns_drop = cand_nm_ok;
+   cand_ns_drop.nonloop_sample_overlaps = 24;
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig_nm,
+                                                 &base_nm, &cand_ns_drop));
+
+   struct agx_shader_info cand_spill = cand_nm_ok;
+   cand_spill.stats.spills = 1;
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3C_NUM_REGS, &orig_nm,
+                                                 &base_nm, &cand_spill));
+}
+
+TEST_F(EarlyVertexOutputs, BetterPredicatePreservesStrict192HalfPolicy)
+{
+   const struct agx_shader_info orig =
+      make_early_vs_info(104, 400, 440, 0, 20, 4);
+   struct agx_shader_info cand_clean =
+      make_early_vs_info(72, 410, 450, 0, 20, 4);
+   EXPECT_TRUE(agx3_early_vertex_outputs_better(AGX3B_NUM_REGS, &orig, &orig,
+                                                &cand_clean));
+
+   struct agx_shader_info cand_extra_car = cand_clean;
+   cand_extra_car.stats.carriers = 1;
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3B_NUM_REGS, &orig, &orig,
+                                                 &cand_extra_car));
+
+   struct agx_shader_info cand_extra_cf = cand_clean;
+   cand_extra_cf.stats.cf_drains = 1;
+   EXPECT_FALSE(agx3_early_vertex_outputs_better(AGX3B_NUM_REGS, &orig, &orig,
+                                                 &cand_extra_cf));
 }
 
 } /* namespace */

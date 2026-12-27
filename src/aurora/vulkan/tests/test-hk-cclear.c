@@ -1212,13 +1212,148 @@ test_layout_hidden_storage_image(void)
           !strcmp(cb[0].pass.miss, "reachable"));
 
    /* (h) Cross-CB: CB0 clears with layout_hidden=true, CB1 runs compute
-    * shader before pass -> cross-CB never carries layout_hidden, must load. */
+    * shader with NO exposing barrier before pass (in COLOR_ATTACHMENT_OPTIMAL)
+    * -> cross-CB layout_hidden succeeds, sets chosen_hidden=true, and bypasses
+    * m5_shader_writes_memory unless cclear_hidden_blocked is set. */
    setup_hidden_storage_clear(0, 0, true);
+   hk_zclear_write_shader(&cb[1].cmd);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1 && !cb[1].pass.miss && cb[1].pass.chosen_hidden);
+   cb[1].render.m5_shader_writes_memory = true;
+   assert(hk_cclear_background(&cb[1].render) == cb[1].pass.chosen);
+   cb[1].render.cclear_hidden_blocked = true;
+   assert(hk_cclear_background(&cb[1].render) == &cb[1].render.cr.bg.main);
+   cb[1].render.cclear_hidden_blocked = false;
+   cb[1].render.m5_shader_writes_memory = false;
+
+   /* (h1) Cross-CB: exposing barrier in CB1 (COLOR_ATTACHMENT -> GENERAL)
+    * before compute shader -> rejected, must load. */
+   setup_hidden_storage_clear(0, 0, true);
+   {
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&img[0]),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_cclear_note_barrier(&cb[1].cmd, &dep);
+   }
    hk_zclear_write_shader(&cb[1].cmd);
    assert(pass(1, 0) == 1);
    submit(2);
    assert(!starts(1) && cb[1].pass.miss &&
           !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* (h2) Cross-CB: pass uses GENERAL layout in CB1 after compute shader ->
+    * attachment layout does not hide storage, must load. */
+   setup_hidden_storage_clear(0, 0, true);
+   hk_zclear_write_shader(&cb[1].cmd);
+   {
+      VkRenderingAttachmentInfo att = attachment(0);
+      att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      VkRenderingInfo ri = rendering(&att, 1);
+      hk_cclear_begin_rendering(&cb[1].cmd, &ri);
+      assert(cb[1].cmd.cclear.pending_count == 1);
+      cb[1].pass = (struct hk_cclear_pass){
+         .base_usc = 0x1000,
+         .count = 1,
+         .rt = {0},
+         .layers = {cb[1].cmd.cclear.pending[0]},
+         .programs = cb[1].programs,
+      };
+      cb[1].programs[0].usc = 0x2000;
+      cb[1].cmd.cclear.passes = &cb[1].pass;
+      cb[1].cmd.cclear.pending_count = 0;
+      cb[1].render.type = HK_CS_VDM;
+      cb[1].render.cmd = &cb[1].cmd;
+      cb[1].render.cr.bg.main.usc = 0x1000;
+      cb[1].render.cclear = &cb[1].pass;
+      list_addtail(&cb[1].render.node, &cb[1].cmd.control_streams);
+   }
+   submit(2);
+   assert(!starts(1) && cb[1].pass.miss &&
+          !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* (h3) Cross-CB: image_va_alias_gen bump invalidates cross-CB hidden. */
+   setup_hidden_storage_clear(0, 0, true);
+   hk_zclear_write_shader(&cb[1].cmd);
+   assert(pass(1, 0) == 1);
+   p_atomic_inc(&dev.image_va_alias_gen);
+   submit(2);
+   assert(!starts(1) && cb[1].pass.miss &&
+          !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* (h4) Cross-CB 3-CB chain: intermediate CB1 exposes image -> CB2 rejects. */
+   setup_hidden_storage_clear(0, 0, true);
+   {
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&img[0]),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_cclear_note_barrier(&cb[1].cmd, &dep);
+   }
+   hk_zclear_write_shader(&cb[2].cmd);
+   assert(pass(2, 0) == 1);
+   submit(3);
+   assert(!starts(2) && cb[2].pass.miss &&
+          !strcmp(cb[2].pass.miss, "reachable"));
+
+   /* (h5) Cross-CB 3-CB chain: intermediate CB1 has storage buffer barrier
+    * (exposes all) -> CB2 rejects. */
+   setup_hidden_storage_clear(0, 0, true);
+   {
+      VkBufferMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bar,
+      };
+      hk_cclear_note_barrier(&cb[1].cmd, &dep);
+   }
+   hk_zclear_write_shader(&cb[2].cmd);
+   assert(pass(2, 0) == 1);
+   submit(3);
+   assert(!starts(2) && cb[2].pass.miss &&
+          !strcmp(cb[2].pass.miss, "reachable"));
+
+   /* (h6) Without layout_hidden (cleared in GENERAL, no shader), chosen_hidden
+    * is false so m5_shader_writes_memory forces fallback to bg.main. */
+   setup_hidden_storage_clear(0, 0, false);
+   assert(pass(0, 0) == 1);
+   submit(1);
+   assert(starts(0) == 1 && !cb[0].pass.chosen_hidden);
+   cb[0].render.m5_shader_writes_memory = true;
+   assert(hk_cclear_background(&cb[0].render) == &cb[0].render.cr.bg.main);
+   cb[0].render.m5_shader_writes_memory = false;
 
    /* (i) Cross-CB: CB0 clears with layout_hidden=true and runs compute shader
     * in CB0, CB1 renders with NO CB1 shader -> starts while alias_gen matches,
@@ -1243,6 +1378,157 @@ test_layout_hidden_storage_image(void)
           !strcmp(cb[0].pass.miss, "reachable"));
 }
 
+static void
+test_multilayer_and_mip0_cclear(void)
+{
+   for (unsigned comp = 0; comp < 2; ++comp) {
+      reset();
+      const uint64_t layer_stride = UINT64_C(0x100000);
+      const uint64_t mip1_off = UINT64_C(0xc0000);
+      const uint64_t meta_off = comp ? UINT64_C(0x600000) : 0;
+      const uint64_t meta_stride = comp ? UINT64_C(0x10000) : 0;
+      const uint64_t meta_mip1 = comp ? UINT64_C(0xc000) : 0;
+
+      img[0].vk.mip_levels = 2;
+      img[0].vk.array_layers = 6;
+      img[0].planes[0].layout = (struct ail_layout){
+         .width_px = 512,
+         .height_px = 512,
+         .depth_px = 6,
+         .levels = 2,
+         .sample_count_sa = 1,
+         .format = PIPE_FORMAT_R32_UINT,
+         .tiling = AIL_TILING_TWIDDLED,
+         .compressed = comp != 0,
+         .layer_stride_B = layer_stride,
+         .metadata_offset_B = meta_off,
+         .compression_layer_stride_B = meta_stride,
+         .level_offsets_B = {0, mip1_off, layer_stride},
+         .level_offsets_compressed_B = {0, meta_mip1, meta_stride},
+         .size_B = comp ? meta_off + 6 * meta_stride : 6 * layer_stride,
+      };
+      img[0].vk.extent = (VkExtent3D){512, 512, 1};
+
+      struct hk_image_view face_views[3];
+      struct hk_image_view mip1_view;
+      for (unsigned f = 0; f < 3; ++f) {
+         face_views[f] = view[0];
+         face_views[f].vk.base_mip_level = 0;
+         face_views[f].vk.level_count = 1;
+         face_views[f].vk.base_array_layer = f;
+         face_views[f].vk.layer_count = 1;
+      }
+      mip1_view = face_views[0];
+      mip1_view.vk.base_mip_level = 1;
+
+      /* Clear face 0 and face 1 to SEVEN in CB0. */
+      hk_cclear_fills_begin(&cb[0].cmd);
+      hk_cclear_note_clear_layer_ex(&cb[0].cmd, &img[0], 0, PIPE_FORMAT_NONE,
+                                    &SEVEN, false, false, false, 0, false);
+      hk_cclear_note_clear_layer_ex(&cb[0].cmd, &img[0], 1, PIPE_FORMAT_NONE,
+                                    &SEVEN, false, false, false, 0, false);
+      hk_cclear_fills_end(&cb[0].cmd);
+
+      /* Writing face 1 in CB1 must NOT invalidate face 0, and CB2 loads face 0
+       * while CB3 loads mip 1 (rejected). */
+      const uint64_t f1_lo = img[0].planes[0].addr + layer_stride;
+      compute(1, f1_lo, f1_lo + mip1_off);
+
+      /* Pass on face 0 in CB2 -> starts from SEVEN. */
+      {
+         VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&face_views[0]),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {512, 512},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         hk_cclear_begin_rendering(&cb[2].cmd, &ri);
+         assert(cb[2].cmd.cclear.pending_count == 1);
+         cb[2].pass = (struct hk_cclear_pass){
+            .base_usc = 0x1000,
+            .count = 1,
+            .rt = {0},
+            .layers = {cb[2].cmd.cclear.pending[0]},
+            .programs = cb[2].programs,
+         };
+         cb[2].programs[0].usc = 0x2000;
+         cb[2].cmd.cclear.passes = &cb[2].pass;
+         cb[2].cmd.cclear.pending_count = 0;
+         cb[2].render.type = HK_CS_VDM;
+         cb[2].render.cmd = &cb[2].cmd;
+         cb[2].render.cr.bg.main.usc = 0x1000;
+         cb[2].render.cclear = &cb[2].pass;
+         list_addtail(&cb[2].render.node, &cb[2].cmd.control_streams);
+      }
+      /* Pass on face 1 in CB3 -> invalidated by CB1's write to face 1! */
+      {
+         VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&face_views[1]),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {512, 512},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         hk_cclear_begin_rendering(&cb[3].cmd, &ri);
+         assert(cb[3].cmd.cclear.pending_count == 1);
+         cb[3].pass = (struct hk_cclear_pass){
+            .base_usc = 0x1000,
+            .count = 1,
+            .rt = {0},
+            .layers = {cb[3].cmd.cclear.pending[0]},
+            .programs = cb[3].programs,
+         };
+         cb[3].programs[0].usc = 0x2000;
+         cb[3].cmd.cclear.passes = &cb[3].pass;
+         cb[3].cmd.cclear.pending_count = 0;
+         cb[3].render.type = HK_CS_VDM;
+         cb[3].render.cmd = &cb[3].cmd;
+         cb[3].render.cr.bg.main.usc = 0x1000;
+         cb[3].render.cclear = &cb[3].pass;
+         list_addtail(&cb[3].render.node, &cb[3].cmd.control_streams);
+      }
+      /* Pass on mip 1 in CB4 -> rejected (only mip 0 is tracked). */
+      {
+         VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&mip1_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {256, 256},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         hk_cclear_begin_rendering(&cb[4].cmd, &ri);
+         assert(cb[4].cmd.cclear.pending_count == 0);
+      }
+
+      submit(5);
+      assert(starts(2) == 1 && !cb[2].pass.miss);
+      assert(memcmp(&cb[2].pass.layers[0].value, &SEVEN, sizeof(SEVEN)) == 0);
+      assert(!starts(3));
+   }
+}
+
 int
 main(void)
 {
@@ -1260,6 +1546,7 @@ main(void)
    test_program_budget();
    test_pre_gfx_internal_scope();
    test_layout_hidden_storage_image();
+   test_multilayer_and_mip0_cclear();
    puts("ok");
    return 0;
 }

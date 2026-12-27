@@ -1956,14 +1956,14 @@ render_pack_chain(
       if (left[k][sq].cut)
          chain.cut = left[k][sq].cut;
    }
-   if (req->prior & HK_SYNC_XFER_MEM) {
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_XFER_MEM)) {
       const struct hk_sync_dep *copies = &left[util_logbase2(HK_SYNC_XFER)][sq];
       if (copies->prior & (HK_SYNC_GFX | HK_SYNC_COMPUTE))
          chain.prior |= HK_SYNC_GFX_MEM;
       if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
          chain.cut = copies->cut;
    }
-   if (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM)) {
       u_foreach_bit(k, HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) {
          const struct hk_sync_dep *compute = &left[k][sq];
          chain.prior |= hk_sync_vertex_prior(compute->prior);
@@ -1998,7 +1998,7 @@ render_pack_add_vertex_images(struct hk_cs *cs, unsigned sq, uint16_t prior,
    const bool known = !cs->sync.vtx_img_unsafe;
    const bool any_image = !vdm_img_bloom || vdm_img_bloom == UINT64_MAX;
    if (sq == HK_SYNC_VDM &&
-       (known || (any_image && hk_sync_stream_excl_ok(&cs->sync))))
+       (known || (any_image && hk_sync_stream_readonly_ta_ok(&cs->sync))))
       cs->sync.dep_ta_img_prior |= prior;
    else if (sq == HK_SYNC_CDM && known && cdm_img_bloom != UINT64_MAX &&
             !(cdm_img_bloom & cs->sync.vtx_img_bloom))
@@ -2008,15 +2008,20 @@ render_pack_add_vertex_images(struct hk_cs *cs, unsigned sq, uint16_t prior,
 }
 
 static void
-render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                             const struct hk_cmd_buffer *source,
-                             const uint16_t *preceding_kinds)
+render_pack_fold_bridge_reqs(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, const uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
-   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const uint16_t carry =
+      suffix ? suffix->carry : hk_sync_full_kinds(cs->sync.kind);
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
-      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
-      hk_sync_stream_vtx_gates(&cs->sync);
+      suffix ? suffix->ta_carry
+             : (cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+                (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+                hk_sync_stream_vtx_gates(&cs->sync));
+   const bool vtx_indirect =
+      suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
       hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
@@ -2056,7 +2061,7 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (ireq->cut || (sq == HK_SYNC_VDM &&
                            (ichain.cut || (ireq->prior & *preceding_kinds))))
             packet->sync.req_vtx_indirect[HK_SYNC_VDM].cut = cs;
-         if (cs->sync.vtx_indirect) {
+         if (vtx_indirect) {
             hk_sync_dep_merge_prior(&cs->sync.dep[sq], ichain.prior,
                                     ichain.rpack_vdm_img_bloom);
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ichain.prior,
@@ -2068,10 +2073,70 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       source->sync.buf_barrier_skipped_gfx_img;
 }
 
+static void
+render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
+                                    struct hk_cs *cs,
+                                    const struct hk_cmd_buffer *source)
+{
+   packet->state.uses_events |= source->state.uses_events;
+   packet->qcopy_had_untracked_host_xfer |=
+      source->qcopy_had_untracked_host_xfer;
+   const struct hk_cclear_state *sc = &source->cclear;
+   if (sc->expose_all || sc->expose_range_count) {
+      if (cs->zclear.depth.hidden_intact) {
+         const struct hk_zclear_layer *l = &cs->zclear.depth.layer;
+         if (sc->expose_all ||
+             hk_cclear_ranges_overlap(sc->expose_ranges,
+                                      sc->expose_range_count, l->data.lo,
+                                      l->data.hi, l->meta.lo, l->meta.hi))
+            cs->zclear.depth.hidden_intact = false;
+      }
+      if (cs->zclear.stencil.hidden_intact) {
+         const struct hk_zclear_layer *l = &cs->zclear.stencil.layer;
+         if (sc->expose_all ||
+             hk_cclear_ranges_overlap(sc->expose_ranges,
+                                      sc->expose_range_count, l->data.lo,
+                                      l->data.hi, l->meta.lo, l->meta.hi))
+            cs->zclear.stencil.hidden_intact = false;
+      }
+      if (cs->cclear && !cs->cclear_hidden_blocked) {
+         if (sc->expose_all) {
+            cs->cclear_hidden_blocked = true;
+         } else {
+            for (unsigned i = 0; i < cs->cclear->count; ++i) {
+               if (!(cs->cclear->chosen_rts & BITFIELD_BIT(cs->cclear->rt[i])))
+                  continue;
+               const struct hk_cclear_layer *l = &cs->cclear->layers[i];
+               if (hk_cclear_ranges_overlap(sc->expose_ranges,
+                                            sc->expose_range_count, l->lo,
+                                            l->hi, l->meta_lo, l->meta_hi)) {
+                  cs->cclear_hidden_blocked = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   if (sc->att_only_expose_all_gen)
+      packet->cclear.att_only_expose_all_gen++;
+   if (source->zclear.wrote_unknown_gen)
+      packet->zclear.wrote_unknown_gen++;
+   for (uint8_t r = 0; r < sc->att_only_expose_count; ++r) {
+      if (packet->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
+         packet->cclear.att_only_expose_all_gen++;
+         break;
+      }
+      packet->cclear
+         .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+         sc->att_only_expose_ranges[r];
+   }
+}
+
 void
-hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                                const struct hk_cmd_buffer *source,
-                                uint16_t *preceding_kinds)
+hk_render_pack_add_empty_bridge_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;
@@ -2081,13 +2146,24 @@ hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       packet->qcopy_xfer_mem_barrier_gen++;
    if (source->qcopy_xfer_exec_barrier_gen)
       packet->qcopy_xfer_exec_barrier_gen++;
-   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   render_pack_fold_bridge_clear_state(packet, cs, source);
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds, suffix);
 }
 
 void
-hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                         const struct hk_cmd_buffer *source,
-                         uint16_t *preceding_kinds)
+hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                                const struct hk_cmd_buffer *source,
+                                uint16_t *preceding_kinds)
+{
+   hk_render_pack_add_empty_bridge_suffix(packet, cs, source, preceding_kinds,
+                                          NULL);
+}
+
+void
+hk_render_pack_add_ts_cb_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;
@@ -2113,12 +2189,21 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
 
-   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   render_pack_fold_bridge_clear_state(packet, cs, source);
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds, suffix);
    if (source->qcopy_xfer_mem_barrier_gen)
       packet->qcopy_xfer_mem_barrier_gen++;
    if (source->qcopy_xfer_exec_barrier_gen)
       packet->qcopy_xfer_exec_barrier_gen++;
    *preceding_kinds |= HK_SYNC_STAMP;
+}
+
+void
+hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                         const struct hk_cmd_buffer *source,
+                         uint16_t *preceding_kinds)
+{
+   hk_render_pack_add_ts_cb_suffix(packet, cs, source, preceding_kinds, NULL);
 }
 
 bool
@@ -2259,6 +2344,9 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint64_t att_bloom = 0;
    uint64_t read_img_bloom = 0;
    uint64_t vtx_img_bloom = 0;
+   uint8_t att_img_dims = 0;
+   bool att_img_dims_unknown = false;
+   uint8_t vtx_img_dims = 0;
    bool vtx_img_full = false;
    bool atts_exact = true;
    bool any_atts = false;
@@ -2289,8 +2377,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       zls_elided_any |= item->render_pack_zls_elided_aspects;
       vtx_img_unsafe |= item->sync.vtx_img_unsafe;
       att_bloom |= item->sync.att_bloom;
+      if (item->sync.att_img_dims)
+         att_img_dims |= item->sync.att_img_dims;
+      else if (item->sync.att_bloom)
+         att_img_dims_unknown = true;
       read_img_bloom |= item->sync.read_img_bloom;
       vtx_img_bloom |= item->sync.vtx_img_bloom;
+      if (item->sync.vtx_images)
+         vtx_img_dims |= item->sync.vtx_img_dims ?: HK_IMG_DIM_ALL;
       vtx_img_full |= item->sync.vtx_img_full;
       /* As hk_sync_merge() joins two streams of a command buffer: the
        * packet writes what any member writes, and only what every member
@@ -2390,8 +2484,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_indirect = vtx_indirect;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
+   cs->sync.att_img_dims = att_img_dims_unknown ? HK_IMG_DIM_ALL : att_img_dims;
    cs->sync.read_img_bloom = read_img_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
+   cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
@@ -2404,6 +2500,21 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->layer_zero_draws = 0;
    cs->layer_zero_unknown = false;
    cs->m5_shader_writes_memory = false;
+   cs->cclear_hidden_blocked = first->cclear_hidden_blocked;
+   cs->dead_clear = NULL;
+   cs->eot_stored_mask = first->eot_stored_mask;
+   cs->eot_full_stored_mask = first->eot_full_stored_mask;
+   cs->area_origin_zero = first->area_origin_zero;
+   cs->has_conditional_render = first->has_conditional_render;
+   cs->subrect_z_elided = first->subrect_z_elided;
+   cs->att_only_expose_mark = 0;
+   cs->att_only_expose_gen = 0;
+   cs->zclear_unknown_gen = 0;
+   packet->cclear.att_only_expose_count = 0;
+   packet->cclear.att_only_expose_all_gen = 0;
+   packet->cclear.dead_clears = NULL;
+   packet->zclear.wrote_unknown_gen = 0;
+   packet->state.uses_events = false;
    cs->m5_vertex_tps = false;
    cs->uses_sampler_heap = false;
    cs->g17p_mesh_output = false;
@@ -2427,13 +2538,16 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    /* One tile pass of several API instances, as an in-buffer continuation
     * makes it (hk_m5_pass_merge_begin()): no whole-pass render flags. If the
-    * first member was already an in-buffer continued pass, do not let
-    * render_pack_members > 0 re-enable zclear on the packed stream. */
-   if (first->m5_continued_pass) {
+    * first member was already an in-buffer continued pass that did not
+    * preserve ZLS clear loads, do not let render_pack_members > 0 re-enable
+    * zclear on the packed stream. */
+   if (first->m5_continued_pass && !first->zclear_continued_ok) {
       cs->zclear.depth.use = HK_ZCLEAR_USE_NONE;
       cs->zclear.stencil.use = HK_ZCLEAR_USE_NONE;
    }
    cs->m5_continued_pass = true;
+   cs->zclear_continued_ok =
+      !first->m5_continued_pass || first->zclear_continued_ok;
 
    hk_sync_reset(packet);
    list_inithead(&packet->control_streams);
@@ -2492,10 +2606,11 @@ add_anatomy(struct hk_cs *cs, const struct hk_cs *item)
 }
 
 bool
-hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                      const struct hk_cmd_buffer *source,
-                      const struct hk_cs *item, bool first, bool last,
-                      uint16_t *preceding_kinds, bool drop_lead_ts)
+hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                             const struct hk_cmd_buffer *source,
+                             const struct hk_cs *item, bool first, bool last,
+                             uint16_t *preceding_kinds, bool drop_lead_ts,
+                             const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return false;
@@ -2578,6 +2693,93 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->layer_zero_unknown |= item->layer_zero_unknown;
 
    cs->m5_shader_writes_memory |= item->m5_shader_writes_memory;
+   cs->has_conditional_render |= item->has_conditional_render;
+   cs->subrect_z_elided |= item->subrect_z_elided;
+   cs->area_origin_zero &= item->area_origin_zero;
+   /* Validate later member CBs' storage-exposure barriers against proven-hidden
+    * zclear/cclear attachments on the packed stream. */
+   if (!first) {
+      const struct hk_cclear_state *sc = &source->cclear;
+      if (cs->zclear.depth.hidden_intact &&
+          (sc->expose_all ||
+           hk_cclear_ranges_overlap(
+              sc->expose_ranges, sc->expose_range_count,
+              cs->zclear.depth.layer.data.lo, cs->zclear.depth.layer.data.hi,
+              cs->zclear.depth.layer.meta.lo, cs->zclear.depth.layer.meta.hi)))
+         cs->zclear.depth.hidden_intact = false;
+      if (cs->zclear.stencil.hidden_intact &&
+          (sc->expose_all ||
+           hk_cclear_ranges_overlap(
+              sc->expose_ranges, sc->expose_range_count,
+              cs->zclear.stencil.layer.data.lo,
+              cs->zclear.stencil.layer.data.hi,
+              cs->zclear.stencil.layer.meta.lo,
+              cs->zclear.stencil.layer.meta.hi)))
+         cs->zclear.stencil.hidden_intact = false;
+      if (cs->cclear && cs->cclear->chosen && cs->cclear->chosen_hidden &&
+          !cs->cclear_hidden_blocked) {
+         if (sc->expose_all) {
+            cs->cclear_hidden_blocked = true;
+         } else {
+            for (unsigned i = 0; i < cs->cclear->count; ++i) {
+               if (!(cs->cclear->chosen_rts & BITFIELD_BIT(cs->cclear->rt[i])))
+                  continue;
+               const struct hk_cclear_layer *l = &cs->cclear->layers[i];
+               if (hk_cclear_ranges_overlap(sc->expose_ranges,
+                                            sc->expose_range_count, l->lo,
+                                            l->hi, l->meta_lo, l->meta_hi)) {
+                  cs->cclear_hidden_blocked = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   /* Propagate att-only exposure watermarks from member CBs onto the synthetic
+    * packet CB: exposures before `last`'s pass (including any between earlier
+    * members) land before cs->att_only_expose_mark; exposures strictly after
+    * `last`'s pass land after cs->att_only_expose_mark so post-consumer
+    * transitions in the final CB do not block dead-clear stripping. */
+   {
+      packet->state.uses_events |= source->state.uses_events;
+      const struct hk_cclear_state *sc = &source->cclear;
+      const uint8_t pre_end =
+         last ? MIN2(item->att_only_expose_mark, sc->att_only_expose_count)
+              : sc->att_only_expose_count;
+      if ((last ? item->att_only_expose_gen : sc->att_only_expose_all_gen) != 0)
+         packet->cclear.att_only_expose_all_gen++;
+      if ((last ? item->zclear_unknown_gen : source->zclear.wrote_unknown_gen) !=
+          0)
+         packet->zclear.wrote_unknown_gen++;
+      for (uint8_t r = 0; r < pre_end; ++r) {
+         if (packet->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
+            packet->cclear.att_only_expose_all_gen++;
+            break;
+         }
+         packet->cclear
+            .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+            sc->att_only_expose_ranges[r];
+      }
+      if (last) {
+         cs->att_only_expose_mark = packet->cclear.att_only_expose_count;
+         cs->att_only_expose_gen = packet->cclear.att_only_expose_all_gen;
+         cs->zclear_unknown_gen = packet->zclear.wrote_unknown_gen;
+         if (sc->att_only_expose_all_gen > item->att_only_expose_gen)
+            packet->cclear.att_only_expose_all_gen++;
+         if (source->zclear.wrote_unknown_gen > item->zclear_unknown_gen)
+            packet->zclear.wrote_unknown_gen++;
+         for (uint8_t r = pre_end; r < sc->att_only_expose_count; ++r) {
+            if (packet->cclear.att_only_expose_count ==
+                HK_CCLEAR_EXPOSE_RANGES) {
+               packet->cclear.att_only_expose_all_gen++;
+               break;
+            }
+            packet->cclear
+               .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+               sc->att_only_expose_ranges[r];
+         }
+      }
+   }
    cs->m5_vertex_tps |= item->m5_vertex_tps;
    cs->uses_sampler_heap |= item->uses_sampler_heap;
    cs->g17p_mesh_output |= item->g17p_mesh_output;
@@ -2617,6 +2819,15 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          item->render_pack_elided != cs->render_pack_elided
             ? item->render_pack_full_eot_main
             : item->cr.eot.main;
+      if (item->render_pack_elided != cs->render_pack_elided) {
+         cs->eot_stored_mask = item->eot_stored_mask | item->render_pack_elided;
+         cs->eot_full_stored_mask =
+            item->eot_full_stored_mask |
+            (cs->eot_full_stored_mask & item->render_pack_elided);
+      } else {
+         cs->eot_stored_mask = item->eot_stored_mask;
+         cs->eot_full_stored_mask = item->eot_full_stored_mask;
+      }
       uint8_t zs_drop = 0;
       hk_render_pack_zs_store_masks(&source->render_pack.head_pass, NULL,
                                     &zs_drop);
@@ -2682,11 +2893,15 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       first && !single_vdm_cb && item->node.prev != &source->control_streams;
    const bool has_suffix =
       last && !single_vdm_cb && item->node.next != &source->control_streams;
-   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const uint16_t carry =
+      suffix ? suffix->carry : hk_sync_full_kinds(cs->sync.kind);
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
-      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
-      hk_sync_stream_vtx_gates(&cs->sync);
+      suffix ? suffix->ta_carry
+             : (cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+                (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+                hk_sync_stream_vtx_gates(&cs->sync));
+   const bool vtx_indirect =
+      suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
@@ -2744,6 +2959,9 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq],
                                     item->sync.dep_ta[sq].cut->sync.kind,
                                     UINT64_MAX);
+         if (sq == HK_SYNC_VDM && item->sync.vtx_dim_vdm_fallback)
+            cs->sync.dep_ta_img_prior |=
+               item->sync.vtx_dim_vdm_fallback->sync.kind;
       }
       if (has_suffix)
          continue;
@@ -2802,7 +3020,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
              (ireq->cut == item || ichain.cut ||
               (ireq->prior & *preceding_kinds)))
             packet->sync.req_vtx_indirect[sq].cut = cs;
-         if (!last && cs->sync.vtx_indirect) {
+         if (!last && vtx_indirect) {
             uint16_t ireq_prior = ichain.prior;
             uint64_t ireq_bloom = ichain.rpack_vdm_img_bloom;
             if (first && has_prefix && ireq->cut) {
@@ -2851,6 +3069,16 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          (rec_count - out_i) * sizeof(struct hk_sync_pass_record);
    }
    return true;
+}
+
+bool
+hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                      const struct hk_cmd_buffer *source,
+                      const struct hk_cs *item, bool first, bool last,
+                      uint16_t *preceding_kinds, bool drop_lead_ts)
+{
+   return hk_render_pack_add_ex_suffix(packet, cs, source, item, first, last,
+                                       preceding_kinds, drop_lead_ts, NULL);
 }
 
 bool
@@ -3010,10 +3238,43 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->vk.base.device = source->vk.base.device;
    slice->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    slice->usage_flags = 0;
+   slice->submit_flags = 0;
+   slice->pack_gen = 0;
+   slice->has_rt_stack_replay = false;
+   slice->has_stamp_redirects = false;
+   slice->has_fused_copy = false;
+   slice->uses_heap = false;
    slice->qcopy_record_gen = source->qcopy_record_gen;
    slice->qcopy_xfer_mem_barrier_gen = source->qcopy_xfer_mem_barrier_gen;
    slice->qcopy_xfer_exec_barrier_gen = source->qcopy_xfer_exec_barrier_gen;
    slice->qcopy_had_untracked_host_xfer = source->qcopy_had_untracked_host_xfer;
+   slice->state.uses_events = source->state.uses_events;
+   slice->cclear.dead_clears = NULL;
+   if (!carry_tail_req && last_orig->node.next != &source->control_streams) {
+      const struct hk_cs *next_cs =
+         list_entry(last_orig->node.next, const struct hk_cs, node);
+      const uint8_t n_exp = MIN2(next_cs->att_only_expose_mark,
+                                 source->cclear.att_only_expose_count);
+      slice->cclear.att_only_expose_count = n_exp;
+      slice->cclear.att_only_expose_all_gen = next_cs->att_only_expose_gen;
+      if (n_exp) {
+         memcpy(slice->cclear.att_only_expose_ranges,
+                source->cclear.att_only_expose_ranges,
+                n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+      }
+      slice->zclear.wrote_unknown_gen = next_cs->zclear_unknown_gen;
+   } else {
+      const uint8_t n_exp = source->cclear.att_only_expose_count;
+      slice->cclear.att_only_expose_count = n_exp;
+      slice->cclear.att_only_expose_all_gen =
+         source->cclear.att_only_expose_all_gen;
+      if (n_exp) {
+         memcpy(slice->cclear.att_only_expose_ranges,
+                source->cclear.att_only_expose_ranges,
+                n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+      }
+      slice->zclear.wrote_unknown_gen = source->zclear.wrote_unknown_gen;
+   }
    memset(&slice->sync, 0, sizeof(slice->sync));
    slice->sync.epoch = source->sync.epoch;
    slice->sync.has_alias_image_render = source->sync.has_alias_image_render;
@@ -3036,6 +3297,14 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       dst->cmd = slice;
       dst->stream_owner = orig->stream_owner ? orig->stream_owner : orig->cmd;
       dst->sync.seq = count + 1;
+      if (dst->rt_stack_replay)
+         slice->has_rt_stack_replay = true;
+      if (dst->stamp_redirects.size)
+         slice->has_stamp_redirects = true;
+      if (dst->fused_copy)
+         slice->has_fused_copy = true;
+      if (dst->sync.heap_slot || dst->sync.packed_heap_slots)
+         slice->uses_heap = true;
 
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (dst->sync.dep[sq].cut) {
@@ -3960,6 +4229,9 @@ hk_render_pack_pre_cs_coalesce(
          pkt_cmd->sync.req[k][HK_SYNC_CDM].cut = rpack_remap_pre_ptr(
             pkt_cmd->sync.req[k][HK_SYNC_CDM].cut, pre_cs, n_pre, pre_map);
       }
+      pkt_cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut = rpack_remap_pre_ptr(
+         pkt_cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut, pre_cs, n_pre,
+         pre_map);
       pkt_cmd->sync.last_any[HK_SYNC_CDM] = rpack_remap_pre_ptr(
          pkt_cmd->sync.last_any[HK_SYNC_CDM], pre_cs, n_pre, pre_map);
    }
@@ -4154,7 +4426,7 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
    if (cs->calls_stream || cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq || cs->alias_sites || cs->sparse_sites ||
        cs->as_build || hk_zclear_pass_has_use(&cs->zclear) ||
-       cs->cclear != NULL || cs->fused_copy != NULL)
+       cs->cclear != NULL || cs->fused_copy != NULL || cs->dead_clear != NULL)
       return false;
 
    if (!vdm_pass_atts_still_unaliased(&cs->intra_pack.first_pass) ||
@@ -4800,10 +5072,16 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
       }
       a->cr.eot.main = c->render_pack_elided ? c->render_pack_full_eot_main
                                              : c->cr.eot.main;
+      a->eot_stored_mask = c->eot_stored_mask | c->render_pack_elided;
+      a->eot_full_stored_mask =
+         c->eot_full_stored_mask |
+         (a->eot_full_stored_mask & c->render_pack_elided);
       a->render_pack_elided = 0;
       a->render_pack_has_full_programs = false;
    } else {
       a->cr.eot.main = c->cr.eot.main;
+      a->eot_stored_mask = c->eot_stored_mask;
+      a->eot_full_stored_mask = c->eot_full_stored_mask;
       if (a->render_pack_elided) {
          if (a->render_pack_has_full_programs &&
              c->render_pack_has_full_programs)
@@ -4812,6 +5090,16 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
             a->render_pack_has_full_programs = false;
       }
    }
+   a->dead_clear = NULL;
+   a->area_origin_zero &= c->area_origin_zero;
+   a->has_conditional_render |= c->has_conditional_render;
+   a->subrect_z_elided |= c->subrect_z_elided;
+   a->m5_shader_writes_memory |= c->m5_shader_writes_memory;
+   a->att_only_expose_mark =
+      MAX2(a->att_only_expose_mark, c->att_only_expose_mark);
+   a->att_only_expose_gen =
+      MAX2(a->att_only_expose_gen, c->att_only_expose_gen);
+   a->zclear_unknown_gen = MAX2(a->zclear_unknown_gen, c->zclear_unknown_gen);
    a->cover_draw = (struct hk_cover_draw){0};
    a->anatomy_covered = 0;
 
@@ -4837,6 +5125,7 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
             cur.z_store_tiling = full.z_store_tiling;
             cur.z_format = full.z_format;
             cur.z_resolve = full.z_resolve;
+            a->zclear.depth.use = HK_ZCLEAR_USE_NONE;
          }
          if (a_restore & VK_IMAGE_ASPECT_STENCIL_BIT) {
             a->cr.stencil = a->render_pack_full_stencil;
@@ -4847,6 +5136,7 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
             cur.s_load_tiling = full.s_load_tiling;
             cur.s_store_tiling = full.s_store_tiling;
             cur.s_resolve = full.s_resolve;
+            a->zclear.stencil.use = HK_ZCLEAR_USE_NONE;
          }
          agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
             cfg = cur;
@@ -4894,6 +5184,12 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    a->m5_vertex_tps |= c->m5_vertex_tps;
    a->uses_sampler_heap |= c->uses_sampler_heap;
    a->g17p_mesh_output |= c->g17p_mesh_output;
+   a->uses_bda |= c->uses_bda;
+   a->writes_bda |= c->writes_bda;
+   a->bda_mem_barrier_gen =
+      MAX2(a->bda_mem_barrier_gen, c->bda_mem_barrier_gen);
+   a->bda_exec_barrier_gen =
+      MAX2(a->bda_exec_barrier_gen, c->bda_exec_barrier_gen);
    a->scratch.vs.main |= c->scratch.vs.main;
    a->scratch.vs.preamble |= c->scratch.vs.preamble;
    a->scratch.fs.main |= c->scratch.fs.main;
@@ -4909,6 +5205,8 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
            c->tile_resources.secondary_bytes);
    hk_g18_merge_render_resources(&a->g18_render_resources,
                                  &c->g18_render_resources);
+   a->zclear_continued_ok =
+      !a->m5_continued_pass || a->zclear_continued_ok;
    a->m5_continued_pass = true;
    a->m5_read_img_view_bloom |= c->m5_read_img_view_bloom;
    a->vdm_has_non_translucent |= c->vdm_has_non_translucent;
@@ -4939,12 +5237,29 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    if (cmd->render_pack.head &&
        vdm_cs_in_hoist_set(cmd->render_pack.head_stream, a, c, hoisted, k)) {
       cmd->render_pack.head = false;
+      cmd->render_pack.head_stream = NULL;
       cmd->render_pack.head_why = "hoisted pass";
+   } else if (cmd->render_pack.head_stream == c) {
+      cmd->render_pack.head_stream = NULL;
    }
    if (cmd->render_pack.tail_open &&
        vdm_cs_in_hoist_set(cmd->render_pack.tail_stream, a, c, hoisted, k)) {
       cmd->render_pack.tail_open = false;
+      cmd->render_pack.tail_stream = NULL;
       cmd->render_pack.tail_why = "hoisted pass";
+   } else if (cmd->render_pack.tail_stream == c) {
+      cmd->render_pack.tail_stream = NULL;
+   }
+
+   /* Repoint any late-descriptor lazy-twin sites recorded on `c` to `a` before
+    * recycling `c` so patching never dereferences a recycled control stream
+    * and updates `a`'s scratch and resource state. */
+   if (cmd->lazy_twin_sites.size) {
+      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
+                            site) {
+         if (site->cs == c)
+            site->cs = a;
+      }
    }
 
    list_del(&c->node);

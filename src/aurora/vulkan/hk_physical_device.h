@@ -283,6 +283,13 @@ void hk_store_window_recall(struct hk_physical_device *pdev);
 void hk_store_window_remember(struct hk_physical_device *pdev);
 void hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits);
 
+void hk_get_device_extensions(const struct agx_device *dev,
+                              const struct hk_instance *instance,
+                              struct vk_device_extension_table *ext);
+void hk_get_device_features(
+   const struct agx_device *dev, const struct hk_instance *instance,
+   const struct vk_device_extension_table *supported_extensions,
+   struct vk_features *features);
 void hk_get_device_properties(const struct agx_device *dev,
                               const struct hk_instance *instance,
                               const struct vk_features *features,

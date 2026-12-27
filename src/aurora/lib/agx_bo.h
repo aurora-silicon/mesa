@@ -228,6 +228,16 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
 
 #define AGX_BO_SEVERAL_USERS UINT64_MAX
 
+/* Release/acquire pair with agx_bo_make_shared()'s p_atomic_set(&bo->flags, ...).
+ * Lockless readers checking AGX_BO_SHARED before accessing bo->prime_fd must
+ * acquire bo->flags so ARM64 cannot reorder the bo->prime_fd load ahead of the
+ * shared flag. */
+static inline bool
+agx_bo_is_shared(const struct agx_bo *bo)
+{
+   return (p_atomic_read(&bo->flags) & AGX_BO_SHARED) != 0;
+}
+
 /* Several contexts may do this at the same time. */
 static inline void
 agx_bo_add_user(struct agx_bo *bo, uint64_t user)

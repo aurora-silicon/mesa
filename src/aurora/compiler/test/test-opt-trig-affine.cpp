@@ -233,6 +233,70 @@ TEST(OptTrigIdentities, IntervalGuardFoldingAndNaNSafety)
    ralloc_free(b.shader);
 }
 
+TEST(OptTrigIdentities, HalfOverflowReachesInfinity)
+{
+   for (float sign : {1.0f, -1.0f}) {
+      nir_builder b = make_compute_shader("half_overflow");
+      nir_def *x = load_in(&b, 0);
+      nir_def *inf = nir_imm_float16(&b, sign * INFINITY);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      auto to_half = [&](float limit) {
+         nir_def *lim = nir_imm_float(&b, sign * limit);
+         return nir_f2f16(&b, sign > 0.0f
+                                 ? nir_fmin(&b, nir_fmax(&b, x, zero), lim)
+                                 : nir_fmax(&b, nir_fmin(&b, x, zero), lim));
+      };
+
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *may_overflow = nir_feq(&b, to_half(100000.0f), inf);
+      nir_def *finite = nir_feq(&b, to_half(65504.0f), inf);
+      nir_def *h = to_half(300.0f);
+      nir_def *product = nir_feq(&b, nir_fmul(&b, h, nir_fabs(&b, h)), inf);
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      store_out(&b, 0, nir_b2f32(&b, may_overflow));
+      store_out(&b, 1, nir_b2f32(&b, finite));
+      store_out(&b, 2, nir_b2f32(&b, product));
+      store_out(&b, 3, nir_frcp(&b, x)); /* ensure pass runs */
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, true));
+      nir_opt_dce(b.shader);
+
+      /* Only the comparison that can never be true is folded. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_feq), 2u);
+
+      auto out = eval_shader(b.shader, {sign * 100000.0f});
+      EXPECT_EQ(out[0], 1.0f) << "sign=" << sign;
+      EXPECT_EQ(out[1], 0.0f) << "sign=" << sign;
+      EXPECT_EQ(out[2], 1.0f) << "sign=" << sign;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(OptTrigIdentities, SaturatedNaNIsZero)
+{
+   nir_builder b = make_compute_shader("saturated_nan");
+   nir_def *x = load_in(&b, 0);
+
+   /* fract(x) * 0.5 + 0.5 is in [0.5, 1] or NaN, and fsat(NaN) is 0. */
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *f =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_ffract(&b, x), 0.5f), 0.5f);
+   nir_def *m = nir_fmin(&b, nir_fsat(&b, f), nir_imm_float(&b, 0.9f));
+   nir_def *small = nir_fge(&b, nir_imm_float(&b, 0.25f), m);
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   store_out(&b, 0, nir_b2f32(&b, small));
+   store_out(&b, 1, nir_frcp(&b, x)); /* ensure pass runs */
+
+   agx_nir_opt_trig_identities(b.shader, true);
+   nir_opt_dce(b.shader);
+
+   EXPECT_EQ(eval_shader(b.shader, {NAN})[0], 1.0f);
+   EXPECT_EQ(eval_shader(b.shader, {0.3f})[0], 0.0f);
+   ralloc_free(b.shader);
+}
+
 TEST(OptTrigIdentities, Lanczos4TapNativeAndNonNative)
 {
    static void (*const native_passes[])(nir_shader *) = {
@@ -404,6 +468,74 @@ TEST(OptTrigIdentities, DoubleAngleCosAndExactGuard)
    EXPECT_NEAR(out[0], sin(0.7) + cos(1.4), 1e-6);
    EXPECT_NEAR(out[1], sin(1.4), 1e-6);
    ralloc_free(b.shader);
+}
+
+TEST(OptTrigIdentities, DoubleAngleMixedArgumentSigns)
+{
+   /* sin(+-u), cos(+-u) and sin(+-2*u) with independent signs, and with the
+    * sin and the cos in either order. */
+   for (unsigned mask = 0; mask < 32; mask++) {
+      const bool has_native_sinc = mask & 16;
+      const float s_sign = (mask & 1) ? -1.0f : 1.0f;
+      const float c_sign = (mask & 2) ? -1.0f : 1.0f;
+      const float s2_sign = (mask & 4) ? -1.0f : 1.0f;
+
+      nir_builder b = make_compute_shader("double_angle_signs");
+      nir_def *x = load_in(&b, 0);
+      nir_def *s, *c;
+      if (mask & 8) {
+         c = nir_fcos(&b, nir_fmul_imm(&b, x, c_sign));
+         s = nir_fsin(&b, nir_fmul_imm(&b, x, s_sign));
+      } else {
+         s = nir_fsin(&b, nir_fmul_imm(&b, x, s_sign));
+         c = nir_fcos(&b, nir_fmul_imm(&b, x, c_sign));
+      }
+      store_out(&b, 0, s);
+      store_out(&b, 1, c);
+      store_out(&b, 2, nir_fsin(&b, nir_fmul_imm(&b, x, 2.0f * s2_sign)));
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, has_native_sinc));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fsin), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), 1u);
+
+      auto out = eval_shader(b.shader, {0.2f});
+      EXPECT_NEAR(out[0], s_sign * sin(0.2), 1e-6) << "mask=" << mask;
+      EXPECT_NEAR(out[1], cos(0.2), 1e-6) << "mask=" << mask;
+      EXPECT_NEAR(out[2], s2_sign * sin(0.4), 1e-6) << "mask=" << mask;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(OptTrigIdentities, DoubleAngleOctavesDoNotChain)
+{
+   /* cos(u), cos(2*u) ... cos(512*u), highest or lowest octave first. */
+   const unsigned octaves = 10;
+   for (bool highest_first : {false, true}) {
+      nir_builder b = make_compute_shader("double_angle_octaves");
+      nir_def *x = load_in(&b, 0);
+      for (unsigned i = 0; i < octaves; i++) {
+         unsigned o = highest_first ? octaves - 1 - i : i;
+         store_out(&b, o,
+                   nir_fcos(&b, nir_fmul_imm(&b, x, (float)(1u << o))));
+      }
+
+      EXPECT_TRUE(agx_nir_opt_trig_identities(b.shader, false));
+      nir_opt_dce(b.shader);
+
+      /* Every second octave is still built from the one below it. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcos), octaves / 2);
+
+      double worst = 0.0;
+      for (int k = -100; k <= 100; k++) {
+         float u = k * (float)M_PI / (100 << (octaves - 1));
+         auto out = eval_shader(b.shader, {u});
+         for (unsigned o = 0; o < octaves; o++)
+            worst = fmax(worst, fabs(out[o] - cos((double)u * (1u << o))));
+      }
+      EXPECT_LT(worst, 1e-6) << "highest_first=" << highest_first;
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(OptAffineFP, LinearCancellationAndRcpProduct)

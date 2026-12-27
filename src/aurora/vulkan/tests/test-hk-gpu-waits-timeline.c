@@ -1199,6 +1199,77 @@ test_batched_classify_and_take(void)
    free_fixture(f);
 }
 
+static void
+test_take_batch_detailed(void)
+{
+   struct fixture *f = new_fixture();
+   f->q1.drm.signalled_value = 10;
+
+   struct vk_sync tl, bin;
+   init_timeline(f, &tl, 0);
+   memset(&bin, 0, sizeof(bin));
+   bin.type = f->type;
+   if (f->type->init(&f->dev.vk, &bin, 0) != VK_SUCCESS)
+      abort();
+
+   /* Signal binary at (VDM=4, CDM=1, point=17) and timeline at
+    * (VDM=7, CDM=2, point=19). */
+   {
+      f->q1.sync.submitted[HK_SYNC_VDM] = 4;
+      f->q1.sync.submitted[HK_SYNC_CDM] = 1;
+      const struct vk_sync_signal sig = {.sync = &bin, .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(&f->dev, &f->q1, tok, 1, &sig, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL, 17);
+   }
+   {
+      f->q1.sync.submitted[HK_SYNC_VDM] = 7;
+      f->q1.sync.submitted[HK_SYNC_CDM] = 2;
+      const struct vk_sync_signal sig = {.sync = &tl, .signal_value = 5};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(&f->dev, &f->q1, tok, 1, &sig, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL, 19);
+   }
+
+   /* Duplicate timeline waits with different stage masks and a binary wait all
+    * return per-wait producer ordinals and points when skip == NULL. */
+   const struct vk_sync_wait waits[3] = {
+      {.sync = &bin,
+       .wait_value = 0,
+       .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+      {.sync = &tl,
+       .wait_value = 5,
+       .stage_mask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT},
+      {.sync = &tl,
+       .wait_value = 5,
+       .stage_mask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT},
+   };
+   struct hk_gpu_wait_lowered out[3];
+   hk_gpu_waits_take_batch_detailed(&f->dev, &f->q1, 3, waits, NULL, out);
+
+   T("detailed: binary returns producer floor and point 17",
+     out[0].taken && out[0].floor[HK_SYNC_VDM] == 4 &&
+        out[0].floor[HK_SYNC_CDM] == 1 && out[0].point == 17);
+   T("detailed: timeline wait 0 returns producer floor and point 19",
+     out[1].taken && out[1].floor[HK_SYNC_VDM] == 7 &&
+        out[1].floor[HK_SYNC_CDM] == 2 && out[1].point == 19);
+   T("detailed: duplicate timeline wait 1 also lowered independently",
+     out[2].taken && out[2].floor[HK_SYNC_VDM] == 7 &&
+        out[2].floor[HK_SYNC_CDM] == 2 && out[2].point == 19);
+
+   /* Completed-wait fast path: once q1 completes past point 19, waiting on tl
+    * elides without raising any floor or point. */
+   f->q1.drm.signalled_value = 19;
+   struct hk_gpu_wait_lowered done_out[1];
+   hk_gpu_waits_take_batch_detailed(&f->dev, &f->q1, 1, &waits[1], NULL,
+                                    done_out);
+   T("detailed: completed wait elides with zero floor and point",
+     done_out[0].taken && done_out[0].floor[HK_SYNC_VDM] == 0 &&
+        done_out[0].floor[HK_SYNC_CDM] == 0 && done_out[0].point == 0);
+
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -1218,6 +1289,7 @@ main(void)
    test_between_begin_and_end();
    test_gpu_provenance_host_signal_and_toctou();
    test_batched_classify_and_take();
+   test_take_batch_detailed();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

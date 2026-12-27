@@ -795,6 +795,11 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cmd->qcopy_xfer_mem_barrier_gen = 0;
    cmd->qcopy_xfer_exec_barrier_gen = 0;
    cmd->qcopy_had_untracked_host_xfer = false;
+   cmd->state.uses_events = false;
+   cmd->cclear.att_only_expose_all_gen = 0;
+   cmd->cclear.att_only_expose_count = 0;
+   cmd->cclear.dead_clears = NULL;
+   cmd->zclear.wrote_unknown_gen = 0;
    cmd->vk.base.device = &dev->vk;
    list_inithead(&cmd->control_streams);
    list_addtail(&cs->node, &cmd->control_streams);

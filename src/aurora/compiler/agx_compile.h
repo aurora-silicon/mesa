@@ -457,6 +457,13 @@ struct agx_shader_info {
    /* How many of stats.carriers wait inside a loop */
    uint16_t loop_carriers;
 
+   /* Scoreboard waits folded directly into native AGX3 instructions (static
+    * spill-store WAR waits and non-compare control-flow waits). Folding
+    * removes a standalone carrier instruction without removing the scoreboard
+    * stall, so trial-selection gates count these alongside stats.carriers. */
+   uint16_t folded_waits;
+   uint16_t loop_folded_waits;
+
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
     * struct agx3_uvs_reloc entries (agx3_vary_core.h) stored in the binary at

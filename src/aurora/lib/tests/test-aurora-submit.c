@@ -57,6 +57,10 @@ struct mock_kick_ctx {
    /* The ops of the last DRM_IOCTL_AURORA_VM_BIND. */
    unsigned bind_calls;
    unsigned bind_count;
+   unsigned bind_total_ops;
+   unsigned bind_unmap_ops;
+   unsigned bind_fail_on_call;
+   int bind_fail_errno;
    struct drm_aurora_vm_bind_op bind_ops[4];
 };
 
@@ -106,11 +110,21 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
    if (req == DRM_IOCTL_AURORA_VM_BIND) {
       const struct drm_aurora_vm_bind *b = arg;
       assert(b->op_stride == sizeof(struct drm_aurora_vm_bind_op));
-      assert(b->num_ops <= ARRAY_SIZE(m->bind_ops));
+      const struct drm_aurora_vm_bind_op *ops =
+         (const struct drm_aurora_vm_bind_op *)(uintptr_t)b->ops_ptr;
       m->bind_calls++;
       m->bind_count = b->num_ops;
-      memcpy(m->bind_ops, (const void *)(uintptr_t)b->ops_ptr,
-             b->num_ops * sizeof(m->bind_ops[0]));
+      m->bind_total_ops += b->num_ops;
+      for (unsigned i = 0; i < b->num_ops; ++i) {
+         if (ops[i].op == DRM_AURORA_VM_BIND_OP_UNMAP)
+            m->bind_unmap_ops++;
+      }
+      const unsigned copy_n = MIN2(b->num_ops, (unsigned)ARRAY_SIZE(m->bind_ops));
+      memcpy(m->bind_ops, ops, copy_n * sizeof(m->bind_ops[0]));
+      if (m->bind_fail_on_call && m->bind_calls == m->bind_fail_on_call) {
+         errno = m->bind_fail_errno;
+         return -1;
+      }
       return 0;
    }
 
@@ -4251,6 +4265,71 @@ test_unsupported_state_fastpath_gate(void)
    teardown_device_and_queue(&dev);
 }
 
+/* Multi-chunk (>1024 ops) agx_aurora_v2_bo_bind(): a failure on chunk 0
+ * returns -1 (no prior chunks applied), while a failure on any later chunk
+ * returns AGX_BO_BIND_PARTIAL with preserved errno and zero destructive UNMAP
+ * rollback ioctls. */
+static void
+test_bo_bind_multichunk_partial_failure(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.vm_id = 11;
+
+   const unsigned count = 2050; /* 3 chunks: 1024 + 1024 + 2 */
+   struct drm_asahi_gem_bind_op *ops = calloc(count, sizeof(*ops));
+   assert(ops != NULL);
+   for (unsigned i = 0; i < count; ++i) {
+      ops[i] = (struct drm_asahi_gem_bind_op){
+         .handle = 1,
+         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         .offset = (uint64_t)i * 0x4000ull,
+         .range = 0x4000ull,
+         .addr = UINT64_C(0x100000000) + (uint64_t)i * 0x4000ull,
+      };
+   }
+
+   /* 1. All three chunks succeed. */
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == 0);
+   assert(m.bind_calls == 3 && m.bind_total_ops == count &&
+          m.bind_unmap_ops == 0);
+
+   /* 2. Failure on first chunk (off == 0) returns -1 with preserved errno. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 1;
+   m.bind_fail_errno = ENOMEM;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == -1);
+   assert(errno == ENOMEM);
+   assert(m.bind_calls == 1 && m.bind_unmap_ops == 0);
+
+   /* 3. Failure on second chunk (off == 1024) returns AGX_BO_BIND_PARTIAL,
+    *    preserves errno, and emits zero rollback UNMAP ioctls. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 2;
+   m.bind_fail_errno = ENOMEM;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == AGX_BO_BIND_PARTIAL);
+   assert(errno == ENOMEM);
+   assert(m.bind_calls == 2 && m.bind_unmap_ops == 0);
+
+   /* 4. Failure on final chunk (off == 2048) returns AGX_BO_BIND_PARTIAL,
+    *    preserves errno, and emits zero rollback UNMAP ioctls. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 3;
+   m.bind_fail_errno = EIO;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == AGX_BO_BIND_PARTIAL);
+   assert(errno == EIO);
+   assert(m.bind_calls == 3 && m.bind_unmap_ops == 0);
+
+   free(ops);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -4306,6 +4385,7 @@ main(void)
    test_g18_compute_resources();
    test_g18_graphics_scratch();
    test_unsupported_state_fastpath_gate();
+   test_bo_bind_multichunk_partial_failure();
    printf("ok\n");
    return 0;
 }

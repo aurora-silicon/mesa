@@ -339,10 +339,10 @@ libagx_image_texel_address_gen9(
    const uint linear_stride_B = (uint)((native23 >> 40) & 0x1fffffu) + 16;
    const uint level = (ptr->opaque[5] >> 12) & 0xfu;
    const uint64_t sw = *sw_ptr;
-   const uint level_offset_B = (uint)(sw & 0x7ffffffu) << 7;
+   const uint64_t level_offset_B = (sw & 0x7ffffffUL) << 7;
    const uint tile_width_px = 1u << ((sw >> 27) & 0xfu);
    const uint tile_height_px = 1u << ((sw >> 31) & 0xfu);
-   const uint layer_stride_B = (uint)((sw >> 35) & 0x7ffffffu) << 7;
+   const uint64_t layer_stride_B = ((sw >> 35) & 0x7ffffffUL) << 7;
 
    if (bytes_per_sample_B == 0) {
       const uint channels = (ptr->opaque[0] >> 6) & 0x7fu;
@@ -362,11 +362,11 @@ libagx_image_texel_address_gen9(
    }
    const uint shift_B = __builtin_ctz(bytes_per_sample_B);
 
-   uint total_px;
+   uint64_t total_px;
    if (is_1d) {
       total_px = coord.x;
    } else if (linear) {
-      total_px = coord.y * (linear_stride_B >> shift_B) + coord.x;
+      total_px = (uint64_t)coord.y * (linear_stride_B >> shift_B) + coord.x;
    } else {
       const uint width_px = max(width_px_lod0 >> level, 1u);
       /* libcl's generic align() asserts dynamically that its alignment is a
@@ -385,23 +385,22 @@ libagx_image_texel_address_gen9(
    const uint samples_log2 = is_msaa ? (uint)(sw >> 62) : 0;
 
    if (is_layered) {
-      total_px += coord[is_1d ? 1 : 2] *
+      total_px += (uint64_t)coord[is_1d ? 1 : 2] *
                   ((layer_stride_B >> shift_B) >> samples_log2);
    }
 
-   const uint total_sa =
+   const uint64_t total_sa =
       is_msaa ? ((total_px << samples_log2) + sample_idx) : total_px;
    if (return_index)
       return total_sa;
 
-   return (buffer + (is_msaa ? 0 : level_offset_B)) +
-          ((uint64_t)total_sa << shift_B);
+   return (buffer + (is_msaa ? 0 : level_offset_B)) + (total_sa << shift_B);
 }
 
 /* eMRT writes MS images through a linear PBE view. Its native descriptor
  * therefore cannot describe the source image's tile geometry. The private
  * eMRT sideband carries the original geometry and aligned pixel width. */
-uint
+uint64_t
 libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
                          constant const uint *width_ptr, uint4 coord,
                          uint sample, uint bytes_per_sample)
@@ -409,12 +408,15 @@ libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
    const uint64_t sw = *sw_ptr;
    const uint tile_width = 1u << ((sw >> 27) & 0xfu);
    const uint tile_height = 1u << ((sw >> 31) & 0xfu);
-   const uint layer_stride = (uint)((sw >> 35) & 0x7ffffffu) << 7;
+   const uint64_t layer_stride_B = ((sw >> 35) & 0x7ffffffUL) << 7;
    const uint samples_log2 = (uint)(sw >> 62);
-   const uint pixel = libagx_twiddle_coordinates_gen9(
+   const uint64_t pixel = libagx_twiddle_coordinates_gen9(
       convert_ushort2(coord.xy), tile_width, tile_height, *width_ptr);
-   return (pixel << samples_log2) + sample +
-          coord.z * (layer_stride / bytes_per_sample);
+   const uint64_t layer_offset_sa =
+      coord.z ? (uint64_t)coord.z *
+                   (layer_stride_B >> __builtin_ctz(bytes_per_sample))
+              : 0;
+   return (pixel << samples_log2) + sample + layer_offset_sa;
 }
 
 uint64_t

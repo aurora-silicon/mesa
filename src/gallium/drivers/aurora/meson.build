@@ -2315,4 +2315,165 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_shareable_shaders_test = executable(
+    'asahi-shareable-shaders',
+    files('tests/test-agx-shareable-shaders.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, dep_thread,
+      idep_libagx, idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g13g', []],
+    ['g15g', []],
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s', []],
+    ['g17s', ['DRAW_USE_LLVM=false']],
+    ['g17s-kernel', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] +
+        (run[1].contains('DRAW_USE_LLVM=false') ? '-no-llvm' : '') +
+        '-shareable-shaders',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_shareable_shaders_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + run[0],
+        'ASAHI_SHIM_M5_EXPECT_VALID=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + run[1],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
+  asahi_gl_correctness_test = executable(
+    'asahi-gl-correctness',
+    files('tests/test-agx-gl-correctness.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s', []],
+    ['g17s', ['DRAW_USE_LLVM=false']],
+    ['g17s-kernel', []],
+    ['g17s-kernel', ['DRAW_USE_LLVM=false']],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] +
+        (run[1].contains('DRAW_USE_LLVM=false') ? '-no-llvm' : '') +
+        '-gl-correctness',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_gl_correctness_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + run[0],
+        'ASAHI_SHIM_M5_EXPECT_VALID=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + run[1],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_sync_hardening_test = executable(
+    'asahi-sync-hardening',
+    files('tests/test-agx-sync-hardening.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, dep_thread, dep_dl,
+      idep_libagx, idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach run : [
+    ['g16g', []],
+    ['g17p', []],
+    ['g17s', []],
+    ['g17s-kernel', []],
+    ['g18g', ['ASAHI_GL_NOOP_SHIM=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
+  ]
+    test(
+      'asahi-' + run[0] + '-sync-hardening',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_sync_hardening_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + run[0],
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + run[1],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_gallium_medium_fixes_test = executable(
+    'asahi-gallium-medium-fixes',
+    files('tests/test-agx-gallium-medium-fixes.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, dep_dl, dep_thread,
+      idep_libagx, idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  test(
+    'asahi-g13g-gallium-medium-fixes',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'), libasahi_noop_drm_shim,
+      asahi_gallium_medium_fixes_test,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g13g',
+      'MESA_SHADER_CACHE_DISABLE=true',
+    ],
+    suite : ['asahi'],
+    timeout : 120,
+  )
 endif

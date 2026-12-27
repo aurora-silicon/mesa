@@ -307,6 +307,7 @@ struct agx_compiled_shader {
    uint64_t agx3_compute_va;
 
    /* Cached HAL200 compute Ioto loader templates (freed with the variant). */
+   simple_mtx_t template_lock;
    struct agx_g17p_compute_template *g17p_compute_templates;
    unsigned g17p_compute_templates_generated;
 
@@ -392,6 +393,15 @@ struct agx_compiled_shader {
     */
    mesa_shader_stage stage;
 };
+
+static inline struct agx_compiled_shader *
+agx_alloc_compiled_shader(void)
+{
+   struct agx_compiled_shader *cs = CALLOC_STRUCT(agx_compiled_shader);
+   if (cs)
+      simple_mtx_init(&cs->template_lock, mtx_plain);
+   return cs;
+}
 
 struct agx_fast_link_key {
    union {
@@ -544,6 +554,12 @@ struct agx_uncompiled_shader {
 
    } info;
 
+   /* Protects mutable lazily populated caches on this shared shader CSO
+    * (variants, linked_shaders, passthrough_progs, passthrough_tcs,
+    * corner_progs, g17g_mrt_inputs, info.inlined_variants). Leaf lock:
+    * never held across compilation, disk cache I/O, or BO allocation. */
+   simple_mtx_t lock;
+
    struct hash_table *variants;
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
    struct agx_compiled_shader *cached_cs[2];
@@ -563,14 +579,11 @@ struct agx_uncompiled_shader {
    bool is_xfb_passthrough;
    bool is_passthrough_gs;
 
-   /* G17G: this vertex shader for the draw module, which captures transform
-    * feedback on the CPU (agx_xfb_cpu.c). */
-   struct draw_vertex_shader *xfb_cpu_vs;
-
-   /* G17G: this shader for the draw module running the stages before
-    * rasterization on the CPU (agx_swtnl.c), created on first use. */
-   void *swtnl_shader;
-   bool swtnl_failed;
+   /* G17G: immutable flag set at shader creation if this vertex shader can be
+    * interpreted by the CPU transform-feedback draw path (agx_xfb_cpu.c).
+    * Actual draw_vertex_shader instances are owned per-context in
+    * ctx->xfb_shaders because draw shaders reference their draw_context. */
+   bool xfb_cpu_eligible;
 
    /* G17G fragment shaders: the varyings each split MRT pass's program still
     * reads once its other colour outputs are gone (agx_g17g_split_mrt);
@@ -619,6 +632,12 @@ agx_shader_wait_ready(struct agx_uncompiled_shader *so)
 {
    if (so)
       util_queue_fence_wait(&so->ready);
+}
+
+static inline uint64_t
+agx_shader_ctx_cache_key(const struct agx_uncompiled_shader *so)
+{
+   return so->id ? so->id : ((uint64_t)(uintptr_t)so | (UINT64_C(1) << 63));
 }
 
 enum agx_stage_dirty {
@@ -1295,6 +1314,7 @@ struct agx_context {
    } linked;
    uint32_t dirty;
    uint64_t last_screen_desc_gen;
+   uint64_t last_shader_delete_gen;
 
    /* ASAHI_MESA_DEBUG=perf, accumulated until PIPE_FLUSH_END_OF_FRAME. */
    struct {
@@ -1430,6 +1450,8 @@ struct agx_context {
    /* G17G: transform feedback on the CPU (agx_xfb_cpu.c). */
    struct draw_context *xfb_draw;
    struct vbuf_render *xfb_render;
+   struct hash_table_u64 *xfb_shaders;
+   bool xfb_cpu_done;
 
    /* G17G renders one colour attachment at a time: while an application draw
     * is split, the bound framebuffer holds attachment g17g_mrt_rt alone at
@@ -1462,6 +1484,7 @@ struct agx_context {
    struct draw_context *swtnl_draw;
    struct vbuf_render *swtnl_render;
    struct hash_table_u64 *swtnl_vs;
+   struct hash_table_u64 *swtnl_shaders;
    bool swtnl_inner;
 
    unsigned patch_vertices;
@@ -1695,6 +1718,9 @@ void agx_xfb_cpu_create_vs(struct agx_context *ctx,
                            const nir_shader *nir);
 void agx_xfb_cpu_delete_vs(struct agx_context *ctx,
                            struct agx_uncompiled_shader *so);
+struct draw_vertex_shader *
+agx_xfb_cpu_lookup_vs(struct agx_context *ctx,
+                      const struct agx_uncompiled_shader *so);
 bool agx_xfb_cpu_applies(struct agx_context *ctx,
                          const struct pipe_draw_indirect_info *indirect);
 void agx_xfb_cpu_draw(struct agx_context *ctx,
@@ -1729,6 +1755,8 @@ void agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                     const struct pipe_draw_start_count_bias *draw);
 void agx_swtnl_delete_shader(struct agx_context *ctx,
                              struct agx_uncompiled_shader *so);
+void *agx_swtnl_lookup_shader(struct agx_context *ctx,
+                              const struct agx_uncompiled_shader *so);
 void agx_swtnl_destroy(struct agx_context *ctx);
 
 void agx_g17g_bind_layer(struct agx_context *ctx,
@@ -1895,6 +1923,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic generation bumped when any shader CSO is deleted while multiple
+    * contexts exist on this screen, so peer contexts clear cached compiled or
+    * linked shader pointers before an allocator ABA reuse. */
+   uint64_t shader_delete_gen;
    /* Monotonic counter bumped whenever any context is created or destroyed on
     * this screen, paired with agx_resource::create_context_seq to prove no
     * second context could have touched or bound a resource. */
@@ -2060,6 +2092,54 @@ agx_sync_screen_desc_gen(struct agx_context *ctx)
          AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
    }
    ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
+}
+
+static inline void
+agx_clear_active_batch_shader_caches(struct agx_context *ctx)
+{
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      batch->g17p_fragment_shader = NULL;
+      batch->g17p_fragment_linked = NULL;
+      batch->g17p_fragment_program = 0;
+      batch->g17p_latched_vs_shader = NULL;
+      batch->g17p_have_latched_vs = false;
+      batch->g17p_bind_tail_latched = false;
+      batch->repeat.valid = false;
+      batch->repeat.program_ok = false;
+      batch->repeat.vs = NULL;
+      batch->repeat.linked_vs = NULL;
+      batch->repeat.fs = NULL;
+      batch->repeat.linked_fs = NULL;
+      batch->repeat.plan = NULL;
+   }
+}
+
+static inline void
+agx_sync_screen_shader_delete_gen(struct agx_context *ctx)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t gen = p_atomic_read(&screen->shader_delete_gen);
+   if (likely(ctx->last_shader_delete_gen == gen))
+      return;
+
+   ctx->last_shader_delete_gen = gen;
+   if (ctx->vs || ctx->linked.vs) {
+      ctx->vs = NULL;
+      ctx->linked.vs = NULL;
+      ctx->dirty |= AGX_DIRTY_VS_PROG;
+   }
+   if (ctx->fs || ctx->linked.fs) {
+      ctx->fs = NULL;
+      ctx->linked.fs = NULL;
+      ctx->dirty |= AGX_DIRTY_FS_PROG;
+   }
+   ctx->gs = NULL;
+   ctx->linked.gs_copy = NULL;
+   ctx->tcs = NULL;
+
+   agx_clear_active_batch_shader_caches(ctx);
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
@@ -2693,6 +2773,8 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
                                       struct agx_bo *bo, uint64_t address);
 
 void agx_batch_init_state(struct agx_batch *batch);
+bool agx_update_vs(struct agx_batch *batch, unsigned index_size_B);
+bool agx_update_fs(struct agx_batch *batch);
 void agx_flush_shader_readers(struct agx_context *ctx);
 void agx_batch_record_barriers(struct agx_batch *batch);
 

@@ -1227,22 +1227,17 @@ test_g17p_background_reload_staging(void)
          continue;
       /* With the default AGX_G17P_SR32_PIXEL_COORD the coordinates are the
        * zero-extended 32-bit SR80/SR81 reads in r0/r1 (halves 0 and 2), staged
-       * directly: stage 0 <- r0 waiting for SR80, a second stage 0 <- r0 that
-       * only carries the wait for SR81 (and r0's discard), then stage 2 <- r1.
-       * The repeated stage 0 copy is redundant but harmless (same value). */
-      uint8_t x[AGX3_TEX_COPY_MAX_LENGTH], w[AGX3_TEX_COPY_MAX_LENGTH],
-         y[AGX3_TEX_COPY_MAX_LENGTH];
-      uint8_t nx, nw, ny;
+       * directly: stage 0 <- r0 waiting for both SR80 and SR81 (mask 0x3) with
+       * r0's discard, then stage 2 <- r1 with r1's discard. */
+      uint8_t x[AGX3_TEX_COPY_MAX_LENGTH], y[AGX3_TEX_COPY_MAX_LENGTH];
+      uint8_t nx, ny;
       ok &= fetch.coord == 0 && fetch.wait_mask == (1u << (fetch.slot - 1)) &&
             agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 0, fetch.slot,
-                                      0x1, false, false, x, &nx) &&
-            agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 0, fetch.slot,
-                                      0x2, false, true, w, &nw) &&
+                                      0x3, false, true, x, &nx) &&
             agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 2, 2, fetch.slot,
                                       0, false, true, y, &ny) &&
-            i >= nx + nw + ny &&
-            !memcmp((const uint8_t *)part.binary + i - nx - nw - ny, x, nx) &&
-            !memcmp((const uint8_t *)part.binary + i - nw - ny, w, nw) &&
+            i >= nx + ny &&
+            !memcmp((const uint8_t *)part.binary + i - nx - ny, x, nx) &&
             !memcmp((const uint8_t *)part.binary + i - ny, y, ny);
       found++;
    }
@@ -12271,6 +12266,63 @@ test_g18g_storage_images_entry_limit(void)
 }
 
 static bool
+test_g18g_combined_tables_static_set_mask(void)
+{
+   static const struct {
+      uint8_t static_set_mask;
+      bool expect_lowered;
+   } cases[] = {
+      {0x0u, false}, /* no set static */
+      {0x3u, false}, /* texture(0) + image(1) static, sampler(2) non-static */
+      {0x5u, false}, /* texture(0) + sampler(2) static, image(1) non-static */
+      {0x6u, false}, /* image(1) + sampler(2) static, texture(0) non-static */
+      {0x7u, true},  /* texture(0), image(1), and sampler(2) all static */
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "G18G combined tables mask");
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *smp_h = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 32), nir_imm_intN_t(&b, 0, 16), .desc_set = 2);
+      nir_def *img_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 32), .desc_set = 1);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_bindless_image_store(
+         &b, img_h, nir_imm_ivec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0), &tex->def,
+         nir_imm_intN_t(&b, 0, 16), .image_dim = GLSL_SAMPLER_DIM_2D,
+         .image_array = false, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_type = nir_type_float32);
+
+      struct agx_g18g_table_binding binding = {0};
+      const bool lowered = agx_nir_lower_g18g_combined_tables(
+         b.shader, cases[i].static_set_mask, &binding);
+      ralloc_free(b.shader);
+      if (lowered != cases[i].expect_lowered)
+         return false;
+   }
+   return true;
+}
+
+static bool
 test_g18g_raw_vbo_packed_loads(void)
 {
    /* Exercise the post-lowering forms emitted by agx_nir_lower_vbo_raw() and
@@ -13209,6 +13261,7 @@ main(int argc, char **argv)
    RUN(test_g18g_texture_gather_offsets);
    RUN(test_g18g_multisample_a2c_sample_mask);
    RUN(test_g18g_storage_images_entry_limit);
+   RUN(test_g18g_combined_tables_static_set_mask);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_agx3_coalesced_vbo_unpack_format);
    RUN(test_g17p_barycentric_coords);

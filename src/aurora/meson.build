@@ -907,6 +907,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A parked submission that needs a decompression pass is submitted from
+  # vkSignalSemaphore without waiting for itself.
+  foreach chip : ['g15g', 'g16g', 'g17p']
+    test(
+      'hk-' + chip + '-storage-prep-parked',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_storage_prep_parked_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Draws of one and of several instances in a pass that changes nothing else:
   # each links a fragment program for its instance count.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
@@ -2115,22 +2130,46 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
-  # A sparse image bind as a queue's first submission, with no command buffer.
-  test(
-    'hk-g17p-sparse-bind-first-submit',
-    prog_python,
-    args : [
-      files('../gallium/drivers/aurora/tests/run-shim.py'),
-      libasahi_noop_drm_shim,
-      hk_vulkan_sparse_bind_first_submit,
-    ],
-    env : [
-      'ASAHI_SHIM_CHIP=g17p',
-      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-    ],
-    depends : [_dev_icd, libvulkan_aurora],
-    suite : ['asahi'],
-  )
+  # Exercise the first sparse image bind on each exposed queue family, plus
+  # multi-family devices (both independent and shared queues) on drm/asahi and
+  # drm/aurora (with and without COMPUTE_MULTI_CHANNEL).
+  foreach independent : [false, true]
+    test(
+      'hk-g17p-' + (independent ? 'queues-' : '') + 'sparse-bind-first-submit',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_sparse_bind_first_submit,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=g17p',
+        'ASAHI_SHIM_INDEPENDENT_QUEUES=' + (independent ? '1' : '0'),
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  foreach aurora_cfg : [['', '0x3'], ['multichan-', '0x1003']]
+    test(
+      'hk-aurora-' + aurora_cfg[0] + 'sparse-bind-first-submit',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_sparse_bind_first_submit,
+      ],
+      env : [
+        'ASAHI_SHIM_AURORA=1',
+        'ASAHI_SHIM_AURORA_FEAT=' + aurora_cfg[1],
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # Sparse buffers bind in single 16 KiB pages.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']

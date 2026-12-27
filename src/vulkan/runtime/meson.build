@@ -505,6 +505,11 @@ if with_tests
       'multibatch_unready_submit2', 'multibatch_unready_bind_sparse',
       'submit_loss_fast_path', 'submit_loss_signal', 'submit_loss_batches',
       'submit_loss_sparse', 'submit_loss_already_lost',
+      'sync_bind_sparse_fast_path', 'sync_bind_sparse_offload',
+      'sync_bind_sparse_shared_queue', 'sync_bind_sparse_binary_wait',
+      'sync_bind_sparse_driver_hook', 'sync_bind_sparse_multibatch',
+      'sync_bind_sparse_quiesce', 'sync_bind_sparse_driver_loss',
+      'sync_bind_sparse_stop',
     ]
       test('vk_queue_escalation_' + case, vk_queue_pending_wait_test,
            args : [case], suite : ['vulkan'], timeout : 10)

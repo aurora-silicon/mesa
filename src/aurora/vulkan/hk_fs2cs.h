@@ -870,6 +870,7 @@ void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
                                const struct vk_dynamic_graphics_state *dyn);
 
 /* Implemented in hk_cmd_dispatch.c: native CDM launches with graphics root. */
+uint64_t hk_fs2cs_color_att_write_bloom(const struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,

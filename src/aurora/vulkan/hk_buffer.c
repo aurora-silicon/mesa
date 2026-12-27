@@ -908,6 +908,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (unlikely(buffer->cover_reject))
       hk_frame_anatomy_forget_buffer(dev, buffer);
+   hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
    hk_sync_note_buffer_destroy(dev, buffer);
    hk_device_memory_note_buffer_destroy(dev, buffer);
 
@@ -1086,10 +1087,20 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
+         /* Record exact direct page range before publishing has_buffer_binding
+          * so concurrent sparse binds see sparse_direct_ever_tracked first and
+          * never fall back to whole-BO direct aliasing. */
+         if (!buffer->va) {
+            hk_sparse_alias_bind_direct(dev, &buffer->sparse_direct_bind, mem,
+                                        pBindInfos[i].memoryOffset,
+                                        buffer->vk.size);
+         }
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
-         hk_device_memory_note_buffer_bind(dev, mem, buffer);
+         hk_device_memory_note_buffer_bind_range(
+            dev, mem, buffer, pBindInfos[i].memoryOffset,
+            buffer->va ? 0 : buffer->vk.size);
 
          const uint64_t offset = pBindInfos[i].memoryOffset;
          const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
@@ -1277,8 +1288,6 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                }
             }
          }
-         if (p_atomic_read(&dev->sparse_alias.active_objects))
-            hk_sparse_alias_note_direct_bind(dev, mem);
       }
 
       VK_FROM_HANDLE(hk_device, dev, device);
@@ -1287,6 +1296,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       if (dev->g17p_native_as &&
           (buffer->vk.usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
           !hk_gen1_publish_buffer_as_addresses(dev, &buffer->vk)) {
+         hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
          /* No address space below an acceleration structure in this buffer
           * for its traversal base. */
          const VkResult result = vk_errorf(

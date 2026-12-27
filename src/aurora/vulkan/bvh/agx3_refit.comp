@@ -79,24 +79,11 @@ main()
    for (uint base = 0u; base < grid.count; base += HK_AGX3_REFIT_GROUP_SIZE) {
       uint i = base + tid;
       uint groups = 0u;
+      hk_agx3_refit_direct_source src;
       if (i < grid.count) {
-         uint64_t meta =
-            DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).metadata;
-         uint leaves = 0u;
-         if (meta != 0ul) {
-            libagx_gen1_as_metadata live =
-               DEREF(REF(libagx_gen1_as_metadata)(meta));
-            if (live.retained_bytes != 0ul) {
-               uint64_t retained = live.native_base + live.retained_offset;
-               hk_agx3_retained_state saved =
-                  DEREF(REF(hk_agx3_retained_state)(retained));
-               uint jobs = saved.job_count;
-               leaves = saved.leaf_jobs;
-               if (leaves > jobs || leaves + saved.inner_jobs != jobs)
-                  leaves = jobs;
-            }
-         }
-         groups = max(1u, (leaves + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+         src = hk_agx3_refit_direct_load(
+            DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).metadata);
+         groups = max(1u, (src.leaf_jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
                              HK_AGX3_NODE_JOBS_PER_GROUP);
       }
       uint sg_inc = subgroupInclusiveAdd(groups);
@@ -115,9 +102,12 @@ main()
       }
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-      if (i < grid.count)
-         DEREF(INDEX(uint32_t, grid.group_ends, i)) =
-            running + s_subgroup_totals[sg_id] + sg_inc;
+      if (i < grid.count) {
+         uint end = running + s_subgroup_totals[sg_id] + sg_inc;
+         src.first_group = end - groups;
+         DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).source = src;
+         DEREF(INDEX(uint32_t, grid.group_ends, i)) = end;
+      }
       running += s_chunk_total;
       if (base + HK_AGX3_REFIT_GROUP_SIZE < grid.count) {
          controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,

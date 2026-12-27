@@ -70,6 +70,10 @@ struct agxdecode_ctx *
 agxdecode_new_context(uint64_t shader_base)
 {
    struct agxdecode_ctx *ctx = calloc(1, sizeof(struct agxdecode_ctx));
+   if (!ctx)
+      return NULL;
+
+   util_dynarray_init(&ctx->mmap_array, NULL);
    ctx->shader_base = shader_base;
    return ctx;
 }
@@ -77,6 +81,10 @@ agxdecode_new_context(uint64_t shader_base)
 void
 agxdecode_destroy_context(struct agxdecode_ctx *ctx)
 {
+   if (!ctx)
+      return;
+
+   util_dynarray_fini(&ctx->mmap_array);
    free(ctx);
 }
 
@@ -1732,6 +1740,9 @@ agxdecode_cmdstream(struct agxdecode_ctx *ctx, unsigned cmdbuf_handle,
 void
 agxdecode_track_alloc(struct agxdecode_ctx *ctx, struct agx_bo *alloc)
 {
+   if (!ctx)
+      return;
+
    util_dynarray_foreach(&ctx->mmap_array, struct agx_bo, it) {
       if (it->handle == alloc->handle) {
          /* PRIME can hand the same shared BO back to a client repeatedly.
@@ -1748,6 +1759,9 @@ agxdecode_track_alloc(struct agxdecode_ctx *ctx, struct agx_bo *alloc)
 void
 agxdecode_track_free(struct agxdecode_ctx *ctx, struct agx_bo *bo)
 {
+   if (!ctx)
+      return;
+
    util_dynarray_foreach(&ctx->mmap_array, struct agx_bo, it) {
       if (it->handle == bo->handle) {
          memset(it, 0, sizeof(*it));

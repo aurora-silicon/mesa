@@ -2459,6 +2459,129 @@ TEST(BufferFormatGroups, FastLongStorageTexelBuffersAvoidSwitchAndHandle64BitCoo
    }
 }
 
+/* M21: Out-of-bounds loads on long storage texel buffers (RAW_LONG_*) must
+ * return (0, 0, 0, 1) (or 1.0f for float32) for formats without an alpha
+ * channel and (0, 0, 0, 0) for RGBA/RGB10A2 formats across both
+ * lower_buffer_image_raw() and lower_buffer_image() (sparse) paths. */
+TEST(BufferFormatGroups, LongStorageTexelBufferOobAlpha)
+{
+   const struct {
+      enum pipe_format fmt;
+      uint32_t long_kind;
+      bool has_alpha;
+   } kinds[] = {
+      {PIPE_FORMAT_R8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8, false},
+      {PIPE_FORMAT_R8G8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8, false},
+      {PIPE_FORMAT_R8G8B8A8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8, true},
+      {PIPE_FORMAT_R16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16, false},
+      {PIPE_FORMAT_R16G16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16, false},
+      {PIPE_FORMAT_R16G16B16A16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16, true},
+      {PIPE_FORMAT_R32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32, false},
+      {PIPE_FORMAT_R32G32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32, false},
+      {PIPE_FORMAT_R32G32B32A32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32, true},
+      {PIPE_FORMAT_R10G10B10A2_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2, true},
+   };
+
+   /* 1. Typed and formatless ordinary storage loads (lower_buffer_image_raw). */
+   for (bool formatless : {false, true}) {
+      for (unsigned bit_size : {32u, 16u}) {
+         for (const auto &tc : kinds) {
+            if (bit_size == 16 &&
+                (tc.long_kind == AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32 ||
+                 tc.long_kind == AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 ||
+                 tc.long_kind == AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32))
+               continue;
+            SCOPED_TRACE(::testing::Message()
+                         << "formatless=" << formatless << " bits=" << bit_size
+                         << " kind=" << tc.long_kind);
+
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "long storage oob");
+            nir_def *idx =
+               nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_def *tex_h = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+            nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+            nir_alu_type dtype =
+               bit_size == 16 ? nir_type_uint16 : nir_type_uint32;
+            nir_def *loaded = nir_bindless_image_load(
+               &b, 4, bit_size, tex_h, coord, zero, zero,
+               .image_dim = GLSL_SAMPLER_DIM_BUF,
+               .format = formatless ? PIPE_FORMAT_NONE : tc.fmt,
+               .dest_type = dtype);
+            nir_store_global(&b, nir_u2u32(&b, loaded),
+                             nir_imm_int64(&b, 0x200000));
+
+            lower_buffer_shader(b.shader, false, false);
+
+            BufferGraphEvaluator eval;
+            eval.use_handle_offset = true;
+            eval.index = (1u << 29) + 5u;
+            eval.elements = (1u << 29) + 5u;
+            eval.tail = 0;
+            eval.rgb32 = tc.long_kind;
+            eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+            ASSERT_EQ(eval.outputs.size(), 1u);
+            EXPECT_EQ(eval.outputs[0][0], 0u);
+            EXPECT_EQ(eval.outputs[0][1], 0u);
+            EXPECT_EQ(eval.outputs[0][2], 0u);
+            EXPECT_EQ(eval.outputs[0][3], tc.has_alpha ? 0u : 1u);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* 2. Sparse storage loads (lower_buffer_image) for integer and float32. */
+   for (nir_alu_type dtype : {nir_type_uint32, nir_type_float32}) {
+      for (const auto &tc : kinds) {
+         if (dtype == nir_type_float32 &&
+             tc.long_kind != AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32 &&
+             tc.long_kind != AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 &&
+             tc.long_kind != AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32)
+            continue;
+         SCOPED_TRACE(::testing::Message()
+                      << "sparse dtype=" << dtype << " kind=" << tc.long_kind);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "long sparse storage oob");
+         nir_def *idx =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *tex_h = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+         nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+         nir_def *res = nir_bindless_image_sparse_load(
+            &b, 5, 32, tex_h, coord, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF,
+            .format = PIPE_FORMAT_NONE,
+            .dest_type = dtype);
+         nir_store_global(&b, nir_trim_vector(&b, res, 4),
+                          nir_imm_int64(&b, 0x200000));
+         nir_store_global(&b, nir_channel(&b, res, 4),
+                          nir_imm_int64(&b, 0x200010));
+
+         lower_buffer_shader(b.shader, true, false);
+
+         BufferGraphEvaluator eval;
+         eval.use_handle_offset = true;
+         eval.index = (1u << 29) + 5u;
+         eval.elements = (1u << 29) + 5u;
+         eval.tail = 0;
+         eval.rgb32 = tc.long_kind;
+         eval.sparse = 0;
+         eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+         ASSERT_EQ(eval.outputs.size(), 2u);
+         const uint32_t one = dtype == nir_type_float32 ? 0x3f800000u : 1u;
+         EXPECT_EQ(eval.outputs[0][0], 0u);
+         EXPECT_EQ(eval.outputs[0][1], 0u);
+         EXPECT_EQ(eval.outputs[0][2], 0u);
+         EXPECT_EQ(eval.outputs[0][3], tc.has_alpha ? 0u : one);
+         /* OOB sparse load counts as resident (AGX_RESIDENT == 0). */
+         EXPECT_EQ(eval.outputs[1][0], 0u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /* Verify buffer_texel_resident() exact 64-bit byte-offset shift and 32-bit
  * bitmap word indexing across all element sizes (1..16 B) including high
  * indices where (uint64_t)element << elsize_log2 carries past bit 32 and

@@ -483,6 +483,149 @@ test_scs_negative_safety(enum scs_hoist_neg_mode mode)
    ralloc_free(b->shader);
 }
 
+static void
+test_aliased_ro_and_barrier_hazards(void)
+{
+   /* 0: store_agx before aliased RO load_agx (no ACCESS_RESTRICT) -> blocked
+    * 1: barrier before restrict RO load_agx -> blocked
+    * 2: store_agx before restrict RO load_agx -> hoists (perf control)
+    * 3: aliased RO load_agx before store_agx (no preceding write) -> hoists */
+   static const char *names[] = {
+      "hoist_neg_aliased_ro_after_store",
+      "hoist_neg_restrict_ro_after_barrier",
+      "hoist_pos_restrict_ro_after_store",
+      "hoist_pos_aliased_ro_before_store",
+   };
+
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder builder = begin(MESA_SHADER_COMPUTE, names[mode]);
+      nir_builder *b = &builder;
+      nir_def *other_base = nir_load_preamble(b, 1, 64, .base = 16);
+      enum gl_access_qualifier acc =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ((mode == 1 || mode == 2) ? ACCESS_RESTRICT
+                                                              : 0));
+      nir_def *res[2];
+
+      nir_push_if(b, nir_ult_imm(b, lane, 4));
+      for (unsigned arm = 0; arm < 2; ++arm) {
+         if (arm)
+            nir_push_else(b, NULL);
+
+         if (arm == 0) {
+            if (mode == 0 || mode == 2) {
+               nir_store_agx(b, lane, other_base, lane,
+                             .format = PIPE_FORMAT_R32_UINT);
+            } else if (mode == 1) {
+               nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_global);
+            }
+         }
+
+         nir_def *v = nir_load_agx(b, 1, 32, address, lane, .access = acc,
+                                   .format = PIPE_FORMAT_R32_UINT);
+
+         if (arm == 0 && mode == 3) {
+            nir_store_agx(b, lane, other_base, lane,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+
+         res[arm] = nir_iadd_imm(b, v, arm + 1);
+      }
+      nir_pop_if(b, NULL);
+      store(b, nir_if_phi(b, res[0], res[1]));
+
+      const bool expect_hoist = mode >= 2;
+      CHECK(run(b) == expect_hoist);
+      CHECK(count_loads(b, 0) == (expect_hoist ? 1u : 0u));
+      CHECK(count_loads(b, -1) == (expect_hoist ? 1u : 2u));
+      ralloc_free(b->shader);
+   }
+}
+
+static void
+test_disjoint_stores_and_unknown_side_effects(void)
+{
+   /* 0: store_shared before non-restrict RO load_agx -> hoists
+    * 1: store_scratch before non-restrict RO load_agx -> hoists
+    * 2: store_output before non-restrict RO load_agx (FS) -> hoists
+    * 3: store_scs_indexed_agx before non-restrict RO load_agx -> hoists
+    * 4: sample_mask_agx before restrict RO load_agx (FS) -> blocked
+    * 5: intersect_ray_agx before restrict RO load_agx -> blocked */
+   static const char *names[] = {
+      "hoist_pos_disjoint_store_shared",
+      "hoist_pos_disjoint_store_scratch",
+      "hoist_pos_disjoint_store_output",
+      "hoist_pos_disjoint_store_scs",
+      "hoist_neg_restrict_after_sample_mask",
+      "hoist_neg_restrict_after_intersect_ray",
+   };
+
+   static const nir_shader_compiler_options opts = {0};
+
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      const bool is_fs = mode == 2 || mode == 4;
+      nir_builder builder =
+         begin(is_fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE, names[mode]);
+      nir_builder *b = &builder;
+      b->shader->options = &opts;
+      if (mode == 0)
+         b->shader->info.shared_size = 256;
+      else if (mode == 1)
+         b->shader->scratch_size = 256;
+
+      enum gl_access_qualifier acc = (enum gl_access_qualifier)(
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+         (mode >= 4 ? ACCESS_RESTRICT : 0));
+      nir_def *res[2];
+
+      nir_push_if(b, nir_ult_imm(b, lane, 4));
+      for (unsigned arm = 0; arm < 2; ++arm) {
+         if (arm)
+            nir_push_else(b, NULL);
+
+         if (arm == 0) {
+            if (mode == 0) {
+               nir_store_shared(b, lane,
+                                nir_u2u16(b, nir_ishl_imm(b, lane, 2)),
+                                .align_mul = 4, .write_mask = 1);
+            } else if (mode == 1) {
+               nir_store_scratch(b, lane, nir_imm_int(b, 0), .align_mul = 4,
+                                 .write_mask = 1);
+            } else if (mode == 2) {
+               nir_store_output(b, lane, nir_imm_int(b, 0), .write_mask = 1);
+            } else if (mode == 3) {
+               nir_def *tid = nir_load_scs_thread_index_agx(b);
+               nir_store_scs_indexed_agx(b, lane, tid, nir_imm_int(b, 0),
+                                         .base = 64, .component = 4);
+            } else if (mode == 4) {
+               nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xff, 16),
+                                   nir_imm_intN_t(b, 0, 16));
+            } else {
+               nir_intersect_ray_agx(b, nir_imm_int64(b, 0x100),
+                                     nir_imm_int64(b, 0x200),
+                                     nir_imm_int(b, 0), nir_imm_int(b, 1),
+                                     lane);
+            }
+         }
+
+         nir_def *v = nir_load_agx(b, 1, 32, address, lane, .access = acc,
+                                   .format = PIPE_FORMAT_R32_UINT);
+         res[arm] = nir_iadd_imm(b, v, arm + 1);
+      }
+      nir_pop_if(b, NULL);
+      store(b, nir_if_phi(b, res[0], res[1]));
+
+      const bool expect_hoist = mode < 4;
+      CHECK(run(b) == expect_hoist);
+      CHECK(count_loads(b, 0) == (expect_hoist ? 1u : 0u));
+      CHECK(count_loads(b, -1) == (expect_hoist ? 1u : 2u));
+      ralloc_free(b->shader);
+   }
+}
+
 int
 main(void)
 {
@@ -516,6 +659,8 @@ main(void)
    test_scs_negative_safety(SCS_HOIST_NEG_NONZERO_FLAGS);
    test_scs_negative_safety(SCS_HOIST_NEG_UNIFORM_LOAD);
    test_scs_negative_safety(SCS_HOIST_NEG_POSTDOM_WRITE);
+   test_aliased_ro_and_barrier_hazards();
+   test_disjoint_stores_and_unknown_side_effects();
 
    glsl_type_singleton_decref();
 

@@ -116,6 +116,7 @@ bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
 bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader,
                                  bool keep_light_phi);
+bool agx_has_derivative_in_control_flow(struct nir_shader *nir);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_load_diamonds(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
@@ -222,6 +223,10 @@ bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
 bool agx_nir_opt_sink_to_lca_ex(struct nir_shader *shader,
                                 enum agx_isa_encoding encoding,
                                 bool sink_loads);
+bool agx_nir_opt_sink_to_lca_split(struct nir_shader *shader,
+                                   enum agx_isa_encoding encoding,
+                                   bool sink_loads,
+                                   bool split_loop_consts);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -239,6 +244,7 @@ bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
                                    unsigned max_factor, unsigned *widest);
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
+bool agx_nir_lower_g18_ftz_early(struct nir_shader *s);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
 /* As agx_nir_lower_fp16_rtz(); with native_f2f16_rtz, narrow an exact f32
@@ -571,6 +577,7 @@ struct agx_g18g_table_binding {
    struct agx_g18g_table_entry samplers[AGX_G18G_TABLE_MAX_SAMPLERS - 1];
 };
 bool agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
+                                        uint8_t static_set_mask,
                                         struct agx_g18g_table_binding *binding);
 
 /* Lower Gallium's exact write-only scalar-integer image state to native
@@ -701,7 +708,11 @@ bool agx_nir_opt_workgroup_tex_tile(struct nir_shader *shader);
 bool agx_nir_clamp_unorm16_unit_z(struct nir_shader *shader);
 bool agx_nir_opt_log_sqrt(struct nir_shader *shader);
 bool agx_nir_opt_sink_varyings(struct nir_shader *shader, bool is_agx3);
+bool agx_nir_opt_coarse_dynamic_bounds(struct nir_shader *shader,
+                                       bool fold_byte_offsets);
 bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
                                        bool allow_preamble,
                                        unsigned max_preamble_halves,
                                        uint16_t *push_count);
+bool agx_nir_opt_narrow_widening_phis(struct nir_shader *shader,
+                                      bool allow_float);

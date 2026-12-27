@@ -262,67 +262,218 @@ TEST_F(PreamblePriority, FragmentReservesEpilogTailOnAGX3B)
    ralloc_free(b.shader);
 }
 
-/* Relocating a high preamble handle or flag must never grow an AGX3B fragment
- * shader's allocated uniform size past AGX3B_FRAGMENT_PREAMBLE_LIMIT (500)
- * through alignment padding. */
+/* Relocating a high preamble handle or flag must never grow an AGX3B/AGX3C
+ * fragment shader's allocated uniform size past AGX3B_FRAGMENT_PREAMBLE_LIMIT
+ * (500) through alignment padding: pack without alignment waste when possible,
+ * and strictly refuse when no zero-growth layout exists. */
 TEST_F(PreamblePriority, FragmentHandleRelocationRespectsEpilogTailOnAGX3B)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                  &agx_nir_options, "reloc500");
-   nir_function *pre = nir_function_create(b.shader, "preamble");
-   nir_function_impl *pre_impl = nir_function_impl_create(pre);
-   b.impl->preamble = pre;
+   /* 1. Zero-waste repacking fits a saturated 500-half preamble without
+    *    growing into the epilog tail. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "reloc500_pack");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
 
-   /* Layout inside [8, 500):
-    * - 8..12:   4-half 64-bit export (align 4)
-    * - 12..496: 242 2-half 32-bit exports (484 halves, even count)
-    * - 496..498: 2-half 32-bit flag export (above 256 -> triggers relocation)
-    * - 498..500: 2-half 32-bit export
-    * Moving the 2-half flag to 8 puts the 4-aligned 64-bit export at 12 (2
-    * halves of padding), growing the layout to 502 > 500. */
-   nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
-   nir_store_preamble(&pb, nir_imm_int64(&pb, 1), .base = 8,
-                      .preamble_class = nir_preamble_class_general);
-   for (int base = 12; base < 496; base += 2) {
-      nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+      /* Layout inside [8, 500):
+       * - 8..12:    4-half 64-bit export (align 4)
+       * - 12..496:  242 2-half 32-bit exports (484 halves, even count)
+       * - 496..498: 2-half 32-bit flag export (above 256 -> triggers relocation)
+       * - 498..500: 2-half 32-bit export
+       * Grouping the 4-aligned export after an even count of 2-half exports
+       * avoids alignment padding and keeps allocated == 500. */
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 1), .base = 8,
                          .preamble_class = nir_preamble_class_general);
+      for (int base = 12; base < 496; base += 2) {
+         nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 496,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 498,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *u64 = nir_load_preamble(
+         &b, 1, 64, .base = 8, .preamble_class = nir_preamble_class_general);
+      nir_def *flag_word = nir_load_preamble(
+         &b, 1, 32, .base = 496, .preamble_class = nir_preamble_class_general);
+      nir_def *tail = nir_load_preamble(
+         &b, 1, 32, .base = 498, .preamble_class = nir_preamble_class_general);
+      nir_push_if(&b, nir_ine_imm(&b, flag_word, 0));
+      consume(&b, nir_u2u32(&b, u64));
+      nir_push_else(&b, NULL);
+      consume(&b, tail);
+      nir_pop_if(&b, NULL);
+
+      unsigned allocated = 500;
+      EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+         b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT,
+         false, false, true, true, false));
+      EXPECT_EQ(allocated, 500u);
+      EXPECT_LT(nir_intrinsic_base(nir_instr_as_intrinsic(nir_def_instr(flag_word))),
+                256u);
+      EXPECT_EQ(nir_intrinsic_base(nir_instr_as_intrinsic(nir_def_instr(u64))) & 3u,
+                0u);
+      ralloc_free(b.shader);
    }
-   nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 496,
-                      .preamble_class = nir_preamble_class_general);
-   nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 498,
-                      .preamble_class = nir_preamble_class_general);
 
-   /* Consume the exports in main, using base 496 as a branch condition so
-    * branch_flags relocation wants to move it low. */
-   nir_def *u64 = nir_load_preamble(&b, 1, 64, .base = 8,
-                                    .preamble_class = nir_preamble_class_general);
-   nir_def *flag_word =
-      nir_load_preamble(&b, 1, 32, .base = 496,
-                        .preamble_class = nir_preamble_class_general);
-   nir_def *tail = nir_load_preamble(&b, 1, 32, .base = 498,
-                                     .preamble_class = nir_preamble_class_general);
-   nir_push_if(&b, nir_ine_imm(&b, flag_word, 0));
-   consume(&b, nir_u2u32(&b, u64));
-   nir_push_else(&b, NULL);
-   consume(&b, tail);
-   nir_pop_if(&b, NULL);
+   /* 2. Irreducible overflow (two 1-half slots whose padded pairs exceed 500)
+    *    with no matching low non-priority swap target must strictly refuse
+    *    and leave allocated == 500. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "reloc500_refuse");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
 
-   /* With the 500-half fragment limit, relocation must refuse rather than
-    * growing allocated to 502. */
-   unsigned allocated = 500;
-   EXPECT_FALSE(agx_nir_place_preamble_handles_low(
-      b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT, false,
-      false, true, true, false));
-   EXPECT_EQ(allocated, 500u);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      /* Two 1-half slots at 8 and 9 share one pair (pad_size 2 each -> +2h
+       * growth if repacked). The rest of [12, 496) are 4-half slots, so a
+       * 2-half flag at 498 cannot swap with any low non-priority slot. */
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 1, 16), .base = 8,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 2, 16), .base = 9,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 3, 16), .base = 10,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 4, 16), .base = 11,
+                         .preamble_class = nir_preamble_class_general);
+      for (int base = 12; base < 496; base += 4) {
+         nir_store_preamble(&pb, nir_imm_int64(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 496,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 498,
+                         .preamble_class = nir_preamble_class_general);
 
-   /* With a 512-half limit (non-fragment), the exact same layout relocates and
-    * grows to 502, proving the test exercises the growth path. */
-   EXPECT_TRUE(agx_nir_place_preamble_handles_low(
-      b.shader, 8, allocated, &allocated, 512u, false, false, true, true,
-      false));
-   EXPECT_EQ(allocated, 502u);
+      nir_def *flag_word = nir_load_preamble(
+         &b, 1, 32, .base = 498, .preamble_class = nir_preamble_class_general);
+      nir_def *h0 = nir_load_preamble(
+         &b, 1, 16, .base = 8, .preamble_class = nir_preamble_class_general);
+      nir_push_if(&b, nir_ine_imm(&b, flag_word, 0));
+      consume(&b, nir_u2u32(&b, h0));
+      nir_pop_if(&b, NULL);
 
-   ralloc_free(b.shader);
+      unsigned allocated = 500;
+      EXPECT_FALSE(agx_nir_place_preamble_handles_low(
+         b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT,
+         false, false, true, true, false));
+      EXPECT_EQ(allocated, 500u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Saturated 500-half fragment preambles must relocate high texture handles
+ * below u256 without alignment growth (including reserved == 2 mod 4 and the
+ * zero-growth in-place swap fallback when repacking exceeds limit). */
+TEST_F(PreamblePriority, FragmentHandleRelocationPacksSaturated500AndSwapFallback)
+{
+   /* 1. reserved == 10 (2 mod 4), high bindless texture handle at base 496. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "reloc500_hdl_mod2");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
+
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_store_preamble(&pb, nir_imm_int(&pb, 10), .base = 10,
+                         .preamble_class = nir_preamble_class_general);
+      for (int base = 12; base < 100; base += 4) {
+         nir_store_preamble(&pb, nir_imm_int64(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      for (int base = 100; base < 496; base += 2) {
+         nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 0x1234), .base = 496,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *hdl = nir_bindless_image_agx(&b, nir_imm_int(&b, 0),
+                                            .desc_set = 496);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, hdl);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      consume(&b, &tex->def);
+
+      unsigned allocated = 500;
+      EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+         b.shader, 10, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT,
+         false, false, true, true, false));
+      EXPECT_EQ(allocated, 500u);
+      unsigned new_base =
+         nir_intrinsic_desc_set(nir_instr_as_intrinsic(nir_def_instr(hdl)));
+      EXPECT_LE(new_base, 252u);
+      EXPECT_EQ(new_base & 3u, 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Irreducible 1-half repacking overflow falls back to in-place swap of
+    *    the high 4-half texture handle with a low 4-half non-priority slot. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "reloc500_hdl_swap");
+      nir_function *pre = nir_function_create(b.shader, "preamble");
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      b.impl->preamble = pre;
+
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 1, 16), .base = 8,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_intN_t(&pb, 2, 16), .base = 9,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_int(&pb, 10), .base = 10,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 12), .base = 12,
+                         .preamble_class = nir_preamble_class_general);
+      for (int base = 16; base < 496; base += 2) {
+         nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_store_preamble(&pb, nir_imm_int64(&pb, 0x5678), .base = 496,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *u64 = nir_load_preamble(
+         &b, 1, 64, .base = 12, .preamble_class = nir_preamble_class_general);
+      nir_def *hdl = nir_bindless_image_agx(&b, nir_imm_int(&b, 0),
+                                            .desc_set = 496);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 0, 0));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, hdl);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      consume(&b, &tex->def);
+      consume(&b, nir_u2u32(&b, u64));
+
+      unsigned allocated = 500;
+      EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+         b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT,
+         false, false, true, true, false));
+      EXPECT_EQ(allocated, 500u);
+      EXPECT_EQ(nir_intrinsic_desc_set(nir_instr_as_intrinsic(nir_def_instr(hdl))),
+                12u);
+      EXPECT_EQ(nir_intrinsic_base(nir_instr_as_intrinsic(nir_def_instr(u64))),
+                496u);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST_F(PreamblePriority, FragmentRespectsMaxGeneralUniformCapOnAGX3B)
@@ -1211,6 +1362,33 @@ TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
                                               false, false, 480u, &flatten));
       EXPECT_GT(sizes[0], 0u);
       EXPECT_LE(sizes[0], 480u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. With >= 12 hot loop 32-bit float constants in main, AGX3C and AGX3D
+    *    fragment shaders reserve 24 halves below AGX3B_FRAGMENT_PREAMBLE_LIMIT
+    *    (500 -> <= 476) so rodata promotion is not starved. */
+   for (bool agx3d : {false, true}) {
+      SCOPED_TRACE(agx3d ? "AGX3D" : "AGX3C");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3c_fs_const_reserve");
+      nir_def *coord = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      for (unsigned i = 0; i < 252; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      nir_push_loop(&b);
+      nir_def *acc = coord;
+      for (unsigned i = 0; i < 12; ++i)
+         acc = nir_fadd(&b, acc, nir_imm_float(&b, 1.37f + (float)i * 0.13f));
+      consume(&b, acc);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble_ex(b.shader, sizes, true, true, agx3d,
+                                          &flatten));
+      EXPECT_GT(sizes[0], 0u);
+      EXPECT_LE(sizes[0], AGX3B_FRAGMENT_PREAMBLE_LIMIT - 24u);
       ralloc_free(b.shader);
    }
 }

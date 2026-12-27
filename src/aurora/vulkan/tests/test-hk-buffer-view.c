@@ -30,8 +30,11 @@
 #include "hk_native_descriptor.h"
 #include "hk_native_descriptor_pack.h"
 #include "hk_physical_device.h"
+#include "util/hash_table.h"
 #include "util/os_time.h"
 #include "vk_alloc.h"
+
+DERIVE_HASH_TABLE(agx_sampler_packed);
 
 struct test_fixture {
    struct hk_instance instance;
@@ -1564,6 +1567,351 @@ check_desc_table_free_bitmap_high_churn(void)
 }
 
 static void
+check_desc_table_replay_reclaim_and_sampler_heap_refcount(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   /* 1. Single-chunk descriptor table: preserve replay slots while capacity
+    *    remains, then reclaim from replay once available is empty and
+    *    next_desc == max_alloc instead of returning persistent OOM. */
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 64, 64) == VK_SUCCESS);
+
+   uint8_t desc[32];
+   memset(desc, 0x42, sizeof(desc));
+
+   uint32_t replay_ids[64];
+   for (uint32_t i = 0; i < 32; ++i) {
+      assert(hk_descriptor_table_add_replay(&f.dev, &table, desc, sizeof(desc),
+                                            &replay_ids[i]) == VK_SUCCESS);
+      assert(replay_ids[i] == i);
+   }
+   for (uint32_t i = 0; i < 32; ++i)
+      hk_descriptor_table_remove_replay(&f.dev, &table, replay_ids[i]);
+   assert(table.replay.count == 32 && table.available.count == 0 &&
+          table.next_desc == 32);
+
+   /* While next_desc < max_alloc, ordinary allocations must consume fresh
+    * capacity rather than touching replay slots. */
+   uint32_t ord_ids[64];
+   for (uint32_t i = 0; i < 32; ++i) {
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                     &ord_ids[i]) == VK_SUCCESS);
+      assert(ord_ids[i] >= 32 && ord_ids[i] < 64);
+   }
+   assert(table.replay.count == 32 && table.available.count == 0 &&
+          table.next_desc == 64);
+
+   /* Free ordinary slots to available, then re-allocate: available is drained
+    * before replay. */
+   for (uint32_t i = 0; i < 32; ++i)
+      hk_descriptor_table_remove(&f.dev, &table, ord_ids[i]);
+   assert(table.available.count == 32 && table.replay.count == 32);
+   for (uint32_t i = 0; i < 32; ++i) {
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                     &ord_ids[i]) == VK_SUCCESS);
+      assert(ord_ids[i] >= 32 && ord_ids[i] < 64);
+   }
+   assert(table.available.count == 0 && table.replay.count == 32);
+
+   /* Now available is empty and next_desc == max_alloc: ordinary allocations
+    * reclaim all 32 slots from replay instead of failing with OOM. */
+   uint8_t live[64] = {0};
+   for (uint32_t i = 0; i < 32; ++i)
+      live[ord_ids[i]] = 1;
+   for (uint32_t i = 32; i < 64; ++i) {
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                     &ord_ids[i]) == VK_SUCCESS);
+      assert(ord_ids[i] < 32 && !live[ord_ids[i]]);
+      live[ord_ids[i]] = 1;
+   }
+   assert(table.available.count == 0 && table.replay.count == 0);
+
+   /* Truly full table still returns VK_ERROR_OUT_OF_HOST_MEMORY. */
+   uint32_t oom_idx = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                  &oom_idx) == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* Destroy all 64 slots via remove_replay (0 live, 64 in replay), then
+    * allocate 64 ordinary slots -> all 64 succeed and normal remove returns
+    * them to available. */
+   for (uint32_t i = 0; i < 64; ++i)
+      hk_descriptor_table_remove_replay(&f.dev, &table, ord_ids[i]);
+   assert(table.replay.count == 64 && table.available.count == 0);
+   memset(live, 0, sizeof(live));
+   for (uint32_t i = 0; i < 64; ++i) {
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                     &ord_ids[i]) == VK_SUCCESS);
+      assert(ord_ids[i] < 64 && !live[ord_ids[i]]);
+      live[ord_ids[i]] = 1;
+   }
+   assert(table.replay.count == 0);
+   for (uint32_t i = 0; i < 64; ++i)
+      hk_descriptor_table_remove(&f.dev, &table, ord_ids[i]);
+   assert(table.available.count == 64 && table.replay.count == 0);
+   hk_descriptor_table_finish(&f.dev, &table);
+
+   /* 2. Chunked descriptor table: grows while capacity allows, reclaims from
+    *    replay at max_alloc and when chunk growth fails. */
+   struct hk_descriptor_table chunked;
+   assert(hk_descriptor_table_init(&f.dev, &chunked, 32, 8192, 16384) ==
+          VK_SUCCESS);
+   for (uint32_t i = 0; i < 8192; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add_replay(&f.dev, &chunked, desc,
+                                            sizeof(desc), &idx) == VK_SUCCESS);
+      assert(idx == i);
+   }
+   for (uint32_t i = 0; i < 8192; ++i)
+      hk_descriptor_table_remove_replay(&f.dev, &chunked, i);
+   assert(chunked.replay.count == 8192 && chunked.chunk_count == 1);
+
+   /* If chunk growth fails under memory pressure, reclaim from replay. */
+   dt_mock.alloc_calls = 0;
+   dt_mock.fail_on_alloc = 1;
+   uint32_t fallback_idx = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &chunked, desc, sizeof(desc),
+                                  &fallback_idx) == VK_SUCCESS);
+   assert(fallback_idx < 8192 && chunked.chunk_count == 1 &&
+          chunked.replay.count == 8191);
+   hk_descriptor_table_remove_replay(&f.dev, &chunked, fallback_idx);
+   dt_mock.fail_on_alloc = 0;
+
+   /* With chunk growth available, ordinary add grows chunk 1 first. */
+   for (uint32_t i = 8192; i < 16384; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &chunked, desc, sizeof(desc),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i);
+   }
+   assert(chunked.chunk_count == 2 && chunked.next_desc == 16384 &&
+          chunked.replay.count == 8192);
+
+   /* At max_alloc, ordinary add reclaims from replay. */
+   uint32_t reclaimed = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &chunked, desc, sizeof(desc),
+                                  &reclaimed) == VK_SUCCESS);
+   assert(reclaimed < 8192 && chunked.replay.count == 8191);
+   hk_descriptor_table_finish(&f.dev, &chunked);
+
+   /* 3. Sampler heap end-to-end: capture-replay reclaim and 32-bit refcount
+    *    (>65536 identical samplers without wrap + UINT32_MAX rejection). */
+   static_assert(sizeof(((struct hk_rc_sampler *)0)->refcount) ==
+                    sizeof(uint32_t),
+                 "hk_rc_sampler::refcount must be 32-bit");
+   static_assert(sizeof(((struct hk_rc_sampler *)0)->copy_1to1_safe_refs) ==
+                    sizeof(uint32_t),
+                 "hk_rc_sampler::copy_1to1_safe_refs must be 32-bit");
+   static_assert(sizeof(((struct hk_rc_sampler *)0)->copy_1to1_unsafe_refs) ==
+                    sizeof(uint32_t),
+                 "hk_rc_sampler::copy_1to1_unsafe_refs must be 32-bit");
+
+   struct hk_sampler_heap *h = &f.dev.samplers;
+   h->ht = agx_sampler_packed_table_create(NULL);
+   assert(h->ht != NULL);
+   memset(h->copy_1to1_safe, 0, sizeof(h->copy_1to1_safe));
+   assert(hk_descriptor_table_init(&f.dev, &h->table, 32, 64, 64) == VK_SUCCESS);
+   simple_mtx_init(&h->lock, mtx_plain);
+
+   /* Sampler heap capture-replay reclaim: allocate 64 distinct capture
+    * samplers simultaneously so all 64 slots are touched, then destroy all 64
+    * (leaving 0 live and all 64 slots in table->replay), then create 64
+    * ordinary samplers. */
+   struct hk_rc_sampler *cap_rcs[64] = {0};
+   for (uint32_t i = 0; i < 64; ++i) {
+      struct hk_native_sampler_descriptor sdesc = {0};
+      uint64_t key = UINT64_C(0x1000) + i;
+      memcpy(&sdesc, &key, sizeof(key));
+      assert(hk_sampler_heap_add_capture(&f.dev, &sdesc, &cap_rcs[i]) ==
+             VK_SUCCESS);
+      assert(cap_rcs[i] != NULL && cap_rcs[i]->replay);
+   }
+   for (uint32_t i = 0; i < 64; ++i)
+      hk_sampler_heap_remove(&f.dev, cap_rcs[i]);
+   assert(h->table.next_desc == 64 && h->table.available.count == 0 &&
+          h->table.replay.count == 64);
+
+   struct hk_rc_sampler *ord_rcs[64] = {0};
+   for (uint32_t i = 0; i < 64; ++i) {
+      struct hk_native_sampler_descriptor sdesc = {0};
+      uint64_t key = UINT64_C(0x2000) + i;
+      memcpy(&sdesc, &key, sizeof(key));
+      assert(hk_sampler_heap_add(&f.dev, &sdesc, &ord_rcs[i]) == VK_SUCCESS);
+      assert(ord_rcs[i] != NULL && !ord_rcs[i]->replay);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, ord_rcs[i]->index),
+                    &sdesc, h->table.desc_size) == 0);
+   }
+   assert(h->table.replay.count == 0);
+   for (uint32_t i = 0; i < 64; ++i)
+      hk_sampler_heap_remove(&f.dev, ord_rcs[i]);
+   assert(h->table.available.count == 64 && h->table.replay.count == 0);
+
+   /* >65536 identical samplers must not wrap refcount or copy_1to1_*_refs
+    * to 0 or free/zero the live hardware sampler slot. */
+   struct hk_native_sampler_descriptor shared_desc = {0};
+   const uint64_t shared_key = UINT64_C(0x55aa123456789abc);
+   memcpy(&shared_desc, &shared_key, sizeof(shared_key));
+
+   struct hk_rc_sampler *rc = NULL;
+   const uint32_t many = 66000u;
+   for (uint32_t i = 0; i < many; ++i) {
+      struct hk_rc_sampler *cur = NULL;
+      assert(hk_sampler_heap_add(&f.dev, &shared_desc, &cur) == VK_SUCCESS);
+      assert(cur != NULL);
+      if (i == 0)
+         rc = cur;
+      else
+         assert(cur == rc);
+      hk_sampler_heap_note_copy_1to1_safe(&f.dev, rc, true, +1);
+   }
+   assert(rc->refcount == many);
+   assert(rc->copy_1to1_safe_refs == many);
+   assert(rc->copy_1to1_unsafe_refs == 0);
+   assert(hk_sampler_heap_is_copy_1to1_safe(&f.dev, rc->index));
+   assert(memcmp(hk_descriptor_table_entry(&h->table, rc->index), &shared_desc,
+                 h->table.desc_size) == 0);
+
+   /* Exercise copy_1to1_unsafe_refs past 65536 as well. */
+   for (uint32_t i = 0; i < many; ++i)
+      hk_sampler_heap_note_copy_1to1_safe(&f.dev, rc, false, +1);
+   assert(rc->copy_1to1_unsafe_refs == many);
+   assert(!hk_sampler_heap_is_copy_1to1_safe(&f.dev, rc->index));
+   for (uint32_t i = 0; i < many; ++i)
+      hk_sampler_heap_note_copy_1to1_safe(&f.dev, rc, false, -1);
+   assert(rc->copy_1to1_unsafe_refs == 0);
+   assert(hk_sampler_heap_is_copy_1to1_safe(&f.dev, rc->index));
+
+   /* Release down to 1 live ref; slot remains intact and safe. */
+   for (uint32_t i = 1; i < many; ++i) {
+      hk_sampler_heap_note_copy_1to1_safe(&f.dev, rc, true, -1);
+      hk_sampler_heap_remove(&f.dev, rc);
+   }
+   assert(rc->refcount == 1 && rc->copy_1to1_safe_refs == 1);
+   assert(hk_sampler_heap_is_copy_1to1_safe(&f.dev, rc->index));
+   assert(memcmp(hk_descriptor_table_entry(&h->table, rc->index), &shared_desc,
+                 h->table.desc_size) == 0);
+
+   /* Overflow at UINT32_MAX must return VK_ERROR_TOO_MANY_OBJECTS without
+    * wrapping refcount, mutating *out, or flipping replay. */
+   const uint16_t slot_idx = rc->index;
+   rc->refcount = UINT32_MAX;
+   struct hk_rc_sampler *sentinel = (struct hk_rc_sampler *)(uintptr_t)0x1234;
+   struct hk_rc_sampler *out = sentinel;
+   assert(hk_sampler_heap_add(&f.dev, &shared_desc, &out) ==
+          VK_ERROR_TOO_MANY_OBJECTS);
+   assert(out == sentinel && rc->refcount == UINT32_MAX && !rc->replay);
+   assert(hk_sampler_heap_add_capture(&f.dev, &shared_desc, &out) ==
+          VK_ERROR_TOO_MANY_OBJECTS);
+   assert(out == sentinel && rc->refcount == UINT32_MAX && !rc->replay);
+   assert(hk_sampler_heap_add_at(&f.dev, &shared_desc, slot_idx, &out) ==
+          VK_ERROR_TOO_MANY_OBJECTS);
+   assert(out == sentinel && rc->refcount == UINT32_MAX && !rc->replay);
+
+   /* Restore to 1 and destroy cleanly; descriptor slot is zeroed. */
+   rc->refcount = 1;
+   hk_sampler_heap_note_copy_1to1_safe(&f.dev, rc, true, -1);
+   hk_sampler_heap_remove(&f.dev, rc);
+   uint8_t zero[32] = {0};
+   assert(memcmp(hk_descriptor_table_entry(&h->table, slot_idx), zero,
+                 h->table.desc_size) == 0);
+   assert(!hk_sampler_heap_is_copy_1to1_safe(&f.dev, slot_idx));
+
+   /* 4. Capture/replay dedup when an identical ordinary sampler already
+    *    occupies a different slot j != k:
+    *    - ordinary sampler occupies slot j;
+    *    - first replay at k != j allocates slot k;
+    *    - second replay at k dedups against slot k instead of failing with
+    *      VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+    *    - a third slot m != j, k also coexists and dedups;
+    *    - removing the head (slot j) promotes a surviving chain entry in place
+    *      so replays at k/m and new ordinary samplers keep working cleanly. */
+   {
+      struct hk_native_sampler_descriptor dup_desc = {0};
+      const uint64_t dup_key = UINT64_C(0x1122334455667788);
+      memcpy(&dup_desc, &dup_key, sizeof(dup_key));
+
+      struct hk_native_sampler_descriptor other_desc = {0};
+      const uint64_t other_key = UINT64_C(0x8877665544332211);
+      memcpy(&other_desc, &other_key, sizeof(other_key));
+
+      struct hk_rc_sampler *ord = NULL;
+      assert(hk_sampler_heap_add(&f.dev, &dup_desc, &ord) == VK_SUCCESS);
+      assert(ord != NULL && ord->refcount == 1 && !ord->replay);
+      const uint16_t slot_j = ord->index;
+      const uint32_t slot_k = (slot_j + 5u) % 64u;
+      const uint32_t slot_m = (slot_j + 11u) % 64u;
+      assert(slot_k != slot_j && slot_m != slot_j && slot_m != slot_k);
+
+      struct hk_rc_sampler *rep1 = NULL, *rep2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep1) ==
+             VK_SUCCESS);
+      assert(rep1 != NULL && rep1 != ord && rep1->index == slot_k &&
+             rep1->refcount == 1 && rep1->replay);
+
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep2) ==
+             VK_SUCCESS);
+      assert(rep2 == rep1 && rep1->refcount == 2);
+
+      struct hk_rc_sampler *rep_m1 = NULL, *rep_m2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_m, &rep_m1) ==
+             VK_SUCCESS);
+      assert(rep_m1 != NULL && rep_m1 != ord && rep_m1 != rep1 &&
+             rep_m1->index == slot_m && rep_m1->refcount == 1);
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_m, &rep_m2) ==
+             VK_SUCCESS);
+      assert(rep_m2 == rep_m1 && rep_m1->refcount == 2);
+
+      /* Conflicting descriptor at occupied slot_k still fails. */
+      struct hk_rc_sampler *bad = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &other_desc, slot_k, &bad) ==
+             VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      assert(bad == NULL);
+
+      /* Removing ordinary head promotes surviving chain entries cleanly. */
+      hk_sampler_heap_remove(&f.dev, ord);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_j), zero,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), &dup_desc,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_m), &dup_desc,
+                    h->table.desc_size) == 0);
+
+      /* Further replay at slot_k still dedups to rep1, and ordinary add
+       * reuses one of the surviving live entries. */
+      struct hk_rc_sampler *rep3 = NULL, *ord2 = NULL;
+      assert(hk_sampler_heap_add_at(&f.dev, &dup_desc, slot_k, &rep3) ==
+             VK_SUCCESS);
+      assert(rep3 == rep1 && rep1->refcount == 3);
+      assert(hk_sampler_heap_add(&f.dev, &dup_desc, &ord2) == VK_SUCCESS);
+      assert(ord2 == rep1 || ord2 == rep_m1);
+
+      /* Unlink tail/non-head first, then head, verifying full cleanup. */
+      hk_sampler_heap_remove(&f.dev, ord2);
+      hk_sampler_heap_remove(&f.dev, rep_m1);
+      hk_sampler_heap_remove(&f.dev, rep_m2);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_m), zero,
+                    h->table.desc_size) == 0);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), &dup_desc,
+                    h->table.desc_size) == 0);
+
+      hk_sampler_heap_remove(&f.dev, rep1);
+      hk_sampler_heap_remove(&f.dev, rep2);
+      hk_sampler_heap_remove(&f.dev, rep3);
+      assert(memcmp(hk_descriptor_table_entry(&h->table, slot_k), zero,
+                    h->table.desc_size) == 0);
+      assert(_mesa_hash_table_num_entries(h->ht) == 0);
+   }
+
+   hk_descriptor_table_finish(&f.dev, &h->table);
+   ralloc_free(h->ht);
+   h->ht = NULL;
+   simple_mtx_destroy(&h->lock);
+
+   dt_fixture_finish(&f);
+}
+
+static void
 check_buffer_view_unsupported_formats(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G17P};
@@ -2307,6 +2655,7 @@ main(int argc, char **argv)
    check_desc_table_exact_reuse();
    check_desc_table_cacheline_spread();
    check_desc_table_free_bitmap_high_churn();
+   check_desc_table_replay_reclaim_and_sampler_heap_refcount();
    check_buffer_view_unsupported_formats();
    check_buffer_view_offset_range_alignment();
    check_buffer_view_windows_overflow_and_oom();

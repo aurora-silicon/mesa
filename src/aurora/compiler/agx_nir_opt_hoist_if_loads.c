@@ -164,6 +164,19 @@ is_load(const nir_instr *instr)
 }
 
 static bool
+is_constant_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+      return false;
+   return !(nir_intrinsic_access(intr) &
+            (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+}
+
+static bool
 is_movable(nir_instr *instr)
 {
    if (instr->type == nir_instr_type_alu ||
@@ -173,9 +186,16 @@ is_movable(nir_instr *instr)
       return false;
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (is_pure_scs_load(instr))
+      return true;
+   if (is_load(instr)) {
+      if (nir_intrinsic_access(intr) &
+          (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+         return false;
+      return nir_intrinsic_can_reorder(intr);
+   }
    return intr->intrinsic == nir_intrinsic_load_preamble ||
-          is_scs_sysval(instr) || is_pure_scs_load(instr) ||
-          (is_load(instr) && nir_intrinsic_can_reorder(intr));
+          is_scs_sysval(instr);
 }
 
 static bool
@@ -185,10 +205,17 @@ is_readonly_load(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
+   if (is_constant_load(instr))
       return true;
-   return intr->intrinsic == nir_intrinsic_load_agx &&
-          (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) != 0;
+   if (intr->intrinsic != nir_intrinsic_load_agx)
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   /* ACCESS_NON_WRITEABLE alone does not rule out aliasing with another
+    * writable binding or BDA store in the same shader; require ACCESS_RESTRICT
+    * to hoist across memory writes. */
+   return (access & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) ==
+             (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT) &&
+          !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
 }
 
 static bool
@@ -215,25 +242,149 @@ is_barrier(const nir_instr *instr)
    }
 }
 
+enum hoist_hazard {
+   HOIST_HAZARD_NONE      = 0,
+   HOIST_HAZARD_EXT_WRITE = BITFIELD_BIT(0),
+   HOIST_HAZARD_SCS_WRITE = BITFIELD_BIT(1),
+   HOIST_HAZARD_SYNC      = BITFIELD_BIT(2),
+   HOIST_HAZARD_ALL       = HOIST_HAZARD_EXT_WRITE | HOIST_HAZARD_SCS_WRITE |
+                            HOIST_HAZARD_SYNC,
+};
+
 static bool
-may_write_memory(const nir_instr *instr)
+is_scs_store(const nir_intrinsic_instr *intr)
 {
-   switch (instr->type) {
-   case nir_instr_type_call:
-   case nir_instr_type_cmat_call:
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_scs_agx:
+   case nir_intrinsic_store_scs_indexed_agx:
+   case nir_intrinsic_store_scs_uniform_agx:
+   case nir_intrinsic_store_scs_base_agx:
       return true;
-   case nir_instr_type_intrinsic: {
-      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (is_barrier(instr))
-         return true;
-      if (is_pure_scs_load(instr))
-         return false;
-      return !(nir_intrinsic_infos[intr->intrinsic].flags &
-               NIR_INTRINSIC_CAN_ELIMINATE);
+   default:
+      return false;
+   }
+}
+
+static bool
+is_disjoint_plain_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                              nir_var_function_temp |
+                                              nir_var_shader_out);
    }
    default:
       return false;
    }
+}
+
+static bool
+is_plain_global_or_image_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_ssbo |
+                                              nir_var_mem_global);
+   }
+   default:
+      return false;
+   }
+}
+
+static unsigned
+classify_instr_hazard(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
+      return HOIST_HAZARD_ALL;
+   if (instr->type != nir_instr_type_intrinsic)
+      return HOIST_HAZARD_NONE;
+
+   if (is_barrier(instr))
+      return HOIST_HAZARD_ALL;
+   if (is_pure_scs_load(instr) || is_scs_sysval(instr))
+      return HOIST_HAZARD_NONE;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return HOIST_HAZARD_ALL;
+
+   if (intr->intrinsic == nir_intrinsic_load_deref ||
+       intr->intrinsic == nir_intrinsic_store_deref ||
+       intr->intrinsic == nir_intrinsic_image_deref_load ||
+       intr->intrinsic == nir_intrinsic_image_deref_store) {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      const nir_variable *var =
+         deref ? nir_deref_instr_get_variable(deref) : NULL;
+      if (var &&
+          (var->data.access &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return HOIST_HAZARD_ALL;
+   }
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)
+      return HOIST_HAZARD_NONE;
+
+   /* SCS stores and plain disjoint stores (shared/scratch/output/preamble)
+    * cannot alias external global/SSBO/image loads; track them separately so
+    * pure SCS loads stay ordered without blocking non-restrict load_agx. */
+   if (is_scs_store(intr) || is_disjoint_plain_store(intr))
+      return HOIST_HAZARD_SCS_WRITE;
+
+   if (is_plain_global_or_image_store(intr))
+      return HOIST_HAZARD_EXT_WRITE | HOIST_HAZARD_SCS_WRITE;
+
+   /* Barriers, atomics, RT/ray-query intrinsics, tilebuffer/ZS/sample-mask
+    * side effects, copy/memcpy_deref, cmat stores, and any other unknown
+    * non-eliminable intrinsics fail closed. */
+   return HOIST_HAZARD_ALL;
+}
+
+static bool
+load_blocked_by_hazards(const nir_instr *instr, unsigned hazards)
+{
+   if (!is_load(instr) || is_constant_load(instr))
+      return false;
+   if (is_pure_scs_load(instr))
+      return (hazards & (HOIST_HAZARD_SCS_WRITE | HOIST_HAZARD_SYNC)) != 0;
+   if (hazards & HOIST_HAZARD_SYNC)
+      return true;
+   return (hazards & HOIST_HAZARD_EXT_WRITE) && !is_readonly_load(instr);
 }
 
 /* Lanes may not get past this instruction. */
@@ -287,36 +438,40 @@ cf_list_may_stop_lanes_ex(struct exec_list *list, bool stop_on_barrier)
    return false;
 }
 
-static bool
-cf_list_may_write_memory(struct exec_list *list)
+static unsigned
+cf_list_hazards(struct exec_list *list)
 {
+   unsigned hazards = HOIST_HAZARD_NONE;
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_block:
          nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-            if (may_write_memory(instr))
-               return true;
+            hazards |= classify_instr_hazard(instr);
+            if (hazards == HOIST_HAZARD_ALL)
+               return hazards;
          }
          break;
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_may_write_memory(&nif->then_list) ||
-             cf_list_may_write_memory(&nif->else_list))
-            return true;
+         hazards |= cf_list_hazards(&nif->then_list);
+         hazards |= cf_list_hazards(&nif->else_list);
+         if (hazards == HOIST_HAZARD_ALL)
+            return hazards;
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         if (cf_list_may_write_memory(&loop->body) ||
-             cf_list_may_write_memory(&loop->continue_list))
-            return true;
+         hazards |= cf_list_hazards(&loop->body);
+         hazards |= cf_list_hazards(&loop->continue_list);
+         if (hazards == HOIST_HAZARD_ALL)
+            return hazards;
          break;
       }
       default:
-         return true;
+         return HOIST_HAZARD_ALL;
       }
    }
-   return false;
+   return hazards;
 }
 
 static uint64_t
@@ -392,10 +547,10 @@ hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
 static void
 gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
               struct util_dynarray *instrs, bool stop_on_barrier,
-              bool disallow_writable_loads)
+              unsigned init_hazards)
 {
    util_dynarray_clear(instrs);
-   bool seen_write = disallow_writable_loads;
+   unsigned hazards = init_hazards;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
@@ -403,9 +558,8 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
          if (cf_list_may_stop_lanes_ex(&nif->then_list, stop_on_barrier) ||
              cf_list_may_stop_lanes_ex(&nif->else_list, stop_on_barrier))
             return;
-         if (cf_list_may_write_memory(&nif->then_list) ||
-             cf_list_may_write_memory(&nif->else_list))
-            seen_write = true;
+         hazards |= cf_list_hazards(&nif->then_list);
+         hazards |= cf_list_hazards(&nif->else_list);
          continue;
       }
       if (node->type != nir_cf_node_block)
@@ -415,15 +569,11 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
          if (may_stop_lanes(instr) || (stop_on_barrier && is_barrier(instr)))
             return;
 
-         if (may_write_memory(instr))
-            seen_write = true;
+         hazards |= classify_instr_hazard(instr);
 
          if (!is_movable(instr))
             continue;
-         if (disallow_writable_loads && is_load(instr) &&
-             !is_readonly_load(instr))
-            continue;
-         if (seen_write && is_pure_scs_load(instr))
+         if (load_blocked_by_hazards(instr, hazards))
             continue;
 
          uint64_t hash;
@@ -441,29 +591,28 @@ static void
 gather_arm(struct hoist_state *s, nir_block *pre, struct exec_list *list,
            struct util_dynarray *instrs)
 {
-   gather_arm_ex(s, pre, list, instrs, false, false);
+   gather_arm_ex(s, pre, list, instrs, false, HOIST_HAZARD_NONE);
 }
 
 /* Collect movable instructions in the post-dominating merge block up to the
- * first lane-stopping instruction or barrier, blocking non-read-only loads if
- * any write occurred in either arm or earlier in the merge block. */
+ * first lane-stopping instruction or barrier, respecting hazards accumulated
+ * across the arms and earlier instructions in the merge block. */
 static void
 gather_merge(struct hoist_state *s, nir_block *pre, nir_block *merge,
-             struct util_dynarray *instrs, bool arms_write_mem)
+             struct util_dynarray *instrs, unsigned arms_hazards)
 {
    util_dynarray_clear(instrs);
-   bool seen_write = arms_write_mem;
+   unsigned hazards = arms_hazards;
 
    nir_foreach_instr(instr, merge) {
       if (may_stop_lanes(instr) || is_barrier(instr))
          return;
 
-      if (may_write_memory(instr))
-         seen_write = true;
+      hazards |= classify_instr_hazard(instr);
 
       if (!is_movable(instr))
          continue;
-      if (seen_write && is_load(instr) && !is_readonly_load(instr))
+      if (load_blocked_by_hazards(instr, hazards))
          continue;
 
       uint64_t hash;
@@ -1057,14 +1206,14 @@ done:
 static bool
 try_hoist_postdom_arm(struct hoist_state *s, nir_block *pre,
                       struct exec_list *arm_list, struct exec_list *other_list,
-                      nir_block *merge, bool arms_write_mem)
+                      nir_block *merge, unsigned arms_hazards)
 {
    s->scan++;
-   gather_arm_ex(s, pre, arm_list, &s->then_instrs, true, arms_write_mem);
+   gather_arm_ex(s, pre, arm_list, &s->then_instrs, true, arms_hazards);
    if (!s->then_instrs.size)
       return false;
 
-   gather_merge(s, pre, merge, &s->else_instrs, arms_write_mem);
+   gather_merge(s, pre, merge, &s->else_instrs, arms_hazards);
    if (!s->else_instrs.size)
       return false;
 
@@ -1186,14 +1335,14 @@ try_hoist_postdom(struct hoist_state *s, nir_if *nif)
        cf_list_may_stop_lanes_ex(&nif->else_list, true))
       return false;
 
-   const bool arms_write_mem = cf_list_may_write_memory(&nif->then_list) ||
-                               cf_list_may_write_memory(&nif->else_list);
+   const unsigned arms_hazards = cf_list_hazards(&nif->then_list) |
+                                 cf_list_hazards(&nif->else_list);
 
    bool progress = false;
    progress |= try_hoist_postdom_arm(s, pre, &nif->then_list, &nif->else_list,
-                                     merge, arms_write_mem);
+                                     merge, arms_hazards);
    progress |= try_hoist_postdom_arm(s, pre, &nif->else_list, &nif->then_list,
-                                     merge, arms_write_mem);
+                                     merge, arms_hazards);
    return progress;
 }
 

@@ -49,6 +49,7 @@ RO_TYPE(vk_bvh_geometry_data, 8);
 
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
 layout(local_size_x = 8 * JOBS) in;
+layout(constant_id = HK_AGX3_REFIT_TINY_ID) const bool tiny = false;
 
 /* Each invocation owns its entries. Keeping the root fit and upper bounds in
  * shared memory lets vertex coordinates and QTB state die before root_word(). */
@@ -457,50 +458,55 @@ load_triangle_direct(REF(vk_bvh_geometry_data) geometries, uint geometry_count,
    tri_type = (geom.geometry_id & VK_GEOMETRY_OPAQUE) != 0u ? 8u : 16u;
 }
 
+/* All lanes look up the same workgroup. Narrow a large batch until its
+ * remaining boundaries fit in one subgroup, then read them in parallel.
+ * The end at hi is always past the target, so excess lanes add zero. */
+uint
+direct_task_index(uint group)
+{
+   if (batch.count == 1u)
+      return 0u;
+
+   uvec4 mask = subgroupBallot(true);
+   uint lanes = subgroupBallotBitCount(mask);
+   uint lo = 0u, hi = batch.count - 1u;
+   while (hi - lo > lanes) {
+      uint mid = lo + (hi - lo) / 2u;
+      if (group < DEREF(RO_INDEX(uint32_t, batch.group_ends, mid)))
+         hi = mid;
+      else
+         lo = mid + 1u;
+   }
+
+   uint i = min(lo + subgroupBallotExclusiveBitCount(mask), hi);
+   bool before = DEREF(RO_INDEX(uint32_t, batch.group_ends, i)) <= group;
+   return lo + subgroupBallotBitCount(subgroupBallot(before));
+}
+
 void
 main()
 {
-   uint global_wg = batch.base_group + gl_WorkGroupID.x;
-   uint wg;
-   uint task_idx;
-   if (batch.count == 1u) {
-      task_idx = 0u;
-      wg = global_wg;
-   } else {
-      uint wg_count;
-      task_idx = hk_agx3_batch_find_task(batch.group_ends, batch.count,
-                                         global_wg, wg, wg_count);
-   }
-
+   uint global_wg = tiny ? 0u : batch.base_group + gl_WorkGroupID.x;
+   uint task_idx = tiny ? 0u : direct_task_index(global_wg);
    RO_REF(hk_agx3_refit_direct_task) task_ref =
       RO_INDEX(hk_agx3_refit_direct_task, batch.tasks, task_idx);
-   uint64_t meta_ptr = DEREF(task_ref).metadata;
-   uint64_t retained = 0ul;
-   if (meta_ptr != 0ul) {
-      libagx_gen1_as_metadata live_meta =
-         DEREF(REF(libagx_gen1_as_metadata)(meta_ptr));
-      if (live_meta.retained_bytes != 0ul)
-         retained = live_meta.native_base + live_meta.retained_offset;
+   hk_agx3_refit_direct_source src;
+   if (!tiny) {
+      /* The grid-to-encode barrier publishes this along with the grid. */
+      src = DEREF(task_ref).source;
+   } else {
+      /* Only a single tiny BLAS skips grid sizing. Finish all metadata reads
+       * in its sole workgroup before write_envelope() can publish an update. */
+      src = hk_agx3_refit_direct_load(DEREF(task_ref).metadata);
+      controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                     gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
    }
 
-   /* Finish reading live metadata across every subgroup of this workgroup
-    * before any lane can publish an arrival that triggers write_envelope(). */
-   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
-                  gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
-
-   uint jobs = 0u;
-   uint active_leaves = 0u;
-   uint leaf_jobs = 0u;
-   if (retained != 0ul) {
-      hk_agx3_retained_state saved =
-         DEREF(RO_REF(hk_agx3_retained_state)(retained));
-      jobs = saved.job_count;
-      active_leaves = saved.active_leaves;
-      leaf_jobs = saved.leaf_jobs;
-      if (leaf_jobs > jobs || leaf_jobs + saved.inner_jobs != jobs)
-         leaf_jobs = jobs;
-   }
-
+   uint wg = global_wg - src.first_group;
+   uint64_t retained = src.retained;
+   uint jobs = src.job_count;
+   uint active_leaves = src.active_leaves;
+   uint leaf_jobs = src.leaf_jobs;
    uint tid = gl_LocalInvocationID.x;
    uint slot = tid / 8u;
    uint lane = tid % 8u;

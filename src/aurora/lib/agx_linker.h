@@ -15,6 +15,7 @@
 #include "nir_lower_blend.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,7 +30,11 @@ struct agx_linked_shader {
    struct agx_bo *bo;
 
    /* Gallium-owned, bounded Ioto template cache. Entries are ralloc children
-    * of this linked shader and contain no live batch allocations. */
+    * of this linked shader and contain no live batch allocations.
+    * template_lock serializes accesses to g17p_graphics_templates,
+    * g17p_graphics_templates_generated, and m5_graphics_templates across
+    * contexts sharing this shader. */
+   simple_mtx_t template_lock;
    struct agx_g17p_graphics_template *g17p_graphics_templates;
    uint32_t g17p_graphics_templates_generated;
 

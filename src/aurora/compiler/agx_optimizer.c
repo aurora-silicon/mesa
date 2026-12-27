@@ -1377,7 +1377,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (agx_preserve_g17p_tied_fcmpsel(ctx, I, s) &&
           !(s < 2 && agx_g17p_tied_minmax(ctx, I)))
          continue;
-      if (src.neg)
+      /* AGX3D natively encodes 32-bit saturating register-minus-immediate
+       * subtraction (isub32 with f54=1 and 8-bit immediate in slot B). Allow
+       * folding a small non-negative subtrahend while keeping its negation. */
+      const bool agx3d_sat_sub_imm =
+         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_IADD && I->saturate &&
+         I->shift == 0 && I->nr_dests == 1 && I->nr_srcs == 2 &&
+         I->dest[0].size == AGX_SIZE_32 && s == 1 && src.neg &&
+         !I->src[0].neg && I->src[0].type != AGX_INDEX_IMMEDIATE &&
+         I->src[0].size == AGX_SIZE_32 && src.abs == I->src[0].abs;
+      if (src.neg && !agx3d_sat_sub_imm)
          continue;
       if (I->op == AGX_OPCODE_ALLOCATE_UVB_M5 ||
           I->op == AGX_OPCODE_STORE_UVB_M5 ||
@@ -1677,7 +1687,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          I->src[s] = agx_immediate_f(f);
       } else if (value == def->imm) {
-         I->src[s] = agx_immediate(value);
+         if (agx3d_sat_sub_imm && !src.abs && value > 127)
+            continue;
+         I->src[s] = agx3d_sat_sub_imm ? agx_neg(agx_immediate(value))
+                                       : agx_immediate(value);
       } else if (value_u16 == def->imm &&
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));
@@ -1925,6 +1938,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
    I->no_contraction |= use->no_contraction;
+   I->no_reassoc |= use->no_reassoc;
    I->dest[0] = use->dest[0];
    return true;
 }
@@ -2357,7 +2371,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||
            I->op == AGX_OPCODE_ICMP_BALLOT ||
-           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT))
+           I->op == AGX_OPCODE_ICMP_QUAD_BALLOT ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->op == AGX_OPCODE_FFS)))
          continue;
 
       /* M5's funnel extract takes two word registers. Only a zero-extended
@@ -3062,6 +3078,7 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
    } else {
       I->op = AGX_OPCODE_FCMPSEL;
       I->fcond = def->fcond;
+      I->no_reassoc = def->no_reassoc;
    }
 }
 
@@ -3071,28 +3088,41 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
  *    ballot(cmp(x, y)) -> ballot_cmp(x, y)
  */
 
-/* Whether the AGX3B packer has an immediate form for a ballot of this
- * comparison (agx3_emit_subgroup_ballot, non-quad). */
+/* Whether the AGX3 packer has an immediate/zero-comparand form for a SIMD
+ * ballot of this comparison (agx3_emit_subgroup_ballot / _g18g, non-quad). */
 static bool
-agx3b_ballot_compare_encodable(const agx_instr *def)
+agx3_ballot_imm_compare_encodable(enum agx_isa_encoding enc, bool g18g,
+                                  const agx_instr *def)
 {
-   if (def->src[1].type != AGX_INDEX_IMMEDIATE)
+   if (def->src[0].type == AGX_INDEX_IMMEDIATE ||
+       def->src[1].type != AGX_INDEX_IMMEDIATE)
       return false;
    const uint32_t value = def->src[1].value;
-   /* A 16-bit source has only the equal-to-zero form. */
-   if (def->src[0].size == AGX_SIZE_16)
-      return def->op == AGX_OPCODE_ICMP && !def->invert_cond && value == 0 &&
-             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ);
    if (def->op == AGX_OPCODE_FCMP)
-      return value == 0;
+      return def->src[0].size == AGX_SIZE_32 && value == 0 &&
+             agx3_subgroup_float_ballot_zero_encodable(enc, g18g, def->fcond);
+   /* A 16-bit source has only the equal-to-zero form (non-inverted on AGX3B,
+    * where inverted UEQ/SEQ #0 remaps to UGT #0). */
+   if (def->src[0].size == AGX_SIZE_16)
+      return def->op == AGX_OPCODE_ICMP && value == 0 &&
+             (def->icond == AGX_ICOND_UEQ || def->icond == AGX_ICOND_SEQ) &&
+             (!def->invert_cond || enc == AGX_ISA_ENCODING_AGX3C);
+   if (def->op != AGX_OPCODE_ICMP || def->src[0].size != AGX_SIZE_32 ||
+       value > UINT8_MAX)
+      return false;
    switch (def->icond) {
-   case AGX_ICOND_UEQ: return !def->invert_cond || value == 0;
+   case AGX_ICOND_UEQ:
+      return !def->invert_cond || value == 0 || enc == AGX_ISA_ENCODING_AGX3C;
    case AGX_ICOND_SEQ:
    case AGX_ICOND_SLT:
-   case AGX_ICOND_SGT: return value == 0;
-   case AGX_ICOND_ULT: return !def->invert_cond || value != 0;
-   case AGX_ICOND_UGT: return !def->invert_cond || value != UINT16_MAX;
-   default: return false;
+   case AGX_ICOND_SGT:
+      return value == 0;
+   case AGX_ICOND_ULT:
+      return !def->invert_cond || value != 0;
+   case AGX_ICOND_UGT:
+      return !def->invert_cond || value < UINT8_MAX;
+   default:
+      return false;
    }
 }
 
@@ -3173,6 +3203,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (quad && I->dest[0].size == AGX_SIZE_16 && ctx->key &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (def->op != AGX_OPCODE_ICMP ||
+        def->src[0].type == AGX_INDEX_IMMEDIATE ||
         def->src[1].type != AGX_INDEX_IMMEDIATE || def->src[1].value != 0 ||
         (def->icond != AGX_ICOND_UEQ && def->icond != AGX_ICOND_SEQ)))
       return;
@@ -3215,16 +3246,20 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
         agx3_subgroup_float_ballot_zero_encodable(
            ctx->key->dev.encoding, agx_is_agx3d(&ctx->key->dev), def->fcond));
 
-   /* The AGX3C SIMD ballot accepts an immediate on the right only,
-    * and signed comparisons require zero there. Commute unsigned word
-    * forms locally so other users of the comparison are unaffected. */
+   /* The AGX3C SIMD ballot accepts an immediate on the right only, and
+    * non-equal-to-zero 16-bit sources, signed non-zero immediates, and
+    * out-of-range bounds cannot be encoded directly. Commute unsigned word
+    * forms locally on M5 so other users of the comparison are unaffected. */
    const bool agx3c_integer =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !agx_is_agx3d(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
    const bool left_imm = agx3c_integer && def->src[0].type == AGX_INDEX_IMMEDIATE;
-   const bool signed_imm =
-      agx3c_integer && def->src[1].type == AGX_INDEX_IMMEDIATE &&
-      def->src[1].value != 0 && !agx_icond_is_unsigned(def->icond);
+   const bool agx3_imm_unencodable =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       def->src[1].type == AGX_INDEX_IMMEDIATE) &&
+      !agx3_ballot_imm_compare_encodable(ctx->key->dev.encoding,
+                                         agx_is_agx3d(&ctx->key->dev), def);
    if (quad && (agx3_modifiers || agx3c_float_immediate || left_imm))
       return;
 
@@ -3234,6 +3269,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (left_imm && !agx3_modifiers && !def->invert_cond &&
        def->src[1].size == AGX_SIZE_32 &&
        def->src[1].type != AGX_INDEX_IMMEDIATE &&
+       def->src[0].value <= UINT8_MAX &&
        agx_icond_is_unsigned(def->icond)) {
       enum agx_icond swapped = def->icond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
                                def->icond == AGX_ICOND_UGT ? AGX_ICOND_ULT :
@@ -3250,18 +3286,15 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * ballot the lanes where it is zero: the witnessed simd_broadcast_first()
     * form.
     */
-   /* Likewise for a constant the immediate form cannot take (see
-    * agx3_emit_subgroup_ballot): `x != N` for a nonzero N (the register-zero
-    * equality form it would otherwise take is measured wrong on G17P), signed
-    * and float comparisons against anything but zero, `!(x < 0)`,
-    * `!(x > 0xffff)`, and any 16-bit source but `x == 0`. Ballot the opposite compare instead, exactly as for a
-    * register operand below. The same applies on every AGX3 encoder to a
-    * comparison with a source modifier, and on AGX3C to a float comparison
-    * against a constant. */
+   /* Likewise for any immediate comparison the target ballot form cannot
+    * encode (see agx3_emit_subgroup_ballot / _g18g): `x != N` for a nonzero N
+    * on G17P, signed and float comparisons against anything but zero,
+    * `!(x < 0)`, `!(x > 255)`, any 16-bit immediate form other than
+    * equal-to-zero, any comparison with a source modifier, and on AGX3C any
+    * unsupported float comparison against a constant. */
    if (!quad && ctx->key &&
-       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         !agx3b_ballot_compare_encodable(def)) ||
-        agx3_modifiers || agx3c_float_immediate || left_imm || signed_imm)) {
+       (agx3_imm_unencodable || agx3_modifiers || agx3c_float_immediate ||
+        left_imm)) {
       agx_index opposite = agx_temp(ctx, AGX_SIZE_16);
 
       if (def->op == AGX_OPCODE_ICMP) {
@@ -3269,7 +3302,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
                      !def->invert_cond);
       } else {
          agx_fcmp_to(&b, opposite, def->src[0], def->src[1], def->fcond,
-                     !def->invert_cond);
+                     !def->invert_cond)->no_reassoc = def->no_reassoc;
       }
 
       agx_icmp_ballot_to(&b, I->dest[0], opposite, agx_zero(), AGX_ICOND_UEQ,
@@ -3462,13 +3495,23 @@ fcond_is_ieee_ordered(enum agx_fcond cond)
  * Unrolled reverse-Z shadow PCF kernels (e.g. 48x textureGather -> 192x
  * `(1.0 - d_i) < z`) repeat the same constant subtraction on every sample
  * against one pixel depth `z`. Computing `z' = C - z` (or `z - C`) once per
- * block eliminates N - 1 FADD instructions and their live temporaries while
- * preserving IEEE NaN and +/-Inf comparison semantics for finite C.
+ * block eliminates N - 1 FADD instructions and their live temporaries.
+ *
+ * Because this algebraic reassociation can alter finite rounding boundaries
+ * (e.g. `(1.0 - 2^-25) < 1.0`) and overflow-to-Inf comparisons (e.g.
+ * `(FLT_MAX + C) < +Inf` or `(-Inf + C) == -FLT_MAX`), it is gated on
+ * fast-math semantics (`!no_reassoc` and `!no_contraction` on the FADD,
+ * `!no_reassoc` on the comparison, and non-RTZ FP32 execution mode).
  */
 static void
 agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
                               unsigned alloc)
 {
+   if (ctx->nir &&
+       nir_is_rounding_mode_rtz(ctx->nir->info.float_controls_execution_mode,
+                                32))
+      return;
+
    unsigned cmp_count = 0;
    agx_foreach_instr_global(ctx, I) {
       if ((I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) &&
@@ -3494,6 +3537,30 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       }
    }
 
+   /* agx_optimizer_cmpsel() fuses FCMP into ICMPSEL -> FCMPSEL earlier in
+    * agx_optimizer_forward() without removing the now-dead FCMP, leaving two
+    * apparent uses of the feeding FADD until agx_dce runs. Drop dead pure
+    * FCMPs and recount so fused selects see their true single-use FADD. */
+   bool dropped_dead_fcmp = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op == AGX_OPCODE_FCMP && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && I->dest[0].value < alloc &&
+          uses[I->dest[0].value] == 0) {
+         agx_remove_instruction(I);
+         dropped_dead_fcmp = true;
+      }
+   }
+   if (dropped_dead_fcmp) {
+      memset(uses, 0, alloc * sizeof(*uses));
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < alloc && uses[v] < 2)
+               uses[v]++;
+         }
+      }
+   }
+
    struct util_dynarray cands = UTIL_DYNARRAY_INIT;
 
    agx_foreach_block(ctx, block) {
@@ -3503,7 +3570,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
 
       agx_foreach_instr_in_block(block, I) {
          if ((I->op != AGX_OPCODE_FCMP && I->op != AGX_OPCODE_FCMPSEL) ||
-             I->nr_dests != 1 || I->nr_srcs < 2 ||
+             I->nr_dests != 1 || I->nr_srcs < 2 || I->no_reassoc ||
              !fcond_is_ieee_ordered(I->fcond))
             continue;
          if (I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I))
@@ -3535,7 +3602,7 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
             if (!F || F->op != AGX_OPCODE_FADD || F->nr_dests != 1 ||
                 F->nr_srcs != 2 || F->dest[0].size != AGX_SIZE_32 ||
                 agx_channels(F->dest[0]) != 1 || F->saturate ||
-                F->no_contraction || F->round_toward_zero)
+                F->no_contraction || F->no_reassoc || F->round_toward_zero)
                continue;
 
             float c_val = 0.0f;

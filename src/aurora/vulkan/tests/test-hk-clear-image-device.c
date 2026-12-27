@@ -442,10 +442,20 @@ check(VkCommandPool pool, const struct test *t, enum next next)
    destroy_target(&other);
 }
 
-/* A copy into a compressed packed float image: of all of it, which only resets
- * the metadata, or of a part, which decompresses the image. */
+enum copy_extent_kind {
+   COPY_ALL = 0,
+   COPY_TILE_HALF = 1,
+   COPY_PARTIAL_EDGE = 2,
+};
+
+/* A copy into a compressed packed float image:
+ *  - full-level or tile-aligned sub-rect overwrites only reset the covered
+ *    tiles' metadata,
+ *  - a sub-tile partial rect resets fully covered interior tiles and
+ *    decompresses only the partial boundary strip.
+ * On M5/M6 (stale), every metadata write must still sample its tile first. */
 static void
-check_copy(VkCommandPool pool, bool from_image, bool whole)
+check_copy(VkCommandPool pool, bool from_image, enum copy_extent_kind kind)
 {
    const enum agx_chip chip = dev->dev.chip;
    const bool stale =
@@ -470,7 +480,11 @@ check_copy(VkCommandPool pool, bool from_image, bool whole)
 
    memset(launches_of, 0, sizeof(launches_of));
    const VkImageSubresourceLayers layers = {COLOR, 0, 0, 1};
-   const VkExtent3D extent = {whole ? SIZE : SIZE / 2, SIZE, 1};
+   const uint32_t copy_w =
+      kind == COPY_ALL          ? SIZE
+      : kind == COPY_TILE_HALF  ? SIZE / 2
+                                : SIZE / 2 + 4;
+   const VkExtent3D extent = {copy_w, SIZE, 1};
    if (from_image) {
       const VkImageCopy region = {
          .srcSubresource = layers,
@@ -497,12 +511,16 @@ check_copy(VkCommandPool pool, bool from_image, bool whole)
    const unsigned sampled =
       launches_of[LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0)];
    const unsigned decompress = launches_of[LIBAGX_AGX3_DECOMPRESS(0, 0)];
-   bool ok = sampled == (stale && whole) && !(stale && plain);
-   if (stale || (compr && agx_chip_agx3_path(chip) && !from_image))
-      ok &= decompress == !whole && plain + sampled == whole;
+   const bool r11_path =
+      stale || (compr && agx_chip_agx3_path(chip) && !from_image);
+   const bool expect_decomp = kind == COPY_PARTIAL_EDGE;
+   bool ok = sampled == stale && !(stale && plain);
+   if (r11_path)
+      ok &= decompress == expect_decomp && plain + sampled == 1;
+   static const char *const kind_names[] = {"all", "half", "partial"};
    printf("%s packed float color, %s copied from %s: %u plain resets, %u that "
           "sample, %u decompressions%s\n",
-          agx_chip_name(chip), whole ? "all" : "half",
+          agx_chip_name(chip), kind_names[kind],
           from_image ? "image" : "buffer", plain, sampled, decompress,
           ok ? "" : "   WRONG");
    failures += !ok;
@@ -888,8 +906,11 @@ main(void)
    }
 
    context = "copy";
-   for (unsigned i = 0; i < 4; ++i)
-      check_copy(pool, i & 1, i & 2);
+   for (unsigned from_image = 0; from_image < 2; ++from_image) {
+      check_copy(pool, from_image, COPY_ALL);
+      check_copy(pool, from_image, COPY_TILE_HALF);
+      check_copy(pool, from_image, COPY_PARTIAL_EDGE);
+   }
 
    context = "storage clear layout_hidden";
    check_storage_clear_layout_hidden(pool);

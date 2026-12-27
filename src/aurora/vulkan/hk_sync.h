@@ -61,6 +61,17 @@ struct hk_device_memory;
 struct hk_image;
 struct hk_queue;
 
+/* Bitmask of VkImageType classes (1D, 2D/Cube/MS/Rect/Subpass, 3D) accessed by
+ * a shader or targeted by a render's attachments / pure-image compute stream.
+ * Zero means none (or unknown/legacy when a stream or shader lacks a proof,
+ * which callers treat conservatively as HK_IMG_DIM_ALL). */
+enum hk_img_dim_bits {
+   HK_IMG_DIM_1D = 1u << 0,
+   HK_IMG_DIM_2D = 1u << 1,
+   HK_IMG_DIM_3D = 1u << 2,
+   HK_IMG_DIM_ALL = HK_IMG_DIM_1D | HK_IMG_DIM_2D | HK_IMG_DIM_3D,
+};
+
 /* Which class of Vulkan pipeline stages a stream's work belongs to. Streams
  * the driver adds for its own bookkeeping are HK_SYNC_ALL: every source scope
  * covers them and they wait as their own semantics require. Streams that only
@@ -797,11 +808,29 @@ struct hk_sync_vdm_att {
    uint64_t att_bloom;
    /* hk_sync_stream::read_img_bloom. */
    uint64_t read_img_bloom;
+   /* Union of hk_image_type_att_dims() across attachments written by this
+    * render (0 means unknown / conservative HK_IMG_DIM_ALL). */
+   uint8_t att_img_dims;
    /* The render's written_atts are complete (atts_exact, no memory writes). */
    bool atts_exact;
    /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
    bool writes_memory;
    struct hk_sync_att_list written_atts;
+};
+
+#define HK_SYNC_RECENT_CDM 64
+
+struct hk_sync_cdm_rec {
+   uint64_t ordinal;
+   /* Highest VDM ordinal this CDM command depended on (for transitive
+    * VDM -> CDM -> VDM execution-chain checks in resolve_exact_cdm_ta()). */
+   uint64_t vdm_wait;
+   /* Bitmask of enum hk_img_dim_bits written when pure_opt_img is true. */
+   uint8_t write_img_dims;
+   /* True only when every launch in the CDM stream was positively proven to
+    * write exclusively non-buffer VkImages via writes_optimal_images_only,
+    * with no queries, timestamps, transitions, heap resets, or host flushes. */
+   bool pure_opt_img;
 };
 
 /* The resolved fields of one occurrence of a stream in a submission. */
@@ -898,6 +927,22 @@ struct hk_sync_stream {
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
+   /* Bitmask of enum hk_img_dim_bits for attachments written by a VDM render
+    * (0 means unknown / conservative HK_IMG_DIM_ALL). */
+   uint8_t att_img_dims;
+   /* Bitmask of enum hk_img_dim_bits read by pre-rasterization shaders in a
+    * VDM render (0 while !vtx_images, or unknown -> HK_IMG_DIM_ALL). */
+   uint8_t vtx_img_dims;
+   /* Latest intra-CB VDM stream skipped solely by dimension disjointness in
+    * vertex_images_readonly_apply(); restored at submit if cross-type image
+    * aliasing occurred after recording. */
+   struct hk_cs *vtx_dim_vdm_fallback;
+   /* Pure optimal-image CDM write tracking: when !cdm_pure_opt_img_poisoned
+    * and cdm_pure_opt_img_cmds == cs->stats.cmds (> 0), every launch in this
+    * CDM stream writes only non-buffer VkImages of cdm_write_img_dims. */
+   uint32_t cdm_pure_opt_img_cmds;
+   uint8_t cdm_write_img_dims;
+   bool cdm_pure_opt_img_poisoned;
    /* For a render: its vertex half takes every HK_SYNC_GFX_IMG wait, never
     * narrowed by excl_atts: set by hk_sync_vertex_images() and
     * hk_sync_vertex_exec() (memory writes, transform feedback, software
@@ -1027,12 +1072,62 @@ hk_sync_reset_vtx_range_checked(struct hk_sync_stream *stream)
    stream->vtx_ind_checked = false;
 }
 
+static inline uint8_t
+hk_image_type_dim_bit(VkImageType type)
+{
+   switch (type) {
+   case VK_IMAGE_TYPE_1D:
+      return HK_IMG_DIM_1D;
+   case VK_IMAGE_TYPE_2D:
+      return HK_IMG_DIM_2D;
+   case VK_IMAGE_TYPE_3D:
+      return HK_IMG_DIM_3D;
+   default:
+      return HK_IMG_DIM_ALL;
+   }
+}
+
+/* Dimension mask covered by a VDM render attachment of VkImageType `type`.
+ * A 3D image may be attached through 2D/2D_ARRAY slice views, so treat any 3D
+ * attachment as covering both 3D and 2D reads. */
+static inline uint8_t
+hk_image_type_att_dims(VkImageType type)
+{
+   switch (type) {
+   case VK_IMAGE_TYPE_1D:
+      return HK_IMG_DIM_1D;
+   case VK_IMAGE_TYPE_2D:
+      return HK_IMG_DIM_2D;
+   case VK_IMAGE_TYPE_3D:
+      return HK_IMG_DIM_3D | HK_IMG_DIM_2D;
+   default:
+      return HK_IMG_DIM_ALL;
+   }
+}
+
 /* The exclusion proof (struct hk_sync_att_list) applies to a render: a
  * read-only vertex half with a non-empty exclusion list. */
 static inline bool
 hk_sync_stream_excl_ok(const struct hk_sync_stream *stream)
 {
    return !stream->vtx_img_full && !stream->vtx_exec && stream->excl_atts.count;
+}
+
+/* Whether a read-only vertex half knows a proper subset of image dimensions
+ * (e.g. 3D-only VS) so disjoint-dimension renders and pure-image CDM streams
+ * can be skipped on TA. */
+static inline bool
+hk_sync_stream_dim_ok(const struct hk_sync_stream *stream)
+{
+   return !stream->vtx_img_full && !stream->vtx_exec &&
+          stream->vtx_img_dims != 0 &&
+          stream->vtx_img_dims != HK_IMG_DIM_ALL;
+}
+
+static inline bool
+hk_sync_stream_readonly_ta_ok(const struct hk_sync_stream *stream)
+{
+   return hk_sync_stream_excl_ok(stream) || hk_sync_stream_dim_ok(stream);
 }
 
 static inline uint16_t
@@ -1482,6 +1577,7 @@ struct hk_sync_queue {
 
    uint32_t recent_next, recent_count;
    uint32_t recent_vdm_att_next, recent_vdm_att_count;
+   uint32_t recent_cdm_next, recent_cdm_count;
    uint32_t retired_next, retired_count;
 
    uint64_t submitted[HK_SYNC_NUM_SQ];
@@ -1494,6 +1590,12 @@ struct hk_sync_queue {
     * Set by the submitter around hk_sync_resolve_submit_ex() and
     * hk_sync_host_flush_prefix(), zero otherwise. */
    uint64_t wait_floor[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest still-unretired producer ordinals lowered from a
+    * same-queue semaphore wait (hk_sync_apply_wait_tails()). Retained until
+    * retirement so layout-transition streams (brl_transition) whose own
+    * brl_carry only tracks source-stage chains remain ordered across
+    * subsequent submissions, without stalling unrelated commands. */
+   uint64_t sem_wait_floor[HK_SYNC_NUM_SQ];
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
@@ -1520,6 +1622,7 @@ struct hk_sync_queue {
    uint64_t recent_last_point;
    uint64_t last_preserve, evicted_preserve;
    uint64_t recent_vdm_att_evicted;
+   uint64_t recent_cdm_evicted;
    uint64_t retired_ord[HK_SYNC_NUM_SQ];
    uint64_t retired_checked_completed;
 
@@ -1535,6 +1638,9 @@ struct hk_sync_queue {
    /* Recent VDM renders' attachment blooms for exact-image HK_SYNC_GFX_IMG
     * narrowing across submissions. */
    struct hk_sync_vdm_att recent_vdm_att[HK_SYNC_RECENT_VDM_ATT];
+   /* Recent CDM streams' write-class metadata for exact pure-image CDM TA
+    * narrowing across submissions. */
+   struct hk_sync_cdm_rec recent_cdm[HK_SYNC_RECENT_CDM];
    /* Retired-ordinal map for exact priors: each entry pairs a queue timeline
     * point with the submitted VDM/CDM ordinals through that submission. Once
     * `completed >= point`, every ordinal up to `ord[sq]` has retired and can
@@ -1551,6 +1657,9 @@ static_assert(
       offsetof(struct hk_sync_queue, recent_vdm_att) &&
    offsetof(struct hk_sync_queue, recent_vdm_att) +
          sizeof(((struct hk_sync_queue *)0)->recent_vdm_att) ==
+      offsetof(struct hk_sync_queue, recent_cdm) &&
+   offsetof(struct hk_sync_queue, recent_cdm) +
+         sizeof(((struct hk_sync_queue *)0)->recent_cdm) ==
       offsetof(struct hk_sync_queue, retired) &&
    offsetof(struct hk_sync_queue, retired) +
          sizeof(((struct hk_sync_queue *)0)->retired) ==
@@ -1559,6 +1668,7 @@ static_assert(
 
 #define HK_SYNC_UNDO_RECENT_INLINE 32
 #define HK_SYNC_UNDO_VDM_ATT_INLINE 32
+#define HK_SYNC_UNDO_CDM_INLINE 32
 #define HK_SYNC_UNDO_RETIRED_INLINE 4
 
 struct hk_sync_undo_recent {
@@ -1569,6 +1679,11 @@ struct hk_sync_undo_recent {
 struct hk_sync_undo_vdm_att {
    uint8_t idx;
    struct hk_sync_vdm_att val;
+};
+
+struct hk_sync_undo_cdm {
+   uint8_t idx;
+   struct hk_sync_cdm_rec val;
 };
 
 struct hk_sync_undo_retired {
@@ -1592,17 +1707,21 @@ struct hk_sync_queue_undo {
 
    uint8_t recent_count;
    uint8_t vdm_att_count;
+   uint8_t cdm_count;
    uint8_t retired_count;
    bool recent_full_saved;
    bool vdm_att_full_saved;
+   bool cdm_full_saved;
    bool retired_full_saved;
 
    struct hk_sync_undo_recent recent_saved[HK_SYNC_UNDO_RECENT_INLINE];
    struct hk_sync_undo_vdm_att vdm_att_saved[HK_SYNC_UNDO_VDM_ATT_INLINE];
+   struct hk_sync_undo_cdm cdm_saved[HK_SYNC_UNDO_CDM_INLINE];
    struct hk_sync_undo_retired retired_saved[HK_SYNC_UNDO_RETIRED_INLINE];
 
    struct hk_sync_recent recent_full[HK_SYNC_RECENT_FOOTPRINTS];
    struct hk_sync_vdm_att vdm_att_full[HK_SYNC_RECENT_VDM_ATT];
+   struct hk_sync_cdm_rec cdm_full[HK_SYNC_RECENT_CDM];
    struct hk_sync_retired retired_full[HK_SYNC_RETIRED_RING];
 };
 
@@ -1617,9 +1736,11 @@ hk_sync_queue_undo_begin(struct hk_sync_queue *q, struct hk_sync_queue_undo *u)
    memcpy(u->scalars, q, offsetof(struct hk_sync_queue, undo));
    u->recent_count = 0;
    u->vdm_att_count = 0;
+   u->cdm_count = 0;
    u->retired_count = 0;
    u->recent_full_saved = false;
    u->vdm_att_full_saved = false;
+   u->cdm_full_saved = false;
    u->retired_full_saved = false;
    q->undo = u;
 }
@@ -1723,6 +1844,12 @@ uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
 /* The chain classes a second scope raises besides its kinds
  * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
 uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
+
+/* The destination classes and chain classes that a lowered same-queue
+ * semaphore wait with the given destination stage mask raises in
+ * hk_sync_queue::tail. An unspecified mask (0) fails closed to all GPU
+ * destination and chain classes. */
+uint16_t hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages);
 
 /* Add the chains of all barriers of a dependency to the scopes that
  * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
@@ -1864,14 +1991,21 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
+void hk_sync_vertex_images_bloom_dims(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, uint64_t bloom,
+                                      uint8_t dims);
 /* The render stream draws with a hardware vertex shader that reads images
  * through descriptors the driver cannot enumerate and writes no memory: like
  * hk_sync_vertex_images(), except that the vertex half skips earlier renders
  * whose written attachments cs binds in attachment-only layouts
- * (struct hk_sync_att_list) and pre_gfx (which never runs hardware VS draws)
- * is not upgraded with HK_SYNC_GFX_IMG even when that proof is unavailable. */
+ * (struct hk_sync_att_list) or whose attachment dimensions are disjoint from
+ * the vertex shaders' image dimensions, and pre_gfx (which never runs hardware
+ * VS draws) is not upgraded with HK_SYNC_GFX_IMG even when that proof is
+ * unavailable. */
 void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
+void hk_sync_vertex_images_readonly_dims(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *cs, uint8_t dims);
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
                             struct hk_sync_att_list *written,
                             struct hk_sync_att_list *excl, bool *exact);
@@ -2227,10 +2361,27 @@ void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed);
 void hk_sync_resolve_end(struct hk_cmd_buffer *cmd);
 
 struct hk_image;
-/* Fold a trailing vkCmdResolveImage2 into cs's end-of-tile store_and_resolve:
- * applies pending transfer waits to cs's fragment half, records dst_image's
- * tile footprint and attachment bloom, and marks cs as transfer work for
- * subsequent dependencies. */
+/* Return whether folding a resolve writing dst_image into cs's fragment half
+ * would raise cs's existing fragment wait on the CDM subqueue (which could
+ * serialize cs's fragment pass behind an independent compute or transfer
+ * stream that only the separate resolve pass had to wait for). */
+bool hk_sync_fold_resolve_would_raise_wait(
+   struct hk_cmd_buffer *cmd, const struct hk_cs *cs, uint16_t dst_kind_mask,
+   const struct hk_sync_dep *extra_dep, const struct hk_sync_dep *extra_dep_ta,
+   const struct hk_image *dst_image, uint32_t level, uint32_t layer,
+   uint32_t width, uint32_t height);
+/* Fold a trailing vkCmdResolveImage2 or zero-draw MSAA resolve-only render pass
+ * into cs's end-of-tile store_and_resolve: applies pending dst_kind_mask waits
+ * (plus any extra incoming dependencies captured on a dropped resolve-only
+ * stream) to cs's fragment half, records dst_image's tile footprint and
+ * attachment bloom, and adds dst_kind_mask to cs's sync kinds for subsequent
+ * dependencies. */
+void hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint16_t dst_kind_mask,
+                             const struct hk_sync_dep *extra_dep,
+                             const struct hk_sync_dep *extra_dep_ta,
+                             const struct hk_image *dst_image, uint32_t level,
+                             uint32_t layer, uint32_t width, uint32_t height);
 void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           const struct hk_image *dst_image, uint32_t level,
                           uint32_t layer, uint32_t width, uint32_t height);
@@ -2276,6 +2427,15 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
+
+/* Raise persistent exact-prior queue tails (and sem_wait_floor for layout
+ * transitions) for lowered same-queue semaphore waits after retiring ordinals
+ * through `completed`. Does not clobber tail_cdm_img_bloom. Sets
+ * *stamp_raised_out when the top-of-pipe stamp tail rose on either subqueue. */
+void hk_sync_apply_wait_tails(
+   struct hk_sync_queue *q, uint64_t completed,
+   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const uint64_t wait_any_floor[HK_SYNC_NUM_SQ], bool *stamp_raised_out);
 
 /* What the barriers of command buffers merged into one command make each
  * destination class wait for on each subqueue. */
@@ -2339,6 +2499,40 @@ struct hk_sync_cdm_remap {
    uint64_t vdm;
 };
 
+/* For each old VDM prefix, the surviving prefix length and the absolute
+ * prior-submit VDM and CDM dependencies inherited from stripped dead clears. */
+struct hk_sync_vdm_remap {
+   uint32_t index;
+   uint64_t prior;
+   uint64_t cdm;
+};
+
+/* Snapshot of pre-resolve queue VDM ordinals so stripping a leading dead clear
+ * VDM (mapped prefix 0) never drops unretired pre-submit VDM ordinals. */
+struct hk_sync_vdm_pre_state {
+   uint64_t last_abs[HK_SYNC_NUM_KINDS];
+   uint64_t tail[HK_SYNC_NUM_KINDS];
+   uint64_t tail_vtx_indirect;
+   uint64_t tail_buf_mem_linear_img;
+   uint64_t heap_slot[HK_HEAP_SLOTS];
+   uint64_t recent_vdm_att_evicted;
+};
+
+static inline void
+hk_sync_capture_vdm_pre_state(const struct hk_sync_queue *q,
+                              struct hk_sync_vdm_pre_state *out)
+{
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      out->last_abs[k] = q->last_absolute[k][HK_SYNC_VDM];
+      out->tail[k] = q->tail[k][HK_SYNC_VDM];
+   }
+   out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_VDM];
+   out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_VDM];
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_VDM];
+   out->recent_vdm_att_evicted = q->recent_vdm_att_evicted;
+}
+
 bool hk_sync_prepare_host_qcopies(struct hk_queue *queue, unsigned stream_count,
                                   uint32_t cdm_count);
 
@@ -2375,6 +2569,24 @@ unsigned hk_sync_strip_fused_copy_vdms(
    unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
    uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
    unsigned stream_count, const bool *strip_vdm_mask, uint32_t *vdm_map);
+
+/* Strip standalone/coalesced zero-draw dead clear VDM streams marked in
+ * strip_vdm_mask[] from an exact-prior submission after
+ * hk_sync_resolve_submit_ex() / hk_sync_strip_fused_copy_vdms(). Remaps
+ * surviving VDM barriers/priors (including TA-split deps), propagates
+ * transitive prior-submit VDM and CDM dependencies from stripped VDMs,
+ * updates queue->sync VDM/CDM ordinals (clamping against pre_vdm when a
+ * leading VDM is stripped so unretired pre-submit VDM ordinals are never
+ * dropped), zeroes stripped entries in recent_vdm_att, and updates
+ * *sq_vdm_count. The caller supplies *sq_vdm_count + 1 entries in vdm_map[].
+ * Returns the number of stripped VDM streams. */
+unsigned hk_sync_strip_dead_clear_vdms(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, const bool *strip_vdm_mask,
+   struct hk_sync_vdm_remap *vdm_map,
+   const struct hk_sync_vdm_pre_state *pre_vdm);
 
 /* Per-stream absorbed end timestamps attached at submit time: up to 1 primary
  * end-timestamp slot (ts.end / ts_frag.end) plus 8 kernel end-timestamp copy

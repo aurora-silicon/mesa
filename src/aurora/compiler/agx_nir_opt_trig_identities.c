@@ -61,6 +61,11 @@ widen_for_bits(double v, unsigned bit_size, bool up)
       double scaled = v * 4.0;
       if (mag <= 2048.0 && floor(scaled) == scaled)
          return v;
+      /* Above the largest finite half the result is infinity, or that largest
+       * half when rounding toward zero. */
+      const double max_half = 65504.0;
+      if (mag > max_half)
+         return copysign(up == (v > 0.0) ? INFINITY : max_half, v);
       return up ? (v + eps) : (v - eps);
    }
 
@@ -177,8 +182,9 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
       if (src->num_components != 1)
          return iv_unknown();
       struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      /* fsat(NaN) is 0, so a possible NaN pulls the lower bound down to 0. */
       return (struct fp_interval){
-         .lo = fmax(0.0, fmin(1.0, ia.lo)),
+         .lo = ia.may_be_nan ? 0.0 : fmax(0.0, fmin(1.0, ia.lo)),
          .hi = fmax(0.0, fmin(1.0, ia.hi)),
          .may_be_nan = ia.may_be_nan,
          .valid = true,
@@ -774,11 +780,16 @@ struct trig_entry {
    nir_alu_instr *alu;
    bool is_cos;
    bool removed;
+   bool is_base;
 };
 
 /* Rewrite fsin(+-2*u) -> +-2*fsin(u)*fcos(u) and
  * fcos(+-2*u) -> 1 - 2*fsin(u)^2 (or 2*fcos(u)^2 - 1) when trig(u) exists in
- * the same or a dominating block. */
+ * the same or a dominating block.
+ *
+ * Each of these steps multiplies the error of trig(u) by up to 4. A trig op
+ * that a rewritten one was built from is therefore kept, so the steps never
+ * chain, in whatever order the octaves of a shader come. */
 static bool
 opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 {
@@ -806,6 +817,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
             .alu = alu,
             .is_cos = alu->op == nir_op_fcos,
             .removed = false,
+            .is_base = false,
          };
       }
    }
@@ -820,7 +832,8 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 
    for (unsigned i = 0; i < count; i++) {
       struct trig_entry *e2 = &entries[i];
-      if (e2->removed || (e2->alu->fp_math_ctrl & nir_fp_exact))
+      if (e2->removed || e2->is_base ||
+          (e2->alu->fp_math_ctrl & nir_fp_exact))
          continue;
 
       /* Read the current operand live from the instruction because earlier
@@ -834,7 +847,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
 
       /* Find matching sin(u) and/or cos(u) with arg2 == +-2 * arg1. */
       int sin_idx = -1, cos_idx = -1;
-      int match_sign = 1;
+      int sin_sign = 1, cos_sign = 1;
 
       for (unsigned j = 0; j < count; j++) {
          if (i == j || entries[j].removed)
@@ -858,18 +871,26 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          if (b1 != b2 && !nir_block_dominates(b1, b2))
             continue;
 
-         match_sign = sgn;
          if (e1->is_cos) {
-            if (cos_idx < 0)
+            if (cos_idx < 0) {
                cos_idx = (int)j;
+               cos_sign = sgn;
+            }
          } else {
-            if (sin_idx < 0)
+            if (sin_idx < 0) {
                sin_idx = (int)j;
+               sin_sign = sgn;
+            }
          }
       }
 
       if (sin_idx < 0 && cos_idx < 0)
          continue;
+
+      /* cos is even, so the sign of sin(+-2*u) follows the argument of the
+       * sin(u) in the product. Without one, sin(u) is built from the argument
+       * of cos(u). */
+      const int match_sign = sin_idx >= 0 ? sin_sign : cos_sign;
 
       if (e2->is_cos) {
          /* cos(+-2*u) = 1 - 2*sin^2(u) = 2*cos^2(u) - 1: eliminates an SFU
@@ -878,6 +899,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          struct trig_entry *e1 = &entries[pick];
          if (!ensure_dominates(&e1->alu->def, &e2->alu->instr))
             continue;
+         e1->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;
@@ -903,6 +925,8 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          if (!ensure_dominates(&es->alu->def, &e2->alu->instr) ||
              !ensure_dominates(&ec->alu->def, &e2->alu->instr))
             continue;
+         es->is_base = true;
+         ec->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;
@@ -917,6 +941,7 @@ opt_double_angle_trig(nir_function_impl *impl, bool has_native_sinc)
          struct trig_entry *e1 = &entries[pick];
          if (!ensure_dominates(&e1->alu->def, &e2->alu->instr))
             continue;
+         e1->is_base = true;
 
          b.cursor = nir_before_instr(&e2->alu->instr);
          b.fp_math_ctrl = e2->alu->fp_math_ctrl;

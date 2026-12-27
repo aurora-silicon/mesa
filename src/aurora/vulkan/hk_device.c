@@ -337,9 +337,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
 
    VkResult result =
       hk_descriptor_table_init(dev, &h->table, sampler_size, 1024,
-                               agx_chip_native_agx3(dev->dev.chip) ? 4096
-                               : agx_chip_hal300_path(dev->dev.chip) ? 2048
-                                                                  : 1024);
+                               hk_sampler_heap_capacity(dev->dev.chip));
 
    if (result != VK_SUCCESS) {
       ralloc_free(h->ht);
@@ -379,9 +377,9 @@ hk_destroy_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
 }
 
 static VkResult
-hk_sampler_heap_add_locked(struct hk_device *dev, struct hk_sampler_heap *h,
-                           const struct hk_native_sampler_descriptor *desc,
-                           bool capture, struct hk_rc_sampler **out)
+hk_sampler_desc_tail_valid(struct hk_device *dev,
+                           const struct hk_sampler_heap *h,
+                           const struct hk_native_sampler_descriptor *desc)
 {
    /* Only the first eight bytes carry recovered sampler state.  The sparse
     * tail is required to be zero, so the packed word is a complete dedup key;
@@ -395,16 +393,30 @@ hk_sampler_heap_add_locked(struct hk_device *dev, struct hk_sampler_heap *h,
                           "sampler descriptor byte %u is %u, not zero: the "
                           "packed dedup key would alias", i, bytes[i]);
    }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_sampler_heap_add_locked(struct hk_device *dev, struct hk_sampler_heap *h,
+                           const struct hk_native_sampler_descriptor *desc,
+                           bool capture, struct hk_rc_sampler **out)
+{
+   VkResult valid = hk_sampler_desc_tail_valid(dev, h, desc);
+   if (valid != VK_SUCCESS)
+      return valid;
 
    struct agx_sampler_packed key;
    memcpy(&key, desc, sizeof(key));
    struct hash_entry *ent = _mesa_hash_table_search(h->ht, &key);
    if (ent != NULL) {
-      *out = ent->data;
+      struct hk_rc_sampler *rc = ent->data;
 
-      assert((*out)->refcount != 0);
-      (*out)->refcount++;
-      (*out)->replay |= capture;
+      assert(rc->refcount != 0);
+      if (unlikely(rc->refcount == UINT32_MAX))
+         return vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+      rc->refcount++;
+      rc->replay |= capture;
+      *out = rc;
 
       return VK_SUCCESS;
    }
@@ -467,26 +479,42 @@ hk_sampler_heap_add_capture(struct hk_device *dev,
 }
 
 /* VK_EXT_descriptor_buffer replay: the hardware sampler must sit at the heap
- * index the captured descriptors name. Share an identical sampler only when it
- * is already there; otherwise take that index, failing if it is in use. A
- * sampler whose key already lives elsewhere stays out of the dedup table. */
+ * index the captured descriptors name. Share an identical sampler when one
+ * already sits at `index` (even if another identical entry occupies a
+ * different slot); otherwise take that index, failing if it is in use. Every
+ * live entry for a packed key chains off the hash-table entry so subsequent
+ * replays at `index` still deduplicate and removal cleans up the right entry. */
 VkResult
 hk_sampler_heap_add_at(struct hk_device *dev,
                        const struct hk_native_sampler_descriptor *desc,
                        uint32_t index, struct hk_rc_sampler **out)
 {
    struct hk_sampler_heap *h = &dev->samplers;
+   VkResult valid = hk_sampler_desc_tail_valid(dev, h, desc);
+   if (valid != VK_SUCCESS)
+      return valid;
+
    struct agx_sampler_packed key;
    memcpy(&key, desc, sizeof(key));
 
    simple_mtx_lock(&h->lock);
    struct hash_entry *ent = _mesa_hash_table_search(h->ht, &key);
-   if (ent != NULL && ((struct hk_rc_sampler *)ent->data)->index == index) {
-      *out = ent->data;
-      (*out)->refcount++;
-      (*out)->replay = true;
-      simple_mtx_unlock(&h->lock);
-      return VK_SUCCESS;
+   if (ent != NULL) {
+      for (struct hk_rc_sampler *rc = ent->data; rc != NULL;
+           rc = rc->next_same_key) {
+         if (rc->index == index) {
+            assert(rc->refcount != 0);
+            if (unlikely(rc->refcount == UINT32_MAX)) {
+               simple_mtx_unlock(&h->lock);
+               return vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+            }
+            rc->refcount++;
+            rc->replay = true;
+            *out = rc;
+            simple_mtx_unlock(&h->lock);
+            return VK_SUCCESS;
+         }
+      }
    }
 
    struct hk_rc_sampler *rc = ralloc(h->ht, struct hk_rc_sampler);
@@ -505,8 +533,13 @@ hk_sampler_heap_add_at(struct hk_device *dev,
       .index = index,
       .replay = true,
    };
-   if (ent == NULL)
+   if (ent == NULL) {
       _mesa_hash_table_insert(h->ht, &rc->key, rc);
+   } else {
+      struct hk_rc_sampler *head = ent->data;
+      rc->next_same_key = head->next_same_key;
+      head->next_same_key = rc;
+   }
    *out = rc;
 
    simple_mtx_unlock(&h->lock);
@@ -527,10 +560,27 @@ hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
          hk_descriptor_table_remove_replay(dev, &h->table, rc->index);
       else
          hk_descriptor_table_remove(dev, &h->table, rc->index);
-      /* A replayed sampler may share its key with the dedup entry. */
+      /* Unlink from the per-key chain. Promoting the successor in place keeps
+       * the identical key and hash in the existing bucket without allocation. */
       struct hash_entry *ent = _mesa_hash_table_search(h->ht, &rc->key);
-      if (ent != NULL && ent->data == rc)
-         _mesa_hash_table_remove(h->ht, ent);
+      if (ent != NULL) {
+         if (ent->data == rc) {
+            if (rc->next_same_key != NULL) {
+               struct hk_rc_sampler *next = rc->next_same_key;
+               ent->key = &next->key;
+               ent->data = next;
+            } else {
+               _mesa_hash_table_remove(h->ht, ent);
+            }
+         } else {
+            struct hk_rc_sampler *prev = ent->data;
+            while (prev != NULL && prev->next_same_key != rc)
+               prev = prev->next_same_key;
+            assert(prev != NULL);
+            if (prev != NULL)
+               prev->next_same_key = rc->next_same_key;
+         }
+      }
       ralloc_free(rc);
    }
 }
@@ -556,15 +606,21 @@ hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
 
    simple_mtx_lock(&h->lock);
    if (safe) {
-      if (delta > 0)
-         rc->copy_1to1_safe_refs++;
-      else if (rc->copy_1to1_safe_refs > 0)
+      if (delta > 0) {
+         assert(rc->copy_1to1_safe_refs < UINT32_MAX);
+         if (likely(rc->copy_1to1_safe_refs < UINT32_MAX))
+            rc->copy_1to1_safe_refs++;
+      } else if (rc->copy_1to1_safe_refs > 0) {
          rc->copy_1to1_safe_refs--;
+      }
    } else {
-      if (delta > 0)
-         rc->copy_1to1_unsafe_refs++;
-      else if (rc->copy_1to1_unsafe_refs > 0)
+      if (delta > 0) {
+         assert(rc->copy_1to1_unsafe_refs < UINT32_MAX);
+         if (likely(rc->copy_1to1_unsafe_refs < UINT32_MAX))
+            rc->copy_1to1_unsafe_refs++;
+      } else if (rc->copy_1to1_unsafe_refs > 0) {
          rc->copy_1to1_unsafe_refs--;
+      }
    }
    if (rc->copy_1to1_safe_refs > 0 && rc->copy_1to1_unsafe_refs == 0)
       BITSET_SET(h->copy_1to1_safe, rc->index);
@@ -1589,6 +1645,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
+   dev->vk.sync_bind_sparse = true;
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
    simple_mtx_init(&dev->host_alias.lock, mtx_plain);
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);

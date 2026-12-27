@@ -2252,9 +2252,11 @@ g18g_table_add(struct agx_g18g_table_entry *entries, unsigned *count,
 
 bool
 agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
+                                   uint8_t static_set_mask,
                                    struct agx_g18g_table_binding *binding)
 {
-   if (!shader || !binding || shader->info.stage != MESA_SHADER_COMPUTE)
+   if (!shader || !binding || !static_set_mask ||
+       shader->info.stage != MESA_SHADER_COMPUTE)
       return false;
 
    struct agx_g18g_table_entry images[AGX_G18G_TABLE_MAX_TEXTURES / 2];
@@ -2284,6 +2286,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                    !g18g_const_handle(&tex->src[ti].src,
                                       nir_intrinsic_bindless_image_agx, &set,
                                       &offset_B) ||
+                   set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                    (offset_B & 7) != 0 ||
                    !g18g_table_add(textures, &texture_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES, set,
@@ -2297,6 +2300,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                   if (!g18g_tex_sampler_entry(tex, &tex->src[si].src, &set,
                                               &offset_B, &clamp_0,
                                               &alt_border) ||
+                      set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                       !g18g_table_add(samplers, &sampler_count,
                                       AGX_G18G_TABLE_MAX_SAMPLERS - 1, set,
                                       offset_B, clamp_0, alt_border))
@@ -2320,6 +2324,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                       intr,
                       intr->intrinsic == nir_intrinsic_bindless_image_load,
                       &key, &set) ||
+                   set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                    !g18g_table_add(images, &image_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES / 2, set, key,
                                    false, AGX_G18G_ALT_BORDER_NONE))

@@ -20373,6 +20373,985 @@ test_ta_split_preserved_with_leading_chain(void)
    }
 }
 
+static struct hk_cs *
+add_pass_dims(struct hk_cmd_buffer *c, uint64_t att_bloom, uint8_t att_dims)
+{
+   hk_sync_begin_rendering(c, false);
+   c->state.gfx.render.att_bloom = att_bloom;
+   c->state.gfx.render.att_img_dims = att_dims;
+   struct hk_cs *s = add(c, false);
+   hk_sync_end_rendering(c, false);
+   return s;
+}
+
+static struct hk_cs *
+add_pure_opt_img_cdm(struct hk_cmd_buffer *c, uint8_t write_dims)
+{
+   struct hk_cs *s = add(c, true);
+   s->stats.cmds = 1;
+   s->stats.calls = 1;
+   s->sync.cdm_pure_opt_img_cmds = 1;
+   s->sync.cdm_write_img_dims = write_dims;
+   return s;
+}
+
+static void
+test_vtx_img_dims_and_pure_opt_img_cdm_narrowing(void)
+{
+   struct hk_api_shader *vs_3d = test_api_shader(MESA_SHADER_VERTEX);
+   vs_3d->variants[HK_VS_VARIANT_HW].info.reads_external_memory = true;
+   vs_3d->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+   vs_3d->variants[HK_VS_VARIANT_HW].info.reads_external_images_only = true;
+   vs_3d->variants[HK_VS_VARIANT_HW].info.reads_img_dims = HK_IMG_DIM_3D;
+
+   struct hk_api_shader *vs_2d = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d->variants[HK_VS_VARIANT_HW].info.reads_external_memory = true;
+   vs_2d->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+   vs_2d->variants[HK_VS_VARIANT_HW].info.reads_external_images_only = true;
+   vs_2d->variants[HK_VS_VARIANT_HW].info.reads_img_dims = HK_IMG_DIM_2D;
+
+   struct hk_api_shader *vs_no_img = test_api_shader(MESA_SHADER_VERTEX);
+   vs_no_img->variants[HK_VS_VARIANT_HW].info.reads_external_memory = false;
+   vs_no_img->variants[HK_VS_VARIANT_HW].info.reads_images = false;
+
+   const VkMemoryBarrier2 mb_att_to_vs_fs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep_att = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_att_to_vs_fs,
+   };
+
+   const VkMemoryBarrier2 mb_cs_to_vs_fs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep_cs = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_cs_to_vs_fs,
+   };
+
+   const VkBufferMemoryBarrier2 bb_cs_to_vs_fs = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo dep_buf = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb_cs_to_vs_fs,
+   };
+
+   /* 1. Disjoint-dim VDM TA narrowing: 3D bindless VS (empty excl_atts) skips
+    *    2D attachment VDM intra-CB, cross-CB, and cross-submit, while FRAG
+    *    still waits. Draw 2 widening to 2D restores TA wait. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->state.gfx.descriptors.buffer_active = true;
+
+      struct hk_cs *r1 = add_pass_dims(cmd, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      hk_sync_pipeline_barrier_info(cmd, &dep_att, true);
+      struct hk_cs *r2 = add_pass_dims(cmd, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(cmd, r2);
+
+      T("3D bindless VS skips 2D VDM in intra-CB TA while keeping FRAG wait",
+        r2->sync.vtx_images && r2->sync.vtx_img_dims == HK_IMG_DIM_3D &&
+        r2->sync.dep_ta[HK_SYNC_VDM].cut == NULL &&
+        r2->sync.vtx_dim_vdm_fallback == r1 &&
+        r2->sync.dep[HK_SYNC_VDM].cut == r1);
+      T("3D bindless VS vs 2D VDM resolves with TA split",
+        submit(q, cmd) && r2->sync.resolved.ta_split &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* Draw 2 widens vtx_img_dims to 2D -> restores TA wait on R1. */
+      struct hk_queue *q2 = new_queue(true);
+      struct hk_cmd_buffer *c2 = timestamp_cmd(AGX_CHIP_G17S, true);
+      c2->state.gfx.descriptors.buffer_active = true;
+      struct hk_cs *r1b = add_pass_dims(c2, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      hk_sync_pipeline_barrier_info(c2, &dep_att, true);
+      struct hk_cs *r2b = add_pass_dims(c2, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      c2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(c2, r2b);
+      c2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d;
+      hk_note_pre_raster_images(c2, r2b);
+      T("draw 2 widening VS to 2D restores intra-CB TA wait on 2D R1",
+        r2b->sync.vtx_img_dims == (HK_IMG_DIM_3D | HK_IMG_DIM_2D) &&
+        r2b->sync.dep_ta[HK_SYNC_VDM].cut == r1b &&
+        submit(q2, c2) && r2b->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+
+      /* Negative: 3D attachment VDM or memory-writing VDM is NOT skipped. */
+      struct hk_cmd_buffer *c3 = timestamp_cmd(AGX_CHIP_G17S, true);
+      c3->state.gfx.descriptors.buffer_active = true;
+      struct hk_cs *r1_3d = add_pass_dims(c3, UINT64_C(1) << 1, HK_IMG_DIM_3D);
+      hk_sync_pipeline_barrier_info(c3, &dep_att, true);
+      struct hk_cs *r2_3d = add_pass_dims(c3, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      c3->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(c3, r2_3d);
+      T("3D VS does NOT skip 3D attachment VDM",
+        r2_3d->sync.dep_ta[HK_SYNC_VDM].cut == r1_3d);
+
+      struct hk_cmd_buffer *c4 = timestamp_cmd(AGX_CHIP_G17S, true);
+      c4->state.gfx.descriptors.buffer_active = true;
+      struct hk_cs *r1_mem = add_pass_dims(c4, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      hk_sync_note_memory_write(c4, r1_mem);
+      hk_sync_pipeline_barrier_info(c4, &dep_att, true);
+      struct hk_cs *r2_mem = add_pass_dims(c4, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      c4->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(c4, r2_mem);
+      T("3D VS does NOT skip memory-writing 2D VDM",
+        r2_mem->sync.dep_ta[HK_SYNC_VDM].cut == r1_mem);
+
+      /* Cross-submit: 2D VDM in submit 1, 3D VS in submit 2 -> TA skips VDM 1,
+       * FRAG waits on VDM 1. With post-record cross-type alias -> fails closed. */
+      struct hk_queue *qx = new_queue(true);
+      struct hk_cmd_buffer *s1 = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(s1);
+      add_pass_dims(s1, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      T("cross-submit 2D VDM submit 1 resolves", submit(qx, s1));
+
+      struct hk_cmd_buffer *s2 = timestamp_cmd(AGX_CHIP_G17S, true);
+      s2->vk.base.device = &dev->vk;
+      s2->state.gfx.descriptors.buffer_active = true;
+      hk_sync_pipeline_barrier_info(s2, &dep_att, true);
+      struct hk_cs *rx = add_pass_dims(s2, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      s2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(s2, rx);
+      T("cross-submit 3D VS skips prior 2D VDM in TA, keeps FRAG wait",
+        submit(qx, s2) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* Post-record cross-type alias fails closed on re-submit / next submit. */
+      dev->had_cross_type_image_alias = 1;
+      T("post-record cross-type image alias fails closed for cross-submit TA",
+        submit(qx, s2) && rx->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+      dev->had_cross_type_image_alias = 0;
+      dev->live_untracked_non2d_images = 1;
+      T("live_untracked_non2d_images fails closed for cross-submit TA",
+        submit(qx, s2) && rx->sync.resolved.prior_ta[HK_SYNC_VDM] == 3);
+      dev->live_untracked_non2d_images = 0;
+   }
+
+   /* 2. Cross-type image VA bind tracking: VMA non-overlapping 2D+3D and
+    *    pure-2D sparse tile heap stay clean; overlapping 2D+3D or sparse-all
+    *    poisoning on a memory with 3D sets had_cross_type_image_alias. */
+   {
+      struct hk_device *dev = test_alloc(sizeof(*dev));
+      simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+      struct agx_va va = {.addr = 0x40000000ULL, .size_B = 0x1000000ULL};
+      struct agx_bo bo = {.size = 0x1000000ULL, .va = &va};
+      struct hk_device_memory mem = {0};
+      mem.bo = &bo;
+      mem.vk.size = bo.size;
+      rb_tree_init(&mem.image_va_binds);
+
+      struct hk_image img2d = {0}, img3d = {0}, img3d_ov = {0};
+      img2d.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img2d.vk.base.device = &dev->vk;
+      img2d.vk.image_type = VK_IMAGE_TYPE_2D;
+      img2d.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img2d.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      img2d.plane_count = 1;
+      img2d.planes[0].mem = &mem;
+      img2d.planes[0].bo_offset_B = 0x0;
+      img2d.planes[0].layout.size_B = 0x40000;
+      img2d.planes[0].addr = va.addr;
+
+      img3d = img2d;
+      img3d.vk.image_type = VK_IMAGE_TYPE_3D;
+      img3d.planes[0].bo_offset_B = 0x100000;
+      img3d.planes[0].addr = va.addr + 0x100000;
+
+      hk_sync_note_image_bind(dev, &img2d, &mem);
+      hk_sync_note_image_bind(dev, &img3d, &mem);
+      T("non-overlapping VMA 2D+3D on same memory does NOT set cross-type alias",
+        dev->had_cross_type_image_alias == 0 &&
+        mem.bound_image_dims == (HK_IMG_DIM_2D | HK_IMG_DIM_3D));
+
+      /* Pure-2D sparse tile heap on a separate memory stays clean. */
+      struct agx_va va_sp = {.addr = 0x50000000ULL, .size_B = 0x1000000ULL};
+      struct agx_bo bo_sp = {.size = 0x1000000ULL, .va = &va_sp};
+      struct hk_device_memory mem_sp = {0};
+      mem_sp.bo = &bo_sp;
+      mem_sp.vk.size = bo_sp.size;
+      rb_tree_init(&mem_sp.image_va_binds);
+      hk_sync_note_memory_va_alias_all_ex(dev, &mem_sp, false);
+      T("separate pure-2D sparse tile heap does NOT set cross-type alias",
+        dev->had_cross_type_image_alias == 0);
+
+      /* Overlapping 3D image over 2D image sets had_cross_type_image_alias. */
+      img3d_ov = img2d;
+      img3d_ov.va_bind_mem = NULL;
+      img3d_ov.va_bind_tracked = false;
+      img3d_ov.has_va_alias = 0;
+      memset(&img3d_ov.va_bind_node, 0, sizeof(img3d_ov.va_bind_node));
+      img3d_ov.vk.image_type = VK_IMAGE_TYPE_3D;
+      hk_sync_note_image_bind(dev, &img3d_ov, &mem);
+      T("overlapping 2D+3D image bind sets had_cross_type_image_alias",
+        dev->had_cross_type_image_alias == 1);
+
+      /* Poisoning a memory holding a 3D image also sets cross-type alias. */
+      dev->had_cross_type_image_alias = 0;
+      struct hk_device_memory mem3 = {0};
+      mem3.bo = &bo;
+      mem3.vk.size = bo.size;
+      rb_tree_init(&mem3.image_va_binds);
+      struct hk_image only3d = img3d;
+      only3d.va_bind_mem = NULL;
+      only3d.va_bind_tracked = false;
+      only3d.has_va_alias = 0;
+      memset(&only3d.va_bind_node, 0, sizeof(only3d.va_bind_node));
+      only3d.planes[0].mem = &mem3;
+      hk_sync_note_image_bind(dev, &only3d, &mem3);
+      T("single 3D image bind leaves cross-type alias clear",
+        dev->had_cross_type_image_alias == 0);
+      hk_sync_note_memory_va_alias_all_ex(dev, &mem3, false);
+      T("sparse/alias-all poison on memory with 3D image sets cross-type alias",
+        dev->had_cross_type_image_alias == 1);
+
+      simple_mtx_destroy(&dev->image_va_binds_lock);
+   }
+
+   /* 3. Pure-optimal-image CDM TA narrowing (intra-CB & cross-submit),
+    *    transitive VDM chain safety, and all fail-closed conditions. */
+   {
+      /* 3a. Intra-CB: C0 (buffer CDM) -> C1 (2D pure-opt-img CDM) -> barrier ->
+       *     R1 (3D VS) -> R1 TA skips C1 and lands on C0; FRAG waits on C1. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->state.gfx.descriptors.buffer_active = true;
+
+      struct hk_cs *c0 = add(cmd, true);
+      c0->stats.cmds = 1;
+      struct hk_cs *c1 = add_pure_opt_img_cdm(cmd, HK_IMG_DIM_2D);
+      hk_sync_pipeline_barrier_info(cmd, &dep_cs, true);
+      struct hk_cs *r1 = add_pass_dims(cmd, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(cmd, r1);
+
+      T("intra-CB 3D VS skips 2D pure-opt-img C1 to land on buffer C0; FRAG keeps C1",
+        submit(q, cmd) && r1->sync.resolved.ta_split &&
+        c0->sync.resolved.index == 1 && c1->sync.resolved.index == 2 &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == 2);
+
+      /* 3b. Cross-submit: submit C1 (2D pure-opt-img), then submit R1 (3D VS)
+       *     -> TA prior_ta[CDM] == 0, FRAG prior[CDM] == 1. */
+      struct hk_queue *qx = new_queue(true);
+      struct hk_cmd_buffer *sc = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(sc);
+      add_pure_opt_img_cdm(sc, HK_IMG_DIM_2D);
+      T("cross-submit pure-opt-img CDM resolves", submit(qx, sc));
+
+      struct hk_cmd_buffer *sr = timestamp_cmd(AGX_CHIP_G17S, true);
+      sr->vk.base.device = &dev->vk;
+      sr->state.gfx.descriptors.buffer_active = true;
+      hk_sync_pipeline_barrier_info(sr, &dep_cs, true);
+      struct hk_cs *rx = add_pass_dims(sr, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      sr->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(sr, rx);
+      T("cross-submit 3D VS skips 2D pure-opt-img CDM in TA, keeps FRAG wait",
+        submit(qx, sr) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+      /* 3c. Post-record live_3d_image_2d_view_compat fails closed symmetrically
+       *     for both 2D CDM -> 3D VS and 3D CDM -> 2D VS, while non-image VS
+       *     still safely skips 2D CDM and disjoint 3D CDM -> 2D VS narrows to 0
+       *     when live_3d_image_2d_view_compat == 0. */
+      dev->live_3d_image_2d_view_compat = 1;
+      T("live_3d_image_2d_view_compat fails closed for 3D VS vs 2D CDM",
+        submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      struct hk_cmd_buffer *sr_noimg = timestamp_cmd(AGX_CHIP_G17S, true);
+      sr_noimg->vk.base.device = &dev->vk;
+      hk_sync_pipeline_barrier_info(sr_noimg, &dep_cs, true);
+      struct hk_cs *rx_noimg = add_pass_dims(sr_noimg, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      sr_noimg->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_no_img;
+      hk_note_pre_raster_images(sr_noimg, rx_noimg);
+      T("non-image VS still skips 2D pure-opt-img CDM even with 3D-as-2D view",
+        submit(qx, sr_noimg) &&
+        rx_noimg->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx_noimg->sync.resolved.prior[HK_SYNC_CDM] == 1);
+      dev->live_3d_image_2d_view_compat = 0;
+
+      {
+         struct hk_queue *qx3 = new_queue(true);
+         struct hk_cmd_buffer *sc3 = timestamp_cmd(AGX_CHIP_G17S, true);
+         struct hk_device *dev3 = hk_cmd_buffer_device(sc3);
+         add_pure_opt_img_cdm(sc3, HK_IMG_DIM_3D);
+         T("cross-submit 3D pure-opt-img CDM resolves", submit(qx3, sc3));
+
+         struct hk_cmd_buffer *sr_2d = timestamp_cmd(AGX_CHIP_G17S, true);
+         sr_2d->vk.base.device = &dev3->vk;
+         sr_2d->state.gfx.descriptors.buffer_active = true;
+         hk_sync_pipeline_barrier_info(sr_2d, &dep_cs, true);
+         struct hk_cs *rx_2d = add_pass_dims(sr_2d, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         sr_2d->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d;
+         hk_note_pre_raster_images(sr_2d, rx_2d);
+         T("cross-submit 2D VS skips 3D pure-opt-img CDM when 3D-as-2D compat is 0",
+           submit(qx3, sr_2d) && rx_2d->sync.resolved.ta_split &&
+           rx_2d->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+           rx_2d->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+         dev3->live_3d_image_2d_view_compat = 1;
+         T("live_3d_image_2d_view_compat fails closed for 2D VS vs 3D CDM",
+           submit(qx3, sr_2d) && rx_2d->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+         dev3->live_3d_image_2d_view_compat = 0;
+      }
+
+      /* 3d. Post-record linear_alias_live and cross_type_img_alias fail closed. */
+      dev->had_linear_shader_image = 1;
+      T("linear_alias_live fails closed for CDM TA skip",
+        submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+      dev->had_linear_shader_image = 0;
+
+      dev->had_cross_type_image_alias = 1;
+      T("cross_type_img_alias fails closed for CDM TA skip",
+        submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+      dev->had_cross_type_image_alias = 0;
+
+      /* 3e. Transitive VDM chain checks:
+       *     Intra-CB V_mem -> C_2d -> V_3d and V_3d -> C_2d -> V_3d keep a
+       *     direct VDM TA wait on V0 while safely skipping pure-opt-img C_2d.
+       *     When R1 does NOT directly wait on V0 in VDM TA (unwaited
+       *     rec->vdm_wait), vdm_ord_safe_for_cdm_ta_skip() MUST refuse to skip
+       *     C_2d for V_mem, V_3d, or evicted VDM ordinals, and MAY skip C_2d
+       *     when V0 is a disjoint 2D att-only render. */
+      {
+         struct hk_queue *qt1 = new_queue(true);
+         struct hk_cmd_buffer *ct1 = timestamp_cmd(AGX_CHIP_G17S, true);
+         ct1->state.gfx.descriptors.buffer_active = true;
+         struct hk_cs *v0 = add_pass_dims(ct1, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         hk_sync_note_memory_write(ct1, v0);
+         hk_sync_barrier(ct1, HK_SYNC_GFX_MEM, HK_SYNC_COMPUTE);
+         add_pure_opt_img_cdm(ct1, HK_IMG_DIM_2D);
+         hk_sync_pipeline_barrier_info(ct1, &dep_cs, true);
+         struct hk_cs *rt1 = add_pass_dims(ct1, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+         ct1->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(ct1, rt1);
+         T("transitive intra-CB V_mem -> C_2d -> V_3d waits directly on V_mem in TA",
+           submit(qt1, ct1) &&
+           rt1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           rt1->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           rt1->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *qt2 = new_queue(true);
+         struct hk_cmd_buffer *ct2 = timestamp_cmd(AGX_CHIP_G17S, true);
+         ct2->state.gfx.descriptors.buffer_active = true;
+         add_pass_dims(ct2, UINT64_C(1) << 1, HK_IMG_DIM_3D);
+         hk_sync_barrier(ct2, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         add_pure_opt_img_cdm(ct2, HK_IMG_DIM_2D);
+         hk_sync_pipeline_barrier_info(ct2, &dep_cs, true);
+         struct hk_cs *rt2 = add_pass_dims(ct2, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+         ct2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(ct2, rt2);
+         T("transitive intra-CB V_3d -> C_2d -> V_3d waits directly on V_3d in TA",
+           submit(qt2, ct2) &&
+           rt2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           rt2->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           rt2->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *qt3 = new_queue(true);
+         struct hk_cmd_buffer *ct3 = timestamp_cmd(AGX_CHIP_G17S, true);
+         ct3->state.gfx.descriptors.buffer_active = true;
+         add_pass_dims(ct3, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         hk_sync_barrier(ct3, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         add_pure_opt_img_cdm(ct3, HK_IMG_DIM_2D);
+         hk_sync_pipeline_barrier_info(ct3, &dep_cs, true);
+         struct hk_cs *rt3 = add_pass_dims(ct3, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+         ct3->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(ct3, rt3);
+         T("transitive V_2d(att-only) -> C_2d -> V_3d safely skips both in TA",
+           submit(qt3, ct3) && rt3->sync.resolved.ta_split &&
+           rt3->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           rt3->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           rt3->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         /* Direct unwaited rec->vdm_wait tests (exercising vdm_ord_safe_for_cdm_ta_skip):
+          * R1 has a CDM-only prior on C1 (no VDM TA dep on V0), while C1's
+          * recent_cdm record carries vdm_wait = 1 (V0). */
+         for (unsigned mode = 0; mode < 4; ++mode) {
+            struct hk_queue *qu = new_queue(true);
+            struct hk_cmd_buffer *sp1 = timestamp_cmd(AGX_CHIP_G17S, true);
+            sp1->state.gfx.descriptors.buffer_active = true;
+            struct hk_cs *vp =
+               add_pass_dims(sp1, UINT64_C(1) << 1,
+                             mode == 1 ? HK_IMG_DIM_3D : HK_IMG_DIM_2D);
+            if (mode == 0)
+               hk_sync_note_memory_write(sp1, vp);
+            hk_sync_barrier(sp1, mode == 0 ? HK_SYNC_GFX_MEM : HK_SYNC_GFX,
+                            HK_SYNC_COMPUTE);
+            add_pure_opt_img_cdm(sp1, HK_IMG_DIM_2D);
+            T("transitive unwaited producer submit", submit(qu, sp1));
+            /* Clear carried VDM tails so R1 only depends on CDM #1 directly,
+             * leaving C1.vdm_wait = 1 unwaited by R1's VDM TA barrier. */
+            for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
+               qu->sync.tail[k][HK_SYNC_VDM] = 0;
+            if (mode == 2)
+               qu->sync.recent_vdm_att_count = 0; /* simulate VDM eviction */
+
+            struct hk_cmd_buffer *sc = timestamp_cmd(AGX_CHIP_G17S, true);
+            sc->state.gfx.descriptors.buffer_active = true;
+            hk_sync_pipeline_barrier_info(sc, &dep_cs, true);
+            struct hk_cs *rc = add_pass_dims(sc, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+            sc->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+            hk_note_pre_raster_images(sc, rc);
+            T("transitive unwaited consumer submit", submit(qu, sc));
+            if (mode < 3) {
+               T("transitive unwaited V_mem/V_3d/evicted refuses CDM TA skip",
+                 rc->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+                 rc->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+            } else {
+               T("transitive unwaited V_2d(att-only) allows CDM TA skip",
+                 rc->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+                 rc->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+                 rc->sync.resolved.prior[HK_SYNC_CDM] == 1);
+            }
+         }
+      }
+
+      /* 3f. Consumer and producer negatives: vtx_exec, timestamp.vtx_end,
+       *     3D-writing CDM, poisoned CDM, internal CDM, host_flush CDM. */
+      {
+         struct hk_queue *qn = new_queue(true);
+         struct hk_cmd_buffer *cn = timestamp_cmd(AGX_CHIP_G17S, true);
+         cn->state.gfx.descriptors.buffer_active = true;
+         add_pure_opt_img_cdm(cn, HK_IMG_DIM_2D);
+         hk_sync_pipeline_barrier_info(cn, &dep_cs, true);
+         struct hk_cs *rn = add_pass_dims(cn, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         cn->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(cn, rn);
+         hk_sync_vertex_exec(cn, rn);
+         T("vtx_exec consumer does NOT skip 2D pure-opt-img CDM",
+           submit(qn, cn) && rn->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *qn2 = new_queue(true);
+         struct hk_cmd_buffer *cn2 = timestamp_cmd(AGX_CHIP_G17S, true);
+         cn2->state.gfx.descriptors.buffer_active = true;
+         add_pure_opt_img_cdm(cn2, HK_IMG_DIM_2D);
+         hk_sync_pipeline_barrier_info(cn2, &dep_cs, true);
+         struct hk_cs *rn2 = add_pass_dims(cn2, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         cn2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(cn2, rn2);
+         rn2->timestamp.vtx_end.handle = 1;
+         T("vtx_end timestamp consumer does NOT skip 2D pure-opt-img CDM",
+           submit(qn2, cn2) && rn2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *qn3 = new_queue(true);
+         struct hk_cmd_buffer *cn3 = timestamp_cmd(AGX_CHIP_G17S, true);
+         cn3->state.gfx.descriptors.buffer_active = true;
+         add_pure_opt_img_cdm(cn3, HK_IMG_DIM_3D);
+         hk_sync_pipeline_barrier_info(cn3, &dep_cs, true);
+         struct hk_cs *rn3 = add_pass_dims(cn3, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         cn3->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(cn3, rn3);
+         T("3D-writing CDM is NOT skipped by 3D VS",
+           submit(qn3, cn3) && rn3->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *qn4 = new_queue(true);
+         struct hk_cmd_buffer *cn4 = timestamp_cmd(AGX_CHIP_G17S, true);
+         cn4->state.gfx.descriptors.buffer_active = true;
+         struct hk_cs *cp = add_pure_opt_img_cdm(cn4, HK_IMG_DIM_2D);
+         cp->sync.cdm_pure_opt_img_poisoned = true;
+         hk_sync_pipeline_barrier_info(cn4, &dep_cs, true);
+         struct hk_cs *rn4 = add_pass_dims(cn4, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+         cn4->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+         hk_note_pre_raster_images(cn4, rn4);
+         T("poisoned CDM is NOT skipped by 3D VS",
+           submit(qn4, cn4) && rn4->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+      }
+
+      /* 3g. Queue undo rollback restores recent_cdm ring state. */
+      {
+         struct hk_queue *qu = new_queue(true);
+         struct hk_cmd_buffer *cu = timestamp_cmd(AGX_CHIP_G17S, true);
+         add_pure_opt_img_cdm(cu, HK_IMG_DIM_2D);
+         hk_sync_queue_undo_begin(&qu->sync, &qu->sync_undo);
+         T("undo-tracked pure-opt-img submit resolves", submit(qu, cu));
+         T("recent_cdm records pure-opt-img entry before rollback",
+           qu->sync.recent_cdm_count == 1 &&
+           qu->sync.recent_cdm[0].pure_opt_img &&
+           qu->sync.recent_cdm[0].write_img_dims == HK_IMG_DIM_2D);
+         hk_sync_queue_undo_end(&qu->sync);
+         hk_sync_queue_undo_rollback(&qu->sync, &qu->sync_undo);
+         T("hk_sync_queue_undo_rollback restores recent_cdm_count to 0",
+           qu->sync.recent_cdm_count == 0 && qu->sync.recent_cdm_next == 0);
+      }
+   }
+
+   /* 4. Pure-image VS (reads_external_images_only) skips VkBufferMemoryBarrier2
+    *    (HK_SYNC_GFX_VTX_MEM) when no linear alias is live, while keeping
+    *    buffer-barrier wait on late linear_alias_live. */
+   {
+      struct hk_queue *qb = new_queue(true);
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb);
+      cb->state.gfx.descriptors.buffer_active = true;
+      struct hk_cs *c_buf = add(cb, true);
+      c_buf->stats.cmds = 1;
+      hk_sync_pipeline_barrier_info(cb, &dep_buf, true);
+      struct hk_cs *r_img = add_pass_dims(cb, UINT64_C(1) << 1, HK_IMG_DIM_2D);
+      cb->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(cb, r_img);
+
+      T("pure-image VS skips VkBufferMemoryBarrier2 in TA while FRAG keeps wait",
+        !r_img->sync.vtx_mem && r_img->sync.vtx_images &&
+        r_img->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r_img->sync.dep[HK_SYNC_CDM].cut == c_buf &&
+        submit(qb, cb) && r_img->sync.resolved.ta_split &&
+        r_img->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r_img->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+      /* Late linear_alias_live at submit time restores the wait via
+       * buf_barrier_skipped_gfx_img. */
+      struct hk_queue *qb2 = new_queue(true);
+      struct hk_cmd_buffer *cb_prod = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_prod->vk.base.device = &dev->vk;
+      add(cb_prod, true)->stats.cmds = 1;
+      T("late linear-alias producer resolves", submit(qb2, cb_prod));
+
+      struct hk_cmd_buffer *cb_cons = timestamp_cmd(AGX_CHIP_G17S, true);
+      cb_cons->vk.base.device = &dev->vk;
+      cb_cons->state.gfx.descriptors.buffer_active = true;
+      hk_sync_pipeline_barrier_info(cb_cons, &dep_buf, true);
+      struct hk_cs *r_cons = add_pass_dims(cb_cons, UINT64_C(1) << 2, HK_IMG_DIM_2D);
+      cb_cons->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_3d;
+      hk_note_pre_raster_images(cb_cons, r_cons);
+      dev->had_linear_shader_image = 1;
+      T("late linear_alias_live restores buffer barrier wait for pure-image VS",
+        cb_cons->sync.buf_barrier_skipped_gfx_img &&
+        submit(qb2, cb_cons) &&
+        r_cons->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+      dev->had_linear_shader_image = 0;
+   }
+}
+
+static void
+test_mixed_stage_image_barrier_bloom_narrowing(void)
+{
+   uint64_t va_a = UINT64_C(0x91000000);
+   uint64_t va_b = UINT64_C(0x92000000);
+   uint64_t va_c = UINT64_C(0x93000000);
+   uint64_t va_d = UINT64_C(0x94000000);
+   const uint64_t bloom_a = hk_sync_image_bloom(va_a);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   while (hk_sync_image_bloom(va_c) & (bloom_a | bloom_b))
+      va_c += UINT64_C(0x10000);
+   const uint64_t bloom_c = hk_sync_image_bloom(va_c);
+   while (hk_sync_image_bloom(va_d) & (bloom_a | bloom_b | bloom_c))
+      va_d += UINT64_C(0x10000);
+   const uint64_t bloom_d = hk_sync_image_bloom(va_d);
+
+   struct hk_image img_a = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_a}},
+   };
+   struct hk_image img_alias = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .create_flags = VK_IMAGE_CREATE_ALIAS_BIT,
+             .tiling = VK_IMAGE_TILING_OPTIMAL},
+      .plane_count = 1,
+      .planes = {{.addr = va_a}},
+   };
+   struct hk_image img_linear = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .tiling = VK_IMAGE_TILING_LINEAR},
+      .plane_count = 1,
+      .planes = {{.addr = va_a}},
+   };
+
+   const VkPipelineStageFlags2 dst_vfc =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 mixed_srcs[] = {
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+   };
+
+   /* 1. Sub-site B-1a: mixed-stage same_qf VkImageMemoryBarrier2 narrows CDM
+    * xfer_bloom_for_dst so a render after C_comp -> C_buf (pure buffer copy,
+    * xfer_img_bloom == 0) waits on C_comp and skips C_buf on both dep & dep_ta. */
+   for (unsigned s = 0; s < ARRAY_SIZE(mixed_srcs); ++s) {
+      struct hk_cmd_buffer *cb = new_cmd();
+      hk_cmd_buffer_device(cb)->load_hazard_frag = true;
+      struct hk_cs *c_comp = add(cb, true);
+      cb->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *c_buf = add(cb, true);
+      cb->sync.kind_override = 0;
+      c_buf->sync.xfer_img_bloom = 0;
+
+      const VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = mixed_srcs[s],
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = dst_vfc,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep, true);
+
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = bloom_c;
+      struct hk_cs *r = add(cb, false);
+      hk_sync_vertex_images_bloom(cb, r, bloom_a);
+      hk_sync_end_rendering(cb, false);
+
+      const struct hk_cs *exp_cdm =
+         (mixed_srcs[s] & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+            ? c_comp
+            : NULL;
+      T("mixed-stage image barrier skips pure buffer copy on dep and dep_ta",
+        r->sync.dep[HK_SYNC_CDM].cut == exp_cdm &&
+           r->sync.dep_ta[HK_SYNC_CDM].cut == exp_cdm &&
+           cb->sync.barrier_skip[HK_SYNC_CDM] == c_buf &&
+           r->sync.skip_fallback[HK_SYNC_CDM] == c_buf);
+   }
+
+   /* 2. Sub-site B-1a negative hazards: EVERY unsafe condition MUST wait on
+    * the transfer stream. */
+   for (unsigned neg = 0; neg < 10; ++neg) {
+      struct hk_cmd_buffer *cb = new_cmd();
+      hk_cmd_buffer_device(cb)->load_hazard_frag = true;
+      add(cb, true); /* c_comp */
+      cb->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *c_x = add(cb, true);
+      cb->sync.kind_override = 0;
+      c_x->sync.xfer_img_bloom = 0;
+      if (neg == 0)
+         c_x->sync.xfer_img_bloom = bloom_a;
+      else if (neg == 1)
+         c_x->sync.xfer_img_bloom = UINT64_MAX;
+      else if (neg == 2)
+         c_x->sync.brl_transition = true;
+
+      VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = dst_vfc,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(neg == 3 ? &img_alias
+                                     : neg == 4 ? &img_linear
+                                                : &img_a),
+      };
+      if (neg == 5) {
+         ib.srcQueueFamilyIndex = 0;
+         ib.dstQueueFamilyIndex = 1;
+      } else if (neg == 6) {
+         ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+         ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      }
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = dst_vfc,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = neg == 7 ? 1 : 0,
+         .pMemoryBarriers = neg == 7 ? &mb : NULL,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep, true);
+
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = bloom_c;
+      struct hk_cs *r = add(cb, false);
+      if (neg == 8)
+         hk_sync_note_memory_write(cb, r);
+      else if (neg == 9)
+         hk_sync_vertex_exec(cb, r);
+      else
+         hk_sync_vertex_images_bloom(cb, r, bloom_a);
+      hk_sync_end_rendering(cb, false);
+
+      const bool ta_must_wait = (neg != 8);
+      T("mixed-stage B-1a negative hazard preserves CDM wait",
+        r->sync.dep[HK_SYNC_CDM].cut == c_x &&
+           (!ta_must_wait || r->sync.dep_ta[HK_SYNC_CDM].cut == c_x));
+   }
+
+   /* 3. Late overlapping buffer VA bind (alias_att_bloom_stale): even when a
+    * fragment memory write raises dep[CDM] to c_buf while leaving dep_ta[CDM]
+    * skipped on c_comp, skip_fallback[CDM] stays recorded on the VDM and
+    * submit-time stale-alias fallback clamps BOTH barrier[CDM] and
+    * barrier_ta[CDM] to c_buf. */
+   {
+      struct hk_device *dev = test_alloc(sizeof(*dev));
+      dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      dev->dev.chip = AGX_CHIP_G17P;
+      dev->load_hazard_frag = true;
+      simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+
+      struct agx_va va = {.addr = UINT64_C(0x98000000), .size_B = 0x1000000ULL};
+      struct agx_bo bo = {.size = 0x1000000ULL, .va = &va};
+      struct hk_device_memory mem = {0};
+      mem.bo = &bo;
+      mem.vk.size = bo.size;
+      rb_tree_init(&mem.image_va_binds);
+      rb_tree_init(&mem.buffer_va_binds);
+
+      struct hk_image img_late = {0};
+      img_late.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_late.vk.base.device = &dev->vk;
+      img_late.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img_late.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      img_late.plane_count = 1;
+      img_late.planes[0].mem = &mem;
+      img_late.planes[0].bo_offset_B = 0;
+      img_late.planes[0].layout.size_B = 0x40000;
+      img_late.planes[0].addr = va.addr;
+      hk_sync_note_image_bind(dev, &img_late, &mem);
+
+      struct hk_cmd_buffer *cb = new_cmd();
+      cb->vk.base.device = &dev->vk;
+      struct hk_cs *c_comp = add(cb, true); /* CDM 1 */
+      cb->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *c_buf = add(cb, true); /* CDM 2 */
+      cb->sync.kind_override = 0;
+      c_buf->sync.xfer_img_bloom = 0;
+
+      const VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = dst_vfc,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_late),
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib,
+      };
+      hk_sync_pipeline_barrier_info(cb, &dep, true);
+
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = bloom_c;
+      struct hk_cs *r = add(cb, false);
+      hk_sync_vertex_images_bloom(cb, r, hk_image_att_bloom_cmd(cb, &img_late.vk));
+      /* Fragment memory write raises dep[CDM] to c_buf while dep_ta[CDM] stays
+       * on c_comp; skip_fallback[CDM] must remain alive for late alias. */
+      hk_sync_note_memory_write(cb, r);
+      hk_sync_end_rendering(cb, false);
+
+      T("late-alias prep: dep waits on c_buf, dep_ta skips to c_comp, skip_fallback kept",
+        r->sync.dep[HK_SYNC_CDM].cut == c_buf &&
+           r->sync.dep_ta[HK_SYNC_CDM].cut == c_comp &&
+           r->sync.skip_fallback[HK_SYNC_CDM] == c_buf);
+
+      struct hk_buffer buf_ov = {0};
+      buf_ov.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf_ov.vk.base.device = &dev->vk;
+      buf_ov.vk.size = 0x40000;
+      hk_sync_note_buffer_va_bind(dev, &buf_ov, &mem, 0);
+
+      struct hk_queue *q = new_queue(true);
+      T("late-alias mixed-stage CB resolves", submit(q, cb));
+      T("late-alias fallback clamps BOTH barrier[CDM] and barrier_ta[CDM] to c_buf",
+        r->sync.resolved.barrier[HK_SYNC_CDM] == c_buf->sync.resolved.index &&
+           r->sync.resolved.barrier_ta[HK_SYNC_CDM] == c_buf->sync.resolved.index);
+
+      hk_sync_note_buffer_destroy(dev, &buf_ov);
+      hk_sync_note_image_destroy(dev, &img_late);
+      simple_mtx_destroy(&dev->image_va_binds_lock);
+   }
+
+   /* 4. Sub-site B-1b: mixed-stage same_qf VkImageMemoryBarrier2 narrows VDM
+    * vdm_bloom_for_dst on load_hazard_frag=true while enforcing WAR via
+    * vdm_bloom_needs_reads, failing closed on read_img_bloom match,
+    * UINT64_MAX read bloom, GFX_MEM, barrier_skip_wait conflict, and
+    * load_hazard_frag=false. */
+   {
+      const VkImageMemoryBarrier2 ib_all = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_all = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib_all,
+      };
+
+      /* Positive: V_write_a -> V_disjoint (writes img_b, reads img_c) ->
+       * mixed-stage barrier(img_a) -> R (writes img_d) skips V_disjoint. */
+      struct hk_cmd_buffer *cb = new_cmd();
+      hk_cmd_buffer_device(cb)->load_hazard_frag = true;
+      struct hk_cs *v_a = add_pass(cb, bloom_a);
+      struct hk_cs *v_dis = add_pass(cb, bloom_b);
+      v_dis->sync.read_img_bloom = bloom_c;
+      hk_sync_pipeline_barrier_info(cb, &dep_all, true);
+      struct hk_cs *r_ok = add_pass(cb, bloom_d);
+      T("mixed-stage B-1b skips disjoint VDM on load_hazard_frag=true",
+        r_ok->sync.dep[HK_SYNC_VDM].cut == v_a);
+
+      /* WAR negative: R_over writing img_c (read by skipped v_dis) or img_b
+       * (written by skipped v_dis) MUST wait on v_dis via barrier_skip_wait. */
+      struct hk_cs *r_over_r = add_pass(cb, bloom_c);
+      struct hk_cs *r_over_w = add_pass(cb, bloom_b);
+      T("mixed-stage B-1b barrier_skip_wait catches WAR/WAW on skipped VDM",
+        r_over_r->sync.dep[HK_SYNC_VDM].cut == v_dis &&
+           r_over_w->sync.dep[HK_SYNC_VDM].cut == v_dis);
+
+      /* WAR on img_a: V_reads_a has read_img_bloom == bloom_a -> MUST wait! */
+      struct hk_cmd_buffer *cb_war = new_cmd();
+      hk_cmd_buffer_device(cb_war)->load_hazard_frag = true;
+      add_pass(cb_war, bloom_a);
+      struct hk_cs *v_reads_a = add_pass(cb_war, bloom_b);
+      v_reads_a->sync.read_img_bloom = bloom_a;
+      hk_sync_pipeline_barrier_info(cb_war, &dep_all, true);
+      struct hk_cs *r_war = add_pass(cb_war, bloom_d);
+      T("mixed-stage B-1b vdm_bloom_needs_reads catches WAR on img_a",
+        r_war->sync.dep[HK_SYNC_VDM].cut == v_reads_a);
+
+      /* Unknown read_img_bloom == UINT64_MAX -> MUST wait! */
+      struct hk_cmd_buffer *cb_unk = new_cmd();
+      hk_cmd_buffer_device(cb_unk)->load_hazard_frag = true;
+      add_pass(cb_unk, bloom_a);
+      struct hk_cs *v_unk = add_pass(cb_unk, bloom_b);
+      v_unk->sync.read_img_bloom = UINT64_MAX;
+      hk_sync_pipeline_barrier_info(cb_unk, &dep_all, true);
+      struct hk_cs *r_unk = add_pass(cb_unk, bloom_d);
+      T("mixed-stage B-1b unknown read_img_bloom fails closed",
+        r_unk->sync.dep[HK_SYNC_VDM].cut == v_unk);
+
+      /* Memory-writing VDM (HK_SYNC_GFX_MEM) -> MUST wait! */
+      struct hk_cmd_buffer *cb_mem = new_cmd();
+      hk_cmd_buffer_device(cb_mem)->load_hazard_frag = true;
+      add_pass(cb_mem, bloom_a);
+      hk_sync_begin_rendering(cb_mem, false);
+      cb_mem->state.gfx.render.att_bloom = bloom_b;
+      struct hk_cs *v_mem = add(cb_mem, false);
+      hk_sync_note_memory_write(cb_mem, v_mem);
+      hk_sync_end_rendering(cb_mem, false);
+      hk_sync_pipeline_barrier_info(cb_mem, &dep_all, true);
+      struct hk_cs *r_mem = add_pass(cb_mem, bloom_d);
+      T("mixed-stage B-1b memory-writing VDM fails closed",
+        r_mem->sync.dep[HK_SYNC_VDM].cut == v_mem);
+
+      /* HAL200 (!load_hazard_frag) -> MUST NOT narrow VDM! */
+      struct hk_cmd_buffer *cb_hal = new_cmd();
+      hk_cmd_buffer_device(cb_hal)->load_hazard_frag = false;
+      add_pass(cb_hal, bloom_a);
+      struct hk_cs *v_hal = add_pass(cb_hal, bloom_b);
+      hk_sync_pipeline_barrier_info(cb_hal, &dep_all, true);
+      struct hk_cs *r_hal = add_pass(cb_hal, bloom_d);
+      T("mixed-stage B-1b does not narrow VDM when !load_hazard_frag",
+        r_hal->sync.dep[HK_SYNC_VDM].cut == v_hal);
+
+      /* Cross-CB non-att_only mixed-stage barrier keeps rpack_vdm_img_bloom
+       * conservative (0) so render-pack execution-dependency chains across CBs
+       * never drop an earlier render; V2 (ordinal 2) is waited on. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      hk_cmd_buffer_device(s1)->load_hazard_frag = true;
+      struct hk_cs *sv1 = add_pass(s1, bloom_b);
+      sv1->sync.read_img_bloom = bloom_a;
+      add_pass(s1, bloom_b);
+      T("mixed-stage B-1b cross-CB producer resolves", submit(q, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      hk_cmd_buffer_device(s2)->load_hazard_frag = true;
+      hk_sync_pipeline_barrier_info(s2, &dep_all, true);
+      struct hk_cs *r_x = add_pass(s2, bloom_a);
+      T("mixed-stage B-1b cross-CB consumer resolves", submit(q, s2));
+      T("mixed-stage B-1b cross-CB non-att_only stays conservative (no rpack bloom)",
+        (r_x->sync.dep[HK_SYNC_VDM].rpack_vdm_img_bloom == 0 ||
+         r_x->sync.dep[HK_SYNC_VDM].rpack_vdm_img_bloom == UINT64_MAX) &&
+           r_x->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+      /* Fused-copy VDM remap in hk_sync_strip_fused_copy_vdms() preserves
+       * read_img_bloom and writes_memory when coalescing into the preceding
+       * recent_vdm_att entry. */
+      struct hk_queue *qf = new_queue(true);
+      struct hk_cmd_buffer *cf = new_cmd();
+      hk_cmd_buffer_device(cf)->load_hazard_frag = true;
+      add_pass(cf, bloom_b); /* VDM 1 (survives) */
+      hk_sync_begin_rendering(cf, false);
+      cf->state.gfx.render.att_bloom = bloom_c;
+      struct hk_cs *vf2 = add(cf, false); /* VDM 2 (stripped) */
+      vf2->sync.read_img_bloom = bloom_a;
+      hk_sync_note_memory_write(cf, vf2);
+      hk_sync_end_rendering(cf, false);
+
+      struct hk_sync_resolved res[2] = {0};
+      uint32_t vdm_cnt = 2;
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      struct hk_cmd_buffer *cfs[] = {cf};
+      T("fused-copy strip prep resolves",
+        hk_sync_resolve_submit(qf, cfs, 1, false, false, 0, res));
+      const bool strip_mask[2] = {false, true};
+      uint32_t vdm_map[3] = {0};
+      const unsigned stripped = hk_sync_strip_fused_copy_vdms(
+         &qf->sync, cfs, 1, prior_base, &vdm_cnt, res, 2, strip_mask, vdm_map);
+      T("fused-copy strip coalesces read_img_bloom and writes_memory into prev ring slot",
+        stripped == 1 && vdm_cnt == 1 && qf->sync.recent_vdm_att_count == 2 &&
+           qf->sync.recent_vdm_att[0].ordinal == 1 &&
+           qf->sync.recent_vdm_att[1].ordinal == 0 &&
+           (qf->sync.recent_vdm_att[0].att_bloom & (bloom_b | bloom_c)) ==
+              (bloom_b | bloom_c) &&
+           (qf->sync.recent_vdm_att[0].read_img_bloom & bloom_a) == bloom_a &&
+           qf->sync.recent_vdm_att[0].writes_memory);
+   }
+}
+
 int
 main(void)
 {
@@ -21054,6 +22033,193 @@ main(void)
         n->sync.resolved.prior[HK_SYNC_VDM] == 0 && n->sync.resolved.prior[HK_SYNC_CDM] == 0 &&
         n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
         n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   }
+   /* H1: Lowered same-queue semaphore waits applied via
+    * hk_sync_apply_wait_tails() persist in stage-scoped queue tails across
+    * subsequent submissions until producer retirement, without clobbering
+    * tail_cdm_img_bloom. */
+   {
+      /* 1. 3-submission cross-engine ordering:
+       *    Sub 1 (point 10): render writing SSBO (VDM ord 1).
+       *    Sub 2 (point 11): unrelated render waiting on Sub 1 at ALL_COMMANDS.
+       *    Sub 3 (point 12): independent compute dispatch reading SSBO -> MUST
+       *      wait on VDM ord 1.
+       *    Sub 4 (point 13, completed=10): Sub 1 retired -> compute dispatch
+       *      prunes cleanly to prior 0. */
+      struct hk_queue *wq = new_queue(true);
+      wq->drm.timeline_value = 10;
+      struct hk_cmd_buffer *sub1 = new_cmd();
+      struct hk_cs *r1 = add(sub1, false);
+      hk_sync_note_memory_write(sub1, r1);
+      T("wait_tails: sub1 resolves",
+        hk_sync_resolve_submit(wq, &sub1, 1, false, false, 0, NULL));
+      T("wait_tails: sub1 VDM ord 1",
+        wq->sync.submitted[HK_SYNC_VDM] == 1 &&
+           wq->sync.submitted[HK_SYNC_CDM] == 0);
+
+      /* Seed a narrow tail_cdm_img_bloom to prove ALL_COMMANDS wait tails never
+       * clobber it to UINT64_MAX. */
+      wq->sync.tail_cdm_img_bloom = UINT64_C(0x42);
+
+      wq->drm.timeline_value = 11;
+      uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t all_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+      u_foreach_bit(k, all_dst)
+         wait_tail[k][HK_SYNC_VDM] = 1;
+      const uint64_t any_floor[HK_SYNC_NUM_SQ] = {1, 0};
+      bool stamp_raised = false;
+      hk_sync_apply_wait_tails(&wq->sync, 0, wait_tail, any_floor,
+                               &stamp_raised);
+      T("wait_tails: ALL_COMMANDS raises stamp_tail without clobbering bloom",
+        stamp_raised && wq->sync.tail_cdm_img_bloom == UINT64_C(0x42) &&
+           wq->sync.sem_wait_floor[HK_SYNC_VDM] == 1);
+
+      struct hk_cmd_buffer *sub2 = new_cmd();
+      struct hk_cs *r2 = add(sub2, false);
+      T("wait_tails: sub2 resolves",
+        hk_sync_resolve_submit(wq, &sub2, 1, false, false, 0, NULL));
+      T("wait_tails: sub2 render waits on VDM 1 in both halves",
+        r2->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      wq->drm.timeline_value = 12;
+      struct hk_cmd_buffer *sub3 = new_cmd();
+      struct hk_cs *c3 = add(sub3, true);
+      T("wait_tails: sub3 resolves",
+        hk_sync_resolve_submit(wq, &sub3, 1, false, false, 0, NULL));
+      T("wait_tails: sub3 independent compute still waits on sub1 VDM 1",
+        c3->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           c3->sync.resolved.prior[HK_SYNC_CDM] == 0);
+
+      /* Also verify general resolver path (2 CBs) sees the same persisted tail
+       * and brl_transition with brl_carry == 0 honors sem_wait_floor. */
+      wq->drm.timeline_value = 13;
+      struct hk_cmd_buffer *sub3b_a = new_cmd();
+      struct hk_cs *tr_single = add(sub3b_a, false);
+      tr_single->sync.brl_transition = true;
+      tr_single->sync.brl_carry = 0;
+      T("wait_tails: single-stream brl_transition resolves",
+        hk_sync_resolve_submit(wq, &sub3b_a, 1, false, false, 0, NULL));
+      T("wait_tails: single-stream brl_transition honors sem_wait_floor",
+        tr_single->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           tr_single->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      wq->drm.timeline_value = 14;
+      struct hk_cmd_buffer *gen_cbs[2] = {new_cmd(), new_cmd()};
+      struct hk_cs *tr_gen = add(gen_cbs[0], false);
+      tr_gen->sync.brl_transition = true;
+      tr_gen->sync.brl_carry = 0;
+      struct hk_cs *c_gen = add(gen_cbs[1], true);
+      T("wait_tails: general path resolves",
+        hk_sync_resolve_submit(wq, gen_cbs, 2, false, false, 0, NULL));
+      T("wait_tails: general path honors sem_wait_floor and persisted compute tail",
+        tr_gen->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           tr_gen->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+           c_gen->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* Once sub1 (point 10) retires, both tail and sem_wait_floor prune to 0,
+       * and re-applying an already-retired wait_tail is a no-op. */
+      wq->drm.timeline_value = 15;
+      struct hk_cmd_buffer *sub4 = new_cmd();
+      struct hk_cs *c4 = add(sub4, true);
+      T("wait_tails: sub4 resolves after sub1 retirement",
+        hk_sync_resolve_submit(wq, &sub4, 1, false, false, 10, NULL));
+      T("wait_tails: retired producer pruned cleanly",
+        c4->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           wq->sync.sem_wait_floor[HK_SYNC_VDM] == 0);
+
+      bool retired_stamp_raised = true;
+      hk_sync_apply_wait_tails(&wq->sync, 10, wait_tail, any_floor,
+                               &retired_stamp_raised);
+      T("wait_tails: already-retired producer ignored",
+        !retired_stamp_raised && wq->sync.sem_wait_floor[HK_SYNC_VDM] == 0 &&
+           wq->sync.tail[ffs(HK_SYNC_COMPUTE) - 1][HK_SYNC_VDM] == 0);
+
+      /* 2. Stage-scoped precision: FRAGMENT_SHADER-only wait does NOT stall
+       *    subsequent independent compute or vertex/TA halves, yet chains when
+       *    a later barrier names FRAGMENT_SHADER -> COMPUTE_SHADER. */
+      struct hk_queue *fq = new_queue(true);
+      fq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *fp1 = new_cmd();
+      add(fp1, false);
+      T("wait_tails frag: prod resolves",
+        hk_sync_resolve_submit(fq, &fp1, 1, false, false, 0, NULL));
+
+      uint64_t frag_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t frag_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+      T("wait_tails frag: dst_kinds is HK_SYNC_GFX_FRAG only",
+        frag_dst == HK_SYNC_GFX_FRAG);
+      u_foreach_bit(k, frag_dst)
+         frag_tail[k][HK_SYNC_VDM] = 1;
+      bool frag_stamp = true;
+      hk_sync_apply_wait_tails(&fq->sync, 0, frag_tail, any_floor, &frag_stamp);
+      T("wait_tails frag: does not raise stamp_tail", !frag_stamp);
+
+      fq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *fc_ind = new_cmd();
+      struct hk_cs *c_ind = add(fc_ind, true);
+      T("wait_tails frag: independent compute resolves",
+        hk_sync_resolve_submit(fq, &fc_ind, 1, false, false, 0, NULL));
+      T("wait_tails frag: independent compute not stalled",
+        c_ind->sync.resolved.prior[HK_SYNC_VDM] == 0);
+
+      fq->drm.timeline_value = 22;
+      struct hk_cmd_buffer *fr = new_cmd();
+      struct hk_cs *r_frag = add(fr, false);
+      T("wait_tails frag: render resolves",
+        hk_sync_resolve_submit(fq, &fr, 1, false, false, 0, NULL));
+      T("wait_tails frag: render fragment waits while TA overlaps",
+        r_frag->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           r_frag->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+           r_frag->sync.resolved.ta_split);
+
+      fq->drm.timeline_value = 23;
+      struct hk_cmd_buffer *fc_chain = new_cmd();
+      hk_sync_barrier(fc_chain, HK_SYNC_GFX | HK_SYNC_GFX_FRAG,
+                      HK_SYNC_COMPUTE);
+      struct hk_cs *c_chain = add(fc_chain, true);
+      T("wait_tails frag: chained compute resolves",
+        hk_sync_resolve_submit(fq, &fc_chain, 1, false, false, 0, NULL));
+      T("wait_tails frag: barrier from FRAGMENT chains to persisted tail",
+        c_chain->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+      /* 3. COMPUTE_SHADER-only wait orders compute without stalling renders. */
+      struct hk_queue *cq = new_queue(true);
+      cq->drm.timeline_value = 30;
+      struct hk_cmd_buffer *cp1 = new_cmd();
+      add(cp1, false);
+      T("wait_tails compute: prod resolves",
+        hk_sync_resolve_submit(cq, &cp1, 1, false, false, 0, NULL));
+
+      uint64_t comp_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+      const uint16_t comp_dst =
+         hk_sync_wait_dst_kinds(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      T("wait_tails compute: dst_kinds is HK_SYNC_COMPUTE only",
+        comp_dst == HK_SYNC_COMPUTE);
+      u_foreach_bit(k, comp_dst)
+         comp_tail[k][HK_SYNC_VDM] = 1;
+      bool comp_stamp = true;
+      hk_sync_apply_wait_tails(&cq->sync, 0, comp_tail, any_floor, &comp_stamp);
+      T("wait_tails compute: does not raise stamp_tail", !comp_stamp);
+
+      cq->drm.timeline_value = 31;
+      struct hk_cmd_buffer *cr = new_cmd();
+      struct hk_cs *r_comp = add(cr, false);
+      T("wait_tails compute: render resolves",
+        hk_sync_resolve_submit(cq, &cr, 1, false, false, 0, NULL));
+      T("wait_tails compute: render not stalled",
+        r_comp->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           r_comp->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      cq->drm.timeline_value = 32;
+      struct hk_cmd_buffer *cc = new_cmd();
+      struct hk_cs *c_comp = add(cc, true);
+      T("wait_tails compute: subsequent compute resolves",
+        hk_sync_resolve_submit(cq, &cc, 1, false, false, 0, NULL));
+      T("wait_tails compute: subsequent compute waits on VDM 1",
+        c_comp->sync.resolved.prior[HK_SYNC_VDM] == 1);
    }
    test_depth_only_pre_graphics();
    test_vertex_image_bloom();
@@ -22263,6 +23429,7 @@ main(void)
    test_g18g_native_barrier_narrowing();
    test_split_plane_tile_hazard();
    test_vtx_img_mem_barrier_narrowing();
+   test_vtx_img_dims_and_pure_opt_img_cdm_narrowing();
    test_xfb_stage_barrier_narrowing();
    test_buffer_barrier_overlap_and_va_deferral();
    test_as_and_micromap_access_narrowing();
@@ -22272,6 +23439,7 @@ main(void)
    test_split_copy_compute_chain();
    test_split_random();
    test_ta_split_preserved_with_leading_chain();
+   test_mixed_stage_image_barrier_bloom_narrowing();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

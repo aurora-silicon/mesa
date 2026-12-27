@@ -771,6 +771,10 @@ agx_create_sampler_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   const struct agx_device *dev = agx_device(pctx->screen);
+   const bool native_sampler =
+      agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip);
+
    so->base = *state;
 
    so->border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
@@ -802,7 +806,8 @@ agx_create_sampler_state(struct pipe_context *pctx,
              border.ui, integer, &so->border_colour)) {
          so->uses_custom_border = true;
          so->border_colour = AGX_BORDER_COLOUR_CUSTOM;
-         agx_pack_border(&so->border, border.ui, format);
+         if (!native_sampler)
+            agx_pack_border(&so->border, border.ui, format);
          memcpy(so->custom_border, border.ui, sizeof(so->custom_border));
       }
    }
@@ -836,8 +841,7 @@ agx_create_sampler_state(struct pipe_context *pctx,
       so->desc_without_custom_border.opaque[1] &= ~(1u << 23);
    }
 
-   const struct agx_device *dev = agx_device(pctx->screen);
-   if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip))
+   if (native_sampler)
       agx_pack_native_sampler_entries(dev->chip, !agx_context(pctx)->support_lod_bias, so);
 
    return so;
@@ -3505,7 +3509,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                      BITSET_WORD *attrib_components_read,
                      bool g18_native_mixed, uint8_t main_pixel_held)
 {
-   struct agx_compiled_shader *compiled = CALLOC_STRUCT(agx_compiled_shader);
+   struct agx_compiled_shader *compiled = agx_alloc_compiled_shader();
    compiled->stage = stage;
    if (attrib_components_read)
       BITSET_COPY(compiled->attrib_components_read, attrib_components_read);
@@ -4086,7 +4090,7 @@ static struct agx_compiled_shader *
 agx_compile_variant(struct agx_device *dev,
                     struct util_debug_callback *debug_cb,
                     struct agx_uncompiled_shader *so,
-                    union asahi_shader_key *key_)
+                    union asahi_shader_key *key_, unsigned variant_num)
 {
    struct blob_reader reader;
    blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
@@ -4123,8 +4127,7 @@ agx_compile_variant(struct agx_device *dev,
 
    /* This can happen at inopportune times and cause jank, log it */
    perf_debug(dev, "Compiling %s shader variant #%u",
-              _mesa_shader_stage_to_abbrev(so->type),
-              _mesa_hash_table_num_entries(so->variants));
+              _mesa_shader_stage_to_abbrev(so->type), variant_num);
 
    /* G17G has no proven custom border colour either; it shares G17P's
     * sampler table with the clamp-to-zero bank. */
@@ -4485,7 +4488,7 @@ agx_compile_variant(struct agx_device *dev,
                       limit);
             ralloc_free(nir);
             struct agx_compiled_shader *failed =
-               CALLOC_STRUCT(agx_compiled_shader);
+               agx_alloc_compiled_shader();
             failed->stage = so->type;
             failed->so = so;
             failed->failed = true;
@@ -4528,7 +4531,7 @@ agx_compile_variant(struct agx_device *dev,
          if (!agx_nir_lower_g17p_sample_shading(nir, &epilog_key,
                                                 key->nr_samples)) {
             mesa_loge("aurora: G17P per-sample colour exports exceed the register file");
-            struct agx_compiled_shader *failed = CALLOC_STRUCT(agx_compiled_shader);
+            struct agx_compiled_shader *failed = agx_alloc_compiled_shader();
             failed->stage = so->type;
             failed->so = so;
             failed->failed = true;
@@ -4748,20 +4751,31 @@ agx_compile_variant(struct agx_device *dev,
    return compiled;
 }
 
+static void agx_delete_compiled_shader(struct agx_device *dev,
+                                       struct agx_compiled_shader *so);
+
 static struct agx_compiled_shader *
 agx_get_shader_variant(struct agx_screen *screen,
                        struct util_debug_callback *debug_cb,
                        struct agx_uncompiled_shader *so,
                        union asahi_shader_key *key)
 {
+   simple_mtx_lock(&so->lock);
+   struct hash_entry *he = _mesa_hash_table_search(so->variants, key);
+   if (he) {
+      struct agx_compiled_shader *existing = he->data;
+      simple_mtx_unlock(&so->lock);
+      return existing;
+   }
+   const unsigned variant_num = _mesa_hash_table_num_entries(so->variants);
+   simple_mtx_unlock(&so->lock);
+
    struct agx_compiled_shader *compiled =
       agx_disk_cache_retrieve(screen, so, key);
 
-   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
-      so->info.inlined_variants++;
-
    if (!compiled) {
-      compiled = agx_compile_variant(&screen->dev, debug_cb, so, key);
+      compiled =
+         agx_compile_variant(&screen->dev, debug_cb, so, key, variant_num);
 
       /* The serialized form carries only the binary and its info, so a
        * refused variant would come back from the cache indistinguishable
@@ -4772,6 +4786,18 @@ agx_get_shader_variant(struct agx_screen *screen,
       if (!compiled->failed)
          agx_disk_cache_store(screen->disk_cache, so, key, compiled);
    }
+
+   simple_mtx_lock(&so->lock);
+   he = _mesa_hash_table_search(so->variants, key);
+   if (he) {
+      struct agx_compiled_shader *existing = he->data;
+      simple_mtx_unlock(&so->lock);
+      agx_delete_compiled_shader(&screen->dev, compiled);
+      return existing;
+   }
+
+   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
+      p_atomic_set(&so->info.inlined_variants, so->info.inlined_variants + 1);
 
    /* key may be destroyed after we return, so clone it before using it as a
     * hash table key. The clone is logically owned by the hash table.
@@ -4793,6 +4819,7 @@ agx_get_shader_variant(struct agx_screen *screen,
    }
 
    _mesa_hash_table_insert(so->variants, cloned_key, compiled);
+   simple_mtx_unlock(&so->lock);
 
    return compiled;
 }
@@ -4838,6 +4865,7 @@ agx_precompile_variant(struct agx_device *dev, struct pipe_context *pctx,
             _mesa_shader_stage_to_string(so->type), agx_chip_name(dev->chip));
    ((struct pipe_shader_state *)cso)->error_message = strdup(message);
 
+   agx_xfb_cpu_delete_vs(agx_context(pctx), so);
    agx_delete_uncompiled_shader(dev, so);
    return false;
 }
@@ -6460,6 +6488,7 @@ agx_create_shader_state(struct pipe_context *pctx,
 
    so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
+   simple_mtx_init(&so->lock, mtx_plain);
    so->base = *cso;
 
    nir_shader *nir = cso->type == PIPE_SHADER_IR_NIR
@@ -6573,7 +6602,7 @@ agx_create_shader_state(struct pipe_context *pctx,
          UNREACHABLE("Unknown shader stage in shader-db precompile");
       }
 
-      agx_compile_variant(dev, &pctx->debug, so, &key);
+      agx_compile_variant(dev, &pctx->debug, so, &key, 0);
    }
 
    return so;
@@ -6594,6 +6623,7 @@ agx_create_compute_state(struct pipe_context *pctx,
 
    so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
+   simple_mtx_init(&so->lock, mtx_plain);
    so->type = MESA_SHADER_COMPUTE;
    so->variants = _mesa_hash_table_create(so, asahi_cs_shader_key_hash,
                                           asahi_cs_shader_key_equal);
@@ -6632,12 +6662,8 @@ agx_get_compute_state_info(struct pipe_context *pctx, void *cso,
    agx_shader_wait_ready(uncompiled);
 
    union asahi_shader_key key = {0};
-   struct hash_entry *variant =
-      _mesa_hash_table_search(uncompiled->variants, &key);
-   struct agx_compiled_shader *so =
-      variant ? variant->data
-              : agx_get_shader_variant(agx_screen(pctx->screen), &pctx->debug,
-                                       uncompiled, &key);
+   struct agx_compiled_shader *so = agx_get_shader_variant(
+      agx_screen(pctx->screen), &pctx->debug, uncompiled, &key);
 
    info->max_threads =
       agx_occupancy_for_register_count(so->b.info.nr_gprs).max_threads;
@@ -6655,18 +6681,14 @@ agx_update_shader(struct agx_context *ctx, struct agx_compiled_shader **out,
    assert(so != NULL);
    agx_shader_wait_ready(so);
 
-   struct hash_entry *he = _mesa_hash_table_search(so->variants, key);
-
-   if (he) {
-      if ((*out) == he->data)
-         return false;
-
-      *out = he->data;
-      return true;
-   }
-
    struct agx_screen *screen = agx_screen(ctx->base.screen);
-   *out = agx_get_shader_variant(screen, &ctx->base.debug, so, key);
+   struct agx_compiled_shader *compiled =
+      agx_get_shader_variant(screen, &ctx->base.debug, so, key);
+
+   if ((*out) == compiled)
+      return false;
+
+   *out = compiled;
    return true;
 }
 
@@ -6708,10 +6730,7 @@ agx_drop_for_unusable_program(struct agx_context *ctx,
 
    ctx->skipped_no_program++;
 
-   if (cs == NULL || !cs->refusal_reported) {
-      if (cs != NULL)
-         cs->refusal_reported = true;
-
+   if (cs == NULL || !p_atomic_xchg(&cs->refusal_reported, true)) {
       mesa_loge("aurora: dropping work: the %s program is unusable (%s). This "
                 "is a driver gap unless out of memory; run with "
                 "AGX_MESA_DEBUG=shaders to see the instruction the backend "
@@ -6752,10 +6771,7 @@ agx_drop_for_null_g17p_program(struct agx_context *ctx,
 
    ctx->skipped_no_program++;
 
-   if (cs == NULL || !cs->refusal_reported) {
-      if (cs != NULL)
-         cs->refusal_reported = true;
-
+   if (cs == NULL || !p_atomic_xchg(&cs->refusal_reported, true)) {
       if (why) {
          /* G18G names the refusal (agx_build_agx3_graphics_program()). */
          mesa_loge("aurora: dropping work: no G17P %s program could be built "
@@ -7193,7 +7209,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
       bkey.m5_uniform_blend = true;
    }
 
-   fs = CALLOC_STRUCT(agx_compiled_shader);
+   fs = agx_alloc_compiled_shader();
    if (!fs)
       goto out;
 
@@ -7242,9 +7258,14 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
                 struct agx_fast_link_key *key)
 {
    /* Try the cache */
+   simple_mtx_lock(&so->lock);
    struct hash_entry *ent = _mesa_hash_table_search(so->linked_shaders, key);
-   if (ent)
-      return ent->data;
+   if (ent) {
+      struct agx_linked_shader *existing = ent->data;
+      simple_mtx_unlock(&so->lock);
+      return existing;
+   }
+   simple_mtx_unlock(&so->lock);
 
    /* Never link on top of a refused main program: agx_fast_link() would
     * happily concatenate an empty binary and produce a linked shader that
@@ -7329,13 +7350,19 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    }
 
    /* Fast-link it all together */
-   struct agx_linked_shader *linked =
-      rzalloc(so->linked_shaders, struct agx_linked_shader);
+   struct agx_linked_shader *linked = rzalloc(NULL, struct agx_linked_shader);
+   if (!linked) {
+      if (inline_fs)
+         agx_delete_compiled_shader(dev, inline_fs);
+      return NULL;
+   }
+   simple_mtx_init(&linked->template_lock, mtx_plain);
    if (!agx_fast_link(linked, dev, so->type == MESA_SHADER_FRAGMENT,
                       inline_fs ? &inline_fs->b : &key->main->b, &prolog->b,
                       &epilog->b, key->nr_samples_shaded, NULL)) {
       if (inline_fs)
          agx_delete_compiled_shader(dev, inline_fs);
+      simple_mtx_destroy(&linked->template_lock);
       ralloc_free(linked);
       return NULL;
    }
@@ -7362,9 +7389,24 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    }
 
    /* Cache the fast linked program */
-   union asahi_shader_key *cloned_key =
+   simple_mtx_lock(&so->lock);
+   ent = _mesa_hash_table_search(so->linked_shaders, key);
+   if (ent) {
+      struct agx_linked_shader *existing = ent->data;
+      simple_mtx_unlock(&so->lock);
+      agx_bo_unreference(dev, linked->bo);
+      if (linked->inline_blend_fs)
+         agx_delete_compiled_shader(dev, linked->inline_blend_fs);
+      simple_mtx_destroy(&linked->template_lock);
+      ralloc_free(linked);
+      return existing;
+   }
+
+   ralloc_steal(so->linked_shaders, linked);
+   struct agx_fast_link_key *cloned_key =
       ralloc_memdup(so->linked_shaders, key, sizeof(*key));
    _mesa_hash_table_insert(so->linked_shaders, cloned_key, linked);
+   simple_mtx_unlock(&so->lock);
    return linked;
 }
 
@@ -7571,7 +7613,7 @@ agx_update_viewport_remap(struct agx_batch *batch)
    ctx->dirty |= AGX_DIRTY_VS;
 }
 
-static bool
+bool
 agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 {
    struct agx_context *ctx = batch->ctx;
@@ -7665,10 +7707,34 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
     * in agx_draw_vbo(), which skips the draw entirely, so there is nothing
     * to make resident here and nothing to dereference.
     */
-   if (ctx->vs->bo)
-      agx_batch_add_bo(batch, ctx->vs->bo);
+   struct agx_bo *vs_bo = p_atomic_read(&ctx->vs->bo);
+   if (vs_bo)
+      agx_batch_add_bo(batch, vs_bo);
    if (ctx->linked.vs)
       agx_batch_add_bo(batch, ctx->linked.vs->bo);
+
+   /* A peer context may delete an unbound shader and free its compiled/linked
+    * structures between agx_sync_screen_shader_delete_gen() at agx_draw_vbo()
+    * entry and asahi_fast_link() above, allowing the new allocation to reuse
+    * the freed pointer (ABA). Re-check shader_delete_gen after linking so we
+    * clear any other stale shader/batch pointers and force re-emission even if
+    * old == ctx->linked.vs.
+    */
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t del_gen = p_atomic_read(&screen->shader_delete_gen);
+   if (unlikely(del_gen != ctx->last_shader_delete_gen)) {
+      ctx->last_shader_delete_gen = del_gen;
+      if (ctx->fs || ctx->linked.fs) {
+         ctx->fs = NULL;
+         ctx->linked.fs = NULL;
+         ctx->dirty |= AGX_DIRTY_FS_PROG;
+      }
+      ctx->gs = NULL;
+      ctx->linked.gs_copy = NULL;
+      ctx->tcs = NULL;
+      agx_clear_active_batch_shader_caches(ctx);
+      return true;
+   }
 
    return old != ctx->linked.vs;
 }
@@ -7681,11 +7747,14 @@ agx_update_tcs(struct agx_context *ctx, const struct pipe_draw_info *info)
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    agx_shader_wait_ready(tcs);
 
+   simple_mtx_lock(&tcs->lock);
    struct hash_entry *he = _mesa_hash_table_next_entry(tcs->variants, NULL);
    if (he) {
       ctx->tcs = he->data;
+      simple_mtx_unlock(&tcs->lock);
       return true;
    }
+   simple_mtx_unlock(&tcs->lock);
 
    /* M5 compiles its only variant on first use (agx_create_shader_state). */
    union asahi_shader_key key = {0};
@@ -7884,10 +7953,16 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
    key->inline_uniforms = true;
 
    /* Past the cap, keep using the variants already built but build no more */
-   if (so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
-       !_mesa_hash_table_search(so->variants, key)) {
-      memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
-      key->inline_uniforms = false;
+   if (p_atomic_read(&so->info.inlined_variants) >= AGX_MAX_INLINED_VARIANTS) {
+      simple_mtx_lock(&so->lock);
+      const bool over_cap =
+         so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
+         !_mesa_hash_table_search(so->variants, key);
+      simple_mtx_unlock(&so->lock);
+      if (over_cap) {
+         memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
+         key->inline_uniforms = false;
+      }
    }
 }
 
@@ -8000,7 +8075,7 @@ agx_fs_can_cut_viewport(const struct agx_batch *batch)
             ctx->blend->key.rt[0].colormask != 0));
 }
 
-static bool
+bool
 agx_update_fs(struct agx_batch *batch)
 {
    struct agx_context *ctx = batch->ctx;
@@ -8258,9 +8333,8 @@ agx_update_fs(struct agx_batch *batch)
       return true;
    }
 
-   link_key.epilog.fs.native_spills = agx_chip_native_agx3(dev->chip) &&
-                                      agx_tilebuffer_spills(&batch->tilebuffer_layout);
-   if (link_key.epilog.fs.native_spills) {
+   if (agx_chip_native_agx3(dev->chip) &&
+       agx_tilebuffer_spills(&batch->tilebuffer_layout)) {
       uint16_t base;
       if (!agx3_g17p_fragment_spill_base(
              dev->chip, agx_g17p_fragment_uniform_end(&ctx->fs->b.info), &base)) {
@@ -8268,6 +8342,7 @@ agx_update_fs(struct agx_batch *batch)
          ctx->linked.fs = NULL;
          return true;
       }
+      link_key.epilog.fs.native_spills = true;
       link_key.epilog.fs.emrt_heap_base = base;
       link_key.epilog.fs.blend_constant_base =
          link_key.epilog.fs.emrt_heap_base + 4;
@@ -8340,8 +8415,9 @@ agx_update_fs(struct agx_batch *batch)
    ctx->linked.fs =
       asahi_fast_link(ctx, ctx->stage[MESA_SHADER_FRAGMENT].shader, &link_key);
 
-   if (ctx->fs->bo)
-      agx_batch_add_bo(batch, ctx->fs->bo);
+   struct agx_bo *fs_bo = p_atomic_read(&ctx->fs->bo);
+   if (fs_bo)
+      agx_batch_add_bo(batch, fs_bo);
 
    if (ctx->linked.fs) {
       agx_batch_add_bo(batch, ctx->linked.fs->bo);
@@ -8349,6 +8425,25 @@ agx_update_fs(struct agx_batch *batch)
       /* The launch holds its constant program and rodata. */
       if (ctx->linked.fs->inline_blend_fs)
          agx_batch_add_bo(batch, ctx->linked.fs->inline_blend_fs->bo);
+   }
+
+   /* Guard against a concurrent peer-context shader deletion and ABA pointer
+    * reuse between agx_draw_vbo() entry and asahi_fast_link() above. Keep
+    * ctx->vs / ctx->linked.vs (already updated or bound-live for this draw)
+    * and any active ctx->gs / ctx->linked.gs_copy (just updated by
+    * agx_update_gs() / agx_update_gs_copy_link()).
+    */
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t del_gen = p_atomic_read(&screen->shader_delete_gen);
+   if (unlikely(del_gen != ctx->last_shader_delete_gen)) {
+      ctx->last_shader_delete_gen = del_gen;
+      ctx->tcs = NULL;
+      if (!ctx->stage[MESA_SHADER_GEOMETRY].shader) {
+         ctx->gs = NULL;
+         ctx->linked.gs_copy = NULL;
+      }
+      agx_clear_active_batch_shader_caches(ctx);
+      return true;
    }
 
    return old != ctx->linked.fs;
@@ -8452,19 +8547,27 @@ agx_delete_compiled_shader(struct agx_device *dev,
    agx_g17p_compute_templates_free(&so->g17p_compute_templates);
    agx_bo_unreference(dev, so->agx3_compute_bo);
    agx_bo_unreference(dev, so->bo);
+   simple_mtx_destroy(&so->template_lock);
    FREE(so);
+}
+
+static void
+agx_cancel_uncompiled_shader_precompile(struct agx_uncompiled_shader *so)
+{
+   if (so->precompile.screen) {
+      p_atomic_set(&so->precompile.cancelled, true);
+      util_queue_drop_job(&so->precompile.screen->shader_compiler_queue,
+                          &so->ready);
+      so->precompile.screen = NULL;
+   }
+   util_queue_fence_wait(&so->ready);
 }
 
 static void
 agx_delete_uncompiled_shader(struct agx_device *dev,
                              struct agx_uncompiled_shader *so)
 {
-   if (so->precompile.screen) {
-      p_atomic_set(&so->precompile.cancelled, true);
-      util_queue_drop_job(&so->precompile.screen->shader_compiler_queue,
-                          &so->ready);
-   }
-   util_queue_fence_wait(&so->ready);
+   agx_cancel_uncompiled_shader_precompile(so);
    ralloc_free(so->precompile.nir);
    so->precompile.nir = NULL;
    util_queue_fence_destroy(&so->ready);
@@ -8481,6 +8584,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
          agx_bo_unreference(dev, link->bo);
          if (link->inline_blend_fs)
             agx_delete_compiled_shader(dev, link->inline_blend_fs);
+         simple_mtx_destroy(&link->template_lock);
       }
 
       _mesa_hash_table_destroy(so->linked_shaders, NULL);
@@ -8515,19 +8619,114 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
       _mesa_hash_table_destroy(so->corner_progs, NULL);
    }
 
+   simple_mtx_destroy(&so->lock);
    ralloc_free(so);
 }
 
 static void
-agx_delete_shader_state(struct pipe_context *ctx, void *cso)
+agx_clear_deleted_compiled_shader(struct agx_context *ctx,
+                                  const struct agx_compiled_shader *cs)
 {
-   struct agx_context *agx = agx_context(ctx);
-   struct agx_device *dev = agx_device(ctx->screen);
+   if (!cs)
+      return;
+
+   if (ctx->vs == cs) {
+      ctx->vs = NULL;
+      ctx->dirty |= AGX_DIRTY_VS_PROG;
+   }
+   if (ctx->fs == cs) {
+      ctx->fs = NULL;
+      ctx->dirty |= AGX_DIRTY_FS_PROG;
+   }
+   if (ctx->gs == cs)
+      ctx->gs = NULL;
+   if (ctx->tcs == cs)
+      ctx->tcs = NULL;
+
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      if (batch->g17p_fragment_shader == cs) {
+         batch->g17p_fragment_shader = NULL;
+         batch->g17p_fragment_linked = NULL;
+         batch->g17p_fragment_program = 0;
+      }
+      if (batch->g17p_latched_vs_shader == cs) {
+         batch->g17p_latched_vs_shader = NULL;
+         batch->g17p_have_latched_vs = false;
+         batch->g17p_bind_tail_latched = false;
+      }
+      if (batch->repeat.vs == cs || batch->repeat.fs == cs) {
+         batch->repeat.valid = false;
+         batch->repeat.program_ok = false;
+         batch->repeat.vs = NULL;
+         batch->repeat.linked_vs = NULL;
+         batch->repeat.fs = NULL;
+         batch->repeat.linked_fs = NULL;
+         batch->repeat.plan = NULL;
+      }
+   }
+
+   if (cs->gs_count)
+      agx_clear_deleted_compiled_shader(ctx, cs->gs_count);
+   if (cs->pre_gs)
+      agx_clear_deleted_compiled_shader(ctx, cs->pre_gs);
+   if (cs->gs_copy)
+      agx_clear_deleted_compiled_shader(ctx, cs->gs_copy);
+}
+
+static void
+agx_clear_deleted_linked_shader(struct agx_context *ctx,
+                                const struct agx_linked_shader *link)
+{
+   if (!link)
+      return;
+
+   if (ctx->linked.vs == link) {
+      ctx->linked.vs = NULL;
+      ctx->dirty |= AGX_DIRTY_VS_PROG;
+   }
+   if (ctx->linked.fs == link) {
+      ctx->linked.fs = NULL;
+      ctx->dirty |= AGX_DIRTY_FS_PROG;
+   }
+   if (ctx->linked.gs_copy == link)
+      ctx->linked.gs_copy = NULL;
+
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      if (batch->g17p_fragment_linked == link) {
+         batch->g17p_fragment_shader = NULL;
+         batch->g17p_fragment_linked = NULL;
+         batch->g17p_fragment_program = 0;
+      }
+      if (batch->repeat.linked_vs == link || batch->repeat.linked_fs == link) {
+         batch->repeat.valid = false;
+         batch->repeat.program_ok = false;
+         batch->repeat.vs = NULL;
+         batch->repeat.linked_vs = NULL;
+         batch->repeat.fs = NULL;
+         batch->repeat.linked_fs = NULL;
+         batch->repeat.plan = NULL;
+      }
+   }
+
+   if (link->inline_blend_fs)
+      agx_clear_deleted_compiled_shader(ctx, link->inline_blend_fs);
+}
+
+static void
+agx_clear_deleted_uncompiled_shader(struct agx_context *agx,
+                                    struct agx_uncompiled_shader *so)
+{
+   agx_cancel_uncompiled_shader_precompile(so);
 
    for (unsigned s = 0; s < ARRAY_SIZE(agx->stage); ++s) {
-      if (agx->stage[s].shader == cso) {
+      if (agx->stage[s].shader == so) {
          agx->stage[s].shader = NULL;
          agx->stage[s].shader_id = 0;
+         agx->stages_compiling &= ~BITFIELD_BIT(s);
          if (s == MESA_SHADER_VERTEX)
             agx->dirty |= AGX_DIRTY_VS_PROG;
          else if (s == MESA_SHADER_FRAGMENT) {
@@ -8538,15 +8737,64 @@ agx_delete_shader_state(struct pipe_context *ctx, void *cso)
          }
       }
    }
-   agx_xfb_cpu_delete_vs(agx, cso);
-   agx_swtnl_delete_shader(agx, cso);
 
-   struct agx_uncompiled_shader *so = cso;
-   if (so->corner_progs) {
-      hash_table_foreach(so->corner_progs, ent) {
-         agx_swtnl_delete_shader(agx, ent->data);
+   simple_mtx_lock(&so->lock);
+   if (so->variants) {
+      hash_table_foreach(so->variants, ent) {
+         agx_clear_deleted_compiled_shader(agx, ent->data);
       }
    }
+   if (so->linked_shaders) {
+      hash_table_foreach(so->linked_shaders, ent) {
+         agx_clear_deleted_linked_shader(agx, ent->data);
+      }
+   }
+   simple_mtx_unlock(&so->lock);
+
+   agx_xfb_cpu_delete_vs(agx, so);
+   agx_swtnl_delete_shader(agx, so);
+
+   for (unsigned i = 0; i < MESA_PRIM_COUNT; ++i) {
+      for (unsigned j = 0; j < 3; ++j) {
+         for (unsigned k = 0; k < 2; ++k) {
+            for (unsigned l = 0; l < 2; ++l) {
+               if (so->passthrough_progs[i][j][k][l])
+                  agx_clear_deleted_uncompiled_shader(
+                     agx, so->passthrough_progs[i][j][k][l]);
+            }
+         }
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(so->passthrough_tcs); ++i) {
+      if (so->passthrough_tcs[i])
+         agx_clear_deleted_uncompiled_shader(agx, so->passthrough_tcs[i]);
+   }
+   if (so->corner_progs) {
+      hash_table_foreach(so->corner_progs, ent) {
+         agx_clear_deleted_uncompiled_shader(agx, ent->data);
+      }
+   }
+}
+
+static void
+agx_delete_shader_state(struct pipe_context *ctx, void *cso)
+{
+   struct agx_context *agx = agx_context(ctx);
+   struct agx_screen *screen = agx_screen(ctx->screen);
+   struct agx_device *dev = agx_device(ctx->screen);
+
+   agx_clear_deleted_uncompiled_shader(agx, cso);
+
+   /* With shareable_shaders, peer contexts may still cache pointers into the
+    * variants or linked programs being freed below. Publish a deletion
+    * generation before freeing so peers clear stale pointers before any
+    * allocator reuse (ABA). */
+   if (p_atomic_read(&ctx->screen->num_contexts) > 1) {
+      const uint64_t new_gen = p_atomic_inc_return(&screen->shader_delete_gen);
+      if (agx->last_shader_delete_gen == new_gen - 1)
+         agx->last_shader_delete_gen = new_gen;
+   }
+
    agx_delete_uncompiled_shader(dev, cso);
 }
 
@@ -10225,7 +10473,7 @@ agx_g17p_graphics_template_emit_plan(
 }
 
 static struct agx_g17p_graphics_template *
-agx_g17p_graphics_program_find_plan(
+agx_g17p_graphics_program_find_plan_locked(
    struct agx_linked_shader *linked,
    const struct agx3_g17p_graphics_program_desc *desc)
 {
@@ -10244,7 +10492,7 @@ agx_g17p_graphics_program_find_plan(
          if (*slot != linked->g17p_graphics_templates) {
             *slot = entry->next;
             entry->next = linked->g17p_graphics_templates;
-            linked->g17p_graphics_templates = entry;
+            p_atomic_set(&linked->g17p_graphics_templates, entry);
          }
          return entry;
       }
@@ -10254,13 +10502,13 @@ agx_g17p_graphics_program_find_plan(
 }
 
 static bool
-agx_g17p_graphics_program_relocate_cached(
+agx_g17p_graphics_program_relocate_cached_locked(
    enum agx_chip chip, struct agx_linked_shader *linked,
    const struct agx3_g17p_graphics_program_desc *desc, void *output,
    size_t capacity, size_t *written)
 {
    const struct agx_g17p_graphics_template *plan =
-      agx_g17p_graphics_program_find_plan(linked, desc);
+      agx_g17p_graphics_program_find_plan_locked(linked, desc);
    if (plan)
       return agx_g17p_graphics_template_emit_plan(plan, desc->uniform_ranges,
                                                   output, capacity, written);
@@ -10284,7 +10532,7 @@ agx_g17p_graphics_program_relocate_cached(
          if (*slot != linked->g17p_graphics_templates) {
             *slot = entry->next;
             entry->next = linked->g17p_graphics_templates;
-            linked->g17p_graphics_templates = entry;
+            p_atomic_set(&linked->g17p_graphics_templates, entry);
          }
          *written = length;
          return true;
@@ -10295,7 +10543,7 @@ agx_g17p_graphics_program_relocate_cached(
 }
 
 static bool
-agx_g17p_graphics_program_generate_cached(
+agx_g17p_graphics_program_generate_cached_locked(
    enum agx_chip chip, struct agx_linked_shader *linked,
    const struct agx3_g17p_graphics_program_desc *desc, void *output,
    size_t capacity, size_t *written)
@@ -10369,7 +10617,7 @@ agx_g17p_graphics_program_generate_cached(
       *slot = NULL;
    }
    entry->next = linked->g17p_graphics_templates;
-   linked->g17p_graphics_templates = entry;
+   p_atomic_set(&linked->g17p_graphics_templates, entry);
    linked->g17p_graphics_templates_generated++;
    *written = entry->program.program.length;
    memcpy(output, entry->program.program.bytes, *written);
@@ -10383,11 +10631,15 @@ agx_g17p_graphics_program_cached(enum agx_chip chip,
                                  void *output, size_t capacity,
                                  size_t *written)
 {
-   if (agx_g17p_graphics_program_relocate_cached(chip, linked, desc, output,
-                                                 capacity, written))
-      return true;
-   return agx_g17p_graphics_program_generate_cached(chip, linked, desc, output,
-                                                    capacity, written);
+   simple_mtx_lock(&linked->template_lock);
+   bool ok = agx_g17p_graphics_program_relocate_cached_locked(
+      chip, linked, desc, output, capacity, written);
+   if (!ok) {
+      ok = agx_g17p_graphics_program_generate_cached_locked(
+         chip, linked, desc, output, capacity, written);
+   }
+   simple_mtx_unlock(&linked->template_lock);
+   return ok;
 }
 /* The static TPS frame a graphics program declares. G18 programs it in both
  * SPECTPR words as a 16-byte-aligned byte count divided by four (native1054:
@@ -10625,6 +10877,7 @@ agx_draw_repeat_record_program(struct agx_batch *batch,
                                const struct agx_compiled_shader *cs,
                                const struct agx_linked_shader *linked,
                                const struct agx_g17p_graphics_template *plan,
+                               uint32_t templates_generated,
                                const struct agx3_ioto_uniform_range *ranges,
                                const uint8_t *range_table, size_t count)
 {
@@ -10655,7 +10908,7 @@ agx_draw_repeat_record_program(struct agx_batch *batch,
    r->range_count = count;
    r->table_mask = table_mask;
    r->plan = plan;
-   r->templates_generated = linked->g17p_graphics_templates_generated;
+   r->templates_generated = templates_generated;
    r->vs = cs;
    r->linked_vs = linked;
    r->program_ok = true;
@@ -10802,21 +11055,49 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
     * bound so plan hits allocate the exact program size with no 6 KiB staging
     * buffer. */
    bool relocated = false;
-   if (linked->g17p_graphics_templates) {
+   if (p_atomic_read(&linked->g17p_graphics_templates)) {
+      uint8_t buf[2048];
+      uint8_t *heap_buf = NULL;
+      uint8_t *dst = NULL;
+      size_t len = 0;
+      uint32_t templates_generated = 0;
+
+      simple_mtx_lock(&linked->template_lock);
       const struct agx_g17p_graphics_template *plan =
-         agx_g17p_graphics_program_find_plan(linked, &desc);
+         agx_g17p_graphics_program_find_plan_locked(linked, &desc);
       if (plan) {
-         const size_t len = plan->program.program.length;
+         len = plan->program.program.length;
+         templates_generated = linked->g17p_graphics_templates_generated;
+         if (likely(len <= sizeof(buf))) {
+            dst = buf;
+         } else {
+            heap_buf = malloc(len);
+            dst = heap_buf;
+         }
+         if (dst) {
+            memcpy(dst, plan->program.program.bytes, len);
+            hk_ioto_patch_plan_apply(&plan->plan, ranges, dst);
+         }
+      }
+      simple_mtx_unlock(&linked->template_lock);
+
+      if (plan) {
+         if (!dst)
+            return 0;
          t = agx_pool_alloc_aligned_with_bo(
             &batch->pipeline_pool, len, AGX_IOTO_PROGRAM_ALIGNMENT,
             &program_bo);
-         if (!t.cpu || !program_bo || !agx_va_in_usc_window(dev, t.gpu) ||
-             !agx_g17p_graphics_template_emit_plan(plan, ranges, t.cpu, len,
-                                                   &program_length))
+         if (!t.cpu || !program_bo || !agx_va_in_usc_window(dev, t.gpu)) {
+            free(heap_buf);
             return 0;
+         }
+         memcpy(t.cpu, dst, len);
+         free(heap_buf);
+         program_length = len;
          relocated = true;
          if (vertex)
-            agx_draw_repeat_record_program(batch, cs, linked, plan, ranges,
+            agx_draw_repeat_record_program(batch, cs, linked, plan,
+                                           templates_generated, ranges,
                                            range_table, count);
       }
    }
@@ -11251,8 +11532,6 @@ struct agx_m5_graphics_template {
 
 #define AGX_M5_GRAPHICS_TEMPLATE_LIMIT 8u
 
-static simple_mtx_t agx_m5_template_lock = SIMPLE_MTX_INITIALIZER;
-
 static bool
 agx_m5_graphics_template_matches(const struct agx_m5_graphics_template *t,
                                  const struct agx3_g17p_graphics_program_desc *d)
@@ -11323,7 +11602,7 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
        desc->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES)
       return false;
 
-   simple_mtx_lock(&agx_m5_template_lock);
+   simple_mtx_lock(&linked->template_lock);
    struct agx_m5_graphics_template **slot = &linked->m5_graphics_templates;
    unsigned count = 0;
    struct agx_g18g_template_state replaced = {0};
@@ -11357,7 +11636,7 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
          }
          t->next = linked->m5_graphics_templates;
          linked->m5_graphics_templates = t;
-         simple_mtx_unlock(&agx_m5_template_lock);
+         simple_mtx_unlock(&linked->template_lock);
          return emitted;
       }
       slot = &t->next;
@@ -11417,7 +11696,7 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
       }
    }
    free(composed);
-   simple_mtx_unlock(&agx_m5_template_lock);
+   simple_mtx_unlock(&linked->template_lock);
    return created != NULL;
 }
 
@@ -12133,8 +12412,8 @@ out:
 
 static bool
 agx_g17p_compute_program_emit_cached(
-   struct agx_batch *batch, struct agx_g17p_compute_template **head,
-   unsigned *generated_count,
+   struct agx_batch *batch, simple_mtx_t *lock,
+   struct agx_g17p_compute_template **head, unsigned *generated_count,
    const struct agx3_g17p_compute_program_desc *desc,
    struct agx3_compute_program *launch_out)
 {
@@ -12142,38 +12421,59 @@ agx_g17p_compute_program_emit_cached(
    if (!agx_va_in_usc_window(dev, desc->shader_va))
       return false;
 
+   uint8_t buf[512];
+   uint8_t *heap_buf = NULL;
+   uint8_t *src = NULL;
+   uint16_t tpl_length = 0;
+   bool tpl_independent = false;
+   struct agx3_compute_program tpl_launch = {0};
+
+   if (lock)
+      simple_mtx_lock(lock);
    const struct agx_g17p_compute_template *tpl =
       agx_g17p_compute_template_get(dev, head, generated_count, desc);
    if (tpl) {
+      tpl_length = tpl->length;
+      tpl_independent = tpl->independent;
+      tpl_launch = tpl->launch;
+      if (likely(tpl_length <= sizeof(buf))) {
+         src = buf;
+      } else {
+         heap_buf = malloc(tpl_length);
+         src = heap_buf;
+      }
+      if (src) {
+         memcpy(src, tpl->bytes, tpl_length);
+         hk_ioto_patch_plan_apply(&tpl->plan, desc->uniform_ranges, src);
+      }
+   }
+   if (lock)
+      simple_mtx_unlock(lock);
+
+   if (src) {
       struct agx_bo *program_bo = NULL;
       struct agx_ptr program = agx_pool_alloc_aligned_with_bo(
-         &batch->pipeline_pool, tpl->length, AGX_IOTO_PROGRAM_ALIGNMENT,
+         &batch->pipeline_pool, tpl_length, AGX_IOTO_PROGRAM_ALIGNMENT,
          &program_bo);
-      if (!program.cpu || !program_bo || !agx_va_in_usc_window(dev, program.gpu))
+      if (!program.cpu || !program_bo || !agx_va_in_usc_window(dev, program.gpu)) {
+         free(heap_buf);
          return false;
-
-      if (likely(tpl->length <= 512)) {
-         uint8_t buf[512];
-         memcpy(buf, tpl->bytes, tpl->length);
-         hk_ioto_patch_plan_apply(&tpl->plan, desc->uniform_ranges, buf);
-         memcpy(program.cpu, buf, tpl->length);
-      } else {
-         memcpy(program.cpu, tpl->bytes, tpl->length);
-         hk_ioto_patch_plan_apply(&tpl->plan, desc->uniform_ranges,
-                                  program.cpu);
       }
+
+      memcpy(program.cpu, src, tpl_length);
+      free(heap_buf);
 
       if (unlikely(dev->debug & AGX_DBG_VERIFY)) {
          struct agx3_g17p_compute_program *fresh = malloc(sizeof(*fresh));
          if (fresh) {
             struct agx3_g17p_compute_program_desc verify_desc = *desc;
             verify_desc.program_va = program.gpu;
-            verify_desc.patchable = tpl->independent;
+            verify_desc.patchable = tpl_independent;
             const bool ok =
                agx3_g17p_compute_program_generate(dev->chip, &verify_desc,
                                                   fresh) &&
-               fresh->length == tpl->length &&
-               memcmp(fresh->bytes, program.cpu, tpl->length) == 0;
+               fresh->length == tpl_length &&
+               memcmp(fresh->bytes, program.cpu, tpl_length) == 0;
             if (!ok) {
                mesa_loge("aurora: G17P compute template mismatch (ranges=%zu)",
                          desc->uniform_range_count);
@@ -12183,11 +12483,12 @@ agx_g17p_compute_program_emit_cached(
       }
 
       agx_bo_assert_range(program_bo, program.gpu - program_bo->va->addr,
-                          tpl->length);
-      *launch_out = tpl->launch;
+                          tpl_length);
+      *launch_out = tpl_launch;
       launch_out->program_va = program.gpu;
       return true;
    }
+   free(heap_buf);
 
    struct agx_bo *program_bo = NULL;
    struct agx_ptr program = agx_pool_alloc_aligned_with_bo(
@@ -12347,7 +12648,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
                      agx_bo_unreference(dev, bo);
                      cached_bo = prev;
                   } else {
-                     cs->agx3_compute_va = va;
+                     p_atomic_set(&cs->agx3_compute_va, va);
                      cached_bo = bo;
                   }
                } else {
@@ -12684,7 +12985,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
                   agx_bo_unreference(dev, bo);
                   cached_bo = prev;
                } else {
-                  cs->agx3_compute_va = va;
+                  p_atomic_set(&cs->agx3_compute_va, va);
                   cached_bo = bo;
                }
             } else {
@@ -12789,7 +13090,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
    };
    struct agx3_compute_program launch;
    if (!agx_g17p_compute_program_emit_cached(
-          batch, cs ? &cs->g17p_compute_templates : NULL,
+          batch, cs ? &cs->template_lock : NULL,
+          cs ? &cs->g17p_compute_templates : NULL,
           cs ? &cs->g17p_compute_templates_generated : NULL, &desc, &launch))
       return agx_g17p_compute_failed("Ioto program generation");
 
@@ -12971,7 +13273,7 @@ agx_g18_append_compute(struct agx_batch *batch,
                      agx_bo_unreference(dev, bo);
                      cached_bo = prev;
                   } else {
-                     cs->agx3_compute_va = va;
+                     p_atomic_set(&cs->agx3_compute_va, va);
                      cached_bo = bo;
                   }
                } else {
@@ -13883,7 +14185,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       };
       struct agx3_compute_program launch;
       if (!agx_g17p_compute_program_emit_cached(
-             batch, &batch->ctx->g17p_precomp_templates[program],
+             batch, NULL, &batch->ctx->g17p_precomp_templates[program],
              &batch->ctx->g17p_precomp_templates_generated, &desc, &launch))
          agx_rejected_unless_oom(batch, "precompiled compute Ioto");
 
@@ -19359,7 +19661,7 @@ agx_draw_without_restart(struct agx_batch *batch,
    /* Out of memory, there is no heap or descriptor to draw from. The batch is
     * dropped. */
    if (unlikely(agx_batch_alloc_failed(batch)))
-      return;
+      goto out;
 
    /* Unroll the index buffer for each draw */
    libagx_unroll_restart_struct(batch, agx_1d(1024 * indirect->draw_count),
@@ -19384,6 +19686,9 @@ agx_draw_without_restart(struct agx_batch *batch,
    ctx->base.draw_vbo(&ctx->base, &new_info, drawid_offset, &new_indirect, NULL,
                       1);
    ctx->active_draw_without_restart = false;
+
+out:
+   pipe_resource_reference(&indirect_synthesized.buffer, NULL);
 }
 
 static bool
@@ -19495,8 +19800,11 @@ agx_get_passthrough_gs(struct agx_context *ctx,
 
    struct agx_uncompiled_shader **cached =
       &prev_cso->passthrough_progs[mode][poly_mode][edgeflags][prim_id];
-   if (*cached && !corners)
-      return *cached;
+   if (!corners) {
+      struct agx_uncompiled_shader *existing = p_atomic_read(cached);
+      if (existing)
+         return existing;
+   }
 
    struct blob_reader reader;
    blob_reader_init(&reader, prev_cso->early_serialized_nir.data,
@@ -19588,10 +19896,21 @@ agx_get_passthrough_gs(struct agx_context *ctx,
 
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
+   if (!cso)
+      return NULL;
    cso->is_xfb_passthrough = xfb_passthrough;
    cso->is_passthrough_gs = true;
-   if (!corners)
-      *cached = cso;
+   if (!corners) {
+      simple_mtx_lock(&prev_cso->lock);
+      struct agx_uncompiled_shader *existing = *cached;
+      if (existing) {
+         simple_mtx_unlock(&prev_cso->lock);
+         agx_delete_shader_state(&ctx->base, cso);
+         return existing;
+      }
+      p_atomic_set(cached, cso);
+      simple_mtx_unlock(&prev_cso->lock);
+   }
    return cso;
 }
 
@@ -19752,12 +20071,16 @@ agx_get_corners_gs(struct agx_context *ctx, enum mesa_prim mode)
       key.prim_id = agx_fs_reads_prim_id(ctx);
    }
 
-   if (!last->corner_progs)
-      last->corner_progs = agx_corner_key_table_create(last);
-
-   struct hash_entry *ent = _mesa_hash_table_search(last->corner_progs, &key);
-   if (ent)
-      return ent->data;
+   simple_mtx_lock(&last->lock);
+   if (last->corner_progs) {
+      struct hash_entry *ent = _mesa_hash_table_search(last->corner_progs, &key);
+      if (ent) {
+         struct agx_uncompiled_shader *existing = ent->data;
+         simple_mtx_unlock(&last->lock);
+         return existing;
+      }
+   }
+   simple_mtx_unlock(&last->lock);
 
    struct agx_uncompiled_shader *cso;
    if (user_gs) {
@@ -19775,10 +20098,23 @@ agx_get_corners_gs(struct agx_context *ctx, enum mesa_prim mode)
    } else {
       cso = agx_get_passthrough_gs(ctx, last, mode, false, &key);
    }
+   if (!cso)
+      return NULL;
 
+   simple_mtx_lock(&last->lock);
+   if (!last->corner_progs)
+      last->corner_progs = agx_corner_key_table_create(last);
+   struct hash_entry *ent = _mesa_hash_table_search(last->corner_progs, &key);
+   if (ent) {
+      struct agx_uncompiled_shader *existing = ent->data;
+      simple_mtx_unlock(&last->lock);
+      agx_delete_shader_state(&ctx->base, cso);
+      return existing;
+   }
    _mesa_hash_table_insert(last->corner_progs,
                            ralloc_memdup(last->corner_progs, &key, sizeof(key)),
                            cso);
+   simple_mtx_unlock(&last->lock);
    return cso;
 }
 
@@ -19901,6 +20237,10 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    unsigned patch_vertices = ctx->patch_vertices;
 
+   if (unlikely(!patch_vertices) ||
+       (indirect == NULL && draws->count / patch_vertices == 0))
+      return;
+
    /* OpenGL allows omitting the tcs, fill in a passthrough program if needed.
     * In principle, we could optimize this case, but I don't think it matters.
     */
@@ -19911,7 +20251,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       assert(patch_vertices >= 1 &&
              patch_vertices <= ARRAY_SIZE(vs->passthrough_tcs));
 
-      if (!vs->passthrough_tcs[patch_vertices - 1]) {
+      tcs = p_atomic_read(&vs->passthrough_tcs[patch_vertices - 1]);
+      if (!tcs) {
          struct blob_reader reader;
          blob_reader_init(&reader, vs->early_serialized_nir.data,
                           vs->early_serialized_nir.size);
@@ -19927,11 +20268,25 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
-         vs->passthrough_tcs[patch_vertices - 1] =
+         struct agx_uncompiled_shader *created =
             pipe_shader_from_nir(&ctx->base, nir);
+
+         simple_mtx_lock(&vs->lock);
+         tcs = vs->passthrough_tcs[patch_vertices - 1];
+         if (tcs) {
+            simple_mtx_unlock(&vs->lock);
+            if (created)
+               agx_delete_shader_state(&ctx->base, created);
+         } else {
+            p_atomic_set(&vs->passthrough_tcs[patch_vertices - 1], created);
+            tcs = created;
+            simple_mtx_unlock(&vs->lock);
+         }
       }
 
-      tcs = vs->passthrough_tcs[patch_vertices - 1];
+      if (unlikely(!tcs))
+         return;
+
       ctx->base.bind_tcs_state(&ctx->base, tcs);
       unbind_tcs_when_done = true;
    }
@@ -19957,14 +20312,14 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_batch *batch = agx_get_batch(ctx);
    if (unlikely(!batch))
-      return;
+      goto out;
 
    const bool m5 = agx_chip_g17_m5(dev->chip);
    if (agx_m5_compute_stream_full(batch)) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
-         return;
+         goto out;
       if (m5) {
          /* Still a render of its own (agx_draw_vbo()). */
          batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
@@ -19980,7 +20335,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    agx_upload_draw_params(batch, indirect, draws, info);
    agx_upload_vbos(batch);
-   agx_update_vs(batch, info->index_size);
+   if (agx_update_vs(batch, info->index_size))
+      ctx->stage[MESA_SHADER_VERTEX].dirty = ~0;
    agx_update_tcs(ctx, info);
 
    /* Bail before building any tessellation state on a program that cannot
@@ -19991,11 +20347,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (agx_drop_for_unusable_program(ctx, ctx->vs, ctx->linked.vs != NULL,
                                      "vertex") ||
        agx_drop_for_unusable_program(ctx, ctx->tcs, true,
-                                     "tessellation control")) {
-      if (unbind_tcs_when_done)
-         ctx->base.bind_tcs_state(&ctx->base, NULL);
-      return;
-   }
+                                     "tessellation control"))
+      goto out;
 
    /* XXX */
    ctx->stage[MESA_SHADER_TESS_CTRL].dirty = ~0;
@@ -20023,11 +20376,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    assert((tcs->tess.output_stride & 3) == 0 && "must be aligned");
 
    /* Out of memory, there may be no heap to point at. The batch is dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch))) {
-      if (unbind_tcs_when_done)
-         ctx->base.bind_tcs_state(&ctx->base, NULL);
-      return;
-   }
+   if (unlikely(agx_batch_alloc_failed(batch)))
+      goto out;
 
    struct poly_tess_params params = {
       .heap = heap,
@@ -20061,7 +20411,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
       unsigned in_patches = draws->count / patch_vertices;
       if (in_patches == 0)
-         return;
+         goto out;
 
       /* TCS invocation counter increments once per-patch. A draw drawn in
        * parts counts its first instance's parts, as it would whole. */
@@ -20187,22 +20537,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    ctx->dirty |= AGX_DIRTY_RS;
 
    /* Out of memory, there may be no descriptor to draw from either. */
-   if (unlikely(agx_batch_alloc_failed(batch))) {
-      if (unbind_tcs_when_done)
-         ctx->base.bind_tcs_state(&ctx->base, NULL);
-      return;
-   }
+   if (unlikely(agx_batch_alloc_failed(batch)))
+      goto out;
 
    /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
     * prepass above has already counted, and with no geometry shader and no
     * memory write in the evaluation shader there is nothing else to do. */
    if (m5 && ctx->rast->base.rasterizer_discard &&
        !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
-       !ctx->stage[MESA_SHADER_TESS_EVAL].shader->info.writes_memory) {
-      if (unbind_tcs_when_done)
-         ctx->base.bind_tcs_state(&ctx->base, NULL);
-      return;
-   }
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader->info.writes_memory)
+      goto out;
 
    /* Run TES as VS */
    void *vs_cso = ctx->stage[MESA_SHADER_VERTEX].shader;
@@ -20233,9 +20577,9 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    ctx->base.bind_vs_state(&ctx->base, vs_cso);
    ctx->in_tess = false;
 
-   if (unbind_tcs_when_done) {
+out:
+   if (unbind_tcs_when_done)
       ctx->base.bind_tcs_state(&ctx->base, NULL);
-   }
 }
 
 /*
@@ -20458,7 +20802,7 @@ agx_drop_unread_varying(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static uint64_t
 agx_g17g_mrt_inputs(struct agx_uncompiled_shader *so, unsigned rt)
 {
-   if (so->g17g_mrt_inputs_valid & BITFIELD_BIT(rt))
+   if (p_atomic_read(&so->g17g_mrt_inputs_valid) & BITFIELD_BIT(rt))
       return so->g17g_mrt_inputs[rt];
 
    struct blob_reader reader;
@@ -20475,10 +20819,18 @@ agx_g17g_mrt_inputs(struct agx_uncompiled_shader *so, unsigned rt)
    } while (progress);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
-   so->g17g_mrt_inputs[rt] = nir->info.inputs_read;
-   so->g17g_mrt_inputs_valid |= BITFIELD_BIT(rt);
+   const uint64_t inputs = nir->info.inputs_read;
    ralloc_free(nir);
-   return so->g17g_mrt_inputs[rt];
+
+   simple_mtx_lock(&so->lock);
+   if (!(so->g17g_mrt_inputs_valid & BITFIELD_BIT(rt))) {
+      so->g17g_mrt_inputs[rt] = inputs;
+      p_atomic_set(&so->g17g_mrt_inputs_valid,
+                   so->g17g_mrt_inputs_valid | BITFIELD_BIT(rt));
+   }
+   const uint64_t result = so->g17g_mrt_inputs[rt];
+   simple_mtx_unlock(&so->lock);
+   return result;
 }
 
 /*
@@ -21218,80 +21570,94 @@ agx_mdi_prepare_batch_ioto(
    struct agx3_g17p_graphics_program_desc find_desc = *vs_desc;
    find_desc.uniform_ranges = first_ranges;
    find_desc.program_va = 0;
+
+   bool ok = false;
+   simple_mtx_lock(&linked->template_lock);
    const struct agx_g17p_graphics_template *plan =
-      agx_g17p_graphics_program_find_plan(linked, &find_desc);
+      agx_g17p_graphics_program_find_plan_locked(linked, &find_desc);
    if (!plan) {
       const uint64_t dummy_va = dev->shader_base + 0x10000;
-      if (!agx_va_in_usc_window(dev, dummy_va) ||
-          (dummy_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)))
-         return false;
-      find_desc.program_va = dummy_va;
-      uint8_t scratch[512];
-      size_t scratch_written = 0;
-      if (!agx_g17p_graphics_program_generate_cached(
-             dev->chip, linked, &find_desc, scratch, sizeof(scratch),
-             &scratch_written))
-         return false;
-      find_desc.program_va = 0;
-      plan = agx_g17p_graphics_program_find_plan(linked, &find_desc);
-   }
-   if (!plan || !plan->has_plan)
-      return false;
-
-   const uint16_t len = plan->program.program.length;
-   if (!len || len > 512)
-      return false;
-
-   if (!hk_ioto_patch_plan_fits(&plan->plan, first_ranges) ||
-       !hk_ioto_patch_plan_fits(&plan->plan, last_ranges))
-      return false;
-
-   /* Require that no dynamic group shares an address-cache cluster with a
-    * static range or the other dynamic group. Multiple params ranges sharing
-    * one cluster move together by the same base offset and stay valid. */
-   if (plan->plan.shared) {
-      for (unsigned r = 0; r < plan->plan.range_count; ++r) {
-         const unsigned leader = plan->plan.leader[r];
-         const bool r_did = (draw_id_mask & BITFIELD_BIT(r)) != 0;
-         const bool l_did = (draw_id_mask & BITFIELD_BIT(leader)) != 0;
-         const bool r_par = (params_mask & BITFIELD_BIT(r)) != 0;
-         const bool l_par = (params_mask & BITFIELD_BIT(leader)) != 0;
-         if (r_did != l_did || r_par != l_par)
-            return false;
+      if (agx_va_in_usc_window(dev, dummy_va) &&
+          !(dummy_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1))) {
+         find_desc.program_va = dummy_va;
+         uint8_t scratch[512];
+         size_t scratch_written = 0;
+         if (agx_g17p_graphics_program_generate_cached_locked(
+                dev->chip, linked, &find_desc, scratch, sizeof(scratch),
+                &scratch_written)) {
+            find_desc.program_va = 0;
+            plan =
+               agx_g17p_graphics_program_find_plan_locked(linked, &find_desc);
+         }
       }
    }
 
-   unsigned dyn_count = 0;
-   for (unsigned r = 0; r < plan->plan.reloc_count; ++r) {
-      const struct hk_ioto_patch_reloc *rel = &plan->plan.relocs[r];
-      if (!(dyn_mask & BITFIELD_BIT(rel->range)))
-         continue;
-      const uint64_t base_first = first_ranges[rel->range].address + rel->delta;
-      const uint64_t base_last = last_ranges[rel->range].address + rel->delta;
-      if (base_last < base_first)
-         return false;
-      if ((rel->short_mask & 1u) && (base_first >> 32) != (base_last >> 32))
-         return false;
-      if (dyn_count >= HK_IOTO_PATCH_MAX_RELOCS)
-         return false;
-      const bool is_draw_id = (draw_id_mask & BITFIELD_BIT(rel->range)) != 0;
-      dyn_relocs[dyn_count++] = (struct agx_mdi_dyn_reloc){
-         .dest = {rel->dest[0], rel->dest[1]},
-         .delta = rel->delta + (is_draw_id ? 0u : locs->params_offset[rel->range]),
-         .offset = rel->offset,
-         .short_mask = rel->short_mask,
-         .is_draw_id = is_draw_id,
-      };
-   }
-   if (!dyn_count)
-      return false;
+   if (plan && plan->has_plan) {
+      const uint16_t len = plan->program.program.length;
+      if (len && len <= 512 &&
+          hk_ioto_patch_plan_fits(&plan->plan, first_ranges) &&
+          hk_ioto_patch_plan_fits(&plan->plan, last_ranges)) {
+         /* Require that no dynamic group shares an address-cache cluster with
+          * a static range or the other dynamic group. Multiple params ranges
+          * sharing one cluster move together by the same base offset and stay
+          * valid. */
+         bool shared_conflict = false;
+         if (plan->plan.shared) {
+            for (unsigned r = 0; r < plan->plan.range_count; ++r) {
+               const unsigned leader = plan->plan.leader[r];
+               const bool r_did = (draw_id_mask & BITFIELD_BIT(r)) != 0;
+               const bool l_did = (draw_id_mask & BITFIELD_BIT(leader)) != 0;
+               const bool r_par = (params_mask & BITFIELD_BIT(r)) != 0;
+               const bool l_par = (params_mask & BITFIELD_BIT(leader)) != 0;
+               if (r_did != l_did || r_par != l_par) {
+                  shared_conflict = true;
+                  break;
+               }
+            }
+         }
 
-   /* Bake all static relocations into the template once. */
-   memcpy(tpl_bytes, plan->program.program.bytes, len);
-   hk_ioto_patch_plan_apply(&plan->plan, first_ranges, tpl_bytes);
-   *tpl_len_out = len;
-   *dyn_reloc_count_out = dyn_count;
-   return true;
+         if (!shared_conflict) {
+            unsigned dyn_count = 0;
+            bool relocs_ok = true;
+            for (unsigned r = 0; r < plan->plan.reloc_count; ++r) {
+               const struct hk_ioto_patch_reloc *rel = &plan->plan.relocs[r];
+               if (!(dyn_mask & BITFIELD_BIT(rel->range)))
+                  continue;
+               const uint64_t base_first =
+                  first_ranges[rel->range].address + rel->delta;
+               const uint64_t base_last =
+                  last_ranges[rel->range].address + rel->delta;
+               if (base_last < base_first ||
+                   ((rel->short_mask & 1u) &&
+                    (base_first >> 32) != (base_last >> 32)) ||
+                   dyn_count >= HK_IOTO_PATCH_MAX_RELOCS) {
+                  relocs_ok = false;
+                  break;
+               }
+               const bool is_draw_id =
+                  (draw_id_mask & BITFIELD_BIT(rel->range)) != 0;
+               dyn_relocs[dyn_count++] = (struct agx_mdi_dyn_reloc){
+                  .dest = {rel->dest[0], rel->dest[1]},
+                  .delta = rel->delta +
+                           (is_draw_id ? 0u : locs->params_offset[rel->range]),
+                  .offset = rel->offset,
+                  .short_mask = rel->short_mask,
+                  .is_draw_id = is_draw_id,
+               };
+            }
+            if (relocs_ok && dyn_count > 0) {
+               /* Bake all static relocations into the template once. */
+               memcpy(tpl_bytes, plan->program.program.bytes, len);
+               hk_ioto_patch_plan_apply(&plan->plan, first_ranges, tpl_bytes);
+               *tpl_len_out = len;
+               *dyn_reloc_count_out = dyn_count;
+               ok = true;
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&linked->template_lock);
+   return ok;
 }
 
 static bool
@@ -21341,7 +21707,7 @@ agx_m5_prepare_batch_ioto(
       return false;
 
    bool ok = false;
-   simple_mtx_lock(&agx_m5_template_lock);
+   simple_mtx_lock(&linked->template_lock);
    const struct agx_m5_graphics_template *t = linked->m5_graphics_templates;
    while (t && !agx_m5_graphics_template_matches(t, &find_desc))
       t = t->next;
@@ -21400,7 +21766,7 @@ agx_m5_prepare_batch_ioto(
          }
       }
    }
-   simple_mtx_unlock(&agx_m5_template_lock);
+   simple_mtx_unlock(&linked->template_lock);
    return ok;
 }
 
@@ -23517,10 +23883,8 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
    uint8_t *out = batch->vdm.current;
 
    if (vs_dirty) {
-      /* A new template may have evicted the recorded one */
-      if (r->linked_vs->g17p_graphics_templates_generated !=
-          r->templates_generated)
-         return false;
+      struct agx_linked_shader *linked_vs =
+         (struct agx_linked_shader *)r->linked_vs;
 
       /* What agx_update_descriptors() does for this stage. Returning to the
        * full path after this point is safe: it does the same again. */
@@ -23539,21 +23903,46 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
          ranges[i].address = table + r->range_offset[i];
       }
 
-      if (!hk_ioto_patch_plan_fits(&r->plan->plan, ranges))
+      uint8_t buf[2048];
+      uint8_t *heap_buf = NULL;
+      uint8_t *dst = NULL;
+      size_t len = 0;
+
+      simple_mtx_lock(&linked_vs->template_lock);
+      /* A new template may have evicted the recorded one. Check under
+       * template_lock so another context sharing linked_vs cannot evict
+       * r->plan while we read and patch from it. */
+      if (linked_vs->g17p_graphics_templates_generated ==
+             r->templates_generated &&
+          hk_ioto_patch_plan_fits(&r->plan->plan, ranges)) {
+         len = r->plan->program.program.length;
+         if (likely(len <= sizeof(buf))) {
+            dst = buf;
+         } else {
+            heap_buf = malloc(len);
+            dst = heap_buf;
+         }
+         if (dst) {
+            memcpy(dst, r->plan->program.program.bytes, len);
+            hk_ioto_patch_plan_apply(&r->plan->plan, ranges, dst);
+         }
+      }
+      simple_mtx_unlock(&linked_vs->template_lock);
+
+      if (!dst)
          return false;
 
-      const size_t len = r->plan->program.program.length;
       struct agx_bo *program_bo = NULL;
       struct agx_ptr t = agx_pool_alloc_aligned_with_bo(
          &batch->pipeline_pool, len, AGX_IOTO_PROGRAM_ALIGNMENT, &program_bo);
-      size_t program_length = 0;
-      if (!t.cpu || !program_bo || !agx_va_in_usc_window(dev, t.gpu) ||
-          !agx_g17p_graphics_template_emit_plan(r->plan, ranges, t.cpu, len,
-                                                &program_length))
+      if (!t.cpu || !program_bo || !agx_va_in_usc_window(dev, t.gpu)) {
+         free(heap_buf);
          return false;
+      }
+      memcpy(t.cpu, dst, len);
+      free(heap_buf);
 
-      agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr,
-                          program_length);
+      agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr, len);
 
       out = agx_g17p_emit_vs_state_update(
          batch, out, ctx->vs, batch->g17p_latched_vs_word0,
@@ -23618,6 +24007,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    agx_sync_screen_desc_gen(ctx);
+   agx_sync_screen_shader_delete_gen(ctx);
 
    /* Finish compiling any graphics shader that was bound before its
     * asynchronous compile completed (agx_bind_shader_state()). Every other
@@ -23846,7 +24236,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    /* G17G captures transform feedback on the CPU and then draws without the
     * passthrough geometry stage, whose rasterization it cannot encode. */
-   bool xfb_on_cpu = ctx->g17g_mrt_split && ctx->g17g_mrt_pass;
+   bool xfb_on_cpu = ctx->xfb_cpu_done;
    if (ctx->streamout.num_targets &&
        agx_last_uncompiled_vgt(ctx)->has_xfb_info &&
        agx_xfb_cpu_applies(ctx, indirect) && !xfb_on_cpu) {
@@ -23874,10 +24264,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        !ctx->g17g_mrt_split && !ctx->g17g_mrt_spill &&
        ctx->framebuffer.nr_cbufs > 1 && !agx_g17g_mrt_resident(ctx)) {
+      const bool prev_xfb_cpu_done = ctx->xfb_cpu_done;
+      ctx->xfb_cpu_done = xfb_on_cpu;
       if (agx_g17g_mrt_one_pass(ctx))
          agx_g17g_one_pass_mrt_draw(ctx, info, drawid_offset, indirect, draws);
       else
          agx_g17g_split_mrt_draw(ctx, info, drawid_offset, indirect, draws);
+      ctx->xfb_cpu_done = prev_xfb_cpu_done;
       return;
    }
 
@@ -24250,7 +24643,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          ib = batch->geom_index;
-         ib_extent = index_rsrc.bo->size - (batch->geom_index - ib);
+         assert(ib >= index_rsrc.bo->va->addr &&
+                ib - index_rsrc.bo->va->addr <= index_rsrc.bo->size);
+         ib_extent = index_rsrc.bo->size - (ib - index_rsrc.bo->va->addr);
       } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED &&
                  agx_chip_hal300_path(agx_device(ctx->base.screen)->chip) &&
                  agx_vdm_index_list_direct_is_hal300_inline(
@@ -24997,17 +25392,15 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          ctx->stage[MESA_SHADER_COMPUTE].custom_borders,
    };
    const unsigned cs_idx = key.cs.custom_borders ? 1u : 0u;
-   struct agx_compiled_shader *cs = uncompiled->cached_cs[cs_idx];
+   struct agx_compiled_shader *cs =
+      p_atomic_read(&uncompiled->cached_cs[cs_idx]);
    if (unlikely(!cs)) {
       /* The variant compiled at link time, or by an earlier dispatch, is in
-       * the shader's table; agx_get_shader_variant() would compile (or fetch
-       * from the disk cache) and insert it again on every dispatch. */
-      struct hash_entry *variant =
-         _mesa_hash_table_search(uncompiled->variants, &key);
-      cs = variant ? variant->data
-                   : agx_get_shader_variant(agx_screen(pipe->screen),
-                                            &pipe->debug, uncompiled, &key);
-      uncompiled->cached_cs[cs_idx] = cs;
+       * the shader's table; agx_get_shader_variant() looks it up under
+       * uncompiled->lock without recompiling. */
+      cs = agx_get_shader_variant(agx_screen(pipe->screen), &pipe->debug,
+                                  uncompiled, &key);
+      p_atomic_set(&uncompiled->cached_cs[cs_idx], cs);
    }
 
    struct agx_grid grid;
@@ -25280,15 +25673,21 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          return;
       }
 
+      /* Staged multisample texel fetches select sampler one on Gen9. Ordinary
+       * single-sample fetches use zero; both entries hold the native txf state. */
+      const unsigned sampler_count = msaa ? 2 : 1;
       struct agx_ptr tex_desc = agx_pool_alloc_aligned(
          &batch->pool, sizeof(native_texture.opaque), 64);
-      struct agx_ptr sampler =
-         agx_pool_alloc_aligned(&batch->pool, sampler_size, 64);
+      struct agx_ptr sampler = agx_pool_alloc_aligned(
+         &batch->pool, sampler_count * sampler_size, 64);
       if (!tex_desc.cpu || !tex_desc.gpu || !sampler.cpu || !sampler.gpu ||
           !agx_gallium_pack_g17p_txf_sampler(dev->chip, sampler.cpu)) {
          agx_rejected_unless_oom(batch, "decompression sampler");
          return;
       }
+      if (sampler_count > 1)
+         memcpy((uint8_t *)sampler.cpu + sampler_size, sampler.cpu,
+                sampler_size);
       memcpy(tex_desc.cpu, native_texture.opaque, sizeof(native_texture.opaque));
 
       if (!batch->cdm.bo)
@@ -25314,7 +25713,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          base + ail_get_layer_level_B(layout, layer, level), tile_uncompressed,
          layout->layer_stride_B, layout->compression_layer_stride_B / 8,
          align(level_width_px, tile.width_el), level_width_px, level_height_px,
-         width_tl, height_tl, tile.width_el, tile.height_el,
+         width_tl, height_tl, 0, 0, tile.width_el, tile.height_el,
          ail_metadata_tile(layout).height_el, 0, pack_mode, 0, samples_log2,
          layered ? 1 : 0);
       if (agx_resource_decompresses_in_place(rsrc) && batch->seq &&

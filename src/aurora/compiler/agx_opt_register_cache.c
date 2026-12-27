@@ -424,7 +424,8 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 
             const bool tex_staged = I->agx3_tex_coord_stage ||
                                     I->agx3_tex_coord_component ||
-                                    I->agx3_tex_coord_start;
+                                    I->agx3_tex_coord_start ||
+                                    I->agx3_inline_stage;
             if (all_known && !tex_staged) {
                /* 1. Redundant self-load: destination already holds this value. */
                bool same_dst = true;
@@ -536,20 +537,48 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
             continue;
          }
 
-         /* Non-TPS device/local stores do not touch GPRs or TPS. */
+         /* Non-TPS device/local/image stores and pure staging/publication ops
+          * write no physical GPRs and never touch TPS. */
          if (track_tps &&
              (I->op == AGX_OPCODE_DEVICE_STORE ||
-              I->op == AGX_OPCODE_LOCAL_STORE)) {
+              I->op == AGX_OPCODE_LOCAL_STORE ||
+              I->op == AGX_OPCODE_IMAGE_WRITE ||
+              I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+              I->op == AGX_OPCODE_ST_VARY ||
+              I->op == AGX_OPCODE_ST_VARY_MUL_AGX3 ||
+              I->op == AGX_OPCODE_ST_VARY_FMA_AGX3)) {
             continue;
          }
 
-         /* Non-TPS device/local loads write only their explicit destination
-          * register and never alias TPS. */
+         /* Non-TPS loads, safe texture/image reads, and scalar input reads
+          * write only their explicit destination registers and never alias TPS.
+          * Cube samples, 2D-MS-array fetches, runtime-offset 2D-array samples,
+          * and min-LOD samples may clobber undeclared scratch GPRs during
+          * packing, so keep resetting the physical-copy table across those. */
+         const bool safe_tex_read =
+            ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+              I->op == AGX_OPCODE_IMAGE_LOAD) &&
+             I->dim != AGX_DIM_2D_MS_ARRAY) ||
+            (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->dim != AGX_DIM_CUBE &&
+             I->dim != AGX_DIM_CUBE_ARRAY &&
+             !(I->dim == AGX_DIM_2D_ARRAY && I->offset && !I->offset_xyz) &&
+             I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN);
          if (track_tps &&
              (I->op == AGX_OPCODE_DEVICE_LOAD ||
-              I->op == AGX_OPCODE_LOCAL_LOAD)) {
+              I->op == AGX_OPCODE_LOCAL_LOAD ||
+              safe_tex_read ||
+              I->op == AGX_OPCODE_ITER ||
+              I->op == AGX_OPCODE_ITERPROJ ||
+              I->op == AGX_OPCODE_LDCF ||
+              I->op == AGX_OPCODE_GET_SR ||
+              I->op == AGX_OPCODE_LD_TILE)) {
             agx_foreach_dest(I, d) {
                const agx_index dest = I->dest[d];
+               if (agx_is_null(dest))
+                  continue;
                const unsigned n = agx_index_size_16(dest);
                if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
                    dest.value + n > AGX_NUM_REGS) {
@@ -593,7 +622,8 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
             count >= 1 && count <= 4 && dst.value + count <= AGX_NUM_REGS;
          const bool tex_staged = I->agx3_tex_coord_stage ||
                                  I->agx3_tex_coord_component ||
-                                 I->agx3_tex_coord_start;
+                                 I->agx3_tex_coord_start ||
+                                 I->agx3_inline_stage;
 
          if (plain_dst && I->op == AGX_OPCODE_MOV_IMM && count <= 2) {
             for (unsigned c = 0; c < count; ++c)
@@ -2047,6 +2077,176 @@ agx_alu_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
 }
 
 static bool
+agx_mem_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
+                               unsigned s, unsigned dst_reg, unsigned src_reg,
+                               unsigned count)
+{
+   if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start || I->agx3_inline_stage)
+      return false;
+
+   const bool is_dev_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+   const bool is_dev_store = I->op == AGX_OPCODE_DEVICE_STORE;
+   const bool is_loc_load = I->op == AGX_OPCODE_LOCAL_LOAD;
+   const bool is_loc_store = I->op == AGX_OPCODE_LOCAL_STORE;
+   if (!is_dev_load && !is_dev_store && !is_loc_load && !is_loc_store)
+      return false;
+
+   if (!agx_bank_compatible(ctx, src_reg, dst_reg))
+      return false;
+
+   if (is_dev_load || is_dev_store) {
+      const unsigned idx_slot = is_dev_store ? 2u : 1u;
+      if (s == idx_slot) {
+         /* Device memory register indices must be even-aligned and within the
+          * target's register file. Preserve AGX3B vertex r0 position index. */
+         const unsigned limit = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+                                   ? AGX3B_NUM_REGS
+                                   : AGX3C_NUM_REGS;
+         if ((src_reg & 1u) || src_reg >= limit)
+            return false;
+         if (is_dev_load &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             ctx->stage == MESA_SHADER_VERTEX && I->mask == 3 && dst_reg == 0)
+            return false;
+      } else if (is_dev_store && s == 0) {
+         if (I->memory_is_packed || I->src[0].abs || I->src[0].neg)
+            return false;
+         if ((src_reg & 1u) && !(dst_reg & 1u))
+            return false;
+      } else {
+         return false;
+      }
+   } else {
+      if (I->src[s].abs || I->src[s].neg)
+         return false;
+      if (is_loc_store && s == 0) {
+         if (I->memory_is_packed || ((src_reg & 1u) && !(dst_reg & 1u)))
+            return false;
+      }
+   }
+
+   if (is_dev_load || is_loc_load) {
+      if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
+          I->dest[0].memory)
+         return false;
+      const unsigned dr = I->dest[0].value;
+      const unsigned dn = agx_index_size_16(I->dest[0]);
+      if (agx_regs_overlap(dr, dn, dst_reg, count) ||
+          agx_regs_overlap(dr, dn, src_reg, count))
+         return false;
+   }
+
+   agx_foreach_reg_src(I, t) {
+      if (t == s)
+         continue;
+      const unsigned r = I->src[t].value;
+      const unsigned rn = agx_index_size_16(I->src[t]);
+      if (agx_regs_overlap(r, rn, dst_reg, count) ||
+          agx_regs_overlap(r, rn, src_reg, count))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+agx_is_sync_load_op(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_GET_SR || I->op == AGX_OPCODE_LDCF;
+}
+
+static bool
+agx_is_async_coalesceable_load_op(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+      return I->mask == 0x1;
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_ITER:
+   case AGX_OPCODE_ITERPROJ:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx_is_coalesceable_load_op(const agx_instr *I)
+{
+   return agx_is_sync_load_op(I) || agx_is_async_coalesceable_load_op(I);
+}
+
+static bool
+agx_is_wait_carrying_alu_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_CONVERT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Deleting `r_dst = mov r_tmp.discard` after an asynchronous load delays
+ * retiring that load's scoreboard wait from the copy to the first consumer of
+ * r_dst. Only coalesce when an in-block wait-carrying scalar ALU op consumes
+ * r_dst before any intervening async/barrier/control-flow op that could force
+ * a standalone wait carrier. */
+static bool
+agx_async_copy_wait_retires_cleanly(const agx_block *block,
+                                    const agx_instr *copy, unsigned dst_reg,
+                                    unsigned count)
+{
+   for (const struct list_head *n = copy->link.next;
+        n != &block->instructions; n = n->next) {
+      const agx_instr *U = list_entry(n, const agx_instr, link);
+      bool reads_dst = false;
+      agx_foreach_reg_src(U, s) {
+         if (agx_regs_overlap(U->src[s].value, agx_index_size_16(U->src[s]),
+                              dst_reg, count)) {
+            reads_dst = true;
+            break;
+         }
+      }
+      if (reads_dst) {
+         return agx_is_wait_carrying_alu_op(U->op) &&
+                !U->agx3_tex_coord_stage && !U->agx3_tex_coord_component &&
+                !U->agx3_tex_coord_start && !U->agx3_inline_stage;
+      }
+
+      agx_foreach_dest(U, d) {
+         if (agx_is_null(U->dest[d]))
+            continue;
+         if (U->dest[d].type == AGX_INDEX_REGISTER && !U->dest[d].memory &&
+             agx_regs_overlap(U->dest[d].value, agx_index_size_16(U->dest[d]),
+                              dst_reg, count))
+            return false;
+      }
+
+      if (!agx_is_plain_alu_op(U->op) && U->op != AGX_OPCODE_MOV &&
+          U->op != AGX_OPCODE_MOV_IMM)
+         return false;
+   }
+
+   return false;
+}
+
+static bool
 agx_def_can_coalesce_to_copy(const agx_context *ctx, const agx_instr *P,
                              unsigned old_dst, unsigned new_dst, unsigned count)
 {
@@ -2054,13 +2254,17 @@ agx_def_can_coalesce_to_copy(const agx_context *ctx, const agx_instr *P,
        P->agx3_tex_coord_start || P->agx3_inline_stage || P->nr_dests != 1)
       return false;
 
-   if (P->op != AGX_OPCODE_MOV_IMM && !agx_is_plain_alu_op(P->op))
+   const bool is_load = agx_is_coalesceable_load_op(P);
+   if (P->op != AGX_OPCODE_MOV_IMM && !agx_is_plain_alu_op(P->op) && !is_load)
       return false;
 
    const agx_index dst = P->dest[0];
    if (dst.type != AGX_INDEX_REGISTER || dst.memory || dst.abs || dst.neg ||
        agx_channels(dst) != 1 || dst.value != old_dst ||
        agx_index_size_16(dst) != count)
+      return false;
+
+   if (is_load && (old_dst & 1u) == 0 && (new_dst & 1u) != 0)
       return false;
 
    if (P->op != AGX_OPCODE_MOV_IMM) {
@@ -2128,6 +2332,13 @@ agx_opt_postra_dead_copies(agx_context *ctx)
    if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
       return 0;
 
+   /* Preserve exact post-RA instruction shapes expected by AGX3 end-of-tile
+    * block-store matchers (e.g. layered RT0 EOT get_sr + mov sequences). */
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)
+         return 0;
+   }
+
    unsigned removed = 0;
    struct agx_dead_copy_entry copies[AGX_NUM_REGS];
    struct agx_dead_def_entry defs[AGX_NUM_REGS];
@@ -2145,10 +2356,11 @@ agx_opt_postra_dead_copies(agx_context *ctx)
          bool stack_is_store = false;
          uint32_t tps_half = 0;
          unsigned stack_count = 0;
-         const bool is_stack_store =
+         const bool is_static_stack =
             agx_is_static_scalar_stack_op(I, &stack_is_store, &tps_half,
-                                          &stack_count) &&
-            stack_is_store;
+                                          &stack_count);
+         const bool is_stack_store = is_static_stack && stack_is_store;
+         const bool is_stack_load = is_static_stack && !stack_is_store;
 
          unsigned copy_dst = 0, copy_src = 0, copy_count = 0;
          const bool is_copy =
@@ -2177,6 +2389,8 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                         e.src < 192 || e.dst >= 192)) {
                can_forward = true;
             } else if (agx_alu_accepts_forwarded_copy(ctx, I, s, e.dst, e.src,
+                                                      e.count) ||
+                       agx_mem_accepts_forwarded_copy(ctx, I, s, e.dst, e.src,
                                                       e.count)) {
                can_forward = true;
             }
@@ -2208,16 +2422,24 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             continue;
 
          /* 2. Backward def-to-copy coalescing: if I is `r_dst = mov r_tmp.discard`
-          * and r_tmp was defined by a tracked single-dest ALU/MOV_IMM P with no
-          * intervening touch of r_tmp or r_dst, redirect P straight to r_dst. */
+          * and r_tmp was defined by a tracked single-dest ALU/MOV_IMM/load P
+          * with no intervening touch of r_tmp or r_dst, redirect P straight to
+          * r_dst. For load/input producers, also require P itself did not read
+          * r_dst (`last_touch < d.seq`), and for async loads require an
+          * in-block wait-carrying ALU consumer to retire the wait cleanly. */
          if (is_copy && I->src[0].discard) {
             struct agx_dead_def_entry d = defs[copy_src];
             if (d.def && d.dst == copy_src && d.count == copy_count &&
                 agx_def_can_coalesce_to_copy(ctx, d.def, copy_src, copy_dst,
                                              copy_count)) {
-               bool dst_clean = true;
-               for (unsigned c = 0; c < copy_count; ++c) {
-                  if (last_touch[copy_dst + c] > d.seq) {
+               const bool is_load_def = agx_is_coalesceable_load_op(d.def);
+               bool dst_clean =
+                  !agx_is_async_coalesceable_load_op(d.def) ||
+                  agx_async_copy_wait_retires_cleanly(block, I, copy_dst,
+                                                      copy_count);
+               for (unsigned c = 0; dst_clean && c < copy_count; ++c) {
+                  if (is_load_def ? (last_touch[copy_dst + c] >= d.seq)
+                                  : (last_touch[copy_dst + c] > d.seq)) {
                      dst_clean = false;
                      break;
                   }
@@ -2261,14 +2483,37 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             agx_kill_def_touching(defs, r, rn);
          }
 
-         /* Conservatively reset across texture/image/barrier/call/non-plain
-          * ops that may clobber undeclared scratch or control-flow state. */
+         /* Conservatively reset across scratch-using texture/image/barrier/
+          * call/non-plain ops that may clobber undeclared scratch or
+          * control-flow state. */
          const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
-         if (!is_stack_store &&
-             I->op != AGX_OPCODE_DEVICE_STORE &&
-             I->op != AGX_OPCODE_LOCAL_STORE &&
-             I->op != AGX_OPCODE_DEVICE_LOAD &&
-             I->op != AGX_OPCODE_LOCAL_LOAD &&
+         const bool safe_non_alu =
+            is_stack_store || is_stack_load ||
+            I->op == AGX_OPCODE_DEVICE_STORE ||
+            I->op == AGX_OPCODE_LOCAL_STORE ||
+            I->op == AGX_OPCODE_IMAGE_WRITE ||
+            I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+            I->op == AGX_OPCODE_ST_VARY ||
+            I->op == AGX_OPCODE_ST_VARY_MUL_AGX3 ||
+            I->op == AGX_OPCODE_ST_VARY_FMA_AGX3 ||
+            I->op == AGX_OPCODE_DEVICE_LOAD ||
+            I->op == AGX_OPCODE_LOCAL_LOAD ||
+            I->op == AGX_OPCODE_GET_SR ||
+            I->op == AGX_OPCODE_LDCF ||
+            I->op == AGX_OPCODE_ITER ||
+            I->op == AGX_OPCODE_ITERPROJ ||
+            I->op == AGX_OPCODE_LD_TILE ||
+            ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+              I->op == AGX_OPCODE_IMAGE_LOAD) &&
+             I->dim != AGX_DIM_2D_MS_ARRAY) ||
+            (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->dim != AGX_DIM_CUBE &&
+             I->dim != AGX_DIM_CUBE_ARRAY &&
+             !(I->dim == AGX_DIM_2D_ARRAY && I->offset && !I->offset_xyz) &&
+             I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+             I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN);
+         if (!safe_non_alu &&
              (!info->can_eliminate || !info->can_reorder ||
               info->schedule_class != AGX_SCHEDULE_CLASS_NONE ||
               I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -2282,6 +2527,8 @@ agx_opt_postra_dead_copies(agx_context *ctx)
          /* Invalidate any tracked copy or def whose register is overwritten. */
          agx_foreach_dest(I, d) {
             const agx_index dest = I->dest[d];
+            if (agx_is_null(dest))
+               continue;
             const unsigned n = agx_index_size_16(dest);
             if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
                 dest.value + n > AGX_NUM_REGS) {
@@ -2303,7 +2550,9 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                .count = (uint8_t)copy_count,
             };
          } else if (I->nr_dests == 1 &&
-                    (I->op == AGX_OPCODE_MOV_IMM || agx_is_plain_alu_op(I->op)) &&
+                    (I->op == AGX_OPCODE_MOV_IMM ||
+                     agx_is_plain_alu_op(I->op) ||
+                     agx_is_coalesceable_load_op(I)) &&
                     !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
                     !I->agx3_tex_coord_start && !I->agx3_inline_stage &&
                     I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory &&

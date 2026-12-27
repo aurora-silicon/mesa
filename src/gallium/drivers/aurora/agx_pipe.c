@@ -464,11 +464,34 @@ agx_video_interchange_stride_B(const struct agx_resource *rsrc)
 }
 
 static bool
+agx_screen_bo_make_shared(struct agx_screen *screen, struct agx_bo *bo)
+{
+   /* agx_bo_make_shared() reads bo->writer and exports its syncobj. Hold
+    * screen->destroy_lock across that export so agx_destroy_context() cannot
+    * concurrently destroy or recycle the writer's batch syncobj. Lock order
+    * (destroy_lock -> bo_map_lock) matches agx_destroy_context(). */
+   u_rwlock_rdlock(&screen->destroy_lock);
+   bool ok = agx_bo_make_shared(&screen->dev, bo);
+   u_rwlock_rdunlock(&screen->destroy_lock);
+   return ok;
+}
+
+static int
+agx_screen_bo_export(struct agx_screen *screen, struct agx_bo *bo)
+{
+   u_rwlock_rdlock(&screen->destroy_lock);
+   int fd = agx_bo_export(&screen->dev, bo);
+   u_rwlock_rdunlock(&screen->destroy_lock);
+   return fd;
+}
+
+static bool
 agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
                         struct pipe_resource *pt, struct winsys_handle *handle,
                         unsigned usage)
 {
-   struct agx_device *dev = agx_device(pscreen);
+   struct agx_screen *screen = agx_screen(pscreen);
+   struct agx_device *dev = &screen->dev;
    struct pipe_resource *cur = pt;
 
    if (ctx)
@@ -502,11 +525,11 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
          if (!renderonly_get_handle(rsrc->scanout, handle))
             return false;
       } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
-         if (!agx_bo_make_shared(dev, src_bo))
+         if (!agx_screen_bo_make_shared(screen, src_bo))
             return false;
          handle->handle = src_bo->handle;
       } else if (handle->type == WINSYS_HANDLE_TYPE_FD) {
-         int fd = agx_bo_export(dev, src_bo);
+         int fd = agx_screen_bo_export(screen, src_bo);
          if (fd < 0)
             return false;
          handle->handle = fd;
@@ -540,13 +563,13 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
       rsrc_debug(rsrc, "Get handle: %p (KMS)\n", rsrc);
 
       /* BO must be considered shared at this point. */
-      if (!agx_bo_make_shared(dev, rsrc->bo))
+      if (!agx_screen_bo_make_shared(screen, rsrc->bo))
          return false;
 
       rsrc->base.is_shared = true;
       handle->handle = rsrc->bo->handle;
    } else if (handle->type == WINSYS_HANDLE_TYPE_FD) {
-      int fd = agx_bo_export(dev, rsrc->bo);
+      int fd = agx_screen_bo_export(screen, rsrc->bo);
 
       if (fd < 0)
          return false;
@@ -1625,7 +1648,7 @@ static bool
 agx_cpu_write_needs_server_wait(struct agx_context *ctx, struct agx_bo *bo)
 {
    return ctx->in_sync_fd >= 0 &&
-          ((bo->flags & AGX_BO_SHARED) ||
+          (agx_bo_is_shared(bo) ||
            agx_bo_has_other_user(bo, ctx->bo_user)) &&
           agx_has_pending_server_wait(ctx);
 }
@@ -1670,6 +1693,7 @@ static void
 agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
                         bool write)
 {
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_bo *bos[2] = {rsrc->bo,
                             rsrc->separate_stencil ? rsrc->separate_stencil->bo
@@ -1680,17 +1704,45 @@ agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
       if (!bo)
          continue;
 
-      const uint64_t writer = p_atomic_read(&bo->writer);
-      if (writer && agx_bo_writer_queue(writer) != ctx->queue_id) {
-         uint32_t syncobj = agx_bo_writer_syncobj(writer);
-         int ret;
-         do {
-            ret = drmSyncobjWait(dev->fd, &syncobj, 1, INT64_MAX,
-                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-         } while (ret == -EINTR);
+      const uint64_t initial_writer = p_atomic_read(&bo->writer);
+      if (initial_writer &&
+          agx_bo_writer_queue(initial_writer) != ctx->queue_id) {
+         uint32_t wait_syncobj = 0;
+         bool pooled = false;
+
+         /* Hold screen->destroy_lock while cloning the foreign context's
+          * batch syncobj into a private pooled handle so concurrent context
+          * destruction cannot destroy or reuse the handle underneath the wait.
+          * Release the lock before the potentially blocking wait. */
+         u_rwlock_rdlock(&screen->destroy_lock);
+         const uint64_t writer = p_atomic_read(&bo->writer);
+         if (writer && agx_bo_writer_queue(writer) != ctx->queue_id) {
+            uint32_t syncobj = agx_bo_writer_syncobj(writer);
+            uint32_t tmp = 0;
+            if (agx_acquire_submit_syncobj(screen, &tmp) == 0) {
+               if (drmSyncobjTransfer(dev->fd, tmp, 0, syncobj, 0, 0) == 0) {
+                  wait_syncobj = tmp;
+                  pooled = true;
+               } else {
+                  agx_recycle_submit_syncobj(screen, tmp);
+               }
+            }
+            if (!pooled) {
+               agx_syncobj_wait_retry(dev->fd, &syncobj, 1, INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            }
+         }
+         u_rwlock_rdunlock(&screen->destroy_lock);
+
+         if (pooled) {
+            agx_syncobj_wait_retry(dev->fd, &wait_syncobj, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            agx_recycle_submit_syncobj(screen, wait_syncobj);
+         }
       }
 
-      if ((bo->flags & AGX_BO_SHARED) && bo->prime_fd >= 0) {
+      const bool shared = agx_bo_is_shared(bo);
+      if (shared && bo->prime_fd >= 0) {
          const uint64_t rw = write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
          struct dma_buf_sync sync = {
             .flags = DMA_BUF_SYNC_START | rw,
@@ -1701,7 +1753,7 @@ agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
          }
       }
 
-      if (write && (bo->flags & AGX_BO_SHARED))
+      if (write && shared)
          agx_sync_server_wait(ctx, bo);
    }
 }
@@ -2095,6 +2147,18 @@ agx_alloc_transfer(struct agx_context *ctx, unsigned usage)
    return slab_zalloc(&ctx->transfer_pool);
 }
 
+static void
+agx_free_transfer_on_map_fail(struct agx_context *ctx,
+                              struct agx_transfer *transfer, unsigned usage)
+{
+   if (usage & PIPE_MAP_THREAD_SAFE)
+      FREE(transfer);
+   else if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC)
+      slab_free(&ctx->transfer_pool_unsync, transfer);
+   else
+      slab_free(&ctx->transfer_pool, transfer);
+}
+
 /* st/mesa sets PIPE_BIND_RENDER_TARGET on every renderable GL texture
  * (including R8/RGBA8 glyph caches), so small upload-heavy GL textures start
  * compressed on Gen9. Once a small single-context private Gen9 2D colour
@@ -2381,6 +2445,12 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          rsrc->layout.format, transfer->base.b.stride, box->height);
 
       transfer->map = calloc(transfer->base.b.layer_stride, box->depth);
+      if (unlikely(!transfer->map)) {
+         *out_transfer = NULL;
+         pipe_resource_reference(&transfer->base.b.resource, NULL);
+         agx_free_transfer_on_map_fail(ctx, transfer, usage);
+         return NULL;
+      }
 
       if ((usage & PIPE_MAP_READ) && agx_resource_valid(rsrc, level)) {
          for (unsigned z = 0; z < box->depth; ++z) {
@@ -4373,6 +4443,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    p_atomic_inc(&screen->num_contexts);
    ctx->last_screen_desc_gen =
       p_atomic_read(&agx_screen(screen)->desc_generation);
+   ctx->last_shader_delete_gen =
+      p_atomic_read(&agx_screen(screen)->shader_delete_gen);
 
    if (!(flags & PIPE_CONTEXT_PREFER_THREADED) ||
        (flags & PIPE_CONTEXT_COMPUTE_ONLY))

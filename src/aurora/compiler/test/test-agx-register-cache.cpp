@@ -1777,3 +1777,228 @@ TEST(RegisterCache, PostRaDeadCopiesPreserveTrialAllowance)
    cand_bloated.postra_dead_copies_removed = 4;
    EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand_bloated));
 }
+
+TEST(RegisterCache, PostRaDeadCopiesForwardIntoMemoryAndAcrossFills)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      auto hreg = [](unsigned r) { return agx_register(r, AGX_SIZE_16); };
+
+      /* Dead copies into LOCAL_LOAD index, LOCAL_STORE data, DEVICE_LOAD index
+       * (preserving .abs unsigned modifier), DEVICE_STORE data, and across an
+       * unrelated STACK_LOAD should all forward cleanly and pack/transcode. */
+      agx_index ll_dst = reg(60);
+      ll_dst.channels_m1 = 1;
+      agx_bitop_to(b, hreg(35), hreg(20), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ll = agx_local_load_to(
+         b, ll_dst, agx_immediate(4), hreg(35), AGX_FORMAT_I32, 0x3);
+
+      agx_bitop_to(b, reg(36), reg(22), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ls = agx_local_store(
+         b, reg(36), agx_immediate(8), hreg(20), AGX_FORMAT_I32, 0x1);
+
+      agx_bitop_to(b, reg(38), reg(24), agx_zero(), UTIL_LUT2(a));
+      agx_stack_load_to(b, reg(50), agx_immediate(0), AGX_FORMAT_I32, 0x1);
+      agx_index idx = reg(38);
+      idx.abs = true;
+      agx_instr *dl = agx_device_load_to(
+         b, reg(52), agx_uniform(0, AGX_SIZE_64), idx, AGX_FORMAT_I32, 0x1, 0,
+         0);
+
+      agx_bitop_to(b, reg(40), reg(26), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ds = agx_device_store(
+         b, reg(40), agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+         AGX_FORMAT_I32, 0x1, 0, 0);
+
+      /* Safety guard: DEVICE_LOAD register index must remain even-aligned, so
+       * forwarding from odd half r21 (half 21) into r42 must be refused. */
+      agx_bitop_to(b, hreg(42), hreg(21), agx_zero(), UTIL_LUT2(a));
+      agx_instr *dl_odd = agx_device_load_to(
+         b, reg(54), agx_uniform(0, AGX_SIZE_64), hreg(42), AGX_FORMAT_I32,
+         0x1, 0, 0);
+
+      /* Safety guard: LOCAL_LOAD whose dest overlaps copy source must not
+       * forward. */
+      agx_bitop_to(b, hreg(44), hreg(56), agx_zero(), UTIL_LUT2(a));
+      agx_instr *ll_overlap = agx_local_load_to(
+         b, reg(56), agx_immediate(4), hreg(44), AGX_FORMAT_I32, 0x1);
+
+      agx_fadd_to(b, reg(70), reg(60), reg(62));
+      agx_fadd_to(b, reg(72), reg(50), reg(52));
+      agx_fadd_to(b, reg(74), reg(54), reg(56));
+      agx_fadd_to(b, reg(76), reg(70), reg(72));
+      agx_fadd_to(b, reg(78), reg(76), reg(74));
+      agx_stop(b);
+
+      agx_compute_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 4u);
+      EXPECT_EQ(ll->src[1].value, 20u);
+      EXPECT_EQ(ls->src[0].value, 22u);
+      EXPECT_EQ(dl->src[1].value, 24u);
+      EXPECT_TRUE(dl->src[1].abs);
+      EXPECT_EQ(ds->src[0].value, 26u);
+      EXPECT_EQ(dl_odd->src[1].value, 42u);
+      EXPECT_EQ(ll_overlap->src[1].value, 44u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST(RegisterCache, RedundantCopiesAcrossSafeTextureOps)
+{
+   /* Plain 2D TEXTURE_LOAD and non-scratch 2D TEXTURE_SAMPLE write only their
+    * explicit destination registers on AGX3, so redundant physical copies of
+    * unrelated registers (such as bindless descriptor high-word zero) are
+    * eliminated across them, while CUBE samples and 2D_MS_ARRAY loads still
+    * reset the physical-copy table. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_mov_imm_to(b, reg(20), 0u);
+      agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+      agx_texture_load_to(b, reg(12), reg(0), agx_immediate(0),
+                          agx_immediate(0), reg(10), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                          false, false);
+      /* Redundant copy across safe 2D TEXTURE_LOAD: must be removed. */
+      agx_instr *dup_after_load =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+      agx_texture_sample_to(b, reg(14), reg(0), agx_immediate(0),
+                            agx_immediate(0), reg(10), agx_immediate(0),
+                            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1,
+                            false, false, false, AGX_GATHER_NONE, false);
+      /* Redundant copy across safe 2D TEXTURE_SAMPLE: must be removed. */
+      agx_instr *dup_after_sample =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 1: CUBE sample may clobber scratch GPRs -> must keep. */
+      agx_texture_sample_to(b, reg(16), reg(0), agx_immediate(0),
+                            agx_immediate(0), reg(10), agx_immediate(0),
+                            agx_null(), AGX_DIM_CUBE, AGX_LOD_MODE_AUTO_LOD,
+                            0x1, false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *after_cube =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 2: 2D_MS_ARRAY load may clobber scratch GPRs -> must keep. */
+      agx_texture_load_to(b, reg(18), reg(0), agx_immediate(0),
+                          agx_immediate(0), reg(10), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D_MS_ARRAY,
+                          AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      agx_instr *after_ms_array =
+         agx_bitop_to(b, reg(10), reg(20), agx_zero(), UTIL_LUT2(a));
+
+      agx_unit_test(b, reg(10));
+      agx_unit_test(b, reg(12));
+      agx_unit_test(b, reg(14));
+      agx_unit_test(b, reg(16));
+      agx_unit_test(b, reg(18));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+
+      bool saw_dup_load = false, saw_dup_sample = false;
+      bool saw_cube = false, saw_ms_array = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I == dup_after_load)
+            saw_dup_load = true;
+         if (I == dup_after_sample)
+            saw_dup_sample = true;
+         if (I == after_cube)
+            saw_cube = true;
+         if (I == after_ms_array)
+            saw_ms_array = true;
+      }
+      EXPECT_FALSE(saw_dup_load);
+      EXPECT_FALSE(saw_dup_sample);
+      EXPECT_TRUE(saw_cube);
+      EXPECT_TRUE(saw_ms_array);
+   }
+}
+
+TEST(RegisterCache, PostraBackwardLoadCoalescing)
+{
+   /* 1. Sync loads (GET_SR) coalesce unconditionally even when live-out;
+    *    async loads (STACK_LOAD) coalesce only when an in-block wait-carrying
+    *    scalar ALU consumer retires the wait without an intervening async op;
+    *    live-out async loads and producers that read copy_dst stay intact. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      /* Sync producer (GET_SR) -> dead copy, live-out: MUST coalesce to r4. */
+      agx_instr *sr =
+         agx_get_sr_to(b, reg(2), AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_bitop_to(b, reg(4), reg(2), agx_zero(), UTIL_LUT2(a));
+
+      /* Async producer (STACK_LOAD) -> dead copy -> scalar ALU: MUST coalesce to r8. */
+      agx_instr *sl_alu =
+         agx_stack_load_to(b, reg(6), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(8), reg(6), agx_zero(), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), reg(4), 0);
+
+      /* Contrasting 1: Async producer -> dead copy -> block exit (stop):
+       * MUST NOT coalesce (would force a wait carrier at block exit). */
+      agx_instr *sl_exit =
+         agx_stack_load_to(b, reg(12), agx_immediate(4), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(14), reg(12), agx_zero(), UTIL_LUT2(a));
+
+      /* Contrasting 2: Async producer -> dead copy -> intervening barrier
+       * -> scalar ALU: MUST NOT coalesce or forward across the barrier. */
+      agx_instr *sl_inter =
+         agx_stack_load_to(b, reg(16), agx_immediate(8), AGX_FORMAT_I32, 1);
+      agx_bitop_to(b, reg(18), reg(16), agx_zero(), UTIL_LUT2(a));
+      agx_threadgroup_barrier(b);
+      agx_iadd_to(b, reg(22), reg(18), reg(10), 0);
+
+      agx_stack_store(b, reg(10), agx_immediate(16), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(14), agx_immediate(20), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(22), agx_immediate(24), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      agx_compute_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 2u);
+      EXPECT_EQ(sr->dest[0].value, 4u);
+      EXPECT_EQ(sl_alu->dest[0].value, 8u);
+      EXPECT_EQ(sl_exit->dest[0].value, 12u);
+      EXPECT_EQ(sl_inter->dest[0].value, 16u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}

@@ -446,6 +446,10 @@ struct hk_rt_callable_context {
 /* A callable return record precedes the callee's scratch frame: resume pc and
  * caller stack pointer. */
 #define HK_RT_CALLABLE_RETURN_SIZE 16
+static_assert(HK_RT_CALLABLE_RETURN_SIZE == HK_RT_RETURN_RECORD_SIZE,
+              "callable return record size mismatch");
+
+static uint32_t hk_rt_cont_part_frame(nir_shader *part);
 
 struct hk_rt_const_slice {
    uint32_t offset;
@@ -1146,8 +1150,10 @@ hk_rt_call_function(nir_builder *b, struct hk_rt_compiler *compiler,
    case MESA_SHADER_CALLABLE:
       compiler->sizes.callable =
          MAX2(compiler->sizes.callable,
-              stage->scratch_size + (compiler->callable_dispatch
-                 ? HK_RT_CALLABLE_RETURN_SIZE : 0));
+              compiler->callable_dispatch
+                 ? ALIGN_POT(stage->scratch_size, 16) +
+                      HK_RT_CALLABLE_RETURN_SIZE
+                 : stage->scratch_size);
       break;
    default:
       UNREACHABLE("Invalid ray tracing stage");
@@ -1869,6 +1875,10 @@ hk_callable_context(nir_builder *b, struct hk_rt_compiler *compiler)
       nir_shader **resumes = NULL;
       unsigned count = 0;
       nir_lower_shader_calls(entry, &options, &resumes, &count, ctx);
+      uint32_t frame = 0;
+      for (unsigned j = 0; j <= count; ++j)
+         frame = MAX2(frame, hk_rt_cont_part_frame(j ? resumes[j - 1] : entry));
+      frame = ALIGN_POT(frame, 16);
       unsigned first = util_dynarray_num_elements(&ctx->parts,
                                                   struct hk_rt_callable_part *) + 1;
       _mesa_hash_table_insert(ctx->entries, stage, (void *)(uintptr_t)first);
@@ -1880,6 +1890,7 @@ hk_callable_context(nir_builder *b, struct hk_rt_compiler *compiler)
             .context = ctx, .pc = first + j, .resume_base = first + 1,
          };
          assert(!j || hk_rt_resumes_from_frame(part->nir));
+         part->nir->scratch_size = frame;
          util_dynarray_append(&ctx->parts, part);
          _mesa_hash_table_insert(compiler->callable_parts, part->nir, part);
       }
@@ -6253,10 +6264,10 @@ hk_rt_estimate_stack_size(const struct hk_rt_compiler *compiler,
          break;
       case MESA_SHADER_CALLABLE:
          sizes.callable = MAX2(sizes.callable,
-                               stage->scratch_size +
-                                  (compiler->callable_dispatch
-                                      ? HK_RT_CALLABLE_RETURN_SIZE
-                                      : 0));
+                               compiler->callable_dispatch
+                                  ? ALIGN_POT(stage->scratch_size, 16) +
+                                       HK_RT_CALLABLE_RETURN_SIZE
+                                  : stage->scratch_size);
          break;
       default:
          break;

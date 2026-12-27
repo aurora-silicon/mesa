@@ -238,6 +238,41 @@ libagx_dgc_index_size(uint32_t type, bool dxgi)
 }
 
 /*
+ * Decode a VkBindIndexBufferIndirectCommandEXT token into a validated 48-bit
+ * address, element-aligned byte size, index byte width (1, 2, or 4), and
+ * whether the address violates element alignment. Invalid index types or
+ * null/out-of-VA-range addresses normalize to (0, 0, 4, false) so direct VDM
+ * binding uses the zero page without allocating geometry heap space.
+ */
+static inline void
+libagx_dgc_index_token_info(CONST uint32_t *token, bool dxgi,
+                            uint64_t *address_out, uint32_t *size_B_out,
+                            uint32_t *index_B_out, bool *misaligned_out)
+{
+   const uint64_t va_limit = (uint64_t)1u << 48;
+   uint64_t address = libagx_dgc_load_u64(token);
+   uint32_t size_B = token[2];
+   uint32_t index_B = libagx_dgc_index_size(token[3], dxgi);
+
+   if (index_B == 0u || address == 0u || address >= va_limit) {
+      *address_out = 0u;
+      *size_B_out = 0u;
+      *index_B_out = 4u;
+      *misaligned_out = false;
+      return;
+   }
+
+   if ((uint64_t)size_B > va_limit - address)
+      size_B = (uint32_t)(va_limit - address);
+   size_B &= ~(index_B - 1u);
+
+   *address_out = address;
+   *size_B_out = size_B;
+   *index_B_out = index_B;
+   *misaligned_out = index_B > 1u && (address & (index_B - 1u)) != 0u;
+}
+
+/*
  * One index of the 32-bit list a token's indices are widened to. An index past
  * the end of the buffer reads zero, and so does every index of a null buffer.
  * A widened restart index has to stay one.
@@ -261,10 +296,13 @@ libagx_dgc_widen_index(uint64_t address, uint32_t size_el, uint32_t index_B,
 
 /*
  * GPU-built AGX3+ graphics generated commands: one batched pre-graphics
- * compute launch expands per-sequence root tables (when direct-push is not
- * eligible), per-sequence VS and FS Ioto programs, per-sequence FS PPP records
- * and the VDM sub-stream records ONLY for `0 <= seq < *sequenceCount`, ending
- * the sub-stream with a returning VDM Stream Link at `seq == count`.
+ * compute launch compacts non-empty active sequences (0 <= seq < *sequenceCount
+ * with count != 0 && instanceCount != 0) per 32-sequence workgroup chunk into
+ * GPU-local root tables (when direct-push is not eligible), per-sequence VS
+ * and FS Ioto programs, per-sequence FS PPP records, and tightly packed VDM
+ * sub-stream records. Each active chunk ends with a VDM Stream Link to the
+ * next chunk or directly to return_link_compact on the last active chunk (and
+ * empty chunks collapse to a single 8-byte Stream Link at offset 0).
  */
 #define LIBAGX_DGC_IOTO_MAX_RELOCS 16u
 #define LIBAGX_DGC_VDM_WG_SIZE     32u
@@ -324,6 +362,9 @@ static_assert(sizeof(struct libagx_dgc_fs_desc) ==
 
 struct libagx_dgc_vdm_desc {
    uint64_t sub_vdm;
+   /* Compact VDM address of chunk 0 (`sub_vdm` in compact stream-link space);
+    * chunk `w` starts at `sub_vdm_compact + w * chunk_vdm_stride_B`. */
+   uint64_t sub_vdm_compact;
    uint64_t vdm_template;
    /* Sequence 0 base VA (not pre-offset by seq_offset). */
    uint64_t in_buffer;
@@ -365,14 +406,15 @@ struct libagx_dgc_vdm_desc {
    uint32_t vdm_fs_ppp_word_off;
    uint32_t vdm_indirect_word_off;
    uint32_t fs_ppp_stride_B;
-   uint32_t _pad;
+   /* Byte stride between per-workgroup VDM chunks inside `sub_vdm`. */
+   uint32_t chunk_vdm_stride_B;
 
    struct libagx_dgc_ioto_reloc vs_relocs[LIBAGX_DGC_IOTO_MAX_RELOCS];
 };
 static_assert((offsetof(struct libagx_dgc_vdm_desc, fs_desc) & 7u) == 0,
               "fs_desc must be 8-byte aligned for atomic lazy-twin patch");
 static_assert(sizeof(struct libagx_dgc_vdm_desc) ==
-                 184 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
+                 192 + 24 * LIBAGX_DGC_IOTO_MAX_RELOCS,
               "DGC VDM descriptor host/device ABI");
 
 struct libagx_dgc_vdm_wg {
@@ -610,37 +652,65 @@ libagx_dgc_vdm_effective_count(CONST struct libagx_dgc_vdm_desc *desc)
 }
 
 static inline void
-libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
-                          CONST struct libagx_dgc_vdm_wg *wgs,
-                          uint32_t wg_count, uint32_t wg_id, uint32_t lid)
+libagx_dgc_vdm_write_stream_link(uint64_t addr, uint64_t target)
 {
-   static_assert(LIBAGX_DGC_VDM_SEQS_PER_WG == LIBAGX_DGC_VDM_WG_SIZE,
-                 "one sequence per thread avoids serial loop overhead");
+   GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)addr;
+   libagx_dgc_store_u32x2(vdm_out, 0x80000000u | (uint32_t)(target >> 32),
+                          (uint32_t)target);
+}
 
-   if (wg_id >= wg_count)
-      return;
+/* Check whether sequence `seq` is within `count` and has non-zero draw count
+ * and instance count (both VkDrawIndirectCommand and VkDrawIndexedIndirectCommand
+ * store vertexCount/indexCount at dword 0 and instanceCount at dword 1). */
+static inline bool
+libagx_dgc_vdm_lane_is_live(CONST struct libagx_dgc_vdm_desc *desc,
+                            uint32_t seq, uint32_t count)
+{
+   if (seq >= count)
+      return false;
 
-   const struct libagx_dgc_vdm_wg wg = wgs[wg_id];
-   CONST struct libagx_dgc_vdm_desc *desc =
-      (CONST struct libagx_dgc_vdm_desc *)(uintptr_t)descs[wg.job_idx];
-   const uint32_t count = libagx_dgc_vdm_effective_count(desc);
+   const uint32_t global_seq = desc->seq_offset + seq;
+   const uint64_t draw_va = desc->in_buffer +
+                            (uint64_t)global_seq * desc->in_stride_B +
+                            desc->action_offset_B;
+   CONST uint32_t *draw_ptr = (CONST uint32_t *)(uintptr_t)draw_va;
+#ifdef __OPENCL_VERSION__
+   const uint2 cnt_inst = vload2(0, draw_ptr);
+   return cnt_inst.x != 0u && cnt_inst.y != 0u;
+#else
+   return draw_ptr[0] != 0u && draw_ptr[1] != 0u;
+#endif
+}
 
-   if (wg.seq_base > count)
-      return;
+static inline void
+libagx_build_dgc_vdm_lane_emit(CONST struct libagx_dgc_vdm_desc *desc,
+                               uint32_t seq_base, uint32_t count, uint32_t lid,
+                               bool live, uint32_t compact_idx,
+                               uint32_t live_count)
+{
+   const uint32_t wg_idx = seq_base / LIBAGX_DGC_VDM_SEQS_PER_WG;
+   const uint64_t chunk_sub_vdm =
+      desc->sub_vdm + (uint64_t)wg_idx * desc->chunk_vdm_stride_B;
 
-   const uint32_t seq = wg.seq_base + lid;
-   if (seq > count)
-      return;
-
-   GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)(
-      desc->sub_vdm + (uint64_t)seq * desc->vdm_record_dwords * 4u);
-
-   if (seq == count) {
-      const uint64_t target = desc->return_link_compact;
-      libagx_dgc_store_u32x2(vdm_out, 0x80000000u | (uint32_t)(target >> 32),
-                             (uint32_t)target);
-      return;
+   if (lid == 0u) {
+      const uint64_t link_addr =
+         chunk_sub_vdm + (uint64_t)live_count * desc->vdm_record_dwords * 4u;
+      const bool is_last_chunk = count - seq_base <= LIBAGX_DGC_VDM_SEQS_PER_WG;
+      const uint64_t target =
+         is_last_chunk
+            ? desc->return_link_compact
+            : (desc->sub_vdm_compact +
+               (uint64_t)(wg_idx + 1u) * desc->chunk_vdm_stride_B);
+      libagx_dgc_vdm_write_stream_link(link_addr, target);
    }
+
+   if (!live)
+      return;
+
+   const uint32_t seq = seq_base + lid;
+   const uint32_t out_slot = seq_base + compact_idx;
+   GLOBAL uint32_t *vdm_out = (GLOBAL uint32_t *)(uintptr_t)(
+      chunk_sub_vdm + (uint64_t)compact_idx * desc->vdm_record_dwords * 4u);
 
    CONST struct libagx_dgc_desc *dgc_desc =
       desc->dgc_desc
@@ -652,6 +722,8 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
          : (CONST struct libagx_dgc_fs_desc *)0;
    CONST uint32_t *vdm_src = (CONST uint32_t *)(uintptr_t)desc->vdm_template;
 
+   /* Input addressing and LIBAGX_DGC_SEQUENCE_INDEX MUST use original seq /
+    * global_seq (never the compacted slot index). */
    const uint32_t global_seq = desc->seq_offset + seq;
    const uint64_t seq_va =
       desc->in_buffer + (uint64_t)global_seq * desc->in_stride_B;
@@ -661,7 +733,7 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
 
    uint64_t seq_root = 0u;
    if (desc->roots_out) {
-      seq_root = desc->roots_out + (uint64_t)seq * desc->root_stride_B;
+      seq_root = desc->roots_out + (uint64_t)out_slot * desc->root_stride_B;
       libagx_dgc_copy_root_and_patch(dgc_desc, seq_ptr, global_seq,
                                      desc->base_root, seq_root,
                                      desc->base_root_size_B);
@@ -669,7 +741,8 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
 
    uint64_t vs_prog_va = 0u;
    if (desc->vs_ioto_out) {
-      vs_prog_va = desc->vs_ioto_out + (uint64_t)seq * desc->vs_ioto_stride_B;
+      vs_prog_va =
+         desc->vs_ioto_out + (uint64_t)out_slot * desc->vs_ioto_stride_B;
       libagx_dgc_copy_and_reloc_ioto(
          vs_prog_va, desc->vs_ioto_template, desc->vs_ioto_copy_dwords,
          desc->vs_relocs, desc->vs_reloc_count, params_va, seq_root, seq_va);
@@ -680,20 +753,21 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
    if (fs) {
       uint64_t fs_root = seq_root;
       if (fs->own_roots_out) {
-         fs_root = fs->own_roots_out + (uint64_t)seq * fs->own_root_stride_B;
+         fs_root =
+            fs->own_roots_out + (uint64_t)out_slot * fs->own_root_stride_B;
          libagx_dgc_copy_root_and_patch(dgc_desc, seq_ptr, global_seq,
                                         fs->own_base_root, fs_root,
                                         fs->own_root_size_B);
       }
 
       const uint64_t fs_prog_va =
-         fs->ioto_out + (uint64_t)seq * fs->ioto_stride_B;
+         fs->ioto_out + (uint64_t)out_slot * fs->ioto_stride_B;
       libagx_dgc_copy_and_reloc_ioto(fs_prog_va, fs->ioto_template,
                                      fs->ioto_copy_dwords, fs->relocs,
                                      fs->reloc_count, params_va, fs_root,
                                      seq_va);
 
-      const uint64_t ppp_off_B = (uint64_t)seq * desc->fs_ppp_stride_B;
+      const uint64_t ppp_off_B = (uint64_t)out_slot * desc->fs_ppp_stride_B;
       GLOBAL uint32_t *ppp_out =
          (GLOBAL uint32_t *)(uintptr_t)(desc->fs_ppp_out + ppp_off_B);
       fs_ppp_compact = desc->fs_ppp_compact + ppp_off_B;
@@ -757,3 +831,46 @@ libagx_build_dgc_vdm_lane(CONST uint64_t *descs,
          vdm_out[ind_off] = ind_w0;
    }
 }
+
+#ifndef __OPENCL_VERSION__
+static inline void
+libagx_build_dgc_vdm_wg_host(CONST uint64_t *descs,
+                             CONST struct libagx_dgc_vdm_wg *wgs,
+                             uint32_t wg_count, uint32_t wg_id)
+{
+   static_assert(LIBAGX_DGC_VDM_SEQS_PER_WG == LIBAGX_DGC_VDM_WG_SIZE,
+                 "one sequence per thread avoids serial loop overhead");
+   static_assert(LIBAGX_DGC_VDM_WG_SIZE == 32u,
+                 "single 32-lane SIMDgroup ballot compaction");
+
+   if (wg_id >= wg_count)
+      return;
+
+   const struct libagx_dgc_vdm_wg wg = wgs[wg_id];
+   CONST struct libagx_dgc_vdm_desc *desc =
+      (CONST struct libagx_dgc_vdm_desc *)(uintptr_t)descs[wg.job_idx];
+   const uint32_t count = libagx_dgc_vdm_effective_count(desc);
+
+   if (wg.seq_base >= count) {
+      if (wg.seq_base == 0u)
+         libagx_dgc_vdm_write_stream_link(desc->sub_vdm,
+                                          desc->return_link_compact);
+      return;
+   }
+
+   uint32_t live_mask = 0u;
+   for (uint32_t lid = 0u; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid) {
+      if (libagx_dgc_vdm_lane_is_live(desc, wg.seq_base + lid, count))
+         live_mask |= (1u << lid);
+   }
+
+   const uint32_t live_count = (uint32_t)__builtin_popcount(live_mask);
+   for (uint32_t lid = 0u; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid) {
+      const bool live = (live_mask & (1u << lid)) != 0u;
+      const uint32_t compact_idx =
+         (uint32_t)__builtin_popcount(live_mask & ((1u << lid) - 1u));
+      libagx_build_dgc_vdm_lane_emit(desc, wg.seq_base, count, lid, live,
+                                     compact_idx, live_count);
+   }
+}
+#endif

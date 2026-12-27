@@ -35,6 +35,7 @@
 #include "hk_pack_loop_bound.h"
 #include "hk_private.h"
 #include "hk_nir_lower_mesh.h"
+#include "hk_sync.h"
 
 #include "nir_xfb_info.h"
 #include "nir.h"
@@ -359,6 +360,17 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_external_memory;
 
+   /* Positive proof on unlowered Vulkan NIR that this vertex shader's external
+    * memory reads (covered by SHADER_READ / SHADER_SAMPLED_READ /
+    * SHADER_STORAGE_READ) are exclusively non-buffer VkImage accesses: no
+    * SSBOs, no global/BDA loads, no texel buffers, no ray queries, and no
+    * external writes/atomics. Such a vertex shader still waits on image and
+    * global memory barriers via HK_SYNC_GFX_IMG (and UBO/VB barriers via
+    * HK_SYNC_GFX_VTX_UBO / HK_SYNC_GFX_VTX_VB), but does not need to wait on
+    * pure VkBufferMemoryBarrier2 SHADER_READ barriers (HK_SYNC_GFX_VTX_MEM)
+    * while no linear image aliases a buffer. False is conservative. */
+   bool reads_external_images_only;
+
    /* The shader may read a uniform buffer (VK_ACCESS_2_UNIFORM_READ_BIT),
     * including preamble-promoted UBO loads and inline uniform blocks. False
     * only when positively proven before hk_lower_nir_ex() that the shader
@@ -397,6 +409,20 @@ struct hk_shader_info {
    /* The shader may write or atomically modify image texel data (PBE stores or
     * image atomics). Read-only texture/image loads leave this false. */
    bool writes_images;
+
+   /* Positive proof that every external memory write in this shader is a
+    * non-buffer VkImage store/atomic whose dimension mask is recorded in
+    * writes_img_dims (no SSBO/global/BDA stores, no texel-buffer writes, no
+    * lowered image-to-global writes, no XFB, no ray queries). False is
+    * conservative. */
+   bool writes_optimal_images_only;
+
+   /* Bitmask of enum hk_img_dim_bits (1D, 2D, 3D) read or written by non-buffer
+    * VkImage ops in this shader. Recorded before agx_nir_lower_texture* lowers
+    * texel buffers into 2D ops. Zero when reads_images/writes_images is true
+    * means unknown and is treated conservatively as HK_IMG_DIM_ALL. */
+   uint8_t reads_img_dims;
+   uint8_t writes_img_dims;
 
    /* The shader reads or accesses a storage image descriptor (imageLoad /
     * imageStore / imageAtomic / memory-lowered coherent image op, excluding
@@ -506,6 +532,8 @@ struct hk_local_read_shader_meta {
    bool reads_texel_buffers;
    bool writes_texel_buffers;
    bool writes_images;
+   uint8_t reads_img_dims;
+   uint8_t writes_img_dims;
    bool reads_storage_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
@@ -2657,6 +2685,14 @@ bool hk_nir_lower_bounded_ssbo_vector_stores(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    nir_address_format addr_format);
 
+/* Lower non-robust nullDescriptor-only load_global_bounded SSBO reads without
+ * per-access bounds checks. */
+bool hk_nir_lower_null_only_ssbo_loads(nir_shader *nir, bool soft_fault);
+
+/* Return true if NIR contains a soft-fault null-descriptor redirect into the
+ * unmapped [AGX_SCRATCH_PAGE_ADDRESS + AIL_PAGESIZE, 64 GiB) reservation. */
+bool hk_nir_has_null_buffer_redirect(const nir_shader *nir);
+
 /* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
  * the command stream orders image writes between dispatches and passes. */
 bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
@@ -2718,6 +2754,10 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                bool cache_candidate);
 
 bool hk_shader_reads_images(const nir_shader *nir);
+uint8_t hk_shader_reads_img_dims(const nir_shader *nir);
+uint8_t hk_shader_writes_img_dims(const nir_shader *nir);
+bool hk_shader_reads_buffer_memory(nir_shader *nir);
+bool hk_shader_writes_optimal_images_only(const nir_shader *nir);
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 bool hk_shader_writes_texel_buffers(const nir_shader *nir);
 

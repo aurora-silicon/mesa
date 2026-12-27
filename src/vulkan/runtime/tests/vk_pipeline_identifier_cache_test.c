@@ -25,6 +25,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "compiler/spirv/GLSL.std.450.h"
 #include "compiler/spirv/spirv.h"
 #include "util/blob.h"
 #include "util/mesa-blake3.h"
@@ -96,6 +97,84 @@ static const uint32_t spv_fs_discard_sz_loc0[] = {
    SPV_OP(SpvOpFunction, 5), 2, 4, SpvFunctionControlMaskNone, 3,
    SPV_OP(SpvOpLabel, 2), 5,
    SPV_OP(SpvOpKill, 1),
+   SPV_OP(SpvOpFunctionEnd, 1),
+};
+
+/* Fragment shader calling GLSL.std.450 Atan2 (must clear
+ * FS_NO_SIGNED_ZERO_PRESERVE_BIT because nir_atan2 sets
+ * nir_fp_preserve_signed_zero). */
+static const uint32_t spv_fs_atan2[] = {
+   SpvMagicNumber, 0x00010500u, 0, 16, 0,
+   SPV_OP(SpvOpCapability, 2), SpvCapabilityShader,
+   SPV_OP(SpvOpExtInstImport, 6), 1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+   SPV_OP(SpvOpMemoryModel, 3), SpvAddressingModelLogical, SpvMemoryModelGLSL450,
+   SPV_OP(SpvOpEntryPoint, 6), SpvExecutionModelFragment, 4, 0x6e69616du, 0, 9,
+   SPV_OP(SpvOpExecutionMode, 3), 4, SpvExecutionModeOriginUpperLeft,
+   SPV_OP(SpvOpDecorate, 4), 9, SpvDecorationLocation, 0,
+   SPV_OP(SpvOpTypeVoid, 2), 2,
+   SPV_OP(SpvOpTypeFunction, 3), 3, 2,
+   SPV_OP(SpvOpTypeFloat, 3), 6, 32,
+   SPV_OP(SpvOpTypeVector, 4), 7, 6, 4,
+   SPV_OP(SpvOpTypePointer, 4), 8, SpvStorageClassOutput, 7,
+   SPV_OP(SpvOpVariable, 4), 8, 9, SpvStorageClassOutput,
+   SPV_OP(SpvOpConstant, 4), 6, 10, 0x3f800000u,
+   SPV_OP(SpvOpFunction, 5), 2, 4, SpvFunctionControlMaskNone, 3,
+   SPV_OP(SpvOpLabel, 2), 5,
+   SPV_OP(SpvOpExtInst, 7), 6, 11, 1, GLSLstd450Atan2, 10, 10,
+   SPV_OP(SpvOpCompositeConstruct, 7), 7, 12, 11, 11, 11, 11,
+   SPV_OP(SpvOpStore, 3), 9, 12,
+   SPV_OP(SpvOpReturn, 1),
+   SPV_OP(SpvOpFunctionEnd, 1),
+};
+
+/* Fragment shader calling GLSL.std.450 Sin (keeps FS_NO_SIGNED_ZERO_PRESERVE_BIT). */
+static const uint32_t spv_fs_sin[] = {
+   SpvMagicNumber, 0x00010500u, 0, 16, 0,
+   SPV_OP(SpvOpCapability, 2), SpvCapabilityShader,
+   SPV_OP(SpvOpExtInstImport, 6), 1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+   SPV_OP(SpvOpMemoryModel, 3), SpvAddressingModelLogical, SpvMemoryModelGLSL450,
+   SPV_OP(SpvOpEntryPoint, 6), SpvExecutionModelFragment, 4, 0x6e69616du, 0, 9,
+   SPV_OP(SpvOpExecutionMode, 3), 4, SpvExecutionModeOriginUpperLeft,
+   SPV_OP(SpvOpDecorate, 4), 9, SpvDecorationLocation, 0,
+   SPV_OP(SpvOpTypeVoid, 2), 2,
+   SPV_OP(SpvOpTypeFunction, 3), 3, 2,
+   SPV_OP(SpvOpTypeFloat, 3), 6, 32,
+   SPV_OP(SpvOpTypeVector, 4), 7, 6, 4,
+   SPV_OP(SpvOpTypePointer, 4), 8, SpvStorageClassOutput, 7,
+   SPV_OP(SpvOpVariable, 4), 8, 9, SpvStorageClassOutput,
+   SPV_OP(SpvOpConstant, 4), 6, 10, 0x3f800000u,
+   SPV_OP(SpvOpFunction, 5), 2, 4, SpvFunctionControlMaskNone, 3,
+   SPV_OP(SpvOpLabel, 2), 5,
+   SPV_OP(SpvOpExtInst, 6), 6, 11, 1, GLSLstd450Sin, 10,
+   SPV_OP(SpvOpCompositeConstruct, 7), 7, 12, 11, 11, 11, 11,
+   SPV_OP(SpvOpStore, 3), 9, 12,
+   SPV_OP(SpvOpReturn, 1),
+   SPV_OP(SpvOpFunctionEnd, 1),
+};
+
+/* Fragment shader invoking opcode 25 on a non-GLSL.std.450 import (must keep
+ * FS_NO_SIGNED_ZERO_PRESERVE_BIT). */
+static const uint32_t spv_fs_other_ext25[] = {
+   SpvMagicNumber, 0x00010500u, 0, 16, 0,
+   SPV_OP(SpvOpCapability, 2), SpvCapabilityShader,
+   SPV_OP(SpvOpExtInstImport, 5), 1, 0x6568744fu, 0x74786572u, 0u,
+   SPV_OP(SpvOpMemoryModel, 3), SpvAddressingModelLogical, SpvMemoryModelGLSL450,
+   SPV_OP(SpvOpEntryPoint, 6), SpvExecutionModelFragment, 4, 0x6e69616du, 0, 9,
+   SPV_OP(SpvOpExecutionMode, 3), 4, SpvExecutionModeOriginUpperLeft,
+   SPV_OP(SpvOpDecorate, 4), 9, SpvDecorationLocation, 0,
+   SPV_OP(SpvOpTypeVoid, 2), 2,
+   SPV_OP(SpvOpTypeFunction, 3), 3, 2,
+   SPV_OP(SpvOpTypeFloat, 3), 6, 32,
+   SPV_OP(SpvOpTypeVector, 4), 7, 6, 4,
+   SPV_OP(SpvOpTypePointer, 4), 8, SpvStorageClassOutput, 7,
+   SPV_OP(SpvOpVariable, 4), 8, 9, SpvStorageClassOutput,
+   SPV_OP(SpvOpConstant, 4), 6, 10, 0x3f800000u,
+   SPV_OP(SpvOpFunction, 5), 2, 4, SpvFunctionControlMaskNone, 3,
+   SPV_OP(SpvOpLabel, 2), 5,
+   SPV_OP(SpvOpExtInst, 7), 6, 11, 1, GLSLstd450Atan2, 10, 10,
+   SPV_OP(SpvOpCompositeConstruct, 7), 7, 12, 11, 11, 11, 11,
+   SPV_OP(SpvOpStore, 3), 9, 12,
+   SPV_OP(SpvOpReturn, 1),
    SPV_OP(SpvOpFunctionEnd, 1),
 };
 
@@ -596,7 +675,7 @@ static void
 test_identifier_encoding(void)
 {
    assert(strcmp((const char *)vk_shaderModuleIdentifierAlgorithmUUID,
-                 "MESA-BLAKE3-H1") == 0);
+                 "MESA-BLAKE3-H2") == 0);
 
    const struct {
       const uint32_t *code;
@@ -623,6 +702,35 @@ test_identifier_encoding(void)
          VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
          VK_SHADER_HASH_STATE_NO_IMAGE_BIT |
          VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+         ((uint32_t)(uint8_t)~BITFIELD_BIT(0) <<
+          VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT),
+      },
+      {
+         spv_fs_atan2, sizeof(spv_fs_atan2),
+         VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+         VK_SHADER_HASH_STATE_NO_IMAGE_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+         ((uint32_t)(uint8_t)~BITFIELD_BIT(0) <<
+          VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT),
+      },
+      {
+         spv_fs_sin, sizeof(spv_fs_sin),
+         VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+         VK_SHADER_HASH_STATE_NO_IMAGE_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT |
+         ((uint32_t)(uint8_t)~BITFIELD_BIT(0) <<
+          VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT),
+      },
+      {
+         spv_fs_other_ext25, sizeof(spv_fs_other_ext25),
+         VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+         VK_SHADER_HASH_STATE_NO_IMAGE_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+         VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT |
          ((uint32_t)(uint8_t)~BITFIELD_BIT(0) <<
           VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT),
       },

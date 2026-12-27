@@ -1396,6 +1396,35 @@ image_buffer_is_float(const nir_intrinsic_instr *intr, bool is_store)
    return fmt != PIPE_FORMAT_NONE && util_format_is_float(fmt);
 }
 
+static nir_def *
+emit_long_raw_oob_value(nir_builder *b, uint32_t format_long_kind,
+                        nir_def *long_kind, bool is_float,
+                        unsigned eff_read_mask)
+{
+   if (!(eff_read_mask & 0x8u))
+      return nir_imm_zero(b, 4, 32);
+
+   static const uint32_t no_alpha_mask =
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8) |
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8) |
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16) |
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16) |
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32) |
+      BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *oob_a;
+   if (format_long_kind) {
+      oob_a = (no_alpha_mask & BITFIELD_BIT(format_long_kind)) ? one : zero;
+   } else {
+      nir_def *no_alpha_bit = nir_iand_imm(
+         b, nir_ushr(b, nir_imm_int(b, no_alpha_mask), long_kind), 1);
+      oob_a = is_float ? nir_bcsel(b, nir_ine_imm(b, no_alpha_bit, 0), one, zero)
+                       : no_alpha_bit;
+   }
+   return nir_vec4(b, zero, zero, zero, oob_a);
+}
+
 static void
 emit_raw_format_store(nir_builder *b, nir_def *base, nir_def *view_coord,
                       unsigned format_comps, nir_def *val4,
@@ -1762,7 +1791,8 @@ lower_buffer_image_raw(nir_shader *s,
                   nir_def *v =
                      libagx_buffer_raw_load(&b, raw_base, view_coord, long_kind);
                   nir_push_else(&b, ib);
-                  nir_def *z = nir_imm_zero(&b, 4, 32);
+                  nir_def *z = emit_long_raw_oob_value(
+                     &b, format_long_kind, long_kind, is_float, eff_read_mask);
                   nir_pop_if(&b, ib);
                   record_cf_calls(&ib->cf_node,
                                   fence_info ? fence_info->mem_reads : NULL);
@@ -4253,7 +4283,7 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
             b, sw_address, width_address, ms_coord,
             nir_u2u32(b, intr->src[2].ssa), blocksize_B);
          if (return_index)
-            return nir_u2u64(b, index);
+            return index;
 
          /* The linear Gen9 PBE stores address>>4 in the low 40 bits of
           * native words 2..3; the remaining bits are its row pitch. */
@@ -4261,8 +4291,8 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *base = nir_ishl_imm(
             b, nir_iand_imm(b, native23, UINT64_C(0xffffffffff)), 4);
          return nir_iadd(
-            b, base, nir_imul_imm(b, nir_u2u64(b, index),
-                                  util_format_get_blocksize(format)));
+            b, base,
+            nir_imul_imm(b, index, util_format_get_blocksize(format)));
       }
       return libagx_image_texel_address_gen9(
          b, desc_address, sw_address, coord, nir_u2u32(b, intr->src[2].ssa),
@@ -4440,15 +4470,21 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
                                     b, nir_u2u32(b, intr->src[3].ssa), 0, 4));
          nir_pop_if(b, NULL);
       } else {
+         const unsigned data = intr->def.num_components - (sparse ? 1 : 0);
+         const unsigned eff_read_mask =
+            (nir_intrinsic_access(intr) & ACCESS_VOLATILE)
+               ? BITFIELD_MASK(data)
+               : (nir_def_components_read(&intr->def) & BITFIELD_MASK(data));
          nir_if *in_bounds = nir_push_if(b, raw_valid);
          nir_def *value =
             libagx_buffer_raw_load(b, raw_base, view_coord, raw_kind);
          nir_push_else(b, in_bounds);
-         nir_def *zero = nir_imm_zero(b, 4, 32);
+         nir_def *oob_val = emit_long_raw_oob_value(
+            b, format_kind, raw_kind, image_buffer_is_float(intr, false),
+            eff_read_mask);
          nir_pop_if(b, in_bounds);
-         raw = nir_if_phi(b, value, zero);
+         raw = nir_if_phi(b, value, oob_val);
 
-         const unsigned data = intr->def.num_components - (sparse ? 1 : 0);
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          for (unsigned i = 0; i < data; ++i) {
             comps[i] = nir_u2uN(b, nir_channel(b, raw, i), intr->def.bit_size);
@@ -6078,9 +6114,11 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
          layered && format != PIPE_FORMAT_NONE
             ? coord
             : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
-      index_px = libagx_emrt_ms_index_gen9(
-         b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE), width_ptr,
-         ms_coord, nir_u2u32(b, intr->src[2].ssa), nir_imm_int(b, blocksize_B));
+      index_px = nir_u2u32(
+         b, libagx_emrt_ms_index_gen9(
+               b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE),
+               width_ptr, ms_coord, nir_u2u32(b, intr->src[2].ssa),
+               nir_imm_int(b, blocksize_B)));
       if (layered && format == PIPE_FORMAT_NONE) {
          nir_def *layer_stride_sa =
             load_buffer_metadata(b, width_ptr, sizeof(uint32_t), 32);

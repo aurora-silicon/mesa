@@ -57,6 +57,7 @@ struct gen1_rq_state {
    bool defer_committed_leaf;
    bool dynamic_index; /* An element of this query array is not constant. */
    bool overwritten;   /* Another launch may come between launch and proceed. */
+   bool committed_overwritten; /* Another launch may overwrite committed SCS state. */
    bool restart;       /* See gen1_rq_next_in_order(). */
    unsigned first_slot;
 };
@@ -3530,10 +3531,14 @@ gen1_rq_element(nir_deref_instr *deref)
  * that take turns. Queries that run one after the other are not among them, as
  * rq_initialize starts over.
  *
- * Forward dataflow with two bits per query: `launched` since its initialize, and
- * `lost`, launched but followed by another launch. Elements of an array count as
- * queries of their own if all indices are constant. Otherwise the array has one
- * pair of bits, and any two launches may be of different elements. */
+ * Forward dataflow with four bits per query: `launched` and `lost` track active
+ * traversal state (cleared on `rq_initialize` and `rq_terminate`), while
+ * `committed_launched` and `committed_lost` track committed SCS payload state
+ * (cleared only on `rq_initialize`, since `rq_terminate` leaves a committed hit
+ * in SCS and a subsequent no-op `rq_proceed` does not restore it). Elements of
+ * an array count as queries of their own if all indices are constant. Otherwise
+ * the array has one set of bits, and any two launches may be of different
+ * elements. */
 static void
 gen1_rq_find_overwritten(nir_function_impl *impl, struct util_dynarray *queries,
                          const struct util_dynarray *ops)
@@ -3560,16 +3565,18 @@ gen1_rq_find_overwritten(nir_function_impl *impl, struct util_dynarray *queries,
    nir_metadata_require(impl, nir_metadata_block_index);
    const unsigned words = BITSET_WORDS(num_slots);
    BITSET_WORD *in =
-      rzalloc_array(NULL, BITSET_WORD, (impl->num_blocks + 1) * 2 * words);
-   BITSET_WORD *launched = in + impl->num_blocks * 2 * words;
+      rzalloc_array(NULL, BITSET_WORD, (impl->num_blocks + 1) * 4 * words);
+   BITSET_WORD *launched = in + impl->num_blocks * 4 * words;
    BITSET_WORD *lost = launched + words;
+   BITSET_WORD *committed_launched = lost + words;
+   BITSET_WORD *committed_lost = committed_launched + words;
    bool changed;
    do {
       changed = false;
       unsigned next_op = 0;
       nir_foreach_block(block, impl) {
-         memcpy(launched, in + block->index * 2 * words,
-                2 * words * sizeof(BITSET_WORD));
+         memcpy(launched, in + block->index * 4 * words,
+                4 * words * sizeof(BITSET_WORD));
          /* The operations are in block order. */
          for (; next_op < num_ops && op[next_op].intr->instr.block == block;
               ++next_op) {
@@ -3580,13 +3587,25 @@ gen1_rq_find_overwritten(nir_function_impl *impl, struct util_dynarray *queries,
                (one ? gen1_rq_element(nir_src_as_deref(intr->src[0])) : 0);
             const bool init = intr->intrinsic == nir_intrinsic_rq_initialize;
             const bool proceed = intr->intrinsic == nir_intrinsic_rq_proceed;
+            const bool committed_load =
+               intr->intrinsic == nir_intrinsic_rq_load &&
+               nir_intrinsic_committed(intr);
 
             if (proceed && BITSET_TEST(lost, slot))
                state->overwritten = true;
-            /* A query that is terminated or starts over needs nothing. */
+            if ((proceed || committed_load) && BITSET_TEST(committed_lost, slot))
+               state->committed_overwritten = true;
+            /* A query that is terminated or starts over needs no active
+             * traversal state. */
             if (one && (init || intr->intrinsic == nir_intrinsic_rq_terminate)) {
                BITSET_CLEAR(launched, slot);
                BITSET_CLEAR(lost, slot);
+            }
+            /* Terminating a query preserves its committed hit, so committed
+             * SCS ownership resets only on a new initialize. */
+            if (one && init) {
+               BITSET_CLEAR(committed_launched, slot);
+               BITSET_CLEAR(committed_lost, slot);
             }
             if (proceed || (init && state->all_inits_eager)) {
                const bool was_lost = BITSET_TEST(lost, slot);
@@ -3595,14 +3614,22 @@ gen1_rq_find_overwritten(nir_function_impl *impl, struct util_dynarray *queries,
                if (one && !was_lost)
                   BITSET_CLEAR(lost, slot);
                BITSET_SET(launched, slot);
+
+               const bool was_committed_lost =
+                  BITSET_TEST(committed_lost, slot);
+               for (unsigned w = 0; w < words; ++w)
+                  committed_lost[w] |= committed_launched[w];
+               if (one && !was_committed_lost)
+                  BITSET_CLEAR(committed_lost, slot);
+               BITSET_SET(committed_launched, slot);
             }
          }
          for (unsigned s = 0; s < 2; ++s) {
             nir_block *succ = block->successors[s];
             if (!succ || succ == impl->end_block)
                continue;
-            BITSET_WORD *succ_in = in + succ->index * 2 * words;
-            for (unsigned w = 0; w < 2 * words; ++w) {
+            BITSET_WORD *succ_in = in + succ->index * 4 * words;
+            for (unsigned w = 0; w < 4 * words; ++w) {
                changed |= (launched[w] & ~succ_in[w]) != 0;
                succ_in[w] |= launched[w];
             }
@@ -4341,13 +4368,15 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          !state->observes_aabbs;
       state->committed_in_scs = layout->candidates && state->needs_candidates &&
          state->exclusive_committed_payload_scs && state->exclusive_scs &&
-         !state->overwritten && !state->restart;
+         !state->overwritten && !state->committed_overwritten &&
+         !state->restart;
       state->cand_in_scs = state->needs_candidates && !state->restart &&
          state->exclusive_scs && !(state->cand_fields & GEN1_RQ_CAND_OPAQUE);
       /* Without candidates only hardware commits hits, and SCS keeps the last
        * one across refills, unless another query overwrote SCS in between. */
       const bool can_defer_committed =
          state->exclusive_committed_scs && !state->overwritten &&
+         !state->committed_overwritten &&
          (!layout->candidates || (!state->needs_candidates && state->no_candidates));
       state->defer_committed_uv = can_defer_committed &&
          state->committed_uv_loads == 1;

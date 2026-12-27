@@ -84,16 +84,21 @@ struct hk_internal_shaders {
 struct hk_rc_sampler {
    struct agx_sampler_packed key;
 
-   /* Reference count for this hardware sampler, protected by the heap mutex */
-   uint16_t refcount;
+   /* Next live hardware sampler with the same packed key at a different heap
+    * slot (created when VK_EXT_descriptor_buffer replay pins an explicit slot
+    * while another entry with the same key already occupies a different slot). */
+   struct hk_rc_sampler *next_same_key;
 
-   /* Index of this hardware sampler in the hardware sampler heap */
-   uint16_t index;
+   /* Reference count for this hardware sampler, protected by the heap mutex */
+   uint32_t refcount;
 
    /* Reference counts of live VkSamplers using this slot that are / are not
     * provably 1:1 pixel-copy safe (protected by the heap mutex). */
-   uint16_t copy_1to1_safe_refs;
-   uint16_t copy_1to1_unsafe_refs;
+   uint32_t copy_1to1_safe_refs;
+   uint32_t copy_1to1_unsafe_refs;
+
+   /* Index of this hardware sampler in the hardware sampler heap */
+   uint16_t index;
 
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */
@@ -101,6 +106,26 @@ struct hk_rc_sampler {
 };
 
 #define HK_SAMPLER_HEAP_MAX_SLOTS 4096u
+
+static inline uint32_t
+hk_sampler_heap_capacity(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip)   ? 4096u
+        : agx_chip_hal300_path(chip)   ? 2048u
+                                       : 1024u;
+}
+
+static inline uint32_t
+hk_sampler_heap_reserved_slots(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ? 1u : 0u;
+}
+
+static inline uint32_t
+hk_sampler_heap_usable_capacity(enum agx_chip chip)
+{
+   return hk_sampler_heap_capacity(chip) - hk_sampler_heap_reserved_slots(chip);
+}
 
 struct hk_sampler_heap {
    simple_mtx_t lock;
@@ -286,6 +311,20 @@ struct hk_device {
    uint32_t had_linear_shader_image;
    uint32_t live_linear_image_buffer_aliases;
    simple_mtx_t linear_alias_lock;
+
+   /* Atomic cross-dimension image-aliasing guards for pre-rasterization
+    * HK_SYNC_GFX_IMG and pure-image CDM TA narrowing:
+    * - live_3d_image_2d_view_compat: live VK_IMAGE_TYPE_3D images created with
+    *   2D_ARRAY_COMPATIBLE or 2D_VIEW_COMPATIBLE (so 2D views may alias 3D).
+    * - live_untracked_non2d_images: live 1D/3D images whose memory aliasing is
+    *   not tracked in hk_device_memory::image_va_binds (sparse, external, or
+    *   non-optimal tiling).
+    * - had_cross_type_image_alias: sticky 0->1 flag set if any two images of
+    *   different VkImageType ever overlap in device memory or alias an
+    *   untracked/all-aliased memory object. */
+   uint32_t live_3d_image_2d_view_compat;
+   uint32_t live_untracked_non2d_images;
+   uint32_t had_cross_type_image_alias;
 
    /* Multi-queue packed-atomic submission coordination: serializes kernel
     * submissions that carry packed global atomics against other non-emulated
