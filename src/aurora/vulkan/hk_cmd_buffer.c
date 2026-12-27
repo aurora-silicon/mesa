@@ -17068,9 +17068,8 @@ hk_cs_next_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    const bool vdm = cs->type == HK_CS_VDM;
 
-   /* Allocate a continuation chunk from the dedicated stream uploader so it
-    * uses the 64 KiB stream slab bucket and stays eligible for exact
-    * chunk-only cache publication without evicting uploader.main. */
+   /* Ordinary chunks use the stream slab and exact chunk-only publication.
+    * GPU-written chunks need the writable main uploader instead. */
    size_t size = HK_CS_CHUNK_SIZE;
    struct agx_ptr T = cs->gpu_writable ? hk_pool_alloc(cmd, size, 256)
                                        : hk_pool_cs_alloc(cmd, size, 256);
