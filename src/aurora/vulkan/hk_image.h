@@ -44,6 +44,7 @@
 #define HK_MIP_TAIL_START_OFFSET 0x6d74000000000000UL
 
 struct hk_device_memory;
+struct hk_storage_meta;
 struct hk_image;
 struct hk_physical_device;
 
@@ -130,6 +131,16 @@ struct hk_image_capture {
    uint64_t sparse_map_va[3];
 };
 
+/* The bytes [lo, hi) of `mem` that one plane is bound to, a node of
+ * hk_device_memory::storage_binds. Unused while mem is NULL. */
+struct hk_storage_mem_bind {
+   struct uinterval_node node;
+   struct hk_device_memory *mem;
+   struct hk_image *image;
+   uint64_t lo;
+   uint64_t hi;
+};
+
 struct hk_image {
    struct vk_image vk;
 
@@ -179,13 +190,30 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
-   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   /* Atomic count of live bind nodes for this image in
+    * mem->storage_binds interval trees. */
    uint32_t g17p_storage_mem_bind_count;
+   /* One bind per plane, guarded by hk_device::g17p_storage_decomp.lock. */
+   struct hk_storage_mem_bind storage_binds[3];
+   /* Names the storage of a bound g17p_storage_decomp image. Consistent
+    * VK_IMAGE_CREATE_ALIAS_BIT aliases have the same one, because each reads
+    * what the other compressed. 0 before the bind. */
+   uint64_t storage_id;
+   /* The compression metadata of a bound image whose layout has it detached,
+    * shared by consistent aliases; NULL for an image that keeps it in the
+    * application's memory or was flipped to plain uncompressed at bind time.
+    * Published once by the bind (SEQ_CST), constant after it until destroy. */
+   struct hk_storage_meta *storage_meta;
    uint32_t g17p_storage_dev_dirty;
-   /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
+   /* 0 = no app STORAGE_BIT VkImageView of this image or of one that overlaps
+    *     it created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);
     * 2 = STORAGE_BIT view registered. Monotonic latch. */
    uint32_t g17p_storage_view_created;
+   /* Atomic 0/1: the app created a STORAGE_BIT VkImageView of this image, and
+    * every image that overlaps it was activated. Also set on images that are
+    * not g17p_storage_decomp. */
+   uint32_t storage_app_view;
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
     * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
    uint32_t g17p_storage_ever_compressed;
@@ -196,6 +224,7 @@ struct hk_image {
    uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
+   uint32_t g17p_storage_demote_count;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;
@@ -217,6 +246,13 @@ struct hk_image {
    uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: another live non-consistent g17p_storage_decomp image
+    * overlapped this image's BO range (or its memory is external/sparse-aliased).
+    * Cleared once every overlapped storage neighbor is permanently clean. */
+   uint32_t g17p_storage_overlaps_storage;
+   /* Atomic 0/1: another live non-consistent image with detached storage_meta
+    * overlapped this image's BO range and was not yet permanently clean. */
+   uint32_t g17p_storage_overlaps_meta;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;

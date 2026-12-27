@@ -199,6 +199,35 @@ test_rules(void)
    }
    op.base += other.size_B;
    assert(!hk_storage_batch_add(&batch, &op) && batch.count == 1);
+
+   /* Detached metadata BOs: two ops with disjoint tile bodies whose detached
+    * metadata BOs overlap are NOT disjoint; disjoint metadata BOs ARE. */
+   struct ail_layout det_a =
+      make_layout(256, 256, 1, 1, 1, PIPE_FORMAT_R16G16B16A16_FLOAT);
+   const uint64_t det_base_a = UINT64_C(0x2000000000);
+   const uint64_t det_base_b = det_base_a + det_a.metadata_offset_B * 2;
+   const uint64_t meta_va_shared = UINT64_C(0x1800000000);
+   const uint64_t meta_va_other =
+      meta_va_shared + det_a.compression_layer_stride_B * 2;
+   det_a.size_B = det_a.metadata_offset_B;
+   det_a.metadata_detached = true;
+   det_a.metadata_offset_B = meta_va_shared - det_base_a;
+
+   struct ail_layout det_b_overlap = det_a;
+   det_b_overlap.metadata_offset_B = meta_va_shared - det_base_b;
+   struct ail_layout det_b_disjoint = det_a;
+   det_b_disjoint.metadata_offset_B = meta_va_other - det_base_b;
+
+   const struct hk_storage_batch_op op_det_a =
+      make_op(&det_a, det_base_a, 0, 0, 1);
+   const struct hk_storage_batch_op op_det_b_ov =
+      make_op(&det_b_overlap, det_base_b, 0, 0, 1);
+   const struct hk_storage_batch_op op_det_b_disj =
+      make_op(&det_b_disjoint, det_base_b, 0, 0, 1);
+   assert(!hk_storage_batch_ops_disjoint(&op_det_a, &op_det_b_ov));
+   assert(!hk_storage_batch_ops_disjoint(&op_det_b_ov, &op_det_a));
+   assert(hk_storage_batch_ops_disjoint(&op_det_a, &op_det_b_disj));
+   assert(hk_storage_batch_ops_disjoint(&op_det_b_disj, &op_det_a));
 }
 
 /* The records hk_dispatch_precomp_g17p() leaves for a direct launch. */

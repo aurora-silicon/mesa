@@ -186,6 +186,12 @@ struct ail_layout {
     * drivers on G18G only; zero keeps the G17G-family rules. Last, so that
     * no other field moves. */
    bool g18g;
+
+   /** Compression metadata is kept out of the image's memory, in a private BO
+    * of its own. size_B covers the tiles alone, and metadata_offset_B is the
+    * wrapped unsigned delta from the plane base VA to the metadata BO VA so
+    * base + metadata_offset_B addresses the metadata directly. */
+   bool metadata_detached;
 };
 
 /* Bytes per row of 16x16 macroblocks of an interchange layout. */

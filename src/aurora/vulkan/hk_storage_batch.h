@@ -47,8 +47,21 @@ hk_storage_batch_ops_disjoint(const struct hk_storage_batch_op *a,
    if (a->base != b->base ||
        (a->layout != b->layout &&
         memcmp(a->layout, b->layout, sizeof(*a->layout)) != 0)) {
-      return a->base + a->layout->size_B <= b->base ||
-             b->base + b->layout->size_B <= a->base;
+      if (a->base + a->layout->size_B > b->base &&
+          b->base + b->layout->size_B > a->base)
+         return false;
+      if (a->layout->compressed && a->layout->metadata_detached &&
+          b->layout->compressed && b->layout->metadata_detached) {
+         const uint64_t am_lo = a->base + a->layout->metadata_offset_B;
+         const uint64_t am_hi =
+            am_lo + a->layout->compression_layer_stride_B * a->layout->depth_px;
+         const uint64_t bm_lo = b->base + b->layout->metadata_offset_B;
+         const uint64_t bm_hi =
+            bm_lo + b->layout->compression_layer_stride_B * b->layout->depth_px;
+         if (am_lo < bm_hi && bm_lo < am_hi)
+            return false;
+      }
+      return true;
    }
 
    return a->level != b->level ||

@@ -2656,6 +2656,340 @@ test_copy_pending_before_buf_alias_decompress(struct hk_cmd_buffer *cmd,
    hk_DestroyImage(device, storage, NULL);
 }
 
+/* Demoted Gen9 g17p_storage_decomp destinations (including late-demoted
+ * detached ALIAS_BIT Case C images that still carry layout.compressed == true)
+ * must stay on compute transfer paths (identical raw copy, partial raw copy,
+ * compressed-src copy, buffer-to-image upload, and 1:1 RGBA8 blit) instead of
+ * falling back to graphics render passes. */
+static void
+test_gen9_demoted_storage_decomp_compute_transfers(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 4;
+   pdev->queue_family_count = 1;
+   pdev->queue_families[0].queue_flags =
+      VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+   dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushDescriptorSetKHR =
+      stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+   dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+   dev->vk.dispatch_table.CmdPipelineBarrier2 = stub_cmd_pipeline_barrier2;
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+   VkDevice device = hk_device_to_handle(dev);
+
+   hk_g17p_storage_decomp_device_init(dev, chip);
+   assert(dev->g17p_storage_decomp.enabled);
+
+   struct agx_va samp_va = {.addr = 0x50000000};
+   struct agx_bo samp_bo = {.va = &samp_va};
+   dev->samplers.table.bo = &samp_bo;
+
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.size = 4 * 1024 * 1024;
+   buf.vk.device_address = UINT64_C(0x100000000);
+
+   /* Demoted detached ALIAS_BIT Case C destination (RGBA8 256x256). */
+   VkImageCreateInfo ci_dst = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {256, 256, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   VkImage h_dst = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci_dst, NULL, &h_dst) == VK_SUCCESS);
+   struct hk_image *dst = hk_image_from_handle(h_dst);
+   assert(dst->g17p_storage_decomp);
+   assert(dst->planes[0].layout.compressed);
+   assert(dst->planes[0].layout.metadata_detached);
+   struct hk_device_memory dst_mem = {0};
+   dst->planes[0].addr = UINT64_C(0x200000000);
+   dst->planes[0].mem = &dst_mem;
+   struct hk_storage_meta *dst_meta =
+      hk_storage_meta_create(dev, NULL, UINT64_C(0x280000000));
+   assert(dst_meta);
+   __atomic_store_n(&dst->storage_meta, dst_meta, __ATOMIC_SEQ_CST);
+   hk_g17p_storage_note_image_bind(dev, &dst_mem, dst, 0,
+                                   dst->planes[0].layout.size_B);
+
+   /* Plain uncompressed GPU-tiled source (RGBA8 256x256). */
+   VkImageCreateInfo ci_uncomp = ci_dst;
+   ci_uncomp.flags = 0;
+   ci_uncomp.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   VkImage h_uncomp = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci_uncomp, NULL, &h_uncomp) == VK_SUCCESS);
+   struct hk_image *src_uncomp = hk_image_from_handle(h_uncomp);
+   assert(!src_uncomp->planes[0].layout.compressed);
+   src_uncomp->planes[0].addr = UINT64_C(0x300000000);
+
+   /* Compressed GPU-tiled source (RGBA8 256x256, non-storage RT). */
+   VkImageCreateInfo ci_comp = ci_dst;
+   ci_comp.flags = 0;
+   ci_comp.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   VkImage h_comp = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci_comp, NULL, &h_comp) == VK_SUCCESS);
+   struct hk_image *src_comp = hk_image_from_handle(h_comp);
+   assert(src_comp->planes[0].layout.compressed);
+   src_comp->planes[0].addr = UINT64_C(0x400000000);
+
+   const VkImageCopy2 full_copy = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .extent = {256, 256, 1},
+   };
+   const VkImageCopy2 partial_copy = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .srcOffset = {16, 16, 0},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstOffset = {32, 32, 0},
+      .extent = {64, 64, 1},
+   };
+
+   /* Negative check: while dst is still active compressed (not demoted),
+    * plain uncompressed -> compressed dst must NOT take raw compute copy. */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkCopyImageInfo2 ci = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = h_uncomp,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &full_copy,
+      };
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &ci);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* Demote dst (as when an unsafe alias binds over it) and mark its detached
+    * metadata clean. */
+   __atomic_store_n(&dst_meta->has_unsafe_alias, 1u, __ATOMIC_SEQ_CST);
+   __atomic_store_n(&dst_meta->demoted, 1u, __ATOMIC_SEQ_CST);
+   __atomic_store_n(&dst_meta->uncomp_mips, 1u, __ATOMIC_RELEASE);
+
+   /* 1. Identical-body whole-image copy (plain -> demoted Case C): compute! */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkCopyImageInfo2 ci = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = h_uncomp,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &full_copy,
+      };
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &ci);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      assert(precomp_dispatches > 0);
+      assert(util_dynarray_num_elements(&cmd->g17p_storage.uncomp_writes,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      free(cmd->copy_regions);
+      cmd->copy_regions = NULL;
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 2. Partial subrect copy (plain -> demoted Case C): compute raw copy! */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkCopyImageInfo2 ci = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = h_uncomp,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &partial_copy,
+      };
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &ci);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      assert(copy_image_dispatches == 1);
+      assert(util_dynarray_num_elements(&cmd->g17p_storage.uncomp_writes,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 3. Compressed src -> demoted Case C dst: compute comp-src copy! */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkCopyImageInfo2 ci = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = h_comp,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &full_copy,
+      };
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &ci);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 1);
+      assert(util_dynarray_num_elements(&cmd->g17p_storage.uncomp_writes,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 4. Buffer -> demoted Case C dst upload: compute tiled upload! */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkBufferImageCopy2 reg = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {256, 256, 1},
+      };
+      const VkCopyBufferToImageInfo2 b2i = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+         .srcBuffer = hk_buffer_to_handle(&buf),
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &reg,
+      };
+      hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_buf2img_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      assert(cmd->tiled_upload_pending.count == 1 || precomp_dispatches > 0 ||
+             agx2_compute_dispatches > 0);
+      assert(util_dynarray_num_elements(&cmd->g17p_storage.uncomp_writes,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
+      cmd->tiled_upload_regions = NULL;
+      cmd->tiled_upload_attach = NULL;
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   /* 5. 1:1 RGBA8 blit (plain -> demoted Case C dst): compute RAW_GPU_TILED! */
+   {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      vk_meta_object_list_init(&cmd->vk.meta_objects);
+      const VkImageBlit2 reg = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .srcOffsets = {{0, 0, 0}, {256, 256, 1}},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstOffsets = {{0, 0, 0}, {256, 256, 1}},
+      };
+      const VkBlitImageInfo2 blit = {
+         .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+         .srcImage = h_uncomp,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = h_dst,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &reg,
+         .filter = VK_FILTER_NEAREST,
+      };
+      hk_CmdBlitImage2(hk_cmd_buffer_to_handle(cmd), &blit);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_blit_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 1);
+      assert(util_dynarray_num_elements(&cmd->g17p_storage.uncomp_writes,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+
+   dev->samplers.table.bo = NULL;
+   hk_DestroyImage(device, h_comp, NULL);
+   hk_DestroyImage(device, h_uncomp, NULL);
+   hk_DestroyImage(device, h_dst, NULL);
+   vk_object_base_finish(&buf.vk.base);
+   hk_g17p_storage_decomp_device_finish(dev);
+   vk_meta_device_finish(&dev->vk, &dev->meta);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 static void
 test_compressed_tiled_upload(enum agx_chip chip)
 {
@@ -5682,6 +6016,9 @@ main(void)
    test_g15_legacy_msaa_color_to_stencil_copy(true);
    test_compressed_tiled_upload(AGX_CHIP_G17P);
    test_compressed_tiled_upload(AGX_CHIP_G17S);
+   test_gen9_demoted_storage_decomp_compute_transfers(AGX_CHIP_G15S);
+   test_gen9_demoted_storage_decomp_compute_transfers(AGX_CHIP_G16G);
+   test_gen9_demoted_storage_decomp_compute_transfers(AGX_CHIP_G17P);
 
    test_m5_compressed_copy_avoids_raw_cdm();
    test_gen10_compressed_compute_upload_and_blit();

@@ -262,7 +262,8 @@ hk_image_view_can_raw32_bg(const struct hk_device *dev,
    const struct ail_layout *layout = &image->planes[image_plane].layout;
    const struct hk_3d denom = view_denominator(view);
 
-   return agx_chip_agx3_path(dev->dev.chip) && !layout->compressed &&
+   return agx_chip_agx3_path(dev->dev.chip) &&
+          (!layout->compressed || image->g17p_storage_decomp) &&
           view->vk.image->samples == 1 &&
           format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
           denom.x == 1 && denom.y == 1;
@@ -527,11 +528,18 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          !util_format_is_depth_or_stencil(p_format) &&
          !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
          !ail_is_level_logically_compressed(layout, level);
+      const bool g17p_meta_permanently_clean =
+         image->g17p_storage_decomp &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+         hk_storage_meta_is_permanently_clean(image);
       const bool compressed_tex =
          layout->compressed &&
+         !raw32_bg &&
          !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed &&
+         !g17p_meta_permanently_clean &&
          !fs2cs_tail_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
@@ -892,8 +900,15 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
 
+      const bool g17p_meta_permanently_clean =
+         image->g17p_storage_decomp &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+         hk_storage_meta_is_permanently_clean(image);
+
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
-          !g17p_storage_uncompressed && !force_uncompressed) {
+          !g17p_storage_uncompressed && !g17p_meta_permanently_clean &&
+          !force_uncompressed) {
          cfg.compressed = true;
          cfg.extended = true;
 
@@ -1669,7 +1684,8 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
     * mutable image created without a format list under the
     * hk_mutable_format_srgb_pair application option can reach this. */
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   if (image->g17p_storage_decomp &&
+   if ((image->g17p_storage_decomp ||
+        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0) &&
        !(view->vk.create_flags &
          VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {

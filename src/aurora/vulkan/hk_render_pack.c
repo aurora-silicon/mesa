@@ -552,7 +552,9 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
    const struct hk_device_memory *mem = image->planes[0].mem;
    if (!mem)
       return (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
-   if (mem->alias_import || mem->alias_fd || mem->vk.export_handle_types != 0)
+   if (mem->alias_import || mem->alias_fd ||
+       mem->vk.export_handle_types != 0 ||
+       p_atomic_read(&mem->storage_sparse_alias) != 0)
       return true;
    /* Only narrow buffer aliasing on non-HOST_VISIBLE (device-local-only)
     * memory: on HOST_VISIBLE memory an application can bind an overlapping
@@ -564,7 +566,7 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
     * drain dirty/dormant entries ahead of execution. */
    if (image->va_bind_tracked && !mem->host_visible) {
       return __atomic_load_n(&image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-             __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_ACQUIRE);
+             __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_SEQ_CST);
    }
    return p_atomic_read(&mem->has_buffer_binding) != 0;
 }

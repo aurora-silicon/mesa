@@ -263,6 +263,13 @@ struct hk_device_memory {
     * (immutable after hk_AllocateMemory). */
    bool host_visible;
 
+   /* Live image plane binds on this memory object for Gen9 lazy storage
+    * decompression (interval tree of hk_image::storage_binds[p].node),
+    * guarded by hk_device::g17p_storage_decomp.lock. */
+   struct rb_tree storage_binds;
+   /* Atomic 0/1: a sparse resource was bound to this memory object. */
+   uint32_t storage_sparse_alias;
+
    /* Atomic counters, live binding lists, and 128B-quantized byte-range interval
     * trees for linear-shader-image / buffer memory-alias tracking, guarded by
     * hk_device::linear_alias_lock.

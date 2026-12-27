@@ -563,6 +563,66 @@ test_capture_fragment_attachments(void)
    }
 }
 
+/* Detached compression metadata (ail_layout::metadata_detached) sits in its
+ * own BO outside [plane_addr, plane_addr + size_B) and must be emitted on both
+ * narrow subresource spans and whole-plane fallbacks, including wraparound
+ * deltas where meta_addr < plane_addr. */
+static void
+test_detached_metadata_spans(void)
+{
+   struct ail_layout det =
+      make_m5_layout(PIPE_FORMAT_R16G16B16A16_FLOAT, 256, 256, 4, 4, true, false);
+   const uint64_t plane_addr = UINT64_C(0x800000000);
+   const uint64_t meta_lo = UINT64_C(0x400000000); /* < plane_addr (wrapping) */
+   const uint64_t meta_total_B =
+      (uint64_t)det.compression_layer_stride_B * det.depth_px;
+   det.size_B = det.metadata_offset_B;
+   det.metadata_detached = true;
+   det.metadata_offset_B = meta_lo - plane_addr;
+
+   /* Narrow single-layer mip 0 emits body + detached layer-0 metadata. */
+   struct hk_attachment_spans s;
+   assert(hk_attachment_plane_spans(&det, plane_addr, 0, 1, 0, 1, true, &s));
+   assert(s.count == 2);
+   assert(s.list[0].pointer >= plane_addr &&
+          s.list[0].pointer + s.list[0].size <= plane_addr + det.size_B);
+   assert(s.list[1].pointer == meta_lo &&
+          s.list[1].size <= det.compression_layer_stride_B);
+
+   /* Narrow layer 2 mip 0 shifts detached metadata by 2 * cstride. */
+   struct hk_attachment_spans s2;
+   assert(hk_attachment_plane_spans(&det, plane_addr, 0, 1, 2, 1, true, &s2));
+   assert(s2.count == 2);
+   assert(s2.list[1].pointer == meta_lo + 2 * det.compression_layer_stride_B);
+
+   /* Whole-plane fallback (allow_narrow == false) emits BOTH body and full
+    * detached metadata BO span. */
+   struct hk_attachment_spans full;
+   assert(hk_attachment_plane_spans(&det, plane_addr, 0, 1, 0, 1, false, &full));
+   assert(full.count == 2);
+   assert(full.list[0].pointer == plane_addr && full.list[0].size == det.size_B);
+   assert(full.list[1].pointer == meta_lo && full.list[1].size == meta_total_B);
+
+   /* hk_drm_attachment_set_add_subresource covers both spans even under tight
+    * slot budget (1 remaining view with 2 slots left -> whole-plane fallback
+    * still carries detached metadata). */
+   struct hk_drm_attachment_set set;
+   hk_drm_attachment_set_init(&set);
+   assert(hk_drm_attachment_set_add_subresource(
+      &set, &det, plane_addr, 0, 1, 0, 1, true, 16, 0));
+   assert(set.complete && set.count == 2);
+
+   struct hk_drm_attachment_set tight;
+   hk_drm_attachment_set_init(&tight);
+   assert(hk_drm_attachment_set_add_subresource(
+      &tight, &det, plane_addr, 0, 1, 0, 1, false, 2, 0));
+   assert(tight.complete && tight.count == 2);
+   assert(tight.list[0].pointer == plane_addr &&
+          tight.list[0].size == det.size_B);
+   assert(tight.list[1].pointer == meta_lo &&
+          tight.list[1].size == meta_total_B);
+}
+
 int
 main(void)
 {
@@ -572,6 +632,7 @@ main(void)
    test_fail_closed_fallbacks();
    test_slot_budget_fallback();
    test_capture_fragment_attachments();
+   test_detached_metadata_spans();
    printf("hk_attachment_footprint: PASS\n");
    return 0;
 }

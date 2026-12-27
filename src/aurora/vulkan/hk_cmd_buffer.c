@@ -3002,6 +3002,8 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (!list_is_linked(&cmd->dirty_link))
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
+   cmd->g17p_storage.one_time_submit =
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
    cmd->has_stamp_redirects = false;
    cmd->qcopy_record_gen = __atomic_load_n(
       &hk_cmd_buffer_device(cmd)->qcopy_dst_bind_gen, __ATOMIC_ACQUIRE);
@@ -4337,13 +4339,36 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
  *
  * Of an ownership transfer, only the acquire initializes (*acquire). */
 static bool
+hk_deferred_clears_overlap_image_range(const struct hk_cmd_buffer *cmd,
+                                       const struct hk_image *image,
+                                       const VkImageSubresourceRange *range);
+
+static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
                                 bool *acquire)
 {
+   if (acquire)
+      *acquire = false;
+
    VK_FROM_HANDLE(hk_image, image, bar->image);
    if (!image)
       return false;
+
+   if (image->g17p_storage_decomp) {
+      bool acq = false;
+      const bool has_deferred_clear =
+         hk_deferred_clears_overlap_image_range(cmd, image,
+                                                &bar->subresourceRange);
+      const uint32_t qfi = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 0;
+      if (hk_g17p_storage_classify_barrier_ex(
+             &cmd->g17p_storage, image, bar, qfi, has_deferred_clear, &acq,
+             NULL, NULL) == HK_G17P_STORAGE_BAR_NONE)
+         return false;
+      if (acquire)
+         *acquire = acq;
+      return true;
+   }
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    bool needs_init = false;
@@ -4810,11 +4835,11 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
                     : 0))))
       return false;
 
-   /* brl_discard_init_prepare() can turn a buffer or memory barrier
-    * into a dispatch that rewrites aliased storage. A synthetic dependency
-    * after the batch cannot order its staging reads before that dispatch. */
-   if ((dep->bufferMemoryBarrierCount || dep->memoryBarrierCount) &&
-       hk_g17p_storage_dep_needs_buf_alias_flush(cmd, dep))
+   /* brl_discard_init_prepare() can turn a buffer or memory barrier, or the
+    * activation of a sparse image, into a dispatch that rewrites aliased
+    * storage. A synthetic dependency after the batch cannot order its staging
+    * reads before that dispatch. */
+   if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, dep))
       return false;
 
    VkPipelineStageFlags2 dst_stages = 0;
@@ -4839,12 +4864,6 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    }
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
-      /* GENERAL can decompress the image in place even when the
-       * transition needs no metadata initialization. */
-      VK_FROM_HANDLE(hk_image, image, b->image);
-      if (image && image->g17p_storage_decomp &&
-          b->newLayout == VK_IMAGE_LAYOUT_GENERAL)
-         return false;
       bool acquire = false;
       if (brl_barrier_needs_metadata_init(cmd, b, &acquire) || acquire)
          return false;
@@ -5437,6 +5456,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          cmd->current_cs.post_gfx;
    const bool fs2cs_stream = hk_cs_has_unflushed_fs2cs(dev, cs);
    const bool exec_only =
+      !init &&
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
