@@ -759,8 +759,9 @@ hk_compute_pair_info_valid(const struct hk_compute_pair_info *pair)
    return false;
 }
 
-void
-hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
+static void
+hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
+                              nir_shader *nir, bool robust_cmat_ssbo)
 {
    /* Matrices of flexible dimensions become 16x16 pieces, then tensor loads
     * and stores are lowered: they inline the decode functions they call,
@@ -774,8 +775,8 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
          agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX3C;
       unsigned wg_sg_m = 1, wg_sg_n = 1;
       bool split = false, pairing = false;
-      NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing,
-               !cmat_tiled16);
+      NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n,
+               &pairing, !cmat_tiled16, robust_cmat_ssbo);
       if (split) {
          NIR_PASS(_, nir, nir_opt_deref);
          NIR_PASS(_, nir, nir_opt_dce);
@@ -988,11 +989,21 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_memcpy);
 }
 
+void
+hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
+{
+   hk_preprocess_nir_internal_ex(vk_pdev, nir, false);
+}
+
 static void
 hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
-                  UNUSED const struct vk_pipeline_robustness_state *rs)
+                  const struct vk_pipeline_robustness_state *rs)
 {
-   hk_preprocess_nir_internal(vk_pdev, nir);
+   const bool robust_cmat_ssbo =
+      rs && (rs->storage_buffers !=
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+             rs->null_storage_buffer_descriptor);
+   hk_preprocess_nir_internal_ex(vk_pdev, nir, robust_cmat_ssbo);
    /* Compute derivatives lower via NIR quad swaps and explicit-gradient
     * samples across all chips; mesh/task derivatives follow
     * meshAndTaskShaderDerivatives. */

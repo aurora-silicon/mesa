@@ -620,12 +620,13 @@ bool agx_nir_cmat_supported(struct nir_shader *s);
 /* One reusable exchange buffer, including the compact reduction path. */
 #define AGX_CMAT_WG_SHARED_BYTES 8192
 bool agx_nir_lower_cmat_dimensions(struct nir_shader *s, unsigned *sg_m,
-                                   unsigned *sg_n, bool *pairing, bool allow_pairing);
+                                   unsigned *sg_n, bool *pairing,
+                                   bool allow_pairing, bool robust_ssbo);
 bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
                                unsigned wg_sg_m, unsigned wg_sg_n,
                                bool use_tiled16);
 bool agx_nir_lower_cmat_flexible(struct nir_shader *s, bool *pairing,
-                                 bool allow_pairing);
+                                 bool allow_pairing, bool robust_ssbo);
 
 bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool support_lod_bias,

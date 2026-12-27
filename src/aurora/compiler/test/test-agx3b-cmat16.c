@@ -427,7 +427,7 @@ compile_g18g_cmat2(nir_shader *nir, const char *name,
 {
    unsigned wg_sg_m = 1, wg_sg_n = 1;
    bool split = false, pairing = true;
-   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false);
+   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false, false);
    if (pairing) {
       fprintf(stderr, "%s: tiled16 flexible lowering must not enable pairing\n",
               name);
@@ -733,7 +733,7 @@ check_exchange(unsigned wg, unsigned rows, unsigned cols,
 
    unsigned m, n;
    bool pairing;
-   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    nir_validate_shader(b.shader, "after splitting workgroup exchange");
    nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
                                     glsl_get_natural_size_align_bytes);
@@ -802,7 +802,7 @@ check_reduce_scratch(unsigned wg, unsigned expected_bytes, bool expect_lowered)
 
    unsigned m, n;
    bool pairing;
-   agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    nir_validate_shader(b.shader, "after lowering workgroup row reduction");
    nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
                                     glsl_get_natural_size_align_bytes);
@@ -961,7 +961,7 @@ check_rectangular_reduction(unsigned rows, unsigned cols, nir_cmat_reduce flags,
                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
 
    bool pairing;
-   bool ok = agx_nir_lower_cmat_flexible(b.shader, &pairing, !tiled);
+   bool ok = agx_nir_lower_cmat_flexible(b.shader, &pairing, !tiled, false);
    ok &= agx_nir_lower_cmat_calls(b.shader, tiled);
    nir_validate_shader(b.shader, "rectangular FP16 sum");
    NIR_PASS(_, b.shader, nir_opt_deref);
@@ -1009,7 +1009,7 @@ check_workgroup_grid(unsigned threads, enum glsl_cmat_use use,
                        "unused");
    unsigned m = 0, n = 0;
    bool pairing;
-   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    /* Flexible splitting creates separate tile variables. The original
     * variable still records the subgroup dimensions before dead-code cleanup.
     */
@@ -1712,7 +1712,7 @@ check_wg_cmat_store_access(void)
 
    unsigned sg_m = 1, sg_n = 1;
    bool pairing = false;
-   bool split = agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n, &pairing, false);
+   bool split = agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n, &pairing, false, false);
    nir_validate_shader(b.shader, "after wg store access dimensions");
    unsigned found = 0;
    bool ok = split;

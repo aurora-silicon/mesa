@@ -7887,6 +7887,7 @@ struct nir_lower_coopmat_args {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   bool robust_ssbo;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,

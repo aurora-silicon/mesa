@@ -3771,7 +3771,8 @@ needs_16x16_pieces(nir_shader *nir)
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
 bool
-agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing)
+agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing,
+                            bool robust_ssbo)
 {
    *pairing = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
@@ -3800,6 +3801,7 @@ agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing)
       .m_gran = gran,
       .n_gran = gran,
       .k_gran = gran,
+      .robust_ssbo = robust_ssbo,
    };
    return nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);
 }
@@ -4002,11 +4004,25 @@ wg_cross_use_needs_exchange(struct glsl_cmat_description dst,
 }
 
 static nir_deref_instr *
+wg_build_ssbo_byte_ptr(nir_builder *b, nir_deref_instr *addr_deref,
+                       enum glsl_base_type elem_type, nir_def *delta32)
+{
+   const struct glsl_type *scalar_type = glsl_scalar_type(elem_type);
+   unsigned elem_size = glsl_base_type_bit_size(elem_type) / 8;
+   nir_deref_instr *ptr = nir_build_deref_cast(
+      b, &addr_deref->def, addr_deref->modes, glsl_uint8_t_type(), 1);
+   ptr = nir_build_deref_ptr_as_array(b, ptr, delta32);
+   return nir_build_deref_cast_with_alignment(
+      b, &ptr->def, addr_deref->modes, scalar_type, elem_size, elem_size, 0);
+}
+
+static nir_deref_instr *
 wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
                    enum glsl_base_type elem_type, nir_def *stride,
                    enum glsl_matrix_layout layout,
-                   nir_def *row_off, nir_def *col_off,
-                   nir_def **stride_out)
+                   nir_def *row_off, nir_def *col_off, bool robust_ssbo,
+                   nir_def **stride_out, nir_def **in_bounds_out,
+                   nir_def **delta32_out)
 {
    const struct glsl_type *scalar_type = glsl_scalar_type(elem_type);
    unsigned elem_size = glsl_base_type_bit_size(elem_type) / 8;
@@ -4034,6 +4050,45 @@ wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
       nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? row_off : col_off);
    nir_def *minor_off =
       nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? col_off : row_off);
+
+   /* Robust 32-bit storage-buffer addresses carry a 32-bit byte offset;
+    * narrowing a 64-bit element offset to 32 bits wraps large subgroup-slice
+    * offsets back inside the buffer. Compute the slice byte offset in 64 bits
+    * and return in_u32 + delta32 so lower_workgroup() guards the slice load
+    * and store and builds the offset deref only on the in-bounds branch. */
+   if (robust_ssbo && addr_deref->def.bit_size == 32 &&
+       nir_deref_mode_is(addr_deref, nir_var_mem_ssbo)) {
+      nir_def *base32 = nir_deref_buffer_offset(b, 32, &addr_deref->def);
+      nir_def *base64 = nir_u2u64(b, base32);
+      nir_def *stride_ok =
+         stride->bit_size > 32
+            ? nir_ior(b, nir_ieq_imm(b, major_off, 0),
+                      nir_ule_imm(b, stride64, UINT32_MAX))
+            : nir_imm_true(b);
+      nir_def *major_bytes =
+         nir_imul_imm(b, nir_imul(b, major_off, stride64), deref_bytes_size);
+      nir_def *minor_bytes = nir_imul_imm(b, minor_off, elem_size);
+      nir_def *delta64 = nir_iadd(b, major_bytes, minor_bytes);
+      nir_def *total64 = nir_iadd(b, base64, delta64);
+      const uint32_t oob_off = UINT32_MAX - (elem_size - 1);
+      nir_def *in_u32 =
+         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* Clamp any >UINT32_MAX 64-bit stride to UINT32_MAX + 1 so neither
+       * stride scaling here nor downstream flexible tile splitting can wrap
+       * an out-of-bounds 64-bit stride back into <=UINT32_MAX. */
+      if (stride->bit_size > 32) {
+         stride_elems64 =
+            nir_bcsel(b, nir_ule_imm(b, stride64, UINT32_MAX), stride_elems64,
+                      nir_imm_int64(b, (uint64_t)UINT32_MAX + 1));
+      }
+      *stride_out = (stride->bit_size > 32 || deref_bytes_size > elem_size)
+                       ? stride_elems64
+                       : nir_u2u32(b, stride_elems64);
+      *in_bounds_out = in_u32;
+      *delta32_out = nir_u2u32(b, delta64);
+      return NULL;
+   }
+
    nir_def *elem_off =
       nir_iadd(b, nir_imul(b, major_off, stride_elems64), minor_off);
 
@@ -4047,6 +4102,8 @@ wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
                   deref_bytes_size > elem_size)
                     ? stride_elems64
                     : nir_u2u32(b, stride_elems64);
+   *in_bounds_out = NULL;
+   *delta32_out = NULL;
    return ptr;
 }
 
@@ -4176,7 +4233,7 @@ wg_split_exchange(struct wg_exchange *ex)
 
 static bool
 lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
-                struct util_dynarray *exchanges)
+                struct util_dynarray *exchanges, bool robust_ssbo)
 {
    *sg_m_out = 1;
    *sg_n_out = 1;
@@ -4477,20 +4534,52 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      break;
                   nir_def *row_off, *col_off;
                   wg_slice_offset(&b, orig, sg_m, sg_n, &row_off, &col_off);
+                  nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
                   nir_def *stride_elems = NULL;
+                  nir_def *in_bounds = NULL;
+                  nir_def *delta32 = NULL;
                   nir_deref_instr *ptr = wg_offset_cmat_ptr(
-                     &b, nir_src_as_deref(intr->src[is_load]),
-                     orig.element_type, intr->src[2].ssa,
+                     &b, addr_deref, orig.element_type, intr->src[2].ssa,
                      nir_intrinsic_matrix_layout(intr),
-                     row_off, col_off, &stride_elems);
+                     row_off, col_off, robust_ssbo, &stride_elems, &in_bounds,
+                     &delta32);
                   if (is_load) {
-                     nir_src_rewrite(&intr->src[1], &ptr->def);
-                     nir_src_rewrite(&intr->src[2], stride_elems);
+                     if (in_bounds) {
+                        nir_if *bounds_guard = nir_push_if(&b, in_bounds);
+                        ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
+                                                     orig.element_type,
+                                                     delta32);
+                        nir_cmat_load(&b, intr->src[0].ssa, &ptr->def,
+                                      stride_elems,
+                                      .matrix_layout =
+                                         nir_intrinsic_matrix_layout(intr),
+                                      .access = nir_intrinsic_access(intr));
+                        nir_push_else(&b, bounds_guard);
+                        nir_cmat_construct(
+                           &b, intr->src[0].ssa,
+                           nir_imm_zero(
+                              &b, 1,
+                              glsl_base_type_bit_size(orig.element_type)));
+                        nir_pop_if(&b, bounds_guard);
+                        nir_instr_remove(instr);
+                     } else {
+                        nir_src_rewrite(&intr->src[1], &ptr->def);
+                        nir_src_rewrite(&intr->src[2], stride_elems);
+                     }
                   } else {
                      nir_if *guard = wg_push_store_guard(&b, orig, sg_m, sg_n);
+                     nir_if *bounds_guard =
+                        in_bounds ? nir_push_if(&b, in_bounds) : NULL;
+                     if (in_bounds) {
+                        ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
+                                                     orig.element_type,
+                                                     delta32);
+                     }
                      nir_cmat_store(&b, &ptr->def, intr->src[1].ssa, stride_elems,
                                     .matrix_layout = nir_intrinsic_matrix_layout(intr),
                                     .access = nir_intrinsic_access(intr));
+                     if (bounds_guard)
+                        nir_pop_if(&b, bounds_guard);
                      if (guard)
                         nir_pop_if(&b, guard);
                      nir_instr_remove(instr);
@@ -4833,12 +4922,14 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
 
 bool
 agx_nir_lower_cmat_dimensions(nir_shader *nir, unsigned *sg_m, unsigned *sg_n,
-                              bool *pairing, bool allow_pairing)
+                              bool *pairing, bool allow_pairing,
+                              bool robust_ssbo)
 {
    struct util_dynarray exchanges;
    util_dynarray_init(&exchanges, NULL);
-   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges);
-   bool split = agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing);
+   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges, robust_ssbo);
+   bool split =
+      agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing, robust_ssbo);
    /* An unsplittable matrix is rejected by agx_nir_cmat_supported.
     * Only visit the per-tile accesses if splitting actually ran.
     */
