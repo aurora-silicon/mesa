@@ -831,8 +831,9 @@ struct hk_agx3_plan_node {
    uint32_t leaf_count; /* saturated at nine */
    /* Between phases 0 and 2 the multi-phase planner keeps an internal node's
     * child links in these two words (see agx3_plan.comp /
-    * agx3c_legacy_plan.comp). After that, GEN1 keeps only the
-    * HK_AGX3_PLAN_PAIR flags in depth. */
+    * agx3c_legacy_plan.comp). After that, GEN1 keeps the HK_AGX3_PLAN_PAIR
+    * flags in depth bits 30..31 while phases HK_AGX3_PLAN_LAYOUT_UP and 4
+    * keep the job's parent link in bits 0..29 (indexed by job id). */
    uint32_t depth;
    uint32_t job;
 };
@@ -861,6 +862,9 @@ struct hk_agx3_plan_node {
 /* The phase of a plan by area between phases 1 and 2, over the internal
  * nodes. */
 #define HK_AGX3_PLAN_COLLAPSE 5u
+/* Bottom-up subtree slot summation between phases 3 and 4, placing native
+ * child regions in deterministic DFS preorder for cache locality. */
+#define HK_AGX3_PLAN_LAYOUT_UP 6u
 
 /* How a subtree of a plan by area is covered with at most 1..8 native nodes.
  * It lies at the subtree's plan index in the jobs: phase 2 still reads the

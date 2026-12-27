@@ -755,6 +755,36 @@ check_agx3b_updateable_hploc_config(void)
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
 
+      /* Static and updateable non-fast-build BLASes across fused, presplit,
+       * packed-64, and full-64 Morton thresholds. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 63, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 52427, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 52428, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 65534, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 4097, VK_INTERNAL_BUILD_TYPE_LBVH, false },
+
       /* The largest fused build, then every key format above it. */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
@@ -804,28 +834,74 @@ check_agx3b_updateable_hploc_config(void)
       /* The envelope refuses infinite bounds in builds and in updates. */
       assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
              VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
-      /* Top-level builds too large for the fused leaf and Morton pass sort by
-       * 64-bit keys, with one Morton cell size for all axes. */
-      const bool sorts_tlas =
-         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
-         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
+      const bool expect_hploc =
+         cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
+      const bool expect_presplit =
+         vk_as_can_presplit_triangles(&info, cases[i].leaves);
+      const uint32_t effective_leaves =
+         cases[i].leaves +
+         (expect_presplit ? vk_presplit_extra_leaf_count(cases[i].leaves) : 0);
+      /* H-PLOC builds (TLAS and non-fast-build BLASes) use uniform Morton
+       * cells, and sort with 64-bit keys whenever they do not use the small
+       * single-workgroup fused leaf+Morton pass. */
+      const bool sorts_wide =
+         expect_hploc &&
+         (effective_leaves > LEAF_MORTON_WORKGROUP_SIZE || expect_presplit);
+      assert(agx3b_build_config_probe.triangle_presplit == expect_presplit);
       assert(agx3b_build_config_probe.packed_u64_keys ==
-             (sorts_tlas && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+             (sorts_wide && effective_leaves <= VK_PACKED64_MAX_LEAVES));
       assert(agx3b_build_config_probe.u64_keys ==
-             (sorts_tlas && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
-      assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
+             (sorts_wide && effective_leaves > VK_PACKED64_MAX_LEAVES));
+      assert(agx3b_build_config_probe.uniform_morton == expect_hploc);
       assert(((agx3b_build_config_probe.build_flags &
-               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
-      assert(agx3b_build_config_probe.hploc_merge_credit ==
-             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
+               VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == expect_hploc);
+      assert(agx3b_build_config_probe.hploc_merge_credit == expect_hploc);
       assert(sizes.accelerationStructureSize > 0);
       /* 2048 keys per workgroup, then one pass for each doubling. */
-      const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
+      const uint32_t sort_workgroups = DIV_ROUND_UP(effective_leaves, 2048);
       assert(agx3b_sort_workgroups_probe == sort_workgroups);
       assert(1u << (agx3b_sort_passes_probe - 1) >= sort_workgroups);
       assert(sort_workgroups == 1 ? agx3b_sort_passes_probe == 1
                                   : 1u << (agx3b_sort_passes_probe - 2) < sort_workgroups);
+   }
+
+   /* Scratch size must remain monotonically non-decreasing across presplit,
+    * fused-Morton, and packed64 -> u64 key-size boundaries so size queries
+    * with max primitive counts always cover builds with fewer primitives. */
+   const uint32_t mono_counts[] = {
+      4, 5, 63, 64, 65, 255, 256, 257, 8190, 8191,
+      52427, 52428, 52429, 65534, 65535, 65536,
+   };
+   const VkBuildAccelerationStructureFlagsKHR mono_flags[] = {
+      0, upd, fast_build, upd | fast_build,
+   };
+   const VkAccelerationStructureGeometryKHR tri_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(mono_flags); ++f) {
+      const VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .flags = mono_flags[f],
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .geometryCount = 1,
+         .pGeometries = &tri_geom,
+      };
+      VkDeviceSize prev_as = 0, prev_build = 0;
+      for (unsigned c = 0; c < ARRAY_SIZE(mono_counts); ++c) {
+         VkAccelerationStructureBuildSizesInfoKHR sizes = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+         };
+         vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                               VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                               &info, &mono_counts[c], &sizes,
+                               &dev.accel_struct_args);
+         assert(sizes.accelerationStructureSize >= prev_as);
+         assert(sizes.buildScratchSize >= prev_build);
+         prev_as = sizes.accelerationStructureSize;
+         prev_build = sizes.buildScratchSize;
+      }
    }
 }
 

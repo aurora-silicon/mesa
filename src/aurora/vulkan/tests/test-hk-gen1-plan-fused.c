@@ -564,15 +564,14 @@ struct plan_output {
 };
 
 /* The phases of a multi-phase plan in order. */
-static const uint32_t plan_phases[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+static const uint32_t plan_phases[] = {
+   0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, HK_AGX3_PLAN_LAYOUT_UP, 4,
+};
 
 /* Threads of a multi-phase plan's phase, as hk_agx3_plan_threads(). */
 static uint32_t
 phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
 {
-   if (phase == 4)
-      return args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                ? args->leaf_bound : 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
        !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
@@ -713,6 +712,8 @@ verify_isomorphic(const struct hk_agx3_leaf_job *ref_jobs,
    const struct hk_agx3_leaf_job *g = &got_jobs[got_idx];
    assert(r->node_kind == g->node_kind);
    assert(r->child_count == g->child_count);
+   assert(r->root_slot == g->root_slot);
+   assert(r->child_slot == g->child_slot);
    assert(g->child_count >= 1 && g->child_count <= 8);
 
    const uint32_t slots = job_slots(g);
@@ -1288,6 +1289,9 @@ check_job(struct reference_walk *walk, uint32_t index, uint32_t slot,
            : tree->info.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
               ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF));
    const uint32_t slots = job_slots(job);
+   /* Deterministic DFS preorder: every subtree occupies a contiguous slot
+    * interval starting immediately after its parent's preceding siblings. */
+   assert(job->child_slot == 3u + walk->slots);
    assert(job->child_slot >= 3 && slots <= tree->slot_bound &&
           job->child_slot <= tree->slot_bound - slots);
    for (uint32_t s = 0; s < slots; ++s) {
@@ -2014,7 +2018,7 @@ test_unfused_instance_pointers(struct context *ctx)
                       .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
                       .shape = SHAPE_RANDOM}, &out, &args);
          assert(args.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-         assert(phase_threads(&args, 4) == sizes[i]);
+         assert(phase_threads(&args, 4) == args.node_bound);
          if (fault) {
             struct vk_ir_box_node *box =
                (struct vk_ir_box_node *)(tree.ir + args.root_offset);
@@ -2196,6 +2200,25 @@ test_negative_controls(struct context *ctx)
          assert(out.state->job_count == 0 && out.dispatch[0] == 0);
          free_tree(&tree);
       }
+   }
+
+   /* 5. slot_bound smaller than the DFS subtree total reports
+    * HK_AGX3_PLAN_ALLOCATION on both fused and multi-phase planners. */
+   for (unsigned big = 0; big < 2; ++big) {
+      ctx->used = 0;
+      struct tree tree;
+      struct hk_agx3_plan_args args;
+      struct plan_output out;
+      make_tree(ctx, &tree, &(struct tree_case){
+                   .leaves = big ? 400 : 32,
+                   .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                   .shape = SHAPE_BALANCED,
+                }, &out, &args);
+      args.slot_bound = 8;
+      run_plan(ctx, !big, false, &args);
+      assert((out.state->error & HK_AGX3_PLAN_ALLOCATION) != 0);
+      assert(out.state->job_count == 0 && out.dispatch[0] == 0);
+      free_tree(&tree);
    }
 }
 

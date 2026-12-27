@@ -1472,15 +1472,13 @@ hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
 {
    if (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES)
       return HK_AGX3_PLAN_FUSED_GROUP_SIZE;
-   /* Phase 4 also clears a TLAS's pointer per instance. */
-   if (phase == 4)
-      return args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                ? args->leaf_bound : 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
        !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
    /* Phases 1 and 2 and the collapse between them run over the internal
-    * nodes. */
+    * nodes. Phases 0, 3, HK_AGX3_PLAN_LAYOUT_UP and 4 run over node_bound
+    * (phase 4 resolves per-job DFS slot offsets alongside TLAS pointer
+    * clearing and envelope/dispatch finalization). */
    if (phase == 1 || phase == 2 || phase == HK_AGX3_PLAN_COLLAPSE)
       return args->node_bound > args->leaf_bound
                 ? args->node_bound - args->leaf_bound : 1;
@@ -1716,7 +1714,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
     * phase 0 of the multi-phase builds so they share the phase-0 barrier
     * without adding an extra barrier; all-fused batches stop after phase 0. */
    unsigned bound_stage = STAGE_COUNT;
-   static const uint8_t phase_order[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+   static const uint8_t phase_order[] = {
+      0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, HK_AGX3_PLAN_LAYOUT_UP, 4,
+   };
    for (unsigned p = 0; p < (any_unfused ? ARRAY_SIZE(phase_order) : 1); ++p) {
       const unsigned phase = phase_order[p];
       const bool collapse = phase == HK_AGX3_PLAN_COLLAPSE;
@@ -3865,26 +3865,6 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* Sort instances by 64-bit Morton keys: placed across a world-sized box,
-    * they share cells at 8 bits per axis, and the sort leaves those in arbitrary
-    * order. A build small enough for the fused leaf and Morton pass, which has
-    * 32-bit keys only, has few to share. Updates do not sort. */
-   if (dev->g17p_native_as &&
-       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
-       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
-      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
-         state->config.packed_u64_keys = true;
-      else
-         state->config.u64_keys = true;
-      /* A world is much wider than it is tall. Cells squashed to its shape put
-       * instances that are far apart on the ground next to each other in the
-       * sort, out of reach of the few neighbours H-PLOC looks at. */
-      state->config.uniform_morton =
-         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
-   }
-   state->config.hploc_merge_credit =
-      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    /* Pre-split large, loose opaque triangles in static BLASes before sorting
     * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
     * along diagonal geometry. */
@@ -3892,6 +3872,30 @@ hk_agx3b_native_build_config(VkDevice device,
       dev->g17p_native_as &&
       vk_as_can_presplit_triangles(state->build_info,
                                    state->orig_leaf_node_count);
+   const uint32_t effective_leaf_count =
+      state->leaf_node_count +
+      (state->config.triangle_presplit
+          ? vk_presplit_extra_leaf_count(state->orig_leaf_node_count) : 0);
+   /* Sort H-PLOC builds (TLAS, static BLASes, and initial builds of updateable
+    * non-fast-build BLASes) by 64-bit Morton keys and uniform cell sizes:
+    * across world-sized or elongated meshes, 8-bit non-uniform Morton cells
+    * collapse distinct primitives into the same cell and distort neighbour
+    * distances for H-PLOC. Small non-presplit builds stay on the single-group
+    * fused leaf+Morton pass (32-bit keys, still with uniform cells), while
+    * fast-build LBVH BLASes and updates skip wider keys. */
+   if (dev->g17p_native_as &&
+       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC) {
+      state->config.uniform_morton = true;
+      if (effective_leaf_count > LEAF_MORTON_WORKGROUP_SIZE ||
+          state->config.triangle_presplit) {
+         if (effective_leaf_count <= VK_PACKED64_MAX_LEAVES)
+            state->config.packed_u64_keys = true;
+         else
+            state->config.u64_keys = true;
+      }
+   }
+   state->config.hploc_merge_credit =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3_envelope.comp refuses infinite bounds. */

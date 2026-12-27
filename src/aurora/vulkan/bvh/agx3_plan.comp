@@ -13,8 +13,9 @@
  * surface area needs twice the registers of the other phases, so it is only in
  * HK_AGX3_PLAN_COLLAPSE_ONLY, which is that phase alone, and, for the fused
  * planner, in HK_AGX3_PLAN_FUSED_AREA.
- * A global atomic allocator compacts jobs/child regions; it never changes
- * traversal order. The phases are separated by dispatch barriers.
+ * Native child regions are laid out deterministically in DFS preorder (bottom-up
+ * subtree slot sum followed by ancestor prefix resolution), keeping each spatial
+ * subtree contiguous in memory for traversal cache locality.
  * An update does not plan: it encodes from the retained jobs (see
  * hk_agx3_retained_job).
  */
@@ -92,13 +93,21 @@ shared uint s_next_slot;
 shared uint s_depth;
 /* Each phase only writes its own error word, so lanes can read the previous
  * phase's result as soon as they cross its completion barrier. */
-shared uint s_error[5];
+shared uint s_error[6];
 uint error_phase;
 #define HK_AGX3_FUSED_NO_JOB 0xffffu
 #define HK_AGX3_FUSED_NO_CHILD uint16_t(0xffffu)
 #define HK_AGX3_FUSED_PAIR 0x10000u
 #define HK_AGX3_FUSED_PAIR_OPAQUE 0x20000u
 #endif
+
+/* Native job parent link packed into bits 0..29 while computing DFS preorder
+ * slot offsets: bits 0..25 hold parent job index (< HK_AGX3_LINK_BAD), bits
+ * 26..28 hold child index (0..7), and bit 29 marks the root job. Bits 30..31
+ * stay free for HK_AGX3_LINK_PAIR_FLAGS in hk_agx3_plan_node.depth. */
+#define HK_AGX3_LAYOUT_CHILD_SHIFT 26
+#define HK_AGX3_LAYOUT_ROOT        0x20000000u
+#define HK_AGX3_LAYOUT_LINK_MASK   0x3fffffffu
 
 /* The common builder's internal node count, final before planning starts:
  * main() reads it once rather than every source_index() reloading it past
@@ -173,6 +182,15 @@ source_offset(uint index)
              ? index * leaf_size()
              : args.root_offset +
                   (index - args.leaf_bound) * SIZEOF(vk_ir_box_node);
+}
+
+uint
+offset_to_plan_index(uint offset)
+{
+   return offset < args.root_offset
+             ? offset / leaf_size()
+             : args.leaf_bound +
+                  (offset - args.root_offset) / SIZEOF(vk_ir_box_node);
 }
 
 uint
@@ -720,7 +738,7 @@ initialize_fused(uint tid)
           args.slot_bound < 5)
          err |= HK_AGX3_PLAN_INDEX;
       s_error[0] = err;
-      for (uint phase = 1u; phase < 5u; ++phase)
+      for (uint phase = 1u; phase < 6u; ++phase)
          s_error[phase] = 0u;
    }
 }
@@ -844,7 +862,7 @@ classify_fused(uint id)
       return;
    }
    s_job[id] = (s_job[id] & ~HK_AGX3_FUSED_NO_JOB) | job;
-   s_root_slot[job] = id == root ? 0u : 0xffffffffu;
+   s_root_slot[job] = id == root ? HK_AGX3_LAYOUT_ROOT : 0xffffffffu;
    if (allow_update) {
 #ifdef HK_AGX3_PLAN_PAIRS
       uint pf = s_job[id];
@@ -930,24 +948,16 @@ emit_fused(uint id)
          }
       }
    }
-   uint total_slots = subgroupAdd(slots);
-   uint slot_base = 0u;
-   if (total_slots != 0u) {
-      if (subgroupElect())
-         slot_base = atomicAdd(s_next_slot, total_slots);
-      slot_base = subgroupBroadcastFirst(slot_base);
-   }
-   uint first = slot_base + subgroupExclusiveAdd(slots);
    if (!active_emit)
       return;
-   if (slots > args.slot_bound || first > args.slot_bound - slots) {
+   if (slots > args.slot_bound) {
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
    REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, my_job);
    DEREF(job).intermediate_bvh = args.intermediate_bvh;
    DEREF(job).output_bvh = args.output_bvh;
-   DEREF(job).child_slot = first;
+   DEREF(job).child_slot = slots;
    DEREF(job).child_count = count;
    DEREF(job).node_kind =
       leaf
@@ -970,7 +980,76 @@ emit_fused(uint id)
             fail(HK_AGX3_PLAN_SHAPE);
             return;
          }
-         s_root_slot[child_job] = first + c;
+         s_root_slot[child_job] = my_job | (c << HK_AGX3_LAYOUT_CHILD_SHIFT);
+      }
+   }
+}
+
+/* Sum subtree slots bottom-up in shared memory and record each child's offset
+ * relative to its parent's child_slot so finish_fused() places every subtree
+ * contiguously in spatial DFS preorder. */
+void
+layout_up_fused(uint tid, uint raw_jobs)
+{
+   for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
+      s_leaf_count[j] = 0u;
+      s_parent[j] = DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).child_slot;
+   }
+   barrier();
+
+   for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
+      if (DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).node_kind ==
+          HK_AGX3_NODE_INNER)
+         continue;
+      uint cur = j;
+      uint steps = 0u;
+      while (true) {
+         uint packed = s_root_slot[cur];
+         if (packed == 0xffffffffu) {
+            fail(HK_AGX3_PLAN_SHAPE);
+            break;
+         }
+         if ((packed & HK_AGX3_LAYOUT_ROOT) != 0u) {
+            uint total = s_parent[cur];
+            if (total > args.slot_bound || 3u > args.slot_bound - total) {
+               fail(HK_AGX3_PLAN_ALLOCATION);
+               break;
+            }
+            s_next_slot = 3u + total;
+            break;
+         }
+         uint parent = packed & HK_AGX3_LINK_INDEX;
+         if (++steps > raw_jobs || parent >= raw_jobs) {
+            fail(HK_AGX3_PLAN_CYCLE);
+            break;
+         }
+         REF(hk_agx3_leaf_job) pjob = INDEX(hk_agx3_leaf_job, args.jobs, parent);
+         uint count = DEREF(pjob).child_count;
+         uint arrived = atomicAdd(
+            s_leaf_count[parent], 1u, gl_ScopeWorkgroup,
+            gl_StorageSemanticsShared,
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+               gl_SemanticsMakeVisible);
+         if (arrived + 1u < count)
+            break;
+         uint running = s_parent[parent];
+         bool ok = true;
+         for (uint c = 0u; c < count; ++c) {
+            uint c_idx = offset_to_plan_index(DEREF(pjob).triangle_offsets[c]);
+            uint c_job = s_job[c_idx] & HK_AGX3_FUSED_NO_JOB;
+            uint c_sub = s_parent[c_job];
+            s_leaf_count[c_job] = running;
+            if (c_sub > args.slot_bound || running > args.slot_bound - c_sub) {
+               fail(HK_AGX3_PLAN_ALLOCATION);
+               ok = false;
+               break;
+            }
+            running += c_sub;
+         }
+         if (!ok)
+            break;
+         s_parent[parent] = running;
+         cur = parent;
       }
    }
 }
@@ -981,8 +1060,30 @@ finish_fused(uint tid, uint err)
    uint next_slot = s_next_slot;
    uint raw_jobs = s_job_count;
    if (err == 0u) {
-      for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
-         DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).root_slot = s_root_slot[j];
+      for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
+         uint packed = s_root_slot[j];
+         REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, j);
+         if ((packed & HK_AGX3_LAYOUT_ROOT) != 0u) {
+            DEREF(job).root_slot = 0u;
+            DEREF(job).child_slot = 3u;
+            continue;
+         }
+         uint my_rel = s_leaf_count[j];
+         uint my_idx = (packed >> HK_AGX3_LAYOUT_CHILD_SHIFT) & 7u;
+         uint slot = 3u + my_rel;
+         uint cur = packed & HK_AGX3_LINK_INDEX;
+         uint steps = 0u;
+         while (cur < raw_jobs && steps < raw_jobs) {
+            uint p = s_root_slot[cur];
+            if ((p & HK_AGX3_LAYOUT_ROOT) != 0u)
+               break;
+            slot += s_leaf_count[cur];
+            cur = p & HK_AGX3_LINK_INDEX;
+            ++steps;
+         }
+         DEREF(job).child_slot = slot;
+         DEREF(job).root_slot = (slot - my_rel) + my_idx;
+      }
    }
    uint64_t pointers = err == 0u ? instance_pointers(next_slot) : 0ul;
    if (pointers != 0ul) {
@@ -1085,7 +1186,13 @@ main()
    }
    barrier();
 
-   finish_fused(tid, err | s_error[4]);
+   err |= s_error[4];
+   error_phase = 5u;
+   if (err == 0u)
+      layout_up_fused(tid, s_job_count);
+   barrier();
+
+   finish_fused(tid, err | s_error[5]);
 }
 #else
 /* The phases below run one after another over the whole build, so each one
@@ -1268,8 +1375,10 @@ link_and_count(uint id)
 void
 assign_job(uint job, uint index, uint leaf_count)
 {
-   DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).child_slot = index;
-   DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).child_count = leaf_count;
+   REF(hk_agx3_leaf_job) dst = INDEX(hk_agx3_leaf_job, args.jobs, job);
+   DEREF(dst).root_slot = 0xffffffffu;
+   DEREF(dst).child_slot = index;
+   DEREF(dst).child_count = leaf_count;
 }
 
 /* Select the nodes that get a job: the root, the topmost nodes of at most
@@ -1365,7 +1474,8 @@ classify(uint id)
    if (selected) {
       assign_job(job, id, node.leaf_count & HK_AGX3_LEAF_COUNT);
       if (id == root)
-         DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).root_slot = 0u;
+         DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).root_slot =
+            HK_AGX3_LAYOUT_ROOT;
       ++job;
    }
    for (uint c = 0; c < 2; ++c) {
@@ -1457,43 +1567,30 @@ void
 emit(uint job_id)
 {
    uint job_count = DEREF(args.state).job_count;
-   bool active_emit = false;
-   bool leaf = false;
-   uint selected[8];
-   uint count = 0u;
-   uint slots = 0u;
-   REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, job_id);
-   if (job_id < job_count) {
-      uint leaf_count = DEREF(job).child_count;
-      leaf = leaf_count <= 8;
-      count = collect_children(DEREF(job).child_slot, leaf, selected);
-      if (count > 8 || (leaf && count != leaf_count)) {
-         fail(HK_AGX3_PLAN_SHAPE);
-      } else {
-         slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                            ? 2u * count
-                            : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                               ? count : count + (count + 3u) / 4u) : count;
-         active_emit = true;
-      }
-   }
-   uint total_slots = subgroupAdd(slots);
-   uint slot_base = 0u;
-   if (total_slots != 0u) {
-      if (subgroupElect())
-         slot_base = atomicAdd(DEREF(args.state).next_slot, total_slots);
-      slot_base = subgroupBroadcastFirst(slot_base);
-   }
-   uint first = slot_base + subgroupExclusiveAdd(slots);
-   if (!active_emit)
+   if (job_id >= job_count)
       return;
-   if (slots > args.slot_bound || first > args.slot_bound - slots) {
+   /* Clear this job's bottom-up arrival counter for HK_AGX3_PLAN_LAYOUT_UP. */
+   DEREF(INDEX(hk_agx3_plan_node, args.nodes, job_id)).leaf_count = 0u;
+   REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, job_id);
+   uint leaf_count = DEREF(job).child_count;
+   bool leaf = leaf_count <= 8u;
+   uint selected[8];
+   uint count = collect_children(DEREF(job).child_slot, leaf, selected);
+   if (count == 0u || count > 8u || (leaf && count != leaf_count)) {
+      fail(HK_AGX3_PLAN_SHAPE);
+      return;
+   }
+   uint slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                           ? 2u * count
+                           : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                              ? count : count + (count + 3u) / 4u) : count;
+   if (slots > args.slot_bound) {
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
    DEREF(job).intermediate_bvh = args.intermediate_bvh;
    DEREF(job).output_bvh = args.output_bvh;
-   DEREF(job).child_slot = first;
+   DEREF(job).child_slot = slots;
    DEREF(job).child_count = count;
    DEREF(job).node_kind =
       leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
@@ -1516,20 +1613,120 @@ emit(uint job_id)
             return;
          }
          DEREF(INDEX(hk_agx3_leaf_job, args.jobs, child_job)).root_slot =
-            first + c;
+            job_id | (c << HK_AGX3_LAYOUT_CHILD_SHIFT);
       }
    }
 }
 
-/* Runs a thread per instance over a TLAS, and one over any other build. */
+/* Sum subtree slots bottom-up from leaf jobs and publish each job's parent link
+ * into nodes[job].depth (preserving pair flags in bits 30..31) and each child's
+ * relative slot offset into nodes[child_job].leaf_count so finish() computes
+ * deterministic DFS preorder child_slot and root_slot values without contention. */
+void
+layout_up(uint job_id)
+{
+   uint job_count = DEREF(args.state).job_count;
+   if (job_id >= job_count)
+      return;
+   if (DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job_id)).node_kind ==
+       HK_AGX3_NODE_INNER)
+      return;
+   uint cur = job_id;
+   uint steps = 0u;
+   while (true) {
+      uint packed = DEREF(INDEX(hk_agx3_leaf_job, args.jobs, cur)).root_slot;
+      if (packed == 0xffffffffu) {
+         fail(HK_AGX3_PLAN_SHAPE);
+         return;
+      }
+      REF(hk_agx3_plan_node) cur_node = INDEX(hk_agx3_plan_node, args.nodes, cur);
+      uint pair_flags = DEREF(cur_node).depth & HK_AGX3_LINK_PAIR_FLAGS;
+      DEREF(cur_node).depth = pair_flags | packed;
+      if ((packed & HK_AGX3_LAYOUT_ROOT) != 0u) {
+         uint total = DEREF(INDEX(hk_agx3_leaf_job, args.jobs, cur)).child_slot;
+         if (total > args.slot_bound || 3u > args.slot_bound - total) {
+            fail(HK_AGX3_PLAN_ALLOCATION);
+            return;
+         }
+         DEREF(args.state).next_slot = 3u + total;
+         return;
+      }
+      uint parent = packed & HK_AGX3_LINK_INDEX;
+      if (++steps > job_count || parent >= job_count) {
+         fail(HK_AGX3_PLAN_CYCLE);
+         return;
+      }
+      REF(hk_agx3_leaf_job) pjob = INDEX(hk_agx3_leaf_job, args.jobs, parent);
+      uint count = DEREF(pjob).child_count;
+      uint arrived = atomicAdd(
+         DEREF(INDEX(hk_agx3_plan_node, args.nodes, parent)).leaf_count, 1u,
+         gl_ScopeDevice, gl_StorageSemanticsBuffer,
+         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+            gl_SemanticsMakeVisible);
+      if (arrived + 1u < count)
+         return;
+      uint running = DEREF(pjob).child_slot;
+      for (uint c = 0u; c < count; ++c) {
+         uint c_idx = offset_to_plan_index(DEREF(pjob).triangle_offsets[c]);
+         uint c_job = DEREF(INDEX(hk_agx3_plan_node, args.nodes, c_idx)).job;
+         uint c_sub = DEREF(INDEX(hk_agx3_leaf_job, args.jobs, c_job)).child_slot;
+         DEREF(INDEX(hk_agx3_plan_node, args.nodes, c_job)).leaf_count = running;
+         if (c_sub > args.slot_bound || running > args.slot_bound - c_sub) {
+            fail(HK_AGX3_PLAN_ALLOCATION);
+            return;
+         }
+         running += c_sub;
+      }
+      DEREF(pjob).child_slot = running;
+      cur = parent;
+   }
+}
+
+void
+layout_down(uint job_id, uint job_count)
+{
+   uint packed =
+      DEREF(INDEX(hk_agx3_plan_node, args.nodes, job_id)).depth &
+      HK_AGX3_LAYOUT_LINK_MASK;
+   REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, job_id);
+   if ((packed & HK_AGX3_LAYOUT_ROOT) != 0u) {
+      DEREF(job).root_slot = 0u;
+      DEREF(job).child_slot = 3u;
+      return;
+   }
+   uint my_rel = DEREF(INDEX(hk_agx3_plan_node, args.nodes, job_id)).leaf_count;
+   uint my_idx = (packed >> HK_AGX3_LAYOUT_CHILD_SHIFT) & 7u;
+   uint slot = 3u + my_rel;
+   uint cur = packed & HK_AGX3_LINK_INDEX;
+   uint steps = 0u;
+   while (cur < job_count && steps < job_count) {
+      uint p = DEREF(INDEX(hk_agx3_plan_node, args.nodes, cur)).depth &
+               HK_AGX3_LAYOUT_LINK_MASK;
+      if ((p & HK_AGX3_LAYOUT_ROOT) != 0u)
+         break;
+      slot += DEREF(INDEX(hk_agx3_plan_node, args.nodes, cur)).leaf_count;
+      cur = p & HK_AGX3_LINK_INDEX;
+      ++steps;
+   }
+   DEREF(job).child_slot = slot;
+   DEREF(job).root_slot = (slot - my_rel) + my_idx;
+}
+
+/* Resolves DFS preorder slot offsets for every job, clears a TLAS's instance
+ * pointer table, and emits the envelope job and indirect encode dispatch. */
 void
 finish(uint id)
 {
    uint error = DEREF(args.state).error;
-   if (error == 0 && id < args.leaf_bound) {
-      uint64_t pointers = instance_pointers(DEREF(args.state).next_slot);
-      if (pointers != 0ul)
-         DEREF(REF(uvec4)(pointers + uint64_t(id) * 16ul)) = uvec4(0u);
+   if (error == 0u) {
+      uint job_count = DEREF(args.state).job_count;
+      if (id < job_count)
+         layout_down(id, job_count);
+      if (id < args.leaf_bound) {
+         uint64_t pointers = instance_pointers(DEREF(args.state).next_slot);
+         if (pointers != 0ul)
+            DEREF(REF(uvec4)(pointers + uint64_t(id) * 16ul)) = uvec4(0u);
+      }
    }
    if (id != 0)
       return;
@@ -1589,6 +1786,8 @@ main()
       classify(id + args.leaf_bound);
    if (args.phase == 3)
       emit(id);
+   if (args.phase == HK_AGX3_PLAN_LAYOUT_UP)
+      layout_up(id);
 #endif
 }
 #endif
