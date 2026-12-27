@@ -33846,6 +33846,16 @@ hk_queue_vdm_truncate(struct hk_cmd_buffer *cmd,
       [pre->vdm_truncate_pending.count++] = *job;
 }
 
+/* Switch before emitting restart state: a link invalidates that state on
+ * HAL300. Native AGX3 cannot jump between the bind tail and the draw. */
+static bool
+hk_prepare_robust_index_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
+      hk_ensure_cs_gpu_writable(cmd, cs);
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
 static void
 hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw, enum agx_primitive topology,
@@ -33858,14 +33868,6 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-   }
-
-   /* The kernel writes the draw into the stream. A native AGX3 stream cannot
-    * jump between the bind tail and the draw. */
-   if (!agx_chip_native_agx3(dev->dev.chip)) {
-      hk_ensure_cs_gpu_writable(cmd, cs);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
    }
 
    size_t size_B = libagx_draw_robust_index_vdm_size(
@@ -36973,11 +36975,14 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          assert(!geom && !tess && !adj);
          perf_debug(cmd, "lowering robust index buffer");
 
+         cs->current = out;
+         if (!hk_prepare_robust_index_stream(cmd, cs))
+            return;
+
          /* The kernel writes the M5 Index List into a slot reserved after
           * this point; its restart state goes before it. */
          if (agx_chip_hal300_path(dev->dev.chip) && draw.restart)
-            out = hk_m5_emit_restart_index(cmd, cs, out, draw);
-         cs->current = out;
+            cs->current = hk_m5_emit_restart_index(cmd, cs, cs->current, draw);
 
          draw = hk_draw_as_indexed_indirect(cmd, draw);
          if (!hk_robust_index_rewrite_admitted(dev, draw, topology)) {
@@ -38870,6 +38875,9 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    if (batch) {
+      if (!hk_prepare_robust_index_stream(cmd, cs))
+         return;
+
       /* A HAL300 Index List carries no restart value: the kernel writes it
        * into a slot reserved after this point, so its restart state goes
        * before it. Batched records were admitted by
@@ -42235,6 +42243,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
 
    /* The kernel patches one of these draws. */
    hk_ensure_cs_gpu_writable(cmd, cs);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      goto out;
 
    /* Draw 0 flushes any pending graphics state through the standard path. */
    {
