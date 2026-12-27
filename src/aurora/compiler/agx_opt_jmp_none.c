@@ -411,11 +411,17 @@ agx3_record_pending_async(const agx_context *ctx, struct agx3_pending_set *set,
 
    if (I->nr_dests >= 1) {
       agx_index dest = I->dest[0];
-      if (enc == AGX_ISA_ENCODING_AGX3C &&
-          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->sparse &&
-          I->gather == AGX_GATHER_NONE && !I->query_lod &&
-          dest.size == AGX_SIZE_32 && I->mask && !(I->mask & ~0xfu)) {
-         unsigned channels = util_bitcount(I->mask);
+      if ((enc == AGX_ISA_ENCODING_AGX3B ||
+           enc == AGX_ISA_ENCODING_AGX3C) &&
+          (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          !I->sparse && I->gather == AGX_GATHER_NONE && !I->query_lod &&
+          (dest.size == AGX_SIZE_16 || dest.size == AGX_SIZE_32) &&
+          I->mask && !(I->mask & ~0xfu)) {
+         const unsigned bits = util_bitcount(I->mask);
+         const unsigned channels =
+            dest.size == AGX_SIZE_16 ? ALIGN_POT(bits, 2) : bits;
          if (channels < agx_channels(dest))
             dest.channels_m1 = channels - 1;
       }

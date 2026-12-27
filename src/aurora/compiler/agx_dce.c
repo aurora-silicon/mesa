@@ -62,7 +62,7 @@ agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
       if (I->sparse || I->query_lod || I->shadow ||
           I->gather != AGX_GATHER_NONE)
          return false;
-      return I->dest[0].size == AGX_SIZE_32;
+      return I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32;
 
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_IMAGE_LOAD:
@@ -75,7 +75,7 @@ agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
       if (I->sparse || I->query_lod || I->shadow ||
           I->gather != AGX_GATHER_NONE)
          return false;
-      return I->dest[0].size == AGX_SIZE_32;
+      return I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32;
 
    default:
       return false;
@@ -207,6 +207,17 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
                new_mask |= BITFIELD_BIT(ch);
             packed++;
          }
+         /* Keep W16 masked texture/image destinations 32-bit-word aligned:
+          * reserve 2 halves for 1..2 live channels and leave 3-channel W16
+          * at 4 halves so concurrent async writes never share a 32-bit pair. */
+         if (ld->dest[0].size == AGX_SIZE_16) {
+            if (new_n <= 2) {
+               new_n = 2;
+            } else {
+               ineligible[v] = true;
+               continue;
+            }
+         }
       } else {
          new_n = util_last_bit(bits);
          new_mask = BITFIELD_MASK(new_n);
@@ -233,6 +244,7 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
          if (v >= ctx->alloc || !loads[v] || ineligible[v])
             continue;
 
+         const unsigned dst_n = agx_channels(loads[v]->dest[0]);
          uint8_t keep = live_bits[v];
          unsigned out_d = 0;
          for (unsigned d = 0; d < I->nr_dests; ++d) {
@@ -240,8 +252,11 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
                I->dest[out_d++] = I->dest[d];
          }
          assert(out_d == (unsigned)util_bitcount(keep));
-         I->nr_dests = out_d;
-         I->src[0].channels_m1 = out_d - 1;
+         assert(out_d <= dst_n);
+         while (out_d < dst_n)
+            I->dest[out_d++] = agx_null();
+         I->nr_dests = dst_n;
+         I->src[0].channels_m1 = dst_n - 1;
       }
    }
 

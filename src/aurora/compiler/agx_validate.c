@@ -231,8 +231,9 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
       /* Even when masked out, these clobber 4 registers, except the compact
-       * AGX3B and non-G18G AGX3C forms that reserve exactly their masked
-       * 32-bit channels.
+       * AGX3B and AGX3C (including G18G) forms that reserve their masked
+       * 32-bit channels (1..3) or a 32-bit-aligned pair (2 halves) for
+       * 1..2-channel 16-bit results.
        *
        * TODO: Figure out the sparse interaction.
        */
@@ -240,10 +241,16 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !I->sparse && !I->query_lod &&
-          I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
-          agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
-          agx_channels(I->dest[d]) == util_bitcount(I->mask))
-         return agx_channels(I->dest[d]) * size;
+          I->gather == AGX_GATHER_NONE) {
+         const unsigned chans = agx_channels(I->dest[d]);
+         const unsigned bits = util_bitcount(I->mask);
+         if (I->dest[d].size == AGX_SIZE_32 &&
+             chans >= 1 && chans <= 3 && chans == bits)
+            return chans * size;
+         if (I->dest[d].size == AGX_SIZE_16 &&
+             chans == 2 && bits >= 1 && bits <= 2)
+            return chans * size;
+      }
       return (I->sparse ? 8 : 4) * size;
 
    case AGX_OPCODE_LOAD_CPROG_AGX3:

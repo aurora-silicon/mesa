@@ -2404,12 +2404,19 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                        (I->dest[0].size != AGX_SIZE_16 &&
                         I->dest[0].size != AGX_SIZE_32) ||
                        (agx_channels(I->dest[0]) != 4 &&
-                        !(I->dest[0].size == AGX_SIZE_32 && !I->sparse &&
-                          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
-                          util_bitcount(I->mask) >= 1 &&
-                          util_bitcount(I->mask) <= 3)) ||
+                        !(!I->sparse &&
+                          ((I->dest[0].size == AGX_SIZE_32 &&
+                            agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+                            util_bitcount(I->mask) >= 1 &&
+                            util_bitcount(I->mask) <= 3) ||
+                           (I->dest[0].size == AGX_SIZE_16 &&
+                            agx_channels(I->dest[0]) == 2 &&
+                            util_bitcount(I->mask) >= 1 &&
+                            util_bitcount(I->mask) <= 2 &&
+                            !(I->dest[0].value & 1))))) ||
                        I->dest[0].value >=
                           (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
+                       I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
                        (I->dest[0].size == AGX_SIZE_32 &&
                         (I->dest[0].value & 1)),
                     "result register shape");
@@ -2810,9 +2817,13 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
         I->dest[0].size != AGX_SIZE_32) ||
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
         !((enc == AGX_ISA_ENCODING_AGX3B || m5) && !I->sparse &&
-          I->dest[0].size == AGX_SIZE_32 &&
-          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
-          util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
+          ((I->dest[0].size == AGX_SIZE_32 &&
+            agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+            util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3) ||
+           (I->dest[0].size == AGX_SIZE_16 &&
+            agx_channels(I->dest[0]) == 2 &&
+            util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 2 &&
+            !(I->dest[0].value & 1))))) ||
        I->dest[0].value >= (m5 ? 256 : 128) ||
        I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
        (I->dest[0].size == AGX_SIZE_32 && (I->dest[0].value & 1)) ||
@@ -4582,13 +4593,19 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                      (I->dest[0].size != AGX_SIZE_16 &&
                       I->dest[0].size != AGX_SIZE_32) ||
                      (agx_channels(I->dest[0]) != 4 &&
-                      !(I->dest[0].size == AGX_SIZE_32 && !I->sparse &&
-                        !query_lod && !gather &&
-                        agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
-                        util_bitcount(I->mask) >= 1 &&
-                        util_bitcount(I->mask) <= 3)) ||
+                      !(!I->sparse && !query_lod && !gather &&
+                        ((I->dest[0].size == AGX_SIZE_32 &&
+                          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+                          util_bitcount(I->mask) >= 1 &&
+                          util_bitcount(I->mask) <= 3) ||
+                         (I->dest[0].size == AGX_SIZE_16 &&
+                          agx_channels(I->dest[0]) == 2 &&
+                          util_bitcount(I->mask) >= 1 &&
+                          util_bitcount(I->mask) <= 2 &&
+                          !(I->dest[0].value & 1))))) ||
                      I->dest[0].value >=
                         (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
+                     I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
                      (I->dest[0].size == AGX_SIZE_32 &&
                       (I->dest[0].value & 1)),
                   "destination shape");
@@ -5718,10 +5735,14 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
         !((enc == AGX_ISA_ENCODING_AGX3B ||
            enc == AGX_ISA_ENCODING_AGX3C) &&
-          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
-          I->dest[0].size == AGX_SIZE_32 &&
           !I->sparse && !query_lod && !gather &&
-          util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
+          ((I->dest[0].size == AGX_SIZE_32 &&
+            agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+            util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3) ||
+           (I->dest[0].size == AGX_SIZE_16 &&
+            agx_channels(I->dest[0]) == 2 &&
+            util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 2 &&
+            !(I->dest[0].value & 1))))) ||
        I->dest[0].value >= (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
        I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
        (I->dest[0].size == AGX_SIZE_32 && (I->dest[0].value & 1)) ||
@@ -18491,14 +18512,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          if (!I->agx3_tex_coord_stage) {
             for (unsigned d = 0; d < I->nr_dests; ++d) {
                agx_index dest = I->dest[d];
-               /* Masked samples write a dense result, not SSA padding. */
-               if (enc == AGX_ISA_ENCODING_AGX3C &&
-                   I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->sparse &&
-                   I->gather == AGX_GATHER_NONE && !I->query_lod &&
-                   d == 0 && dest.size == AGX_SIZE_32 &&
-                   I->mask &&
-                   !(I->mask & ~0xfu)) {
-                  const unsigned channels = util_bitcount(I->mask);
+               /* Masked texture/image loads write a dense result, not SSA
+                * padding. Keep 16-bit claims 32-bit-word aligned so concurrent
+                * in-flight async writes never share halves of one 32-bit GPR. */
+               if ((enc == AGX_ISA_ENCODING_AGX3B ||
+                    enc == AGX_ISA_ENCODING_AGX3C) &&
+                   (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                    I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                    I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                   !I->sparse && I->gather == AGX_GATHER_NONE &&
+                   !I->query_lod && d == 0 &&
+                   (dest.size == AGX_SIZE_16 || dest.size == AGX_SIZE_32) &&
+                   I->mask && !(I->mask & ~0xfu)) {
+                  const unsigned bits = util_bitcount(I->mask);
+                  const unsigned channels =
+                     dest.size == AGX_SIZE_16 ? ALIGN_POT(bits, 2) : bits;
                   if (channels < agx_channels(dest))
                      dest.channels_m1 = channels - 1;
                }

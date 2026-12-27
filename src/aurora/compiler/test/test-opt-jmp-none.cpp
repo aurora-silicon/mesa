@@ -1366,3 +1366,96 @@ TEST(OptJmpNone, Agx3ConsecutiveGuardedTexturesSkipElseWaitsZeroDrain)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+/* Accurate pending-async footprints for compact masked W16 (word-aligned 2
+ * halves for 1..2-bit masks) and W32 (1..3 channels) texture/image ops on
+ * AGX3B and AGX3C: writing r1 in `else` must NOT trigger a false WAW skip
+ * when `then` issued a 1-channel W16/W32 op into r0, whereas writing r0h of
+ * a 1-channel W16 op MUST still trigger the WAW skip. */
+TEST(OptJmpNone, Agx3CompactMaskedPendingFootprint)
+{
+   struct cfg {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   };
+   const cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &c : cfgs) {
+      for (int mode = 0; mode < 4; ++mode) {
+         /* mode 0: W16 TEXTURE_SAMPLE mask=0x1 r0l..r0h, else writes r1 -> no skip
+          * mode 1: W16 TEXTURE_SAMPLE mask=0x1 r0l..r0h, else writes r0h -> skip
+          * mode 2: W32 TEXTURE_LOAD   mask=0x1 r0,       else writes r1 -> no skip
+          * mode 3: W32 IMAGE_LOAD     mask=0x1 r0,       else writes r0 -> skip */
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = c.enc;
+         key.dev.chip = c.chip;
+
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         agx_block *then_blk = agx_test_block(b->shader);
+         agx_block *else_blk = agx_test_block(b->shader);
+         agx_block *merge_blk = agx_test_block(b->shader);
+
+         agx_if_icmp(b, agx_register(20, AGX_SIZE_32), agx_zero(), 1,
+                     AGX_ICOND_UEQ, true, else_blk);
+
+         agx_builder tb =
+            agx_init_builder(b->shader, agx_after_block(then_blk));
+         const bool w16 = (mode == 0 || mode == 1);
+         agx_index dst = agx_register(0, w16 ? AGX_SIZE_16 : AGX_SIZE_32);
+         dst.channels_m1 = w16 ? 1 : 0;
+         if (w16) {
+            agx_texture_sample_to(
+               &tb, dst, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+               agx_immediate(0), agx_uniform(2, AGX_SIZE_64),
+               agx_uniform(4, AGX_SIZE_64), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0x1, false, false, false, AGX_GATHER_NONE,
+               false);
+         } else if (mode == 2) {
+            agx_texture_load_to(
+               &tb, dst, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+               agx_immediate(0), agx_uniform(2, AGX_SIZE_64), agx_immediate(0),
+               agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+         } else {
+            agx_image_load_to(
+               &tb, dst, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+               agx_immediate(0), agx_uniform(2, AGX_SIZE_64), agx_immediate(0),
+               agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false,
+               false);
+         }
+
+         agx_builder eb =
+            agx_init_builder(b->shader, agx_after_block(else_blk));
+         agx_instr *else_I = agx_else_icmp(&eb, agx_zero(), agx_zero(), 1,
+                                           AGX_ICOND_UEQ, false, else_blk);
+         agx_index else_dst = mode == 1   ? agx_register(1, AGX_SIZE_16)
+                              : mode == 3 ? agx_register(0, AGX_SIZE_32)
+                                          : agx_register(2, AGX_SIZE_32);
+         agx_mov_imm_to(&eb, else_dst, 0x3c00u);
+         agx_pop_exec(&eb, 1);
+
+         agx_builder mb =
+            agx_init_builder(b->shader, agx_after_block(merge_blk));
+         agx_stop(&mb);
+
+         agx_opt_jmp_none(b->shader);
+         agx_instr *after_else = list_entry(else_I->link.next, agx_instr, link);
+         const bool want_skip = (mode == 1 || mode == 3);
+         if (want_skip) {
+            EXPECT_EQ(after_else->op, AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+               << "enc=" << c.enc << " mode=" << mode;
+         } else {
+            EXPECT_NE(after_else->op, AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+               << "enc=" << c.enc << " mode=" << mode;
+         }
+
+         ralloc_free(mem);
+      }
+   }
+}

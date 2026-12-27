@@ -3877,14 +3877,21 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
    const bool masked = agx_fetch_masked(b, &intr->def, !sparse);
    const unsigned img_channels = util_bitcount(nir_def_components_read(&intr->def));
-   const bool compact_img =
-      masked &&
-      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !sparse && dst.size == AGX_SIZE_32 &&
-      img_channels >= 1 && img_channels <= 3;
+   const unsigned compact_img_channels =
+      (masked &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       !sparse)
+         ? (dst.size == AGX_SIZE_32
+               ? (img_channels >= 1 && img_channels <= 3 ? img_channels : 0)
+               : (dst.size == AGX_SIZE_16 && img_channels >= 1 &&
+                          img_channels <= 2
+                     ? 2
+                     : 0))
+         : 0;
    agx_index tmp = agx_vec_temp(b->shader, dst.size,
-                                compact_img ? img_channels : (sparse ? 8 : 4));
+                                compact_img_channels ? compact_img_channels
+                                                     : (sparse ? 8 : 4));
 
    agx_instr *I = agx_image_load_to(b, tmp, coords, lod, bindless, texture,
                                     agx_immediate(0), agx_null(),
@@ -12592,22 +12599,33 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On AGX3B and AGX3C (including G18G), a masked 32-bit texture sample or
-    * fetch writes its requested components contiguously at the destination
-    * without clobbering the following registers, so reserve only those
-    * components instead of four. */
+   /* On AGX3B and AGX3C (including G18G), a masked texture sample or fetch writes
+    * its requested components contiguously at the destination without
+    * clobbering the following 32-bit registers. Reserve exact 1..3 channels
+    * for 32-bit destinations, and a single 32-bit-aligned register pair (2
+    * halves) for 1..2-channel 16-bit destinations so concurrent in-flight W16
+    * writes never share halves of the same 32-bit register. */
    const unsigned sampled_channels =
       util_bitcount(nir_def_components_read(&instr->def));
-   const bool compact_sample =
-      masked &&
-      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
-      !instr->is_sparse && dst.size == AGX_SIZE_32 &&
-      sampled_channels >= 1 && sampled_channels <= 3;
+   const unsigned compact_sample_channels =
+      (masked &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
+       !instr->is_sparse)
+         ? (dst.size == AGX_SIZE_32
+               ? (sampled_channels >= 1 && sampled_channels <= 3
+                     ? sampled_channels
+                     : 0)
+               : (dst.size == AGX_SIZE_16 && sampled_channels >= 1 &&
+                          sampled_channels <= 2
+                     ? 2
+                     : 0))
+         : 0;
    agx_index tmp = agx_vec_temp(b->shader, dst.size,
-                                compact_sample ? sampled_channels
-                                               : (instr->is_sparse ? 8 : 4));
+                                compact_sample_channels
+                                   ? compact_sample_channels
+                                   : (instr->is_sparse ? 8 : 4));
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
@@ -39214,8 +39232,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          bool sunk_frag_samples = false;
          NIR_PASS(sunk_frag_samples, nir, agx_nir_opt_sink_frag_sample_uses);
          if (sunk_frag_samples) {
-            if (stage == MESA_SHADER_COMPUTE)
-               NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_dce);
             if (stage == MESA_SHADER_COMPUTE)
                NIR_PASS(_, nir, nir_opt_if_merge);

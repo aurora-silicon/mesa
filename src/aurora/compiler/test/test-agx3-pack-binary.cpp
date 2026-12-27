@@ -29494,6 +29494,75 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
       agx_stop(b);
       EXPECT_TRUE(pack(b, false).empty());
    }
+
+   /* Compact 2-half even-aligned 16-bit destinations (1..2-bit masks) are
+    * accepted on AGX3C (including G18G); odd destinations, 1-channel 16-bit
+    * destinations, and 3-bit masks with 2-channel 16-bit destinations must be
+    * refused. */
+   const unsigned w16_masks[] = {0x1, 0x2, 0x8, 0x3, 0x5, 0xa, 0xc};
+   for (bool g18g : {false, true}) {
+      for (unsigned mask : w16_masks) {
+         for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                                    AGX_OPCODE_TEXTURE_LOAD,
+                                    AGX_OPCODE_IMAGE_LOAD}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+            if (g18g)
+               agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+            else
+               key.dev.chip = AGX_CHIP_G17C;
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            b->shader->max_reg = 63;
+
+            agx_index dest = agx_register(16, AGX_SIZE_16);
+            dest.channels_m1 = 1; /* 2 halves, 32-bit word aligned */
+            agx_index coord = agx_register(0, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               auto *I = agx_texture_sample_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+                  false);
+               I->mask = mask;
+            } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+               auto *I = agx_texture_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false);
+               I->mask = mask;
+            } else {
+               auto *I = agx_image_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
+               I->mask = mask;
+            }
+            agx_stop(b);
+
+            EXPECT_FALSE(pack(b).empty())
+               << "g18g=" << g18g << " op=" << op << " mask=" << mask
+               << " err=" << agx3_last_pack_refusal();
+         }
+      }
+   }
+
+   for (int bad_case = 0; bad_case < 3; ++bad_case) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17C;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(bad_case == 0 ? 17 : 16, AGX_SIZE_16);
+      dest.channels_m1 = bad_case == 1 ? 0 : 1;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = bad_case == 2 ? 0x7 : 0x1;
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty()) << "bad_case=" << bad_case;
+   }
 }
 
 /* G18G 2D and 3D binding samples (register/uniform descriptors, including
@@ -29796,6 +29865,142 @@ TEST_F(AGX3PackBinary, AGX3BCompactMaskedTextureDestinations)
       I->mask = 0x3; /* 2 bits */
       agx_stop(b);
       EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* Compact 2-half even-aligned 16-bit destinations (1..2-bit masks) are
+    * accepted on AGX3B; odd destinations, 1-channel 16-bit destinations, and
+    * 3-bit masks with 2-channel 16-bit destinations must be refused. */
+   const unsigned w16_masks[] = {0x1, 0x2, 0x8, 0x3, 0x5, 0xa, 0xc};
+   for (unsigned mask : w16_masks) {
+      for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                                 AGX_OPCODE_TEXTURE_LOAD,
+                                 AGX_OPCODE_IMAGE_LOAD}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         key.dev.chip = AGX_CHIP_G17P;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->max_reg = 63;
+
+         agx_index dest = agx_register(16, AGX_SIZE_16);
+         dest.channels_m1 = 1;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            auto *I = agx_texture_sample_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+               false);
+            I->mask = mask;
+         } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+            auto *I = agx_texture_load_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false);
+            I->mask = mask;
+         } else {
+            auto *I = agx_image_load_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
+            I->mask = mask;
+         }
+         agx_stop(b);
+
+         EXPECT_FALSE(pack(b).empty()) << "op=" << op << " mask=" << mask
+                                       << " err=" << agx3_last_pack_refusal();
+      }
+   }
+
+   for (int bad_case = 0; bad_case < 3; ++bad_case) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(bad_case == 0 ? 17 : 16, AGX_SIZE_16);
+      dest.channels_m1 = bad_case == 1 ? 0 : 1;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = bad_case == 2 ? 0x7 : 0x1;
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty()) << "bad_case=" << bad_case;
+   }
+}
+
+/* Scoreboard footprints of compact masked texture/image destinations must
+ * cover exactly ALIGN_POT(popcount(mask), 2) halves for W16 (word-aligned)
+ * and popcount(mask) * 2 halves for W32: an intervening MOV_IMM to the next
+ * word r(X+1) must NOT retire the async slot early (so the subsequent consumer
+ * still carries the wait), while writing the upper half rXh of a 1-channel
+ * W16 destination MUST retire the slot on MOV_IMM (leaving the subsequent
+ * consumer wait-free). */
+TEST_F(AGX3PackBinary, CompactMaskedTextureScoreboardFootprintNoFalseWAW)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (int mode = 0; mode < 4; ++mode) {
+         SCOPED_TRACE(testing::Message() << "enc=" << enc << " mode=" << mode);
+         const enum agx_chip chip =
+            enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+
+         /* Reference encoding of wait-free `fadd r10, r8, r11; stop`. */
+         agx_builder *ref_b = builder(enc);
+         key.dev.chip = chip;
+         ref_b->shader->stage = MESA_SHADER_FRAGMENT;
+         ref_b->shader->max_reg = 63;
+         agx_fadd_to(ref_b, agx_register(20, AGX_SIZE_32),
+                     agx_register(16, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32));
+         agx_stop(ref_b);
+         const auto ref_fadd = pack(ref_b);
+         ASSERT_FALSE(ref_fadd.empty()) << agx3_last_pack_refusal();
+
+         /* mode 0: W16 compact (2 halves) mask=0x1 r8, mov_imm r9  -> no WAW
+          * mode 1: W16 compact (2 halves) mask=0x1 r8, mov_imm r8h -> WAW
+          * mode 2: W32 compact (1 chan)   mask=0x1 r8, mov_imm r9  -> no WAW
+          * mode 3: W16 4-half padded      mask=0x1 r8, mov_imm r9  -> no WAW */
+         const bool is_w32 = (mode == 2);
+         const bool expect_waw = (mode == 1);
+
+         agx_builder *b = builder(enc);
+         key.dev.chip = chip;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->max_reg = 63;
+
+         agx_index dest = agx_register(16, is_w32 ? AGX_SIZE_32 : AGX_SIZE_16);
+         dest.channels_m1 = is_w32 ? 0 : (mode == 3 ? 3 : 1);
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         auto *I = agx_texture_sample_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+            false);
+         I->mask = 0x1;
+
+         agx_index wr = expect_waw ? agx_register(17, AGX_SIZE_16)
+                                   : agx_register(18, AGX_SIZE_32);
+         agx_mov_imm_to(b, wr, 0x3c00u);
+
+         /* Reading r8 (halves 16..17) waits on the sample slot iff MOV_IMM
+          * did not already retire it due to a WAW hazard. */
+         agx_fadd_to(b, agx_register(20, AGX_SIZE_32),
+                     agx_register(16, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32));
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         ASSERT_GE(code.size(), ref_fadd.size());
+
+         const bool tail_wait_free =
+            memcmp(code.data() + code.size() - ref_fadd.size(), ref_fadd.data(),
+                   ref_fadd.size()) == 0;
+         EXPECT_EQ(tail_wait_free, expect_waw);
+      }
    }
 }
 

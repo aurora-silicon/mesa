@@ -990,3 +990,377 @@ TEST(SinkFragSampleUses, SplitCutShrinkingRefusesMidBlockPhiSources)
       ralloc_free(b.shader);
    }
 }
+
+/* Nested guarded texture-producer/decode `if` followed by an independent flat
+ * guarded texture `if`: the nested `if` splits into a flat texture producer
+ * plus a pure consumer `if`, and the second texture `if` hoists ahead of the
+ * pure consumer `if` so both samples launch back-to-back. An isolated single
+ * nested texture `if` or one inside a loop must NOT split. */
+TEST(SinkFragSampleUses, SplitNestedTexIfAndHoistIndependentTexProducer)
+{
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "split_and_hoist");
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *zero = nir_imm_float16(&b, 0.0);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+
+      nir_def *c0 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+      nir_def *d0 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 4), 0);
+      nir_def *c1 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0);
+
+      nir_push_if(&b, c0);
+      nir_def *t0 = emit_tex2d(&b, uv, 16, 0);
+      nir_def *t0_x = nir_channel(&b, t0, 0);
+      nir_def *t0_y = nir_channel(&b, t0, 1);
+      nir_push_if(&b, d0);
+      nir_def *dec_a = nir_fadd(&b, t0_x, t0_y);
+      nir_push_else(&b, NULL);
+      nir_def *dec_b = nir_fmul(&b, t0_x, one);
+      nir_pop_if(&b, NULL);
+      nir_def *dec0 = nir_if_phi(&b, dec_a, dec_b);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, dec0, zero);
+      nir_def *p0_raw = nir_if_phi(&b, t0_x, one);
+
+      nir_push_if(&b, c1);
+      nir_def *t1 = emit_tex2d(&b, uv, 16, 1);
+      nir_def *t1_x = nir_channel(&b, t1, 0);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, t1_x, one);
+
+      nir_def *res = nir_fadd(&b, nir_fadd(&b, p0, p0_raw), p1);
+      emit_frag_out(&b, nir_vec4(&b, res, res, res, res));
+      nir_validate_shader(b.shader, "before split_and_hoist");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after split_and_hoist");
+
+      /* Both texture `if`s must now appear BEFORE the pure nested consumer `if`
+       * in the top-level CF list. */
+      unsigned tex_ifs_seen = 0;
+      bool consumer_seen_after_both = false;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!exec_list_is_singular(&nif->then_list)) {
+            if (tex_ifs_seen == 2)
+               consumer_seen_after_both = true;
+            continue;
+         }
+         nir_foreach_instr(instr, nir_if_first_then_block(nif)) {
+            if (instr->type == nir_instr_type_tex) {
+               tex_ifs_seen++;
+               break;
+            }
+         }
+      }
+      EXPECT_EQ(tex_ifs_seen, 2u);
+      EXPECT_TRUE(consumer_seen_after_both);
+
+      /* Idempotent on second run. */
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control: nested texture `if` inside a loop must NOT split so it
+    * cannot leave a phantom-pending texture slot at the loop backedge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "no_split_in_loop");
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *zero = nir_imm_float16(&b, 0.0);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+      nir_variable *acc_v =
+         nir_local_variable_create(b.impl, glsl_float16_t_type(), "acc");
+      nir_store_var(&b, acc_v, zero, 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0));
+      nir_def *t0 = emit_tex2d(&b, uv, 16, 0);
+      nir_def *t0_x = nir_channel(&b, t0, 0);
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 4), 0));
+      nir_def *da = nir_fadd(&b, t0_x, one);
+      nir_push_else(&b, NULL);
+      nir_def *db = nir_fmul(&b, t0_x, one);
+      nir_pop_if(&b, NULL);
+      nir_def *dec = nir_if_phi(&b, da, db);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, dec, zero);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0));
+      nir_def *t1 = emit_tex2d(&b, uv, 16, 1);
+      nir_def *t1_x = nir_channel(&b, t1, 0);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, t1_x, one);
+
+      nir_store_var(&b, acc_v, nir_fadd(&b, nir_load_var(&b, acc_v), nir_fadd(&b, p0, p1)), 1);
+      nir_push_if(&b, nir_ine_imm(&b, flags, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+
+      nir_def *out = nir_load_var(&b, acc_v);
+      emit_frag_out(&b, nir_vec4(&b, out, out, out, out));
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "before no_split_in_loop");
+
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Unconditional `readonly|reorderable|in-bounds` loads sitting between
+ * consecutive flat texture `if`s hoist to the start of the run, while loads
+ * without `ACCESS_IN_BOUNDS` stay put. */
+TEST(SinkFragSampleUses, HoistUnconditionalInBoundsLoadsAcrossTexIfs)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist_uncond_loads");
+   b.shader->info.io_lowered = true;
+
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+   nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+   nir_def *one = nir_imm_float16(&b, 1.0);
+
+   nir_block *entry_blk = nir_start_block(b.impl);
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0));
+   nir_def *t0 = emit_tex2d(&b, uv, 16, 0);
+   nir_def *c0 = nir_channel(&b, t0, 0);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p0 = nir_if_phi(&b, c0, one);
+
+   /* Safe load (in-bounds) + unsafe load (missing in-bounds). */
+   nir_def *idx_safe = nir_iadd_imm(&b, flags, 4);
+   nir_def *safe_ld = nir_load_agx(
+      &b, 1, 32, ptr, idx_safe,
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_IN_BOUNDS),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *unsafe_ld = nir_load_agx(
+      &b, 1, 32, ptr, nir_imm_int(&b, 8),
+      .access =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_block *mid_blk = nir_def_block(unsafe_ld);
+   ASSERT_NE(mid_blk, entry_blk);
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 2), 0));
+   nir_def *t1 = emit_tex2d(&b, uv, 16, 1);
+   nir_def *c1 = nir_channel(&b, t1, 0);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p1 = nir_if_phi(&b, c1, one);
+
+   nir_def *sum = nir_fadd(
+      &b, nir_fadd(&b, p0, p1),
+      nir_f2f16(&b, nir_u2f32(&b, nir_iadd(&b, safe_ld, unsafe_ld))));
+   emit_frag_out(&b, nir_vec4(&b, sum, sum, sum, sum));
+   nir_validate_shader(b.shader, "before hoist_uncond_loads");
+
+   EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+   nir_validate_shader(b.shader, "after hoist_uncond_loads");
+
+   EXPECT_EQ(nir_def_block(safe_ld), entry_blk);
+   EXPECT_EQ(nir_def_block(idx_safe), entry_blk);
+   EXPECT_EQ(nir_def_block(unsafe_ld), mid_blk);
+
+   ralloc_free(b.shader);
+}
+
+/* Two-hop guarded bindless descriptor-load fission: consecutive empty-else
+ * guarded texture `if`s with `load_agx -> load_constant_agx -> tex` fission
+ * both hops into preceding parallel guarded load bursts, while non-empty-else
+ * `if`s break runs, loops are skipped, and compute shaders are untouched. */
+TEST(SinkFragSampleUses, FissionGuardedBindlessDescriptorLoadsTwoHop)
+{
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fission_two_hop");
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *mat_ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *heap_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *smp_h = nir_load_preamble(&b, 1, 64, .base = 6);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+
+      nir_def *acc = nir_imm_float16(&b, 0.0);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0));
+         nir_def *tex_id = nir_load_agx(
+            &b, 1, 32, mat_ptr, nir_imm_int(&b, 10 + i),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER),
+            .format = PIPE_FORMAT_R32_UINT);
+         nir_def *desc_idx = nir_iadd_imm(&b, nir_imul_imm(&b, tex_id, 18), 100);
+         nir_def *desc = nir_load_constant_agx(&b, 1, 32, heap_ptr, desc_idx,
+                                               .format = PIPE_FORMAT_R32_UINT);
+         nir_def *handle = nir_pack_64_2x32_split(&b, desc, nir_imm_int(&b, 0));
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float16;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float16(&b, 0.0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, handle);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+         nir_def_init(&tex->instr, &tex->def, 4, 16);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_def *c = nir_channel(&b, &tex->def, 0);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *p = nir_if_phi(&b, c, one);
+         acc = nir_fadd(&b, acc, p);
+      }
+
+      emit_frag_out(&b, nir_vec4(&b, acc, acc, acc, acc));
+      nir_validate_shader(b.shader, "before fission_two_hop");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after fission_two_hop");
+
+      /* Expected 6 top-level `if`s: 2 `load_agx` + 2 `load_constant_agx` + 2 `tex`. */
+      unsigned nr_ifs = 0, nr_ld = 0, nr_ldc = 0, nr_tex = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type != nir_cf_node_if)
+            continue;
+         nr_ifs++;
+         nir_block *tb = nir_if_first_then_block(nir_cf_node_as_if(node));
+         bool has_ld = false, has_ldc = false, has_tex = false;
+         nir_foreach_instr(instr, tb) {
+            if (instr->type == nir_instr_type_tex)
+               has_tex = true;
+            else if (instr->type == nir_instr_type_intrinsic) {
+               auto intr = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (intr == nir_intrinsic_load_agx)
+                  has_ld = true;
+               else if (intr == nir_intrinsic_load_constant_agx)
+                  has_ldc = true;
+            }
+         }
+         if (nr_ifs <= 2) {
+            EXPECT_TRUE(has_ld && !has_ldc && !has_tex);
+            nr_ld++;
+         } else if (nr_ifs <= 4) {
+            EXPECT_TRUE(!has_ld && has_ldc && !has_tex);
+            nr_ldc++;
+         } else {
+            EXPECT_TRUE(!has_ld && !has_ldc && has_tex);
+            nr_tex++;
+         }
+      }
+      EXPECT_EQ(nr_ifs, 6u);
+      EXPECT_EQ(nr_ld, 2u);
+      EXPECT_EQ(nr_ldc, 2u);
+      EXPECT_EQ(nr_tex, 2u);
+
+      /* Idempotent on second run. */
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control 1: non-empty `else` `if` between two candidates breaks
+    * the fission run so neither load fissions across it. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "no_fission_across_else");
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *heap_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *smp_h = nir_load_preamble(&b, 1, 64, .base = 6);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+
+      auto emit_guarded = [&](unsigned bit, unsigned idx_imm) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, bit), 0));
+         nir_def *desc = nir_load_constant_agx(
+            &b, 1, 32, heap_ptr, nir_imm_int(&b, idx_imm),
+            .format = PIPE_FORMAT_R32_UINT);
+         nir_def *handle = nir_pack_64_2x32_split(&b, desc, nir_imm_int(&b, 0));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float16;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float16(&b, 0.0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, handle);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+         nir_def_init(&tex->instr, &tex->def, 4, 16);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_def *c = nir_channel(&b, &tex->def, 0);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         return nir_if_phi(&b, c, one);
+      };
+
+      nir_def *p0 = emit_guarded(1, 10);
+
+      /* Middle `if` with a non-empty `else` arm. */
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 4), 0));
+      nir_def *tm = emit_tex2d(&b, uv, 16, 2);
+      nir_def *cm = nir_channel(&b, tm, 0);
+      nir_push_else(&b, NULL);
+      nir_def *em = nir_fadd(&b, p0, one);
+      nir_pop_if(&b, NULL);
+      nir_def *pm = nir_if_phi(&b, cm, em);
+
+      nir_def *p1 = emit_guarded(2, 20);
+      nir_def *out = nir_fadd(&b, nir_fadd(&b, p0, pm), p1);
+      emit_frag_out(&b, nir_vec4(&b, out, out, out, out));
+      nir_validate_shader(b.shader, "before no_fission_across_else");
+
+      (void)agx_nir_opt_sink_frag_sample_uses(b.shader);
+      nir_validate_shader(b.shader, "after no_fission_across_else");
+
+      unsigned nr_ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if)
+            nr_ifs++;
+      }
+      /* No Phase-1 fission `if`s inserted across the non-empty-else `if`. */
+      EXPECT_EQ(nr_ifs, 3u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control 2: non-fragment/non-compute stages are strictly untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vertex_untouched");
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *uv = nir_imm_vec2(&b, 0.5, 0.5);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+      nir_def *acc = nir_imm_float16(&b, 0.0);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0));
+         nir_def *t = emit_tex2d(&b, uv, 16, i);
+         nir_def *c = nir_channel(&b, t, 0);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         acc = nir_fadd(&b, acc, nir_if_phi(&b, c, one));
+      }
+      nir_store_global(&b, acc, nir_load_preamble(&b, 1, 64, .base = 2));
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+}

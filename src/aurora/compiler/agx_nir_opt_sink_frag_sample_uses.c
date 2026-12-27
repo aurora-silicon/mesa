@@ -6,54 +6,81 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include "util/half_float.h"
 #include "util/u_dynarray.h"
 
 /*
- * Overlap consecutive texture samples in AGX3 fragment and compute shaders by:
+ * Overlap consecutive guarded texture samples and bindless descriptor loads
+ * in AGX3 fragment and compute shaders by:
  *
- * 1. Pulling exact `f2f16*` conversions of guarded 32-bit texture results out
+ * 1. Splitting guarded texture `if`s whose `then` arm samples a texture and
+ *    then enters a pure nested decode `if` tree (with an empty `else` arm)
+ *    into a flat texture-producer `if` followed by a pure consumer `if`,
+ *    promoting `prod_then`-sourced merge phis directly to the producer merge,
+ *    and hoisting independent flat texture `if`s ahead of pure consumer `if`s
+ *    within the live-register pressure ceiling.
+ *
+ * 2. Hoisting unconditional `readonly|reorderable|in-bounds` memory loads
+ *    between consecutive flat texture `if`s to the start of the run so they
+ *    issue in parallel without breaking texture-issue overlap.
+ *
+ * 3. Fissioning guarded bindless descriptor/index loads out of consecutive
+ *    flat empty-else guarded texture `if`s (up to two hops) into a preceding
+ *    guarded load burst using the exact same guard conditions, so independent
+ *    descriptor loads overlap before the texture wave begins.
+ *
+ * 4. Pulling exact `f2f16*` conversions of guarded 32-bit texture results out
  *    of `if` arms across merge phis whose fallback arm is a lossless FP16
  *    constant (+0.0, -0.0, or normal finite value), undef, or matching
- *    conversion. When float-controls preserve FP16 denorms and prevent
- *    narrowing texture returns to FP16, the trailing `f2f16` inside the `then`
- *    arm otherwise forces a full texture latency stall before the arm can exit.
+ *    conversion.
  *
- * 2. On compute shaders, hoisting independent unconditional texture fetches
+ * 5. On compute shaders, hoisting independent unconditional texture fetches
  *    (and their bounded pure coordinate slices) across intervening
  *    side-effect-free `if`s inside the same CF list so they overlap with
  *    earlier textures without speculating any lane.
  *
- * 3. Sinking pure-ALU consumers of texture results across consecutive
+ * 6. Sinking pure-ALU consumers of texture results across consecutive
  *    side-effect-free guarded texture `if`s inside the same CF list, bounded
- *    by both a per-window sample-count / result-size budget and per-block live
- *    register pressure so we overlap independent texture fetches across AGX3
- *    scoreboard slots without raising peak register pressure or inducing
- *    spills.
+ *    by both a per-window sample-count / result-size budget and a dynamic
+ *    `peak_live`-aware register pressure ceiling so independent fetches
+ *    overlap across AGX3 scoreboard slots without raising peak register
+ *    pressure or inducing spills.
  *
- * 4. On compute shaders, splitting adjacent pairs of independent guarded
+ * 7. On compute shaders, splitting adjacent pairs of independent guarded
  *    texture `if`s (flat or single-level nested) into fetch-only `if`s
  *    followed by consumer `if`s under identical lane predicates, with
  *    scalarized read-channel merge phis and greedy cut-shrinking to stay
  *    within the live-register ceiling.
  */
 
-#define AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS  12u
-#define AGX_NIR_FRAG_SAMPLE_SINK_HALVES   48u
-#define AGX_NIR_FRAG_SAMPLE_MIN_CEILING   80u
-#define AGX_NIR_FRAG_SAMPLE_MAX_CEILING   120u
-#define AGX_NIR_FRAG_SAMPLE_RA_HEADROOM   16u
-#define AGX_NIR_HOIST_MAX_SLICE_OPS       32u
-#define AGX_NIR_HOIST_MAX_COORD_ALU       16u
-#define AGX_NIR_HOIST_MAX_TEXS            8u
-#define AGX_NIR_HOIST_MIN_ALU             8u
-#define AGX_NIR_SPLIT_MAX_TEXS            4u
-#define AGX_NIR_SPLIT_MIN_USE_ALU         8u
-#define AGX_NIR_SPLIT_MAX_MID_ALU         16u
-#define AGX_NIR_SPLIT_MAX_CARRIED         16u
-#define AGX_NIR_SPLIT_MAX_ITERS           8u
+#define AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS          12u
+#define AGX_NIR_FRAG_SAMPLE_SINK_HALVES           48u
+#define AGX_NIR_FRAG_SAMPLE_MIN_CEILING           80u
+#define AGX_NIR_FRAG_SAMPLE_MAX_CEILING           120u
+#define AGX_NIR_FRAG_SAMPLE_RA_HEADROOM           16u
+#define AGX_NIR_FRAG_SPLIT_MAX_ESCAPE_HALVES      16u
+#define AGX_NIR_FRAG_HOIST_MAX_LOAD_HALVES        24u
+#define AGX_NIR_FRAG_FISSION_MAX_CANDS            8u
+#define AGX_NIR_FRAG_FISSION_MAX_HALVES           24u
+#define AGX_NIR_FRAG_FISSION_MAX_SLICE_OPS        8u
+#define AGX_NIR_FRAG_FISSION_MAX_EXT_OPS          6u
+#define AGX_NIR_FRAG_MAX_HOIST_ITERS              16u
+#define AGX_NIR_FRAG_MAX_FISSION_ITERS            8u
+#define AGX_NIR_HOIST_MAX_SLICE_OPS               32u
+#define AGX_NIR_HOIST_MAX_COORD_ALU               16u
+#define AGX_NIR_HOIST_MAX_TEXS                    8u
+#define AGX_NIR_HOIST_MIN_ALU                     8u
+#define AGX_NIR_SPLIT_MAX_TEXS                    4u
+#define AGX_NIR_SPLIT_MIN_USE_ALU                 8u
+#define AGX_NIR_SPLIT_MAX_MID_ALU                 16u
+#define AGX_NIR_SPLIT_MAX_CARRIED                 16u
+#define AGX_NIR_SPLIT_MAX_ITERS                   8u
 
 #define FRAG_SAMPLE_DEPENDENT 1u
+#define FRAG_HOIST_MARK       1u
+#define FRAG_FISSION_SLICE    1u
+#define FRAG_FISSION_EXT      2u
 #define SPLIT_IN_FETCH        2u
 #define SPLIT_TEX_DEP         4u
 
@@ -82,6 +109,24 @@ def_uses_gpr(const nir_def *def)
        nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_preamble)
       return false;
    return true;
+}
+
+static bool
+is_zero_src_pure_instr(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_preamble)
+      return true;
+   return false;
+}
+
+static bool
+is_pure_hoistable_instr(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_alu || is_zero_src_pure_instr(instr);
 }
 
 static bool
@@ -132,6 +177,46 @@ block_blocks_tex_sink(const nir_block *block)
    return false;
 }
 
+/* Pure consumer instruction: ALU, phi, load_const, undef, or load_preamble.
+ * Contains no textures, memory loads, side effects, jumps, or subgroup ops. */
+static bool
+is_pure_consumer_instr(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_alu ||
+          instr->type == nir_instr_type_phi || is_zero_src_pure_instr(instr);
+}
+
+static bool
+cf_list_is_pure_consumer(struct exec_list *list, bool check_reachable)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (check_reachable && nir_block_is_unreachable(blk))
+            return false;
+         nir_foreach_instr(instr, blk) {
+            if (!is_pure_consumer_instr(instr))
+               return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_is_pure_consumer(&nif->then_list, check_reachable) ||
+             !cf_list_is_pure_consumer(&nif->else_list, check_reachable))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+is_pure_consumer_if(nir_if *nif, bool check_reachable)
+{
+   return cf_list_is_pure_consumer(&nif->then_list, check_reachable) &&
+          cf_list_is_pure_consumer(&nif->else_list, check_reachable);
+}
+
 /* A flat single-level `if` containing at least one texture instruction and no
  * side effects, barriers, discards, or control-flow exits. */
 static bool
@@ -163,6 +248,68 @@ is_crossable_tex_if(nir_if *nif, bool check_reachable)
    }
 
    return has_tex;
+}
+
+/* Check whether `nif` is a splittable guarded texture `if`:
+ * - empty single-block `else_list`,
+ * - `then_list` has nested pure decode `if` CF (no loops/jumps/textures/loads
+ *   after the last texture in `first_then_blk`),
+ * - `first_then_blk` has at least one `tex` and no blocking instructions. */
+static nir_tex_instr *
+match_splittable_nested_tex_if(nir_if *nif, bool check_reachable)
+{
+   if (exec_list_is_singular(&nif->then_list) ||
+       !exec_list_is_singular(&nif->else_list))
+      return NULL;
+
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   if ((check_reachable && nir_block_is_unreachable(else_blk)) ||
+       !exec_list_is_empty(&else_blk->instr_list))
+      return NULL;
+
+   nir_block *first_blk = nir_if_first_then_block(nif);
+   if (check_reachable && nir_block_is_unreachable(first_blk))
+      return NULL;
+
+   nir_tex_instr *last_tex = NULL;
+   nir_foreach_instr(instr, first_blk) {
+      if (instr_blocks_tex_sink(instr))
+         return NULL;
+      if (instr->type == nir_instr_type_tex)
+         last_tex = nir_instr_as_tex(instr);
+   }
+   if (!last_tex)
+      return NULL;
+
+   /* Everything in `first_blk` after `last_tex` must be pure consumer ops. */
+   bool past_tex = false;
+   nir_foreach_instr(instr, first_blk) {
+      if (past_tex && !is_pure_consumer_instr(instr))
+         return NULL;
+      if (instr == &last_tex->instr)
+         past_tex = true;
+   }
+
+   /* All remaining CF nodes in `then_list` must be pure consumer CF. */
+   for (nir_cf_node *n = nir_cf_node_next(&first_blk->cf_node); n != NULL;
+        n = nir_cf_node_next(n)) {
+      if (n->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(n);
+         if (check_reachable && nir_block_is_unreachable(blk))
+            return NULL;
+         nir_foreach_instr(instr, blk) {
+            if (!is_pure_consumer_instr(instr))
+               return NULL;
+         }
+      } else if (n->type == nir_cf_node_if) {
+         if (!is_pure_consumer_if(nir_cf_node_as_if(n), check_reachable))
+            return NULL;
+      } else {
+         return NULL;
+      }
+   }
+
+   return last_tex;
 }
 
 static bool
@@ -597,6 +744,1437 @@ compute_block_live_halves(nir_function_impl *impl, const nir_def **defs,
          peak = h;
    }
    return peak;
+}
+
+static void
+refresh_live_state(nir_function_impl *impl, nir_metadata preserved,
+                   void **mem_ctx, const nir_def ***defs,
+                   unsigned **block_live, bool exact_live)
+{
+   (void)nir_progress(true, impl, preserved);
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_dominance_lca |
+                                 nir_metadata_live_defs);
+   ralloc_free(*mem_ctx);
+   *mem_ctx = ralloc_context(NULL);
+   *defs = rzalloc_array(*mem_ctx, const nir_def *, impl->ssa_alloc);
+   *block_live = rzalloc_array(*mem_ctx, unsigned, impl->num_blocks);
+   (void)compute_block_live_halves(impl, *defs, *block_live, exact_live);
+}
+
+/* Compute bitmask of components of `def` read by uses outside `skip_blk`. */
+static unsigned
+def_read_mask_outside_block(const nir_def *def, const nir_block *skip_blk)
+{
+   if (def->num_components == 1)
+      return 1u;
+
+   unsigned mask = 0;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_get_block(use) == skip_blk)
+         continue;
+      if (nir_src_is_if(use))
+         return nir_component_mask(def->num_components);
+
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_alu)
+         return nir_component_mask(def->num_components);
+
+      nir_alu_instr *alu = nir_instr_as_alu(ui);
+      const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+      bool matched = false;
+      for (unsigned s = 0; s < num_inputs; ++s) {
+         if (&alu->src[s].src == use) {
+            mask |= nir_alu_instr_src_read_mask(alu, s);
+            matched = true;
+            break;
+         }
+      }
+      if (!matched)
+         return nir_component_mask(def->num_components);
+   }
+   return mask;
+}
+
+/* True if `def` has any use outside `prod_prefix` (instructions marked
+ * pass_flags == 1 in `first_blk`). */
+static bool
+def_escapes_prod_prefix(const nir_def *def, const nir_block *first_blk)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return true;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->block != first_blk || !ui->pass_flags)
+         return true;
+   }
+   return false;
+}
+
+static bool
+split_nested_tex_if(nir_function_impl *impl, nir_if *nif,
+                    nir_tex_instr *last_tex, const unsigned *block_live,
+                    unsigned ceiling)
+{
+   nir_shader *shader = impl->function->shader;
+   nir_block *first_blk = nir_if_first_then_block(nif);
+   nir_block *orig_last_then = nir_if_last_then_block(nif);
+   nir_block *orig_else = nir_if_first_else_block(nif);
+   nir_block *orig_merge =
+      nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   if (!orig_merge || nir_block_is_unreachable(orig_merge))
+      return false;
+
+   if (block_live[first_blk->index] >= ceiling)
+      return false;
+
+   /* Mark all instructions in `first_blk` up to and including `last_tex`. */
+   bool in_prefix = true;
+   nir_foreach_instr(instr, first_blk) {
+      instr->pass_flags = in_prefix ? 1u : 0u;
+      if (instr == &last_tex->instr)
+         in_prefix = false;
+   }
+
+   /* Measure non-promoted escaping GPR halves before mutating CF. */
+   unsigned escape_halves = 0;
+   nir_foreach_instr(instr, first_blk) {
+      if (!instr->pass_flags)
+         break;
+      nir_def *d = nir_instr_def(instr);
+      if (!d || is_zero_src_pure_instr(instr) ||
+          !def_escapes_prod_prefix(d, first_blk))
+         continue;
+
+      /* Check if `d` is directly promoted via an `orig_merge` phi. */
+      bool promoted = false;
+      nir_foreach_phi(phi, orig_merge) {
+         nir_foreach_phi_src(psrc, phi) {
+            if (psrc->pred == orig_last_then && psrc->src.ssa == d) {
+               promoted = true;
+               break;
+            }
+         }
+         if (promoted)
+            break;
+      }
+      if (promoted)
+         continue;
+
+      if (d->num_components > 1) {
+         /* Count only components read outside `prod_prefix`. */
+         unsigned mask = 0;
+         nir_foreach_use_including_if(use, d) {
+            if (!nir_src_is_if(use)) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->block == first_blk && ui->pass_flags)
+                  continue;
+               if (ui->type == nir_instr_type_alu) {
+                  nir_alu_instr *alu = nir_instr_as_alu(ui);
+                  const unsigned n = nir_op_infos[alu->op].num_inputs;
+                  for (unsigned s = 0; s < n; ++s) {
+                     if (&alu->src[s].src == use) {
+                        mask |= nir_alu_instr_src_read_mask(alu, s);
+                        break;
+                     }
+                  }
+                  continue;
+               }
+            }
+            mask = nir_component_mask(d->num_components);
+            break;
+         }
+         escape_halves +=
+            util_bitcount(mask) * DIV_ROUND_UP(d->bit_size, 16);
+      } else {
+         escape_halves += def_halves(d);
+      }
+
+      if (escape_halves > AGX_NIR_FRAG_SPLIT_MAX_ESCAPE_HALVES ||
+          block_live[first_blk->index] + escape_halves > ceiling)
+         return false;
+   }
+
+   /* Create `prod_if` immediately before `nif` with the same condition. */
+   nir_if *prod_if = nir_if_create(impl);
+   prod_if->condition = nir_src_for_ssa(nif->condition.ssa);
+   prod_if->control = nif->control;
+   nir_cf_node_insert(nir_before_cf_node(&nif->cf_node), &prod_if->cf_node);
+
+   nir_block *prod_then = nir_if_first_then_block(prod_if);
+   nir_block *prod_else = nir_if_first_else_block(prod_if);
+   nir_block *prod_merge =
+      nir_cf_node_as_block(nir_cf_node_next(&prod_if->cf_node));
+
+   /* Move producer prefix instructions from `first_blk` into `prod_then`. */
+   nir_foreach_instr_safe(instr, first_blk) {
+      bool stop = (instr == &last_tex->instr);
+      nir_instr_remove(instr);
+      nir_instr_insert(nir_after_block(prod_then), instr);
+      if (stop)
+         break;
+   }
+
+   /* Step 1: Promote `orig_merge` phis whose `orig_last_then` source is
+    * defined in `prod_then` directly to `prod_merge`. Since `orig_else` is
+    * empty, the `orig_else` source dominates `nif` and hence `prod_if`. */
+   nir_foreach_phi_safe(phi, orig_merge) {
+      nir_def *then_val = NULL;
+      nir_def *else_val = NULL;
+      unsigned nsrcs = 0;
+      nir_foreach_phi_src(psrc, phi) {
+         nsrcs++;
+         if (psrc->pred == orig_last_then)
+            then_val = psrc->src.ssa;
+         else if (psrc->pred == orig_else)
+            else_val = psrc->src.ssa;
+      }
+      if (nsrcs != 2 || !then_val || !else_val ||
+          nir_def_instr(then_val)->block != prod_then)
+         continue;
+
+      nir_phi_instr *new_phi = nir_phi_instr_create(shader);
+      nir_def_init(&new_phi->instr, &new_phi->def, phi->def.num_components,
+                   phi->def.bit_size);
+      nir_phi_instr_add_src(new_phi, prod_then, then_val);
+      nir_phi_instr_add_src(new_phi, prod_else, else_val);
+      nir_instr_insert(nir_before_block(prod_merge), &new_phi->instr);
+
+      nir_def_rewrite_uses(&phi->def, &new_phi->def);
+      nir_instr_remove(&phi->instr);
+
+      /* Rewrite any remaining uses of `then_val` outside `prod_then` (e.g. in
+       * `cons_if`) to `new_phi`, which evaluates to `then_val` whenever
+       * `cons_if` executes. */
+      nir_foreach_use_including_if_safe(use, then_val) {
+         if (nir_src_get_block(use) == prod_then)
+            continue;
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == prod_merge && ui->type == nir_instr_type_phi)
+               continue;
+         }
+         nir_src_rewrite(use, &new_phi->def);
+      }
+   }
+
+   /* Step 2: Bridge any remaining escaping defs from `prod_then` across
+    * `prod_merge` using zero-source hoisting or undef-fallback phis. */
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_instr_safe(instr, prod_then) {
+      nir_def *d = nir_instr_def(instr);
+      if (!d)
+         continue;
+
+      bool has_outside_use = false;
+      nir_foreach_use_including_if(use, d) {
+         if (nir_src_get_block(use) == prod_then)
+            continue;
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == prod_merge && ui->type == nir_instr_type_phi)
+               continue;
+         }
+         has_outside_use = true;
+         break;
+      }
+      if (!has_outside_use)
+         continue;
+
+      /* Zero-source constants / undef / load_preamble hoist directly before
+       * `prod_if` so they dominate both `prod_if` and `cons_if`. */
+      if (is_zero_src_pure_instr(instr)) {
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_before_cf_node(&prod_if->cf_node), instr);
+         continue;
+      }
+
+      if (d->num_components == 1) {
+         b.cursor = nir_before_cf_node(&prod_if->cf_node);
+         nir_def *ud = nir_undef(&b, 1, d->bit_size);
+         nir_phi_instr *phi = nir_phi_instr_create(shader);
+         nir_def_init(&phi->instr, &phi->def, 1, d->bit_size);
+         nir_phi_instr_add_src(phi, prod_then, d);
+         nir_phi_instr_add_src(phi, prod_else, ud);
+         nir_instr_insert(nir_before_block(prod_merge), &phi->instr);
+
+         nir_foreach_use_including_if_safe(use, d) {
+            if (nir_src_get_block(use) == prod_then)
+               continue;
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use) == &phi->instr)
+               continue;
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->block == prod_merge &&
+                nir_src_use_instr(use)->type == nir_instr_type_phi)
+               continue;
+            nir_src_rewrite(use, &phi->def);
+         }
+         continue;
+      }
+
+      /* Vector def (typically `tex`): emit scalar undef-fallback phis ONLY
+       * for read channels so dead channels stay dead for AGX mask compaction. */
+      const unsigned read_mask = def_read_mask_outside_block(d, prod_then);
+      nir_def *chan_phis[NIR_MAX_VEC_COMPONENTS] = {0};
+      for (unsigned c = 0; c < d->num_components; ++c) {
+         if (!(read_mask & BITFIELD_BIT(c)))
+            continue;
+         b.cursor = nir_after_block(prod_then);
+         nir_def *ext = nir_channel(&b, d, c);
+         b.cursor = nir_before_cf_node(&prod_if->cf_node);
+         nir_def *ud = nir_undef(&b, 1, d->bit_size);
+
+         nir_phi_instr *phi = nir_phi_instr_create(shader);
+         nir_def_init(&phi->instr, &phi->def, 1, d->bit_size);
+         nir_phi_instr_add_src(phi, prod_then, ext);
+         nir_phi_instr_add_src(phi, prod_else, ud);
+         nir_instr_insert(nir_before_block(prod_merge), &phi->instr);
+         chan_phis[c] = &phi->def;
+      }
+
+      nir_def *vec_fallback = NULL;
+      nir_foreach_use_including_if_safe(use, d) {
+         if (nir_src_get_block(use) == prod_then)
+            continue;
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == prod_merge && ui->type == nir_instr_type_phi)
+               continue;
+            if (ui->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(ui);
+               const unsigned n = nir_op_infos[alu->op].num_inputs;
+               bool rewritten = false;
+               for (unsigned s = 0; s < n; ++s) {
+                  if (&alu->src[s].src != use)
+                     continue;
+                  unsigned ncomps = nir_ssa_alu_instr_src_components(alu, s);
+                  bool single_ch = ncomps >= 1;
+                  uint8_t ch = alu->src[s].swizzle[0];
+                  for (unsigned k = 1; k < ncomps; ++k) {
+                     if (alu->src[s].swizzle[k] != ch) {
+                        single_ch = false;
+                        break;
+                     }
+                  }
+                  if (single_ch && ch < d->num_components && chan_phis[ch]) {
+                     nir_src_rewrite(use, chan_phis[ch]);
+                     for (unsigned k = 0; k < ncomps; ++k)
+                        alu->src[s].swizzle[k] = 0;
+                     rewritten = true;
+                  }
+                  break;
+               }
+               if (rewritten)
+                  continue;
+            }
+         }
+
+         if (!vec_fallback) {
+            b.cursor = nir_after_phis(prod_merge);
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            nir_def *ud = NULL;
+            for (unsigned c = 0; c < d->num_components; ++c) {
+               if (chan_phis[c]) {
+                  comps[c] = chan_phis[c];
+               } else {
+                  if (!ud)
+                     ud = nir_undef(&b, 1, d->bit_size);
+                  comps[c] = ud;
+               }
+            }
+            vec_fallback = nir_vec(&b, comps, d->num_components);
+         }
+         nir_src_rewrite(use, vec_fallback);
+      }
+   }
+
+   return true;
+}
+
+struct split_cand {
+   nir_if *nif;
+   nir_tex_instr *last_tex;
+};
+
+/* Split nested texture-producer/decode `if`s only when they sit in a non-
+ * blocking CF run with at least one other texture `if` (flat or splittable),
+ * outside loops so the separated producer/consumer `if (cond)` pair cannot
+ * leave a phantom-pending scoreboard slot on the not-taken path at a loop
+ * backedge. */
+static bool
+split_nested_tex_ifs_in_list(nir_function_impl *impl, struct exec_list *list,
+                             const unsigned *block_live, unsigned ceiling)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= split_nested_tex_ifs_in_list(impl, &nif->then_list,
+                                                  block_live, ceiling);
+         progress |= split_nested_tex_ifs_in_list(impl, &nif->else_list,
+                                                  block_live, ceiling);
+      }
+   }
+
+   struct util_dynarray cands = {0};
+   util_dynarray_init(&cands, NULL);
+   unsigned tex_ifs_in_run = 0;
+
+   foreach_list_typed_safe(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (block_blocks_tex_sink(nir_cf_node_as_block(node))) {
+            if (tex_ifs_in_run >= 2) {
+               util_dynarray_foreach(&cands, struct split_cand, sc)
+                  progress |= split_nested_tex_if(impl, sc->nif, sc->last_tex,
+                                                  block_live, ceiling);
+            }
+            util_dynarray_clear(&cands);
+            tex_ifs_in_run = 0;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_tex_instr *lt = match_splittable_nested_tex_if(nif, true);
+         if (lt) {
+            struct split_cand sc = {.nif = nif, .last_tex = lt};
+            util_dynarray_append(&cands, sc);
+            tex_ifs_in_run++;
+         } else if (is_crossable_tex_if(nif, true)) {
+            tex_ifs_in_run++;
+         } else if (is_pure_consumer_if(nif, true)) {
+            /* Pure consumer `if` does not break a run. */
+         } else {
+            if (tex_ifs_in_run >= 2) {
+               util_dynarray_foreach(&cands, struct split_cand, sc)
+                  progress |= split_nested_tex_if(impl, sc->nif, sc->last_tex,
+                                                  block_live, ceiling);
+            }
+            util_dynarray_clear(&cands);
+            tex_ifs_in_run = 0;
+         }
+      } else {
+         if (tex_ifs_in_run >= 2) {
+            util_dynarray_foreach(&cands, struct split_cand, sc)
+               progress |= split_nested_tex_if(impl, sc->nif, sc->last_tex,
+                                               block_live, ceiling);
+         }
+         util_dynarray_clear(&cands);
+         tex_ifs_in_run = 0;
+      }
+   }
+
+   if (tex_ifs_in_run >= 2) {
+      util_dynarray_foreach(&cands, struct split_cand, sc)
+         progress |= split_nested_tex_if(impl, sc->nif, sc->last_tex,
+                                         block_live, ceiling);
+   }
+
+   util_dynarray_fini(&cands);
+   return progress;
+}
+
+struct hoist_src_check {
+   nir_block *b_prev;
+   nir_block *b_mid;
+   nir_block *prod_then;
+   nir_block *prod_else;
+   bool ok;
+};
+
+static bool
+mark_hoist_src_cb(nir_src *src, void *data)
+{
+   struct hoist_src_check *st = data;
+   nir_instr *di = nir_def_instr(src->ssa);
+   if (di->block == st->prod_then || di->block == st->prod_else)
+      return true;
+   if (di->block == st->b_mid) {
+      di->pass_flags |= FRAG_HOIST_MARK;
+      return true;
+   }
+   if (!nir_block_dominates(di->block, st->b_prev)) {
+      st->ok = false;
+      return false;
+   }
+   return true;
+}
+
+static bool
+cf_list_fits_added_live(struct exec_list *list, const unsigned *block_live,
+                        unsigned added, unsigned ceiling)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (block_live[blk->index] + added > ceiling)
+            return false;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_fits_added_live(&nif->then_list, block_live, added,
+                                      ceiling) ||
+             !cf_list_fits_added_live(&nif->else_list, block_live, added,
+                                      ceiling))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Try to hoist one flat texture `prod_if` immediately ahead of an immediately
+ * preceding pure consumer `cons_if`. Returns true on the first hoist made
+ * (caller refreshes metadata/liveness). */
+static bool
+try_hoist_one_tex_producer_in_list(nir_function_impl *impl,
+                                   struct exec_list *list,
+                                   const unsigned *block_live,
+                                   unsigned ceiling)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (try_hoist_one_tex_producer_in_list(impl, &nif->then_list,
+                                                block_live, ceiling))
+            return true;
+         if (try_hoist_one_tex_producer_in_list(impl, &nif->else_list,
+                                                block_live, ceiling))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (!nir_loop_has_continue_construct(loop) &&
+             try_hoist_one_tex_producer_in_list(impl, &loop->body, block_live,
+                                                ceiling))
+            return true;
+      }
+   }
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type != nir_cf_node_if)
+         continue;
+
+      nir_if *prod_if = nir_cf_node_as_if(node);
+      if (!is_crossable_tex_if(prod_if, true))
+         continue;
+
+      nir_cf_node *prev1 = nir_cf_node_prev(&prod_if->cf_node);
+      if (!prev1 || prev1->type != nir_cf_node_block)
+         continue;
+      nir_block *b_mid = nir_cf_node_as_block(prev1);
+      if (block_blocks_tex_sink(b_mid))
+         continue;
+
+      nir_cf_node *prev2 = nir_cf_node_prev(&b_mid->cf_node);
+      if (!prev2 || prev2->type != nir_cf_node_if)
+         continue;
+      nir_if *cons_if = nir_cf_node_as_if(prev2);
+      if (!is_pure_consumer_if(cons_if, true))
+         continue;
+
+      nir_cf_node *prev3 = nir_cf_node_prev(&cons_if->cf_node);
+      if (!prev3 || prev3->type != nir_cf_node_block)
+         continue;
+      nir_block *b_prev = nir_cf_node_as_block(prev3);
+
+      nir_cf_node *next1 = nir_cf_node_next(&prod_if->cf_node);
+      if (!next1 || next1->type != nir_cf_node_block)
+         continue;
+      nir_block *b_after = nir_cf_node_as_block(next1);
+      if (nir_block_is_unreachable(b_after))
+         continue;
+
+      nir_block *prod_then = nir_if_first_then_block(prod_if);
+      nir_block *prod_else = nir_if_first_else_block(prod_if);
+
+      /* Clear pass_flags on `b_mid` and mark backward slice needed by
+       * `prod_if` (condition, arms, and `b_after` merge phis). */
+      nir_foreach_instr(instr, b_mid)
+         instr->pass_flags = 0;
+
+      struct hoist_src_check st = {
+         .b_prev = b_prev,
+         .b_mid = b_mid,
+         .prod_then = prod_then,
+         .prod_else = prod_else,
+         .ok = true,
+      };
+
+      mark_hoist_src_cb(&prod_if->condition, &st);
+      if (st.ok) {
+         nir_foreach_instr(instr, prod_then) {
+            if (!nir_foreach_src(instr, mark_hoist_src_cb, &st))
+               break;
+         }
+      }
+      if (st.ok) {
+         nir_foreach_instr(instr, prod_else) {
+            if (!nir_foreach_src(instr, mark_hoist_src_cb, &st))
+               break;
+         }
+      }
+      if (st.ok) {
+         nir_foreach_phi(phi, b_after) {
+            nir_foreach_phi_src(psrc, phi) {
+               if (!mark_hoist_src_cb(&psrc->src, &st))
+                  break;
+            }
+            if (!st.ok)
+               break;
+         }
+      }
+      if (!st.ok)
+         continue;
+
+      /* Transitive reverse closure over `b_mid`. */
+      unsigned hoist_ops = 0;
+      nir_foreach_instr_reverse(instr, b_mid) {
+         if (!(instr->pass_flags & FRAG_HOIST_MARK))
+            continue;
+         if (!is_pure_hoistable_instr(instr) || ++hoist_ops > 16u) {
+            st.ok = false;
+            break;
+         }
+         if (!nir_foreach_src(instr, mark_hoist_src_cb, &st))
+            break;
+      }
+      if (!st.ok)
+         continue;
+
+      /* Compute newly live GPR halves across `cons_if` and `b_mid`. */
+      unsigned added_halves = 0;
+      nir_foreach_phi(phi, b_after) {
+         if (def_uses_gpr(&phi->def))
+            added_halves += def_halves(&phi->def);
+      }
+      nir_foreach_instr(instr, b_mid) {
+         if (!(instr->pass_flags & FRAG_HOIST_MARK))
+            continue;
+         nir_def *d = nir_instr_def(instr);
+         if (!d || !def_uses_gpr(d))
+            continue;
+         bool used_after = false;
+         nir_foreach_use_including_if(use, d) {
+            if (nir_src_is_if(use)) {
+               if (nir_src_use_if(use) != prod_if) {
+                  used_after = true;
+                  break;
+               }
+               continue;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == prod_then || ui->block == prod_else)
+               continue;
+            if (ui->block == b_mid && (ui->pass_flags & FRAG_HOIST_MARK))
+               continue;
+            if (ui->block == b_after && ui->type == nir_instr_type_phi)
+               continue;
+            used_after = true;
+            break;
+         }
+         if (used_after)
+            added_halves += def_halves(d);
+      }
+
+      if (block_live[b_mid->index] + added_halves > ceiling ||
+          !cf_list_fits_added_live(&cons_if->then_list, block_live,
+                                   added_halves, ceiling) ||
+          !cf_list_fits_added_live(&cons_if->else_list, block_live,
+                                   added_halves, ceiling))
+         continue;
+
+      /* Move `b_mid` hoist slice before `cons_if` in forward order. */
+      nir_foreach_instr_safe(instr, b_mid) {
+         if (!(instr->pass_flags & FRAG_HOIST_MARK))
+            continue;
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(b_prev), instr);
+      }
+
+      /* Recreate `prod_if` immediately before `cons_if`, move its arm
+       * instructions and merge phis, then delete the now-empty `prod_if`. */
+      nir_shader *shader = impl->function->shader;
+      nir_if *new_if = nir_if_create(impl);
+      new_if->condition = nir_src_for_ssa(prod_if->condition.ssa);
+      new_if->control = prod_if->control;
+      nir_cf_node_insert(nir_before_cf_node(&cons_if->cf_node),
+                         &new_if->cf_node);
+
+      nir_block *new_then = nir_if_first_then_block(new_if);
+      nir_block *new_else = nir_if_first_else_block(new_if);
+      nir_block *new_merge =
+         nir_cf_node_as_block(nir_cf_node_next(&new_if->cf_node));
+
+      nir_foreach_instr_safe(instr, prod_then) {
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(new_then), instr);
+      }
+      nir_foreach_instr_safe(instr, prod_else) {
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(new_else), instr);
+      }
+
+      nir_foreach_phi_safe(phi, b_after) {
+         nir_phi_instr *new_phi = nir_phi_instr_create(shader);
+         nir_def_init(&new_phi->instr, &new_phi->def, phi->def.num_components,
+                      phi->def.bit_size);
+         nir_foreach_phi_src(psrc, phi) {
+            nir_block *pred =
+               psrc->pred == prod_then ? new_then : new_else;
+            nir_phi_instr_add_src(new_phi, pred, psrc->src.ssa);
+         }
+         nir_instr_insert(nir_before_block(new_merge), &new_phi->instr);
+         nir_def_rewrite_uses(&phi->def, &new_phi->def);
+         nir_instr_remove(&phi->instr);
+      }
+
+      nir_cf_node_remove(&prod_if->cf_node);
+      return true;
+   }
+
+   return false;
+}
+
+/* True if `intr` is an unconditional `readonly|reorderable|in-bounds` load
+ * that can safely hoist across flat control-equivalent texture `if`s. */
+static bool
+is_uncond_hoistable_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+       intr->intrinsic != nir_intrinsic_load_agx)
+      return false;
+   const enum gl_access_qualifier req =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS;
+   if ((nir_intrinsic_access(intr) & req) != req)
+      return false;
+   return def_halves(&intr->def) <= 8u;
+}
+
+struct uncond_load_src_check {
+   nir_block *target_blk;
+   nir_block *cur_blk;
+   unsigned ops;
+   bool ok;
+};
+
+static bool
+check_uncond_load_src_cb(nir_src *src, void *data)
+{
+   struct uncond_load_src_check *st = data;
+   nir_instr *di = nir_def_instr(src->ssa);
+   if (nir_block_dominates(di->block, st->target_blk))
+      return true;
+   if (di->block == st->cur_blk && is_pure_hoistable_instr(di)) {
+      if (!(di->pass_flags & FRAG_HOIST_MARK)) {
+         if (++st->ops > 4u) {
+            st->ok = false;
+            return false;
+         }
+         di->pass_flags |= FRAG_HOIST_MARK;
+      }
+      return true;
+   }
+   st->ok = false;
+   return false;
+}
+
+static bool
+hoist_uncond_loads_in_window(nir_block **top_blocks, unsigned nr_ifs,
+                             unsigned *block_live, unsigned ceiling)
+{
+   bool progress = false;
+   nir_block *target = top_blocks[0];
+   unsigned run_hoisted_halves = 0;
+
+   for (unsigned i = 1; i < nr_ifs; ++i) {
+      nir_block *blk = top_blocks[i];
+      nir_foreach_instr_safe(instr, blk) {
+         if (!is_uncond_hoistable_load(instr))
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         const unsigned h = def_halves(&intr->def);
+         if (run_hoisted_halves + h > AGX_NIR_FRAG_HOIST_MAX_LOAD_HALVES)
+            continue;
+
+         /* Check pressure across all crossed blocks. */
+         bool fits = true;
+         for (unsigned b = target->index + 1; b < blk->index; ++b) {
+            if (block_live[b] + h > ceiling) {
+               fits = false;
+               break;
+            }
+         }
+         if (!fits)
+            continue;
+
+         /* Collect tiny pure address-prep chain in `blk` (<= 4 ops). */
+         nir_foreach_instr(bi, blk)
+            bi->pass_flags = 0;
+
+         struct uncond_load_src_check st = {
+            .target_blk = target,
+            .cur_blk = blk,
+            .ops = 0,
+            .ok = true,
+         };
+         nir_foreach_src(instr, check_uncond_load_src_cb, &st);
+         if (st.ok && st.ops > 0) {
+            nir_foreach_instr_reverse(bi, blk) {
+               if (!(bi->pass_flags & FRAG_HOIST_MARK))
+                  continue;
+               if (!nir_foreach_src(bi, check_uncond_load_src_cb, &st))
+                  break;
+            }
+         }
+         if (!st.ok)
+            continue;
+
+         /* Move marked address ops in forward order, then the load itself. */
+         if (st.ops > 0) {
+            nir_foreach_instr_safe(bi, blk) {
+               if (!(bi->pass_flags & FRAG_HOIST_MARK))
+                  continue;
+               nir_instr_remove(bi);
+               nir_instr_insert(nir_after_block(target), bi);
+            }
+         }
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(target), instr);
+
+         for (unsigned b = target->index + 1; b < blk->index; ++b)
+            block_live[b] += h;
+         run_hoisted_halves += h;
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+static bool
+hoist_uncond_loads_in_list(struct exec_list *list, unsigned *block_live,
+                           unsigned ceiling)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |=
+            hoist_uncond_loads_in_list(&nif->then_list, block_live, ceiling);
+         progress |=
+            hoist_uncond_loads_in_list(&nif->else_list, block_live, ceiling);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (!nir_loop_has_continue_construct(loop))
+            progress |=
+               hoist_uncond_loads_in_list(&loop->body, block_live, ceiling);
+      }
+   }
+
+   nir_block *win_blocks[AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS + 1];
+   unsigned nr_ifs = 0;
+   nir_block *last_block = NULL;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (nr_ifs > 0)
+            win_blocks[nr_ifs] = blk;
+         if (block_blocks_tex_sink(blk) ||
+             nr_ifs == AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS) {
+            if (nr_ifs >= 2)
+               progress |= hoist_uncond_loads_in_window(win_blocks, nr_ifs,
+                                                        block_live, ceiling);
+            nr_ifs = 0;
+         }
+         last_block = blk;
+      } else if (node->type == nir_cf_node_if && last_block &&
+                 is_crossable_tex_if(nir_cf_node_as_if(node), true)) {
+         if (nr_ifs == 0)
+            win_blocks[0] = last_block;
+         nr_ifs++;
+      } else {
+         if (nr_ifs >= 2)
+            progress |= hoist_uncond_loads_in_window(win_blocks, nr_ifs,
+                                                     block_live, ceiling);
+         nr_ifs = 0;
+         last_block = NULL;
+      }
+   }
+
+   if (nr_ifs >= 2)
+      progress |=
+         hoist_uncond_loads_in_window(win_blocks, nr_ifs, block_live, ceiling);
+
+   return progress;
+}
+
+/* True if `instr` inside a guarded texture `if` is a bindless descriptor or
+ * material-index load eligible for guarded Phase-1 fission. */
+static bool
+is_guarded_fission_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      /* `load_constant_agx` is always CAN_ELIMINATE | CAN_REORDER and remains
+       * under the exact same `if` guard condition (zero speculation). */
+   } else if (intr->intrinsic == nir_intrinsic_load_agx) {
+      const enum gl_access_qualifier req =
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+      if ((nir_intrinsic_access(intr) & req) != req)
+         return false;
+   } else {
+      return false;
+   }
+   return def_halves(&intr->def) <= 4u;
+}
+
+/* True if `load_instr` transitively feeds at least one `nir_instr_type_tex`
+ * inside `then_blk`. */
+static bool
+load_feeds_tex_in_block(nir_instr *load_instr, nir_block *then_blk)
+{
+   nir_foreach_instr(instr, then_blk)
+      instr->pass_flags = 0;
+   load_instr->pass_flags = 1u;
+
+   bool started = false;
+   nir_foreach_instr(instr, then_blk) {
+      if (instr == load_instr) {
+         started = true;
+         continue;
+      }
+      if (!started)
+         continue;
+      if (!nir_foreach_src(instr, src_is_independent, NULL)) {
+         if (instr->type == nir_instr_type_tex)
+            return true;
+         instr->pass_flags = 1u;
+      }
+   }
+   return false;
+}
+
+struct fission_inner_slice {
+   nir_block *then_blk;
+   unsigned ops;
+   bool ok;
+};
+
+static bool
+collect_inner_slice_cb(nir_src *src, void *data)
+{
+   struct fission_inner_slice *st = data;
+   nir_instr *di = nir_def_instr(src->ssa);
+   if (di->block != st->then_blk)
+      return true;
+   if (!is_pure_hoistable_instr(di)) {
+      st->ok = false;
+      return false;
+   }
+   if (!(di->pass_flags & FRAG_FISSION_SLICE)) {
+      if (++st->ops > AGX_NIR_FRAG_FISSION_MAX_SLICE_OPS) {
+         st->ok = false;
+         return false;
+      }
+      di->pass_flags |= FRAG_FISSION_SLICE;
+   }
+   return true;
+}
+
+struct fission_ext_check {
+   nir_block *anchor_blk;
+   nir_block **top_blocks;
+   unsigned anchor_idx;
+   unsigned cand_idx;
+   nir_block *then_blk;
+   unsigned ops;
+   bool ok;
+};
+
+static bool
+block_in_ext_range(const nir_block *blk, const struct fission_ext_check *st)
+{
+   for (unsigned t = st->anchor_idx + 1; t <= st->cand_idx; ++t) {
+      if (st->top_blocks[t] == blk)
+         return true;
+   }
+   return false;
+}
+
+static bool
+collect_ext_slice_cb(nir_src *src, void *data)
+{
+   struct fission_ext_check *st = data;
+   nir_instr *di = nir_def_instr(src->ssa);
+   if (di->block == st->then_blk)
+      return true;
+   if (nir_block_dominates(di->block, st->anchor_blk))
+      return true;
+   if (block_in_ext_range(di->block, st) && is_pure_hoistable_instr(di)) {
+      if (!(di->pass_flags & FRAG_FISSION_EXT)) {
+         if (++st->ops > AGX_NIR_FRAG_FISSION_MAX_EXT_OPS) {
+            st->ok = false;
+            return false;
+         }
+         di->pass_flags |= FRAG_FISSION_EXT;
+      }
+      return true;
+   }
+   st->ok = false;
+   return false;
+}
+
+struct fission_cand {
+   unsigned win_idx;
+   nir_if *nif;
+   nir_intrinsic_instr *loads[2];
+   unsigned nr_loads;
+   unsigned load_halves;
+   bool cond_hoisted;
+};
+
+static bool
+match_fission_loads_in_if(nir_if *nif, struct fission_cand *out)
+{
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   if (!exec_list_is_empty(&else_blk->instr_list))
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   out->nif = nif;
+
+   /* Find up to 2 ready guarded descriptor loads whose backward slices inside
+    * `then_blk` are pure, small, and have no ALU defs escaping back into
+    * `then_blk`. */
+   nir_intrinsic_instr *cand_loads[2];
+   unsigned nr_cands = 0;
+   nir_foreach_instr(instr, then_blk) {
+      if (!is_guarded_fission_load(instr))
+         continue;
+      if (!load_feeds_tex_in_block(instr, then_blk))
+         continue;
+      if (nr_cands < ARRAY_SIZE(cand_loads))
+         cand_loads[nr_cands++] = nir_instr_as_intrinsic(instr);
+   }
+   if (nr_cands == 0)
+      return false;
+
+   for (unsigned l = 0; l < nr_cands; ++l) {
+      nir_intrinsic_instr *load = cand_loads[l];
+      nir_foreach_instr(instr, then_blk)
+         instr->pass_flags = 0;
+      load->instr.pass_flags = FRAG_FISSION_SLICE;
+
+      struct fission_inner_slice st = {
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      nir_foreach_src(&load->instr, collect_inner_slice_cb, &st);
+      if (st.ok && st.ops > 0) {
+         nir_foreach_instr_reverse(instr, then_blk) {
+            if (!(instr->pass_flags & FRAG_FISSION_SLICE) ||
+                instr == &load->instr)
+               continue;
+            if (!nir_foreach_src(instr, collect_inner_slice_cb, &st))
+               break;
+         }
+      }
+      if (!st.ok)
+         continue;
+
+      /* Every non-zero-source slice op must only be used inside the slice. */
+      bool exclusive = true;
+      nir_foreach_instr(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE) ||
+             instr == &load->instr || is_zero_src_pure_instr(instr))
+            continue;
+         nir_def *d = nir_instr_def(instr);
+         if (!d)
+            continue;
+         nir_foreach_use_including_if(use, d) {
+            if (nir_src_is_if(use)) {
+               exclusive = false;
+               break;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block != then_blk || !(ui->pass_flags & FRAG_FISSION_SLICE)) {
+               exclusive = false;
+               break;
+            }
+         }
+         if (!exclusive)
+            break;
+      }
+      if (!exclusive)
+         continue;
+
+      out->loads[out->nr_loads++] = load;
+      out->load_halves += def_halves(&load->def);
+   }
+
+   return out->nr_loads > 0;
+}
+
+static bool
+try_fission_one_run(nir_function_impl *impl, nir_block **top_blocks,
+                    nir_if **ifs, unsigned nr_ifs, const unsigned *block_live,
+                    unsigned ceiling)
+{
+   /* Find first candidate `anchor` in the run. */
+   struct fission_cand cands[AGX_NIR_FRAG_FISSION_MAX_CANDS];
+   unsigned nr_cands = 0;
+   unsigned anchor = 0;
+   bool have_anchor = false;
+   unsigned total_halves = 0;
+
+   /* Track cumulative added live halves per block index in the window. */
+   nir_block *win_start = top_blocks[0];
+   nir_block *win_end = top_blocks[nr_ifs];
+   if (win_end->index < win_start->index)
+      return false;
+   const unsigned span = win_end->index - win_start->index + 1;
+   unsigned *added = calloc(span, sizeof(unsigned));
+   if (!added)
+      return false;
+
+   for (unsigned i = 0; i < nr_ifs && nr_cands < AGX_NIR_FRAG_FISSION_MAX_CANDS;
+        ++i) {
+      struct fission_cand cd;
+      if (!match_fission_loads_in_if(ifs[i], &cd))
+         continue;
+      cd.win_idx = i;
+
+      if (!have_anchor) {
+         if (cd.load_halves > AGX_NIR_FRAG_FISSION_MAX_HALVES ||
+             block_live[top_blocks[i]->index] + cd.load_halves > ceiling)
+            continue;
+         anchor = i;
+         have_anchor = true;
+         cd.cond_hoisted = false;
+         added[top_blocks[i]->index - win_start->index] += cd.load_halves;
+         cands[nr_cands++] = cd;
+         total_halves += cd.load_halves;
+         continue;
+      }
+
+      if (total_halves + cd.load_halves > AGX_NIR_FRAG_FISSION_MAX_HALVES)
+         break;
+
+      /* Verify condition and all external inputs of `cd`'s loads/slices can
+       * reach `top_blocks[anchor]` via a small pure slice. */
+      nir_block *anchor_blk = top_blocks[anchor];
+      nir_block *then_blk = nir_if_first_then_block(cd.nif);
+
+      for (unsigned t = anchor + 1; t <= i; ++t) {
+         nir_foreach_instr(instr, top_blocks[t])
+            instr->pass_flags &= ~FRAG_FISSION_EXT;
+      }
+
+      /* Re-mark inner slices for `cd.loads`. */
+      nir_foreach_instr(instr, then_blk)
+         instr->pass_flags = 0;
+      struct fission_inner_slice ist = {
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      for (unsigned l = 0; l < cd.nr_loads; ++l) {
+         cd.loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
+         nir_foreach_src(&cd.loads[l]->instr, collect_inner_slice_cb, &ist);
+      }
+      nir_foreach_instr_reverse(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+            continue;
+         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
+      }
+
+      struct fission_ext_check est = {
+         .anchor_blk = anchor_blk,
+         .top_blocks = top_blocks,
+         .anchor_idx = anchor,
+         .cand_idx = i,
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      collect_ext_slice_cb(&cd.nif->condition, &est);
+      if (est.ok) {
+         nir_foreach_instr(instr, then_blk) {
+            if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+               continue;
+            if (!nir_foreach_src(instr, collect_ext_slice_cb, &est))
+               break;
+         }
+      }
+      if (est.ok && est.ops > 0) {
+         for (int t = (int)i; t >= (int)anchor + 1 && est.ok; --t) {
+            nir_foreach_instr_reverse(instr, top_blocks[t]) {
+               if (!(instr->pass_flags & FRAG_FISSION_EXT))
+                  continue;
+               if (!nir_foreach_src(instr, collect_ext_slice_cb, &est))
+                  break;
+            }
+         }
+      }
+      if (!est.ok)
+         continue;
+
+      cd.cond_hoisted = !nir_block_dominates(
+         nir_def_instr(cd.nif->condition.ssa)->block, anchor_blk);
+
+      const unsigned extra = cd.load_halves + (cd.cond_hoisted ? 1u : 0u);
+      const unsigned lo = anchor_blk->index;
+      const unsigned hi = then_blk->index;
+      bool fits = true;
+      for (unsigned b = lo; b <= hi; ++b) {
+         if (block_live[b] + added[b - win_start->index] + extra > ceiling) {
+            fits = false;
+            break;
+         }
+      }
+      if (!fits)
+         continue;
+
+      for (unsigned b = lo; b <= hi; ++b)
+         added[b - win_start->index] += extra;
+      total_halves += cd.load_halves;
+      cands[nr_cands++] = cd;
+   }
+
+   free(added);
+
+   if (nr_cands < 2)
+      return false;
+
+   /* Re-collect union of external hoist slices across all selected cands so
+    * shared condition/address ops move once in exact topological order. */
+   nir_block *anchor_blk = top_blocks[anchor];
+   const unsigned last_idx = cands[nr_cands - 1].win_idx;
+   for (unsigned t = anchor + 1; t <= last_idx; ++t) {
+      nir_foreach_instr(instr, top_blocks[t])
+         instr->pass_flags = 0;
+   }
+
+   for (unsigned k = 1; k < nr_cands; ++k) {
+      nir_block *then_blk = nir_if_first_then_block(cands[k].nif);
+      nir_foreach_instr(instr, then_blk)
+         instr->pass_flags = 0;
+      struct fission_inner_slice ist = {
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      for (unsigned l = 0; l < cands[k].nr_loads; ++l) {
+         cands[k].loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
+         nir_foreach_src(&cands[k].loads[l]->instr, collect_inner_slice_cb,
+                         &ist);
+      }
+      nir_foreach_instr_reverse(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+            continue;
+         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
+      }
+
+      struct fission_ext_check est = {
+         .anchor_blk = anchor_blk,
+         .top_blocks = top_blocks,
+         .anchor_idx = anchor,
+         .cand_idx = cands[k].win_idx,
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      collect_ext_slice_cb(&cands[k].nif->condition, &est);
+      nir_foreach_instr(instr, then_blk) {
+         if (instr->pass_flags & FRAG_FISSION_SLICE)
+            nir_foreach_src(instr, collect_ext_slice_cb, &est);
+      }
+      for (int t = (int)cands[k].win_idx; t >= (int)anchor + 1; --t) {
+         nir_foreach_instr_reverse(instr, top_blocks[t]) {
+            if (instr->pass_flags & FRAG_FISSION_EXT)
+               nir_foreach_src(instr, collect_ext_slice_cb, &est);
+         }
+      }
+   }
+
+   for (unsigned t = anchor + 1; t <= last_idx; ++t) {
+      nir_foreach_instr_safe(instr, top_blocks[t]) {
+         if (!(instr->pass_flags & FRAG_FISSION_EXT))
+            continue;
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(anchor_blk), instr);
+      }
+   }
+
+   /* Emit Phase-1 guarded load burst immediately before `ifs[anchor]`. */
+   nir_shader *shader = impl->function->shader;
+   nir_builder b = nir_builder_create(impl);
+   nir_if *anchor_if = ifs[anchor];
+
+   for (unsigned k = 0; k < nr_cands; ++k) {
+      nir_if *orig_if = cands[k].nif;
+      nir_block *then_blk = nir_if_first_then_block(orig_if);
+
+      /* Re-mark inner slice for `cands[k]`. */
+      nir_foreach_instr(instr, then_blk)
+         instr->pass_flags = 0;
+      struct fission_inner_slice ist = {
+         .then_blk = then_blk,
+         .ops = 0,
+         .ok = true,
+      };
+      for (unsigned l = 0; l < cands[k].nr_loads; ++l) {
+         cands[k].loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
+         nir_foreach_src(&cands[k].loads[l]->instr, collect_inner_slice_cb,
+                         &ist);
+      }
+      nir_foreach_instr_reverse(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+            continue;
+         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
+      }
+
+      nir_if *p1_if = nir_if_create(impl);
+      p1_if->condition = nir_src_for_ssa(orig_if->condition.ssa);
+      p1_if->control = orig_if->control;
+      nir_cf_node_insert(nir_before_cf_node(&anchor_if->cf_node),
+                         &p1_if->cf_node);
+
+      nir_block *p1_then = nir_if_first_then_block(p1_if);
+      nir_block *p1_else = nir_if_first_else_block(p1_if);
+      nir_block *p1_merge =
+         nir_cf_node_as_block(nir_cf_node_next(&p1_if->cf_node));
+
+      /* Move inner slice + load(s) in forward order. Zero-source constants /
+       * preamble loads that also have uses left in `then_blk` hoist right
+       * before `p1_if` so they dominate both `p1_if` and `orig_if`. */
+      nir_foreach_instr_safe(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+            continue;
+         if (is_zero_src_pure_instr(instr)) {
+            nir_def *d = nir_instr_def(instr);
+            bool used_outside = false;
+            if (d) {
+               nir_foreach_use_including_if(use, d) {
+                  if (nir_src_is_if(use) ||
+                      nir_src_use_instr(use)->block != then_blk ||
+                      !(nir_src_use_instr(use)->pass_flags &
+                        FRAG_FISSION_SLICE)) {
+                     used_outside = true;
+                     break;
+                  }
+               }
+            }
+            if (used_outside) {
+               nir_instr_remove(instr);
+               nir_instr_insert(nir_before_cf_node(&p1_if->cf_node), instr);
+               continue;
+            }
+         }
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(p1_then), instr);
+      }
+
+      for (unsigned l = 0; l < cands[k].nr_loads; ++l) {
+         nir_def *ld = &cands[k].loads[l]->def;
+         b.cursor = nir_before_cf_node(&p1_if->cf_node);
+         nir_def *ud = nir_undef(&b, ld->num_components, ld->bit_size);
+
+         nir_phi_instr *phi = nir_phi_instr_create(shader);
+         nir_def_init(&phi->instr, &phi->def, ld->num_components,
+                      ld->bit_size);
+         nir_phi_instr_add_src(phi, p1_then, ld);
+         nir_phi_instr_add_src(phi, p1_else, ud);
+         nir_instr_insert(nir_before_block(p1_merge), &phi->instr);
+
+         nir_foreach_use_including_if_safe(use, ld) {
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use) == &phi->instr)
+               continue;
+            if (nir_src_get_block(use) == p1_then)
+               continue;
+            nir_src_rewrite(use, &phi->def);
+         }
+      }
+   }
+
+   return true;
+}
+
+/* Fission guarded bindless descriptor/index loads out of contiguous empty-else
+ * guarded texture `if` runs outside loops. Restricting to outside loops and
+ * breaking runs at non-empty-`else` `if`s avoids carrying phantom-pending
+ * Phase-1 load slots into loop backedges or unrelated `else` arms. */
+static bool
+try_fission_one_burst_in_list(nir_function_impl *impl, struct exec_list *list,
+                              const unsigned *block_live, unsigned ceiling)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (try_fission_one_burst_in_list(impl, &nif->then_list, block_live,
+                                           ceiling))
+            return true;
+         if (try_fission_one_burst_in_list(impl, &nif->else_list, block_live,
+                                           ceiling))
+            return true;
+      }
+   }
+
+   nir_if *win_ifs[AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS];
+   nir_block *win_blocks[AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS + 1];
+   unsigned nr_ifs = 0;
+   nir_block *last_block = NULL;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (nr_ifs > 0)
+            win_blocks[nr_ifs] = blk;
+         if (block_blocks_tex_sink(blk) ||
+             nr_ifs == AGX_NIR_FRAG_SAMPLE_SINK_MAX_IFS) {
+            if (nr_ifs >= 2 &&
+                try_fission_one_run(impl, win_blocks, win_ifs, nr_ifs,
+                                    block_live, ceiling))
+               return true;
+            nr_ifs = 0;
+         }
+         last_block = blk;
+      } else if (node->type == nir_cf_node_if && last_block &&
+                 is_crossable_tex_if(nir_cf_node_as_if(node), true) &&
+                 exec_list_is_empty(
+                    &nir_if_first_else_block(nir_cf_node_as_if(node))
+                        ->instr_list)) {
+         if (nr_ifs == 0)
+            win_blocks[0] = last_block;
+         win_ifs[nr_ifs++] = nir_cf_node_as_if(node);
+      } else {
+         if (nr_ifs >= 2 &&
+             try_fission_one_run(impl, win_blocks, win_ifs, nr_ifs, block_live,
+                                 ceiling))
+            return true;
+         nr_ifs = 0;
+         last_block = NULL;
+      }
+   }
+
+   if (nr_ifs >= 2 &&
+       try_fission_one_run(impl, win_blocks, win_ifs, nr_ifs, block_live,
+                           ceiling))
+      return true;
+
+   return false;
 }
 
 static unsigned
@@ -2269,6 +3847,8 @@ cf_list_has_candidate(struct exec_list *list, bool allow_cross_if_hoist)
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          if (is_crossable_tex_if(nif, false) ||
+             (!allow_cross_if_hoist &&
+              match_splittable_nested_tex_if(nif, false) != NULL) ||
              cf_list_has_candidate(&nif->then_list, allow_cross_if_hoist) ||
              cf_list_has_candidate(&nif->else_list, allow_cross_if_hoist))
             return true;
@@ -2287,7 +3867,15 @@ cf_list_has_candidate(struct exec_list *list, bool allow_cross_if_hoist)
 bool
 agx_nir_opt_sink_frag_sample_uses(nir_shader *shader)
 {
+   if (shader->info.stage != MESA_SHADER_FRAGMENT &&
+       shader->info.stage != MESA_SHADER_COMPUTE) {
+      nir_foreach_function_impl(impl, shader)
+         nir_no_progress(impl);
+      return false;
+   }
+
    const bool is_compute = shader->info.stage == MESA_SHADER_COMPUTE;
+   const bool is_frag = shader->info.stage == MESA_SHADER_FRAGMENT;
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
@@ -2320,38 +3908,78 @@ agx_nir_opt_sink_frag_sample_uses(nir_shader *shader)
          MIN2(MAX2(peak_with_headroom, AGX_NIR_FRAG_SAMPLE_MIN_CEILING),
               AGX_NIR_FRAG_SAMPLE_MAX_CEILING);
 
+      bool cf_changed = false;
+      bool frag_split_progress = false;
+      bool hoist_prod_progress = false;
+      bool hoist_load_progress = false;
+      bool fission_progress = false;
+
+      if (is_frag) {
+         /* Phase 1a: Split nested texture-producer / pure-decode `if`s. */
+         frag_split_progress =
+            split_nested_tex_ifs_in_list(impl, &impl->body, block_live, ceiling);
+         if (frag_split_progress) {
+            cf_changed = true;
+            refresh_live_state(impl, nir_metadata_none, &mem_ctx, &defs,
+                               &block_live, false);
+         }
+
+         /* Phase 1b: Hoist independent flat texture `if`s over pure consumer
+          * `if`s within `ceiling`. */
+         for (unsigned iter = 0; iter < AGX_NIR_FRAG_MAX_HOIST_ITERS; ++iter) {
+            if (!try_hoist_one_tex_producer_in_list(impl, &impl->body,
+                                                    block_live, ceiling))
+               break;
+            hoist_prod_progress = true;
+            cf_changed = true;
+            refresh_live_state(impl, nir_metadata_none, &mem_ctx, &defs,
+                               &block_live, false);
+         }
+
+         /* Phase 2: Hoist unconditional `readonly|reorderable|in-bounds` loads
+          * across flat texture `if` runs. */
+         hoist_load_progress =
+            hoist_uncond_loads_in_list(&impl->body, block_live, ceiling);
+         if (hoist_load_progress) {
+            refresh_live_state(impl, nir_metadata_control_flow, &mem_ctx, &defs,
+                               &block_live, false);
+         }
+
+         /* Phase 3: Fission guarded bindless descriptor/index loads (1-hop and
+          * 2-hop) into parallel Phase-1 guarded load bursts. */
+         for (unsigned iter = 0; iter < AGX_NIR_FRAG_MAX_FISSION_ITERS; ++iter) {
+            if (!try_fission_one_burst_in_list(impl, &impl->body, block_live,
+                                               ceiling))
+               break;
+            fission_progress = true;
+            cf_changed = true;
+            refresh_live_state(impl, nir_metadata_none, &mem_ctx, &defs,
+                               &block_live, false);
+         }
+      }
+
+      /* Phase 4: Sink lossless `f2f16` conversions out of guarded texture
+       * `if`s. */
       bool f2f16_progress =
          collect_and_sink_f2f16_in_list(impl, &impl->body, block_live, ceiling);
       if (f2f16_progress) {
-         (void)nir_progress(true, impl, nir_metadata_control_flow);
-         nir_metadata_require(impl, nir_metadata_block_index |
-                                       nir_metadata_dominance |
-                                       nir_metadata_dominance_lca |
-                                       nir_metadata_live_defs);
-         ralloc_free(mem_ctx);
-         mem_ctx = ralloc_context(NULL);
-         defs = rzalloc_array(mem_ctx, const nir_def *, impl->ssa_alloc);
-         block_live = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
-         (void)compute_block_live_halves(impl, defs, block_live, is_compute);
+         refresh_live_state(impl, nir_metadata_control_flow, &mem_ctx, &defs,
+                            &block_live, is_compute);
       }
 
+      /* Compute-only Phase: Hoist independent unconditional texture fetches
+       * across intervening side-effect-free `if`s. */
       bool hoist_progress =
          is_compute
             ? hoist_uncond_tex_in_list(impl, &impl->body, block_live, ceiling)
             : false;
       if (hoist_progress) {
-         (void)nir_progress(true, impl, nir_metadata_control_flow);
-         nir_metadata_require(impl, nir_metadata_block_index |
-                                       nir_metadata_dominance |
-                                       nir_metadata_dominance_lca |
-                                       nir_metadata_live_defs);
-         ralloc_free(mem_ctx);
-         mem_ctx = ralloc_context(NULL);
-         defs = rzalloc_array(mem_ctx, const nir_def *, impl->ssa_alloc);
-         block_live = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
-         (void)compute_block_live_halves(impl, defs, block_live, is_compute);
+         refresh_live_state(impl, nir_metadata_control_flow, &mem_ctx, &defs,
+                            &block_live, is_compute);
       }
 
+      /* Phase 5: Sink pure-ALU texture consumers across unified texture `if`
+       * runs. */
       unsigned *def_live_end =
          ralloc_array(mem_ctx, unsigned, impl->ssa_alloc);
       unsigned *def_live_gen =
@@ -2362,39 +3990,37 @@ agx_nir_opt_sink_frag_sample_uses(nir_shader *shader)
          sink_runs_in_list(impl, &impl->body, block_live, def_live_end,
                            def_live_gen, &live_gen, ceiling);
 
-      bool split_progress = false;
+      /* Compute-only Phase: Split adjacent guarded texture `if` pairs into
+       * fetch-only `if`s followed by consumer `if`s. */
+      bool cs_split_progress = false;
       if (is_compute) {
          bool need_split_refresh = sink_progress;
          for (unsigned iter = 0; iter < AGX_NIR_SPLIT_MAX_ITERS; ++iter) {
             if (need_split_refresh) {
-               (void)nir_progress(true, impl,
+               refresh_live_state(impl,
                                   iter > 0 ? nir_metadata_none
-                                           : nir_metadata_control_flow);
-               nir_metadata_require(impl, nir_metadata_block_index |
-                                             nir_metadata_dominance |
-                                             nir_metadata_dominance_lca |
-                                             nir_metadata_live_defs);
-               ralloc_free(mem_ctx);
-               mem_ctx = ralloc_context(NULL);
-               defs = rzalloc_array(mem_ctx, const nir_def *, impl->ssa_alloc);
-               block_live = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
-               (void)compute_block_live_halves(impl, defs, block_live,
-                                               is_compute);
+                                           : nir_metadata_control_flow,
+                                  &mem_ctx, &defs, &block_live, is_compute);
                need_split_refresh = false;
             }
             if (!split_one_guarded_tex_pair_in_list(impl, &impl->body, defs,
                                                     ceiling))
                break;
-            split_progress = true;
+            cs_split_progress = true;
+            cf_changed = true;
             need_split_refresh = true;
          }
       }
 
       ralloc_free(mem_ctx);
 
+      const bool any_progress = frag_split_progress || hoist_prod_progress ||
+                                hoist_load_progress || fission_progress ||
+                                f2f16_progress || hoist_progress ||
+                                sink_progress || cs_split_progress;
       progress |= nir_progress(
-         f2f16_progress || hoist_progress || sink_progress || split_progress,
-         impl, split_progress ? nir_metadata_none : nir_metadata_control_flow);
+         any_progress, impl,
+         cf_changed ? nir_metadata_none : nir_metadata_control_flow);
    }
 
    return progress;
