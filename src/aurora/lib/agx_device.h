@@ -814,7 +814,8 @@ agx_compute_only(const struct agx_device *dev)
 static inline bool
 agx_cdm_ordering_memory_scope(const struct agx_device *dev)
 {
-   return dev->params.num_dies > 1 && agx_chip_g17_m5(dev->chip) &&
+   return (dev->params.num_dies > 1 || dev->params.num_clusters_total > 1) &&
+          agx_chip_g17_m5(dev->chip) &&
           agx_chip_has_record(dev->chip, AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY);
 }
 

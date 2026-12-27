@@ -731,6 +731,29 @@ agx_d3dkmt_wait_cpu_event(struct agx_d3dkmt_winsys *ws,
 }
 
 int
+agx_d3dkmt_wait_bridge_fences(struct agx_d3dkmt_winsys *ws,
+                              const agx_kmt_handle *kmt,
+                              const volatile uint64_t *const *current,
+                              const uint64_t *values, uint32_t count,
+                              bool wait_any, uint32_t *first_signaled)
+{
+   for (;;) {
+      simple_mtx_lock(&ws->lock);
+      bool lost = ws->device_lost;
+      simple_mtx_unlock(&ws->lock);
+      if (lost) {
+         errno = EIO;
+         return -1;
+      }
+      if (agx_d3dkmt_wait_cpu_event(ws, kmt, current, values, count,
+                                    wait_any, 250u, first_signaled) == 0)
+         return 0;
+      if (errno != ETIME)
+         return -1;
+   }
+}
+
+int
 agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
                       const volatile uint64_t *fence_cpu, uint64_t value,
                       uint32_t timeout_ms)
@@ -799,6 +822,10 @@ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
       return agx_d3dkmt_wait_cpu_event(ws, handles, current, values, 1, true,
                                        (uint32_t)(timeout_ms - elapsed), NULL);
    }
+
+   if (agxw_bridge_is_sentinel(ws->device))
+      return agx_d3dkmt_wait_bridge_fences(ws, handles, current, values,
+                                           1, true, NULL);
 
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,

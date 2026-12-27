@@ -985,6 +985,12 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
       goto out;
    }
 
+   if (agxw_bridge_is_sentinel(ws->device)) {
+      ret = agx_d3dkmt_wait_bridge_fences(ws, kmt, current, values,
+                                          num_handles, wait_any, first_signaled);
+      goto out;
+   }
+
    struct agx_kmt_waitsyncfromcpu wait = {
       .hDevice = ws->device,
       .ObjectCount = num_handles,
