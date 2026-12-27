@@ -2386,12 +2386,12 @@ TEST(AGX3FetchBanks, EightIndependentCoordinates)
    for (unsigned i = 0; i < 8; ++i) {
       agx3_tex_fetch_desc d = {};
       d.dest = 64 + i * 8;
-      d.coord = i * 8;
+      d.coord = i * 4;
       d.width = AGX3_TEX_W32;
       d.mask = 15;
       d.texture = i;
-      d.slot = i + 1;
-      d.wait_mask = 1u << i;
+      d.slot = (i % 7) + 1;
+      d.wait_mask = 1u << 7;
       d.coord_kill = true;
       d.final = i == 7;
       uint8_t expected[AGX3_TEX_MAX_LENGTH], len = 0;
