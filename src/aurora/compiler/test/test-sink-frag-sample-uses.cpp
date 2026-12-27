@@ -1364,3 +1364,146 @@ TEST(SinkFragSampleUses, FissionGuardedBindlessDescriptorLoadsTwoHop)
       ralloc_free(b.shader);
    }
 }
+
+/* Regression test for Phase-3 guarded fission shared inner-slice budget:
+ * two consecutive guarded `if`s, each with two `load_constant_agx` feeding one
+ * texture, must respect the shared `AGX_NIR_FRAG_FISSION_MAX_SLICE_OPS` (8)
+ * budget across both loads so earlier slice ops are never left behind in the
+ * original `if` after their users. */
+TEST(SinkFragSampleUses, FissionGuardedLoadsSharedInnerSliceBudget)
+{
+   struct budget_case {
+      const char *name;
+      unsigned ops0;
+      unsigned ops1;
+      bool share_in_block_const;
+      unsigned expected_ifs;
+      unsigned expected_p1_ifs;
+      unsigned expected_loads_per_p1;
+      unsigned expected_loads_in_tex_if;
+   };
+
+   const budget_case cases[] = {
+      /* 4 + 4 = 8 <= 8: both loads fission together in one Phase-1 burst. */
+      {"4_plus_4", 4, 4, false, 4, 2, 2, 0},
+      /* 5 + 4 = 9 > 8: load 0 (5 ops) fissions first, load 1 (4 ops) in a
+       * second burst; zero uses-before-defs. */
+      {"5_plus_4", 5, 4, false, 6, 4, 1, 0},
+      /* 8 + 8 = 16 > 8: load 0 (8 ops) and load 1 (8 ops) fission in separate
+       * bursts; zero uses-before-defs. */
+      {"8_plus_8", 8, 8, false, 6, 4, 1, 0},
+      /* 9 + 4: load 0 exceeds the single-load limit and stays in the tex `if`,
+       * while load 1 (4 ops) fissions cleanly. */
+      {"9_plus_4", 9, 4, false, 4, 2, 1, 1},
+      /* 4 ALU + shared const (5 ops) and 3 ALU + same shared const (4 ops) =
+       * 8 unique slice ops <= 8: deduplicated union fissions both in one burst. */
+      {"4_plus_3_shared_const", 4, 3, true, 4, 2, 2, 0},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", tc.name);
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *heap_ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *smp_h = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+      nir_def *lod0 = nir_imm_float16(&b, 0.0);
+      nir_def *zero32 = nir_imm_int(&b, 0);
+      nir_def *step0 = nir_imm_int(&b, 1);
+      nir_def *step1 = nir_imm_int(&b, 3);
+
+      nir_def *acc = nir_imm_float16(&b, 0.0);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0));
+
+         nir_def *shared_k = tc.share_in_block_const ? nir_imm_int(&b, 7 + i)
+                                                     : nullptr;
+
+         nir_def *idx0 = flags;
+         for (unsigned k = 0; k < tc.ops0; ++k) {
+            nir_def *rhs = (k == 0 && shared_k) ? shared_k : step0;
+            idx0 = nir_iadd(&b, idx0, rhs);
+         }
+         nir_def *ld0 = nir_load_constant_agx(&b, 1, 32, heap_ptr, idx0,
+                                              .format = PIPE_FORMAT_R32_UINT);
+
+         nir_def *idx1 = flags;
+         for (unsigned k = 0; k < tc.ops1; ++k) {
+            nir_def *rhs = (k == 0 && shared_k) ? shared_k : step1;
+            idx1 = nir_iadd(&b, idx1, rhs);
+         }
+         nir_def *ld1 = nir_load_constant_agx(&b, 1, 32, heap_ptr, idx1,
+                                              .format = PIPE_FORMAT_R32_UINT);
+
+         nir_def *handle =
+            nir_pack_64_2x32_split(&b, nir_iadd(&b, ld0, ld1), zero32);
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float16;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod0);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, handle);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+         nir_def_init(&tex->instr, &tex->def, 4, 16);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_def *c = nir_channel(&b, &tex->def, 0);
+
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *p = nir_if_phi(&b, c, one);
+         acc = nir_fadd(&b, acc, p);
+      }
+
+      emit_frag_out(&b, nir_vec4(&b, acc, acc, acc, acc));
+      nir_validate_shader(b.shader, "before shared inner-slice budget");
+      nir_validate_ssa_dominance(b.shader, "before shared inner-slice budget");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after shared inner-slice budget");
+      nir_validate_ssa_dominance(b.shader, "after shared inner-slice budget");
+
+      unsigned nr_ifs = 0;
+      unsigned nr_p1 = 0;
+      unsigned nr_tex = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type != nir_cf_node_if)
+            continue;
+         nr_ifs++;
+         nir_block *tb = nir_if_first_then_block(nir_cf_node_as_if(node));
+         unsigned ldc = 0;
+         unsigned texs = 0;
+         nir_foreach_instr(instr, tb) {
+            if (instr->type == nir_instr_type_tex)
+               texs++;
+            else if (instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_load_constant_agx)
+               ldc++;
+         }
+         if (nr_ifs <= tc.expected_p1_ifs) {
+            EXPECT_EQ(texs, 0u);
+            EXPECT_EQ(ldc, tc.expected_loads_per_p1);
+            nr_p1++;
+         } else {
+            EXPECT_EQ(texs, 1u);
+            EXPECT_EQ(ldc, tc.expected_loads_in_tex_if);
+            nr_tex++;
+         }
+      }
+      EXPECT_EQ(nr_ifs, tc.expected_ifs);
+      EXPECT_EQ(nr_p1, tc.expected_p1_ifs);
+      EXPECT_EQ(nr_tex, 2u);
+
+      /* Idempotent on second run. */
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after second run");
+      ralloc_free(b.shader);
+   }
+}

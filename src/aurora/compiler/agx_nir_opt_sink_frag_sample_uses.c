@@ -1637,6 +1637,14 @@ is_guarded_fission_load(const nir_instr *instr)
    return def_halves(&intr->def) <= 4u;
 }
 
+static bool
+src_is_marked_in_block(nir_src *src, void *data)
+{
+   const nir_block *blk = data;
+   const nir_instr *di = nir_def_instr(src->ssa);
+   return di->block != blk || (di->pass_flags & FRAG_SAMPLE_DEPENDENT) == 0;
+}
+
 /* True if `load_instr` transitively feeds at least one `nir_instr_type_tex`
  * inside `then_blk`. */
 static bool
@@ -1644,7 +1652,7 @@ load_feeds_tex_in_block(nir_instr *load_instr, nir_block *then_blk)
 {
    nir_foreach_instr(instr, then_blk)
       instr->pass_flags = 0;
-   load_instr->pass_flags = 1u;
+   load_instr->pass_flags = FRAG_SAMPLE_DEPENDENT;
 
    bool started = false;
    nir_foreach_instr(instr, then_blk) {
@@ -1654,10 +1662,10 @@ load_feeds_tex_in_block(nir_instr *load_instr, nir_block *then_blk)
       }
       if (!started)
          continue;
-      if (!nir_foreach_src(instr, src_is_independent, NULL)) {
+      if (!nir_foreach_src(instr, src_is_marked_in_block, then_blk)) {
          if (instr->type == nir_instr_type_tex)
             return true;
-         instr->pass_flags = 1u;
+         instr->pass_flags = FRAG_SAMPLE_DEPENDENT;
       }
    }
    return false;
@@ -1688,6 +1696,44 @@ collect_inner_slice_cb(nir_src *src, void *data)
       di->pass_flags |= FRAG_FISSION_SLICE;
    }
    return true;
+}
+
+static bool
+collect_fission_inner_slices(nir_block *then_blk,
+                             nir_intrinsic_instr *const *loads,
+                             unsigned nr_loads,
+                             struct fission_inner_slice *st)
+{
+   nir_foreach_instr(instr, then_blk)
+      instr->pass_flags = 0;
+
+   *st = (struct fission_inner_slice){
+      .then_blk = then_blk,
+      .ops = 0,
+      .ok = true,
+   };
+
+   for (unsigned l = 0; l < nr_loads; ++l) {
+      loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
+      if (!nir_foreach_src(&loads[l]->instr, collect_inner_slice_cb, st) ||
+          !st->ok)
+         return false;
+   }
+
+   if (st->ops > 0) {
+      nir_foreach_instr_reverse(instr, then_blk) {
+         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+            continue;
+         /* Loads' direct sources were already visited above, and any
+          * zero-source intrinsic (e.g. load_preamble) has no sources. */
+         if (instr->type == nir_instr_type_intrinsic)
+            continue;
+         if (!nir_foreach_src(instr, collect_inner_slice_cb, st) || !st->ok)
+            return false;
+      }
+   }
+
+   return st->ok;
 }
 
 struct fission_ext_check {
@@ -1754,8 +1800,8 @@ match_fission_loads_in_if(nir_if *nif, struct fission_cand *out)
    out->nif = nif;
 
    /* Find up to 2 ready guarded descriptor loads whose backward slices inside
-    * `then_blk` are pure, small, and have no ALU defs escaping back into
-    * `then_blk`. */
+    * `then_blk` are pure, fit within one shared slice-op budget, and have no
+    * ALU defs escaping back into `then_blk`. */
    nir_intrinsic_instr *cand_loads[2];
    unsigned nr_cands = 0;
    nir_foreach_instr(instr, then_blk) {
@@ -1771,26 +1817,8 @@ match_fission_loads_in_if(nir_if *nif, struct fission_cand *out)
 
    for (unsigned l = 0; l < nr_cands; ++l) {
       nir_intrinsic_instr *load = cand_loads[l];
-      nir_foreach_instr(instr, then_blk)
-         instr->pass_flags = 0;
-      load->instr.pass_flags = FRAG_FISSION_SLICE;
-
-      struct fission_inner_slice st = {
-         .then_blk = then_blk,
-         .ops = 0,
-         .ok = true,
-      };
-      nir_foreach_src(&load->instr, collect_inner_slice_cb, &st);
-      if (st.ok && st.ops > 0) {
-         nir_foreach_instr_reverse(instr, then_blk) {
-            if (!(instr->pass_flags & FRAG_FISSION_SLICE) ||
-                instr == &load->instr)
-               continue;
-            if (!nir_foreach_src(instr, collect_inner_slice_cb, &st))
-               break;
-         }
-      }
-      if (!st.ok)
+      struct fission_inner_slice st;
+      if (!collect_fission_inner_slices(then_blk, &load, 1, &st))
          continue;
 
       /* Every non-zero-source slice op must only be used inside the slice. */
@@ -1818,6 +1846,20 @@ match_fission_loads_in_if(nir_if *nif, struct fission_cand *out)
       }
       if (!exclusive)
          continue;
+
+      /* Enforce the shared cumulative inner-slice budget across all accepted
+       * loads using the exact same collection helper as `try_fission_one_run()`,
+       * deduplicating shared zero-source ops while guaranteeing `ist.ok`. */
+      if (out->nr_loads > 0) {
+         assert(out->nr_loads < ARRAY_SIZE(out->loads));
+         out->loads[out->nr_loads] = load;
+         struct fission_inner_slice combined;
+         if (!collect_fission_inner_slices(then_blk, out->loads,
+                                           out->nr_loads + 1, &combined)) {
+            out->loads[out->nr_loads] = NULL;
+            continue;
+         }
+      }
 
       out->loads[out->nr_loads++] = load;
       out->load_halves += def_halves(&load->def);
@@ -1882,22 +1924,12 @@ try_fission_one_run(nir_function_impl *impl, nir_block **top_blocks,
       }
 
       /* Re-mark inner slices for `cd.loads`. */
-      nir_foreach_instr(instr, then_blk)
-         instr->pass_flags = 0;
-      struct fission_inner_slice ist = {
-         .then_blk = then_blk,
-         .ops = 0,
-         .ok = true,
-      };
-      for (unsigned l = 0; l < cd.nr_loads; ++l) {
-         cd.loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
-         nir_foreach_src(&cd.loads[l]->instr, collect_inner_slice_cb, &ist);
-      }
-      nir_foreach_instr_reverse(instr, then_blk) {
-         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
-            continue;
-         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
-      }
+      struct fission_inner_slice ist;
+      bool inner_ok =
+         collect_fission_inner_slices(then_blk, cd.loads, cd.nr_loads, &ist);
+      assert(inner_ok && ist.ok);
+      if (!inner_ok)
+         continue;
 
       struct fission_ext_check est = {
          .anchor_blk = anchor_blk,
@@ -1968,23 +2000,12 @@ try_fission_one_run(nir_function_impl *impl, nir_block **top_blocks,
 
    for (unsigned k = 1; k < nr_cands; ++k) {
       nir_block *then_blk = nir_if_first_then_block(cands[k].nif);
-      nir_foreach_instr(instr, then_blk)
-         instr->pass_flags = 0;
-      struct fission_inner_slice ist = {
-         .then_blk = then_blk,
-         .ops = 0,
-         .ok = true,
-      };
-      for (unsigned l = 0; l < cands[k].nr_loads; ++l) {
-         cands[k].loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
-         nir_foreach_src(&cands[k].loads[l]->instr, collect_inner_slice_cb,
-                         &ist);
-      }
-      nir_foreach_instr_reverse(instr, then_blk) {
-         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
-            continue;
-         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
-      }
+      struct fission_inner_slice ist;
+      bool inner_ok = collect_fission_inner_slices(then_blk, cands[k].loads,
+                                                   cands[k].nr_loads, &ist);
+      assert(inner_ok && ist.ok);
+      if (!inner_ok)
+         return false;
 
       struct fission_ext_check est = {
          .anchor_blk = anchor_blk,
@@ -1996,16 +2017,28 @@ try_fission_one_run(nir_function_impl *impl, nir_block **top_blocks,
          .ok = true,
       };
       collect_ext_slice_cb(&cands[k].nif->condition, &est);
-      nir_foreach_instr(instr, then_blk) {
-         if (instr->pass_flags & FRAG_FISSION_SLICE)
-            nir_foreach_src(instr, collect_ext_slice_cb, &est);
-      }
-      for (int t = (int)cands[k].win_idx; t >= (int)anchor + 1; --t) {
-         nir_foreach_instr_reverse(instr, top_blocks[t]) {
-            if (instr->pass_flags & FRAG_FISSION_EXT)
-               nir_foreach_src(instr, collect_ext_slice_cb, &est);
+      if (est.ok) {
+         nir_foreach_instr(instr, then_blk) {
+            if (!(instr->pass_flags & FRAG_FISSION_SLICE))
+               continue;
+            if (!nir_foreach_src(instr, collect_ext_slice_cb, &est))
+               break;
          }
       }
+      if (est.ok) {
+         for (int t = (int)cands[k].win_idx; t >= (int)anchor + 1 && est.ok;
+              --t) {
+            nir_foreach_instr_reverse(instr, top_blocks[t]) {
+               if (!(instr->pass_flags & FRAG_FISSION_EXT))
+                  continue;
+               if (!nir_foreach_src(instr, collect_ext_slice_cb, &est))
+                  break;
+            }
+         }
+      }
+      assert(est.ok);
+      if (!est.ok)
+         return false;
    }
 
    for (unsigned t = anchor + 1; t <= last_idx; ++t) {
@@ -2027,23 +2060,12 @@ try_fission_one_run(nir_function_impl *impl, nir_block **top_blocks,
       nir_block *then_blk = nir_if_first_then_block(orig_if);
 
       /* Re-mark inner slice for `cands[k]`. */
-      nir_foreach_instr(instr, then_blk)
-         instr->pass_flags = 0;
-      struct fission_inner_slice ist = {
-         .then_blk = then_blk,
-         .ops = 0,
-         .ok = true,
-      };
-      for (unsigned l = 0; l < cands[k].nr_loads; ++l) {
-         cands[k].loads[l]->instr.pass_flags = FRAG_FISSION_SLICE;
-         nir_foreach_src(&cands[k].loads[l]->instr, collect_inner_slice_cb,
-                         &ist);
-      }
-      nir_foreach_instr_reverse(instr, then_blk) {
-         if (!(instr->pass_flags & FRAG_FISSION_SLICE))
-            continue;
-         nir_foreach_src(instr, collect_inner_slice_cb, &ist);
-      }
+      struct fission_inner_slice ist;
+      bool inner_ok = collect_fission_inner_slices(then_blk, cands[k].loads,
+                                                   cands[k].nr_loads, &ist);
+      assert(inner_ok && ist.ok);
+      if (!inner_ok)
+         continue;
 
       nir_if *p1_if = nir_if_create(impl);
       p1_if->condition = nir_src_for_ssa(orig_if->condition.ssa);
@@ -3955,6 +3977,14 @@ agx_nir_opt_sink_frag_sample_uses(nir_shader *shader)
             cf_changed = true;
             refresh_live_state(impl, nir_metadata_none, &mem_ctx, &defs,
                                &block_live, false);
+         }
+
+         /* Clear pass_flags left behind by Phases 1-3 (including rejected
+          * candidates) so Phase 5 never observes stale mark bits outside a
+          * window. */
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block)
+               instr->pass_flags = 0;
          }
       }
 
