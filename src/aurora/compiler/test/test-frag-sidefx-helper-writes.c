@@ -262,10 +262,10 @@ test_depth_never_emulation_coverage(bool g17p)
       ralloc_free(b.shader);
    }
 
-   /* 5. Post-lowering shaders that already contain lowered Z/S or epilog/tile
-    *    output intrinsics must not receive newly synthesized pre-lowering
+   /* 5. Post-lowering shaders that already contain lowered Z/S or epilog
+    *    export intrinsics must not receive newly synthesized pre-lowering
     *    store_output or load_depth_never_agx / demote_if intrinsics. */
-   for (unsigned lowered_kind = 0; lowered_kind < 3; ++lowered_kind) {
+   for (unsigned lowered_kind = 0; lowered_kind < 2; ++lowered_kind) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "sidefx_lowered_%u_%u", g17p,
          lowered_kind);
@@ -278,16 +278,9 @@ test_depth_never_emulation_coverage(bool g17p)
                           nir_imm_float(&b, 0.5f), nir_undef(&b, 1, 16),
                           .base = 1);
          b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
-      } else if (lowered_kind == 1) {
+      } else {
          nir_export_agx(&b, nir_imm_float(&b, 0.5f), .base = 0);
          b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
-      } else {
-         nir_store_local_pixel_agx(&b, nir_imm_vec4(&b, 1, 0, 0, 1),
-                                   nir_imm_intN_t(&b, 0xff, 16),
-                                   nir_undef(&b, 2, 16), .base = 0,
-                                   .write_mask = 0xf,
-                                   .format = PIPE_FORMAT_R32_UINT, .target = 0);
-         b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
       }
       b.shader->info.writes_memory = true;
       b.shader->info.io_lowered = true;
@@ -298,6 +291,33 @@ test_depth_never_emulation_coverage(bool g17p)
       CHECK(count_intrinsics(b.shader, nir_intrinsic_demote_if) == 0);
       CHECK(count_intrinsics(b.shader, nir_intrinsic_store_output) == 0);
       CHECK(!b.shader->info.fs.uses_discard);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. A shader carrying store_local_pixel_agx without lowered Z/S or epilog
+    *    exports still runs Z/S lowering downstream and must still receive late
+    *    depth feedback and depth-NEVER emulation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sidefx_tile_store_%u", g17p);
+      nir_store_global(&b, nir_imm_int(&b, 6),
+                       nir_imm_int64(&b, UINT64_C(0x750000000)),
+                       .align_mul = 4, .write_mask = 1,
+                       .access = ACCESS_COHERENT | ACCESS_INCLUDE_HELPERS);
+      nir_store_local_pixel_agx(&b, nir_imm_vec4(&b, 1, 0, 0, 1),
+                                nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R32_UINT, .target = 0);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      b.shader->info.writes_memory = true;
+      b.shader->info.io_lowered = true;
+
+      CHECK(agx_nir_lower_frag_sidefx(b.shader, g17p));
+      nir_validate_shader(b.shader, "after sidefx tile store");
+      CHECK(count_intrinsics(b.shader, nir_intrinsic_store_output) == 1);
+      CHECK(count_intrinsics(b.shader, nir_intrinsic_load_depth_never_agx) == 1);
+      CHECK(b.shader->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH));
       ralloc_free(b.shader);
    }
 }

@@ -92,11 +92,14 @@ has_depth_never(nir_shader *s)
  * that require downstream agx_nir_lower_discard_zs_emit(), sample-mask
  * lowering, and driver sysval lowering. Post-lowering callers (such as
  * epilogs, post-epilog-split main parts, or direct post-lowering IR calling
- * agx_preprocess_nir() for generic cleanup) already carry lowered Z/S or
- * colour-export intrinsics and will not run those lowering passes again.
+ * agx_preprocess_nir() for generic cleanup) already carry lowered Z/S
+ * (store_zs_agx) or epilog export (export_agx) intrinsics and will not run
+ * those lowering passes again. Do not include store_local_pixel_agx here:
+ * pre-Z/S-lowering shaders (and compiler unit tests using post-tilebuffer
+ * colour stores) still run agx_nir_lower_discard_zs_emit() downstream.
  */
 static bool
-has_lowered_frag_outputs(nir_shader *s)
+has_lowered_zs_or_epilog_outputs(nir_shader *s)
 {
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
@@ -107,7 +110,6 @@ has_lowered_frag_outputs(nir_shader *s)
             switch (nir_instr_as_intrinsic(instr)->intrinsic) {
             case nir_intrinsic_store_zs_agx:
             case nir_intrinsic_export_agx:
-            case nir_intrinsic_store_local_pixel_agx:
                return true;
             default:
                break;
@@ -304,7 +306,7 @@ legacy_frag_sidefx(nir_shader *s)
    if (s->info.fs.early_fragment_tests)
       return progress;
 
-   if (has_lowered_frag_outputs(s))
+   if (has_lowered_zs_or_epilog_outputs(s))
       return progress;
 
    /* If depth/stencil feedback is already used, late Z/S is already active,
@@ -367,7 +369,7 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
    if (s->info.fs.early_fragment_tests)
       return progress;
 
-   if (has_lowered_frag_outputs(s))
+   if (has_lowered_zs_or_epilog_outputs(s))
       return progress;
 
    /* Insert the late test once when depth/stencil feedback or an explicit
