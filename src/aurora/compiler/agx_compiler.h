@@ -1972,6 +1972,8 @@ bool agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
                                          unsigned tier_limit);
 bool agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
                                            const struct agx_shader_info *cand);
+bool agx3_compute_spill_hoist_recovery_better(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 bool agx3_early_vertex_outputs_better(unsigned regfile,

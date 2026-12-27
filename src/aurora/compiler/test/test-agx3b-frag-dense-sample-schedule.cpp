@@ -1167,4 +1167,241 @@ TEST(Agx3VertexLatencyRecovery, DenseDevLoadBatchingOnVertexStage)
    }
 }
 
+TEST(Agx3ComputeSpillHoistRecovery,
+     AcceptanceGateBoundsSpillsLoadsDrainsAndCarriers)
+{
+   struct agx_shader_info base =
+      make_info(128, 10900, 11385, 52, 74, 14, 8, 95, 4, 181);
+   base.stats.spills = 19;
+   base.stats.fills = 19;
+   base.scratch_size = 76;
+   base.loop_ra_spill_ops = 0;
+   base.device_loads = 569;
+   base.shared_loads = 4;
+   base.loop_carriers = 12;
+   base.folded_waits = 9;
+   base.loop_folded_waits = 5;
+   base.nonloop_mem_overlaps = 269;
+   base.loop_mem_overlaps = 26;
+   base.nonloop_mem_issue_dist = 3586;
+   base.loop_mem_issue_dist = 276;
+
+   /* Ties keep baseline. */
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &base));
+
+   /* Large overlap + issue-distance recovery with identical spills/scratch,
+    * tiny bounded split-remat device_loads (+2), and fewer explicit carriers
+    * passes (even if inline folded_waits grows). */
+   struct agx_shader_info big_win = base;
+   big_win.device_loads = base.device_loads + 2;
+   big_win.stats.carriers = base.stats.carriers - 21;
+   big_win.stats.cf_drains = base.stats.cf_drains - 1;
+   big_win.stats.loop_cf_drains = base.stats.loop_cf_drains - 1;
+   big_win.folded_waits = base.folded_waits + 4;
+   big_win.loop_folded_waits = base.loop_folded_waits + 4;
+   big_win.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 7;
+   big_win.nonloop_mem_overlaps = base.nonloop_mem_overlaps + 475;
+   big_win.loop_mem_overlaps = base.loop_mem_overlaps + 22;
+   big_win.nonloop_mem_issue_dist = base.nonloop_mem_issue_dist + 6524;
+   big_win.loop_mem_issue_dist = base.loop_mem_issue_dist + 291;
+   EXPECT_TRUE(agx3_compute_spill_hoist_recovery_better(&base, &big_win));
+
+   /* Small overlap gain gets zero slack for extra device_loads, cf_drains,
+    * loop_cf_drains, or loop_carriers. */
+   struct agx_shader_info small_win = base;
+   small_win.nonloop_mem_overlaps = base.nonloop_mem_overlaps + 32;
+   small_win.nonloop_mem_issue_dist = base.nonloop_mem_issue_dist + 320;
+   EXPECT_TRUE(agx3_compute_spill_hoist_recovery_better(&base, &small_win));
+
+   struct agx_shader_info bad = small_win;
+   bad.device_loads = base.device_loads + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = small_win;
+   bad.stats.cf_drains = base.stats.cf_drains + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = small_win;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = small_win;
+   bad.loop_carriers = base.loop_carriers + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   /* Bounded extra cf_drains / loop_cf_drains / device_loads pass only when
+    * strictly within their overlap + issue-distance budgets. */
+   struct agx_shader_info bounded = big_win;
+   bounded.device_loads = base.device_loads + 4;
+   bounded.stats.cf_drains = base.stats.cf_drains + 3;
+   bounded.stats.loop_cf_drains = base.stats.loop_cf_drains + 1;
+   EXPECT_TRUE(agx3_compute_spill_hoist_recovery_better(&base, &bounded));
+
+   bad = bounded;
+   bad.device_loads = base.device_loads + 5;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = bounded;
+   bad.stats.cf_drains = base.stats.cf_drains + 4;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = bounded;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains + 2;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   /* Occupancy, spill, fill, loop-spill, scratch, shared_loads, texture_ops,
+    * overlap, and memory issue-distance regressions are strictly rejected. */
+   bad = big_win;
+   bad.nr_gprs = 136;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.stats.spills = base.stats.spills + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.stats.fills = base.stats.fills + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.loop_ra_spill_ops = base.loop_ra_spill_ops + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.scratch_size = base.scratch_size + 16;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.shared_loads = base.shared_loads + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.stats.texture_operations = base.stats.texture_operations + 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.loop_mem_overlaps = base.loop_mem_overlaps - 1;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+
+   bad = big_win;
+   bad.nonloop_mem_issue_dist = 0;
+   bad.loop_mem_issue_dist = 0;
+   EXPECT_FALSE(agx3_compute_spill_hoist_recovery_better(&base, &bad));
+}
+
+TEST(Agx3ComputeSpillHoistRecovery,
+     MeasureSampleOverlapsResetsCleanlyAcrossBlocks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, agx_shader_info);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.ray_queries = 1;
+
+   agx_block *blk0 = agx_start_block(b->shader);
+   agx_block *blk1 = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   blk1->loop_header = true;
+   agx_block_add_successor(blk0, blk1);
+   agx_block_add_successor(blk1, latch);
+   agx_block_add_successor(blk1, exit);
+   agx_block_add_successor(latch, blk1);
+
+   /* Non-loop block: 3 overlapped device_loads collected before use. */
+   b->cursor = agx_after_block(blk0);
+   agx_index a0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index a1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index a2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_device_load_to(b, a0, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+   agx_device_load_to(b, a1, agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+   agx_device_load_to(b, a2, agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+   agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col0 = agx_collect_to(b, v0, 2);
+   col0->src[0] = a0;
+   col0->src[1] = a1;
+   agx_index s0 = agx_fadd(b, a0, a1);
+   s0 = agx_fadd(b, s0, a2);
+   agx_unit_test(b, s0);
+
+   /* Loop block: 2 overlapped device_loads, also consuming a0 from blk0.
+    * Per-block touched-list reset must clear blk0's mem_id/mem_collect so
+    * reading a0 in blk1 does not corrupt blk1's in-flight accounting. */
+   b->cursor = agx_after_block(blk1);
+   agx_index l0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index l1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_device_load_to(b, l0, agx_uniform(0, AGX_SIZE_64), agx_immediate(16),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+   agx_device_load_to(b, l1, agx_uniform(0, AGX_SIZE_64), agx_immediate(20),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+   agx_index s1 = agx_fadd(b, a0, l0);
+   s1 = agx_fadd(b, s1, l1);
+   agx_unit_test(b, s1);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_TRUE(ov.has_multi_mem_block);
+   EXPECT_EQ(ov.nonloop_mem_overlaps, 3u);
+   EXPECT_EQ(ov.loop_mem_overlaps, 1u);
+   EXPECT_GT(ov.nonloop_mem_issue_dist, 0u);
+   EXPECT_GT(ov.loop_mem_issue_dist, 0u);
+   ralloc_free(mem);
+}
+
+TEST(Agx3ComputeSpillHoistRecovery,
+     EndToEndComputeOverlapMeasuredOnAgx3BAndAgx3C)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17S};
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_overlap_measure");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_def *v = nir_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, base_ptr, (uint64_t)i * 64),
+            .align_mul = 4);
+         acc = nir_fadd(
+            &b, acc,
+            nir_fmax(&b,
+                     nir_fmul(&b, v, nir_imm_float(&b, 1.0f + 0.01f * i)),
+                     acc));
+      }
+      nir_store_global(&b, acc, out_ptr, .align_mul = 4);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.optional_spills = true;
+
+      agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 4u);
+      EXPECT_TRUE(part.info.has_multi_mem_block);
+      EXPECT_GT(part.info.nonloop_mem_overlaps, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */

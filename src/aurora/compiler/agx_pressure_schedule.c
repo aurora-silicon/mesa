@@ -3430,9 +3430,16 @@ agx_measure_sample_overlaps(const agx_context *ctx,
    int *mem_id = ralloc_array(memctx, int, ctx->alloc);
    agx_instr **sample_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    agx_instr **mem_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
-   if (!in_loop || !sample_id || !mem_id || !sample_collect || !mem_collect) {
+   unsigned *touched = ralloc_array(memctx, unsigned, ctx->alloc);
+   if (!in_loop || !sample_id || !mem_id || !sample_collect || !mem_collect ||
+       !touched) {
       ralloc_free(memctx);
       return;
+   }
+
+   for (unsigned v = 0; v < ctx->alloc; ++v) {
+      sample_id[v] = -1;
+      mem_id[v] = -1;
    }
 
    agx_foreach_block(ctx, block) {
@@ -3471,13 +3478,7 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       if (!s_consumed || !s_issue || !m_consumed || !m_issue)
          continue;
 
-      for (unsigned v = 0; v < ctx->alloc; ++v) {
-         sample_id[v] = -1;
-         mem_id[v] = -1;
-         sample_collect[v] = NULL;
-         mem_collect[v] = NULL;
-      }
-
+      unsigned ntouched = 0;
       unsigned sid = 0, mid = 0;
       unsigned s_in_flight = 0, m_in_flight = 0;
       unsigned pos = 0;
@@ -3490,19 +3491,27 @@ agx_measure_sample_overlaps(const agx_context *ctx,
              I->src[0].type == AGX_INDEX_NORMAL) {
             const unsigned sv = I->src[0].value;
             if (sv < ctx->alloc) {
-               if (sample_id[sv] >= 0) {
-                  agx_foreach_ssa_dest(I, d)
-                     sample_id[I->dest[d].value] = sample_id[sv];
-               } else if (sample_collect[sv]) {
-                  agx_foreach_ssa_dest(I, d)
-                     sample_collect[I->dest[d].value] = sample_collect[sv];
-               }
-               if (mem_id[sv] >= 0) {
-                  agx_foreach_ssa_dest(I, d)
-                     mem_id[I->dest[d].value] = mem_id[sv];
-               } else if (mem_collect[sv]) {
-                  agx_foreach_ssa_dest(I, d)
-                     mem_collect[I->dest[d].value] = mem_collect[sv];
+               const bool copy_sid = sample_id[sv] >= 0;
+               const bool copy_scol = !copy_sid && sample_collect[sv] != NULL;
+               const bool copy_mid = mem_id[sv] >= 0;
+               const bool copy_mcol = !copy_mid && mem_collect[sv] != NULL;
+               if (copy_sid || copy_scol || copy_mid || copy_mcol) {
+                  agx_foreach_ssa_dest(I, d) {
+                     const unsigned dv = I->dest[d].value;
+                     if (dv >= ctx->alloc)
+                        continue;
+                     if (sample_id[dv] < 0 && mem_id[dv] < 0 &&
+                         !sample_collect[dv] && !mem_collect[dv])
+                        touched[ntouched++] = dv;
+                     if (copy_sid)
+                        sample_id[dv] = sample_id[sv];
+                     else if (copy_scol)
+                        sample_collect[dv] = sample_collect[sv];
+                     if (copy_mid)
+                        mem_id[dv] = mem_id[sv];
+                     else if (copy_mcol)
+                        mem_collect[dv] = mem_collect[sv];
+                  }
                }
             }
             continue;
@@ -3518,13 +3527,19 @@ agx_measure_sample_overlaps(const agx_context *ctx,
                      from_m = true;
                }
             }
-            if (from_s) {
-               agx_foreach_ssa_dest(I, d)
-                  sample_collect[I->dest[d].value] = I;
-            }
-            if (from_m) {
-               agx_foreach_ssa_dest(I, d)
-                  mem_collect[I->dest[d].value] = I;
+            if (from_s || from_m) {
+               agx_foreach_ssa_dest(I, d) {
+                  const unsigned dv = I->dest[d].value;
+                  if (dv >= ctx->alloc)
+                     continue;
+                  if (sample_id[dv] < 0 && mem_id[dv] < 0 &&
+                      !sample_collect[dv] && !mem_collect[dv])
+                     touched[ntouched++] = dv;
+                  if (from_s)
+                     sample_collect[dv] = I;
+                  if (from_m)
+                     mem_collect[dv] = I;
+               }
             }
             continue;
          }
@@ -3561,8 +3576,14 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             s_in_flight++;
             m_in_flight++;
             agx_foreach_ssa_dest(I, d) {
-               sample_id[I->dest[d].value] = (int)sid;
-               mem_id[I->dest[d].value] = (int)mid;
+               const unsigned dv = I->dest[d].value;
+               if (dv >= ctx->alloc)
+                  continue;
+               if (sample_id[dv] < 0 && mem_id[dv] < 0 &&
+                   !sample_collect[dv] && !mem_collect[dv])
+                  touched[ntouched++] = dv;
+               sample_id[dv] = (int)sid;
+               mem_id[dv] = (int)mid;
             }
             sid++;
             mid++;
@@ -3575,11 +3596,26 @@ agx_measure_sample_overlaps(const agx_context *ctx,
                out->loop_mem_overlaps += m_ov;
             m_issue[mid] = pos;
             m_in_flight++;
-            agx_foreach_ssa_dest(I, d)
-               mem_id[I->dest[d].value] = (int)mid;
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned dv = I->dest[d].value;
+               if (dv >= ctx->alloc)
+                  continue;
+               if (sample_id[dv] < 0 && mem_id[dv] < 0 &&
+                   !sample_collect[dv] && !mem_collect[dv])
+                  touched[ntouched++] = dv;
+               mem_id[dv] = (int)mid;
+            }
             mid++;
          }
          pos++;
+      }
+
+      for (unsigned ti = 0; ti < ntouched; ++ti) {
+         const unsigned v = touched[ti];
+         sample_id[v] = -1;
+         mem_id[v] = -1;
+         sample_collect[v] = NULL;
+         mem_collect[v] = NULL;
       }
 
       if (!loop) {
