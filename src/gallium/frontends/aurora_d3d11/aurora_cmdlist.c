@@ -137,6 +137,68 @@ struct aurora_command_list {
    struct aurora_cl_data_blk *data_head;
 };
 
+/* Per-object context-local handle stored inside d3d11.dll's deferred-context
+ * handle pool (Microsoft D3D11 DDI: "Using Context-Local DDI Handles").
+ * d3d11.dll passes the immediate-context driver handle in the hRT* parameter
+ * of every deferred-context pfnCreate* call, and passes the context-local
+ * hDrv* handle to every deferred-context recording call. Storing ic_obj here
+ * and unwrapping it into recorded commands lets CommandListExecute replay
+ * directly against the immediate-context driver objects (whose lifetime is
+ * pinned by the runtime until the command list is destroyed). */
+struct aurora_dc_handle {
+   void *ic_obj;
+};
+
+static inline SIZE_T
+dc_handle_size_for_type(D3D11DDI_HANDLETYPE type)
+{
+   switch (type) {
+   case D3D10DDI_HT_RESOURCE:
+   case D3D10DDI_HT_SHADERRESOURCEVIEW:
+   case D3D10DDI_HT_RENDERTARGETVIEW:
+   case D3D10DDI_HT_DEPTHSTENCILVIEW:
+   case D3D10DDI_HT_SHADER:
+   case D3D10DDI_HT_ELEMENTLAYOUT:
+   case D3D10DDI_HT_BLENDSTATE:
+   case D3D10DDI_HT_DEPTHSTENCILSTATE:
+   case D3D10DDI_HT_RASTERIZERSTATE:
+   case D3D10DDI_HT_SAMPLERSTATE:
+   case D3D10DDI_HT_QUERY:
+   case D3D11DDI_HT_UNORDEREDACCESSVIEW:
+      return sizeof(struct aurora_dc_handle);
+   default:
+      return 0u;
+   }
+}
+
+static inline void
+dc_handle_bind(void *dc_priv, void *ic_obj)
+{
+   if (dc_priv)
+      memcpy(dc_priv, &ic_obj, sizeof(ic_obj));
+}
+
+static inline void
+dc_handle_unbind(void *dc_priv)
+{
+   if (dc_priv) {
+      void *null_obj = NULL;
+      memcpy(dc_priv, &null_obj, sizeof(null_obj));
+   }
+}
+
+static inline void *
+dc_unwrap_ptr(const void *dc_priv)
+{
+   if (!dc_priv)
+      return NULL;
+   void *ic_obj = NULL;
+   memcpy(&ic_obj, dc_priv, sizeof(ic_obj));
+   return ic_obj;
+}
+
+#define DC_UNWRAP_HANDLE(T, h) ((T){ .pDrvPrivate = dc_unwrap_ptr((h).pDrvPrivate) })
+
 /* =========================================================================
  * Command Payload Definitions
  * All variable-length header structs are padded to an 8-byte multiple so
@@ -682,10 +744,12 @@ dc_record_set_cbs(struct aurora_deferred_ctx *dc, enum aurora_stage stage,
       c->start_slot = start_slot;
       c->num_buffers = num_buffers;
       D3D10DDI_HRESOURCE *dst = (D3D10DDI_HRESOURCE *)(c + 1);
-      if (phBuffers)
-         memcpy(dst, phBuffers, (size_t)num_buffers * sizeof(*dst));
-      else
+      if (phBuffers) {
+         for (UINT i = 0; i < num_buffers; ++i)
+            dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, phBuffers[i]);
+      } else {
          memset(dst, 0, (size_t)num_buffers * sizeof(*dst));
+      }
    } else {
       size_t sz = sizeof(struct cl_set_cbs_11_1) +
                   (size_t)num_buffers * sizeof(D3D10DDI_HRESOURCE) +
@@ -701,10 +765,13 @@ dc_record_set_cbs(struct aurora_deferred_ctx *dc, enum aurora_stage stage,
       c->has_first = pFirst ? 1u : 0u;
       c->has_num = pNum ? 1u : 0u;
       uint8_t *p = (uint8_t *)(c + 1);
-      if (phBuffers)
-         memcpy(p, phBuffers, (size_t)num_buffers * sizeof(D3D10DDI_HRESOURCE));
-      else
-         memset(p, 0, (size_t)num_buffers * sizeof(D3D10DDI_HRESOURCE));
+      D3D10DDI_HRESOURCE *dst = (D3D10DDI_HRESOURCE *)p;
+      if (phBuffers) {
+         for (UINT i = 0; i < num_buffers; ++i)
+            dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, phBuffers[i]);
+      } else {
+         memset(dst, 0, (size_t)num_buffers * sizeof(*dst));
+      }
       p += (size_t)num_buffers * sizeof(D3D10DDI_HRESOURCE);
       if (pFirst) {
          memcpy(p, pFirst, (size_t)num_buffers * sizeof(UINT));
@@ -732,10 +799,12 @@ dc_record_set_srvs(struct aurora_deferred_ctx *dc, enum aurora_stage stage,
    c->start_slot = start_slot;
    c->num_views = num_views;
    D3D10DDI_HSHADERRESOURCEVIEW *dst = (D3D10DDI_HSHADERRESOURCEVIEW *)(c + 1);
-   if (phViews)
-      memcpy(dst, phViews, (size_t)num_views * sizeof(*dst));
-   else
+   if (phViews) {
+      for (UINT i = 0; i < num_views; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HSHADERRESOURCEVIEW, phViews[i]);
+   } else {
       memset(dst, 0, (size_t)num_views * sizeof(*dst));
+   }
 }
 
 static void
@@ -755,10 +824,12 @@ dc_record_set_samplers(struct aurora_deferred_ctx *dc, enum aurora_stage stage,
    c->start_slot = start_slot;
    c->num_samplers = num_samplers;
    D3D10DDI_HSAMPLER *dst = (D3D10DDI_HSAMPLER *)(c + 1);
-   if (phSamplers)
-      memcpy(dst, phSamplers, (size_t)num_samplers * sizeof(*dst));
-   else
+   if (phSamplers) {
+      for (UINT i = 0; i < num_samplers; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HSAMPLER, phSamplers[i]);
+   } else {
       memset(dst, 0, (size_t)num_samplers * sizeof(*dst));
+   }
 }
 
 static void
@@ -770,7 +841,7 @@ dc_record_set_shader(struct aurora_deferred_ctx *dc, enum aurora_stage stage,
    if (!c)
       return;
    c->stage = (uint32_t)stage;
-   c->hShader = hShader;
+   c->hShader = DC_UNWRAP_HANDLE(D3D10DDI_HSHADER, hShader);
 }
 
 static void
@@ -785,7 +856,7 @@ dc_record_set_shader_ifaces(struct aurora_deferred_ctx *dc,
    if (!c)
       return;
    c->stage = (uint32_t)stage;
-   c->hShader = hShader;
+   c->hShader = DC_UNWRAP_HANDLE(D3D10DDI_HSHADER, hShader);
    c->num_ifaces = n;
    if (n > 0u)
       memcpy(c + 1, pIds, (size_t)n * sizeof(UINT));
@@ -837,7 +908,7 @@ dc_IaSetInputLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLayout)
       (struct cl_ia_input_layout *)dc_alloc_cmd(dc, CL_OP_IA_SET_INPUT_LAYOUT,
                                                 sizeof(*c));
    if (c)
-      c->hLayout = hLayout;
+      c->hLayout = DC_UNWRAP_HANDLE(D3D10DDI_HELEMENTLAYOUT, hLayout);
 }
 
 static void APIENTRY
@@ -864,7 +935,9 @@ dc_IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumBuffers,
    c->has_offsets = pOffsets ? 1u : 0u;
    uint8_t *p = (uint8_t *)(c + 1);
    if (phBuffers) {
-      memcpy(p, phBuffers, (size_t)NumBuffers * sizeof(D3D10DDI_HRESOURCE));
+      D3D10DDI_HRESOURCE *dst = (D3D10DDI_HRESOURCE *)p;
+      for (UINT i = 0; i < NumBuffers; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, phBuffers[i]);
       p += (size_t)NumBuffers * sizeof(D3D10DDI_HRESOURCE);
    }
    if (pStrides) {
@@ -885,7 +958,7 @@ dc_IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
       (struct cl_ia_ib *)dc_alloc_cmd(dc, CL_OP_IA_SET_INDEX_BUFFER, sizeof(*c));
    if (!c)
       return;
-   c->hBuffer = hBuffer;
+   c->hBuffer = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hBuffer);
    c->format = Format;
    c->offset = Offset;
 }
@@ -920,7 +993,9 @@ dc_SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT SOTargets, UINT ClearTargets,
    c->has_offsets = pOffsets ? 1u : 0u;
    uint8_t *p = (uint8_t *)(c + 1);
    if (phResource && SOTargets > 0u) {
-      memcpy(p, phResource, (size_t)SOTargets * sizeof(D3D10DDI_HRESOURCE));
+      D3D10DDI_HRESOURCE *dst = (D3D10DDI_HRESOURCE *)p;
+      for (UINT i = 0; i < SOTargets; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, phResource[i]);
       p += (size_t)SOTargets * sizeof(D3D10DDI_HRESOURCE);
    }
    if (pOffsets && SOTargets > 0u)
@@ -956,7 +1031,7 @@ dc_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
       return;
    c->num_rtvs = NumRTVs;
    c->clear_slots = ClearSlots;
-   c->hDSV = hDSV;
+   c->hDSV = DC_UNWRAP_HANDLE(D3D10DDI_HDEPTHSTENCILVIEW, hDSV);
    c->uav_index = UAVIndex;
    c->num_uavs = NumUAVs;
    c->uav_first_to_set = UAVFirsttoSet;
@@ -966,11 +1041,15 @@ dc_SetRenderTargets(D3D10DDI_HDEVICE hDevice,
    c->has_uav_counts = cnt_bytes > 0u ? 1u : 0u;
    uint8_t *p = (uint8_t *)(c + 1);
    if (rtv_bytes) {
-      memcpy(p, phRTVs, rtv_bytes);
+      D3D10DDI_HRENDERTARGETVIEW *dst = (D3D10DDI_HRENDERTARGETVIEW *)p;
+      for (UINT i = 0; i < NumRTVs; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D10DDI_HRENDERTARGETVIEW, phRTVs[i]);
       p += rtv_bytes;
    }
    if (uav_bytes) {
-      memcpy(p, phUAVs, uav_bytes);
+      D3D11DDI_HUNORDEREDACCESSVIEW *dst = (D3D11DDI_HUNORDEREDACCESSVIEW *)p;
+      for (UINT i = 0; i < NumUAVs; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D11DDI_HUNORDEREDACCESSVIEW, phUAVs[i]);
       p += uav_bytes;
    }
    if (cnt_bytes)
@@ -999,7 +1078,9 @@ dc_CsSetUAVs(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
    c->has_counts = pUAVInitialCounts ? 1u : 0u;
    uint8_t *p = (uint8_t *)(c + 1);
    if (uav_bytes) {
-      memcpy(p, phUAVs, uav_bytes);
+      D3D11DDI_HUNORDEREDACCESSVIEW *dst = (D3D11DDI_HUNORDEREDACCESSVIEW *)p;
+      for (UINT i = 0; i < NumViews; ++i)
+         dst[i] = DC_UNWRAP_HANDLE(D3D11DDI_HUNORDEREDACCESSVIEW, phUAVs[i]);
       p += uav_bytes;
    }
    if (cnt_bytes)
@@ -1016,7 +1097,7 @@ dc_SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
       (struct cl_set_blend *)dc_alloc_cmd(dc, CL_OP_SET_BLEND_STATE, sizeof(*c));
    if (!c)
       return;
-   c->hState = hState;
+   c->hState = DC_UNWRAP_HANDLE(D3D10DDI_HBLENDSTATE, hState);
    c->sample_mask = SampleMask;
    if (BlendFactor) {
       memcpy(c->factor, BlendFactor, sizeof(c->factor));
@@ -1037,7 +1118,7 @@ dc_SetDepthStencilState(D3D10DDI_HDEVICE hDevice,
       (struct cl_set_dsa *)dc_alloc_cmd(dc, CL_OP_SET_DSA_STATE, sizeof(*c));
    if (!c)
       return;
-   c->hState = hState;
+   c->hState = DC_UNWRAP_HANDLE(D3D10DDI_HDEPTHSTENCILSTATE, hState);
    c->stencil_ref = StencilRef;
 }
 
@@ -1050,7 +1131,7 @@ dc_SetRasterizerState(D3D10DDI_HDEVICE hDevice,
    struct cl_set_rast *c =
       (struct cl_set_rast *)dc_alloc_cmd(dc, CL_OP_SET_RAST_STATE, sizeof(*c));
    if (c)
-      c->hState = hState;
+      c->hState = DC_UNWRAP_HANDLE(D3D10DDI_HRASTERIZERSTATE, hState);
 }
 
 static void APIENTRY
@@ -1106,7 +1187,7 @@ dc_SetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred,
                                                 sizeof(*c));
    if (!c)
       return;
-   c->hPred = hPred;
+   c->hPred = DC_UNWRAP_HANDLE(D3D10DDI_HQUERY, hPred);
    c->value = PredicateValue;
 }
 
@@ -1121,7 +1202,7 @@ dc_SetResourceMinLOD(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
                                             sizeof(*c));
    if (!c)
       return;
-   c->hRes = hRes;
+   c->hRes = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hRes);
    c->min_lod = MinLOD;
 }
 
@@ -1209,7 +1290,7 @@ dc_DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                                          sizeof(*c));
    if (!c)
       return;
-   c->hBuffer = hBufferForArgs;
+   c->hBuffer = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hBufferForArgs);
    c->offset = AlignedByteOffsetForArgs;
 }
 
@@ -1225,7 +1306,7 @@ dc_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                                          sizeof(*c));
    if (!c)
       return;
-   c->hBuffer = hBufferForArgs;
+   c->hBuffer = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hBufferForArgs);
    c->offset = AlignedByteOffsetForArgs;
 }
 
@@ -1253,7 +1334,7 @@ dc_DispatchIndirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
       (struct cl_indirect *)dc_alloc_cmd(dc, CL_OP_DISPATCH_INDIRECT, sizeof(*c));
    if (!c)
       return;
-   c->hBuffer = hBuffer;
+   c->hBuffer = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hBuffer);
    c->offset = Offset;
 }
 
@@ -1267,7 +1348,7 @@ dc_ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
       (struct cl_clear_rtv *)dc_alloc_cmd(dc, CL_OP_CLEAR_RTV, sizeof(*c));
    if (!c)
       return;
-   c->hRTV = hRTV;
+   c->hRTV = DC_UNWRAP_HANDLE(D3D10DDI_HRENDERTARGETVIEW, hRTV);
    if (Color)
       memcpy(c->color, Color, sizeof(c->color));
    else
@@ -1285,7 +1366,7 @@ dc_ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,
       (struct cl_clear_dsv *)dc_alloc_cmd(dc, CL_OP_CLEAR_DSV, sizeof(*c));
    if (!c)
       return;
-   c->hDSV = hDSV;
+   c->hDSV = DC_UNWRAP_HANDLE(D3D10DDI_HDEPTHSTENCILVIEW, hDSV);
    c->flags = Flags;
    c->depth = Depth;
    c->stencil = Stencil;
@@ -1306,7 +1387,7 @@ dc_ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ViewType,
    if (!c)
       return;
    c->view_type = ViewType;
-   c->hView = hView;
+   c->hView = dc_handle_size_for_type(ViewType) ? dc_unwrap_ptr(hView) : hView;
    if (Color)
       memcpy(c->color, Color, sizeof(c->color));
    else
@@ -1327,7 +1408,7 @@ dc_ClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV,
                                                sizeof(*c));
    if (!c)
       return;
-   c->hUAV = hUAV;
+   c->hUAV = DC_UNWRAP_HANDLE(D3D11DDI_HUNORDEREDACCESSVIEW, hUAV);
    if (Values)
       memcpy(c->values, Values, sizeof(c->values));
    else
@@ -1345,7 +1426,7 @@ dc_ClearUAVFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV,
                                                 sizeof(*c));
    if (!c)
       return;
-   c->hUAV = hUAV;
+   c->hUAV = DC_UNWRAP_HANDLE(D3D11DDI_HUNORDEREDACCESSVIEW, hUAV);
    if (Values)
       memcpy(c->values, Values, sizeof(c->values));
    else
@@ -1363,9 +1444,9 @@ dc_CopyStructureCount(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
          dc, CL_OP_COPY_STRUCTURE_COUNT, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
+   c->hDst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
    c->dst_offset = DstOffset;
-   c->hUAV = hUAV;
+   c->hUAV = DC_UNWRAP_HANDLE(D3D11DDI_HUNORDEREDACCESSVIEW, hUAV);
 }
 
 static void APIENTRY
@@ -1381,7 +1462,7 @@ dc_Discard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE ResourceType,
    if (!c)
       return;
    c->res_type = ResourceType;
-   c->hObj = hObj;
+   c->hObj = dc_handle_size_for_type(ResourceType) ? dc_unwrap_ptr(hObj) : hObj;
    c->num_rects = n;
    if (r_bytes)
       memcpy(c + 1, pRects, r_bytes);
@@ -1395,7 +1476,7 @@ dc_GenerateMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
    struct cl_gen_mips *c =
       (struct cl_gen_mips *)dc_alloc_cmd(dc, CL_OP_GEN_MIPS, sizeof(*c));
    if (c)
-      c->hSRV = hSRV;
+      c->hSRV = DC_UNWRAP_HANDLE(D3D10DDI_HSHADERRESOURCEVIEW, hSRV);
 }
 
 static void APIENTRY
@@ -1408,8 +1489,8 @@ dc_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
       (struct cl_res_copy *)dc_alloc_cmd(dc, CL_OP_RESOURCE_COPY, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
-   c->hSrc = hSrc;
+   c->hDst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
+   c->hSrc = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hSrc);
 }
 
 static void APIENTRY
@@ -1422,8 +1503,8 @@ dc_ResourceConvert(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
       (struct cl_res_copy *)dc_alloc_cmd(dc, CL_OP_RESOURCE_CONVERT, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
-   c->hSrc = hSrc;
+   c->hDst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
+   c->hSrc = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hSrc);
 }
 
 static void
@@ -1437,12 +1518,12 @@ dc_record_copy_region(struct aurora_deferred_ctx *dc, enum aurora_cl_op op,
       (struct cl_res_copy_region *)dc_alloc_cmd(dc, op, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
+   c->hDst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
    c->dst_sub = DstSub;
    c->dst_x = DstX;
    c->dst_y = DstY;
    c->dst_z = DstZ;
-   c->hSrc = hSrc;
+   c->hSrc = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hSrc);
    c->src_sub = SrcSub;
    c->copy_flags = CopyFlags;
    if (pSrcBox) {
@@ -1508,9 +1589,9 @@ dc_ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
       (struct cl_res_resolve *)dc_alloc_cmd(dc, CL_OP_RESOURCE_RESOLVE, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
+   c->hDst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
    c->dst_sub = DstSub;
-   c->hSrc = hSrc;
+   c->hSrc = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hSrc);
    c->src_sub = SrcSub;
    c->format = Format;
 }
@@ -1522,7 +1603,8 @@ dc_record_update_subresource(struct aurora_deferred_ctx *dc,
                              const VOID *pSysMemUP, UINT RowPitch,
                              UINT DepthPitch, UINT CopyFlags)
 {
-   struct aurora_resource *r = (struct aurora_resource *)hDst.pDrvPrivate;
+   D3D10DDI_HRESOURCE ic_dst = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hDst);
+   struct aurora_resource *r = (struct aurora_resource *)ic_dst.pDrvPrivate;
    if (!dc || !r || !pSysMemUP)
       return;
 
@@ -1641,7 +1723,7 @@ dc_record_update_subresource(struct aurora_deferred_ctx *dc,
          dc, CL_OP_UPDATE_SUBRESOURCE, sizeof(*c));
    if (!c)
       return;
-   c->hDst = hDst;
+   c->hDst = ic_dst;
    c->dst_sub = DstSub;
    if (pDstBox) {
       c->dst_box = *pDstBox;
@@ -1691,7 +1773,8 @@ dc_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
    (void)Flags;
    struct aurora_deferred_ctx *dc =
       (struct aurora_deferred_ctx *)hDevice.pDrvPrivate;
-   struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+   D3D10DDI_HRESOURCE ic_res = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hResource);
+   struct aurora_resource *r = (struct aurora_resource *)ic_res.pDrvPrivate;
    if (!dc || !r || !pMapped || Subresource >= MAX2(r->num_subresources, 1u)) {
       dc_set_error(dc, E_INVALIDARG);
       return;
@@ -1776,7 +1859,8 @@ dc_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
 {
    struct aurora_deferred_ctx *dc =
       (struct aurora_deferred_ctx *)hDevice.pDrvPrivate;
-   struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+   D3D10DDI_HRESOURCE ic_res = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hResource);
+   struct aurora_resource *r = (struct aurora_resource *)ic_res.pDrvPrivate;
    if (!dc || !r)
       return;
    struct aurora_dc_map_entry *e = dc_find_map(dc, r, Subresource);
@@ -1789,7 +1873,7 @@ dc_ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
             dc, CL_OP_MAP_UPLOAD_DISCARD, sizeof(*c));
       if (!c)
          return;
-      c->hDst = hResource;
+      c->hDst = ic_res;
       c->dst_sub = Subresource;
       memset(&c->dst_box, 0, sizeof(c->dst_box));
       c->has_box = 0u;
@@ -1828,7 +1912,7 @@ dc_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
    struct cl_raw_hazard *c =
       (struct cl_raw_hazard *)dc_alloc_cmd(dc, CL_OP_RAW_HAZARD, sizeof(*c));
    if (c)
-      c->hRes = hRes;
+      c->hRes = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hRes);
 }
 
 static void APIENTRY
@@ -1842,8 +1926,8 @@ dc_SRVReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
       (struct cl_srv_raw_hazard *)dc_alloc_cmd(dc, CL_OP_SRV_RAW_HAZARD, sizeof(*c));
    if (!c)
       return;
-   c->hSRV = hSRV;
-   c->hRes = hRes;
+   c->hSRV = DC_UNWRAP_HANDLE(D3D10DDI_HSHADERRESOURCEVIEW, hSRV);
+   c->hRes = DC_UNWRAP_HANDLE(D3D10DDI_HRESOURCE, hRes);
 }
 
 static void APIENTRY
@@ -1854,7 +1938,7 @@ dc_QueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    struct cl_query *c =
       (struct cl_query *)dc_alloc_cmd(dc, CL_OP_QUERY_BEGIN, sizeof(*c));
    if (c)
-      c->hQuery = hQuery;
+      c->hQuery = DC_UNWRAP_HANDLE(D3D10DDI_HQUERY, hQuery);
 }
 
 static void APIENTRY
@@ -1865,7 +1949,7 @@ dc_QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
    struct cl_query *c =
       (struct cl_query *)dc_alloc_cmd(dc, CL_OP_QUERY_END, sizeof(*c));
    if (c)
-      c->hQuery = hQuery;
+      c->hQuery = DC_UNWRAP_HANDLE(D3D10DDI_HQUERY, hQuery);
 }
 
 static void APIENTRY
@@ -1914,6 +1998,127 @@ dc_DestroyDevice(D3D10DDI_HDEVICE hDevice)
    dc->map_capacity = 0u;
    dc->dev = NULL;
 }
+
+/* =========================================================================
+ * Deferred Context Context-Local Handle Create/Destroy Binding
+ *
+ * Under D3D11DDICAPS_COMMANDLISTS_BUILD_2, d3d11.dll allocates a context-local
+ * handle from its per-DC handle pool (size = runtime header +
+ * DriverPrivateSize) and invokes dc->pfnCreate*(hDC, pArgs, hDCObj, hICObj)
+ * for every object bound or initialized on a deferred context (starting with
+ * the default BlendState during CreateDeferredContext), passing the
+ * immediate-context driver handle in hRT. Every subsequent DC recording call
+ * receives hDCObj rather than hICObj, so we store hRT.handle into
+ * hDCObj.pDrvPrivate and unwrap it at record time.
+ *
+ * Keep exact per-arity APIENTRY signatures so 32-bit x86 __stdcall stack
+ * cleanup is preserved across every DDI version.
+ * ========================================================================= */
+#define DC_DEF_CREATE4_BIND(name, TArg, TH, THRT)                           \
+   static void APIENTRY name(D3D10DDI_HDEVICE hDC, const TArg *pArgs,       \
+                             TH hObj, THRT hRT)                             \
+   {                                                                        \
+      (void)hDC; (void)pArgs;                                               \
+      dc_handle_bind(hObj.pDrvPrivate, hRT.handle);                         \
+   }
+
+#define DC_DEF_CREATE5_BIND(name, TArg, TH, THRT)                           \
+   static void APIENTRY name(D3D10DDI_HDEVICE hDC, const TArg *pArgs,       \
+                             TH hObj, THRT hRT, const VOID *pSig)           \
+   {                                                                        \
+      (void)hDC; (void)pArgs; (void)pSig;                                   \
+      dc_handle_bind(hObj.pDrvPrivate, hRT.handle);                         \
+   }
+
+#define DC_DEF_DESTROY_UNBIND(name, TH)                                     \
+   static void APIENTRY name(D3D10DDI_HDEVICE hDC, TH hObj)                 \
+   {                                                                        \
+      (void)hDC;                                                            \
+      dc_handle_unbind(hObj.pDrvPrivate);                                   \
+   }
+
+DC_DEF_CREATE4_BIND(dc_CreateResource, D3D11DDIARG_CREATERESOURCE,
+                    D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE)
+DC_DEF_CREATE4_BIND(dc_OpenResource, D3D10DDIARG_OPENRESOURCE,
+                    D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE)
+DC_DEF_DESTROY_UNBIND(dc_DestroyResource, D3D10DDI_HRESOURCE)
+
+DC_DEF_CREATE4_BIND(dc_CreateSRV, D3D11DDIARG_CREATESHADERRESOURCEVIEW,
+                    D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRTSHADERRESOURCEVIEW)
+DC_DEF_CREATE4_BIND(dc_CreateSRV_WDDM2_0, D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW,
+                    D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRTSHADERRESOURCEVIEW)
+DC_DEF_DESTROY_UNBIND(dc_DestroySRV, D3D10DDI_HSHADERRESOURCEVIEW)
+
+DC_DEF_CREATE4_BIND(dc_CreateRTV, D3D10DDIARG_CREATERENDERTARGETVIEW,
+                    D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW)
+DC_DEF_CREATE4_BIND(dc_CreateRTV_WDDM2_0, D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW,
+                    D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW)
+DC_DEF_DESTROY_UNBIND(dc_DestroyRTV, D3D10DDI_HRENDERTARGETVIEW)
+
+DC_DEF_CREATE4_BIND(dc_CreateDSV, D3D11DDIARG_CREATEDEPTHSTENCILVIEW,
+                    D3D10DDI_HDEPTHSTENCILVIEW, D3D10DDI_HRTDEPTHSTENCILVIEW)
+DC_DEF_DESTROY_UNBIND(dc_DestroyDSV, D3D10DDI_HDEPTHSTENCILVIEW)
+
+DC_DEF_CREATE4_BIND(dc_CreateElementLayout, D3D10DDIARG_CREATEELEMENTLAYOUT,
+                    D3D10DDI_HELEMENTLAYOUT, D3D10DDI_HRTELEMENTLAYOUT)
+DC_DEF_DESTROY_UNBIND(dc_DestroyElementLayout, D3D10DDI_HELEMENTLAYOUT)
+
+DC_DEF_CREATE4_BIND(dc_CreateBlendState_10, D3D10_1_DDI_BLEND_DESC,
+                    D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE)
+DC_DEF_CREATE4_BIND(dc_CreateBlendState_11_1, D3D11_1_DDI_BLEND_DESC,
+                    D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE)
+DC_DEF_DESTROY_UNBIND(dc_DestroyBlendState, D3D10DDI_HBLENDSTATE)
+
+DC_DEF_CREATE4_BIND(dc_CreateDepthStencilState, D3D10_DDI_DEPTH_STENCIL_DESC,
+                    D3D10DDI_HDEPTHSTENCILSTATE, D3D10DDI_HRTDEPTHSTENCILSTATE)
+DC_DEF_DESTROY_UNBIND(dc_DestroyDepthStencilState, D3D10DDI_HDEPTHSTENCILSTATE)
+
+DC_DEF_CREATE4_BIND(dc_CreateRasterizerState_10, D3D10_DDI_RASTERIZER_DESC,
+                    D3D10DDI_HRASTERIZERSTATE, D3D10DDI_HRTRASTERIZERSTATE)
+DC_DEF_CREATE4_BIND(dc_CreateRasterizerState_11_1, D3D11_1_DDI_RASTERIZER_DESC,
+                    D3D10DDI_HRASTERIZERSTATE, D3D10DDI_HRTRASTERIZERSTATE)
+DC_DEF_CREATE4_BIND(dc_CreateRasterizerState_WDDM2_0, D3DWDDM2_0DDI_RASTERIZER_DESC,
+                    D3D10DDI_HRASTERIZERSTATE, D3D10DDI_HRTRASTERIZERSTATE)
+DC_DEF_DESTROY_UNBIND(dc_DestroyRasterizerState, D3D10DDI_HRASTERIZERSTATE)
+
+DC_DEF_CREATE5_BIND(dc_CreateShader, UINT, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER)
+DC_DEF_CREATE5_BIND(dc_CreateGSWithSO, D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT,
+                    D3D10DDI_HSHADER, D3D10DDI_HRTSHADER)
+DC_DEF_CREATE4_BIND(dc_CreateComputeShader, UINT, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER)
+DC_DEF_DESTROY_UNBIND(dc_DestroyShader, D3D10DDI_HSHADER)
+
+DC_DEF_CREATE4_BIND(dc_CreateSampler, D3D10_DDI_SAMPLER_DESC,
+                    D3D10DDI_HSAMPLER, D3D10DDI_HRTSAMPLER)
+DC_DEF_DESTROY_UNBIND(dc_DestroySampler, D3D10DDI_HSAMPLER)
+
+DC_DEF_CREATE4_BIND(dc_CreateQuery, D3D10DDIARG_CREATEQUERY,
+                    D3D10DDI_HQUERY, D3D10DDI_HRTQUERY)
+DC_DEF_CREATE4_BIND(dc_CreateQuery_WDDM2_0, D3DWDDM2_0DDIARG_CREATEQUERY,
+                    D3D10DDI_HQUERY, D3D10DDI_HRTQUERY)
+DC_DEF_DESTROY_UNBIND(dc_DestroyQuery, D3D10DDI_HQUERY)
+
+DC_DEF_CREATE4_BIND(dc_CreateUAV, D3D11DDIARG_CREATEUNORDEREDACCESSVIEW,
+                    D3D11DDI_HUNORDEREDACCESSVIEW, D3D11DDI_HRTUNORDEREDACCESSVIEW)
+DC_DEF_CREATE4_BIND(dc_CreateUAV_WDDM2_0, D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW,
+                    D3D11DDI_HUNORDEREDACCESSVIEW, D3D11DDI_HRTUNORDEREDACCESSVIEW)
+DC_DEF_DESTROY_UNBIND(dc_DestroyUAV, D3D11DDI_HUNORDEREDACCESSVIEW)
+
+static void APIENTRY
+dc_DestroyCommandList(D3D10DDI_HDEVICE hDC, D3D11DDI_HCOMMANDLIST hCL)
+{
+   (void)hDC; (void)hCL;
+}
+
+static void APIENTRY
+dc_AssignDebugBinary(D3D10DDI_HDEVICE hDC, D3D10DDI_HSHADER hShader,
+                     UINT Size, const VOID *pData)
+{
+   (void)hDC; (void)hShader; (void)Size; (void)pData;
+}
+
+#undef DC_DEF_CREATE4_BIND
+#undef DC_DEF_CREATE5_BIND
+#undef DC_DEF_DESTROY_UNBIND
 
 /* =========================================================================
  * Deferred Context Function Table Population
@@ -1982,6 +2187,32 @@ fill_dc_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnResourceUnmap                            = dc_ResourceUnmap;
    p->pfnResourceIsStagingBusy                    = dc_ResourceIsStagingBusy;
    p->pfnRelocateDeviceFuncs                      = dc_RelocateD3D11;
+   p->pfnCreateResource                           = dc_CreateResource;
+   p->pfnOpenResource                             = dc_OpenResource;
+   p->pfnDestroyResource                          = dc_DestroyResource;
+   p->pfnCreateShaderResourceView                 = dc_CreateSRV;
+   p->pfnDestroyShaderResourceView                = dc_DestroySRV;
+   p->pfnCreateRenderTargetView                   = dc_CreateRTV;
+   p->pfnDestroyRenderTargetView                  = dc_DestroyRTV;
+   p->pfnCreateDepthStencilView                   = dc_CreateDSV;
+   p->pfnDestroyDepthStencilView                  = dc_DestroyDSV;
+   p->pfnCreateElementLayout                      = dc_CreateElementLayout;
+   p->pfnDestroyElementLayout                     = dc_DestroyElementLayout;
+   p->pfnCreateBlendState                         = dc_CreateBlendState_10;
+   p->pfnDestroyBlendState                        = dc_DestroyBlendState;
+   p->pfnCreateDepthStencilState                  = dc_CreateDepthStencilState;
+   p->pfnDestroyDepthStencilState                 = dc_DestroyDepthStencilState;
+   p->pfnCreateRasterizerState                    = dc_CreateRasterizerState_10;
+   p->pfnDestroyRasterizerState                   = dc_DestroyRasterizerState;
+   p->pfnCreateVertexShader                       = (PFND3D10DDI_CREATEVERTEXSHADER)dc_CreateShader;
+   p->pfnCreateGeometryShader                     = (PFND3D10DDI_CREATEGEOMETRYSHADER)dc_CreateShader;
+   p->pfnCreatePixelShader                        = (PFND3D10DDI_CREATEPIXELSHADER)dc_CreateShader;
+   p->pfnCreateGeometryShaderWithStreamOutput     = (PFND3D11DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)dc_CreateGSWithSO;
+   p->pfnDestroyShader                            = dc_DestroyShader;
+   p->pfnCreateSampler                            = dc_CreateSampler;
+   p->pfnDestroySampler                           = dc_DestroySampler;
+   p->pfnCreateQuery                              = dc_CreateQuery;
+   p->pfnDestroyQuery                             = dc_DestroyQuery;
    p->pfnDestroyDevice                            = dc_DestroyDevice;
    p->pfnSetTextFilterSize                        = dc_SetTextFilterSize;
    p->pfnResourceConvert                          = dc_ResourceConvert;
@@ -1997,17 +2228,23 @@ fill_dc_d3d11_funcs(D3D11DDI_DEVICEFUNCS *p, bool has_build2)
    p->pfnDsSetShader                              = dc_DsSetShader;
    p->pfnDsSetSamplers                            = dc_DsSetSamplers;
    p->pfnDsSetConstantBuffers                     = dc_DsSetConstantBuffers10;
+   p->pfnCreateHullShader                         = (PFND3D11DDI_CREATEHULLSHADER)dc_CreateShader;
+   p->pfnCreateDomainShader                       = (PFND3D11DDI_CREATEDOMAINSHADER)dc_CreateShader;
    p->pfnAbandonCommandList                       = dc_AbandonCommandList;
+   p->pfnDestroyCommandList                       = dc_DestroyCommandList;
    p->pfnPsSetShaderWithIfaces                    = dc_PsSetShaderWithIfaces;
    p->pfnVsSetShaderWithIfaces                    = dc_VsSetShaderWithIfaces;
    p->pfnGsSetShaderWithIfaces                    = dc_GsSetShaderWithIfaces;
    p->pfnHsSetShaderWithIfaces                    = dc_HsSetShaderWithIfaces;
    p->pfnDsSetShaderWithIfaces                    = dc_DsSetShaderWithIfaces;
    p->pfnCsSetShaderWithIfaces                    = dc_CsSetShaderWithIfaces;
+   p->pfnCreateComputeShader                      = dc_CreateComputeShader;
    p->pfnCsSetShader                              = dc_CsSetShader;
    p->pfnCsSetShaderResources                     = dc_CsSetShaderResources;
    p->pfnCsSetSamplers                            = dc_CsSetSamplers;
    p->pfnCsSetConstantBuffers                     = dc_CsSetConstantBuffers10;
+   p->pfnCreateUnorderedAccessView                = dc_CreateUAV;
+   p->pfnDestroyUnorderedAccessView               = dc_DestroyUAV;
    p->pfnClearUnorderedAccessViewUint             = dc_ClearUAVUint;
    p->pfnClearUnorderedAccessViewFloat            = dc_ClearUAVFloat;
    p->pfnCsSetUnorderedAccessViews                = dc_CsSetUAVs;
@@ -2035,7 +2272,16 @@ fill_dc_d3d11_1_funcs(D3D11_1DDI_DEVICEFUNCS *p)
    p->pfnResourceConvertRegion                    = dc_ResourceConvertRegion_11_1;
    p->pfnResourceUpdateSubresourceUP              = dc_ResourceUpdateSubresourceUP_11_1;
    p->pfnFlush                                    = dc_Flush11_1;
+   p->pfnCreateBlendState                         = dc_CreateBlendState_11_1;
+   p->pfnCreateRasterizerState                    = dc_CreateRasterizerState_11_1;
+   p->pfnCreateVertexShader                       = (PFND3D11_1DDI_CREATEVERTEXSHADER)dc_CreateShader;
+   p->pfnCreateGeometryShader                     = (PFND3D11_1DDI_CREATEGEOMETRYSHADER)dc_CreateShader;
+   p->pfnCreatePixelShader                        = (PFND3D11_1DDI_CREATEPIXELSHADER)dc_CreateShader;
+   p->pfnCreateGeometryShaderWithStreamOutput     = (PFND3D11_1DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)dc_CreateGSWithSO;
+   p->pfnCreateHullShader                         = (PFND3D11_1DDI_CREATEHULLSHADER)dc_CreateShader;
+   p->pfnCreateDomainShader                       = (PFND3D11_1DDI_CREATEDOMAINSHADER)dc_CreateShader;
    p->pfnDiscard                                  = dc_Discard;
+   p->pfnAssignDebugBinary                        = dc_AssignDebugBinary;
    p->pfnDynamicConstantBufferMapNoOverwrite      = dc_ResourceMap;
    p->pfnRelocateDeviceFuncs                      = dc_RelocateD3D11_1;
    p->pfnClearView                                = dc_ClearView;
@@ -2061,6 +2307,11 @@ fill_dc_wddm2_0_funcs(D3DWDDM2_0DDI_DEVICEFUNCS *p)
 {
    fill_dc_wddm1_3_funcs((D3DWDDM1_3DDI_DEVICEFUNCS *)p);
    p->pfnRelocateDeviceFuncs        = dc_RelocateWDDM2_0;
+   p->pfnCreateShaderResourceView   = dc_CreateSRV_WDDM2_0;
+   p->pfnCreateRenderTargetView     = dc_CreateRTV_WDDM2_0;
+   p->pfnCreateRasterizerState      = dc_CreateRasterizerState_WDDM2_0;
+   p->pfnCreateQuery                = dc_CreateQuery_WDDM2_0;
+   p->pfnCreateUnorderedAccessView  = dc_CreateUAV_WDDM2_0;
    p->pfnFlush                      = dc_Flush_WDDM2_0;
    p->pfnSetHardwareProtection      = dc_SetHardwareProtection;
    p->pfnSetHardwareProtectionState = dc_SetHardwareProtectionState;
@@ -2085,9 +2336,67 @@ aurora_CheckDeferredContextHandleSizes(D3D10DDI_HDEVICE hDevice,
                                        UINT *pHSizes,
                                        D3D11DDI_HANDLESIZE *pHandleSize)
 {
-   (void)hDevice; (void)pHandleSize;
-   if (pHSizes)
-      *pHSizes = 0u;
+   static const D3D11DDI_HANDLETYPE k_d3d11_0_types[] = {
+      D3D10DDI_HT_RESOURCE,
+      D3D10DDI_HT_SHADERRESOURCEVIEW,
+      D3D10DDI_HT_RENDERTARGETVIEW,
+      D3D10DDI_HT_DEPTHSTENCILVIEW,
+      D3D10DDI_HT_SHADER,
+      D3D10DDI_HT_ELEMENTLAYOUT,
+      D3D10DDI_HT_BLENDSTATE,
+      D3D10DDI_HT_DEPTHSTENCILSTATE,
+      D3D10DDI_HT_RASTERIZERSTATE,
+      D3D10DDI_HT_SAMPLERSTATE,
+      D3D10DDI_HT_QUERY,
+      D3D11DDI_HT_COMMANDLIST,
+      D3D11DDI_HT_UNORDEREDACCESSVIEW,
+   };
+   static const D3D11DDI_HANDLETYPE k_d3d11_1_types[] = {
+      D3D10DDI_HT_RESOURCE,
+      D3D10DDI_HT_SHADERRESOURCEVIEW,
+      D3D10DDI_HT_RENDERTARGETVIEW,
+      D3D10DDI_HT_DEPTHSTENCILVIEW,
+      D3D10DDI_HT_SHADER,
+      D3D10DDI_HT_ELEMENTLAYOUT,
+      D3D10DDI_HT_BLENDSTATE,
+      D3D10DDI_HT_DEPTHSTENCILSTATE,
+      D3D10DDI_HT_RASTERIZERSTATE,
+      D3D10DDI_HT_SAMPLERSTATE,
+      D3D10DDI_HT_QUERY,
+      D3D11DDI_HT_COMMANDLIST,
+      D3D11DDI_HT_UNORDEREDACCESSVIEW,
+      D3D11_1DDI_HT_DECODE,
+      D3D11_1DDI_HT_VIDEOPROCESSORENUM,
+      D3D11_1DDI_HT_VIDEOPROCESSOR,
+      D3D11_1DDI_HT_VIDEODECODEROUTPUTVIEW,
+      D3D11_1DDI_HT_VIDEOPROCESSORINPUTVIEW,
+      D3D11_1DDI_HT_VIDEOPROCESSOROUTPUTVIEW,
+   };
+
+   if (!pHSizes)
+      return;
+
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   bool is_11_0 = (dev != NULL &&
+                   dev->interface_version == D3D11_0_DDI_INTERFACE_VERSION);
+   const D3D11DDI_HANDLETYPE *types =
+      is_11_0 ? k_d3d11_0_types : k_d3d11_1_types;
+   UINT count = is_11_0
+                   ? (UINT)(sizeof(k_d3d11_0_types) / sizeof(k_d3d11_0_types[0]))
+                   : (UINT)(sizeof(k_d3d11_1_types) / sizeof(k_d3d11_1_types[0]));
+
+   /* Every (HandleType, DriverPrivateSize) that CalcDeferredContextHandleSize()
+    * can return must be advertised here so d3d11.dll registers each slot size
+    * (runtime wrapper header + DriverPrivateSize) in its deferred handle pool;
+    * omitting a HandleType causes CreateBuffer/CreateTexture/view creation to
+    * fail with E_OUTOFMEMORY inside d3d11.dll before CreateResource is called. */
+   if (pHandleSize && *pHSizes >= count) {
+      for (UINT i = 0u; i < count; ++i) {
+         pHandleSize[i].HandleType = types[i];
+         pHandleSize[i].DriverPrivateSize = dc_handle_size_for_type(types[i]);
+      }
+   }
+   *pHSizes = count;
 }
 
 SIZE_T APIENTRY
@@ -2095,8 +2404,8 @@ aurora_CalcDeferredContextHandleSize(D3D10DDI_HDEVICE hDevice,
                                      D3D11DDI_HANDLETYPE HandleType,
                                      VOID *pICObject)
 {
-   (void)hDevice; (void)HandleType; (void)pICObject;
-   return 0u;
+   (void)hDevice; (void)pICObject;
+   return dc_handle_size_for_type(HandleType);
 }
 
 SIZE_T APIENTRY
