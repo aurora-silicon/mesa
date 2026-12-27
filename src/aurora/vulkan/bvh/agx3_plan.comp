@@ -580,8 +580,13 @@ collapse_budget(uint id, out bool native, out bool cluster)
           budgets == (budgets & 15u) * 0x11111111u)
          break;
       uint parent = at.w & HK_AGX3_LINK_INDEX;
-      if (++steps > args.node_bound || !is_internal(parent)) {
+      if (++steps > args.node_bound) {
          fail(HK_AGX3_PLAN_CYCLE);
+         native = cluster = false;
+         return 0u;
+      }
+      if (!is_internal(parent)) {
+         fail(HK_AGX3_PLAN_INDEX);
          native = cluster = false;
          return 0u;
       }
@@ -1322,13 +1327,16 @@ classify(uint id)
          } else if (id != root) {
             /* An unsolved internal node (an AABB cluster, or a triangle pair
              * when clusters split) becomes a native leaf job iff its parent is
-             * solved and split rather than keeping it inside a cluster. */
+             * solved and split rather than keeping it inside a cluster.
+             * Read HK_AGX3_SOLVED from parent's read-only leaf_count rather
+             * than calling load_collapse_node(node.parent): node.parent's own
+             * invocation concurrently overwrites its depth/job link words
+             * below (and reports HK_AGX3_PLAN_CYCLE itself if unsolved due to
+             * a cycle). */
             active_node = false;
-            if (load_collapse_node(node.parent).solve) {
-               if ((DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count &
-                    HK_AGX3_SOLVED) == 0u) {
-                  fail(HK_AGX3_PLAN_CYCLE);
-               } else if (!split_clusters()) {
+            if ((DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count &
+                 HK_AGX3_SOLVED) != 0u) {
+               if (!split_clusters()) {
                   selected = true;
                } else {
                   bool p_native, p_cluster;

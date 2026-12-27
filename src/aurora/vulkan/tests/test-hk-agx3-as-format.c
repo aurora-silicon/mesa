@@ -913,33 +913,67 @@ check_agx3b_updateable_hploc_config(void)
    assert(agx3b_build_config_probe.build_flags & VK_BUILD_FLAG_HPLOC_MIXED_OPACITY);
    assert(agx3b_build_config_probe.build_flags & VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS);
 
-   /* Build vs update scratch-size invariance across the 64-bit key threshold. */
-   const uint32_t inv_leaves[] = { 256, 257, 4097, 65534, 65535, 100000 };
-   for (unsigned i = 0; i < ARRAY_SIZE(inv_leaves); ++i) {
-      const VkAccelerationStructureGeometryKHR tri = {
+   /* Build vs update scratch-size invariance & monotonicity across small,
+    * mid, presplit, packed64, and >64k leaf counts for BLAS & TLAS. */
+   const uint32_t inv_leaves[] = {
+      0, 1, 2, 3, 17, 256, 257, 1024, 4097, 5000, 55000, 65534, 65535, 70000, 100000,
+   };
+   const struct {
+      VkAccelerationStructureTypeKHR type;
+      VkGeometryTypeKHR geom_type;
+      VkGeometryFlagsKHR geom_flags;
+      VkBuildAccelerationStructureFlagsKHR flags;
+   } size_cases[] = {
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        0, upd },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        VK_GEOMETRY_OPAQUE_BIT_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        0, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        0, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        0, upd },
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(size_cases); ++c) {
+      VkDeviceSize prev_as = 0, prev_build = 0, prev_upd = 0;
+      const VkAccelerationStructureGeometryKHR g = {
          .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometryType = size_cases[c].geom_type,
+         .flags = size_cases[c].geom_flags,
       };
-      VkAccelerationStructureBuildGeometryInfoKHR bi = {
-         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-         .flags = upd,
-         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-         .geometryCount = 1,
-         .pGeometries = &tri,
-      };
-      VkAccelerationStructureBuildSizesInfoKHR sb = {
-         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
-      }, su = sb;
-      vk_get_as_build_sizes(hk_device_to_handle(&dev),
-                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                            &bi, &inv_leaves[i], &sb, &dev.accel_struct_args);
-      bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
-      vk_get_as_build_sizes(hk_device_to_handle(&dev),
-                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                            &bi, &inv_leaves[i], &su, &dev.accel_struct_args);
-      assert(sb.accelerationStructureSize == su.accelerationStructureSize);
-      assert(sb.buildScratchSize == su.buildScratchSize);
+      for (unsigned i = 0; i < ARRAY_SIZE(inv_leaves); ++i) {
+         VkAccelerationStructureBuildGeometryInfoKHR bi = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+            .type = size_cases[c].type,
+            .flags = size_cases[c].flags,
+            .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            .geometryCount = 1,
+            .pGeometries = &g,
+         };
+         VkAccelerationStructureBuildSizesInfoKHR sb = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+         }, su = sb;
+         vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                               VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                               &bi, &inv_leaves[i], &sb, &dev.accel_struct_args);
+         bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+         vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                               VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                               &bi, &inv_leaves[i], &su, &dev.accel_struct_args);
+         assert(sb.accelerationStructureSize == su.accelerationStructureSize);
+         assert(sb.buildScratchSize == su.buildScratchSize);
+         assert(sb.updateScratchSize == su.updateScratchSize);
+         assert(sb.accelerationStructureSize >= prev_as);
+         assert(sb.buildScratchSize >= prev_build);
+         assert(sb.updateScratchSize >= prev_upd);
+         if (size_cases[c].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+            assert(sb.updateScratchSize >= sb.buildScratchSize);
+         prev_as = sb.accelerationStructureSize;
+         prev_build = sb.buildScratchSize;
+         prev_upd = sb.updateScratchSize;
+      }
    }
 }
 

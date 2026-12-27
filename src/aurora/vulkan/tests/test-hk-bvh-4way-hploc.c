@@ -65,8 +65,14 @@ static const uint32_t gen1_plan_fused_pairs_area_spv[] = {
 static const uint32_t gen1_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
 };
+static const uint32_t gen1_leaf_pairs_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs.spv.h"
+};
 static const uint32_t gen1_leaf_rf_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_records_first.spv.h"
+};
+static const uint32_t gen1_leaf_pairs_rf_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs_records_first.spv.h"
 };
 static const uint32_t gen1_envelope_spv[] = {
 #include "bvh/hk_agx3_gen1_envelope.spv.h"
@@ -183,6 +189,71 @@ alloc_arena(struct context *ctx, size_t bytes, size_t align, uint64_t *gpu)
    ctx->used = offset + bytes;
    *gpu = aligned;
    return memset(ctx->map + offset, 0, bytes);
+}
+
+#define GUARD_WORDS 8u
+#define MAX_GUARDS 64u
+
+struct guard_rec {
+   uint64_t *pre;
+   uint64_t *post;
+   uint64_t pattern;
+   const char *name;
+};
+
+struct guard_set {
+   struct guard_rec recs[MAX_GUARDS];
+   unsigned count;
+};
+
+static void *
+alloc_guarded(struct context *ctx, size_t bytes, size_t align, uint64_t *gpu,
+              struct guard_set *guards, const char *name)
+{
+   assert(guards->count < MAX_GUARDS);
+   const size_t guard_bytes = MAX2(align, (size_t)GUARD_WORDS * sizeof(uint64_t));
+   const size_t payload_bytes = ALIGN_POT(MAX2(bytes, (size_t)8u), 8u);
+   const size_t total = guard_bytes + payload_bytes + guard_bytes;
+   uint64_t base_gpu = 0;
+   uint8_t *base = alloc_arena(ctx, total, MAX2(align, (size_t)64u), &base_gpu);
+   uint64_t *pre = (uint64_t *)(base + guard_bytes - GUARD_WORDS * sizeof(uint64_t));
+   uint64_t *post = (uint64_t *)(base + guard_bytes + payload_bytes);
+   const uint64_t pat =
+      0xdeadbeefcafebabeULL ^ ((uint64_t)(guards->count + 1u) * 0x9e3779b97f4a7c15ULL);
+   for (unsigned i = 0; i < GUARD_WORDS; ++i) {
+      pre[i] = pat ^ (uint64_t)i;
+      post[i] = ~pat ^ (uint64_t)i;
+   }
+   guards->recs[guards->count++] = (struct guard_rec){
+      .pre = pre,
+      .post = post,
+      .pattern = pat,
+      .name = name,
+   };
+   *gpu = base_gpu + guard_bytes;
+   return base + guard_bytes;
+}
+
+static void
+check_guards(const struct guard_set *guards)
+{
+   for (unsigned g = 0; g < guards->count; ++g) {
+      const struct guard_rec *r = &guards->recs[g];
+      for (unsigned i = 0; i < GUARD_WORDS; ++i) {
+         if (r->pre[i] != (r->pattern ^ (uint64_t)i)) {
+            fprintf(stderr, "GUARD PRE-OOB on %s word %u: got 0x%016llx expect 0x%016llx\n",
+                    r->name, i, (unsigned long long)r->pre[i],
+                    (unsigned long long)(r->pattern ^ (uint64_t)i));
+            abort();
+         }
+         if (r->post[i] != (~r->pattern ^ (uint64_t)i)) {
+            fprintf(stderr, "GUARD POST-OOB on %s word %u: got 0x%016llx expect 0x%016llx\n",
+                    r->name, i, (unsigned long long)r->post[i],
+                    (unsigned long long)(~r->pattern ^ (uint64_t)i));
+            abort();
+         }
+      }
+   }
 }
 
 static bool
@@ -509,6 +580,7 @@ enum key_dist {
    DIST_HEAVY_DUPES,
    DIST_ALL_EQUAL,
    DIST_REVERSE,
+   DIST_ALL_INACTIVE,
 };
 
 static void
@@ -521,6 +593,7 @@ verify_morton_sort_case(struct context *ctx, enum key_kind kind,
       return;
 
    ctx->used = 0;
+   struct guard_set guards = {0};
    const uint32_t kvs_per_wg = wg_size * kvs_per_thread;
    const uint32_t wgs = DIV_ROUND_UP(leaf_count, kvs_per_wg);
    const uint32_t passes = ((util_logbase2_ceil(wgs) + 1) >> 1) + 1;
@@ -544,15 +617,18 @@ verify_morton_sort_case(struct context *ctx, enum key_kind kind,
    }
 
    uint64_t hdr_gpu, bvh_gpu, even_gpu, odd_gpu, counts_gpu, ranges_gpu;
-   struct vk_ir_header *hdr = alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
+   struct vk_ir_header *hdr =
+      alloc_guarded(ctx, sizeof(*hdr), 64, &hdr_gpu, &guards, "sort_hdr");
    struct vk_ir_triangle_node *nodes =
-      alloc_arena(ctx, (size_t)leaf_count * sizeof(*nodes), 64, &bvh_gpu);
-   uint8_t *even_buf = alloc_arena(ctx, (size_t)leaf_count * key_bytes, 64, &even_gpu);
-   uint8_t *odd_buf = alloc_arena(ctx, (size_t)leaf_count * key_bytes, 64, &odd_gpu);
+      alloc_guarded(ctx, (size_t)leaf_count * sizeof(*nodes), 64, &bvh_gpu, &guards, "sort_bvh");
+   uint8_t *even_buf =
+      alloc_guarded(ctx, (size_t)leaf_count * key_bytes, 64, &even_gpu, &guards, "sort_even");
+   uint8_t *odd_buf =
+      alloc_guarded(ctx, (size_t)leaf_count * key_bytes, 64, &odd_gpu, &guards, "sort_odd");
    struct morton_ready_count *counts =
-      alloc_arena(ctx, (size_t)passes * sizeof(*counts), 64, &counts_gpu);
+      alloc_guarded(ctx, (size_t)passes * sizeof(*counts), 64, &counts_gpu, &guards, "sort_counts");
    uint32_t *ranges =
-      alloc_arena(ctx, (size_t)MAX2(leaf_count, 2u) * sizeof(uint32_t), 64, &ranges_gpu);
+      alloc_guarded(ctx, (size_t)MAX2(leaf_count, 2u) * sizeof(uint32_t), 64, &ranges_gpu, &guards, "sort_ranges");
    (void)counts;
 
    uint32_t seed = 0x12345678u ^ (leaf_count * 2654435761u) ^ ((uint32_t)dist << 16) ^
@@ -565,7 +641,7 @@ verify_morton_sort_case(struct context *ctx, enum key_kind kind,
    float bmin[3] = {INFINITY, INFINITY, INFINITY};
    float bmax[3] = {-INFINITY, -INFINITY, -INFINITY};
    for (uint32_t i = 0; i < leaf_count; ++i) {
-      bool is_active = true;
+      bool is_active = dist != DIST_ALL_INACTIVE;
       if (dist == DIST_RANDOM_WITH_INACTIVE && (rng_next(&seed) % 10u == 0u))
          is_active = false;
       active[i] = is_active;
@@ -643,6 +719,7 @@ verify_morton_sort_case(struct context *ctx, enum key_kind kind,
       dispatch_passes(ctx, pipe, &push, sizeof(push), 1, wgs);
    }
    vkDestroyPipeline(ctx->device, pipe, NULL);
+   check_guards(&guards);
 
    /* Verify hploc_ranges initialized to 0xffffffffu. */
    for (uint32_t i = 0; i + 1 < leaf_count; ++i)
@@ -728,8 +805,8 @@ test_morton_sort_4way(struct context *ctx)
     * across all 1-WG, 2-WG, 3-WG, 4-WG, 5-WG, 16-WG, 17-WG, 36-WG, 65-WG
     * boundaries, plus production Gen1 config (wg_size=512, kvs=4 = 2048/WG). */
    static const uint32_t edge_sizes[] = {
-      1, 17, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4095, 4096, 4097,
-      5000, 16384, 16385, 36709, 65534, 65537,
+      1, 2, 3, 17, 257, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4095, 4096,
+      4097, 5000, 16384, 16385, 36709, 65534, 65537, 70000,
    };
    unsigned cases_run = 0;
    for (unsigned k = 0; k < 3; ++k) {
@@ -741,26 +818,41 @@ test_morton_sort_4way(struct context *ctx)
          verify_morton_sort_case(ctx, kind, n, DIST_RANDOM_WITH_INACTIVE,
                                  256, 4, true);
          cases_run++;
+         if (n == 1 || n == 2 || n == 3 || n == 17 || n == 257 || n == 2049) {
+            verify_morton_sort_case(ctx, kind, n, DIST_ALL_INACTIVE, 256, 4, true);
+            cases_run++;
+         }
          if (n == 4096 || n == 5000 || n == 16385 || n == 36709) {
             verify_morton_sort_case(ctx, kind, n, DIST_HEAVY_DUPES, 256, 4, true);
             verify_morton_sort_case(ctx, kind, n, DIST_ALL_EQUAL, 256, 4, true);
             verify_morton_sort_case(ctx, kind, n, DIST_REVERSE, 256, 4, true);
             cases_run += 3;
+         } else if (n == 70000) {
+            verify_morton_sort_case(ctx, kind, n, DIST_HEAVY_DUPES, 256, 4, true);
+            cases_run++;
          }
       }
    }
 
    /* Production Gen1 workgroup shape (512 * 4 = 2048 keys/WG) at CP2077 TLAS
-    * size (36709, 18 WGs -> 4 passes) and 65534 (32 WGs -> 4 passes). */
-   static const uint32_t prod_sizes[] = {2049, 4096, 8193, 36709, 65534};
+    * size (36709, 18 WGs -> 4 passes), 65534 (32 WGs -> 4 passes), and 70000
+    * (35 WGs, 64-bit key fallback). */
+   static const uint32_t prod_sizes[] = {2049, 4096, 8193, 36709, 65534, 70000};
    for (unsigned s = 0; s < ARRAY_SIZE(prod_sizes); ++s) {
-      verify_morton_sort_case(ctx, KEY_KIND_PACKED64, prod_sizes[s],
-                              DIST_RANDOM_WITH_INACTIVE, 512, 4, true);
-      verify_morton_sort_case(ctx, KEY_KIND_PACKED64, prod_sizes[s],
-                              DIST_HEAVY_DUPES, 512, 4, true);
+      if (prod_sizes[s] <= VK_PACKED64_MAX_LEAVES) {
+         verify_morton_sort_case(ctx, KEY_KIND_PACKED64, prod_sizes[s],
+                                 DIST_RANDOM_WITH_INACTIVE, 512, 4, true);
+         verify_morton_sort_case(ctx, KEY_KIND_PACKED64, prod_sizes[s],
+                                 DIST_HEAVY_DUPES, 512, 4, true);
+         cases_run += 2;
+      } else {
+         verify_morton_sort_case(ctx, KEY_KIND_64, prod_sizes[s],
+                                 DIST_RANDOM_WITH_INACTIVE, 256, 4, true);
+         cases_run++;
+      }
       verify_morton_sort_case(ctx, KEY_KIND_32, prod_sizes[s],
                               DIST_RANDOM_WITH_INACTIVE, 512, 4, true);
-      cases_run += 3;
+      cases_run++;
    }
 
    /* Persistent single-dispatch mode (phase_dispatch=false) for W = 1..4. */
@@ -903,6 +995,7 @@ run_hploc_grid(struct context *ctx, bool use_shuffle, uint32_t grid_w,
                uint32_t grid_h, uint32_t hploc_extra_flags)
 {
    ctx->used = 0;
+   struct guard_set guards = {0};
    /* 2 parallel sheared-quad layers (4 tris per cell) + 8 presplit duplicate
     * copies. Each sheared quad's two triangles have offset AABBs so a close
     * parallel layer has a tighter union box than the true shared-edge mate;
@@ -917,13 +1010,17 @@ run_hploc_grid(struct context *ctx, bool use_shuffle, uint32_t grid_w,
       (size_t)internal_base + (size_t)internal_count * sizeof(struct vk_ir_box_node);
 
    uint64_t hdr_gpu, bvh_gpu, even_gpu, odd_gpu, counts_gpu, ranges_gpu, cids_gpu;
-   struct vk_ir_header *hdr = alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
-   uint8_t *bvh = alloc_arena(ctx, bvh_bytes, 64, &bvh_gpu);
-   uint8_t *even_buf = alloc_arena(ctx, (size_t)leaf_count * sizeof(struct key_packed64_pair), 64, &even_gpu);
-   alloc_arena(ctx, (size_t)leaf_count * sizeof(struct key_packed64_pair), 64, &odd_gpu);
-   alloc_arena(ctx, 16 * sizeof(struct morton_ready_count), 64, &counts_gpu);
-   alloc_arena(ctx, (size_t)leaf_count * sizeof(uint32_t), 64, &ranges_gpu);
-   uint32_t *cids = alloc_arena(ctx, (size_t)leaf_count * sizeof(uint32_t), 64, &cids_gpu);
+   struct vk_ir_header *hdr =
+      alloc_guarded(ctx, sizeof(*hdr), 64, &hdr_gpu, &guards, "hploc_hdr");
+   uint8_t *bvh =
+      alloc_guarded(ctx, bvh_bytes, 64, &bvh_gpu, &guards, "hploc_bvh");
+   uint8_t *even_buf =
+      alloc_guarded(ctx, (size_t)leaf_count * sizeof(struct key_packed64_pair), 64, &even_gpu, &guards, "hploc_even");
+   alloc_guarded(ctx, (size_t)leaf_count * sizeof(struct key_packed64_pair), 64, &odd_gpu, &guards, "hploc_odd");
+   alloc_guarded(ctx, 16 * sizeof(struct morton_ready_count), 64, &counts_gpu, &guards, "hploc_counts");
+   alloc_guarded(ctx, (size_t)leaf_count * sizeof(uint32_t), 64, &ranges_gpu, &guards, "hploc_ranges");
+   uint32_t *cids =
+      alloc_guarded(ctx, (size_t)leaf_count * sizeof(uint32_t), 64, &cids_gpu, &guards, "hploc_cids");
 
    struct vk_ir_triangle_node *tris = (struct vk_ir_triangle_node *)bvh;
    uint32_t *init_ids = (uint32_t *)even_buf;
@@ -1046,6 +1143,7 @@ run_hploc_grid(struct context *ctx, bool use_shuffle, uint32_t grid_w,
    const uint32_t h_wgs = DIV_ROUND_UP(leaf_count, ctx->subgroup_size);
    dispatch_passes(ctx, hpipe, &hpush, sizeof(hpush), 1, h_wgs);
    vkDestroyPipeline(ctx->device, hpipe, NULL);
+   check_guards(&guards);
 
    assert(hdr->ir_internal_node_count == internal_count);
 
@@ -1111,8 +1209,9 @@ test_leaf_instances_parity(struct context *ctx)
 
    for (unsigned f = 0; f < ARRAY_SIZE(flags_list); ++f) {
       ctx->used = 0;
+      struct guard_set guards = {0};
       const uint32_t n0 = 137u, n1 = 83u, total = n0 + n1;
-      uint64_t blas_gpu, inst0_gpu, inst1_gpu, ptrs_gpu;
+      uint64_t blas_gpu, empty_blas_gpu, inst0_gpu, inst1_gpu, ptrs_gpu;
       /* Minimal valid GEN1 BLAS header with a 2-child root node at offset 0
        * (exercising hk_agx3_fine_instance_bounds) and bounds at offset 0x50. */
       uint8_t *blas = alloc_arena(ctx, 512, 64, &blas_gpu);
@@ -1133,16 +1232,24 @@ test_leaf_instances_parity(struct context *ctx)
       struct vk_aabb blas_box = { .min = {-1.0f, -1.0f, -1.0f}, .max = {2.0f, 2.0f, 2.0f} };
       memcpy(blas + 0x50, &blas_box, sizeof(blas_box));
 
+      /* Empty GEN1 BLAS header matching agx3_envelope.comp empty output
+       * (NaN bounds at 0x50..0x67, self-pointer at 144). */
+      uint8_t *empty_blas = alloc_arena(ctx, 256, 64, &empty_blas_gpu);
+      uint32_t *ew = (uint32_t *)empty_blas;
+      for (unsigned w = 20u; w < 26u; ++w)
+         ew[w] = 0x7fc00000u;
+      memcpy(empty_blas + 144, &empty_blas_gpu, sizeof(empty_blas_gpu));
+
       VkAccelerationStructureInstanceKHR *inst0 =
-         alloc_arena(ctx, n0 * sizeof(*inst0), 64, &inst0_gpu);
+         alloc_arena(ctx, (n0 + 4u) * sizeof(*inst0), 64, &inst0_gpu);
       VkAccelerationStructureInstanceKHR *inst1 =
-         alloc_arena(ctx, n1 * sizeof(*inst1), 64, &inst1_gpu);
-      uint64_t *ptrs = alloc_arena(ctx, n1 * sizeof(uint64_t), 64, &ptrs_gpu);
+         alloc_arena(ctx, (n1 + 4u) * sizeof(*inst1), 64, &inst1_gpu);
+      uint64_t *ptrs = alloc_arena(ctx, (n1 + 4u) * sizeof(uint64_t), 64, &ptrs_gpu);
 
       uint32_t seed = 0xdeadbeefu ^ f;
       for (uint32_t i = 0; i < total; ++i) {
          VkAccelerationStructureInstanceKHR *dst =
-            i < n0 ? &inst0[i] : &inst1[i - n0];
+            i < n0 ? &inst0[i + 2u] : &inst1[i - n0 + 2u];
          memset(dst, 0, sizeof(*dst));
          if ((i & 3u) == 0u) {
             /* 45-degree rotation triggers fine instance bounds refinement. */
@@ -1165,90 +1272,178 @@ test_leaf_instances_parity(struct context *ctx)
          dst->mask = (i % 13u == 0u) ? 0u : 0xffu;
          dst->instanceShaderBindingTableRecordOffset = i & 0xfu;
          dst->flags = (i % 5u == 0u) ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u;
-         dst->accelerationStructureReference = (i % 17u == 0u) ? 0ul : blas_gpu;
+         if (i % 17u == 0u)
+            dst->accelerationStructureReference = 0ul;
+         else if (i % 19u == 0u)
+            dst->accelerationStructureReference = empty_blas_gpu;
+         else
+            dst->accelerationStructureReference = blas_gpu;
          if (i == 42u)
             dst->transform.matrix[0][3] = INFINITY;
          if (i >= n0)
-            ptrs[i - n0] = inst1_gpu + (uint64_t)(i - n0) * sizeof(*inst1);
+            ptrs[i - n0 + 2u] = inst1_gpu + (uint64_t)(i - n0 + 2u) * sizeof(*inst1);
       }
 
-      uint64_t bvh_gpu[2], hdr_gpu[2], ids_gpu[2], tasks_gpu[2], ends_gpu;
-      uint8_t *bvh[2];
-      struct vk_ir_header *hdr[2];
-      uint32_t *ids[2];
-      const size_t bvh_sz = (size_t)total * sizeof(struct vk_ir_instance_node);
-      const size_t ids_sz = (size_t)total * sizeof(uint32_t);
+      /* Run direct build + indirect sparse + indirect dense (with primitiveOffset
+       * and primitiveCount < max, plus an empty geometry range). */
+      uint64_t ind_gpu;
+      VkAccelerationStructureBuildRangeInfoKHR *ind =
+         alloc_arena(ctx, 3u * sizeof(*ind), 16, &ind_gpu);
+      ind[0] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = n0 - 23u,
+         .primitiveOffset = 2u * sizeof(*inst0),
+      };
+      ind[1] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = 0u,
+         .primitiveOffset = 0u,
+      };
+      ind[2] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = n1 - 19u,
+         .primitiveOffset = 2u * sizeof(uint64_t),
+      };
 
-      uint32_t *ends = alloc_arena(ctx, 2 * sizeof(uint32_t), 4, &ends_gpu);
-      ends[0] = DIV_ROUND_UP(n0, 32u);
-      ends[1] = ends[0] + DIV_ROUND_UP(n1, 32u);
+      for (unsigned mode = 0; mode < 3u; ++mode) {
+         const bool is_indirect = mode > 0u;
+         const bool is_dense = mode == 2u;
+         const uint32_t g2_max = 17u;
+         const uint32_t total_mode = is_indirect ? (n0 + g2_max + n1) : total;
+         const uint32_t task_cnt = is_indirect ? 3u : 2u;
 
-      for (unsigned p = 0; p < 2; ++p) {
-         bvh[p] = alloc_arena(ctx, bvh_sz, 64, &bvh_gpu[p]);
-         hdr[p] = alloc_arena(ctx, sizeof(*hdr[p]), 64, &hdr_gpu[p]);
-         ids[p] = alloc_arena(ctx, ids_sz, 64, &ids_gpu[p]);
-         memset(bvh[p], 0x55, bvh_sz);
-         memset(ids[p], 0xaa, ids_sz);
-         for (unsigned a = 0; a < 3; ++a) {
-            hdr[p]->min_bounds[a] = 0x7fffffff;
-            hdr[p]->max_bounds[a] = (int32_t)0x80000000u;
+         uint64_t bvh_gpu[2], hdr_gpu[2], ids_gpu[2], tasks_gpu[2], ends_gpu;
+         uint8_t *bvh[2];
+         struct vk_ir_header *hdr[2];
+         uint32_t *ids[2];
+         const size_t bvh_sz = (size_t)total_mode * sizeof(struct vk_ir_instance_node);
+         const size_t ids_sz = (size_t)total_mode * sizeof(uint32_t);
+
+         uint32_t *ends = alloc_arena(ctx, task_cnt * sizeof(uint32_t), 4, &ends_gpu);
+         if (is_indirect) {
+            ends[0] = DIV_ROUND_UP(n0, 32u);
+            ends[1] = ends[0] + DIV_ROUND_UP(g2_max, 32u);
+            ends[2] = ends[1] + DIV_ROUND_UP(n1, 32u);
+         } else {
+            ends[0] = DIV_ROUND_UP(n0, 32u);
+            ends[1] = ends[0] + DIV_ROUND_UP(n1, 32u);
          }
-         struct hk_leaf_geom_task *tasks =
-            alloc_arena(ctx, 2 * sizeof(*tasks), 8, &tasks_gpu[p]);
-         tasks[0] = (struct hk_leaf_geom_task){
-            .leaf = {
-               .bvh = bvh_gpu[p],
-               .header = hdr_gpu[p],
-               .ids = ids_gpu[p],
-               .geom_data = {
-                  .data = inst0_gpu,
-                  .geometry_id = 0,
-                  .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                  .first_id = 0,
-                  .stride = sizeof(VkAccelerationStructureInstanceKHR),
-               },
-            },
-            .count = n0,
-         };
-         tasks[1] = (struct hk_leaf_geom_task){
-            .leaf = {
-               .bvh = bvh_gpu[p],
-               .header = hdr_gpu[p],
-               .ids = ids_gpu[p],
-               .geom_data = {
-                  .data = ptrs_gpu,
-                  .geometry_id = 1,
-                  .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                  .first_id = n0,
-                  .stride = 8, /* arrayOfPointers */
-               },
-            },
-            .count = n1,
-         };
 
-         const uint32_t *spv = p == 0 ? gen1_range_batch_leaf_spv
-                                      : gen1_range_batch_leaf_instances_spv;
-         const size_t spv_sz = p == 0 ? sizeof(gen1_range_batch_leaf_spv)
-                                      : sizeof(gen1_range_batch_leaf_instances_spv);
-         VkPipeline pipe = make_bvh_pipeline(ctx, spv, spv_sz, flags_list[f],
-                                             512, 4, true);
-         const struct hk_leaf_range_batch_consts push = {
-            .tasks = tasks_gpu[p],
-            .group_ends = ends_gpu,
-            .task_count = 2,
-            .base_group = 0,
-         };
-         dispatch_passes(ctx, pipe, &push, sizeof(push), 1, ends[1]);
-         vkDestroyPipeline(ctx->device, pipe, NULL);
+         for (unsigned p = 0; p < 2; ++p) {
+            bvh[p] = alloc_guarded(ctx, bvh_sz, 64, &bvh_gpu[p], &guards, "inst_bvh");
+            hdr[p] = alloc_guarded(ctx, sizeof(*hdr[p]), 64, &hdr_gpu[p], &guards, "inst_hdr");
+            ids[p] = alloc_guarded(ctx, ids_sz, 64, &ids_gpu[p], &guards, "inst_ids");
+            memset(bvh[p], 0x55, bvh_sz);
+            memset(ids[p], 0xaa, ids_sz);
+            for (unsigned a = 0; a < 3; ++a) {
+               hdr[p]->min_bounds[a] = 0x7fffffff;
+               hdr[p]->max_bounds[a] = (int32_t)0x80000000u;
+            }
+            struct hk_leaf_geom_task *tasks =
+               alloc_arena(ctx, task_cnt * sizeof(*tasks), 8, &tasks_gpu[p]);
+            tasks[0] = (struct hk_leaf_geom_task){
+               .leaf = {
+                  .bvh = bvh_gpu[p],
+                  .header = hdr_gpu[p],
+                  .ids = ids_gpu[p],
+                  .geom_data = {
+                     .data = is_indirect ? inst0_gpu : (inst0_gpu + 2u * sizeof(*inst0)),
+                     .geometry_id = 0,
+                     .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                     .first_id = 0,
+                     .stride = sizeof(VkAccelerationStructureInstanceKHR),
+                  },
+                  .indirect = is_indirect ? ind_gpu : 0ul,
+                  .leaf_count = is_dense ? total_mode : 0u,
+                  .indirect_stride = is_indirect ? (uint32_t)sizeof(*ind) : 0u,
+               },
+               .count = n0,
+            };
+            if (is_indirect) {
+               tasks[1] = (struct hk_leaf_geom_task){
+                  .leaf = {
+                     .bvh = bvh_gpu[p],
+                     .header = hdr_gpu[p],
+                     .ids = ids_gpu[p],
+                     .geom_data = {
+                        .data = inst0_gpu,
+                        .geometry_id = 1,
+                        .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                        .first_id = n0,
+                        .stride = sizeof(VkAccelerationStructureInstanceKHR),
+                     },
+                     .indirect = ind_gpu + sizeof(*ind),
+                     .leaf_count = is_dense ? total_mode : 0u,
+                     .indirect_stride = (uint32_t)sizeof(*ind),
+                  },
+                  .count = g2_max,
+               };
+               tasks[2] = (struct hk_leaf_geom_task){
+                  .leaf = {
+                     .bvh = bvh_gpu[p],
+                     .header = hdr_gpu[p],
+                     .ids = ids_gpu[p],
+                     .geom_data = {
+                        .data = ptrs_gpu,
+                        .geometry_id = 2,
+                        .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                        .first_id = n0 + g2_max,
+                        .stride = 8, /* arrayOfPointers */
+                     },
+                     .indirect = ind_gpu + 2u * sizeof(*ind),
+                     .leaf_count = is_dense ? total_mode : 0u,
+                     .indirect_stride = (uint32_t)sizeof(*ind),
+                  },
+                  .count = n1,
+               };
+            } else {
+               tasks[1] = (struct hk_leaf_geom_task){
+                  .leaf = {
+                     .bvh = bvh_gpu[p],
+                     .header = hdr_gpu[p],
+                     .ids = ids_gpu[p],
+                     .geom_data = {
+                        .data = ptrs_gpu + 2u * sizeof(uint64_t),
+                        .geometry_id = 1,
+                        .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                        .first_id = n0,
+                        .stride = 8, /* arrayOfPointers */
+                     },
+                  },
+                  .count = n1,
+               };
+            }
+
+            const uint32_t *spv = p == 0 ? gen1_range_batch_leaf_spv
+                                         : gen1_range_batch_leaf_instances_spv;
+            const size_t spv_sz = p == 0 ? sizeof(gen1_range_batch_leaf_spv)
+                                         : sizeof(gen1_range_batch_leaf_instances_spv);
+            VkPipeline pipe = make_bvh_pipeline(ctx, spv, spv_sz, flags_list[f],
+                                                512, 4, true);
+            const struct hk_leaf_range_batch_consts push = {
+               .tasks = tasks_gpu[p],
+               .group_ends = ends_gpu,
+               .task_count = task_cnt,
+               .base_group = 0,
+            };
+            dispatch_passes(ctx, pipe, &push, sizeof(push), 1, ends[task_cnt - 1u]);
+            vkDestroyPipeline(ctx->device, pipe, NULL);
+         }
+
+         check_guards(&guards);
+         assert(hdr[0]->active_leaf_count > 0);
+         assert(memcmp(hdr[0], hdr[1], sizeof(*hdr[0])) == 0);
+         assert(memcmp(ids[0], ids[1], ids_sz) == 0);
+         assert(memcmp(bvh[0], bvh[1], bvh_sz) == 0);
+         if (is_dense) {
+            /* Unused trailing dense slots must all be VK_BVH_INVALID_NODE. */
+            const uint32_t real_total = ind[0].primitiveCount + ind[1].primitiveCount +
+                                        ind[2].primitiveCount;
+            for (uint32_t k = real_total; k < total_mode; ++k)
+               assert(ids[0][k] == VK_BVH_INVALID_NODE);
+         }
+         guards.count = 0;
       }
-
-      assert(hdr[0]->active_leaf_count > 0);
-      assert(memcmp(hdr[0], hdr[1], sizeof(*hdr[0])) == 0);
-      assert(memcmp(ids[0], ids[1], ids_sz) == 0);
-      assert(memcmp(bvh[0], bvh[1], bvh_sz) == 0);
    }
 
-   printf("leaf_range_batch_instances: bit-for-bit parity passed (direct & arrayOfPointers, fine bounds & cull flags)\n");
+   printf("leaf_range_batch_instances: bit-for-bit parity passed (direct, indirect sparse/dense, empty BLAS, fine bounds & cull flags)\n");
 }
 
 static VkPipeline
@@ -1709,6 +1904,680 @@ test_gen1_direct_refit_bit_exact(struct context *ctx)
    printf("gen1_direct_refit (6 variants: blocks/records-first x generic/f32/f16): bit-for-bit parity passed\n");
 }
 
+static void
+run_gen1_end_to_end_case(struct context *ctx, uint32_t active_tris,
+                         uint32_t leaf_bound, bool pairs, bool mixed_opacity,
+                         bool records_first, bool use_shuffle, uint32_t seed)
+{
+   assert(leaf_bound >= MAX2(active_tris, 1u));
+   ctx->used = 0;
+   struct guard_set guards = {0};
+
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(leaf_bound, &layout));
+   const uint32_t leaf_stride = sizeof(struct vk_ir_triangle_node);
+   const uint32_t root_off = leaf_bound * leaf_stride;
+   const uint32_t max_internal = layout.node_bound - leaf_bound;
+   const size_t ir_bytes =
+      (size_t)root_off + (size_t)max_internal * sizeof(struct vk_ir_box_node);
+
+   uint64_t hdr_gpu, ir_gpu, even_gpu, odd_gpu, counts_gpu, ranges_gpu, cids_gpu;
+   uint64_t pnodes_gpu, pjobs_gpu, env_gpu, pstate_gpu, out_gpu, meta_gpu;
+   uint64_t lstatus_gpu, estatus_gpu;
+
+   struct vk_ir_header *hdr =
+      alloc_guarded(ctx, sizeof(*hdr), 64, &hdr_gpu, &guards, "e2e_hdr");
+   uint8_t *ir =
+      alloc_guarded(ctx, ir_bytes, 64, &ir_gpu, &guards, "e2e_ir");
+   uint8_t *even_buf =
+      alloc_guarded(ctx, (size_t)leaf_bound * sizeof(struct key_packed64_pair), 64,
+                    &even_gpu, &guards, "e2e_even");
+   alloc_guarded(ctx, (size_t)leaf_bound * sizeof(struct key_packed64_pair), 64,
+                 &odd_gpu, &guards, "e2e_odd");
+   alloc_guarded(ctx, 16u * sizeof(struct morton_ready_count), 64,
+                 &counts_gpu, &guards, "e2e_counts");
+   alloc_guarded(ctx, (size_t)MAX2(leaf_bound, 2u) * sizeof(uint32_t), 64,
+                 &ranges_gpu, &guards, "e2e_ranges");
+   alloc_guarded(ctx, (size_t)MAX2(leaf_bound, 2u) * sizeof(uint32_t), 64,
+                 &cids_gpu, &guards, "e2e_cids");
+   alloc_guarded(ctx, (size_t)layout.node_bound * sizeof(struct hk_agx3_plan_node), 16,
+                 &pnodes_gpu, &guards, "e2e_pnodes");
+   alloc_guarded(ctx, (size_t)layout.node_bound * sizeof(struct hk_agx3_leaf_job), 16,
+                 &pjobs_gpu, &guards, "e2e_pjobs");
+   alloc_guarded(ctx, sizeof(struct hk_agx3_envelope_job), 16,
+                 &env_gpu, &guards, "e2e_env");
+   struct hk_agx3_plan_state *pstate =
+      alloc_guarded(ctx, sizeof(*pstate) + 64u, 16, &pstate_gpu, &guards, "e2e_pstate");
+   uint8_t *out_bvh =
+      alloc_guarded(ctx, layout.as_bytes, 64, &out_gpu, &guards, "e2e_out");
+   struct libagx_gen1_as_metadata *meta =
+      alloc_guarded(ctx, sizeof(*meta), 8, &meta_gpu, &guards, "e2e_meta");
+   uint32_t *lstatus =
+      alloc_guarded(ctx, (size_t)layout.node_bound * sizeof(uint32_t), 16,
+                    &lstatus_gpu, &guards, "e2e_lstatus");
+   uint32_t *estatus =
+      alloc_guarded(ctx, sizeof(uint32_t), 16, &estatus_gpu, &guards, "e2e_estatus");
+   memset(out_bvh, 0xcd, layout.as_bytes);
+   memset(meta, 0xee, sizeof(*meta));
+   memset(lstatus, 0xff, (size_t)layout.node_bound * sizeof(uint32_t));
+   *estatus = UINT32_MAX;
+
+   struct vk_ir_triangle_node *tris = (struct vk_ir_triangle_node *)ir;
+   uint32_t *init_ids = (uint32_t *)even_buf;
+   float bmin[3] = {INFINITY, INFINITY, INFINITY};
+   float bmax[3] = {-INFINITY, -INFINITY, -INFINITY};
+
+   /* Build sheared quads with deliberate cluster gaps so collapse() exercises
+    * both merged and split leaf clusters alongside paired triangles. */
+   for (uint32_t i = 0; i < leaf_bound; ++i) {
+      if (i >= active_tris) {
+         init_ids[i] = VK_BVH_INVALID_NODE;
+         continue;
+      }
+      const uint32_t quad = i >> 1;
+      const bool second = (i & 1u) != 0u;
+      const uint32_t island = quad / 3u;
+      const uint32_t local = quad % 3u;
+      const float gap = ((island & 1u) ? 50.0f : 0.0f) + (float)(island >> 1) * 8.0f;
+      const float ox = gap + (float)local * 1.1f + (rng_f01(&seed) - 0.5f) * 0.05f;
+      const float oy = (float)((island * 7u) % 19u) * 4.0f + (float)(local & 1u) * 0.5f;
+      const float oz = (float)((island * 3u) % 11u) * 2.0f;
+      const uint32_t gflags =
+         (mixed_opacity && ((quad % 5u) == 0u)) ? 1u : (0u | VK_GEOMETRY_OPAQUE);
+
+      const float p0[3] = {ox, oy, oz};
+      const float p1[3] = {ox + 1.0f, oy + 0.1f, oz};
+      const float p2[3] = {ox + 1.1f, oy + 1.1f, oz};
+      const float p3[3] = {ox + 0.1f, oy + 1.0f, oz};
+
+      struct vk_ir_triangle_node *t = &tris[i];
+      if (!second) {
+         memcpy(t->coords[0], p0, sizeof(p0));
+         memcpy(t->coords[1], p1, sizeof(p1));
+         memcpy(t->coords[2], p3, sizeof(p3));
+      } else {
+         memcpy(t->coords[0], p1, sizeof(p1));
+         memcpy(t->coords[1], p2, sizeof(p2));
+         memcpy(t->coords[2], p3, sizeof(p3));
+      }
+      t->base.aabb.min = (vec3){
+         fminf(t->coords[0][0], fminf(t->coords[1][0], t->coords[2][0])),
+         fminf(t->coords[0][1], fminf(t->coords[1][1], t->coords[2][1])),
+         fminf(t->coords[0][2], fminf(t->coords[1][2], t->coords[2][2])),
+      };
+      t->base.aabb.max = (vec3){
+         fmaxf(t->coords[0][0], fmaxf(t->coords[1][0], t->coords[2][0])),
+         fmaxf(t->coords[0][1], fmaxf(t->coords[1][1], t->coords[2][1])),
+         fmaxf(t->coords[0][2], fmaxf(t->coords[1][2], t->coords[2][2])),
+      };
+      t->triangle_id = i;
+      t->geometry_id_and_flags = gflags;
+      init_ids[i] = pack_ir_id(i * leaf_stride, vk_ir_node_triangle);
+
+      for (unsigned a = 0; a < 3; ++a) {
+         float lo = ((float *)&t->base.aabb.min)[a];
+         float hi = ((float *)&t->base.aabb.max)[a];
+         if (lo < bmin[a]) bmin[a] = lo;
+         if (hi > bmax[a]) bmax[a] = hi;
+      }
+   }
+   if (active_tris == 0u) {
+      bmin[0] = bmin[1] = bmin[2] = 0.0f;
+      bmax[0] = bmax[1] = bmax[2] = 1.0f;
+   }
+   hdr->active_leaf_count = active_tris;
+   for (unsigned a = 0; a < 3; ++a) {
+      hdr->min_bounds[a] = to_emulated_float(bmin[a]);
+      hdr->max_bounds[a] = to_emulated_float(bmax[a]);
+   }
+
+   /* 1. 4-way Morton sort (packed64). */
+   uint32_t sort_flags = VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON;
+   if (leaf_bound <= VK_PACKED64_MORTON17_MAX_LEAVES)
+      sort_flags |= VK_BUILD_FLAG_PACKED_64BIT_MORTON17;
+   const uint32_t wg_size = 256u, kvs = 4u;
+   const uint32_t sort_wgs = DIV_ROUND_UP(leaf_bound, wg_size * kvs);
+   const uint32_t sort_passes = ((util_logbase2_ceil(sort_wgs) + 1) >> 1) + 1;
+   VkPipeline p_sort = make_bvh_pipeline(ctx, morton_sort_packed64_spv,
+                                         sizeof(morton_sort_packed64_spv),
+                                         sort_flags, wg_size, kvs, true);
+   struct morton_sort_args spush[8];
+   for (uint32_t p = 0; p < sort_passes; ++p) {
+      spush[p] = (struct morton_sort_args){
+         .bvh = ir_gpu,
+         .header = hdr_gpu,
+         .ids_even = even_gpu,
+         .ids_odd = odd_gpu,
+         .counts = counts_gpu,
+         .hploc_ranges = (p == 0 && leaf_bound > 1u) ? ranges_gpu : 0ul,
+         .leaf_count = leaf_bound,
+         .pass = p,
+      };
+   }
+   dispatch_passes(ctx, p_sort, spush, sizeof(spush[0]), sort_passes, sort_wgs);
+   vkDestroyPipeline(ctx->device, p_sort, NULL);
+
+   /* 2. H-PLOC with shared-edge triangle pairing & mixed-opacity separation. */
+   const uint64_t sorted_gpu = (sort_passes & 1u) ? odd_gpu : even_gpu;
+   uint32_t hploc_flags = (sort_flags & VK_PACKED_64BIT_BUILD_FLAGS) |
+                          VK_BUILD_FLAG_HPLOC_MERGE_CREDIT |
+                          VK_BUILD_FLAG_HPLOC_TRIANGLE_PAIRS;
+   if (mixed_opacity)
+      hploc_flags |= VK_BUILD_FLAG_HPLOC_MIXED_OPACITY;
+   VkPipeline p_hploc = make_bvh_pipeline(
+      ctx, use_shuffle ? hploc_shuffle_spv : hploc_spv,
+      use_shuffle ? sizeof(hploc_shuffle_spv) : sizeof(hploc_spv),
+      hploc_flags, wg_size, kvs, true);
+   const struct hploc_args hpush = {
+      .header = hdr_gpu,
+      .bvh = ir_gpu,
+      .ids = sorted_gpu,
+      .ranges = ranges_gpu,
+      .cluster_ids = cids_gpu,
+      .internal_node_base = root_off,
+      .ir_leaf_stride = leaf_stride,
+      .ir_leaf_type = vk_ir_node_triangle,
+   };
+   const uint32_t h_wgs = DIV_ROUND_UP(MAX2(active_tris, 1u), ctx->subgroup_size);
+   dispatch_passes(ctx, p_hploc, &hpush, sizeof(hpush), 1, h_wgs);
+   vkDestroyPipeline(ctx->device, p_hploc, NULL);
+
+   assert(hdr->ir_internal_node_count == (active_tris <= 1u ? 1u : active_tris - 1u));
+
+   /* 3. Unfused multi-WG agx3_plan (phases 0, 1, COLLAPSE, 2, 3, 4). */
+   struct hk_agx3_plan_args pargs = {
+      .intermediate_bvh = ir_gpu,
+      .header = hdr_gpu,
+      .nodes = pnodes_gpu,
+      .jobs = pjobs_gpu,
+      .envelope = env_gpu,
+      .state = pstate_gpu,
+      .output_bvh = out_gpu,
+      .root_offset = root_off,
+      .leaf_bound = leaf_bound,
+      .node_bound = layout.node_bound,
+      .slot_bound = layout.slot_bound,
+      .resource_id = 42u,
+      .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+      .pairs = pairs ? 1u : 0u,
+      .homogeneous_opacity = mixed_opacity ? 0u : 1u,
+   };
+   VkPipeline p_plan = make_plain_pipeline(
+      ctx, pairs ? gen1_plan_pairs_spv : gen1_plan_spv,
+      pairs ? sizeof(gen1_plan_pairs_spv) : sizeof(gen1_plan_spv));
+   VkPipeline p_col = make_plain_pipeline(ctx, gen1_plan_collapse_spv,
+                                          sizeof(gen1_plan_collapse_spv));
+   static const uint32_t phases[] = {0u, 1u, HK_AGX3_PLAN_COLLAPSE, 2u, 3u, 4u};
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      pargs.phase = phases[p];
+      uint32_t threads = phases[p] == 4u ? 1u :
+         (phases[p] == 1u || phases[p] == 2u || phases[p] == HK_AGX3_PLAN_COLLAPSE)
+            ? max_internal : layout.node_bound;
+      dispatch_passes(ctx, phases[p] == HK_AGX3_PLAN_COLLAPSE ? p_col : p_plan,
+                      &pargs, sizeof(pargs), 1, DIV_ROUND_UP(threads, 64u));
+   }
+   vkDestroyPipeline(ctx->device, p_plan, NULL);
+   vkDestroyPipeline(ctx->device, p_col, NULL);
+
+   if (active_tris == 0u) {
+      assert(pstate->error == HK_AGX3_PLAN_EMPTY);
+      assert(pstate->job_count == 0u);
+   } else {
+      assert(pstate->error == 0u);
+      assert(pstate->job_count > 0u && pstate->job_count <= layout.node_bound);
+      assert(pstate->next_slot >= 3u && pstate->next_slot <= layout.slot_bound);
+   }
+
+   /* 4. Native leaf encoder (matching pairs & records-first mode). */
+   if (pstate->job_count > 0u) {
+      const uint32_t *lspv = records_first
+         ? (pairs ? gen1_leaf_pairs_rf_spv : gen1_leaf_rf_spv)
+         : (pairs ? gen1_leaf_pairs_spv : gen1_leaf_spv);
+      const size_t lsz = records_first
+         ? (pairs ? sizeof(gen1_leaf_pairs_rf_spv) : sizeof(gen1_leaf_rf_spv))
+         : (pairs ? sizeof(gen1_leaf_pairs_spv) : sizeof(gen1_leaf_spv));
+      VkPipeline p_leaf = make_plain_pipeline(ctx, lspv, lsz);
+      const struct hk_agx3_leaf_args largs = {
+         .jobs = pjobs_gpu,
+         .status = lstatus_gpu,
+         .job_count = pstate->job_count,
+         .counts = pstate_gpu,
+         .leaf_bound = leaf_bound,
+         .slot_bias = 0u,
+      };
+      dispatch_passes(ctx, p_leaf, &largs, sizeof(largs), 1,
+                      DIV_ROUND_UP(pstate->job_count, HK_AGX3_NODE_JOBS_PER_GROUP));
+      vkDestroyPipeline(ctx->device, p_leaf, NULL);
+      for (uint32_t j = 0; j < pstate->job_count; ++j)
+         assert(lstatus[j] == HK_AGX3_LEAF_SUCCESS);
+   }
+
+   /* 5. Native envelope & metadata publication. */
+   VkPipeline p_env = make_plain_pipeline(ctx, gen1_envelope_spv, sizeof(gen1_envelope_spv));
+   const struct hk_agx3_envelope_args eargs = {
+      .jobs = env_gpu,
+      .status = estatus_gpu,
+      .job_count = 1u,
+      .reserved = 2u,
+      .metadata = meta_gpu,
+      .ir_header = hdr_gpu,
+      .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+      .node_bound = layout.node_bound,
+   };
+   dispatch_passes(ctx, p_env, &eargs, sizeof(eargs), 1, 1);
+   vkDestroyPipeline(ctx->device, p_env, NULL);
+
+   check_guards(&guards);
+   assert(*estatus == HK_AGX3_LEAF_SUCCESS);
+   assert(meta->native_base == out_gpu);
+   assert(meta->version == LIBAGX_GEN1_AS_METADATA_VERSION);
+   assert(meta->resource_id == 42u);
+   assert(meta->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+   assert(meta->image_bytes >= 192u && meta->image_bytes <= layout.as_bytes);
+   if (active_tris == 0u) {
+      assert(meta->image_bytes == 192u);
+   } else {
+      uint64_t self_ptr = 0;
+      memcpy(&self_ptr, out_bvh + 144, sizeof(self_ptr));
+      assert(self_ptr == out_gpu);
+   }
+}
+
+static void
+test_gen1_plan_unfused_multiwg_stress(struct context *ctx)
+{
+   /* End-to-end sort -> H-PLOC -> unfused multi-WG plan -> leaf -> envelope
+    * across empty, tiny, mid, and large meshes (exercising concurrent cross-WG
+    * classify() with paired triangles + split_clusters() on real GPU hardware). */
+   static const uint32_t counts[] = { 0, 1, 2, 3, 17, 257, 1024, 1500, 4096, 5000 };
+   unsigned runs = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(counts); ++i) {
+      const uint32_t n = counts[i];
+      const uint32_t lb = n == 0u ? 1u : n;
+      for (unsigned pairs = 0; pairs < 2u; ++pairs) {
+         run_gen1_end_to_end_case(ctx, n, lb, pairs != 0, false, (i & 1u) != 0,
+                                  (i & 2u) != 0, 0x71a7b206u ^ (i * 131u) ^ pairs);
+         runs++;
+      }
+      if (n == 17u || n == 257u || n == 1500u || n == 4096u) {
+         run_gen1_end_to_end_case(ctx, n, lb, true, true, true, true,
+                                  0x51fc55a1u ^ n);
+         runs++;
+      }
+   }
+
+   /* Repeated multi-WG concurrency race stress on 1500 & 4096 paired triangles
+    * (8x on discrete GPU hardware, 1x extra on Lavapipe CPU). */
+   const unsigned iters = ctx->is_cpu ? 1u : 8u;
+   for (unsigned it = 0; it < iters; ++it) {
+      run_gen1_end_to_end_case(ctx, 1500u, 1500u, true, (it & 1u) != 0,
+                               (it & 2u) != 0, true, 0xc0ffee00u + it);
+      run_gen1_end_to_end_case(ctx, 4096u, 4096u, true, (it & 1u) != 0,
+                               (it & 2u) != 0, false, 0xbaadf00du + it);
+      runs += 2;
+   }
+
+   /* Negative control for collapse_budget() on an orphaned subtree containing
+    * a solved triangle cluster with split_clusters() active: must report
+    * HK_AGX3_PLAN_INDEX, never HK_AGX3_PLAN_CYCLE. */
+   for (unsigned pairs = 0; pairs < 2u; ++pairs) {
+      ctx->used = 0;
+      struct guard_set guards = {0};
+      const uint32_t leaf_count = 6u;
+      const uint32_t leaf_stride = sizeof(struct vk_ir_triangle_node);
+      const uint32_t root_off = leaf_count * leaf_stride;
+      struct hk_agx3_as_layout layout;
+      assert(hk_gen1_as_layout_init(leaf_count, &layout));
+
+      uint64_t ir_gpu, hdr_gpu, nodes_gpu, jobs_gpu, env_gpu, state_gpu, out_gpu;
+      uint8_t *ir = alloc_guarded(ctx, root_off + (leaf_count - 1u) * sizeof(struct vk_ir_box_node),
+                                  64, &ir_gpu, &guards, "orphan_ir");
+      struct vk_ir_header *hdr = alloc_guarded(ctx, sizeof(*hdr), 64, &hdr_gpu, &guards, "orphan_hdr");
+      alloc_guarded(ctx, layout.node_bound * sizeof(struct hk_agx3_plan_node), 16, &nodes_gpu, &guards, "orphan_nodes");
+      alloc_guarded(ctx, layout.node_bound * sizeof(struct hk_agx3_leaf_job), 16, &jobs_gpu, &guards, "orphan_jobs");
+      alloc_guarded(ctx, sizeof(struct hk_agx3_envelope_job), 16, &env_gpu, &guards, "orphan_env");
+      struct hk_agx3_plan_state *pstate =
+         alloc_guarded(ctx, sizeof(*pstate) + 64u, 16, &state_gpu, &guards, "orphan_state");
+      alloc_guarded(ctx, layout.as_bytes, 64, &out_gpu, &guards, "orphan_out");
+
+      struct vk_ir_triangle_node *tris = (struct vk_ir_triangle_node *)ir;
+      for (uint32_t i = 0; i < leaf_count; ++i) {
+         float bx = (float)i * 2.0f;
+         tris[i].coords[0][0] = bx;        tris[i].coords[0][1] = 0.0f; tris[i].coords[0][2] = 0.0f;
+         tris[i].coords[1][0] = bx + 1.0f; tris[i].coords[1][1] = 0.0f; tris[i].coords[1][2] = 0.0f;
+         tris[i].coords[2][0] = bx;        tris[i].coords[2][1] = 1.0f; tris[i].coords[2][2] = 0.0f;
+         tris[i].base.aabb.min = (vec3){bx, 0.0f, 0.0f};
+         tris[i].base.aabb.max = (vec3){bx + 1.0f, 1.0f, 0.0f};
+         tris[i].triangle_id = i;
+         tris[i].geometry_id_and_flags = VK_GEOMETRY_OPAQUE;
+      }
+      struct vk_ir_box_node *boxes = (struct vk_ir_box_node *)(ir + root_off);
+      /* Box 0 = (t0, t1), Box 1 = (box0, t2) — orphaned subtree (not referenced
+       * by root box 4!). Box 2 = (t3, t4), Box 3 = (box2, t5), Box 4 (root) = (box3, t0)
+       * Wait: don't reuse t0 (would trigger DUPLICATE); make box 4 = (box2, t5) and
+       * box 3 = (box0, t2) so box 1 & box 3 are orphaned with distinct leaves! */
+      const uint32_t b_children[5][2] = {
+         { pack_ir_id(0u * leaf_stride, vk_ir_node_triangle), pack_ir_id(1u * leaf_stride, vk_ir_node_triangle) },
+         { pack_ir_id(root_off + 0u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(2u * leaf_stride, vk_ir_node_triangle) },
+         { pack_ir_id(3u * leaf_stride, vk_ir_node_triangle), pack_ir_id(4u * leaf_stride, vk_ir_node_triangle) },
+         { pack_ir_id(root_off + 1u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), VK_BVH_INVALID_NODE },
+         { pack_ir_id(root_off + 2u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(5u * leaf_stride, vk_ir_node_triangle) },
+      };
+      for (uint32_t bi = 0; bi < 5u; ++bi) {
+         boxes[bi].children[0] = b_children[bi][0];
+         boxes[bi].children[1] = b_children[bi][1];
+         boxes[bi].base.aabb.min = (vec3){0.0f, 0.0f, 0.0f};
+         boxes[bi].base.aabb.max = (vec3){12.0f, 1.0f, 0.0f};
+      }
+      hdr->active_leaf_count = leaf_count;
+      hdr->ir_internal_node_count = 5u;
+
+      struct hk_agx3_plan_args pargs = {
+         .intermediate_bvh = ir_gpu, .header = hdr_gpu,
+         .nodes = nodes_gpu, .jobs = jobs_gpu, .envelope = env_gpu,
+         .state = state_gpu, .output_bvh = out_gpu,
+         .root_offset = root_off, .leaf_bound = leaf_count,
+         .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
+         .resource_id = 1u, .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+         .pairs = pairs, .homogeneous_opacity = 1u,
+      };
+      VkPipeline p_plan = make_plain_pipeline(
+         ctx, pairs ? gen1_plan_pairs_spv : gen1_plan_spv,
+         pairs ? sizeof(gen1_plan_pairs_spv) : sizeof(gen1_plan_spv));
+      VkPipeline p_col = make_plain_pipeline(ctx, gen1_plan_collapse_spv,
+                                             sizeof(gen1_plan_collapse_spv));
+      static const uint32_t phases[] = {0u, 1u, HK_AGX3_PLAN_COLLAPSE, 2u, 3u, 4u};
+      for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+         pargs.phase = phases[p];
+         dispatch_passes(ctx, phases[p] == HK_AGX3_PLAN_COLLAPSE ? p_col : p_plan,
+                         &pargs, sizeof(pargs), 1, 1);
+      }
+      vkDestroyPipeline(ctx->device, p_plan, NULL);
+      vkDestroyPipeline(ctx->device, p_col, NULL);
+      check_guards(&guards);
+      assert(pstate->error == HK_AGX3_PLAN_INDEX);
+   }
+
+   printf("gen1_plan unfused multi-WG end-to-end stress: %u full builds + orphan negative controls passed (0..5000 tris)\n",
+          runs);
+}
+
+static void
+test_gen1_updatable_split_direct_refit(struct context *ctx)
+{
+   /* Plan an updatable 10-triangle BLAS whose loose 6-tri bridge splits via
+    * split_clusters() under both unfused and fused agx3_plan, save retained
+    * jobs via agx3_refit, run agx3_direct_refit on a moved pose, and verify
+    * bit-for-bit parity against a fresh gen1_leaf + gen1_envelope reference. */
+   const uint32_t leaf_count = 10u;
+   const uint32_t leaf_stride = sizeof(struct vk_ir_triangle_node);
+   const uint32_t root_off = leaf_count * leaf_stride;
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(leaf_count, &layout));
+   const uint64_t retained_off = ALIGN_POT(layout.as_bytes, 8u);
+   const uint64_t retained_bytes =
+      HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound, (uint64_t)leaf_count);
+   const uint64_t total_bytes = retained_off + retained_bytes;
+
+   const uint32_t pairs_spec[9][2] = {
+      { pack_ir_id(0u * leaf_stride, vk_ir_node_triangle), pack_ir_id(1u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(root_off + 0u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(2u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(3u * leaf_stride, vk_ir_node_triangle), pack_ir_id(4u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(root_off + 2u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(5u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(root_off + 1u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(root_off + 3u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal) },
+      { pack_ir_id(6u * leaf_stride, vk_ir_node_triangle), pack_ir_id(7u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(8u * leaf_stride, vk_ir_node_triangle), pack_ir_id(9u * leaf_stride, vk_ir_node_triangle) },
+      { pack_ir_id(root_off + 5u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(root_off + 6u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal) },
+      { pack_ir_id(root_off + 4u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal), pack_ir_id(root_off + 7u * (uint32_t)sizeof(struct vk_ir_box_node), vk_ir_node_internal) },
+   };
+
+   for (unsigned fused = 0; fused < 2u; ++fused) {
+      for (unsigned rf = 0; rf < 2u; ++rf) {
+         ctx->used = 0;
+         struct guard_set guards = {0};
+         uint64_t img_gpu, ref_img_gpu, meta_gpu, ref_meta_gpu, ir_gpu, hdr_gpu;
+         uint64_t pnodes_gpu, pjobs_gpu, pstate_gpu, env_gpu, bounds_gpu;
+         uint64_t status_gpu, estatus_gpu, rstatus_gpu, restatus_gpu, save_ids_gpu;
+         uint64_t geom_gpu, vbuf_gpu, task_gpu, ends_gpu;
+
+         uint8_t *img = alloc_guarded(ctx, total_bytes, 64, &img_gpu, &guards, "up_img");
+         uint8_t *ref_img = alloc_guarded(ctx, total_bytes, 64, &ref_img_gpu, &guards, "up_ref_img");
+         struct libagx_gen1_as_metadata *meta =
+            alloc_guarded(ctx, sizeof(*meta), 8, &meta_gpu, &guards, "up_meta");
+         struct libagx_gen1_as_metadata *ref_meta =
+            alloc_guarded(ctx, sizeof(*ref_meta), 8, &ref_meta_gpu, &guards, "up_ref_meta");
+         uint8_t *ir = alloc_guarded(ctx, root_off + 9u * sizeof(struct vk_ir_box_node),
+                                     64, &ir_gpu, &guards, "up_ir");
+         struct vk_ir_header *hdr =
+            alloc_guarded(ctx, sizeof(*hdr), 64, &hdr_gpu, &guards, "up_hdr");
+         alloc_guarded(ctx, layout.node_bound * sizeof(struct hk_agx3_plan_node),
+                       16, &pnodes_gpu, &guards, "up_pnodes");
+         struct hk_agx3_leaf_job *pjobs =
+            alloc_guarded(ctx, layout.node_bound * sizeof(*pjobs), 16, &pjobs_gpu, &guards, "up_pjobs");
+         struct hk_agx3_plan_state *pstate =
+            alloc_guarded(ctx, sizeof(*pstate) + 64u, 16, &pstate_gpu, &guards, "up_pstate");
+         struct hk_agx3_envelope_job *env_job =
+            alloc_guarded(ctx, sizeof(*env_job), 16, &env_gpu, &guards, "up_env");
+         alloc_guarded(ctx, layout.node_bound * sizeof(struct vk_aabb), 16, &bounds_gpu, &guards, "up_bounds");
+         uint32_t *status = alloc_guarded(ctx, layout.node_bound * sizeof(uint32_t), 16, &status_gpu, &guards, "up_status");
+         uint32_t *estatus = alloc_guarded(ctx, sizeof(uint32_t), 16, &estatus_gpu, &guards, "up_estatus");
+         uint32_t *rstatus = alloc_guarded(ctx, layout.node_bound * sizeof(uint32_t), 16, &rstatus_gpu, &guards, "up_rstatus");
+         uint32_t *restatus = alloc_guarded(ctx, sizeof(uint32_t), 16, &restatus_gpu, &guards, "up_restatus");
+         alloc_guarded(ctx, layout.node_bound * sizeof(uint32_t), 16, &save_ids_gpu, &guards, "up_save");
+         struct vk_bvh_geometry_data *geom = alloc_guarded(ctx, sizeof(*geom), 8, &geom_gpu, &guards, "up_geom");
+         float *vbuf = alloc_guarded(ctx, leaf_count * 3u * 4u * sizeof(float), 16, &vbuf_gpu, &guards, "up_vbuf");
+         struct hk_agx3_refit_direct_task *task = alloc_guarded(ctx, sizeof(*task), 8, &task_gpu, &guards, "up_task");
+         uint32_t *ends = alloc_guarded(ctx, sizeof(uint32_t), 4, &ends_gpu, &guards, "up_ends");
+
+         *geom = (struct vk_bvh_geometry_data){
+            .data = vbuf_gpu,
+            .geometry_id = VK_GEOMETRY_OPAQUE,
+            .stride = 16u,
+            .index_format = VK_INDEX_TYPE_NONE_KHR,
+            .vertex_format = VK_FORMAT_R32G32B32A32_SFLOAT,
+            .first_id = 0u,
+         };
+
+         VkPipeline p_leaf = make_plain_pipeline(ctx, rf ? gen1_leaf_rf_spv : gen1_leaf_spv,
+                                                 rf ? sizeof(gen1_leaf_rf_spv) : sizeof(gen1_leaf_spv));
+         VkPipeline p_env = make_plain_pipeline(ctx, gen1_envelope_spv, sizeof(gen1_envelope_spv));
+         VkPipeline p_refit = make_plain_pipeline(ctx, gen1_refit_spv, sizeof(gen1_refit_spv));
+         VkPipeline p_direct = make_plain_pipeline(ctx, rf ? gen1_direct_rf_f32_spv : gen1_direct_f32_spv,
+                                                   rf ? sizeof(gen1_direct_rf_f32_spv) : sizeof(gen1_direct_f32_spv));
+
+         for (unsigned pose = 0; pose < 2u; ++pose) {
+            const float dx = pose ? 2.25f : 0.0f;
+            const float dy = pose ? -1.5f : 0.0f;
+            struct vk_ir_triangle_node *tris = (struct vk_ir_triangle_node *)ir;
+            for (uint32_t i = 0; i < leaf_count; ++i) {
+               float bx = ((i < 3u) ? (float)i * 0.2f :
+                           (i < 6u) ? 60.0f + (float)(i - 3u) * 0.2f :
+                                      120.0f + (float)(i - 6u) * 0.2f) + dx;
+               float by = dy;
+               float bz = (float)(i % 3u) * 0.125f;
+               const float pts[3][3] = {
+                  { bx, by, bz },
+                  { bx + 0.5f, by, bz },
+                  { bx, by + 0.5f, bz + 0.25f },
+               };
+               for (unsigned v = 0; v < 3u; ++v) {
+                  vbuf[(i * 3u + v) * 4u + 0u] = pts[v][0];
+                  vbuf[(i * 3u + v) * 4u + 1u] = pts[v][1];
+                  vbuf[(i * 3u + v) * 4u + 2u] = pts[v][2];
+                  vbuf[(i * 3u + v) * 4u + 3u] = 1.0f;
+               }
+               memcpy(tris[i].coords, pts, sizeof(pts));
+               tris[i].base.aabb.min = (vec3){bx, by, bz};
+               tris[i].base.aabb.max = (vec3){bx + 0.5f, by + 0.5f, bz + 0.25f};
+               tris[i].triangle_id = i;
+               tris[i].geometry_id_and_flags = VK_GEOMETRY_OPAQUE;
+            }
+            struct vk_ir_box_node *boxes = (struct vk_ir_box_node *)(ir + root_off);
+            for (uint32_t bi = 0; bi < 9u; ++bi) {
+               boxes[bi].children[0] = pairs_spec[bi][0];
+               boxes[bi].children[1] = pairs_spec[bi][1];
+               const struct vk_ir_node *c0 = (const struct vk_ir_node *)(ir + ir_id_offset(pairs_spec[bi][0]));
+               const struct vk_ir_node *c1 = (const struct vk_ir_node *)(ir + ir_id_offset(pairs_spec[bi][1]));
+               boxes[bi].base.aabb.min = (vec3){
+                  fminf(c0->aabb.min.x, c1->aabb.min.x),
+                  fminf(c0->aabb.min.y, c1->aabb.min.y),
+                  fminf(c0->aabb.min.z, c1->aabb.min.z),
+               };
+               boxes[bi].base.aabb.max = (vec3){
+                  fmaxf(c0->aabb.max.x, c1->aabb.max.x),
+                  fmaxf(c0->aabb.max.y, c1->aabb.max.y),
+                  fmaxf(c0->aabb.max.z, c1->aabb.max.z),
+               };
+            }
+            hdr->active_leaf_count = leaf_count;
+            hdr->ir_internal_node_count = 9u;
+
+            if (pose == 0u) {
+               /* Run real agx3_plan (unfused or fused) with ALLOW_UPDATE. */
+               struct hk_agx3_plan_args pargs = {
+                  .intermediate_bvh = ir_gpu, .header = hdr_gpu,
+                  .nodes = pnodes_gpu, .jobs = pjobs_gpu, .envelope = env_gpu,
+                  .state = pstate_gpu, .output_bvh = img_gpu,
+                  .root_offset = root_off, .leaf_bound = leaf_count,
+                  .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
+                  .resource_id = 9u, .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                  .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+                  .pairs = 0u, .homogeneous_opacity = 1u,
+               };
+               if (fused) {
+                  VkPipeline p_fused = make_plain_pipeline(ctx, gen1_plan_fused_area_spv,
+                                                           sizeof(gen1_plan_fused_area_spv));
+                  dispatch_passes(ctx, p_fused, &pargs, sizeof(pargs), 1, 1);
+                  vkDestroyPipeline(ctx->device, p_fused, NULL);
+               } else {
+                  VkPipeline p_plan = make_plain_pipeline(ctx, gen1_plan_spv, sizeof(gen1_plan_spv));
+                  VkPipeline p_col = make_plain_pipeline(ctx, gen1_plan_collapse_spv,
+                                                         sizeof(gen1_plan_collapse_spv));
+                  static const uint32_t phases[] = {0u, 1u, HK_AGX3_PLAN_COLLAPSE, 2u, 3u, 4u};
+                  for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+                     pargs.phase = phases[p];
+                     dispatch_passes(ctx, phases[p] == HK_AGX3_PLAN_COLLAPSE ? p_col : p_plan,
+                                     &pargs, sizeof(pargs), 1, 1);
+                  }
+                  vkDestroyPipeline(ctx->device, p_plan, NULL);
+                  vkDestroyPipeline(ctx->device, p_col, NULL);
+               }
+               /* Verify the loose 6-tri cluster split into 2 leaves (4 jobs total). */
+               assert(pstate->error == 0u);
+               assert(pstate->job_count == 4u);
+            }
+
+            const bool is_ref = (pose == 1u);
+            for (uint32_t j = 0; j < pstate->job_count; ++j)
+               pjobs[j].output_bvh = is_ref ? ref_img_gpu : img_gpu;
+            env_job->output_bvh = is_ref ? ref_img_gpu : img_gpu;
+
+            const struct hk_agx3_leaf_args largs = {
+               .jobs = pjobs_gpu,
+               .status = is_ref ? rstatus_gpu : status_gpu,
+               .job_count = pstate->job_count,
+               .counts = pstate_gpu,
+               .leaf_bound = leaf_count,
+               .slot_bias = 0u,
+            };
+            dispatch_passes(ctx, p_leaf, &largs, sizeof(largs), 1, 1);
+
+            const struct hk_agx3_envelope_args eargs = {
+               .jobs = env_gpu,
+               .status = is_ref ? restatus_gpu : estatus_gpu,
+               .job_count = 1u,
+               .reserved = 2u,
+               .metadata = is_ref ? ref_meta_gpu : meta_gpu,
+               .ir_header = hdr_gpu,
+               .retained_offset = retained_off,
+               .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+               .node_bound = layout.node_bound,
+            };
+            dispatch_passes(ctx, p_env, &eargs, sizeof(eargs), 1, 1);
+
+            if (pose == 0u) {
+               static const uint32_t rphases[] = {
+                  HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER,
+                  HK_AGX3_REFIT_COUNT_LEVELS, HK_AGX3_REFIT_LIST_LEVELS,
+               };
+               for (unsigned rp = 0; rp < ARRAY_SIZE(rphases); ++rp) {
+                  const struct hk_agx3_refit_args rargs = {
+                     .retained = img_gpu + retained_off,
+                     .intermediate_bvh = ir_gpu,
+                     .header = hdr_gpu,
+                     .plan_nodes = pnodes_gpu,
+                     .plan_jobs = pjobs_gpu,
+                     .plan_state = pstate_gpu,
+                     .output_bvh = img_gpu,
+                     .root_offset = root_off,
+                     .leaf_bound = leaf_count,
+                     .node_bound = layout.node_bound,
+                     .phase = rphases[rp],
+                     .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                     .status = save_ids_gpu,
+                  };
+                  dispatch_passes(ctx, p_refit, &rargs, sizeof(rargs), 1,
+                                  DIV_ROUND_UP(layout.node_bound, HK_AGX3_REFIT_GROUP_SIZE));
+               }
+            } else {
+               memset(img, 0xcc, retained_off);
+               memset(status, 0xff, layout.node_bound * sizeof(uint32_t));
+               *estatus = UINT32_MAX;
+               *task = (struct hk_agx3_refit_direct_task){
+                  .metadata = meta_gpu,
+                  .bounds = bounds_gpu,
+                  .output_bvh = img_gpu,
+                  .status = status_gpu,
+                  .envelope_status = estatus_gpu,
+                  .geometries = geom_gpu,
+                  .geometry_count = 1u,
+                  .slot_bias = 0u,
+                  .leaf_bound = leaf_count,
+                  .node_bound = layout.node_bound,
+                  .resource_id = 9u,
+                  .build_flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+               };
+               ends[0] = 1u;
+               const struct hk_agx3_refit_direct_batch_args bargs = {
+                  .tasks = task_gpu,
+                  .group_ends = ends_gpu,
+                  .count = 1u,
+                  .base_group = 0u,
+               };
+               dispatch_passes(ctx, p_direct, &bargs, sizeof(bargs), 1, 1);
+
+               check_guards(&guards);
+               assert(*restatus == HK_AGX3_LEAF_SUCCESS);
+               assert(*estatus == HK_AGX3_LEAF_SUCCESS);
+               for (uint32_t j = 0; j < pstate->job_count; ++j) {
+                  assert(rstatus[j] == HK_AGX3_LEAF_SUCCESS);
+                  assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+               }
+               assert(meta->native_base == img_gpu);
+               assert(meta->image_bytes == ref_meta->image_bytes);
+               assert(meta->storage_bytes == ref_meta->storage_bytes);
+               const uint64_t *got = (const uint64_t *)img;
+               const uint64_t *ref = (const uint64_t *)ref_img;
+               for (uint64_t w = 0; w < meta->image_bytes / 8u; ++w) {
+                  if (w == 18u) {
+                     assert(got[w] == img_gpu && ref[w] == ref_img_gpu);
+                     continue;
+                  }
+                  assert(got[w] == ref[w]);
+               }
+            }
+         }
+         vkDestroyPipeline(ctx->device, p_leaf, NULL);
+         vkDestroyPipeline(ctx->device, p_env, NULL);
+         vkDestroyPipeline(ctx->device, p_refit, NULL);
+         vkDestroyPipeline(ctx->device, p_direct, NULL);
+      }
+   }
+   printf("gen1_updatable_split_direct_refit (unfused/fused x blocks/records-first): bit-for-bit parity passed\n");
+}
+
 int
 main(void)
 {
@@ -1722,7 +2591,9 @@ main(void)
    test_hploc_pairs_and_opacity(&ctx);
    test_leaf_instances_parity(&ctx);
    test_gen1_plan_triangle_split_and_parity(&ctx);
+   test_gen1_plan_unfused_multiwg_stress(&ctx);
    test_gen1_direct_refit_bit_exact(&ctx);
+   test_gen1_updatable_split_direct_refit(&ctx);
 
    fini(&ctx);
    return 0;
