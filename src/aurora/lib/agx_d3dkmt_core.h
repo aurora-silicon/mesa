@@ -840,6 +840,7 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
 #define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
 #define AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED (UINT64_C(1) << 48)
+#define AGX_D3DKMT_G17_FEATURE_M5_MSAA_8X (UINT64_C(1) << 50)
 #define AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH (UINT64_C(1) << 51)
 #define AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES (UINT64_C(1) << 52)
 #define AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS (UINT64_C(1) << 53)
@@ -882,6 +883,7 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
     AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |                           \
     AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_M5_MSAA_8X |                                        \
     AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH |                          \
     AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |                             \
     AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \

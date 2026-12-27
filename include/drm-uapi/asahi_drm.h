@@ -683,6 +683,14 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE ((1ULL) << 60)
 
 /*
+ * DRM_ASAHI_FEATURE_M5_MSAA_8X: reserved for the Windows kernel driver (its
+ * contract names the same bit AGXW_G17_FEATURE_M5_MSAA_8X): M5: render
+ * commands accept eight samples per pixel. Without it that driver refuses
+ * them. Linux has always accepted them on M5 and does not report the bit.
+ */
+#define DRM_ASAHI_FEATURE_M5_MSAA_8X ((1ULL) << 50)
+
+/*
  * DRM_ASAHI_FEATURE_GPU_TIMESTAMPS_PUBLISHED: J813 Windows kernel, a private
  * reservation of that driver line (its contract names the same bit
  * AGXW_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED): GPU-written timestamps are

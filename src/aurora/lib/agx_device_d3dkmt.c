@@ -428,6 +428,9 @@ static_assert(AGX_D3DKMT_G17_FEATURE_ORDERED_FRAGMENT_BARRIERS ==
 static_assert(AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K ==
                  DRM_ASAHI_FEATURE_TILE_BUFFER_48K,
               "G17 TILE_BUFFER_48K feature bit");
+static_assert(AGX_D3DKMT_G17_FEATURE_M5_MSAA_8X ==
+                 DRM_ASAHI_FEATURE_M5_MSAA_8X,
+              "G17 M5_MSAA_8X feature bit");
 static_assert(AGX_D3DKMT_G17_FEATURE_SCHEDULED_VERTEX_SCRATCH ==
                  DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH,
               "G17 SCHEDULED_VERTEX_SCRATCH feature bit");
