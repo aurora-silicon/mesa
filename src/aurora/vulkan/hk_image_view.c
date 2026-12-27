@@ -528,12 +528,18 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          !util_format_is_depth_or_stencil(p_format) &&
          !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
          !ail_is_level_logically_compressed(layout, level);
+      const bool g17p_meta_permanently_clean =
+         image->g17p_storage_decomp &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+         hk_storage_meta_is_permanently_clean(image);
       const bool compressed_tex =
          layout->compressed &&
          !raw32_bg &&
          !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed &&
+         !g17p_meta_permanently_clean &&
          !fs2cs_tail_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
@@ -894,8 +900,15 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
 
+      const bool g17p_meta_permanently_clean =
+         image->g17p_storage_decomp &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+         hk_storage_meta_is_permanently_clean(image);
+
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
-          !g17p_storage_uncompressed && !force_uncompressed) {
+          !g17p_storage_uncompressed && !g17p_meta_permanently_clean &&
+          !force_uncompressed) {
          cfg.compressed = true;
          cfg.extended = true;
 

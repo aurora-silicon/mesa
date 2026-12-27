@@ -246,6 +246,13 @@ struct hk_image {
    uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: another live non-consistent g17p_storage_decomp image
+    * overlapped this image's BO range (or its memory is external/sparse-aliased).
+    * Cleared once every overlapped storage neighbor is permanently clean. */
+   uint32_t g17p_storage_overlaps_storage;
+   /* Atomic 0/1: another live non-consistent image with detached storage_meta
+    * overlapped this image's BO range and was not yet permanently clean. */
+   uint32_t g17p_storage_overlaps_meta;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;

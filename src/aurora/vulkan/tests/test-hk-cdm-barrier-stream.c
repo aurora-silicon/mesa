@@ -16960,7 +16960,8 @@ test_agx3_g17p_storage_elided_barrier_no_cdm_flush(void)
       assert(hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_zero));
 
       /* 5. Soundness negative: active + dirty COLOR_ATTACHMENT -> GENERAL with
-       *    STORAGE_READ needs BAR_DECOMPRESS -> MUST report cache flush! */
+       *    STORAGE_READ needs BAR_DECOMPRESS -> MUST report cache flush and
+       *    MUST NOT keep a pending tiled upload batch! */
       __atomic_store_n(&img.g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
       VkImageMemoryBarrier2 rt_to_uav = undef_to_rt;
       rt_to_uav.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -16975,6 +16976,43 @@ test_agx3_g17p_storage_elided_barrier_no_cdm_flush(void)
          .pImageMemoryBarriers = &rt_to_uav,
       };
       assert(hk_dependency_needs_cdm_cache_flush(&f.cmd, &dep_uav));
+
+      /* 6. Tiled upload pending keep on GENERAL barriers: elided GENERAL
+       *    barriers (dormant or clean/demoted) must keep the pending batch,
+       *    while active BAR_DECOMPRESS must flush it. */
+      f.cmd.tiled_upload_pending.count = 1;
+      f.cmd.tiled_upload_pending.groups = 4;
+      f.cmd.tiled_upload_pending.block_B = 16;
+      f.cmd.tiled_upload_pending.single_address_ok = true;
+
+      VkImageMemoryBarrier2 undef_to_gen = undef_to_rt;
+      undef_to_gen.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+      undef_to_gen.srcAccessMask = 0;
+      undef_to_gen.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+      undef_to_gen.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      undef_to_gen.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      undef_to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      const VkDependencyInfo dep_gen_elided = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &undef_to_gen,
+      };
+
+      /* Dormant (view_created == 0): UNDEFINED -> GENERAL elides -> keep! */
+      __atomic_store_n(&img.g17p_storage_view_created, 0u, __ATOMIC_RELEASE);
+      assert(hk_tiled_upload_pending_barrier_keeps(&f.cmd, &dep_gen_elided));
+
+      /* Active + clean/demoted: UNDEFINED -> GENERAL elides -> keep! */
+      __atomic_store_n(&img.g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+      assert(hk_tiled_upload_pending_barrier_keeps(&f.cmd, &dep_gen_elided));
+
+      /* Active + dirty: BAR_DECOMPRESS -> MUST NOT keep! */
+      __atomic_store_n(&img.g17p_storage_uncomp_mips, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&img.g17p_storage_demoted, 0u, __ATOMIC_RELEASE);
+      assert(!hk_tiled_upload_pending_barrier_keeps(&f.cmd, &dep_uav));
+      f.cmd.tiled_upload_pending.count = 0;
 
       hk_g17p_storage_cmd_fini(&f.cmd.g17p_storage);
       util_dynarray_fini(&f.cmd.alias_sites);

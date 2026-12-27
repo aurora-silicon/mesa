@@ -110,8 +110,13 @@ struct hk_storage_meta {
     * or external memory) overlaps this storage. Once 1, demoted stays 1. */
    uint32_t has_non_consistent_alias;
    /* Atomic count of live command buffers holding a recorded compressed write
-    * to this metadata (Dekker-paired with has_non_consistent_alias). */
+    * to this metadata (Dekker-paired with has_non_consistent_alias). Bit 31
+    * (HK_STORAGE_META_PERMANENTLY_CLEAN_BIT) is latched via CAS(0 -> bit31)
+    * under dev_st->lock once has_non_consistent_alias is set, all compressed
+    * mips/layers are tile_uncompressed, and zero dev dirty/dormant entries
+    * remain; thereafter no CB can ever compress this metadata again. */
    uint32_t compressed_cmd_count;
+#define HK_STORAGE_META_PERMANENTLY_CLEAN_BIT (1u << 31)
    /* Atomic sticky 0->1 once any CB commits a compressed write to this meta. */
    uint32_t ever_compressed;
    uint32_t skip_miss_decomp_mips;
@@ -306,11 +311,24 @@ void hk_g17p_storage_note_decompress(struct hk_device *dev,
                                      uint32_t base_mip, uint32_t mip_count,
                                      uint32_t base_layer, uint32_t layer_count);
 bool hk_storage_image_is_demoted(const struct hk_image *image);
+bool hk_storage_meta_is_permanently_clean(const struct hk_image *image);
 /* Returns true if `cmd` may emit a compressed meta write (copy/blit/upload) to
  * `image`. For detached metadata, registers `cmd` in compressed_cmd_count
  * (SEQ_CST) before checking has_non_consistent_alias / demoted. */
 bool hk_storage_cmd_allow_compressed_write(struct hk_cmd_buffer *cmd,
                                            struct hk_image *image);
+bool hk_g17p_storage_can_write_uncompressed(const struct hk_cmd_buffer *cmd,
+                                            const struct hk_image *image,
+                                            uint32_t base_mip,
+                                            uint32_t mip_count,
+                                            uint32_t base_layer,
+                                            uint32_t layer_count);
+void hk_g17p_storage_commit_uncompressed_write(struct hk_cmd_buffer *cmd,
+                                               struct hk_image *image,
+                                               uint32_t base_mip,
+                                               uint32_t mip_count,
+                                               uint32_t base_layer,
+                                               uint32_t layer_count);
 bool hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                                struct hk_image *image,
                                                uint32_t base_mip,
