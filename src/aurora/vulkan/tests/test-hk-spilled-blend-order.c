@@ -213,7 +213,8 @@ lower_depth_never(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 compile_epilog_held(enum agx_chip chip, const struct draw *d,
                     const struct agx_tilebuffer_layout *tib,
-                    uint8_t main_pixel_held, bool sample_mask_after_force_early,
+                    uint8_t main_pixel_held, bool already_ran_zs,
+                    bool sample_mask_after_force_early,
                     bool defer_api_sample_mask, struct agx_shader_part *part)
 {
    const bool agx3 = agx_chip_agx3_path(chip);
@@ -238,6 +239,7 @@ compile_epilog_held(enum agx_chip chip, const struct draw *d,
    key.link.write_z = d->write_z;
    key.link.write_s = d->write_s;
    key.link.sample_shading = d->sample_shading;
+   key.link.already_ran_zs = already_ran_zs;
    key.link.sample_mask_after_force_early = sample_mask_after_force_early;
    key.blend.alpha_to_coverage = d->alpha_to_coverage;
    key.defer_api_sample_mask = defer_api_sample_mask;
@@ -339,7 +341,7 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
                const struct agx_tilebuffer_layout *tib,
                struct agx_shader_part *part)
 {
-   return compile_epilog_held(chip, d, tib, 0, false, false, part);
+   return compile_epilog_held(chip, d, tib, 0, false, false, false, part);
 }
 
 /* The program the linker makes of the parts. */
@@ -1439,8 +1441,9 @@ test_split_interlock_epilog(enum agx_chip chip, const char *chip_name)
                     "late-Z/sample-mask interlock main did not hold 0xd");
 
             uint8_t held = main.info.agx3_pixel_held;
+            const bool already_ran_zs = mc->early_tests || mc->depth_before;
             const bool needs_epilog_class1 =
-               !mc->early_tests && !mc->depth_before &&
+               !already_ran_zs &&
                (link_info.write_z || link_info.write_s ||
                 link_info.sample_mask_after_force_early || mc->a2c ||
                 mc->defer_api_mask);
@@ -1458,7 +1461,7 @@ test_split_interlock_epilog(enum agx_chip chip, const char *chip_name)
                .alpha_to_coverage = mc->a2c,
             };
 
-            if (!compile_epilog_held(chip, &d, &tib, held,
+            if (!compile_epilog_held(chip, &d, &tib, held, already_ran_zs,
                                      link_info.sample_mask_after_force_early,
                                      mc->defer_api_mask, &epilog)) {
                fail(chip_name, label, agx_last_compile_refusal());

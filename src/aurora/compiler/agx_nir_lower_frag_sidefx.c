@@ -87,6 +87,39 @@ has_depth_never(nir_shader *s)
 }
 
 /*
+ * agx_nir_lower_frag_sidefx() synthesizes pre-lowering NIR intrinsics
+ * (store_output(FRAG_RESULT_DEPTH) and demote_if(load_depth_never_agx != 0))
+ * that require downstream agx_nir_lower_discard_zs_emit(), sample-mask
+ * lowering, and driver sysval lowering. Post-lowering callers (such as
+ * epilogs, post-epilog-split main parts, or direct post-lowering IR calling
+ * agx_preprocess_nir() for generic cleanup) already carry lowered Z/S or
+ * colour-export intrinsics and will not run those lowering passes again.
+ */
+static bool
+has_lowered_frag_outputs(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_store_zs_agx:
+            case nir_intrinsic_export_agx:
+            case nir_intrinsic_store_local_pixel_agx:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+/*
  * The hardware skips a fragment shader with side effects outright when the
  * depth test is NEVER, so the driver does not program NEVER at all: hk forces
  * the depth comparison to ALWAYS whenever a side-effecting shader is drawn
@@ -271,6 +304,9 @@ legacy_frag_sidefx(nir_shader *s)
    if (s->info.fs.early_fragment_tests)
       return progress;
 
+   if (has_lowered_frag_outputs(s))
+      return progress;
+
    /* If depth/stencil feedback is already used, late Z/S is already active,
     * but VK_COMPARE_OP_NEVER emulation is still required if not yet emitted.
     */
@@ -329,6 +365,9 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
     * The driver does not override VK_COMPARE_OP_NEVER for early_fragment_tests.
     */
    if (s->info.fs.early_fragment_tests)
+      return progress;
+
+   if (has_lowered_frag_outputs(s))
       return progress;
 
    /* Insert the late test once when depth/stencil feedback or an explicit
