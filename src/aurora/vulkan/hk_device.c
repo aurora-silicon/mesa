@@ -7,6 +7,7 @@
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
+#include "hk_diag_post9.h"
 #include "hk_query_pool.h"
 
 #include "hk_acceleration_structure.h"
@@ -2064,6 +2065,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* Opt-in profiler; never fails device creation. */
    hk_frame_anatomy_init(dev);
+   hk_diag_post9_init(dev);
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
 
    /* A quarter of the cores at minimum priority: the application's own
@@ -2326,6 +2328,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* Retire pending profiler records while the queue syncobjs exist. */
    hk_frame_anatomy_finish(dev);
+   hk_diag_post9_finish(dev);
 
    /* Aliases were created after their backing queues. Finish
     * them first so a submit worker cannot refer to a freed backing queue. */

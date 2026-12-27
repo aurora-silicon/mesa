@@ -18,6 +18,7 @@
 #include "hk_buffer.h"
 #include "hk_draw_coverage.h"
 #include "hk_frame_anatomy.h"
+#include "hk_diag_post9.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_nir_lower_gs.h"
 #include "hk_nir_fold_passthrough_gs.h"
@@ -16389,7 +16390,9 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
       cfg.texture_state_register_count = shader->b.info.texture_state_count;
    }
 
-   hk_shader_init_anatomy_hash(shader, shader->code_ptr, dev->frame_anatomy != NULL);
+   hk_shader_init_anatomy_hash(shader, shader->code_ptr,
+                               dev->frame_anatomy != NULL ||
+                                  dev->diag_post9 != NULL);
    hk_shader_alias_bo_code(shader);
 
    return VK_SUCCESS;
@@ -21442,6 +21445,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
    if (unlikely(dev->frame_anatomy))
       hk_frame_anatomy_dump_nir(dev, shader, nir, sw_stage);
+   if (unlikely(dev->diag_post9))
+      hk_diag_post9_note_shader_nir(dev, shader, nir, sw_stage);
 
    if (sw_stage == MESA_SHADER_FRAGMENT)
       shader->info.fs.g17p_samples = MAX2(backend_key.fs.nr_samples, 1);
@@ -21784,7 +21789,9 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    part->binary = NULL;
    s->code_ptr = s->b.binary;
    s->code_size = s->b.info.binary_size;
-   hk_shader_init_anatomy_hash(s, s->code_ptr, dev->frame_anatomy != NULL);
+   hk_shader_init_anatomy_hash(s, s->code_ptr,
+                               dev->frame_anatomy != NULL ||
+                                  dev->diag_post9 != NULL);
    s->code_is_bo_mapped = false;
    s->bo = NULL;
    s->bo_offset = 0;
@@ -38273,7 +38280,9 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    variant->b = *part;
    variant->b.binary = NULL;
    variant->code_size = part->info.binary_size;
-   hk_shader_init_anatomy_hash(variant, part->binary, dev->frame_anatomy != NULL);
+   hk_shader_init_anatomy_hash(variant, part->binary,
+                               dev->frame_anatomy != NULL ||
+                                  dev->diag_post9 != NULL);
    variant->compiled = true;
    void *code_copy = ralloc_size(variant, variant->code_size);
    if (!code_copy)

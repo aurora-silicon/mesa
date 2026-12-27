@@ -10,6 +10,7 @@
 #include "hk_nir_vertex_preamble.h"
 #include "util/format/u_format.h"
 #include "hk_frame_anatomy.h"
+#include "hk_diag_post9.h"
 #include "hk_pass_merge.h"
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
@@ -2078,6 +2079,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->oq_merges);
    util_dynarray_fini(&cmd->oq_merged_available);
    hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+   hk_diag_post9_cmd_destroy(cmd);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -2123,6 +2125,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
    hk_as_build_pending_init(&cmd->as_build_pending);
    hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+   cmd->diag_post9.tlas_samples = UTIL_DYNARRAY_INIT;
    list_inithead(&cmd->alias_link);
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -2244,6 +2247,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
    hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
+   hk_diag_post9_cmd_reset(cmd);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
@@ -3145,6 +3149,9 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
 
+   if (unlikely(hk_cmd_buffer_device(cmd)->diag_post9))
+      hk_diag_post9_cmd_begin(cmd);
+
    return VK_SUCCESS;
 }
 
@@ -3183,6 +3190,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok &&
           !last->cdm_barrier_split &&
+          !last->diag_no_merge && !cs->diag_no_merge &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
@@ -5924,7 +5932,35 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    bool keeps_record = false;
    bool deferred_gfx_vis = false;
    bool coherent_xfer_deferred = false;
+   uint32_t diag_bar_mask = 0;
+   if (unlikely(cmd->diag_post9.active && !cmd->driver_barrier)) {
+      if (cs) diag_bar_mask |= HK_DIAG_BAR_HAD_CS;
+      if (reads_only) diag_bar_mask |= HK_DIAG_BAR_READS_ONLY;
+      if (exec_only) diag_bar_mask |= HK_DIAG_BAR_EXEC_ONLY;
+      if (pure_ssbo_weak) diag_bar_mask |= HK_DIAG_BAR_PURE_SSBO_OK;
+      if (alias_scope) diag_bar_mask |= HK_DIAG_BAR_ALIAS_SCOPE;
+      if (stream_opt_img_alias) diag_bar_mask |= HK_DIAG_BAR_OPT_IMG_ALIAS;
+      if (cs && cs->unflushed_avail) diag_bar_mask |= HK_DIAG_BAR_UNFLUSHED_AVAIL;
+      if (hk_dependency_covers_indirect_read(pDependencyInfo))
+         diag_bar_mask |= HK_DIAG_BAR_INDIRECT_READ;
+      if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
+         diag_bar_mask |= HK_DIAG_BAR_MEM_READ;
+      if (!all_vis_imgs_clean) diag_bar_mask |= HK_DIAG_BAR_VIS_CLEAN_FAIL;
+      if (!all_layout_imgs_clean) diag_bar_mask |= HK_DIAG_BAR_LAYOUT_CLEAN_FAIL;
+      if (!hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
+                                                   ssbo_barrier_flags))
+         diag_bar_mask |= HK_DIAG_BAR_SSBO_EX_FAIL;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b =
+            &pDependencyInfo->pImageMemoryBarriers[i];
+         if (b->oldLayout != b->newLayout)
+            diag_bar_mask |= HK_DIAG_BAR_IMG_LAYOUT_CHANGE;
+         if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+            diag_bar_mask |= HK_DIAG_BAR_IMG_UNDEF;
+      }
+   }
    if (defer_att) {
+      diag_bar_mask |= HK_DIAG_BAR_DEFER_ATT;
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
       if (hk_cdm_visibility_flush_needed(dev, cs, false))
@@ -5946,6 +5982,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
           (!xfer_alias || one_address_xfer) && !init &&
           cs->current == cs->weak_barrier_end) {
+         diag_bar_mask |= HK_DIAG_BAR_XFER_CHAIN_WEAK;
          /* Dispatches that only load from storage buffers may go on skipping
           * the flush if they already could, unless this link also makes the
           * writes visible to other reads. */
@@ -5962,6 +5999,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (!xfer_alias)
             hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       } else {
+         diag_bar_mask |= HK_DIAG_BAR_XFER_CHAIN_FLUSH;
          if (hk_cdm_visibility_flush_needed(dev, cs, xfer_alias)) {
             hk_cdm_ensure_flush_space(cmd, cs);
             hk_cdm_visibility_flush(dev, cs, xfer_alias);
@@ -5988,6 +6026,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * aliasing, so they need neither memory scope now nor a later alias
        * patch site. */
       keeps_record = true;
+      if (no_cache_flush)
+         diag_bar_mask |= HK_DIAG_BAR_WEAK_NO_FLUSH;
+      if (pure_ssbo_weak && !no_cache_flush) {
+         diag_bar_mask |= HK_DIAG_BAR_WEAK_PURE_SSBO;
+         if (defer_optimal_image_writes)
+            diag_bar_mask |= HK_DIAG_BAR_WEAK_DEFER_OPT_IMG;
+         if (buffer_only_with_images)
+            diag_bar_mask |= HK_DIAG_BAR_WEAK_BUF_WITH_IMG;
+      }
       if (unlikely(dev->frame_anatomy) && reads_only)
          cs->anatomy_bar_reads_only++;
       cs->app_dispatch_end = NULL;
@@ -6084,6 +6131,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
       }
+      diag_bar_mask |= HK_DIAG_BAR_XFER_DEFER_VIS;
       const bool xfer_need_mem = alias_scope || stream_opt_img_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, xfer_need_mem))
          cs->pending_xfer_visibility_flush = true;
@@ -6134,6 +6182,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      diag_bar_mask |= HK_DIAG_BAR_COHERENT_XFER_DEFER;
       const bool xfer_alias = alias_scope || stream_opt_img_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, xfer_alias)) {
          cs->pending_xfer_visibility_flush = true;
@@ -6185,6 +6234,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * has not been measured (mesa#3748). */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      diag_bar_mask |= HK_DIAG_BAR_ORD_MEM_SCOPE;
    } else if (cs && cs->stats.cmds > 0 && cs == cmd->current_cs.cs &&
               agx_chip_is_agx3_single_die(dev->dev.chip) && !gfx_open &&
               !fs2cs_stream && !init && !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -6214,6 +6264,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * event/pass/fs2cs boundary, materializes the flush before that consumer
        * runs. */
       deferred_gfx_vis = true;
+      diag_bar_mask |= HK_DIAG_BAR_DEFER_GFX_VIS;
       const bool gfx_vis_need_mem = alias_scope || stream_opt_img_alias;
       if (hk_cdm_visibility_flush_needed(dev, cs, gfx_vis_need_mem)) {
          cs->pending_gfx_visibility_flush = true;
@@ -6257,6 +6308,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the trailing weak ordering record instead of issuing a redundant
        * strong CDM cache flush. */
       keeps_record = true;
+      diag_bar_mask |= HK_DIAG_BAR_NON_CDM_SRC_ONLY;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (cs->pending_ssbo_image_flush || cs->pending_image_write_flush) {
@@ -6280,6 +6332,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
+         diag_bar_mask |= HK_DIAG_BAR_IMMED_FLUSH;
+         if (flush_mem)
+            diag_bar_mask |= HK_DIAG_BAR_IMMED_FLUSH_MEM;
+         if (cmd->state.cs.cdm_stream_has_images)
+            diag_bar_mask |= HK_DIAG_BAR_IMMED_FLUSH_IMG;
          if (unlikely(dev->frame_anatomy)) {
             if (flush_mem)
                cs->anatomy_bar_flush_alias++;
@@ -6292,6 +6349,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_visibility_flush(dev, cs, flush_mem);
       } else if (cs->current == cs->strong_flush_end &&
                  cs == cmd->current_cs.cs) {
+         diag_bar_mask |= HK_DIAG_BAR_IMMED_FLUSH_NONEED;
          cmd->state.cs.cdm_stream_has_images = false;
          cmd->state.cs.cdm_stream_optimal_images_only = false;
          cmd->state.cs.cdm_dirty_img_bloom = 0;
@@ -6300,6 +6358,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (!flush_mem)
          hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
    }
+
+   if (unlikely(cmd->diag_post9.active && !cmd->driver_barrier))
+      hk_diag_post9_note_barrier(cmd, pDependencyInfo, diag_bar_mask,
+                                 dirty_img_bloom, bar_imgs_bloom);
 
    /* On G15 with native Mode-1 GROUPS_MODE (agx_dev_native_indirect_groups()),
     * CDM fetch of indirect group counts needs the wide-visibility flush

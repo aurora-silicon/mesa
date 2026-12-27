@@ -188,6 +188,7 @@ struct hk_gen1_as_window {
    uint32_t live;
 };
 struct hk_frame_anatomy;
+struct hk_diag_post9;
 struct hk_compute_kick;
 
 /* Initial size of a geometry heap slot (hk_cmd_draw.c). A pass that needs
@@ -510,6 +511,9 @@ struct hk_device {
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */
    struct hk_frame_anatomy *frame_anatomy;
+   /* Opt-in post-trace compute & TLAS bounds tracer (hk_diag_post9.h); NULL
+    * unless HK_DIAG_POST9 is set. */
+   struct hk_diag_post9 *diag_post9;
    /* Compute kick (hk_compute_kick.h); NULL unless G17C with
     * hk_compute_kick_ms set. compute_kick_queues counts priority classes whose
     * kick queue has been activated (0 while dormant). */

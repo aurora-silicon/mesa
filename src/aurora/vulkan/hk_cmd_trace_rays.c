@@ -27,6 +27,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
+#include "hk_diag_post9.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
 
@@ -387,6 +388,8 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
       hk_frame_anatomy_note_m5_rt(cs, true, false, 0);
+   if (unlikely(dev->diag_post9))
+      hk_diag_post9_note_rt_single_kick(cmd, cs, pipeline, need_barrier);
    return true;
 }
 
@@ -623,6 +626,10 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    if (!record_addr)
       return;
 
+   const bool diag = unlikely(hk_cmd_buffer_device(cmd)->diag_post9 != NULL);
+   if (diag)
+      hk_diag_post9_begin_trace_rays(cmd);
+
    if (pipeline->kernel_count > 1) {
       if (pipeline->global_stack_stride) {
          const uint64_t total_rays = (uint64_t)width * height * depth;
@@ -632,20 +639,27 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
             (uint32_t)MIN2(needed_groups, HK_G18G_RT_GLOBAL_STACK_GROUPS);
          hk_trace_rays_dispatch_multi_global_stack(
             cmd, pipeline, record_addr, 0, record_addr + HK_RT_CMD_WIDTH, gx);
+         if (diag)
+            hk_diag_post9_end_trace_rays(cmd);
          return;
       }
       /* The record already holds the dimensions; only the selection is
        * execution-time work. */
       hk_trace_rays_select_and_dispatch(cmd, pipeline, record_addr, 0,
                                         record_addr + HK_RT_CMD_WIDTH);
+      if (diag)
+         hk_diag_post9_end_trace_rays(cmd);
       return;
    }
 
    uint64_t rt_stack_addr = 0;
    uint32_t replay_bytes = 0;
    if (!hk_rt_prepare_global_stack(cmd, pipeline, &rt_stack_addr,
-                                   &replay_bytes))
+                                   &replay_bytes)) {
+      if (diag)
+         hk_diag_post9_end_trace_rays(cmd);
       return;
+   }
 
    uint32_t groups[3];
    if (pipeline->global_stack_stride) {
@@ -666,8 +680,11 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    };
    const uint64_t group_count_addr =
       hk_pool_upload(cmd, &group_count, sizeof(group_count), 8);
-   if (!group_count_addr)
+   if (!group_count_addr) {
+      if (diag)
+         hk_diag_post9_end_trace_rays(cmd);
       return;
+   }
 
    /* hk_cmd_dispatch_rays() takes the same grid every API dispatch takes:
     * threadgroups, which the compute path multiplies by the workgroup size. */
@@ -676,6 +693,8 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                         rt_stack_addr, group_count_addr,
                         agx_3d(groups[0], groups[1], groups[2]));
    cmd->rt_stack_replay_size = 0;
+   if (diag)
+      hk_diag_post9_end_trace_rays(cmd);
 }
 
 /*
@@ -822,10 +841,15 @@ hk_CmdTraceRaysIndirectKHR(
    if (!record_addr)
       return;
 
+   const bool diag = unlikely(hk_cmd_buffer_device(cmd)->diag_post9 != NULL);
+   if (diag)
+      hk_diag_post9_begin_trace_rays(cmd);
    cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, record_addr,
                           record_addr + HK_RT_CMD_WIDTH, indirectDeviceAddress);
    cmd->sync.indirect = false;
+   if (diag)
+      hk_diag_post9_end_trace_rays(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -844,10 +868,15 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */
+   const bool diag = unlikely(hk_cmd_buffer_device(cmd)->diag_post9 != NULL);
+   if (diag)
+      hk_diag_post9_begin_trace_rays(cmd);
    cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, indirectDeviceAddress, 0,
                           indirectDeviceAddress + HK_RT_CMD_WIDTH);
    cmd->sync.indirect = false;
+   if (diag)
+      hk_diag_post9_end_trace_rays(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL

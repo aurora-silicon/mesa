@@ -167,6 +167,8 @@ hk_files = files(
   'hk_queue_flush.h',
   'hk_frame_anatomy.c',
   'hk_frame_anatomy.h',
+  'hk_diag_post9.c',
+  'hk_diag_post9.h',
   'hk_fs_pixel_copy.c',
   'hk_fs_pixel_copy.h',
   'hk_generated_commands.c',

@@ -33,6 +33,7 @@
 #include "hk_compute_pair_interval.h"
 #include "hk_compute_kick.h"
 #include "hk_frame_anatomy.h"
+#include "hk_diag_post9.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_drm_render_core.h"
@@ -2749,6 +2750,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     const uint64_t prior_base[2], bool chunk_timelines,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
+                    struct hk_diag_post9_submit *diag_submit,
                     struct hk_cmd_pending *pending, bool async_submit,
                     bool *refused)
 {
@@ -2866,6 +2868,8 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       /* Profiler: barriers of this chunk exactly as rebased above. */
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, cmdbuf, base_offs, offs);
+      if (unlikely(diag_submit))
+         hk_diag_post9_note_barriers(diag_submit, cmdbuf, base_offs, offs);
 
       struct drm_asahi_submit submit_ioctl = {
          .flags = submit->flags,
@@ -7650,6 +7654,7 @@ static VkResult
 hk_queue_emit_deferred_heap_reset(
    struct hk_device *dev, struct hk_queue *queue,
    struct util_dynarray *payload, struct hk_frame_anatomy_submit *anatomy,
+   struct hk_diag_post9_submit *diag_submit,
    struct hk_cmd_pending *pending,
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS],
    uint8_t defer_order[HK_HEAP_SLOTS], unsigned *defer_count, unsigned hs,
@@ -7698,6 +7703,9 @@ hk_queue_emit_deferred_heap_reset(
          if (unlikely(anatomy))
             hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                         VK_ERROR_DEVICE_LOST);
+         if (unlikely(diag_submit))
+            hk_diag_post9_end_submit(diag_submit, dev, queue, NULL,
+                                     VK_ERROR_DEVICE_LOST, true);
          hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
          return vk_device_set_lost(
             &dev->vk, "M5 compute resource list too large (%u bytes)",
@@ -7720,6 +7728,9 @@ hk_queue_emit_deferred_heap_reset(
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      if (unlikely(diag_submit))
+         hk_diag_post9_end_submit(diag_submit, dev, queue, NULL,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY, true);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
@@ -7729,6 +7740,9 @@ hk_queue_emit_deferred_heap_reset(
    if (unlikely(anatomy))
       hk_frame_anatomy_compute(anatomy, dev, dcs, &cmd.legacy, di,
                                nr_vdm + *nr_cdm, payload->size);
+   if (unlikely(diag_submit))
+      hk_diag_post9_compute(diag_submit, dev, dcs, &cmd.legacy, di,
+                            nr_vdm + *nr_cdm, payload->size);
    if (queue->sync.exact_prior) {
       header.size = sizeof(cmd);
       cmd.prior_vdm = command_prior[HK_SYNC_VDM];
@@ -10101,6 +10115,10 @@ check_ts_aliases:
       unlikely(dev->frame_anatomy)
          ? hk_frame_anatomy_begin_submit(dev, queue, post_strip_command_count)
          : NULL;
+   struct hk_diag_post9_submit *diag_submit =
+      unlikely(dev->diag_post9)
+         ? hk_diag_post9_begin_submit(dev, queue, submit)
+         : NULL;
 
    /* Anatomy: which waits are still unsignalled at submission; the kernel
     * holds every command of the submission until they signal. */
@@ -10363,6 +10381,9 @@ check_ts_aliases:
       hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
+      if (unlikely(diag_submit))
+         hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                  VK_ERROR_DEVICE_LOST, true);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       if (host_job)
          hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -10386,6 +10407,9 @@ check_ts_aliases:
       hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
+      if (unlikely(diag_submit))
+         hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                  VK_ERROR_DEVICE_LOST, true);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       if (host_job)
          hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -10531,7 +10555,7 @@ check_ts_aliases:
       if (cmdbuf->sync.heap_pass && defer_count) {
          while (defer_count) {
             VkResult res = hk_queue_emit_deferred_heap_reset(
-               dev, queue, payload, anatomy, pending, deferred, defer_order,
+               dev, queue, payload, anatomy, diag_submit, pending, deferred, defer_order,
                &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
                prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                host_writes ? &flushed_cdm : NULL);
@@ -10579,7 +10603,7 @@ check_ts_aliases:
             u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
                if (deferred[hs].cs) {
                   VkResult res = hk_queue_emit_deferred_heap_reset(
-                     dev, queue, payload, anatomy, pending, deferred,
+                     dev, queue, payload, anatomy, diag_submit, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite,
                      agx3_note_cdm_cover, prior_base, kq_base, &sib_earlier,
                      nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
@@ -10599,7 +10623,7 @@ check_ts_aliases:
                if (cs->sync.dep[HK_SYNC_CDM].cut == deferred[hs].cs ||
                    cs->sync.dep_ta[HK_SYNC_CDM].cut == deferred[hs].cs) {
                   VkResult res = hk_queue_emit_deferred_heap_reset(
-                     dev, queue, payload, anatomy, pending, deferred,
+                     dev, queue, payload, anatomy, diag_submit, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite,
                      agx3_note_cdm_cover, prior_base, kq_base, &sib_earlier,
                      nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
@@ -10619,7 +10643,7 @@ check_ts_aliases:
             const unsigned hs = cs->sync.heap_slot - 1;
             if (deferred[hs].cs) {
                VkResult res = hk_queue_emit_deferred_heap_reset(
-                  dev, queue, payload, anatomy, pending, deferred, defer_order,
+                  dev, queue, payload, anatomy, diag_submit, pending, deferred, defer_order,
                   &defer_count, hs, sib_rewrite, agx3_note_cdm_cover,
                   prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                   host_writes ? &flushed_cdm : NULL);
@@ -10742,6 +10766,9 @@ check_ts_aliases:
                   if (unlikely(anatomy))
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
+                  if (unlikely(diag_submit))
+                     hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                              VK_ERROR_DEVICE_LOST, true);
                   hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
                   if (host_job)
                      hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -10768,6 +10795,9 @@ check_ts_aliases:
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                               VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (unlikely(diag_submit))
+                  hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                           VK_ERROR_OUT_OF_DEVICE_MEMORY, true);
                hk_cmd_pending_end(dev, pending, queue,
                                   VK_ERROR_OUT_OF_DEVICE_MEMORY);
                if (host_job)
@@ -10813,6 +10843,9 @@ check_ts_aliases:
             if (unlikely(anatomy))
                hk_frame_anatomy_compute(anatomy, dev, cs, &cmd.legacy, i,
                                         nr_vdm + nr_cdm, payload->size);
+            if (unlikely(diag_submit))
+               hk_diag_post9_compute(diag_submit, dev, cs, &cmd.legacy, i,
+                                     nr_vdm + nr_cdm, payload->size);
             /* Native ray queries exist only on kernels that accept the
              * extended command (hk_g17p_rt_enabled). */
             assert(!cs->gen1_native_rq || dev->gen1_native_rq);
@@ -10917,6 +10950,9 @@ check_ts_aliases:
                   if (unlikely(anatomy))
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
+                  if (unlikely(diag_submit))
+                     hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                              VK_ERROR_DEVICE_LOST, true);
                   hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
                   if (host_job)
                      hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -10983,6 +11019,9 @@ check_ts_aliases:
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                               VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (unlikely(diag_submit))
+                  hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                           VK_ERROR_OUT_OF_DEVICE_MEMORY, true);
                hk_cmd_pending_end(dev, pending, queue,
                                   VK_ERROR_OUT_OF_DEVICE_MEMORY);
                if (host_job)
@@ -11314,7 +11353,7 @@ check_ts_aliases:
 
    while (defer_count) {
       VkResult res = hk_queue_emit_deferred_heap_reset(
-         dev, queue, payload, anatomy, pending, deferred, defer_order,
+         dev, queue, payload, anatomy, diag_submit, pending, deferred, defer_order,
          &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
          prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
          host_writes ? &flushed_cdm : NULL);
@@ -11370,6 +11409,9 @@ check_ts_aliases:
          if (unlikely(anatomy))
             hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                         VK_ERROR_DEVICE_LOST);
+         if (unlikely(diag_submit))
+            hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                     VK_ERROR_DEVICE_LOST, true);
          hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
          if (host_job)
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -11520,6 +11562,9 @@ check_ts_aliases:
             hk_queue_reset_submit_payload(queue);
             if (unlikely(anatomy))
                hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_SUCCESS);
+            if (unlikely(diag_submit))
+               hk_diag_post9_end_submit(diag_submit, dev, queue, submit,
+                                        VK_SUCCESS, true);
             free(strip_mask_heap);
             free(syncs_heap);
             *packed_atomic_retry = true;
@@ -11658,6 +11703,8 @@ check_ts_aliases:
    if (post_strip_command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
+      if (unlikely(diag_submit))
+         hk_diag_post9_note_barriers(diag_submit, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
                 (pending ? 1u : 0u) + (target_async ? 1u : 0u) <=
              sync_cap);
@@ -11700,7 +11747,7 @@ check_ts_aliases:
                                    post_strip_command_count,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
-                                   pending, target_async,
+                                   diag_submit, pending, target_async,
                                    may_refuse ? &refused : NULL);
    }
    if (multi_queue_atomic_guard) {
@@ -11920,6 +11967,9 @@ check_ts_aliases:
 
    if (unlikely(anatomy))
       hk_frame_anatomy_end_submit(anatomy, dev, queue, result);
+   if (unlikely(diag_submit))
+      hk_diag_post9_end_submit(diag_submit, dev, queue, submit, result,
+                               *untouched);
 
    free(strip_mask_heap);
    free(syncs_heap);
@@ -14713,6 +14763,16 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    if (n < 2 || submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev))
       return false;
+
+   if (unlikely(dev->diag_post9)) {
+      for (unsigned i = 0; i < n; ++i) {
+         const struct hk_cmd_buffer *cb =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (cb->diag_post9.active || cb->diag_post9.sample_unsplit ||
+             cb->diag_post9.sample_split || cb->diag_post9.tlas_samples.size)
+            return false;
+      }
+   }
 
    uint8_t terminate[HK_PACK_CDM_TERMINATE_MAX];
    const size_t terminate_size = hk_pack_cdm_terminate(dev->dev.chip, terminate);
@@ -19384,11 +19444,23 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
     * 0xfffff barriers and cannot poison a later alias-active cache hit. */
    const bool sparse_used = hk_pack_agx2_full_barrier_snapshot(dev, queue);
    const bool frame_anatomy = dev->frame_anatomy != NULL;
+   bool diag_skip_pack = false;
+   if (unlikely(dev->diag_post9)) {
+      for (uint32_t i = 0; i < n; ++i) {
+         const struct hk_cmd_buffer *cb =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (cb->diag_post9.active || cb->diag_post9.sample_unsplit ||
+             cb->diag_post9.sample_split || cb->diag_post9.tlas_samples.size) {
+            diag_skip_pack = true;
+            break;
+         }
+      }
+   }
 
    uint64_t stack_gens[HK_PACK_CACHE_MAX_CMDS];
    uint64_t cache_hash = 0;
    struct hk_pack_cache_entry *cached_entry = NULL;
-   if (submit == original && !submit->is_protected &&
+   if (!diag_skip_pack && submit == original && !submit->is_protected &&
        n <= HK_PACK_CACHE_MAX_CMDS) {
       cache_hash =
          hk_pack_cache_hash(n, render_state, atomics, alias_scope, sparse_used,

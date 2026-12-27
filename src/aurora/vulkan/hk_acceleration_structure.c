@@ -37,6 +37,7 @@
 
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_diag_post9.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
@@ -4852,6 +4853,10 @@ hk_cmd_build_acceleration_structures(
          nonempty_indirect ? nonempty_indirect : pIndirectDeviceAddresses,
          nonempty_strides ? nonempty_strides : pIndirectStrides,
          &dev->accel_struct_args);
+
+   if (unlikely(dev->diag_post9))
+      hk_diag_post9_probe_tlas(cmd, infoCount, pInfos, ppBuildRangeInfos,
+                               pIndirectDeviceAddresses);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.as_build_recording = was_as_build;

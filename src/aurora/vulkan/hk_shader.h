@@ -641,6 +641,7 @@ struct hk_shader {
    const void *code_ptr;
    uint32_t code_size;
    uint32_t anatomy_hash;
+   char diag_name[48];
    /* The import's recipe, link and record when info.agx_import. */
    struct hk_agx_import_data *agx_import;
    bool code_is_bo_mapped;

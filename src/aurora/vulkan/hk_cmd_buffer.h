@@ -53,6 +53,7 @@
 #include "hk_render_pack.h"
 #include "hk_tess_batch.h"
 #include "hk_undef_contents.h"
+#include "hk_diag_post9.h"
 
 #include "hk_cmd_pool.h"
 #include "hk_cs_root_size.h"
@@ -4392,6 +4393,10 @@ struct hk_cs {
    uint32_t anatomy_bar_flush_images;
    uint32_t anatomy_bar_flush_other;
 
+   /* Opt-in post-trace diagnostic tracer (hk_diag_post9.h); zero when unset. */
+   uint32_t diag_trace_count;
+   bool diag_no_merge;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4634,6 +4639,8 @@ struct hk_cs {
    /* Classic/HAL200 DEPTH_BIAS_SCISSOR PPP word sites for submit-time table
     * merging in hk_render_pack_runs(). */
    struct util_dynarray dbias_scissor_sites;
+   /* Opt-in post-trace diagnostic ordered dispatch events (hk_diag_post9.h). */
+   struct util_dynarray diag_events;
 };
 
 /* One vkCmdCopyQueryPoolResults of timestamp queries, with the table its
@@ -5726,6 +5733,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
    a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
    a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
+   a->diag_trace_count += b->diag_trace_count;
+   a->diag_no_merge |= b->diag_no_merge;
+   if (unlikely(b->diag_events.size))
+      util_dynarray_append_dynarray(&a->diag_events, &b->diag_events);
    a->anatomy_api_barriers += b->anatomy_api_barriers;
    a->anatomy_api_mem += b->anatomy_api_mem;
    a->anatomy_api_buf += b->anatomy_api_buf;
@@ -7031,6 +7042,9 @@ struct hk_cmd_buffer {
    /* Availability addresses (uint64_t) of queries that ended overlapped. A
     * waiting copy must not start before the additions reach them. */
    struct util_dynarray oq_merged_available;
+
+   /* Opt-in post-trace diagnostic state (hk_diag_post9.h). */
+   struct hk_diag_post9_cmd diag_post9;
 
    /* Are we currently inside a vk_meta operation? This alters sample location
     * behaviour.
@@ -9352,6 +9366,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->scissor = UTIL_DYNARRAY_INIT;
       cs->depth_bias = UTIL_DYNARRAY_INIT;
       cs->dbias_scissor_sites = UTIL_DYNARRAY_INIT;
+      cs->diag_events = UTIL_DYNARRAY_INIT;
    }
    memset(cs, 0,
           compute ? offsetof(struct hk_cs, tib)
@@ -9407,6 +9422,13 @@ static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
+   if (unlikely(!compute && cmd->diag_post9.split_active)) {
+      cmd->diag_post9.pending_dep_prev = NULL;
+      cmd->diag_post9.mark_next_nomerge = false;
+      if (cmd->diag_post9.trace_count >= 5)
+         cmd->diag_post9.split_active = false;
+   }
+
    /* Never let ordinary compute/transfer work extend an open FS2CS CDM stream
     * whose close was deferred across an in-progress render pass. */
    if (compute && ptr == &cmd->current_cs.cs && *ptr && cmd->current_cs.gfx &&
@@ -9684,6 +9706,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          !cmd->sync.xfer_depth && !cmd->sync.brl_transition_active &&
          !cmd->sync.kind_override;
       hk_sync_stream_created(cmd, cs, ptr, compute);
+      if (unlikely(compute && ptr == &cmd->current_cs.cs &&
+                   (cmd->diag_post9.pending_dep_prev ||
+                    cmd->diag_post9.mark_next_nomerge))) {
+         cs->diag_no_merge = true;
+         cmd->diag_post9.mark_next_nomerge = false;
+         if (cmd->diag_post9.pending_dep_prev) {
+            struct hk_cs *prev = cmd->diag_post9.pending_dep_prev;
+            cmd->diag_post9.pending_dep_prev = NULL;
+            struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+            dep[hk_sync_sq(prev)].cut = prev;
+            hk_sync_apply_dep(cmd, cs, dep);
+         }
+      }
       if (!compute && cmd->used_gfx &&
           cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
          cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
@@ -10514,6 +10549,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->scissor);
    util_dynarray_fini(&cs->depth_bias);
    util_dynarray_fini(&cs->dbias_scissor_sites);
+   util_dynarray_fini(&cs->diag_events);
    util_dynarray_fini(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
@@ -10582,6 +10618,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
    hk_cs_recycle_dynarray(&cs->dbias_scissor_sites);
+   hk_cs_recycle_dynarray(&cs->diag_events);
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
