@@ -3404,3 +3404,119 @@ TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectSta
                 agx_occupancy_for_register_count(before).max_threads);
    }
 }
+
+/* Grouped fan-in ALU hoisting collapses multiple independent roots whose
+ * pure reduction cones share leaves across an intervening branch, and paired
+ * texture slicing interleaves (tex_load, tex_sample) tap pairs inside
+ * pressure-first remat scheduling so a dense 9-tap neighborhood stays well
+ * below the unscheduled peak. */
+TEST_F(Agx3bComputeOccupancySchedule, GroupedFaninHoistAndPairedTexSlice)
+{
+   /* 1. Grouped multi-root fan-in hoisting across a branch. */
+   {
+      nir_shader_compiler_options opts = {};
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                     "grouped-fanin-hoist");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+
+      /* Produce 8 separate tap values in the entry block; all 8 feed two
+       * independent reductions (sum and max) in the post-branch tail block.
+       * Neither single root kills all 8 leaves on its own, while hoisting both
+       * roots as a group kills 16 halves of live taps for 4 halves of outputs. */
+      nir_def *taps[8];
+      for (unsigned k = 0; k < 8; ++k) {
+         nir_def *addr =
+            nir_iadd(&b, ptr, nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 5), k * 4)));
+         taps[k] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+
+      nir_def *extra = nir_imm_float(&b, 0.0f);
+      nir_variable *var = nir_local_variable_create(b.impl, glsl_float_type(), "x");
+      nir_store_var(&b, var, extra, 1);
+      nir_push_if(&b, cond);
+      {
+         nir_def *v = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+         nir_store_var(&b, var, v, 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = taps[0];
+      nir_def *hi = taps[0];
+      for (unsigned k = 1; k < 8; ++k) {
+         sum = nir_fadd(&b, sum, taps[k]);
+         hi = nir_fmax(&b, hi, taps[k]);
+      }
+      nir_def *res = nir_fadd(&b, nir_fadd(&b, sum, hi), nir_load_var(&b, var));
+      nir_store_global(&b, res, ptr, .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      bool placed_early = false;
+      EXPECT_TRUE(
+         agx_nir_opt_hoist_fanin_alu_grouped(b.shader, true, &placed_early));
+      nir_validate_shader(b.shader, "grouped-fanin-hoist");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Paired texture slicing in pressure-first remat scheduling. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 64);
+      agx_context *ctx = b->shader;
+      ctx->occupancy_remat_cap = 104;
+      ctx->sample_sched_mode =
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+
+      agx_block *block = list_first_entry(&ctx->blocks, agx_block, link);
+      b->cursor = agx_after_block(block);
+
+      agx_index base_xy = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index txf_res[9];
+      agx_index txl_res[9];
+      for (unsigned k = 0; k < 9; ++k) {
+         agx_index cx = agx_iadd(b, base_xy, agx_immediate(k), 0);
+         agx_index cy = agx_iadd(b, base_xy, agx_immediate(k + 16), 0);
+         agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coord, 2);
+         col->src[0] = cx;
+         col->src[1] = cy;
+         txf_res[k] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, txf_res[k], coord, agx_zero(), agx_zero(),
+                             agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D,
+                             AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+         txl_res[k] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(b, txl_res[k], coord, agx_zero(), agx_zero(),
+                               agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                               AGX_GATHER_NONE, false);
+      }
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned k = 0; k < 9; ++k) {
+         agx_instr *s0 = agx_split(b, 4, txf_res[k]);
+         agx_instr *s1 = agx_split(b, 4, txl_res[k]);
+         for (unsigned c = 0; c < 4; ++c) {
+            s0->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            s1->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         }
+         agx_index w = agx_fadd(b, s0->dest[0], s0->dest[1]);
+         agx_index v = agx_fadd(b, s1->dest[0], s1->dest[1]);
+         acc = agx_ffma(b, w, v, acc);
+      }
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before paired tex_slice");
+      const int before = block_peak_halves(ctx, block);
+      ASSERT_GT(before, 140);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after paired tex_slice");
+
+      const int after = block_peak_halves(ctx, block);
+      EXPECT_LT(after, before - 60);
+      EXPECT_LE(after, 104);
+   }
+}

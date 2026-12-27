@@ -69,11 +69,47 @@ is_pressure_tex_read(const agx_instr *I)
           I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
+static inline bool
+is_pressure_store_sink(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_ST_VARY:
+   case AGX_OPCODE_EXPORT:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct tex_slice_key {
    uint32_t max_sink;
    uint32_t dist;
    uint32_t node_index;
 };
+
+struct tex_anc_key {
+   uint32_t depth;
+   uint32_t dist;
+   uint32_t node_index;
+};
+
+static int
+cmp_tex_anc_key(const void *pa, const void *pb)
+{
+   const struct tex_anc_key *a = pa;
+   const struct tex_anc_key *b = pb;
+   if (a->depth != b->depth)
+      return a->depth < b->depth ? -1 : 1;
+   if (a->dist != b->dist)
+      return a->dist > b->dist ? -1 : 1;
+   return a->node_index < b->node_index ? -1 : (a->node_index > b->node_index);
+}
 
 static int
 cmp_tex_slice_key(const void *pa, const void *pb)
@@ -920,11 +956,12 @@ enum pressure_result {
 };
 
 static enum pressure_result
-pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
-                        struct util_dynarray *all_nodes, bool break_peak_ties,
-                        signed spill_budget, bool lifo_collect,
-                        bool defer_live_in, bool tex_slice,
-                        bool defer_vary_store, signed *out_peak)
+pressure_schedule_block_ex(agx_context *ctx, agx_block *block,
+                           struct sched_ctx *s, struct util_dynarray *all_nodes,
+                           bool break_peak_ties, signed spill_budget,
+                           bool lifo_collect, bool defer_live_in,
+                           bool tex_slice, bool tex_slice_paired,
+                           bool defer_vary_store, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -1119,7 +1156,364 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             nr_tex++;
       }
 
-      if (nr_tex >= 4) {
+      if (nr_tex >= 4 && tex_slice_paired && nr_tex <= 64) {
+         /* Paired topological texture slicing:
+          * 1. Separate textures only by actual side-effecting store phases
+          *    (never arbitrary live-out order) and place ancestor textures
+          *    strictly before descendant textures they feed.
+          * 2. Pair leaf textures that combine directly via non-reduction-seed
+          *    operations (e.g. weight * color tap pairs) into the same slice
+          *    so both die together after updating all reductions for that tap.
+          * 3. Pull cross-slice pure reductions (e.g. running weight sums) into
+          *    their latest operand slice and sink single-slice texture-coord
+          *    chains directly into their texture's slice. */
+         uint32_t stack_dist[256];
+         uint32_t stack_sink[256];
+         uint64_t stack_reach[256];
+         int8_t stack_tid[256];
+         bool stack_same_op[256];
+         bool stack_nontex[256];
+         bool stack_feeds_tex[256];
+         uint32_t *dist =
+            nr_dag <= ARRAY_SIZE(stack_dist)
+               ? stack_dist
+               : calloc(nr_dag, sizeof(*dist));
+         uint32_t *store_sink =
+            nr_dag <= ARRAY_SIZE(stack_sink)
+               ? stack_sink
+               : calloc(nr_dag, sizeof(*store_sink));
+         uint64_t *reach_tex =
+            nr_dag <= ARRAY_SIZE(stack_reach)
+               ? stack_reach
+               : calloc(nr_dag, sizeof(*reach_tex));
+         int8_t *tex_id =
+            nr_dag <= ARRAY_SIZE(stack_tid)
+               ? stack_tid
+               : malloc(nr_dag * sizeof(*tex_id));
+         bool *child_same_op =
+            nr_dag <= ARRAY_SIZE(stack_same_op)
+               ? stack_same_op
+               : calloc(nr_dag, sizeof(*child_same_op));
+         bool *is_nontex =
+            nr_dag <= ARRAY_SIZE(stack_nontex)
+               ? stack_nontex
+               : calloc(nr_dag, sizeof(*is_nontex));
+         bool *feeds_tex_slice =
+            nr_dag <= ARRAY_SIZE(stack_feeds_tex)
+               ? stack_feeds_tex
+               : calloc(nr_dag, sizeof(*feeds_tex_slice));
+
+         if (dist && store_sink && reach_tex && tex_id && child_same_op &&
+             is_nontex && feeds_tex_slice) {
+            if (dist == stack_dist)
+               memset(stack_dist, 0, nr_dag * sizeof(*dist));
+            if (store_sink == stack_sink)
+               memset(stack_sink, 0, nr_dag * sizeof(*store_sink));
+            if (child_same_op == stack_same_op)
+               memset(stack_same_op, 0, nr_dag * sizeof(*child_same_op));
+            if (is_nontex == stack_nontex)
+               memset(stack_nontex, 0, nr_dag * sizeof(*is_nontex));
+            if (feeds_tex_slice == stack_feeds_tex)
+               memset(stack_feeds_tex, 0, nr_dag * sizeof(*feeds_tex_slice));
+
+            uint32_t tex_nodes[64];
+            unsigned t_cnt = 0;
+            for (unsigned u = 0; u < nr_dag; ++u) {
+               if (is_pressure_tex_read(nodes[u]->instr)) {
+                  tex_id[u] = (int8_t)t_cnt;
+                  tex_nodes[t_cnt++] = u;
+               } else {
+                  tex_id[u] = -1;
+               }
+               if (is_pressure_store_sink(nodes[u]->instr))
+                  store_sink[u] = u + 1;
+            }
+
+            for (unsigned u = nr_dag; u > 0; --u) {
+               const unsigned idx = u - 1;
+               const agx_instr *I = nodes[idx]->instr;
+               const uint32_t du = dist[idx] + 1;
+               const uint32_t ms = store_sink[idx];
+               agx_foreach_ssa_src(I, src) {
+                  const unsigned v = I->src[src].value;
+                  struct sched_node *def = s->def_node[v];
+                  if (def && def->index < nr_dag) {
+                     const unsigned vi = def->index;
+                     if (du > dist[vi])
+                        dist[vi] = du;
+                     if (ms > store_sink[vi])
+                        store_sink[vi] = ms;
+                     if (I->op == nodes[vi]->instr->op)
+                        child_same_op[vi] = true;
+                  }
+               }
+            }
+
+            for (unsigned u = 0; u < nr_dag; ++u) {
+               uint64_t m = tex_id[u] >= 0 ? (1ull << tex_id[u]) : 0;
+               util_dynarray_foreach(&nodes[u]->dag.edges, struct dag_edge, e) {
+                  struct sched_node *nv = (struct sched_node *)e->child;
+                  if (nv->index < nr_dag)
+                     m |= reach_tex[nv->index];
+               }
+               reach_tex[u] = m;
+            }
+
+            uint64_t feeds_tex_mask = 0;
+            uint8_t tex_depth[64] = {0};
+            for (unsigned tid = 0; tid < t_cnt; ++tid) {
+               const uint64_t anc =
+                  reach_tex[tex_nodes[tid]] & ~(1ull << tid);
+               feeds_tex_mask |= anc;
+               uint8_t d = 0;
+               uint64_t rem = anc;
+               while (rem) {
+                  const unsigned a = u_bit_scan64(&rem);
+                  if (tex_depth[a] + 1 > d)
+                     d = tex_depth[a] + 1;
+               }
+               tex_depth[tid] = d;
+            }
+
+            uint16_t pair_wt[64][64];
+            memset(pair_wt, 0, sizeof(pair_wt));
+            for (unsigned u = 0; u < nr_dag; ++u) {
+               const agx_instr *I = nodes[u]->instr;
+               int t0 = -1, t1 = -1;
+               unsigned nr_single = 0;
+               bool has_multi = false;
+               agx_foreach_ssa_src(I, src) {
+                  const unsigned v = I->src[src].value;
+                  struct sched_node *def = s->def_node[v];
+                  if (!def || def->index >= nr_dag)
+                     continue;
+                  const uint64_t lm = reach_tex[def->index] & ~feeds_tex_mask;
+                  if (!lm)
+                     continue;
+                  if ((lm & (lm - 1)) == 0) {
+                     uint64_t tmp = lm;
+                     const int t = (int)u_bit_scan64(&tmp);
+                     if (t != t0 && t != t1) {
+                        if (nr_single == 0)
+                           t0 = t;
+                        else if (nr_single == 1)
+                           t1 = t;
+                        nr_single++;
+                     }
+                  } else {
+                     has_multi = true;
+                  }
+               }
+               if (nr_single == 2 && !(!has_multi && child_same_op[u])) {
+                  if (t0 > t1) {
+                     int tmp = t0;
+                     t0 = t1;
+                     t1 = tmp;
+                  }
+                  if (pair_wt[t0][t1] < UINT16_MAX)
+                     pair_wt[t0][t1]++;
+               }
+            }
+
+            int8_t partner[64];
+            for (unsigned i = 0; i < t_cnt; ++i)
+               partner[i] = -1;
+            for (;;) {
+               uint16_t best_w = 0;
+               int best_a = -1, best_b = -1;
+               for (unsigned a = 0; a < t_cnt; ++a) {
+                  if (partner[a] >= 0 || (feeds_tex_mask & (1ull << a)))
+                     continue;
+                  for (unsigned b = a + 1; b < t_cnt; ++b) {
+                     if (partner[b] >= 0 || (feeds_tex_mask & (1ull << b)))
+                        continue;
+                     if (pair_wt[a][b] > best_w) {
+                        best_w = pair_wt[a][b];
+                        best_a = (int)a;
+                        best_b = (int)b;
+                     }
+                  }
+               }
+               if (!best_w)
+                  break;
+               partner[best_a] = (int8_t)best_b;
+               partner[best_b] = (int8_t)best_a;
+            }
+
+            struct tex_anc_key anc_keys[64];
+            unsigned nr_anc = 0;
+            struct tex_slice_key grp_keys[64];
+            uint8_t grp_a[64], grp_b[64];
+            unsigned nr_grp = 0;
+            for (unsigned tid = 0; tid < t_cnt; ++tid) {
+               const uint32_t u = tex_nodes[tid];
+               if (feeds_tex_mask & (1ull << tid)) {
+                  anc_keys[nr_anc++] = (struct tex_anc_key){
+                     .depth = tex_depth[tid],
+                     .dist = dist[u],
+                     .node_index = u,
+                  };
+               } else if (partner[tid] < 0) {
+                  grp_a[nr_grp] = (uint8_t)tid;
+                  grp_b[nr_grp] = UINT8_MAX;
+                  grp_keys[nr_grp] = (struct tex_slice_key){
+                     .max_sink = store_sink[u],
+                     .dist = dist[u],
+                     .node_index = nr_grp,
+                  };
+                  nr_grp++;
+               } else if ((int)tid < partner[tid]) {
+                  const unsigned pb = (unsigned)partner[tid];
+                  const uint32_t ub = tex_nodes[pb];
+                  grp_a[nr_grp] = (uint8_t)tid;
+                  grp_b[nr_grp] = (uint8_t)pb;
+                  grp_keys[nr_grp] = (struct tex_slice_key){
+                     .max_sink = MAX2(store_sink[u], store_sink[ub]),
+                     .dist = MIN2(dist[u], dist[ub]),
+                     .node_index = nr_grp,
+                  };
+                  nr_grp++;
+               }
+            }
+
+            qsort(anc_keys, nr_anc, sizeof(*anc_keys), cmp_tex_anc_key);
+            for (unsigned r = 0; r < nr_anc; ++r)
+               nodes[anc_keys[r].node_index]->tex_slice = (int32_t)r;
+
+            qsort(grp_keys, nr_grp, sizeof(*grp_keys), cmp_tex_slice_key);
+            for (unsigned g = 0; g < nr_grp; ++g) {
+               const unsigned gi = grp_keys[g].node_index;
+               const int32_t sl = (int32_t)(nr_anc + g);
+               nodes[tex_nodes[grp_a[gi]]]->tex_slice = sl;
+               if (grp_b[gi] != UINT8_MAX)
+                  nodes[tex_nodes[grp_b[gi]]]->tex_slice = sl;
+            }
+
+            for (unsigned u = 0; u < nr_dag; ++u) {
+               struct sched_node *nu = nodes[u];
+               int32_t su = nu->tex_slice;
+               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                  struct sched_node *nv = (struct sched_node *)e->child;
+                  if (nv->index < nr_dag && nv->tex_slice > su)
+                     su = nv->tex_slice;
+               }
+               nu->tex_slice = su;
+               is_nontex[u] = su < 0;
+            }
+
+            for (unsigned u = nr_dag; u > 0; --u) {
+               struct sched_node *nu = nodes[u - 1];
+               const int32_t su = nu->tex_slice;
+               if (su < 0)
+                  continue;
+               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                  struct sched_node *nv = (struct sched_node *)e->child;
+                  if (nv->index < nr_dag && is_nontex[nv->index] &&
+                      (nv->tex_slice < 0 || su < nv->tex_slice)) {
+                     nv->tex_slice = su;
+                  }
+               }
+            }
+
+            /* Pull pure non-texture cross-slice reductions (such as running
+             * weight sums combining per-tap weights across leaf texture
+             * slices) into their latest operand slice so per-tap weights die
+             * immediately. Walk only real SSA inputs (ignoring synthetic
+             * preload/barrier DAG edges) and require all operands to belong to
+             * leaf slices >= nr_anc so shared setup values are never pulled
+             * back into ancestor slices. */
+            for (unsigned u = 0; u < nr_dag; ++u) {
+               if (!is_nontex[u])
+                  continue;
+               const agx_instr *I = nodes[u]->instr;
+               int32_t min_p = INT32_MAX, max_p = -1;
+               unsigned nr_p = 0;
+               bool all_leaf = true;
+               agx_foreach_ssa_src(I, src) {
+                  struct sched_node *def = s->def_node[I->src[src].value];
+                  if (!def || def->index >= nr_dag)
+                     continue;
+                  nr_p++;
+                  if (def->tex_slice < (int32_t)nr_anc) {
+                     all_leaf = false;
+                     break;
+                  }
+                  if (def->tex_slice < min_p)
+                     min_p = def->tex_slice;
+                  if (def->tex_slice > max_p)
+                     max_p = def->tex_slice;
+               }
+               if (nr_p >= 2 && all_leaf && min_p < max_p &&
+                   (nodes[u]->tex_slice < 0 || max_p < nodes[u]->tex_slice)) {
+                  nodes[u]->tex_slice = max_p;
+               }
+            }
+
+            /* Sink pure single-slice texture-coordinate chains directly into
+             * the slice of the texture read they feed so per-tap coordinates
+             * are not held live across earlier slices. */
+            const struct sched_use_entry *use_entries = s->use_pool->data;
+            for (unsigned u = nr_dag; u > 0; --u) {
+               const unsigned idx = u - 1;
+               const agx_instr *I = nodes[idx]->instr;
+               if (is_pressure_tex_read(I)) {
+                  feeds_tex_slice[idx] = true;
+                  continue;
+               }
+               if (I->nr_dests != 1 || agx_is_null(I->dest[0]) ||
+                   is_pressure_store_sink(I) ||
+                   I->op == AGX_OPCODE_DEVICE_LOAD ||
+                   I->op == AGX_OPCODE_LOCAL_LOAD ||
+                   I->op == AGX_OPCODE_SPLIT ||
+                   I->op == AGX_OPCODE_UNIFORM_STORE ||
+                   native_uniform_write(I))
+                  continue;
+               const unsigned v = I->dest[0].value;
+               if (BITSET_TEST(s->live, v))
+                  continue;
+               int32_t csl = -1;
+               bool ok_sink = false;
+               for (int32_t ui = s->use_head[v]; ui >= 0;
+                    ui = use_entries[ui].next) {
+                  const struct sched_node *c = use_entries[ui].node;
+                  if (c->index >= nr_dag || !feeds_tex_slice[c->index] ||
+                      c->tex_slice < 0) {
+                     ok_sink = false;
+                     break;
+                  }
+                  if (csl < 0) {
+                     csl = c->tex_slice;
+                     ok_sink = true;
+                  } else if (c->tex_slice != csl) {
+                     ok_sink = false;
+                     break;
+                  }
+               }
+               if (ok_sink && csl > nodes[idx]->tex_slice) {
+                  nodes[idx]->tex_slice = csl;
+                  feeds_tex_slice[idx] = true;
+               }
+            }
+         } else {
+            complete = false;
+            tex_slice = false;
+         }
+
+         if (feeds_tex_slice != stack_feeds_tex)
+            free(feeds_tex_slice);
+         if (is_nontex != stack_nontex)
+            free(is_nontex);
+         if (child_same_op != stack_same_op)
+            free(child_same_op);
+         if (tex_id != stack_tid)
+            free(tex_id);
+         if (reach_tex != stack_reach)
+            free(reach_tex);
+         if (store_sink != stack_sink)
+            free(store_sink);
+         if (dist != stack_dist)
+            free(dist);
+      } else if (nr_tex >= 4) {
          uint32_t stack_dist[256];
          uint32_t stack_sink[256];
          struct tex_slice_key stack_keys[64];
@@ -1289,6 +1683,19 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       free(schedule);
 
    return complete ? PRESSURE_APPLIED : PRESSURE_INCOMPLETE;
+}
+
+static enum pressure_result
+pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
+                        struct util_dynarray *all_nodes, bool break_peak_ties,
+                        signed spill_budget, bool lifo_collect,
+                        bool defer_live_in, bool tex_slice,
+                        bool defer_vary_store, signed *out_peak)
+{
+   return pressure_schedule_block_ex(ctx, block, s, all_nodes, break_peak_ties,
+                                     spill_budget, lifo_collect, defer_live_in,
+                                     tex_slice, false, defer_vary_store,
+                                     out_peak);
 }
 
 static int64_t
@@ -2062,28 +2469,48 @@ agx_pressure_schedule(agx_context *ctx)
                      if (need_tex_slice && !allow_tex_slice) {
                         ctx->skipped_texture_cliff = true;
                      } else if (need_tex_slice) {
-                        restore_block_order(block, orig_order, nr_orig);
-                        sctx.dag = create_dag(ctx, block, memctx,
-                                              native_uniforms, &all_nodes,
-                                              &dag_state, false, true);
-                        if (sctx.dag) {
+                        for (unsigned ts_pass = 0; ts_pass < 2; ++ts_pass) {
+                           const bool paired = ts_pass == 1;
+                           if (paired) {
+                              const bool still_need =
+                                 !best_order ||
+                                 (remat_trial ? best_remat > target_tier
+                                              : best_ra > target_tier);
+                              if (!still_need)
+                                 break;
+                           }
+                           restore_block_order(block, orig_order, nr_orig);
+                           sctx.dag = create_dag(ctx, block, memctx,
+                                                 native_uniforms, &all_nodes,
+                                                 &dag_state, false, true);
+                           if (!sctx.dag)
+                              continue;
                            signed tmp_peak = 0;
-                           pressure_schedule_block(ctx, block, &sctx,
-                                                   &all_nodes, true,
-                                                   target_tier, true, false,
-                                                   true, false, &tmp_peak);
+                           pressure_schedule_block_ex(ctx, block, &sctx,
+                                                      &all_nodes, true,
+                                                      target_tier, true, false,
+                                                      true, paired, false,
+                                                      &tmp_peak);
                            const signed cand_ra = ilp_block_ra_demand_live(
                               ctx, block, ra_size16, live);
                            const signed cand_remat = ilp_block_ra_demand_live(
                               ctx, block, remat_size16, live);
 
                            /* Accept texture-slice rescheduling only when it
-                            * reaches target_tier (avoiding gratuitous
-                            * latency-hiding loss when unavoidable live
-                            * accumulators prevent crossing up a tier). */
+                            * reaches target_tier (or in a pressure-first remat
+                            * trial, brings remat demand within striking range
+                            * of agx_remat_high_pressure_chains(), where
+                            * agx_compile.c drops the whole trial if RA still
+                            * misses the tier). */
+                           const bool near_remat_tier =
+                              paired && remat_trial &&
+                              ctx->sample_sched_mode ==
+                                 AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
+                              cand_remat <= target_tier + 40;
                            const bool better =
                               remat_trial
-                                 ? (cand_remat <= target_tier &&
+                                 ? ((cand_remat <= target_tier ||
+                                     near_remat_tier) &&
                                     cand_ra <= orig_ra &&
                                     ((ctx->sample_sched_mode ==
                                          AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&

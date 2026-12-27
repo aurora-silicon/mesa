@@ -35277,6 +35277,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    nir_shader *pack_phis_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
+   nir_shader *dense_hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
    nir_shader *vtx_fallback_nir = NULL;
    struct agx_pre_ilp_snapshot vtx_fallback_snap = {0};
@@ -37057,6 +37058,147 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   /* Fallback for spill-free dense-sample compute shaders that still remain
+    * below max occupancy after standard occupancy-lift retries: collapse
+    * multi-root cross-block fan-in ALU live pressure first, then pair it with
+    * pressure-first paired texture slicing and occupancy-tier remat targeting
+    * up to two occupancy tiers above the current tier (highest first). Running
+    * after the standard lift ladder guarantees zero interference with shaders
+    * already lifted with full sample overlap, while feeding directly into the
+    * post-lift bounded dense-sample overlap recovery below. */
+   if (agx3_main && m5_compute && impl->function->is_entrypoint &&
+       impl->num_blocks >= 2 && out->has_dense_sample_block &&
+       out->stats.texture_operations >= 4u && out->nr_gprs > 0 &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+       !agx_compile_should_abort()) {
+      const unsigned cur_threads =
+         agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+      if (cur_threads < max_threads) {
+         nir_shader *cand_nir = nir_shader_clone(NULL, nir);
+         if (cand_nir) {
+            cand_nir->options = nir->options;
+            if (agx_nir_opt_hoist_fanin_alu_grouped(cand_nir, true, NULL)) {
+               nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
+               const unsigned next_tier =
+                  agx_max_registers_for_occupancy(cur_threads + 1);
+               unsigned targets[2] = {0, 0};
+               unsigned nr_targets = 0;
+               if (next_tier > 4u) {
+                  const unsigned next_threads =
+                     agx_occupancy_for_register_count(next_tier).max_threads;
+                  if (next_threads < max_threads) {
+                     const unsigned higher_tier =
+                        agx_max_registers_for_occupancy(next_threads + 1);
+                     if (higher_tier > 4u && higher_tier < next_tier)
+                        targets[nr_targets++] = higher_tier;
+                  }
+                  targets[nr_targets++] = next_tier;
+               }
+               const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
+               const unsigned base_native = agx_pre_dead_copy_native(out);
+               const unsigned carrier_slack = agx3b_main ? 2u : 0u;
+               bool lifted = false;
+               for (unsigned ti = 0; ti < nr_targets && !lifted; ++ti) {
+                  const unsigned target_tier = targets[ti];
+                  struct util_dynarray dense_trial = {0};
+                  char refusal[AGX_REFUSAL_SIZE];
+                  bool dok = agx_begin_trial(&dense_trial, binary, prefix,
+                                             refusal);
+                  struct agx_shader_info dinfo = initial_out;
+                  struct agx_shader_key dkey = initial_key;
+                  unsigned doffset = 0;
+                  bool dshifted = false;
+                  struct agx_pack_gate dgate = {
+                     .max_gprs = target_tier,
+                     .require_zero_spills = true,
+                  };
+                  dok = dok && agx_compile_function_nir_ex(
+                     cand_nir, cand_impl, &dkey, &dense_trial, &dinfo, &doffset,
+                     0, selected_sampled_cap, selected_budget,
+                     opt_select_shifted_half, &dshifted, target_tier, true,
+                     AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, 0, 0, 0, 0, 0,
+                     NULL, NULL, NULL, &dgate);
+                  const bool dclean =
+                     dok && !agx_spill_ops(&dinfo.stats) &&
+                     !agx_effective_scratch_B(&dinfo) && dinfo.nr_gprs > 0 &&
+                     dinfo.nr_gprs <= target_tier;
+                  const unsigned dthreads =
+                     dclean
+                        ? agx_occupancy_for_register_count(dinfo.nr_gprs)
+                             .max_threads
+                        : 0;
+                  const unsigned air_slack =
+                     dthreads > cur_threads
+                        ? MAX2(8u, MIN2(base_instrs / 6u,
+                                        (unsigned)(((uint64_t)base_instrs *
+                                                    (dthreads - cur_threads) *
+                                                    3u) /
+                                                   (4u * cur_threads))))
+                        : 0u;
+                  const unsigned native_slack =
+                     dthreads > cur_threads
+                        ? MAX2(8u, MIN2(base_native / 6u,
+                                        (unsigned)(((uint64_t)base_native *
+                                                    (dthreads - cur_threads) *
+                                                    3u) /
+                                                   (4u * cur_threads))))
+                        : 0u;
+                  const bool overlap_ok =
+                     dinfo.loop_sample_overlaps >= out->loop_sample_overlaps &&
+                     (agx3b_main
+                         ? agx3b_compute_occ_preserves_sample_overlap(out,
+                                                                      &dinfo)
+                         : (out->nonloop_sample_overlaps == 0 ||
+                            dinfo.nonloop_sample_overlaps >=
+                               out->nonloop_sample_overlaps / 2u));
+                  if (dclean && dthreads > cur_threads && overlap_ok &&
+                      dinfo.stats.texture_operations <=
+                         out->stats.texture_operations &&
+                      dinfo.device_loads <= out->device_loads &&
+                      dinfo.shared_loads <= out->shared_loads &&
+                      dinfo.loop_carriers <= out->loop_carriers &&
+                      dinfo.stats.cf_drains <= out->stats.cf_drains &&
+                      dinfo.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                      dinfo.stats.carriers <=
+                         out->stats.carriers + carrier_slack &&
+                      agx_pre_dead_copy_instrs(&dinfo) <=
+                         base_instrs + air_slack &&
+                      agx_pre_dead_copy_native(&dinfo) <=
+                         base_native + native_slack) {
+                     util_dynarray_fini(binary);
+                     *binary = dense_trial;
+                     *key = dkey;
+                     *out = dinfo;
+                     *offset_out = doffset;
+                     if (did_select_shifted_half)
+                        *did_select_shifted_half = dshifted;
+                     selected_remat_cap = target_tier;
+                     selected_split_remat = true;
+                     selected_sched_mode =
+                        AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+                     hoist_window = 0;
+                     selected_hoist_ra_cap = 0;
+                     selected_dense_cap = 0;
+                     dense_hoist_nir = cand_nir;
+                     nir = cand_nir;
+                     impl = cand_impl;
+                     ralloc_free(snap.ctx);
+                     snap.ctx = NULL;
+                     lifted = true;
+                  } else {
+                     agx_drop_trial(&dense_trial, refusal);
+                  }
+               }
+               if (!lifted)
+                  ralloc_free(cand_nir);
+            } else {
+               ralloc_free(cand_nir);
+            }
+         }
+      }
+   }
+
    /* Trial-selected bounded texture sample schedule for spill-free multi-sample
     * compute shaders with non-loop multi-sample blocks on M5 and AGX3B:
     * batch independent texture samples under the strict modeled RA ceiling of
@@ -37996,6 +38138,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(vtx_fallback_nir);
    ralloc_free(snap.ctx);
    ralloc_free(sink_loop_nir);
+   ralloc_free(dense_hoist_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
    ralloc_free(pack_phis_nir);
