@@ -13,6 +13,9 @@
 #include "util/mesa-blake3.h"
 #include "vk_pipeline_cache.h"
 #define DXIL_SPV_ENABLE_EXPERIMENTAL_MULTIVIEW
+#if !defined(AURORA_D3D12_HAVE_DXIL_SPIRV) || !AURORA_D3D12_HAVE_DXIL_SPIRV
+#error "AuroraD3D12 requires dxil-spirv (-Daurora-d3d12-dxil-spirv-inc and -Daurora-d3d12-dxil-spirv-libdir)"
+#endif
 #include <dxil_spirv_c.h>
 
 #include <ctype.h>

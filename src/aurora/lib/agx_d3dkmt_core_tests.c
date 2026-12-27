@@ -2319,6 +2319,201 @@ test_write_watch_and_granular_sync(void)
    CHECK(spans[1].offset == 0x10000u && spans[1].length == 0x24000u);
 }
 
+static void
+test_triton_bridge_module_probe_order(void)
+{
+   const char *names[4] = {0};
+   size_t n;
+
+   /* FM-B1/FM-B3: Base module first (preserving classic single-DLL Triton),
+    * followed by the active build architecture's suffixed DLL before
+    * cross-arch fallbacks. */
+   n = agx_d3dkmt_bridge_module_names(AGX_D3DKMT_BRIDGE_ARCH_ARM64,
+                                      "AuroraD3D11Triton.dll", names);
+   CHECK_EQ(n, 4u);
+   CHECK(strcmp(names[0], "AuroraD3D11Triton.dll") == 0);
+   CHECK(strcmp(names[1], "AuroraD3D11Triton_arm64.dll") == 0);
+   CHECK(strcmp(names[2], "AuroraD3D11Triton_ec.dll") == 0);
+   CHECK(strcmp(names[3], "AuroraD3D11Triton_x86.dll") == 0);
+
+   n = agx_d3dkmt_bridge_module_names(AGX_D3DKMT_BRIDGE_ARCH_ARM64EC,
+                                      "AuroraD3D11Triton.dll", names);
+   CHECK_EQ(n, 4u);
+   CHECK(strcmp(names[0], "AuroraD3D11Triton.dll") == 0);
+   CHECK(strcmp(names[1], "AuroraD3D11Triton_ec.dll") == 0);
+   CHECK(strcmp(names[2], "AuroraD3D11Triton_arm64.dll") == 0);
+   CHECK(strcmp(names[3], "AuroraD3D11Triton_x86.dll") == 0);
+
+   n = agx_d3dkmt_bridge_module_names(AGX_D3DKMT_BRIDGE_ARCH_X86,
+                                      "AuroraD3D11Triton.dll", names);
+   CHECK_EQ(n, 4u);
+   CHECK(strcmp(names[0], "AuroraD3D11Triton.dll") == 0);
+   CHECK(strcmp(names[1], "AuroraD3D11Triton_x86.dll") == 0);
+   CHECK(strcmp(names[2], "AuroraD3D11Triton_ec.dll") == 0);
+   CHECK(strcmp(names[3], "AuroraD3D11Triton_arm64.dll") == 0);
+
+   /* NULL base falls back to canonical AuroraD3D11Triton.dll; NULL out is 0. */
+   n = agx_d3dkmt_bridge_module_names(AGX_D3DKMT_BRIDGE_ARCH_OTHER, NULL, names);
+   CHECK_EQ(n, 4u);
+   CHECK(strcmp(names[0], "AuroraD3D11Triton.dll") == 0);
+   CHECK_EQ(agx_d3dkmt_bridge_module_names(AGX_D3DKMT_BRIDGE_ARCH_ARM64,
+                                           "AuroraD3D11Triton.dll", NULL),
+            0u);
+}
+
+static void
+test_luid_adapter_and_pdev_selection(void)
+{
+   /* Two adapters with identical chip/gen/var/rev but distinct LUIDs. */
+   struct agx_d3dkmt_adapter_desc descs[3] = {
+      {.luid = {0x1001u, 0}, .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.luid = {0x2002u, 0}, .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.luid = {0x3003u, 1}, .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+   };
+   struct agx_kmt_luid resolved = {0, 0};
+
+   /* Unique identity match resolves exact LUID. */
+   CHECK(agx_d3dkmt_resolve_unique_adapter_luid(
+      descs, 3u, 0x8152u, 18u, 'G', 0x00u, &resolved));
+   CHECK_EQ(resolved.LowPart, 0x3003u);
+   CHECK_EQ((uint32_t)resolved.HighPart, 1u);
+
+   /* Ambiguous (duplicate identity) must NOT guess an LUID. */
+   CHECK(!agx_d3dkmt_resolve_unique_adapter_luid(
+      descs, 3u, 0x8142u, 17u, 'G', 0x00u, &resolved));
+   /* Missing identity must fail closed. */
+   CHECK(!agx_d3dkmt_resolve_unique_adapter_luid(
+      descs, 3u, 0x6031u, 15u, 'C', 0x10u, &resolved));
+   CHECK(!agx_d3dkmt_resolve_unique_adapter_luid(
+      NULL, 3u, 0x8152u, 18u, 'G', 0x00u, &resolved));
+
+   /* FM-E2: D3D11 LUID-or-identity matcher discriminates identical-chip adapters
+    * by LUID when has_luid is true, and enforces identity cross-check. */
+   CHECK(!agx_d3dkmt_adapter_matches_luid_or_identity(
+      &descs[0], true, (struct agx_kmt_luid){0x2002u, 0},
+      true, 0x8142u, 17u, 'G', 0x00u));
+   CHECK(agx_d3dkmt_adapter_matches_luid_or_identity(
+      &descs[1], true, (struct agx_kmt_luid){0x2002u, 0},
+      true, 0x8142u, 17u, 'G', 0x00u));
+   /* Matching LUID with mismatched identity fails closed. */
+   CHECK(!agx_d3dkmt_adapter_matches_luid_or_identity(
+      &descs[1], true, (struct agx_kmt_luid){0x2002u, 0},
+      true, 0x8152u, 18u, 'G', 0x00u));
+   /* LUID-only match when has_identity is false succeeds on exact LUID. */
+   CHECK(agx_d3dkmt_adapter_matches_luid_or_identity(
+      &descs[2], true, (struct agx_kmt_luid){0x3003u, 1},
+      false, 0u, 0u, 0u, 0u));
+   /* Neither LUID nor identity admits any non-NULL adapter descriptor. */
+   CHECK(agx_d3dkmt_adapter_matches_luid_or_identity(
+      &descs[0], false, (struct agx_kmt_luid){0, 0},
+      false, 0u, 0u, 0u, 0u));
+   CHECK(!agx_d3dkmt_adapter_matches_luid_or_identity(
+      NULL, false, (struct agx_kmt_luid){0, 0},
+      false, 0u, 0u, 0u, 0u));
+
+   /* FM-D1/FM-D2: D3D12 pdev selection disambiguates identical-chip pdevs by
+    * exact LUID, prefers is_d3dkmt, and fails closed on missing LUID. */
+   struct agx_d3dkmt_pdev_candidate cands[4] = {
+      {.is_d3dkmt = true,  .has_luid = true, .luid = {0x1001u, 0}, .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = false, .has_luid = true, .luid = {0x2002u, 0}, .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .has_luid = true, .luid = {0x2002u, 0}, .chip_id = 0x8142u, .gpu_generation = 17u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+      {.is_d3dkmt = true,  .has_luid = true, .luid = {0x3003u, 1}, .chip_id = 0x8152u, .gpu_generation = 18u, .gpu_variant = 'G', .gpu_revision = 0x00u},
+   };
+   CHECK_EQ(agx_d3dkmt_select_pdev_luid(
+      cands, 4u, true, (struct agx_kmt_luid){0x2002u, 0},
+      true, 0x8142u, 17u, 'G', 0x00u), 2);
+   CHECK_EQ(agx_d3dkmt_select_pdev_luid(
+      cands, 4u, true, (struct agx_kmt_luid){0x1001u, 0},
+      true, 0x8142u, 17u, 'G', 0x00u), 0);
+   /* LUID match without identity check still picks exact LUID. */
+   CHECK_EQ(agx_d3dkmt_select_pdev_luid(
+      cands, 4u, true, (struct agx_kmt_luid){0x3003u, 1},
+      false, 0u, 0u, 0u, 0u), 3);
+   /* Missing LUID fails closed (-1), never falls back to pds[0]! */
+   CHECK_EQ(agx_d3dkmt_select_pdev_luid(
+      cands, 4u, true, (struct agx_kmt_luid){0x9999u, 0},
+      true, 0x8142u, 17u, 'G', 0x00u), -1);
+   /* LUID match with conflicting identity tuple fails closed (-1). */
+   CHECK_EQ(agx_d3dkmt_select_pdev_luid(
+      cands, 4u, true, (struct agx_kmt_luid){0x3003u, 1},
+      true, 0x8142u, 17u, 'G', 0x00u), -1);
+}
+
+static void
+test_d3d12_dxr_kmd_feature_gating(void)
+{
+   const uint64_t f_gen1_rt =
+      AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+      AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY;
+   const uint64_t f_gen1_rq_res =
+      AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES |
+      AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |
+      AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |
+      AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 |
+      AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS;
+   const uint64_t f_comp_res = AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES;
+
+   /* FM-D5: M1/M2 (G13/G14) never advertise DXR. */
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(
+      true, true, 13u, 'G', f_gen1_rt | f_comp_res));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(
+      true, true, 14u, 'C', f_gen1_rt | f_comp_res));
+
+   /* G15 (M3 G/S/C) has software fallback on Win32, so kmd_features=0 works. */
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 15u, 'G', 0u));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 15u, 'S', 0u));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 15u, 'C', 0u));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, false, 15u, 'C', f_gen1_rt));
+
+   /* G16 (M4 G/S/C) and G17P require GEN1 RT kernel features (no Win32 SW RT). */
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 16u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(
+      true, true, 16u, 'G', AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 16u, 'G', f_gen1_rt));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 16u, 'S', f_gen1_rt));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 16u, 'C', f_gen1_rq_res));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'P', 0u));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'P', f_gen1_rt));
+
+   /* M5 (G17G/S/C/D) requires COMPUTE_RESOURCES (matching hk_m5_rt_supported). */
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'G', 0u));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'G', f_comp_res));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'S', f_comp_res));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'C', f_comp_res));
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 17u, 'D', f_comp_res));
+
+   /* M6 (G18G) exposes RT pipeline unconditionally via AGX3D path. */
+   CHECK(agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, true, 18u, 'G', 0u));
+   CHECK(!agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(true, false, 18u, 'G', 0u));
+
+   /* FM-D6: Unadmitted G16 variant rejected for mesh even with RENDER_MESH_OUTPUT. */
+   CHECK(!agx_d3dkmt_d3d12_mesh_supported_pre_device(
+      true, 16u, 'A', AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT));
+}
+
+static void
+test_avd_hw_version_and_caps_ready(void)
+{
+   /* FM-E3: Pre-Rev4 AVD (M1/M2) uses START_REV1 (bit 8); Rev 4+ (M3/M4/M5/M6)
+    * and legacy HwVersion==0 use START_REV4 (bit 9). */
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00010000u), AGX_AVD_OP_EXEC_START_REV1);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00020010u), AGX_AVD_OP_EXEC_START_REV1);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00030000u), AGX_AVD_OP_EXEC_START_REV1);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00040000u), AGX_AVD_OP_EXEC_START_REV4);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00040020u), AGX_AVD_OP_EXEC_START_REV4);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00040030u), AGX_AVD_OP_EXEC_START_REV4);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0x00050000u), AGX_AVD_OP_EXEC_START_REV4);
+   CHECK_EQ(agx_d3dkmt_avd_exec_start_flag(0u), AGX_AVD_OP_EXEC_START_REV4);
+
+   /* FM-E4: Ready requires Ready!=0 AND (QfwActive!=0 OR DIRECT_HOST quirk). */
+   CHECK(!agx_d3dkmt_avd_caps_ready(0u, 1u, 0u));
+   CHECK(!agx_d3dkmt_avd_caps_ready(0u, 0u, AGX_AVD_QUIRK_DIRECT_HOST));
+   CHECK(!agx_d3dkmt_avd_caps_ready(1u, 0u, 0u));
+   CHECK(agx_d3dkmt_avd_caps_ready(1u, 1u, 0u));
+   CHECK(agx_d3dkmt_avd_caps_ready(1u, 0u, AGX_AVD_QUIRK_DIRECT_HOST));
+   CHECK(agx_d3dkmt_avd_caps_ready(1u, 1u, AGX_AVD_QUIRK_DIRECT_HOST));
+}
+
 int
 main(void)
 {
@@ -2356,6 +2551,10 @@ main(void)
    test_d3d12_mesh_and_dxr_gating();
    test_d3d12_sample_positions_gating();
    test_write_watch_and_granular_sync();
+   test_triton_bridge_module_probe_order();
+   test_luid_adapter_and_pdev_selection();
+   test_d3d12_dxr_kmd_feature_gating();
+   test_avd_hw_version_and_caps_ready();
 
    if (failures) {
       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,

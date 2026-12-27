@@ -367,6 +367,8 @@ struct aurora_d3d12_adapter {
    D3DDDI_ADAPTERCALLBACKS callbacks;
    struct aurora_d3d12_agxw_identity identity;
    bool has_identity;
+   struct agx_kmt_luid luid;
+   bool has_luid;
    uint64_t negotiated_ddi_version;
    uint32_t enabled_render_pass_version; /* 0=none, 1=0043, 2=0053 */
    uint32_t enabled_video_version;       /* 0=none, else D3D12DDI_FEATURE_VERSION_VIDEO_* */
@@ -1421,7 +1423,9 @@ struct aurora_d3d12_cmdlist {
 static inline void
 aurora_d3d12_cpu_dsb(void)
 {
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
+#if defined(_MSC_VER) && !defined(__clang__)
+   MemoryBarrier();
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
    __asm__ volatile("dsb sy" ::: "memory");
 #else
    MemoryBarrier();

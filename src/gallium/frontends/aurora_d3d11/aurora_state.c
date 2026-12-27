@@ -535,7 +535,7 @@ aurora_SetDepthStencilState(D3D10DDI_HDEVICE hDevice,
 }
 
 /* =========================================================================
- * Rasterizer State (10 / 11.1 / WDDM 2.0) — G17G depth_clamp=0 contract!
+ * Rasterizer State (10 / 11.1 / WDDM 2.0) — D3D11 DepthClipEnable / clamp
  * ========================================================================= */
 SIZE_T APIENTRY
 aurora_CalcPrivateRasterizerStateSize_10(D3D10DDI_HDEVICE d, const D3D10_DDI_RASTERIZER_DESC *p)

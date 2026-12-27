@@ -39,9 +39,11 @@
 #define AURORA_AVD_CAP_VP9         (1u << 2)
 #define AURORA_AVD_CAP_AV1         (1u << 3)
 
-#define AURORA_AVD_QUIRK_HEVC_V5_HEADER (1u << 2)
-#define AURORA_AVD_QUIRK_H264_MV_128    (1u << 4)
-#define AURORA_AVD_MAX_PROG_WORDS       16384u
+#define AURORA_AVD_QUIRK_HEVC_V5_HEADER    (1u << 2)
+#define AURORA_AVD_QUIRK_H264_MV_128       (1u << 4)
+#define AURORA_AVD_QUIRK_NO_RECOVERY_RESET (1u << 5)
+#define AURORA_AVD_QUIRK_DIRECT_HOST       (1u << 6)
+#define AURORA_AVD_MAX_PROG_WORDS          16384u
 
 typedef struct _AURORA_AVD_CAPS_OUT {
    uint32_t AbiVersion;
@@ -59,7 +61,7 @@ typedef struct _AURORA_AVD_CAPS_OUT {
    uint32_t Ready;
    uint32_t LastError;
    uint32_t LastDartError;
-   uint32_t Reserved0;
+   uint32_t IdleOffs;
    uint64_t LastDartFaultAddr;
    uint64_t FramesDecoded;
    uint64_t FrameErrors;

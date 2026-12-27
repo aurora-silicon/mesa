@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * Hardware D3D11.1 / WDDM 2.0 / WDDM 2.1 Video Decoder DDI backed by the
- * Apple M5 (T8142) Apple Video Decoder kernel driver (\\.\AppleAvd).
+ * Apple Silicon Apple Video Decoder kernel driver (\\.\AppleAvd), querying
+ * live codec capabilities, quirks, and hardware revision via IOCTL_AVD_GET_CAPS.
  *
  * Supports:
  *   - H.264 VLD (DXGI_FORMAT_NV12, I/P/B slices, multi-slice, 16-ref DPB,
@@ -30,7 +31,7 @@
 #include <string.h>
 
 /* =========================================================================
- * AVD Hardware Instruction Opcodes & Field Packers (T8142 / Rev 4)
+ * AVD Hardware Instruction Opcodes & Field Packers (Rev 1..4+ via HwVersion)
  * ========================================================================= */
 #define AVD_ALIGN_BYTES         256u
 #define AVD_MAX_SURFACES        128u
@@ -40,7 +41,8 @@
 #define AVD_SLICE_CTRL_BYTES    (512u * 1024u)
 
 #define AVD_OP_EXEC             0x2b000000u
-#define AVD_OP_EXEC_START_REV4  (1u << 9)
+#define AVD_OP_EXEC_START_REV1  AGX_AVD_OP_EXEC_START_REV1
+#define AVD_OP_EXEC_START_REV4  AGX_AVD_OP_EXEC_START_REV4
 #define AVD_OP_EXEC_END         (1u << 10)
 
 #define AVD_OP_HDR              0x2db00000u
@@ -471,6 +473,13 @@ static HANDLE g_avd_fallback_handle = INVALID_HANDLE_VALUE;
 static bool g_avd_cached_caps_valid = false;
 static AURORA_AVD_CAPS_OUT g_avd_cached_caps;
 
+static inline bool
+avd_caps_is_ready(const AURORA_AVD_CAPS_OUT *caps)
+{
+   return caps != NULL &&
+          agx_d3dkmt_avd_caps_ready(caps->Ready, caps->QfwActive, caps->Quirks);
+}
+
 void
 aurora_video_preopen_avd(void)
 {
@@ -485,7 +494,7 @@ aurora_video_preopen_avd(void)
          DWORD br = 0;
          if (DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0,
                              &caps, sizeof(caps), &br, NULL) &&
-             br >= sizeof(caps) && caps.Ready && caps.QfwActive) {
+             br >= sizeof(caps) && avd_caps_is_ready(&caps)) {
             g_avd_fallback_handle = h;
             g_avd_cached_caps = caps;
             g_avd_cached_caps_valid = true;
@@ -507,7 +516,7 @@ avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
    if (h != INVALID_HANDLE_VALUE) {
       DWORD br = 0;
       BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      bool good = ok && br >= sizeof(*out) && out->Ready && out->QfwActive;
+      bool good = ok && br >= sizeof(*out) && avd_caps_is_ready(out);
       if (good) {
          AcquireSRWLockExclusive(&g_avd_fallback_lock);
          if (g_avd_fallback_handle == INVALID_HANDLE_VALUE) {
@@ -534,10 +543,10 @@ avd_probe_caps(AURORA_AVD_CAPS_OUT *out)
    if (fh != INVALID_HANDLE_VALUE) {
       DWORD br = 0;
       BOOL ok = DeviceIoControl(fh, IOCTL_AVD_GET_CAPS, NULL, 0, out, sizeof(*out), &br, NULL);
-      if (ok && br >= sizeof(*out) && out->Ready && out->QfwActive)
+      if (ok && br >= sizeof(*out) && avd_caps_is_ready(out))
          return true;
    }
-   return have_cached && out->Ready && out->QfwActive;
+   return have_cached && avd_caps_is_ready(out);
 }
 
 static bool
@@ -1520,8 +1529,8 @@ avd_decode_h264_frame(struct aurora_device *dev, struct aurora_video_decoder *de
       .overflow = false,
    };
 
-   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
-   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+   /* Leading AVD_OP_EXEC (revision-appropriate START flag | FIFO 0). */
+   pb_push(&pb, AVD_OP_EXEC | agx_d3dkmt_avd_exec_start_flag(dec->caps.HwVersion));
 
    /* Picture header segment. */
    pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
@@ -2373,10 +2382,10 @@ avd_decode_hevc_frame(struct aurora_device *dev, struct aurora_video_decoder *de
       .overflow = false,
    };
 
-   /* Leading AVD_OP_EXEC (START_REV4 | FIFO 0). */
-   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+   /* Leading AVD_OP_EXEC (revision-appropriate START flag | FIFO 0). */
+   pb_push(&pb, AVD_OP_EXEC | agx_d3dkmt_avd_exec_start_flag(dec->caps.HwVersion));
 
-   /* HEVC Picture Header (matches Linux avd-hevc.c for T8142 rev=4 + HEVC_V5_HEADER). */
+   /* HEVC Picture Header (adapts via caps.Quirks HEVC_V5_HEADER). */
    pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
                 (is_intra ? AVD_OP_HDR_INTRA : 0u) |
                 AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
@@ -2943,7 +2952,7 @@ avd_decode_vp9_frame(struct aurora_device *dev, struct aurora_video_decoder *dec
    uint64_t sc_iova = dec->scratch_dma.iova;
    uint32_t dim = (((coded_h - 1u) & 0xffffu) << 16) | ((coded_w - 1u) & 0xffffu);
 
-   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+   pb_push(&pb, AVD_OP_EXEC | agx_d3dkmt_avd_exec_start_flag(dec->caps.HwVersion));
    pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
                 (is_intra ? AVD_OP_HDR_INTRA : 0u) |
                 AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
@@ -3279,8 +3288,11 @@ video_GetDecoderConfig(D3D10DDI_HDEVICE hDevice,
    memset(config, 0, sizeof(*config));
    if (!desc)
       return;
+   AURORA_AVD_CAPS_OUT caps;
    enum aurora_avd_profile_id p = guid_to_profile(&desc->Guid);
-   if (p == AURORA_PROF_UNKNOWN)
+   if (p == AURORA_PROF_UNKNOWN || !avd_probe_caps(&caps) ||
+       !profile_supported_by_caps(p, &caps) ||
+       !profile_format_ok(p, desc->OutputFormat))
       return;
    UINT max_cfg = (p == AURORA_PROF_H264) ? 2u : 1u;
    if (index >= max_cfg)
@@ -3304,8 +3316,11 @@ video_GetDecoderBufferTypeCount(D3D10DDI_HDEVICE hDevice,
    (void)hDevice;
    if (!count)
       return;
+   AURORA_AVD_CAPS_OUT caps;
    enum aurora_avd_profile_id p = desc ? guid_to_profile(&desc->Guid) : AURORA_PROF_UNKNOWN;
-   *count = (p != AURORA_PROF_UNKNOWN) ? 4u : 0u;
+   bool supported = (p != AURORA_PROF_UNKNOWN && avd_probe_caps(&caps) &&
+                     profile_supported_by_caps(p, &caps));
+   *count = supported ? 4u : 0u;
    aurora_log("GetDecoderBufferTypeCount: prof=%u -> %u", (unsigned)p, *count);
 }
 
@@ -3427,7 +3442,7 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
 
    DWORD br = 0;
    if (!DeviceIoControl(h, IOCTL_AVD_GET_CAPS, NULL, 0, &dec->caps, sizeof(dec->caps), &br, NULL) ||
-       !dec->caps.Ready || !dec->caps.QfwActive ||
+       br < sizeof(dec->caps) || !avd_caps_is_ready(&dec->caps) ||
        !profile_supported_by_caps(p, &dec->caps)) {
       if (owns_handle)
          CloseHandle(h);

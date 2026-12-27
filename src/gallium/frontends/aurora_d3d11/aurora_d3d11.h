@@ -47,6 +47,14 @@ extern bool agx_d3dkmt_enumerate_adapters_ex(
 extern bool agx_d3dkmt_adapter_identity_matches(
    const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
    uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+extern bool agx_d3dkmt_resolve_unique_adapter_luid(
+   const struct agx_d3dkmt_adapter_desc *descs, uint32_t count,
+   uint32_t chip_id, uint32_t gpu_generation, uint32_t gpu_variant,
+   uint32_t gpu_revision, struct agx_kmt_luid *luid_out);
+extern bool agx_d3dkmt_adapter_matches_luid_or_identity(
+   const struct agx_d3dkmt_adapter_desc *cand, bool has_luid,
+   struct agx_kmt_luid luid, bool has_identity, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
 extern uint32_t agx_d3dkmt_d3d11_gpuva_bits(bool has_identity,
                                             uint32_t gpu_generation);
 
@@ -228,6 +236,8 @@ struct aurora_adapter {
    PFND3DDDI_QUERYADAPTERINFOCB query_adapter_info;
    struct aurora_agxw_adapter_identity identity;
    bool identity_valid;
+   struct agx_kmt_luid luid;
+   bool luid_valid;
 };
 
 struct aurora_resource {

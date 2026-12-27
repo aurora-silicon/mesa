@@ -682,22 +682,30 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       struct hk_physical_device *cand = hk_physical_device_from_handle(pds[i]);
       cands[i] = (struct agx_d3dkmt_pdev_candidate){
          .is_d3dkmt = cand->d3dkmt,
+         .has_luid = cand->d3dkmt,
+         .luid = cand->adapter_luid,
          .chip_id = cand->dev.params.chip_id,
          .gpu_generation = cand->dev.params.gpu_generation,
          .gpu_variant = cand->dev.params.gpu_variant,
          .gpu_revision = cand->dev.params.gpu_revision,
       };
    }
+   const bool has_luid = dev->adapter && dev->adapter->has_luid;
+   const struct agx_kmt_luid adapter_luid =
+      has_luid ? dev->adapter->luid : (struct agx_kmt_luid){0, 0};
    const bool has_identity = dev->adapter && dev->adapter->has_identity;
-   int chosen = agx_d3dkmt_select_pdev(
-      cands, pd_count, has_identity,
+   int chosen = agx_d3dkmt_select_pdev_luid(
+      cands, pd_count, has_luid, adapter_luid, has_identity,
       has_identity ? dev->adapter->identity.chip_id : 0u,
       has_identity ? dev->adapter->identity.gpu_generation : 0u,
       has_identity ? dev->adapter->identity.gpu_variant : 0u,
       has_identity ? dev->adapter->identity.gpu_revision : 0u);
    if (chosen < 0) {
-      aurora_d3d12_log("No VkPhysicalDevice matches adapter identity "
-                       "chip=0x%04x gen=%u var=0x%02x rev=0x%02x (count=%u)",
+      aurora_d3d12_log("No VkPhysicalDevice matches adapter "
+                       "luid=%08x:%08x(valid=%d) chip=0x%04x gen=%u var=0x%02x "
+                       "rev=0x%02x (count=%u)",
+                       (unsigned)adapter_luid.HighPart,
+                       (unsigned)adapter_luid.LowPart, has_luid ? 1 : 0,
                        has_identity ? dev->adapter->identity.chip_id : 0u,
                        has_identity ? dev->adapter->identity.gpu_generation : 0u,
                        has_identity ? dev->adapter->identity.gpu_variant : 0u,
@@ -1319,6 +1327,10 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    caps->ext_ray_query = caps->ext_ray_query && f_rq.rayQuery != VK_FALSE;
    caps->ext_ray_tracing_pipeline =
       caps->ext_ray_tracing_pipeline && f_rtp.rayTracingPipeline != VK_FALSE;
+   caps->ext_rt_maintenance1 =
+      caps->ext_rt_maintenance1 &&
+      f_rtm1.rayTracingMaintenance1 != VK_FALSE &&
+      f_rtm1.rayTracingPipelineTraceRaysIndirect2 != VK_FALSE;
    caps->ext_float_controls2 =
       has_vk14 ? (f14.shaderFloatControls2 != VK_FALSE)
                : (caps->ext_float_controls2 && f_fc2.shaderFloatControls2 != VK_FALSE);
@@ -1953,18 +1965,19 @@ aurora_d3d12_GetSupportedVersions(
    return S_OK;
 }
 
-/* DXR Tier 1.1 (aurora_d3d12_rt.c, aurora_d3d12_rt_pipeline.c): native G15
- * only, gated on adapter->has_identity and opt-in AURORA_D3D12_DXR=1. Once a
- * device of this adapter is up without the Vulkan ray tracing pipeline, ray
- * query or ray tracing maintenance1 (indirect DispatchRays) features, DXR is
- * not reported. */
+/* DXR Tier 1.1 (aurora_d3d12_rt.c, aurora_d3d12_rt_pipeline.c): AGX3+
+ * (G15..G18) gated on adapter->has_identity, KMD RT feature support, and
+ * AURORA_D3D12_DXR (default on). Once a device of this adapter is up without
+ * the Vulkan ray tracing pipeline, ray query or ray tracing maintenance1
+ * (indirect DispatchRays) features, DXR is not reported. */
 static bool
 aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter)
 {
    if (!adapter ||
-       !agx_d3dkmt_d3d12_dxr_supported_pre_device(
+       !agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(
           adapter->has_identity, aurora_d3d12_dxr_env_enabled(),
-          adapter->identity.gpu_generation, adapter->identity.gpu_variant))
+          adapter->identity.gpu_generation, adapter->identity.gpu_variant,
+          adapter->identity.features))
       return false;
 
    bool ok = true;
@@ -1978,6 +1991,21 @@ aurora_d3d12_dxr_supported(const struct aurora_d3d12_adapter *adapter)
    }
    ReleaseSRWLockShared(&g_dev_table_lock);
    return ok;
+}
+
+static BOOL
+aurora_d3d12_barycentrics_supported(const struct aurora_d3d12_adapter *adapter)
+{
+   bool ok = true;
+   AcquireSRWLockShared(&g_dev_table_lock);
+   for (uint32_t i = 0; i < AURORA_MAX_DEVICES; i++) {
+      const struct aurora_d3d12_device *dev = g_dev_table[i];
+      if (dev && dev->adapter == adapter && dev->hk_ready &&
+          !dev->vk_caps.ext_barycentric)
+         ok = false;
+   }
+   ReleaseSRWLockShared(&g_dev_table_lock);
+   return ok ? TRUE : FALSE;
 }
 
 static bool
@@ -2369,7 +2397,7 @@ aurora_d3d12_GetCaps(
          D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
          D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
       o.ViewInstancingTier = D3D12DDI_VIEW_INSTANCING_TIER_1;
-      o.BarycentricsSupported = TRUE;
+      o.BarycentricsSupported = aurora_d3d12_barycentrics_supported(adapter);
       o.ReservedBufferPlacementSupported = FALSE;
       o.Deterministic64KBUndefinedSwizzle = FALSE;
       o.SRVOnlyTiledResourceTier3 = FALSE;
@@ -3244,11 +3272,28 @@ OpenAdapter12(D3D12DDIARG_OPENADAPTER *pOpenData)
           adapter->identity.version == AGXW_ADAPTER_IDENTITY_VERSION &&
           adapter->identity.struct_size == sizeof(adapter->identity)) {
          adapter->has_identity = true;
-         aurora_d3d12_log("OpenAdapter12 AGXW chip=0x%x gen=%u var=%u rev=%u",
+         struct agx_d3dkmt_adapter_desc descs[8];
+         uint32_t desc_count = 0;
+         if (agx_d3dkmt_enumerate_adapters_ex(descs, ARRAY_SIZE(descs),
+                                              &desc_count)) {
+            uint32_t n = desc_count < ARRAY_SIZE(descs)
+                            ? desc_count
+                            : (uint32_t)ARRAY_SIZE(descs);
+            adapter->has_luid = agx_d3dkmt_resolve_unique_adapter_luid(
+               descs, n, adapter->identity.chip_id,
+               adapter->identity.gpu_generation,
+               adapter->identity.gpu_variant,
+               adapter->identity.gpu_revision, &adapter->luid);
+         }
+         aurora_d3d12_log("OpenAdapter12 AGXW chip=0x%x gen=%u var=%u rev=%u "
+                          "luid=%08x:%08x(valid=%d)",
                           adapter->identity.chip_id,
                           adapter->identity.gpu_generation,
                           adapter->identity.gpu_variant,
-                          adapter->identity.gpu_revision);
+                          adapter->identity.gpu_revision,
+                          (unsigned)adapter->luid.HighPart,
+                          (unsigned)adapter->luid.LowPart,
+                          adapter->has_luid ? 1 : 0);
       }
    }
 

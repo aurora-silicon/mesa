@@ -2175,35 +2175,69 @@ agx_d3dkmt_bridge_install_direct(struct agx_d3dkmt_winsys *ws,
 bool
 agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 {
-   static const char *const kBridgeModules[] = {
-      AURORA_GPU_BRIDGE_MODULE,
-      "AuroraD3D11Triton_arm64.dll",
-      "AuroraD3D11Triton_ec.dll",
-      "AuroraD3D11Triton_x86.dll",
-   };
+#if defined(__arm64ec__) || defined(_M_ARM64EC)
+   const enum agx_d3dkmt_bridge_arch arch = AGX_D3DKMT_BRIDGE_ARCH_ARM64EC;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+   const enum agx_d3dkmt_bridge_arch arch = AGX_D3DKMT_BRIDGE_ARCH_ARM64;
+#elif defined(__i386__) || defined(_M_IX86)
+   const enum agx_d3dkmt_bridge_arch arch = AGX_D3DKMT_BRIDGE_ARCH_X86;
+#else
+   const enum agx_d3dkmt_bridge_arch arch = AGX_D3DKMT_BRIDGE_ARCH_OTHER;
+#endif
+   const char *bridge_modules[4];
+   const size_t module_count = agx_d3dkmt_bridge_module_names(
+      arch, AURORA_GPU_BRIDGE_MODULE, bridge_modules);
+
    HMODULE umd = NULL;
-   for (unsigned i = 0; i < ARRAY_SIZE(kBridgeModules); ++i) {
-      if (GetModuleHandleExA(0, kBridgeModules[i], &umd))
-         break;
+   PFN_AuroraGpuBridgeAcquire acquire_current = NULL;
+   PFN_AuroraGpuBridgeAcquire acquire_single = NULL;
+   PFN_AuroraGpuResourceBridgeAcquire resource_acquire = NULL;
+   PFN_AuroraGpuResourceBridgeComplete resource_complete = NULL;
+   bool saw_loaded_module = false;
+
+   for (size_t i = 0; i < module_count; ++i) {
+      HMODULE cand = NULL;
+      if (!GetModuleHandleExA(0, bridge_modules[i], &cand))
+         continue;
+      saw_loaded_module = true;
+
+      PFN_AuroraGpuBridgeAcquire cand_current =
+         (PFN_AuroraGpuBridgeAcquire)(void *)GetProcAddress(
+            cand, "AuroraGpuBridgeAcquireCurrentThread");
+      PFN_AuroraGpuBridgeAcquire cand_single =
+         (PFN_AuroraGpuBridgeAcquire)(void *)GetProcAddress(
+            cand, "AuroraGpuBridgeAcquireSingleActive");
+      PFN_AuroraGpuResourceBridgeAcquire cand_res_acquire =
+         (PFN_AuroraGpuResourceBridgeAcquire)(void *)GetProcAddress(
+            cand, "AuroraGpuResourceBridgeAcquireCurrentThread");
+      PFN_AuroraGpuResourceBridgeComplete cand_res_complete =
+         (PFN_AuroraGpuResourceBridgeComplete)(void *)GetProcAddress(
+            cand, "AuroraGpuResourceBridgeCompleteCurrentThread");
+
+      /* Skip loaded forwarder/shim modules that do not export the bridge
+       * surface (e.g. an ARM64X forwarder loaded beside Triton_{arm64,ec}). */
+      if ((cand_current == NULL && cand_single == NULL) ||
+          cand_res_acquire == NULL || cand_res_complete == NULL) {
+         FreeLibrary(cand);
+         continue;
+      }
+
+      umd = cand;
+      acquire_current = cand_current;
+      acquire_single = cand_single;
+      resource_acquire = cand_res_acquire;
+      resource_complete = cand_res_complete;
+      break;
    }
    if (umd == NULL) {
-      fprintf(stderr, "agx_d3dkmt_bridge: %s not loaded in this process\n",
-              AURORA_GPU_BRIDGE_MODULE);
+      fprintf(stderr,
+              "agx_d3dkmt_bridge: %s%s\n",
+              AURORA_GPU_BRIDGE_MODULE,
+              saw_loaded_module
+                 ? " loaded without required AuroraGpuBridge exports"
+                 : " (or arch-suffixed Triton module) not loaded in this process");
       return false;
    }
-
-   PFN_AuroraGpuBridgeAcquire acquire_current =
-      (PFN_AuroraGpuBridgeAcquire)(void *)GetProcAddress(
-         umd, "AuroraGpuBridgeAcquireCurrentThread");
-   PFN_AuroraGpuBridgeAcquire acquire_single =
-      (PFN_AuroraGpuBridgeAcquire)(void *)GetProcAddress(
-         umd, "AuroraGpuBridgeAcquireSingleActive");
-   PFN_AuroraGpuResourceBridgeAcquire resource_acquire =
-      (PFN_AuroraGpuResourceBridgeAcquire)(void *)GetProcAddress(
-         umd, "AuroraGpuResourceBridgeAcquireCurrentThread");
-   PFN_AuroraGpuResourceBridgeComplete resource_complete =
-      (PFN_AuroraGpuResourceBridgeComplete)(void *)GetProcAddress(
-         umd, "AuroraGpuResourceBridgeCompleteCurrentThread");
 
    AuroraGpuBridge b = {
       .struct_size = sizeof(b),
@@ -2214,7 +2248,7 @@ agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
     * last resort for the lone-device case and safely returns 0 when ambiguous. */
    int ok = (acquire_current != NULL && acquire_current(&b)) ||
             (acquire_single != NULL && acquire_single(&b));
-   if (!ok || resource_acquire == NULL || resource_complete == NULL) {
+   if (!ok) {
       fprintf(stderr, "agx_d3dkmt_bridge: no runtime bridge published for this "
                       "thread (ABI/version mismatch or device not creating)\n");
       FreeLibrary(umd);

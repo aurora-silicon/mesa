@@ -1068,10 +1068,27 @@ _Static_assert(sizeof(struct agx_d3dkmt_video_complete_escape) == 40,
 #endif
 
 /* -------------------------------------------------------------------------
- * Multi-adapter identity matching & D3D11/D3D12 pre-device capability gating.
+ * Multi-adapter identity/LUID matching, Triton bridge probe ordering,
+ * D3D11/D3D12 pre-device capability gating, and AppleAvd revision helpers.
  * ------------------------------------------------------------------------- */
+enum agx_d3dkmt_bridge_arch {
+   AGX_D3DKMT_BRIDGE_ARCH_ARM64 = 0,
+   AGX_D3DKMT_BRIDGE_ARCH_ARM64EC = 1,
+   AGX_D3DKMT_BRIDGE_ARCH_X86 = 2,
+   AGX_D3DKMT_BRIDGE_ARCH_OTHER = 3,
+};
+
+/* Populate the ordered Triton bridge DLL probe list (4 entries): base module
+ * first (preserving single-DLL Triton installs), followed by the active
+ * architecture's suffixed DLL before cross-arch fallbacks. */
+size_t agx_d3dkmt_bridge_module_names(enum agx_d3dkmt_bridge_arch arch,
+                                      const char *base_module,
+                                      const char *out_names[4]);
+
 struct agx_d3dkmt_pdev_candidate {
    bool is_d3dkmt;
+   bool has_luid;
+   struct agx_kmt_luid luid;
    uint32_t chip_id;
    uint32_t gpu_generation;
    uint32_t gpu_variant;
@@ -1082,11 +1099,36 @@ bool agx_d3dkmt_adapter_identity_matches(
    const struct agx_d3dkmt_adapter_desc *cand, uint32_t chip_id,
    uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
 
+/* Resolve the adapter LUID when exactly one enumerated Apple AGX render
+ * adapter matches the validated identity tuple. Returns false when zero or
+ * multiple adapters match (never guesses an ambiguous LUID). */
+bool agx_d3dkmt_resolve_unique_adapter_luid(
+   const struct agx_d3dkmt_adapter_desc *descs, uint32_t count,
+   uint32_t chip_id, uint32_t gpu_generation, uint32_t gpu_variant,
+   uint32_t gpu_revision, struct agx_kmt_luid *luid_out);
+
+/* Match an enumerated D3DKMT adapter by exact LUID when has_luid is true and
+ * by full identity tuple when has_identity is true (requiring both when both
+ * are present). Admits any non-NULL candidate when neither is present. */
+bool agx_d3dkmt_adapter_matches_luid_or_identity(
+   const struct agx_d3dkmt_adapter_desc *cand, bool has_luid,
+   struct agx_kmt_luid luid, bool has_identity, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision);
+
 /* Select matching physical device index in [0, count), or -1 if none matches.
- * When has_identity is true, requires full (chip_id, gpu_generation,
- * gpu_variant, gpu_revision) match, preferring is_d3dkmt candidates, and fails
- * closed (-1) if none matches. When has_identity is false, prefers the first
- * is_d3dkmt candidate and falls back to index 0. */
+ * When has_luid is true, requires exact LUID match (plus full identity tuple
+ * match when has_identity is also true), preferring is_d3dkmt candidates and
+ * failing closed (-1) if none matches. When has_luid is false and has_identity
+ * is true, requires full (chip_id, gpu_generation, gpu_variant, gpu_revision)
+ * match, preferring is_d3dkmt candidates, and fails closed (-1) if none
+ * matches. When neither is true, prefers the first is_d3dkmt candidate and
+ * falls back to index 0. */
+int agx_d3dkmt_select_pdev_luid(const struct agx_d3dkmt_pdev_candidate *cands,
+                                uint32_t count, bool has_luid,
+                                struct agx_kmt_luid luid, bool has_identity,
+                                uint32_t chip_id, uint32_t gpu_generation,
+                                uint32_t gpu_variant, uint32_t gpu_revision);
+
 int agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
                            uint32_t count, bool has_identity,
                            uint32_t chip_id, uint32_t gpu_generation,
@@ -1110,12 +1152,28 @@ bool agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity,
                                                uint32_t gpu_generation,
                                                uint32_t gpu_variant);
 
+bool agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(bool has_identity,
+                                                  bool env_enabled,
+                                                  uint32_t gpu_generation,
+                                                  uint32_t gpu_variant,
+                                                  uint64_t kmd_features);
+
 /* Honest D3D12 ProgrammableSamplePositionsTier gating matching Honeykrisp's
  * hk_dev_has_sample_locations(): pre-G18 adapters (G13..G17) unconditionally
  * support Tier 1; G18+ requires AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS. */
 bool agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
                                                  uint32_t gpu_generation,
                                                  uint64_t kmd_features);
+
+/* AppleAvd hardware revision start-flag and readiness helpers matching
+ * AppleAvdIoctl.h across pre-Rev4 (M1/M2) and Rev4+ (M3/M4/M5/M6) hardware. */
+#define AGX_AVD_OP_EXEC_START_REV1 (1u << 8)
+#define AGX_AVD_OP_EXEC_START_REV4 (1u << 9)
+#define AGX_AVD_QUIRK_DIRECT_HOST  (1u << 6)
+
+uint32_t agx_d3dkmt_avd_exec_start_flag(uint32_t hw_version);
+bool agx_d3dkmt_avd_caps_ready(uint32_t ready, uint32_t qfw_active,
+                               uint32_t quirks);
 
 /* Minimum sizes for opting private CPU-mappable WDDM allocations into native
  * D3DKMT_CREATEALLOCATIONFLAGS.WriteWatch dirty-page tracking. Smaller BOs fit

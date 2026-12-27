@@ -55,6 +55,9 @@
 
 #include "aurora_d3d12.h"
 
+#if !defined(AURORA_D3D12_HAVE_DXIL_SPIRV) || !AURORA_D3D12_HAVE_DXIL_SPIRV
+#error "AuroraD3D12 requires dxil-spirv (-Daurora-d3d12-dxil-spirv-inc and -Daurora-d3d12-dxil-spirv-libdir)"
+#endif
 #include <dxil_spirv_c.h>
 #include <stdlib.h>
 #include <string.h>

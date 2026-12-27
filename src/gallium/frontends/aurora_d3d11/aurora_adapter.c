@@ -1267,9 +1267,9 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
                            : (uint32_t)ARRAY_SIZE(adapters);
    uint32_t matched_count = 0;
    for (uint32_t i = 0; i < try_count && !dev->screen; ++i) {
-      if (adapter->identity_valid &&
-          !agx_d3dkmt_adapter_identity_matches(
-             &adapters[i], adapter->identity.chip_id,
+      if (!agx_d3dkmt_adapter_matches_luid_or_identity(
+             &adapters[i], adapter->luid_valid, adapter->luid,
+             adapter->identity_valid, adapter->identity.chip_id,
              adapter->identity.gpu_generation,
              adapter->identity.gpu_variant,
              adapter->identity.gpu_revision))
@@ -1279,9 +1279,14 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
          agx_screen_create_d3dkmt(&adapters[i].luid, &dev->bridge_slot->bridge);
    }
    if (!dev->screen) {
-      if (adapter->identity_valid && matched_count == 0) {
+      if ((adapter->luid_valid || adapter->identity_valid) &&
+          matched_count == 0) {
          aurora_log_err("CreateDevice: no D3DKMT adapter matches runtime "
-                        "identity chip=0x%04x gen=%u var=0x%02x rev=0x%02x",
+                        "luid=%08x:%08x(valid=%d) chip=0x%04x gen=%u "
+                        "var=0x%02x rev=0x%02x",
+                        (unsigned)adapter->luid.HighPart,
+                        (unsigned)adapter->luid.LowPart,
+                        adapter->luid_valid ? 1 : 0,
                         adapter->identity.chip_id,
                         adapter->identity.gpu_generation,
                         adapter->identity.gpu_variant,
@@ -1292,7 +1297,8 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       aurora_bridge_slot_release(dev->bridge_slot);
       dev->bridge_slot = NULL;
       glsl_type_singleton_decref();
-      return (adapter->identity_valid && matched_count == 0)
+      return ((adapter->luid_valid || adapter->identity_valid) &&
+              matched_count == 0)
                 ? DXGI_ERROR_UNSUPPORTED
                 : E_FAIL;
    }
@@ -1581,6 +1587,19 @@ adapter_create_common(D3D10DDIARG_OPENADAPTER *pOpenData)
           adapter->identity.struct_size == sizeof(adapter->identity)) {
          adapter->identity_valid = true;
          g_adapter_identity_seen = true;
+         struct agx_d3dkmt_adapter_desc descs[8];
+         uint32_t desc_count = 0;
+         if (agx_d3dkmt_enumerate_adapters_ex(descs, ARRAY_SIZE(descs),
+                                              &desc_count)) {
+            uint32_t n = desc_count < ARRAY_SIZE(descs)
+                            ? desc_count
+                            : (uint32_t)ARRAY_SIZE(descs);
+            adapter->luid_valid = agx_d3dkmt_resolve_unique_adapter_luid(
+               descs, n, adapter->identity.chip_id,
+               adapter->identity.gpu_generation,
+               adapter->identity.gpu_variant,
+               adapter->identity.gpu_revision, &adapter->luid);
+         }
          if (adapter->identity.features & AURORA_AGXW_FEAT_GATE_POLICY) {
             g_kmd_sw_umd     = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_UMD) != 0;
             g_kmd_sw_all     = (adapter->identity.features & AURORA_AGXW_FEAT_D3D11_ALL) != 0;

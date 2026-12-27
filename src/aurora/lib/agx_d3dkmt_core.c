@@ -1293,8 +1293,48 @@ agx_d3dkmt_query_vm_status(uint64_t published_features, uint32_t group,
 }
 
 /* -------------------------------------------------------------------------
- * Multi-adapter identity matching & D3D11/D3D12 pre-device capability gating.
+ * Multi-adapter identity/LUID matching, Triton bridge probe ordering,
+ * D3D11/D3D12 pre-device capability gating, and AppleAvd revision helpers.
  * ------------------------------------------------------------------------- */
+size_t
+agx_d3dkmt_bridge_module_names(enum agx_d3dkmt_bridge_arch arch,
+                               const char *base_module,
+                               const char *out_names[4])
+{
+   if (out_names == NULL)
+      return 0u;
+
+   out_names[0] = (base_module != NULL && base_module[0] != '\0')
+                     ? base_module
+                     : "AuroraD3D11Triton.dll";
+   switch (arch) {
+   case AGX_D3DKMT_BRIDGE_ARCH_ARM64EC:
+      out_names[1] = "AuroraD3D11Triton_ec.dll";
+      out_names[2] = "AuroraD3D11Triton_arm64.dll";
+      out_names[3] = "AuroraD3D11Triton_x86.dll";
+      break;
+   case AGX_D3DKMT_BRIDGE_ARCH_X86:
+      out_names[1] = "AuroraD3D11Triton_x86.dll";
+      out_names[2] = "AuroraD3D11Triton_ec.dll";
+      out_names[3] = "AuroraD3D11Triton_arm64.dll";
+      break;
+   case AGX_D3DKMT_BRIDGE_ARCH_ARM64:
+   case AGX_D3DKMT_BRIDGE_ARCH_OTHER:
+   default:
+      out_names[1] = "AuroraD3D11Triton_arm64.dll";
+      out_names[2] = "AuroraD3D11Triton_ec.dll";
+      out_names[3] = "AuroraD3D11Triton_x86.dll";
+      break;
+   }
+   return 4u;
+}
+
+static bool
+luid_equal(struct agx_kmt_luid a, struct agx_kmt_luid b)
+{
+   return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
 static bool
 identity_tuple_matches(uint32_t a_chip, uint32_t a_gen, uint32_t a_var,
                        uint32_t a_rev, uint32_t b_chip, uint32_t b_gen,
@@ -1319,19 +1359,66 @@ agx_d3dkmt_adapter_identity_matches(
                                  gpu_revision);
 }
 
+bool
+agx_d3dkmt_resolve_unique_adapter_luid(
+   const struct agx_d3dkmt_adapter_desc *descs, uint32_t count,
+   uint32_t chip_id, uint32_t gpu_generation, uint32_t gpu_variant,
+   uint32_t gpu_revision, struct agx_kmt_luid *luid_out)
+{
+   if (descs == NULL || luid_out == NULL || count == 0u)
+      return false;
+
+   uint32_t matches = 0u;
+   struct agx_kmt_luid matched = {0, 0};
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!agx_d3dkmt_adapter_identity_matches(
+             &descs[i], chip_id, gpu_generation, gpu_variant, gpu_revision))
+         continue;
+      matches++;
+      if (matches > 1u)
+         return false;
+      matched = descs[i].luid;
+   }
+   if (matches != 1u)
+      return false;
+   *luid_out = matched;
+   return true;
+}
+
+bool
+agx_d3dkmt_adapter_matches_luid_or_identity(
+   const struct agx_d3dkmt_adapter_desc *cand, bool has_luid,
+   struct agx_kmt_luid luid, bool has_identity, uint32_t chip_id,
+   uint32_t gpu_generation, uint32_t gpu_variant, uint32_t gpu_revision)
+{
+   if (cand == NULL)
+      return false;
+   if (has_luid && !luid_equal(cand->luid, luid))
+      return false;
+   if (has_identity &&
+       !agx_d3dkmt_adapter_identity_matches(cand, chip_id, gpu_generation,
+                                            gpu_variant, gpu_revision))
+      return false;
+   return true;
+}
+
 int
-agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
-                       uint32_t count, bool has_identity,
-                       uint32_t chip_id, uint32_t gpu_generation,
-                       uint32_t gpu_variant, uint32_t gpu_revision)
+agx_d3dkmt_select_pdev_luid(const struct agx_d3dkmt_pdev_candidate *cands,
+                            uint32_t count, bool has_luid,
+                            struct agx_kmt_luid luid, bool has_identity,
+                            uint32_t chip_id, uint32_t gpu_generation,
+                            uint32_t gpu_variant, uint32_t gpu_revision)
 {
    if (cands == NULL || count == 0u)
       return -1;
 
-   if (has_identity) {
+   if (has_luid || has_identity) {
       int fallback_match = -1;
       for (uint32_t i = 0; i < count; ++i) {
-         if (!identity_tuple_matches(cands[i].chip_id, cands[i].gpu_generation,
+         if (has_luid && (!cands[i].has_luid || !luid_equal(cands[i].luid, luid)))
+            continue;
+         if (has_identity &&
+             !identity_tuple_matches(cands[i].chip_id, cands[i].gpu_generation,
                                      cands[i].gpu_variant,
                                      cands[i].gpu_revision, chip_id,
                                      gpu_generation, gpu_variant,
@@ -1350,6 +1437,18 @@ agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
          return (int)i;
    }
    return 0;
+}
+
+int
+agx_d3dkmt_select_pdev(const struct agx_d3dkmt_pdev_candidate *cands,
+                       uint32_t count, bool has_identity,
+                       uint32_t chip_id, uint32_t gpu_generation,
+                       uint32_t gpu_variant, uint32_t gpu_revision)
+{
+   const struct agx_kmt_luid zero_luid = {0, 0};
+   return agx_d3dkmt_select_pdev_luid(cands, count, false, zero_luid,
+                                      has_identity, chip_id, gpu_generation,
+                                      gpu_variant, gpu_revision);
 }
 
 uint32_t
@@ -1379,7 +1478,8 @@ agx_d3dkmt_d3d12_mesh_supported_pre_device(bool has_identity,
       return d3d12_is_native_g15_variant(gpu_variant);
 
    if (gpu_generation == 16u)
-      return (kmd_features & AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT) != 0u;
+      return d3d12_is_native_g15_variant(gpu_variant) &&
+             (kmd_features & AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT) != 0u;
 
    if (gpu_generation == 17u) {
       if (gpu_variant == 'P') {
@@ -1426,6 +1526,43 @@ agx_d3dkmt_d3d12_dxr_supported_pre_device(bool has_identity, bool env_enabled,
 }
 
 bool
+agx_d3dkmt_d3d12_dxr_supported_pre_device_ex(bool has_identity,
+                                             bool env_enabled,
+                                             uint32_t gpu_generation,
+                                             uint32_t gpu_variant,
+                                             uint64_t kmd_features)
+{
+   if (!agx_d3dkmt_d3d12_dxr_supported_pre_device(
+          has_identity, env_enabled, gpu_generation, gpu_variant))
+      return false;
+
+   /* G15 has both native GEN1 RT and a Win32 software RT fallback; G18+
+    * exposes the AGX3D RT pipeline path directly in Honeykrisp. */
+   if (gpu_generation == 15u || gpu_generation >= 18u)
+      return true;
+
+   /* G16 and G17P require GEN1 RT kernel features (matching
+    * hk_g17p_rt_enabled()). */
+   if (gpu_generation == 16u ||
+       (gpu_generation == 17u && gpu_variant == 'P')) {
+      const uint64_t gen1_rt =
+         AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |
+         AGX_D3DKMT_G17_FEATURE_RENDER_RAY_QUERY;
+      const uint64_t gen1_rq_res =
+         AGX_D3DKMT_G17_FEATURE_RAY_QUERY_RESOURCES |
+         AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |
+         AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |
+         AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES_V2 |
+         AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS;
+      return (kmd_features & gen1_rt) == gen1_rt ||
+             (kmd_features & gen1_rq_res) == gen1_rq_res;
+   }
+
+   /* M5 (G17G/S/C/D) requires COMPUTE_RESOURCES for hk_m5_rt_supported(). */
+   return (kmd_features & AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES) != 0u;
+}
+
+bool
 agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
                                             uint32_t gpu_generation,
                                             uint64_t kmd_features)
@@ -1435,6 +1572,21 @@ agx_d3dkmt_d3d12_sample_positions_supported(bool has_identity,
    if (gpu_generation >= 18u)
       return (kmd_features & AGX_D3DKMT_G17_FEATURE_G18_SAMPLE_LOCATIONS) != 0u;
    return true;
+}
+
+uint32_t
+agx_d3dkmt_avd_exec_start_flag(uint32_t hw_version)
+{
+   if (hw_version != 0u && (hw_version >> 16) < 4u)
+      return AGX_AVD_OP_EXEC_START_REV1;
+   return AGX_AVD_OP_EXEC_START_REV4;
+}
+
+bool
+agx_d3dkmt_avd_caps_ready(uint32_t ready, uint32_t qfw_active, uint32_t quirks)
+{
+   return ready != 0u &&
+          (qfw_active != 0u || (quirks & AGX_AVD_QUIRK_DIRECT_HOST) != 0u);
 }
 
 bool
