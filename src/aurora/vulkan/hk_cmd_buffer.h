@@ -3714,6 +3714,30 @@ struct hk_cs {
     * or shader binding table (trace_rays_addr != 0), or at stream close.
     * Cleared on any strong CDM flush. */
    bool pending_memory_read_flush;
+   /* Snapshotted when pending_memory_read_flush is armed
+    * (hk_cdm_arm_pending_memory_read()) so launches recorded after the barrier
+    * do not retroactively dirty an earlier barrier's scope, and synthetic
+    * callers that arm pending_memory_read_flush directly fail closed
+    * (!pending_memory_read_desc_checked):
+    * - pending_memory_read_desc_dirty: an unproven/buffer-writing launch ran
+    *   before the MEMORY_READ barrier (must flush before buffer_active != 0).
+    * - pending_memory_read_non_desc_xfer: a tracked private non-descriptor
+    *   buffer transfer ran before the barrier (safe while
+    *   dev->host_alias.dynamic && live_desc_buffer_mem_aliases == 0).
+    * - pending_memory_read_opt_img: an optimal-image-only compute shader ran
+    *   before the barrier (safe while hk_cmd_no_linear_image_alias(dev)). */
+   bool pending_memory_read_desc_checked;
+   bool pending_memory_read_desc_dirty;
+   bool pending_memory_read_non_desc_xfer;
+   bool pending_memory_read_opt_img;
+   /* AGX3 CDM: count of launches from the start of this stream (or since the
+    * last strong flush) proven not to write descriptor-buffer memory
+    * (non-buffer-writing compute shaders or tracked private non-descriptor
+    * pure-buffer global-store transfers). Any launch path that does not prove
+    * itself clean leaves desc_buf_clean_cmds < stats.cmds and fails closed. */
+   uint32_t desc_buf_clean_cmds;
+   bool has_unflushed_non_desc_xfer_write;
+   bool has_unflushed_opt_img_write;
    /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
     * indirect command reads (hk_dependency_covers_indirect_read()) ran while
     * prior stream writes were not yet behind a wide-visibility flush
@@ -5397,6 +5421,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->pending_memory_read_desc_checked = false;
+      a->pending_memory_read_desc_dirty = false;
+      a->pending_memory_read_non_desc_xfer = false;
+      a->pending_memory_read_opt_img = false;
+      a->has_unflushed_non_desc_xfer_write = false;
+      a->has_unflushed_opt_img_write = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -5448,6 +5478,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_memory_read_flush = false;
+      a->pending_memory_read_desc_checked = false;
+      a->pending_memory_read_desc_dirty = false;
+      a->pending_memory_read_non_desc_xfer = false;
+      a->pending_memory_read_opt_img = false;
+      a->has_unflushed_non_desc_xfer_write = false;
+      a->has_unflushed_opt_img_write = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
@@ -5556,6 +5592,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
+   a->desc_buf_clean_cmds =
+      (a->current == a->strong_flush_end) ? a->stats.cmds : 0;
    a->stats.flushes += b->stats.flushes;
    a->stats.robust_index_draws += b->stats.robust_index_draws;
    a->stats.robust_index_dispatches += b->stats.robust_index_dispatches;
@@ -6000,6 +6038,7 @@ struct hk_xfer_overlap {
 struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
+   bool dst_may_alias_desc_buf;
    bool crossed_barrier;
    bool hoist_unsafe;
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
@@ -6671,6 +6710,9 @@ struct hk_cmd_buffer {
        * independent uploads can skip a deferred TRANSFER -> non-TRANSFER flush. */
       bool xfer_upload_recording;
       bool xfer_global_store_recording;
+      /* Scoped around pure-buffer transfers whose destination VkBuffer is a
+       * tracked private non-descriptor buffer (hk_buffer_is_non_desc_for_cdm()). */
+      bool xfer_dst_non_desc_buf;
 
       /* Scoped around a buffer copy or fill when each of its buffers has one
        * GPU address only (hk_buffer_has_one_address()). */
@@ -7161,6 +7203,10 @@ struct hk_cmd_buffer {
     * an optimal image dispatch or buffer-only barrier assuming
     * dev->live_linear_image_buffer_aliases == 0. */
    bool linear_img_deferred_ro_tex;
+   /* True if this command buffer deferred a descriptor-buffer MEMORY_READ
+    * visibility flush across a tracked private non-descriptor buffer transfer
+    * assuming dev->live_desc_buffer_mem_aliases == 0. */
+   bool desc_buf_deferred_mem_read;
    struct list_head alias_link;
 
    /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
@@ -7658,13 +7704,59 @@ hk_cmd_xfer_one_address(const struct hk_cmd_buffer *cmd)
           !cmd->state.deferred_clear_flushing;
 }
 
+/* Reset per-stream descriptor-buffer write and MEMORY_READ dirtiness state
+ * after a strong CDM flush covering all launches recorded so far. */
+static inline void
+hk_cdm_clear_desc_buf_state(struct hk_cs *cs)
+{
+   cs->desc_buf_clean_cmds = cs->stats.cmds;
+   cs->has_unflushed_non_desc_xfer_write = false;
+   cs->has_unflushed_opt_img_write = false;
+   cs->pending_memory_read_desc_checked = false;
+   cs->pending_memory_read_desc_dirty = false;
+   cs->pending_memory_read_non_desc_xfer = false;
+   cs->pending_memory_read_opt_img = false;
+}
+
+/* Arm pending_memory_read_flush while snapshotting whether any unflushed
+ * launch preceding this barrier could have written descriptor-buffer memory. */
+static inline void
+hk_cdm_arm_pending_memory_read(struct hk_cs *cs)
+{
+   cs->pending_memory_read_flush = true;
+   cs->pending_memory_read_desc_checked = true;
+   if (cs->desc_buf_clean_cmds != cs->stats.cmds)
+      cs->pending_memory_read_desc_dirty = true;
+   if (cs->has_unflushed_non_desc_xfer_write)
+      cs->pending_memory_read_non_desc_xfer = true;
+   if (cs->has_unflushed_opt_img_write)
+      cs->pending_memory_read_opt_img = true;
+}
+
+/* Counts a launch prepared with hk_agx3_prepare_cdm_launch(), optionally
+ * advancing desc_buf_clean_cmds when the launch is proven not to write a
+ * descriptor buffer directly. */
+static inline void
+hk_cdm_count_launch_desc(struct hk_cs *cs, bool one_address, bool desc_clean,
+                         bool non_desc_xfer, bool opt_img)
+{
+   if (one_address && cs->one_address_cmds == cs->stats.cmds)
+      cs->one_address_cmds++;
+   if (desc_clean && cs->desc_buf_clean_cmds == cs->stats.cmds) {
+      cs->desc_buf_clean_cmds++;
+      if (non_desc_xfer)
+         cs->has_unflushed_non_desc_xfer_write = true;
+      if (opt_img)
+         cs->has_unflushed_opt_img_write = true;
+   }
+   cs->stats.cmds++;
+}
+
 /* Counts a launch prepared with hk_agx3_prepare_cdm_launch(). */
 static inline void
 hk_cdm_count_launch(struct hk_cs *cs, bool one_address)
 {
-   if (one_address && cs->one_address_cmds == cs->stats.cmds)
-      cs->one_address_cmds++;
-   cs->stats.cmds++;
+   hk_cdm_count_launch_desc(cs, one_address, false, false, false);
 }
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
@@ -12226,6 +12318,92 @@ hk_cmd_no_linear_image_alias(const struct hk_device *dev)
              dev->vk.enabled_extensions.EXT_descriptor_buffer));
 }
 
+/* Whether a deferred MEMORY_READ barrier still needs a strong CDM flush before
+ * a VK_EXT_descriptor_buffer launch (buffer_active != 0). Fails closed on any
+ * unproven/buffer-writing launch, direct pending_memory_read_flush override,
+ * live descriptor-buffer/non-descriptor-buffer memory alias (or non-dynamic
+ * host_alias for non-descriptor transfers), or live linear-image/buffer alias
+ * for optimal-image-only shaders. */
+static inline bool
+hk_cdm_pending_memory_read_needs_desc_flush(const struct hk_device *dev,
+                                            const struct hk_cs *cs)
+{
+   if (!cs->pending_memory_read_flush)
+      return false;
+   if (!cs->pending_memory_read_desc_checked ||
+       cs->pending_memory_read_desc_dirty)
+      return true;
+   if (cs->pending_memory_read_non_desc_xfer &&
+       (!dev->host_alias.dynamic ||
+        p_atomic_read(&dev->live_desc_buffer_mem_aliases) > 0))
+      return true;
+   if (cs->pending_memory_read_opt_img && !hk_cmd_no_linear_image_alias(dev))
+      return true;
+   return false;
+}
+
+/* Mark command-buffer patch-site flags when a VK_EXT_descriptor_buffer launch
+ * skips pending_memory_read_flush relying on dynamic alias tracking. */
+static inline void
+hk_cdm_note_deferred_desc_mem_read(struct hk_cmd_buffer *cmd,
+                                   const struct hk_device *dev,
+                                   const struct hk_cs *cs)
+{
+   if (!dev->host_alias.dynamic)
+      return;
+   if (cs->pending_memory_read_non_desc_xfer)
+      cmd->desc_buf_deferred_mem_read = true;
+   if (cs->pending_memory_read_opt_img)
+      cmd->linear_img_deferred_ro_tex = true;
+}
+
+/* Classify whether a compute launch is proven not to write descriptor-buffer
+ * memory directly:
+ * - Tracked private non-descriptor pure-buffer global-store transfers
+ *   (guarded against memory aliasing by dev->live_desc_buffer_mem_aliases).
+ * - Non-meta compute shaders with writes_optimal_images_only (guarded against
+ *   linear-image/buffer aliasing by hk_cmd_no_linear_image_alias()).
+ * - Non-meta read-only compute shaders (no external memory writes, no image or
+ *   texel-buffer writes, no global atomics, no physical writes, no RT).
+ * All other launches fail closed. */
+static inline void
+hk_cdm_classify_launch_desc_clean(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_shader *s, bool internal,
+                                  bool writes_images, bool *desc_clean_out,
+                                  bool *non_desc_xfer_out, bool *opt_img_out)
+{
+   *desc_clean_out = false;
+   *non_desc_xfer_out = false;
+   *opt_img_out = false;
+   if (internal || cmd->state.as_build_recording ||
+       cmd->state.deferred_clear_flushing)
+      return;
+   if (cmd->in_meta) {
+      if (cmd->state.xfer_global_store_recording &&
+          cmd->state.xfer_dst_non_desc_buf && !writes_images &&
+          cmd->sync.xfer_depth > 0 && cmd->sync.xfer_dst.img_bloom_known &&
+          cmd->sync.xfer_dst.img_bloom == 0) {
+         *desc_clean_out = true;
+         *non_desc_xfer_out = true;
+      }
+      return;
+   }
+   if (!s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.writes_texel_buffers || s->b.info.uses_ray_traversal ||
+       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0)
+      return;
+   if (s->info.writes_optimal_images_only) {
+      *desc_clean_out = true;
+      *opt_img_out = true;
+      return;
+   }
+   if (!s->info.writes_external_memory && !s->info.writes_images &&
+       !s->b.info.uses_global_atomics && cmd->state.cs.shader &&
+       cmd->state.cs.shader->cover_no_physical_writes) {
+      *desc_clean_out = true;
+   }
+}
+
 /* Ensure space before hk_cdm_visibility_flush() / hk_cdm_cache_flush() /
  * hk_cdm_publish_flush() without rolling over to a new chunk when the flush
  * upgrades or elides the trailing barrier record in place. */
@@ -12484,6 +12662,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->pending_ssbo_image_flush = false;
    cs->pending_indirect_arg_flush = false;
    cs->pending_memory_read_flush = false;
+   hk_cdm_clear_desc_buf_state(cs);
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {

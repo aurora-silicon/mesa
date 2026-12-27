@@ -110,6 +110,15 @@ struct hk_buffer {
    uint64_t linear_alias_hi;
    bool linear_alias_bounded;
 
+   /* Descriptor-buffer / non-descriptor-buffer memory-alias tracking on
+    * linear_alias_mem, guarded by hk_device::linear_alias_lock. */
+   bool is_desc_buffer;
+   bool desc_alias_untracked;
+   bool desc_alias_attached;
+   bool desc_alias_bounded;
+   struct list_head desc_alias_link;
+   struct uinterval_node desc_alias_node;
+
    struct hk_fa_cover_reject *cover_reject;
 
    /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
@@ -140,6 +149,13 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
 {
    hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
 }
+
+/* Buffer usage flags that allow a VkBuffer to back VK_EXT_descriptor_buffer
+ * bindings. */
+#define HK_DESC_BUFFER_USAGE_BITS                                             \
+   (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |                    \
+    VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |                     \
+    VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT)
 
 /* Buffer usages whose GPU accesses on a HOST_VISIBLE | HOST_COHERENT slab are
  * tracked either per-VA-range (transfers) or via bind/BDA hazard detection so

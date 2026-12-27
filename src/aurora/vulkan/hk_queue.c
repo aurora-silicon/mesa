@@ -20343,6 +20343,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
             hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
                                                submit->command_buffer_count);
+         if (unlikely(p_atomic_read(&dev->live_desc_buffer_mem_aliases) > 0))
+            hk_submit_patch_desc_buf_sites(dev, submit->command_buffers,
+                                           submit->command_buffer_count);
          if (unlikely(p_atomic_read(&dev->ro_shadow_live) != 0))
             hk_submit_patch_ro_shadow_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);

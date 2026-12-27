@@ -17949,14 +17949,40 @@ hk_nir_function_writes_external_memory(nir_function_impl *impl)
 {
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_intrinsic_writes_external_memory(nir_instr_as_intrinsic(instr)))
-            return true;
          if (instr->type == nir_instr_type_call) {
             nir_function *callee = nir_instr_as_call(instr)->callee;
-            if (callee->impl &&
+            if (!callee->impl ||
                 hk_nir_function_writes_external_memory(callee->impl))
                return true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_writes_external_memory(intr))
+            return true;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_agx:
+         case nir_intrinsic_global_atomic_agx:
+         case nir_intrinsic_global_atomic_swap_agx:
+            return true;
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_memcpy_deref: {
+            const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (!dst || !dst->modes ||
+                nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                           nir_var_mem_global))
+               return true;
+            break;
+         }
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "cmat_store") ||
+                strstr(name, "image_texel_address") ||
+                strstr(name, "image_deref_texel_address"))
+               return true;
+            break;
+         }
          }
       }
    }

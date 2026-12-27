@@ -296,6 +296,19 @@ struct hk_device_memory {
    struct rb_tree linear_alias_buf_tree;
    struct rb_tree linear_alias_img_tree;
 
+   /* Descriptor-buffer / non-descriptor-buffer 128B-quantized overlap tracking
+    * on this memory object, guarded by hk_device::linear_alias_lock.
+    * desc_buf_mem_aliased is true while this memory contributes +1 to
+    * hk_device::live_desc_buffer_mem_aliases. */
+   uint32_t bound_desc_buffers;
+   uint32_t bound_non_desc_buffers;
+   uint32_t desc_alias_unbounded_desc;
+   uint32_t desc_alias_unbounded_non_desc;
+   bool desc_buf_mem_aliased;
+   struct list_head desc_alias_desc_buffers;
+   struct rb_tree desc_alias_desc_tree;
+   struct rb_tree desc_alias_non_desc_tree;
+
    struct hk_memory_shader_reach shader_reach;
 
    struct hk_alias_range alias_range;
@@ -449,6 +462,10 @@ void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
                                              struct hk_device_memory *mem);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
+void hk_device_memory_note_desc_buffer_create(struct hk_device *dev,
+                                              struct hk_buffer *buffer,
+                                              bool conservative_untracked);
+bool hk_buffer_is_non_desc_for_cdm(const struct hk_buffer *buffer);
 void hk_device_memory_note_buffer_bind_range(struct hk_device *dev,
                                              struct hk_device_memory *mem,
                                              struct hk_buffer *buffer,

@@ -439,9 +439,12 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    simple_mtx_lock(&dev->host_alias.cmd_lock);
-   const bool scope = hk_cdm_alias_scope(dev) ||
-                      (cmd->linear_img_deferred_ro_tex &&
-                       p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0);
+   const bool scope =
+      hk_cdm_alias_scope(dev) ||
+      (cmd->linear_img_deferred_ro_tex &&
+       p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0) ||
+      (cmd->desc_buf_deferred_mem_read &&
+       p_atomic_read(&dev->live_desc_buffer_mem_aliases) > 0);
    if (!scope) {
       if (cmd->has_ro_shadow_sites && p_atomic_read(&dev->ro_shadow_live) != 0)
          hk_cmd_buffer_patch_ro_shadow_sites(cmd);
@@ -473,6 +476,7 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
    p_atomic_set(&cmd->ro_shadow_patched, 0);
    cmd->has_ro_shadow_sites = false;
    cmd->linear_img_deferred_ro_tex = false;
+   cmd->desc_buf_deferred_mem_read = false;
 }
 
 /* A command buffer's sites are written once, under host_alias.patch_lock
@@ -512,6 +516,29 @@ hk_device_patch_linear_image_sites(struct hk_device *dev)
       list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
                                &dev->host_alias.cmd_buffers, alias_link) {
          if (!cmd->linear_img_deferred_ro_tex)
+            continue;
+         hk_cmd_buffer_patch_alias_sites(cmd);
+         list_del(&cmd->alias_link);
+         /* After the words: a reset that sees 0 may release them. */
+         p_atomic_set(&cmd->alias_registered, 0);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+unsigned
+hk_device_patch_desc_buf_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                               &dev->host_alias.cmd_buffers, alias_link) {
+         if (!cmd->desc_buf_deferred_mem_read)
             continue;
          hk_cmd_buffer_patch_alias_sites(cmd);
          list_del(&cmd->alias_link);
@@ -610,6 +637,30 @@ hk_submit_patch_linear_image_sites(struct hk_device *dev,
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (void *)cmds[i];
       if (cmd->linear_img_deferred_ro_tex)
+         hk_cmd_buffer_patch_alias_sites(cmd);
+   }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_desc_buf_sites(struct hk_device *dev,
+                               struct vk_command_buffer *const *cmds,
+                               unsigned count)
+{
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = cmd->desc_buf_deferred_mem_read &&
+                  cmd->alias_sites.size &&
+                  !p_atomic_read(&cmd->alias_patched);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (void *)cmds[i];
+      if (cmd->desc_buf_deferred_mem_read)
          hk_cmd_buffer_patch_alias_sites(cmd);
    }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
@@ -5875,7 +5926,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
-            cs->pending_memory_read_flush = true;
+            hk_cdm_arm_pending_memory_read(cs);
       }
       if (pure_ssbo_weak &&
           (buffer_only_with_images || defer_optimal_image_writes ||
@@ -5978,7 +6029,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
-            cs->pending_memory_read_flush = true;
+            hk_cdm_arm_pending_memory_read(cs);
          if (cmd->state.cs.cdm_stream_has_images) {
             const bool has_mem_or_buf_bar =
                pDependencyInfo->memoryBarrierCount > 0 ||
@@ -6098,7 +6149,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
-            cs->pending_memory_read_flush = true;
+            hk_cdm_arm_pending_memory_read(cs);
       }
       if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
           dev->host_alias.dynamic)

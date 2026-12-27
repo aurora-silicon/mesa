@@ -843,6 +843,13 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (hk_buffer_is_sparse(buffer))
       hk_sparse_buffer_register(dev, buffer);
 
+   if (buffer->vk.usage & HK_DESC_BUFFER_USAGE_BITS) {
+      const bool untracked =
+         buffer->va != NULL ||
+         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
+      hk_device_memory_note_desc_buffer_create(dev, buffer, untracked);
+   }
+
    if (hk_device_lazy_sparse_bda(&dev->dev) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);

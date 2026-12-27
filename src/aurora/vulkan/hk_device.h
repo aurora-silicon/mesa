@@ -310,6 +310,19 @@ struct hk_device {
     * previously recorded weak barriers). */
    uint32_t had_linear_shader_image;
    uint32_t live_linear_image_buffer_aliases;
+   /* Atomic count of active descriptor-buffer / non-descriptor-buffer memory
+    * aliases (guarded by linear_alias_lock):
+    * - +1 per private VkDeviceMemory where a bound descriptor buffer overlaps
+    *   a bound non-descriptor buffer (or either side is unbounded/sparse);
+    * - +1 per live descriptor buffer backed by sparse, external, or
+    *   dedicated-VA memory.
+    * While 0 on dynamic host-alias devices, pure-buffer global-store transfers
+    * targeting tracked private non-descriptor buffers cannot write descriptor
+    * memory. On any 0 -> 1 transition, previously recorded command buffers
+    * that relied on this (desc_buf_deferred_mem_read) are patched to strong
+    * flushes. */
+   uint32_t had_desc_buffer;
+   uint32_t live_desc_buffer_mem_aliases;
    simple_mtx_t linear_alias_lock;
 
    /* Atomic cross-dimension image-aliasing guards for pre-rasterization
@@ -1179,6 +1192,11 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
  * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
+/* Writes the patch sites only of executable command buffers that deferred a
+ * descriptor-buffer MEMORY_READ visibility flush across a tracked private
+ * non-descriptor buffer transfer (desc_buf_deferred_mem_read). */
+unsigned hk_device_patch_desc_buf_sites(struct hk_device *dev);
+
 /* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
  * G18G stream ends) of live executable command buffers when the first scoped
  * sparse-residency RO shadow is materialized, leaving mid-stream compute
@@ -1303,6 +1321,9 @@ VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);
+void hk_submit_patch_desc_buf_sites(struct hk_device *dev,
+                                    struct vk_command_buffer *const *cmds,
+                                    unsigned count);
 void hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
                                      struct vk_command_buffer *const *cmds,
                                      unsigned count);

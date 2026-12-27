@@ -14522,9 +14522,11 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
       const bool was_one_address = cmd->state.xfer_one_address_recording;
+      const bool was_non_desc = cmd->state.xfer_dst_non_desc_buf;
       if (!buffer->sparse_map)
          cmd->state.xfer_upload_recording = true;
       cmd->state.xfer_one_address_recording = hk_buffer_has_one_address(buffer);
+      cmd->state.xfer_dst_non_desc_buf = hk_buffer_is_non_desc_for_cdm(buffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
@@ -14573,6 +14575,7 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd->state.xfer_upload_recording = was_xfer_upload;
       cmd->state.xfer_one_address_recording = was_one_address;
+      cmd->state.xfer_dst_non_desc_buf = was_non_desc;
       if (size && cmd->current_cs.cs) {
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
                                    address, size);
@@ -14724,6 +14727,8 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    }
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
+      const bool was_non_desc = cmd->state.xfer_dst_non_desc_buf;
+      cmd->state.xfer_dst_non_desc_buf = hk_buffer_is_non_desc_for_cdm(buffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       uint64_t bulk_size = 0, tail_size = 0;
@@ -14745,6 +14750,7 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          hk_xfer_copy_addresses(cmd, src, dst, range, true);
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_dst_non_desc_buf = was_non_desc;
       return;
    }
 
@@ -15460,10 +15466,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    /* hk_copy_buffer_queue() takes only buffers with one address. */
    const bool was_one_address = cmd->state.xfer_one_address_recording;
+   const bool was_non_desc = cmd->state.xfer_dst_non_desc_buf;
    cmd->state.xfer_one_address_recording = true;
+   cmd->state.xfer_dst_non_desc_buf = !pending.dst_may_alias_desc_buf;
    pending.batch.overlap = true;
    hk_copy_batch_flush(cmd, &pending.batch);
    cmd->state.xfer_one_address_recording = was_one_address;
+   cmd->state.xfer_dst_non_desc_buf = was_non_desc;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
@@ -15613,7 +15622,8 @@ hk_copy_pending_note_qcopy_dst(struct hk_copy_pending *p, uint64_t dst,
 
 static void
 hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
-                    uint64_t size, bool device_address, bool track_qcopy_dst,
+                    uint64_t size, bool device_address,
+                    bool dst_may_alias_desc_buf, bool track_qcopy_dst,
                     bool track_qcopy_src)
 {
    struct hk_copy_pending *p = &cmd->copy_pending;
@@ -15624,6 +15634,7 @@ hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
       hk_copy_pending_flush(cmd);
 
    p->device_address |= device_address;
+   p->dst_may_alias_desc_buf |= dst_may_alias_desc_buf;
    if (track_qcopy_dst)
       hk_copy_pending_note_qcopy_dst(p, dst, size);
    if (track_qcopy_src)
@@ -15665,6 +15676,8 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
       (dst_buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
       dst_buffer->va;
 
+   const bool dst_may_alias_desc_buf =
+      !hk_buffer_is_non_desc_for_cdm(dst_buffer);
    const bool track_qcopy_dst =
       dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, dst_buffer);
    const bool track_qcopy_src =
@@ -15676,8 +15689,8 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
                           vk_meta_buffer_address(&dev->vk, info->dstBuffer,
                                                  region->dstOffset,
                                                  region->size),
-                          region->size, device_address, track_qcopy_dst,
-                          track_qcopy_src);
+                          region->size, device_address, dst_may_alias_desc_buf,
+                          track_qcopy_dst, track_qcopy_src);
       if (!hoist_ok)
          cmd->copy_pending.hoist_unsafe = true;
    }
@@ -15733,10 +15746,13 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    hk_xfer_begin_buffer(cmd, info->dstBuffer, lo, hi);
    cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    const bool was_one_address = cmd->state.xfer_one_address_recording;
+   const bool was_non_desc = cmd->state.xfer_dst_non_desc_buf;
    cmd->state.xfer_one_address_recording =
       hk_buffer_has_one_address(src_buf) && hk_buffer_has_one_address(dst_buf);
+   cmd->state.xfer_dst_non_desc_buf = hk_buffer_is_non_desc_for_cdm(dst_buf);
    hk_xfer_copybuffer2(commandBuffer, info);
    cmd->state.xfer_one_address_recording = was_one_address;
+   cmd->state.xfer_dst_non_desc_buf = was_non_desc;
    hk_sync_xfer_end(cmd);
    if (qcap.active) {
       for (uint32_t r = 0; r < info->regionCount; ++r) {
@@ -16069,12 +16085,14 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       const bool device_address =
          (dst_buf->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
          dst_buf->va;
+      const bool dst_may_alias_desc_buf =
+         !hk_buffer_is_non_desc_for_cdm(dst_buf);
       const bool track_qcopy_dst =
          dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, dst_buf);
       hk_copy_pending_add(
          cmd, upload_addr,
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, range), range,
-         device_address, track_qcopy_dst, false);
+         device_address, dst_may_alias_desc_buf, track_qcopy_dst, false);
       if (dev->host_qcopy_enabled &&
           hk_buf_mark_qcopy_host_write(dev, dst_buf))
          cmd->copy_pending.qcopy_dst_has_write = true;
