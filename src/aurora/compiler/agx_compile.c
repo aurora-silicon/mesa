@@ -25413,7 +25413,7 @@ after_schedule:
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (ctx->stage != MESA_SHADER_COMPUTE ||
         ctx->nir->info.ray_queries == 0) &&
-       ctx->alloc <= 32768) {
+       ctx->alloc <= 65536) {
       struct agx_sample_overlap_stats ov = {0};
       agx_measure_sample_overlaps(ctx, &ov);
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
@@ -32773,6 +32773,53 @@ agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
    return true;
 }
 
+bool
+agx3_compute_latency_recovery_better(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand,
+                                     unsigned tier_limit)
+{
+   if (!agx3_frag_latency_recovery_better(base, cand, tier_limit))
+      return false;
+
+   if (cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->loop_carriers > base->loop_carriers)
+      return false;
+
+   if (base->has_pure_load_block &&
+       cand->pure_load_stream_overlaps < base->pure_load_stream_overlaps)
+      return false;
+
+   const unsigned base_mem_dist =
+      base->nonloop_mem_issue_dist + base->loop_mem_issue_dist;
+   const unsigned cand_mem_dist =
+      cand->nonloop_mem_issue_dist + cand->loop_mem_issue_dist;
+   if (cand_mem_dist < base_mem_dist)
+      return false;
+
+   const unsigned sample_ovl_gain =
+      (cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps) +
+      (cand->loop_sample_overlaps - base->loop_sample_overlaps);
+   const unsigned nonloop_mem_gain =
+      cand->nonloop_mem_overlaps > base->nonloop_mem_overlaps
+         ? cand->nonloop_mem_overlaps - base->nonloop_mem_overlaps
+         : 0u;
+   const unsigned mem_ovl_gain =
+      nonloop_mem_gain + (cand->loop_mem_overlaps - base->loop_mem_overlaps);
+   const unsigned total_ovl_gain = MAX2(sample_ovl_gain, mem_ovl_gain);
+   const unsigned sample_dist_gain =
+      cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist
+         ? cand->nonloop_sample_issue_dist - base->nonloop_sample_issue_dist
+         : 0u;
+   const unsigned mem_dist_gain = cand_mem_dist - base_mem_dist;
+   const unsigned dist_gain = MAX2(sample_dist_gain, mem_dist_gain);
+   const unsigned max_extra_carriers =
+      MIN2(2u, MIN2(total_ovl_gain / 16u, dist_gain / 64u));
+   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
+      return false;
+
+   return true;
+}
+
 static bool
 agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand)
@@ -32845,6 +32892,24 @@ agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
    if (cand->stats.instrs > base->stats.instrs + air_slack ||
        cand->stats.native > base->stats.native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
+      return false;
+
+   return true;
+}
+
+bool
+agx3_compute_spill_hoist_recovery_better(const struct agx_shader_info *base,
+                                         const struct agx_shader_info *cand)
+{
+   if (!agx3_frag_spill_hoist_recovery_better(base, cand))
+      return false;
+
+   if (cand->ra_spill_ops > base->ra_spill_ops ||
+       cand->loop_ra_spill_ops > base->loop_ra_spill_ops)
+      return false;
+
+   if (base->has_pure_load_block &&
+       cand->pure_load_stream_overlaps < base->pure_load_stream_overlaps)
       return false;
 
    return true;
@@ -36380,26 +36445,178 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* When a spilling AGX3 fragment or vertex shader cut spills by dropping
-    * load hoisting (or switching to pressure-first scheduling) shader-wide,
-    * try restoring default sub-peak scheduling and sub-peak-only load hoisting
-    * strictly below the spilling threshold so low-pressure blocks keep
-    * overlapped memory and texture fetches while spilling blocks remain
-    * untouched with zero extra spills, fills, or scratch. */
-   const bool agx3_gfx_spill_recovery_eligible =
-      agx3_main && (m5_fragment || m5_vertex) && retry_remat && m5_hoist &&
+   /* Trial-selected post-occupancy-lift RA-capped hoist and schedule recovery
+    * for spill-free AGX3 compute shaders: when occupancy rematerialization or
+    * unhoist fallback dropped load hoisting or switched to a pressure-first
+    * schedule shader-wide, recover overlapping memory and texture fetches
+    * strictly inside the shader's current register granule/occupancy tier with
+    * zero spills, zero extra CF/loop CF drains, zero extra loop carriers, and
+    * non-regressing pure-load stream overlap. */
+   const bool agx3_compute_recovery_eligible =
+      agx3_main && m5_compute && retry_remat && m5_hoist &&
       !out->uses_ray_traversal && out->nr_gprs > 0 &&
+      out->nr_gprs <= (agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS) &&
       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+      agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+      out->has_multi_mem_block;
+   if (agx3_compute_recovery_eligible) {
+      const unsigned max_file = agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
+      const unsigned tier_limit = MIN2(
+         agx_occupancy_for_register_count(out->nr_gprs).max_registers,
+         max_file);
+      const bool needs_compute_hoist_recovery =
+         tier_limit > 24u &&
+         (hoist_window < AGX_HOIST_WINDOW ||
+          (selected_hoist_ra_cap > 0 &&
+           selected_hoist_ra_cap + 4u < tier_limit) ||
+          selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
+      if (needs_compute_hoist_recovery) {
+         const unsigned safe_cap = tier_limit > 32u ? tier_limit - 8u : 24u;
+         const unsigned tight_cap = tier_limit > 36u ? tier_limit - 12u : 24u;
+         const unsigned deep_subpeak_cap =
+            tier_limit > 56u ? tier_limit - 32u : safe_cap;
+         const unsigned wider_subpeak_cap =
+            tier_limit > 72u ? tier_limit - 48u : deep_subpeak_cap;
+         const enum agx_m5_sample_sched_mode init_sched_mode =
+            selected_sched_mode;
+         const struct {
+            enum agx_m5_sample_sched_mode mode;
+            unsigned hw;
+            unsigned hcap;
+            uint8_t group; /* 0 = default, 1 = pf (from pf_textures), 2 = cur */
+            bool fallback_on_fail;
+         } comp_trials[] = {
+            {AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW, tier_limit - 4u,
+             0, false},
+            {AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW, tight_cap,
+             0, true},
+            {AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
+             safe_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, 0, true},
+            {AGX_M5_SAMPLE_SCHED_DEFAULT, 0u, 0u, 0, true},
+            {AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, AGX_HOIST_WINDOW,
+             tier_limit - 4u, 1, false},
+            {AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, AGX_HOIST_WINDOW, tight_cap,
+             1, true},
+            {AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0u, 0u, 1, true},
+            {init_sched_mode, AGX_HOIST_WINDOW, tier_limit - 4u, 2, false},
+            {init_sched_mode, AGX_HOIST_WINDOW, tight_cap, 2, true},
+            {init_sched_mode, AGX_HOIST_WINDOW / 4u, safe_cap, 2, true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             safe_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, 2, true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             deep_subpeak_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, 2, true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             wider_subpeak_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, 2, true},
+         };
+         bool group_fit[3] = {false, false, false};
+         bool default_accepted = false;
+         bool pf_accepted = false;
+         for (unsigned ri = 0; ri < ARRAY_SIZE(comp_trials); ++ri) {
+            const uint8_t grp = comp_trials[ri].group;
+            if (grp == 0) {
+               if (init_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT)
+                  continue;
+               if (comp_trials[ri].fallback_on_fail && group_fit[0])
+                  continue;
+            } else if (grp == 1) {
+               if (default_accepted ||
+                   init_sched_mode !=
+                      AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES)
+                  continue;
+               if (comp_trials[ri].fallback_on_fail && group_fit[1])
+                  continue;
+            } else {
+               if (default_accepted || pf_accepted)
+                  break;
+               if (hoist_window == AGX_HOIST_WINDOW &&
+                   selected_hoist_ra_cap == 0)
+                  break;
+               if (comp_trials[ri].fallback_on_fail && group_fit[2])
+                  continue;
+            }
+            const unsigned trial_hw = comp_trials[ri].hw;
+            const unsigned trial_hcap = comp_trials[ri].hcap;
+            if (comp_trials[ri].mode == selected_sched_mode &&
+                hoist_window == trial_hw &&
+                selected_hoist_ra_cap == trial_hcap)
+               continue;
+
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = initial_out;
+            struct agx_shader_key trial_key = initial_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            unsigned trial_hoist_dist = 0;
+            struct agx_pack_gate rec_gate = {
+               .max_gprs = tier_limit,
+               .require_zero_spills = true,
+            };
+            const unsigned trial_dense_cap =
+               grp == 2 ? selected_dense_cap : 0u;
+            ok = ok && agx_compile_function_nir_ex(
+               nir, impl, &trial_key, &trial, &info, &offset, 0,
+               selected_sampled_cap, selected_budget, opt_select_shifted_half,
+               &shifted, selected_remat_cap, selected_split_remat,
+               comp_trials[ri].mode, trial_hw, trial_hcap, 0, 0,
+               trial_dense_cap, &trial_hoist_dist, NULL, &snap, &rec_gate);
+            const bool trial_fit =
+               ok && info.nr_gprs > 0 && info.nr_gprs <= tier_limit &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0;
+            if (trial_fit)
+               group_fit[grp] = true;
+            if (trial_fit &&
+                agx3_compute_latency_recovery_better(out, &info, tier_limit)) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               selected_sched_mode = comp_trials[ri].mode;
+               hoist_window = trial_hw;
+               selected_hoist_ra_cap = trial_hcap;
+               hoist_max_dist = trial_hoist_dist;
+               if (grp == 0)
+                  default_accepted = true;
+               else if (grp == 1)
+                  pf_accepted = true;
+            } else {
+               agx_drop_trial(&trial, refusal);
+            }
+         }
+      }
+   }
+
+   /* When a spilling AGX3 fragment, vertex, or compute shader (including
+    * ray-traversal compute shaders) cut spills by dropping load hoisting (or
+    * switching to pressure-first scheduling) shader-wide, try restoring
+    * default sub-peak scheduling and sub-peak-only load hoisting strictly
+    * below the spilling threshold so low-pressure blocks keep overlapped
+    * memory and texture fetches while spilling blocks remain untouched with
+    * zero extra spills, fills, or scratch. */
+   const bool agx3_spill_recovery_eligible =
+      agx3_main && (m5_fragment || m5_vertex || m5_compute) && retry_remat &&
+      m5_hoist && (m5_compute || !out->uses_ray_traversal) &&
+      out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
       agx_spill_ops(&out->stats) > 0 && out->has_multi_mem_block &&
       (hoist_window == 0 ||
        selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
-   if (agx3_gfx_spill_recovery_eligible) {
+   if (agx3_spill_recovery_eligible) {
       const unsigned max_file = agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
-      const unsigned cap_base = MIN2(out->nr_gprs, max_file);
+      const unsigned cap_base =
+         selected_budget
+            ? MIN2(MIN2(out->nr_gprs, max_file), selected_budget)
+            : MIN2(out->nr_gprs, max_file);
       if (cap_base > 32u) {
-         unsigned raw_caps[4];
+         unsigned raw_caps[7];
          unsigned nraw = 0;
-         static const unsigned cap_margins[4] = {16u, 32u, 48u, 64u};
+         static const unsigned cap_margins[7] = {
+            4u, 8u, 16u, 32u, 48u, 64u, 96u,
+         };
          for (unsigned ci = 0; ci < ARRAY_SIZE(cap_margins); ++ci) {
             if (cap_base > cap_margins[ci] + 16u)
                raw_caps[nraw++] = cap_base - cap_margins[ci];
@@ -36463,9 +36680,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   info.stats.fills <= out->stats.fills &&
                   agx_effective_scratch_B(&info) <=
                      agx_effective_scratch_B(out);
-               if (trial_fit &&
-                   (!m5_vertex || info.stats.carriers <= out->stats.carriers) &&
-                   agx3_frag_spill_hoist_recovery_better(out, &info)) {
+               const bool trial_better =
+                  m5_compute
+                     ? agx3_compute_spill_hoist_recovery_better(out, &info)
+                     : ((!m5_vertex ||
+                         info.stats.carriers <= out->stats.carriers) &&
+                        agx3_frag_spill_hoist_recovery_better(out, &info));
+               if (trial_fit && trial_better) {
                   util_dynarray_fini(binary);
                   *binary = trial;
                   *key = trial_key;
@@ -38554,9 +38775,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
 
       if (is_agx3 && stage == MESA_SHADER_FRAGMENT && !key->secondary) {
-         bool sunk_frag_samples = false;
-         NIR_PASS(sunk_frag_samples, nir, agx_nir_opt_sink_frag_sample_uses);
-         if (sunk_frag_samples) {
+         bool sunk_samples = false;
+         NIR_PASS(sunk_samples, nir, agx_nir_opt_sink_frag_sample_uses);
+         if (sunk_samples) {
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }

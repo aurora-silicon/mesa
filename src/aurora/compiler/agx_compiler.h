@@ -1953,6 +1953,11 @@ bool agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
 bool agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
                                          const struct agx_shader_info *cand,
                                          unsigned tier_limit);
+bool agx3_compute_latency_recovery_better(const struct agx_shader_info *base,
+                                          const struct agx_shader_info *cand,
+                                          unsigned tier_limit);
+bool agx3_compute_spill_hoist_recovery_better(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);

@@ -3208,6 +3208,78 @@ agx3_load_is_independent_live_out(const agx_instr *I,
    return has_ssa_dest;
 }
 
+static bool
+agx3_instr_defs_in_set(const agx_instr *I, const BITSET_WORD *set)
+{
+   agx_foreach_ssa_dest(I, d) {
+      if (BITSET_TEST(set, I->dest[d].value))
+         return true;
+   }
+   return false;
+}
+
+/* Populate `async_load_dep` with SSA defs transitively produced by in-block
+ * async loads (before logical_end), and return true when at least one
+ * non-plumbing instruction before logical_end consumes an in-block async load.
+ * In a load-dependent-if block that must already stall on an earlier in-block
+ * async load before reaching the branch, independent live-out loads can issue
+ * right after the branch-condition load(s) to overlap latency without delaying
+ * the branch condition or adding live-out state at the branch. */
+static bool
+agx3_block_compute_async_load_dep(const agx_context *ctx,
+                                  const agx_block *block,
+                                  BITSET_WORD *async_load_dep)
+{
+   const unsigned words = BITSET_WORDS(ctx->alloc);
+   memset(async_load_dep, 0, words * sizeof(BITSET_WORD));
+
+   bool has_consumer = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+
+      if (agx3_instr_is_async_load(I)) {
+         agx_foreach_ssa_dest(I, d)
+            BITSET_SET(async_load_dep, I->dest[d].value);
+         continue;
+      }
+
+      bool uses_async = false;
+      agx_foreach_ssa_src(I, s) {
+         if (BITSET_TEST(async_load_dep, I->src[s].value)) {
+            uses_async = true;
+            break;
+         }
+      }
+      if (!uses_async)
+         continue;
+
+      agx_foreach_ssa_dest(I, d)
+         BITSET_SET(async_load_dep, I->dest[d].value);
+
+      if (I->op != AGX_OPCODE_SPLIT && I->op != AGX_OPCODE_COLLECT &&
+          I->op != AGX_OPCODE_PHI)
+         has_consumer = true;
+   }
+
+   return has_consumer;
+}
+
+static bool
+agx3_instr_consumes_async_load(const agx_instr *I,
+                               const BITSET_WORD *async_load_dep)
+{
+   if (agx3_instr_is_async_load(I) || I->op == AGX_OPCODE_SPLIT ||
+       I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI)
+      return false;
+
+   agx_foreach_ssa_src(I, s) {
+      if (BITSET_TEST(async_load_dep, I->src[s].value))
+         return true;
+   }
+   return false;
+}
+
 /* Scheduling hint for nearby non-coherent device loads: two loads share a
  * nearby stream when they use the same base pointer, index expression, and
  * effective byte scale with byte offsets strictly less than 64 B apart.
@@ -3435,6 +3507,11 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       }
    }
 
+   for (unsigned v = 0; v < ctx->alloc; ++v) {
+      sample_id[v] = -1;
+      mem_id[v] = -1;
+   }
+
    agx_foreach_block(ctx, block) {
       const bool loop = block->index < nr_blocks && in_loop[block->index];
       unsigned nsamples = 0, nmem = 0;
@@ -3461,13 +3538,6 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       unsigned *m_issue = rzalloc_array(memctx, unsigned, MAX2(nmem, 1));
       if (!s_consumed || !s_issue || !m_consumed || !m_issue)
          continue;
-
-      for (unsigned v = 0; v < ctx->alloc; ++v) {
-         sample_id[v] = -1;
-         mem_id[v] = -1;
-         sample_collect[v] = NULL;
-         mem_collect[v] = NULL;
-      }
 
       unsigned sid = 0, mid = 0;
       unsigned s_in_flight = 0, m_in_flight = 0;
@@ -3571,6 +3641,20 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             mid++;
          }
          pos++;
+      }
+
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned dv = I->dest[d].value;
+            if (dv < ctx->alloc) {
+               sample_id[dv] = -1;
+               mem_id[dv] = -1;
+               sample_collect[dv] = NULL;
+               mem_collect[dv] = NULL;
+            }
+         }
       }
 
       if (!loop) {
@@ -3895,14 +3979,17 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                ctx, block, branch_cone_ssa, consumed_in_block);
          }
       }
+      for (unsigned i = 0; i < n; ++i)
+         first_sample[i] = ~0u;
+
       unsigned ordinal = 0;
       for (unsigned i = 0; i < n; ++i) {
          const agx_instr *I = nodes[i]->instr;
-         const bool skip_indep =
-            load_dep_if && agx3_instr_is_async_load(I) &&
-            agx3_load_is_independent_live_out(I, branch_cone_ssa,
-                                              consumed_in_block);
-         if (!skip_indep && ilp_is_hoisted(ctx, I, hoist_loads)) {
+         if (load_dep_if && agx3_instr_is_async_load(I) &&
+             agx3_load_is_independent_live_out(I, branch_cone_ssa,
+                                               consumed_in_block))
+            continue;
+         if (ilp_is_hoisted(ctx, I, hoist_loads)) {
             if (width_mode) {
                unsigned raw_h = 0, ra_h = 0;
                agx_foreach_ssa_dest(I, d) {
@@ -3928,8 +4015,6 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                sample_stream[ordinal] = s;
             }
             first_sample[i] = ordinal++;
-         } else {
-            first_sample[i] = ~0u;
          }
       }
       num_samples = ordinal;
@@ -9146,6 +9231,8 @@ agx_hoist_loads(agx_context *ctx)
       (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
    BITSET_WORD *consumed_in_block =
       (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
+   BITSET_WORD *async_load_dep =
+      (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
    BITSET_WORD *vtx_from_load =
       (agx3 && ctx->stage == MESA_SHADER_VERTEX && ctx->alloc)
          ? BITSET_CALLOC(ctx->alloc)
@@ -9172,6 +9259,7 @@ agx_hoist_loads(agx_context *ctx)
    unsigned hoist_nr_blocks = 0;
    signed ra_cap = 0;
    signed prog_ra_peak = 0;
+   signed indep_prog_peak = 0;
    if (use_ra_cap) {
       agx_compute_liveness(ctx);
       memctx = ralloc_context(ctx);
@@ -9240,7 +9328,7 @@ agx_hoist_loads(agx_context *ctx)
          continue;
       /* If the whole program fits, every original block already fits. */
       signed block_eff_cap = ra_cap;
-      if (ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
+      if (use_ra_cap && ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
          const signed orig_demand =
             ilp_block_ra_demand(ctx, block, ra_size16, memctx);
          if (subpeak_only_cap && orig_demand > ra_cap)
@@ -9257,6 +9345,66 @@ agx_hoist_loads(agx_context *ctx)
          branch_cone_ssa && consumed_in_block &&
          agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
                                           consumed_in_block);
+      const bool has_inblock_async_consumer =
+         load_dep_if && async_load_dep &&
+         agx3_block_compute_async_load_dep(ctx, block, async_load_dep);
+      bool allow_indep_hoist = false;
+      signed indep_block_cap = 0;
+      if (has_inblock_async_consumer) {
+         if (!ra_size16) {
+            agx_compute_liveness(ctx);
+            memctx = ralloc_context(ctx);
+            ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
+            if (ra_size16) {
+               agx_foreach_instr_global(ctx, J) {
+                  agx_foreach_ssa_dest(J, d) {
+                     const uint8_t sz = agx_index_size_16(J->dest[d]);
+                     ra_size16[J->dest[d].value] = util_next_power_of_two(sz);
+                  }
+               }
+            }
+         }
+         if (ra_size16) {
+            const signed orig_demand =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            const signed budget = (signed)agx3_register_budget(ctx);
+            if (use_ra_cap) {
+               /* Caller-capped (e.g. trial-gated occupancy or sub-peak spill
+                * recovery): respect the caller's exact RA cap while keeping
+                * clear of the spilling threshold. */
+               if (orig_demand + 8 < budget && orig_demand <= block_eff_cap) {
+                  indep_block_cap = MIN2(block_eff_cap, budget - 8);
+                  allow_indep_hoist = true;
+               }
+            } else {
+               if (!indep_prog_peak) {
+                  agx_foreach_block(ctx, b) {
+                     indep_prog_peak =
+                        MAX2(indep_prog_peak,
+                             ilp_block_ra_demand(ctx, b, ra_size16, memctx));
+                  }
+               }
+               /* On the uncapped pass, never disturb spilling/near-spill
+                * shaders and stay strictly inside an 8-half margin below the
+                * shader's own occupancy tier ceiling so RA coloring cannot
+                * cross a tier boundary. */
+               if (indep_prog_peak + 16 < budget) {
+                  const signed tier_top = MIN2(
+                     (signed)agx_occupancy_for_register_count(
+                        MIN2(indep_prog_peak, 256))
+                        .max_registers,
+                     budget);
+                  const signed margin = tier_top > 128 ? 16 : 8;
+                  const signed safe_tier =
+                     tier_top > margin ? tier_top - margin : tier_top;
+                  if (orig_demand <= safe_tier) {
+                     indep_block_cap = safe_tier;
+                     allow_indep_hoist = true;
+                  }
+               }
+            }
+         }
+      }
       if (vtx_from_load) {
          memset(vtx_from_load, 0,
                 BITSET_WORDS(ctx->alloc) * sizeof(BITSET_WORD));
@@ -9291,10 +9439,17 @@ agx_hoist_loads(agx_context *ctx)
          }
          if (!is_dev_load && !is_tex_load)
             continue;
-         if (load_dep_if &&
-             agx3_load_is_independent_live_out(I, branch_cone_ssa,
-                                               consumed_in_block))
+         const bool is_indep_live_out =
+            load_dep_if &&
+            agx3_load_is_independent_live_out(I, branch_cone_ssa,
+                                              consumed_in_block);
+         if (is_indep_live_out && !allow_indep_hoist)
             continue;
+         const bool check_ra_cap =
+            (use_ra_cap && ra_size16) ||
+            (is_indep_live_out && allow_indep_hoist && ra_size16);
+         const signed instr_eff_cap =
+            is_indep_live_out ? indep_block_cap : block_eff_cap;
 
          agx_instr *chain[AGX_HOIST_MAX_CHAIN];
          unsigned chain_len = 1;
@@ -9315,6 +9470,12 @@ agx_hoist_loads(agx_context *ctx)
          for (agx_instr *P = list_entry(I->link.prev, agx_instr, link);
               &P->link != &block->instructions && n < hoist_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
+
+            /* Never hoist an independent live-out load ahead of a
+             * branch-condition async load. */
+            if (is_indep_live_out && agx3_instr_is_async_load(P) &&
+                agx3_instr_defs_in_set(P, branch_cone_ssa))
+               break;
 
             /* The fog reduction consumes its taps in issue order. Still
              * hoist each tap over ALU, without reversing the stream and
@@ -9354,10 +9515,18 @@ agx_hoist_loads(agx_context *ctx)
             if (!can_cross_all)
                break;
 
+            /* For independent live-out loads in a load-dependent-if block,
+             * only hoist past instructions that actually consume an earlier
+             * in-block async load (stopping right above the earliest stalling
+             * consumer rather than climbing past unrelated pre-stall ALU). */
+            if (is_indep_live_out &&
+                !agx3_instr_consumes_async_load(P, async_load_dep))
+               continue;
+
             best_target = P;
             best_chain_len = chain_len;
             best_dist = n + 1;
-            if (ra_size16 && nr_cands < ARRAY_SIZE(cands)) {
+            if (check_ra_cap && nr_cands < ARRAY_SIZE(cands)) {
                cands[nr_cands].target = P;
                cands[nr_cands].chain_len = chain_len;
                cands[nr_cands].dist = n + 1;
@@ -9365,67 +9534,73 @@ agx_hoist_loads(agx_context *ctx)
             }
          }
 
-         if (ra_size16 && nr_cands > 0) {
-            struct list_head *orig_next[AGX_HOIST_MAX_CHAIN];
-            for (unsigned ci = 0; ci < chain_len; ++ci)
-               orig_next[ci] = chain[ci]->link.next;
+         if (check_ra_cap) {
+            if (nr_cands > 0) {
+               struct list_head *orig_next[AGX_HOIST_MAX_CHAIN];
+               for (unsigned ci = 0; ci < chain_len; ++ci)
+                  orig_next[ci] = chain[ci]->link.next;
 
-            int chosen = -1;
-            const int last = (int)nr_cands - 1;
-            for (int ci = (int)cands[last].chain_len - 1; ci >= 0; --ci) {
-               agx_remove_instruction(chain[ci]);
-               list_addtail(&chain[ci]->link, &cands[last].target->link);
-            }
-            if (ilp_block_ra_demand(ctx, block, ra_size16, memctx) <=
-                   block_eff_cap &&
-                (!ssa_is_async ||
-                 hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
-                                                 memctx) <= block_async_cap)) {
-               chosen = last;
-            } else {
-               for (unsigned ci = 0; ci < cands[last].chain_len; ++ci) {
+               int chosen = -1;
+               const int last = (int)nr_cands - 1;
+               for (int ci = (int)cands[last].chain_len - 1; ci >= 0; --ci) {
                   agx_remove_instruction(chain[ci]);
-                  list_addtail(&chain[ci]->link, orig_next[ci]);
+                  list_addtail(&chain[ci]->link, &cands[last].target->link);
                }
-
-               int lo = 0, hi = last - 1;
-               while (lo <= hi) {
-                  const int mid = lo + (hi - lo) / 2;
-                  const unsigned clen = cands[mid].chain_len;
-                  for (int ci = (int)clen - 1; ci >= 0; --ci) {
-                     agx_remove_instruction(chain[ci]);
-                     list_addtail(&chain[ci]->link, &cands[mid].target->link);
-                  }
-                  const signed d =
-                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
-                  const bool async_ok =
-                     !ssa_is_async ||
-                     hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
-                                                     memctx) <= block_async_cap;
-                  for (unsigned ci = 0; ci < clen; ++ci) {
+               if (ilp_block_ra_demand(ctx, block, ra_size16, memctx) <=
+                      instr_eff_cap &&
+                   (!ssa_is_async ||
+                    hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
+                                                    memctx) <=
+                       block_async_cap)) {
+                  chosen = last;
+               } else {
+                  for (unsigned ci = 0; ci < cands[last].chain_len; ++ci) {
                      agx_remove_instruction(chain[ci]);
                      list_addtail(&chain[ci]->link, orig_next[ci]);
                   }
-                  if (d <= block_eff_cap && async_ok) {
-                     chosen = mid;
-                     lo = mid + 1;
-                  } else {
-                     hi = mid - 1;
+
+                  int lo = 0, hi = last - 1;
+                  while (lo <= hi) {
+                     const int mid = lo + (hi - lo) / 2;
+                     const unsigned clen = cands[mid].chain_len;
+                     for (int ci = (int)clen - 1; ci >= 0; --ci) {
+                        agx_remove_instruction(chain[ci]);
+                        list_addtail(&chain[ci]->link,
+                                     &cands[mid].target->link);
+                     }
+                     const signed d =
+                        ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                     const bool async_ok =
+                        !ssa_is_async ||
+                        hoist_block_max_async_in_flight(
+                           ctx, block, ssa_is_async, memctx) <= block_async_cap;
+                     for (unsigned ci = 0; ci < clen; ++ci) {
+                        agx_remove_instruction(chain[ci]);
+                        list_addtail(&chain[ci]->link, orig_next[ci]);
+                     }
+                     if (d <= instr_eff_cap && async_ok) {
+                        chosen = mid;
+                        lo = mid + 1;
+                     } else {
+                        hi = mid - 1;
+                     }
+                  }
+
+                  if (chosen >= 0) {
+                     for (int ci = (int)cands[chosen].chain_len - 1; ci >= 0;
+                          --ci) {
+                        agx_remove_instruction(chain[ci]);
+                        list_addtail(&chain[ci]->link,
+                                     &cands[chosen].target->link);
+                     }
                   }
                }
 
                if (chosen >= 0) {
-                  for (int ci = (int)cands[chosen].chain_len - 1; ci >= 0; --ci) {
-                     agx_remove_instruction(chain[ci]);
-                     list_addtail(&chain[ci]->link, &cands[chosen].target->link);
-                  }
+                  moved = true;
+                  ctx->m5_hoist_max_dist =
+                     MAX2(ctx->m5_hoist_max_dist, cands[chosen].dist);
                }
-            }
-
-            if (chosen >= 0) {
-               moved = true;
-               ctx->m5_hoist_max_dist =
-                  MAX2(ctx->m5_hoist_max_dist, cands[chosen].dist);
             }
          } else if (best_target) {
             moved = true;
@@ -9445,6 +9620,7 @@ agx_hoist_loads(agx_context *ctx)
    ralloc_free(memctx);
    free(branch_cone_ssa);
    free(consumed_in_block);
+   free(async_load_dep);
    free(vtx_from_load);
    return moved;
 }
