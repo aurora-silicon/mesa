@@ -25604,10 +25604,7 @@ after_schedule:
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX) &&
-       agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       (ctx->stage != MESA_SHADER_COMPUTE ||
-        ctx->nir->info.ray_queries == 0) &&
-       ctx->alloc <= 32768) {
+       agx_isa_is_agx3(ctx->key->dev.encoding)) {
       struct agx_sample_overlap_stats ov = {0};
       agx_measure_sample_overlaps(ctx, &ov);
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
@@ -31826,11 +31823,17 @@ agx_try_rt_straight_spill_ladder(
    struct agx_shader_info *out, unsigned *offset_out,
    bool opt_select_shifted_half, bool *did_select_shifted_half,
    unsigned sampled_cap, enum agx_m5_sample_sched_mode sched_mode,
-   unsigned hoist_window, unsigned hoist_ra_cap, unsigned *hoist_max_dist,
-   unsigned *selected_budget, unsigned ra_file_align,
+   unsigned hoist_window, unsigned *selected_hoist_ra_cap,
+   unsigned *hoist_max_dist, unsigned *selected_budget, unsigned ra_file_align,
    struct agx_pre_ilp_snapshot *snap)
 {
    static const unsigned budgets[] = AGX_M5_RT_STRAIGHT_SPILL_BUDGETS;
+   const unsigned base_hoist_ra_cap =
+      selected_hoist_ra_cap ? *selected_hoist_ra_cap : 0u;
+   const unsigned eff_hoist_ra_cap =
+      (hoist_window > 0 && base_hoist_ra_cap == 0)
+         ? AGX_HOIST_RA_CAP_TIER_SAFE
+         : base_hoist_ra_cap;
 
    for (unsigned bi = 0; bi < ARRAY_SIZE(budgets); ++bi) {
       const unsigned budget = budgets[bi];
@@ -31851,7 +31854,7 @@ agx_try_rt_straight_spill_ladder(
       ok = ok && agx_compile_function_nir_ex(
          nir, impl, &trial_key, &trial, &info, &offset, 0, sampled_cap, budget,
          opt_select_shifted_half, &shifted, 0, false, sched_mode, hoist_window,
-         hoist_ra_cap, 0, 0, 0, &trial_hoist_dist, &attempt, snap, NULL);
+         eff_hoist_ra_cap, 0, 0, 0, &trial_hoist_dist, &attempt, snap, NULL);
       if (attempt.ra_file_alignment > 0 && ra_file_align == 0)
          ra_file_align = attempt.ra_file_alignment;
 
@@ -31863,6 +31866,8 @@ agx_try_rt_straight_spill_ladder(
          *offset_out = offset;
          if (did_select_shifted_half)
             *did_select_shifted_half = shifted;
+         if (selected_hoist_ra_cap)
+            *selected_hoist_ra_cap = eff_hoist_ra_cap;
          if (hoist_max_dist)
             *hoist_max_dist = trial_hoist_dist;
          if (selected_budget)
@@ -34304,8 +34309,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       agx_try_rt_straight_spill_ladder(
          nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
          offset_out, opt_select_shifted_half, did_select_shifted_half,
-         AGX_SAMPLED_CAP_DENSE, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0,
-         &hoist_max_dist, &selected_budget, winner.ra_file_alignment, &snap);
+         AGX_SAMPLED_CAP_DENSE, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
+         &selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
+         winner.ra_file_alignment, &snap);
    }
 
    if (compiled && nir->info.stage == MESA_SHADER_FRAGMENT &&
@@ -35497,15 +35503,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                unsigned cand_hoist_dist = hoist_max_dist;
                bool cand_shifted =
                   did_select_shifted_half ? *did_select_shifted_half : false;
+               unsigned cand_hoist_ra_cap = selected_hoist_ra_cap;
                rt_lca_win = agx_try_rt_straight_spill_ladder(
                   cand_nir, cand_impl, &initial_key, &initial_out, prefix,
                   binary, key, out, offset_out, opt_select_shifted_half,
                   &cand_shifted, selected_sampled_cap, selected_sched_mode,
-                  hoist_window, selected_hoist_ra_cap, &cand_hoist_dist,
+                  hoist_window, &cand_hoist_ra_cap, &cand_hoist_dist,
                   &cand_budget, winner.ra_file_alignment, &cand_snap);
                if (rt_lca_win) {
                   if (did_select_shifted_half)
                      *did_select_shifted_half = cand_shifted;
+                  selected_hoist_ra_cap = cand_hoist_ra_cap;
                   hoist_max_dist = cand_hoist_dist;
                   selected_budget = cand_budget;
                   *owned[pi] = cand_nir;
@@ -35646,7 +35654,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
          offset_out, opt_select_shifted_half, did_select_shifted_half,
          selected_sampled_cap, selected_sched_mode, hoist_window,
-         selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
+         &selected_hoist_ra_cap, &hoist_max_dist, &selected_budget,
          winner.ra_file_alignment, &snap);
    }
 
@@ -36873,20 +36881,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* When a spilling AGX3 fragment or vertex shader cut spills by dropping
-    * load hoisting (or switching to pressure-first scheduling) shader-wide,
-    * try restoring default sub-peak scheduling and demand-capped load hoisting
-    * — first with per-block zero-growth caps (so high-pressure and loop blocks
-    * hoist strictly without growing block register demand), then falling back
-    * to sub-peak-only caps — strictly with zero extra spills, fills, or
-    * scratch. */
+   /* When a spilling AGX3 fragment, vertex, or compute shader cut spills by
+    * dropping load hoisting (or switching to pressure-first scheduling)
+    * shader-wide, try restoring default sub-peak scheduling and demand-capped
+    * load hoisting — first with per-block zero-growth caps (so high-pressure
+    * and loop blocks hoist strictly without growing block register demand),
+    * then falling back to sub-peak-only caps — strictly with zero extra
+    * spills, fills, or scratch. */
    const bool spill_hoist_subpeak_only =
       selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER &&
       selected_hoist_ra_cap != AGX_HOIST_RA_CAP_TIER_SAFE &&
       (selected_hoist_ra_cap & AGX_HOIST_RA_CAP_SUBPEAK_ONLY) != 0;
    const bool agx3_gfx_spill_recovery_eligible =
-      agx3_main && (m5_fragment || m5_vertex) && retry_remat && m5_hoist &&
-      !out->uses_ray_traversal && out->nr_gprs > 0 &&
+      agx3_main && (m5_fragment || m5_vertex || m5_compute) && retry_remat &&
+      m5_hoist && out->nr_gprs > 0 &&
       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
       agx_spill_ops(&out->stats) > 0 && out->has_multi_mem_block &&
       (hoist_window < AGX_HOIST_WINDOW || spill_hoist_subpeak_only ||

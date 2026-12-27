@@ -3404,3 +3404,474 @@ TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectSta
                 agx_occupancy_for_register_count(before).max_threads);
    }
 }
+
+/* Fix 1: agx_measure_sample_overlaps uses an O(N) per-block generation array
+ * and runs on large-SSA (> 32768) and ray-query AGX3 compute shaders, while
+ * isolating SSA definitions across blocks and skipping non-relocatable
+ * bank-0-pinned textures on AGX3B RT compute shaders. */
+TEST_F(Agx3bComputeOccupancySchedule, MeasureSampleOverlapsLargeSsaAndRayQueries)
+{
+   /* Part A: direct agx_measure_sample_overlaps with ctx->alloc > 32768 and
+    * ray_queries > 0. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 32);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+      ctx->nir->info.ray_queries = 1;
+      ctx->out->uses_ray_traversal = true;
+      ctx->alloc = 40000;
+
+      agx_block *b0 = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *b1 = agx_test_block(ctx);
+      agx_block_add_successor(b0, b1);
+
+      b->cursor = agx_after_block(b0);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+
+      /* Two overlapped relocatable 2D texture loads + two overlapped device
+       * loads with high SSA indices (> 40000). */
+      agx_index t0 = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_index t1 = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, t0, coords, agx_immediate(0), agx_immediate(0),
+                          agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+      agx_texture_load_to(b, t1, coords, agx_immediate(0), agx_immediate(0),
+                          agx_uniform(8, AGX_SIZE_64), agx_immediate(1),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+      agx_index s0 = agx_temp(ctx, AGX_SIZE_32);
+      agx_index s1 = agx_temp(ctx, AGX_SIZE_32);
+      agx_split(b, 1, t0)->dest[0] = s0;
+      agx_split(b, 1, t1)->dest[0] = s1;
+      agx_index d0 = agx_temp(ctx, AGX_SIZE_32);
+      agx_index d1 = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, d0, base, agx_immediate(0), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_device_load_to(b, d1, base, agx_immediate(4), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_index sum0 = agx_fadd(b, agx_fadd(b, s0, s1), agx_fadd(b, d0, d1));
+
+      /* Second block consumes values from b0 without generating false
+       * cross-block overlaps, and issues two serialized loads. */
+      b->cursor = agx_after_block(b1);
+      agx_index d2 = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, d2, base, agx_immediate(8), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_index sum1 = agx_fadd(b, sum0, d2);
+      agx_index d3 = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, d3, base, agx_immediate(12), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_unit_test(b, agx_fadd(b, sum1, d3));
+
+      ASSERT_GT(ctx->alloc, 40000u);
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(ctx, &ov);
+      EXPECT_EQ(ov.nonloop_overlaps, 1u);
+      EXPECT_GE(ov.nonloop_mem_overlaps, 3u);
+      EXPECT_GT(ov.nonloop_issue_dist, 0u);
+      EXPECT_GT(ov.nonloop_mem_issue_dist, 0u);
+   }
+
+   /* Part B: full AGX3 compute compile populates nonloop_mem_overlaps. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_overlap_metric");
+      nb.shader->info.workgroup_size[0] = 32;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&nb, nir_load_global_invocation_id(&nb, 32), 0);
+      nir_def *in_base = nir_load_preamble(&nb, 1, 64, .base = 0);
+      nir_def *out_base = nir_load_preamble(&nb, 1, 64, .base = 4);
+      nir_def *off = nir_u2u64(&nb, nir_imul_imm(&nb, gid, 256));
+      nir_def *ptr = nir_iadd(&nb, in_base, off);
+      nir_def *a = nir_load_global(&nb, 1, 32, ptr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(a), 4, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(a), ACCESS_NON_WRITEABLE);
+      nir_def *c = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, ptr, 64));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(c), 4, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(c), ACCESS_NON_WRITEABLE);
+      nir_def *d = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, ptr, 128));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(d), 4, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(d), ACCESS_NON_WRITEABLE);
+      nir_def *sum = nir_fadd(&nb, nir_fadd(&nb, a, c), d);
+      nir_intrinsic_instr *st =
+         nir_store_global(&nb, sum, nir_iadd(&nb, out_base, off));
+      nir_intrinsic_set_align(st, 4, 0);
+
+      agx_preprocess_nir(nb.shader);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.has_scratch = true;
+      key.optional_spills = true;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      EXPECT_GT(part.info.nonloop_mem_overlaps, 0u);
+      free(part.binary);
+      ralloc_free(nb.shader);
+   }
+}
+
+/* Fix 2: agx_hoist_loads with AGX_HOIST_RA_CAP_TIER_SAFE caps register demand
+ * against agx_ilp_effective_register_budget(ctx) (including m5_rt_register_budget)
+ * rather than full agx3_register_budget(ctx) = 192. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3RtHoistLoadsRespectsRtRegisterBudget)
+{
+   auto run_hoist = [&](unsigned rt_budget, unsigned *load_pos_out,
+                        int *after_out) {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 32);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+      ctx->out->uses_ray_traversal = true;
+      ctx->m5_rt_register_budget = rt_budget;
+      ctx->m5_hoist_window = 64;
+      ctx->m5_hoist_ra_cap = AGX_HOIST_RA_CAP_TIER_SAFE;
+
+      agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *peak_blk = agx_test_block(ctx);
+      agx_block_add_successor(blk, peak_blk);
+
+      b->cursor = agx_after_block(blk);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      /* Hold 50 f32 values + base (104 halves) live across blk into peak_blk.
+       * Before device_load, 7 independent fadd temps peak at ~118h, then
+       * collapse to 1 acc (106h) before the vec4 device_load (8h -> 114h).
+       * Hoisting the vec4 device_load past the 7 fadds peaks above 124h
+       * (rt_budget=128 safe cap) while fitting under rt_budget=160
+       * (step_top=144 safe cap 140h). */
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 50; ++i)
+         held.push_back(agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32)));
+      agx_index a0 = agx_fadd(b, held[0], held[1]);
+      agx_index a1 = agx_fadd(b, held[2], held[3]);
+      agx_index a2 = agx_fadd(b, held[4], held[5]);
+      agx_index a3 = agx_fadd(b, held[6], held[7]);
+      agx_index a4 = agx_fadd(b, held[8], held[9]);
+      agx_index a5 = agx_fadd(b, held[10], held[11]);
+      agx_index a6 = agx_fadd(b, held[12], held[13]);
+      agx_index alu = agx_fadd(
+         b, agx_fadd(b, agx_fadd(b, a0, a1), agx_fadd(b, a2, a3)),
+         agx_fadd(b, agx_fadd(b, a4, a5), a6));
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, agx_immediate(0), AGX_FORMAT_I32, 0xf, 0,
+                         false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      agx_index res = agx_fadd(b, alu, sp->dest[0]);
+      for (unsigned c = 1; c < 4; ++c)
+         res = agx_fadd(b, res, sp->dest[c]);
+
+      /* Second block reaches 140h so prog_ra_peak sits in the 144h step
+       * (step_top = 144 > 128), isolating the RT budget clamp, and uses base
+       * so base stays live across blk (orig_demand ~118h, hoisted ~126h). */
+      b->cursor = agx_after_block(peak_blk);
+      agx_index tail_ld = agx_temp(ctx, AGX_SIZE_32);
+      agx_device_load_to(b, tail_ld, base, agx_immediate(16), AGX_FORMAT_I32, 1,
+                         0, false);
+      std::vector<agx_index> extra;
+      agx_index cur = agx_fadd(b, res, tail_ld);
+      for (unsigned i = 0; i < 18; ++i) {
+         cur = agx_fadd(b, cur, held[i]);
+         extra.push_back(cur);
+      }
+      for (unsigned i = 0; i < held.size(); ++i)
+         cur = agx_fadd(b, cur, held[i]);
+      for (unsigned i = 0; i < extra.size(); ++i)
+         cur = agx_fadd(b, cur, extra[i]);
+      agx_unit_test(b, cur);
+
+      agx_validate(ctx, "before rt hoist budget");
+      agx_hoist_loads(ctx);
+      agx_validate(ctx, "after rt hoist budget");
+      unsigned pos = 0, ld_pos = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            ld_pos = pos;
+            break;
+         }
+         pos++;
+      }
+      *load_pos_out = ld_pos;
+      *after_out = block_peak_halves(ctx, blk);
+   };
+
+   unsigned pos_tight = 0, pos_wide = 0;
+   int peak_tight = 0, peak_wide = 0;
+   run_hoist(128, &pos_tight, &peak_tight);
+   run_hoist(160, &pos_wide, &peak_wide);
+
+   /* Tight 128h RT budget clamps hoisting at <= 124h, while the wider 160h
+    * budget hoists further up past the ALU peak (into 125..140h). */
+   EXPECT_LE(peak_tight, 124);
+   EXPECT_GT(pos_tight, pos_wide);
+   EXPECT_LE(peak_wide, 140);
+}
+
+/* Fix 3: Spilling AGX3B and AGX3C ray-traversal compute shaders batch sub-peak
+ * non-loop texture loads and device loads under strict modeled-RA rt_subpeak_cap
+ * in both DEFAULT and PRESSURE_FIRST modes, while leaving peak blocks and
+ * ray-traversal blocks untouched. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       Agx3RtSubpeakComputeBatchesSubpeakSkippingPeakAndTraversal)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+   const enum agx_context::agx_m5_sample_sched_mode modes[] = {
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT,
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+   };
+
+   for (const auto &t : targets) {
+      for (const auto mode : modes) {
+         SCOPED_TRACE((int)t.chip * 10 + (int)mode);
+         agx_shader_key key;
+         agx_builder *b = make_compute_shader(&key, t.enc, t.chip, 32);
+         key.has_scratch = true;
+         agx_context *ctx = b->shader;
+         ctx->out->uses_ray_traversal = true;
+         ctx->m5_rt_register_budget = 144;
+         ctx->sample_sched_mode = mode;
+
+         agx_block *sub_tex = list_first_entry(&ctx->blocks, agx_block, link);
+         agx_block *sub_ld = agx_test_block(ctx);
+         agx_block *trav_blk = agx_test_block(ctx);
+         agx_block *peak_pre = agx_test_block(ctx);
+         agx_block *peak_blk = agx_test_block(ctx);
+         agx_block_add_successor(sub_tex, sub_ld);
+         agx_block_add_successor(sub_ld, trav_blk);
+         agx_block_add_successor(trav_blk, peak_pre);
+         agx_block_add_successor(peak_pre, peak_blk);
+
+         /* Block 1: sub-peak non-loop multi-txf block (4 indep 2D loads). */
+         b->cursor = agx_after_block(sub_tex);
+         agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+         agx_index bx = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index by = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index acc = agx_mov_imm(b, 32, 0);
+         for (unsigned i = 0; i < 4; ++i) {
+            agx_index cx = agx_iadd(b, bx, agx_immediate(i), 0);
+            agx_index coords = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+            agx_instr *col = agx_collect_to(b, coords, 2);
+            col->src[0] = cx;
+            col->src[1] = by;
+            agx_index tex = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_texture_load_to(b, tex, coords, agx_immediate(0),
+                                agx_immediate(0), agx_uniform(8, AGX_SIZE_64),
+                                agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+            agx_instr *sp = agx_split(b, 4, tex);
+            for (unsigned c = 0; c < 4; ++c)
+               sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            acc = agx_fadd(b, acc, sp->dest[0]);
+         }
+
+         /* Block 2: sub-peak non-loop multi-device-load block (4 indep loads). */
+         b->cursor = agx_after_block(sub_ld);
+         for (unsigned i = 0; i < 4; ++i) {
+            agx_index v = agx_temp(ctx, AGX_SIZE_32);
+            agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                               1, 0, false);
+            acc = agx_fadd(b, acc, v);
+         }
+
+         /* Block 3: sub-peak block containing ray traversal + 4 vec4 texture
+          * loads — rt_subpeak_block skips traversal blocks completely. */
+         b->cursor = agx_after_block(trav_blk);
+         if (t.enc == AGX_ISA_ENCODING_AGX3B) {
+            agx_intersect_ray_gen1(b, agx_uniform(0, AGX_SIZE_64),
+                                   agx_uniform(4, AGX_SIZE_64),
+                                   agx_mov_imm(b, 32, 0),
+                                   agx_mov_imm(b, 32, 0), 0);
+         } else {
+            agx_intersect_ray_m5(b, agx_mov_imm(b, 64, 0x100),
+                                 agx_mov_imm(b, 64, 0x200),
+                                 agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0),
+                                 bx);
+         }
+         for (unsigned i = 0; i < 4; ++i) {
+            agx_index cx = agx_iadd(b, bx, agx_immediate(10 + i), 0);
+            agx_index coords = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+            agx_instr *col = agx_collect_to(b, coords, 2);
+            col->src[0] = cx;
+            col->src[1] = by;
+            agx_index tex = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_texture_load_to(b, tex, coords, agx_immediate(0),
+                                agx_immediate(0), agx_uniform(8, AGX_SIZE_64),
+                                agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+            agx_instr *sp = agx_split(b, 4, tex);
+            for (unsigned c = 0; c < 4; ++c)
+               sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            acc = agx_fadd(b, acc, sp->dest[0]);
+         }
+
+         /* Block 4/5: build 130 non-rematerializable live values in peak_pre
+          * (> 260 halves > 256h -> spilling megakernel with occupancy_cap=0 and
+          * load_cap=0 on both AGX3B and AGX3C) so peak_blk starts and stays
+          * above the register budget — must NOT hoist loads or grow pressure. */
+         b->cursor = agx_after_block(peak_pre);
+         std::vector<agx_index> live;
+         agx_index chain = acc;
+         for (unsigned i = 0; i < 130; ++i) {
+            chain = agx_fadd(b, chain, bx);
+            live.push_back(chain);
+         }
+         b->cursor = agx_after_block(peak_blk);
+         for (unsigned i = 0; i < 4; ++i) {
+            agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_device_load_to(b, v, base, agx_immediate(128 + i * 16),
+                               AGX_FORMAT_I32, 0xf, 0, false);
+            agx_instr *sp = agx_split(b, 4, v);
+            for (unsigned c = 0; c < 4; ++c)
+               sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            for (unsigned c = 0; c < 4; ++c)
+               chain = agx_fadd(b, chain, sp->dest[c]);
+         }
+         for (unsigned i = 0; i < live.size(); ++i)
+            chain = agx_fadd(b, chain, live[i]);
+         agx_unit_test(b, chain);
+
+         agx_validate(ctx, "before rt subpeak");
+         const int peak_before = block_peak_halves(ctx, peak_blk);
+         ASSERT_GT(peak_before, 144);
+
+         agx_ilp_schedule(ctx);
+         agx_validate(ctx, "after rt subpeak");
+
+         /* Sub-peak texture block hoisted >= 2 texture loads ahead of fadd. */
+         unsigned tex_hoisted = 0;
+         agx_foreach_instr_in_block(sub_tex, I) {
+            if (I->op == AGX_OPCODE_FADD)
+               break;
+            if (I->op == AGX_OPCODE_TEXTURE_LOAD)
+               tex_hoisted++;
+         }
+         EXPECT_GE(tex_hoisted, 2u);
+         EXPECT_LE(block_peak_halves(ctx, sub_tex), 112);
+
+         /* Sub-peak device-load block hoisted >= 2 loads ahead of fadd. */
+         unsigned ld_hoisted = 0;
+         agx_foreach_instr_in_block(sub_ld, I) {
+            if (I->op == AGX_OPCODE_FADD)
+               break;
+            if (I->op == AGX_OPCODE_DEVICE_LOAD)
+               ld_hoisted++;
+         }
+         EXPECT_GE(ld_hoisted, 2u);
+         EXPECT_LE(block_peak_halves(ctx, sub_ld), 112);
+
+         /* Ray-traversal block untouched: only 1 texture load before fadd. */
+         unsigned trav_hoisted = 0;
+         agx_foreach_instr_in_block(trav_blk, I) {
+            if (I->op == AGX_OPCODE_FADD)
+               break;
+            if (I->op == AGX_OPCODE_TEXTURE_LOAD)
+               trav_hoisted++;
+         }
+         EXPECT_EQ(trav_hoisted, 1u);
+
+         /* Peak spilling block untouched. */
+         unsigned peak_hoisted = 0;
+         agx_foreach_instr_in_block(peak_blk, I) {
+            if (I->op == AGX_OPCODE_FADD)
+               break;
+            if (I->op == AGX_OPCODE_DEVICE_LOAD)
+               peak_hoisted++;
+         }
+         EXPECT_EQ(peak_hoisted, 1u);
+         EXPECT_EQ(block_peak_halves(ctx, peak_blk), peak_before);
+      }
+   }
+}
+
+/* Fix 4: Spilling AGX3 compute shaders with a high-pressure peak region and
+ * sub-peak non-loop multi-load blocks retain demand-capped load hoisting and
+ * memory overlap without regressing occupancy. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       Agx3ComputeSpillRecoveryKeepsSubpeakLoadOverlap)
+{
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_compute_spill_recovery");
+   nb.shader->info.workgroup_size[0] = 32;
+   nb.shader->info.workgroup_size[1] = 1;
+   nb.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&nb, nir_load_global_invocation_id(&nb, 32), 0);
+   nir_def *in_base = nir_load_preamble(&nb, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&nb, 1, 64, .base = 4);
+   nir_def *row = nir_u2u64(&nb, nir_imul_imm(&nb, gid, 1024));
+   nir_def *base_ptr = nir_iadd(&nb, in_base, row);
+
+   /* Sub-peak prefix: 4 independent non-adjacent loads separated by ALU. */
+   nir_def *pre_sum = nir_imm_float(&nb, 0.0f);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *v =
+         nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, base_ptr, i * 64));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 4, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(v), ACCESS_NON_WRITEABLE);
+      nir_def *work = nir_fmul(&nb, v, nir_imm_float(&nb, 1.25f + 0.1f * i));
+      for (unsigned k = 0; k < 4; ++k)
+         work = nir_ffma(&nb, work, nir_imm_float(&nb, 1.01f),
+                         nir_imm_float(&nb, 0.5f * k));
+      pre_sum = nir_fadd(&nb, pre_sum, work);
+   }
+
+   /* High-pressure spilling tail: issue 116 coherent loads before a global
+    * store (> 232 halves > 192h G15S register file) and consume them after the
+    * store in reverse order so none can sink or rematerialize and RA must
+    * spill while the sub-peak prefix stays low pressure. */
+   constexpr unsigned N = 116;
+   nir_def *vals[N];
+   for (unsigned i = 0; i < N; ++i) {
+      nir_def *v =
+         nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, base_ptr, 256 + i * 4));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 4, 0);
+      nir_intrinsic_set_access(nir_def_as_intrinsic(v), ACCESS_COHERENT);
+      vals[i] = v;
+   }
+   nir_intrinsic_instr *mid_st =
+      nir_store_global(&nb, vals[0], nir_iadd_imm(&nb, out_base, 4));
+   nir_intrinsic_set_align(mid_st, 4, 0);
+   nir_intrinsic_set_access(mid_st, ACCESS_COHERENT);
+   nir_def *acc = pre_sum;
+   for (int i = N - 1; i >= 0; --i)
+      acc = nir_ffma(&nb, acc, nir_imm_float(&nb, 0.99f), vals[i]);
+   nir_intrinsic_instr *st =
+      nir_store_global(&nb, acc, nir_iadd(&nb, out_base, row));
+   nir_intrinsic_set_align(st, 4, 0);
+
+   agx_preprocess_nir(nb.shader);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+   key.optional_spills = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+   EXPECT_GT(part.info.stats.spills + part.info.stats.fills, 0u);
+   EXPECT_GT(part.info.nonloop_mem_overlaps, 0u);
+   free(part.binary);
+   ralloc_free(nb.shader);
+}
