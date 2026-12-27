@@ -263,6 +263,9 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_mappable_wc;
    uint32_t cached_mappable_wc_count;
    uint32_t cached_mappable_wc_cap;
+   struct agxw_submit_read_range *cached_writable_shared;
+   uint32_t cached_writable_shared_count;
+   uint32_t cached_writable_shared_cap;
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
