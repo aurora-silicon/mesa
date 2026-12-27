@@ -148,8 +148,12 @@ struct hk_gen1_as_slot {
    uint32_t next_free;
    uint32_t window;
    uint32_t window_base;
+   bool table_dirty;
    uint64_t base;
+   uint64_t synced_base;
 };
+
+#define HK_GEN1_AS_PATCH_RING 4u
 
 /* 256 consecutive 16 KiB base pages; see hk_gen1_as_window_assign(). */
 struct hk_gen1_as_window {
@@ -559,6 +563,25 @@ struct hk_device {
    struct agx_bo *gen1_as_window_roots;
    struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
    uint32_t gen1_as_window_hint;
+   /* GPU-patched Gen1 AS table state when gen1_as_table_pages is mapped
+    * GPU-cached (AGX_BO_GPU_CACHED + AGX_BIND_CACHED). Dirty slot indices are
+    * deduplicated via slot->table_dirty under gen1_as_lock and flushed on a
+    * wait-free unlisted internal queue before any queue submission runs. */
+   bool gen1_as_table_gpu_patched;
+   struct util_dynarray gen1_as_table_dirty_ids; /* uint32_t slot index */
+   uint32_t gen1_as_table_dirty_count;           /* atomic */
+   uint64_t gen1_as_table_patch_gen;             /* atomic */
+   struct {
+      simple_mtx_t lock;
+      bool lock_ready;
+      struct hk_queue *queue;
+      VkCommandPool pool;
+      VkCommandBuffer cmds[HK_GEN1_AS_PATCH_RING];
+      uint64_t slot_gen[HK_GEN1_AS_PATCH_RING];
+      uint32_t ring_cursor;
+      struct vk_sync *sync;
+      uint64_t gen;
+   } gen1_as_patch;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* Immutable generated user images, shared by candidate (304 B/thread) and
     * compact (88 B/thread) query launches. */

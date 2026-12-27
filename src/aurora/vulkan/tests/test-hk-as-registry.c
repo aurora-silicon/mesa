@@ -10,6 +10,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_query_pool.h"
 #include "hk_device.h"
+#include "hk_queue.h"
 #include "hk_buffer.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
@@ -20,6 +21,7 @@
 #include "vk_acceleration_structure.h"
 #include "vk_alloc.h"
 #include "vk_instance.h"
+#include "vk_sync.h"
 #include "util/hash_table.h"
 #include <assert.h>
 #include <stdio.h>
@@ -33,6 +35,8 @@ static bool fail_insert;
 static unsigned fail_page;
 static unsigned pages;
 static struct agx_aurora_v2_state aurora;
+static unsigned cached_bind_count;
+static unsigned uncached_bind_count;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
                                     enum agx_bo_flags, const char *);
@@ -46,17 +50,24 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
    assert(bo);
    bo->size = size;
    bo->flags = flags;
-   bo->_map = calloc(1, size);
-   bo->_map_size = size;
-   assert(bo->_map);
+   if (!(flags & AGX_BO_GPU_CACHED)) {
+      bo->_map = calloc(1, size);
+      bo->_map_size = size;
+      assert(bo->_map);
+   }
    return bo;
 }
 __typeof__(agx_bo_bind) __wrap_agx_bo_bind;
 int __wrap_agx_bo_bind(struct agx_device *d, struct agx_bo *b, uint64_t addr,
                       size_t size, uint64_t offset, uint32_t flags)
 {
-   /* The CPU edits every page bound here while the GPU may read it. */
-   assert(!(flags & AGX_BIND_CACHED));
+   if (flags & AGX_BIND_CACHED) {
+      /* Only GPU-cached BOs (never CPU-mapped) may use cached binds. */
+      assert(b && (b->flags & AGX_BO_GPU_CACHED) && b->_map == NULL);
+      cached_bind_count++;
+   } else {
+      uncached_bind_count++;
+   }
    return 0;
 }
 static uint64_t next_va = 0x1000000000;
@@ -205,6 +216,9 @@ static struct {
    enum agx_barrier barrier;
    bool xfer_global_store;
    bool mem_flush_before;
+   uint64_t patch_table;
+   uint64_t patch_buf;
+   uint32_t patch_count;
 } launches[16];
 static unsigned launch_count, published_launches;
 static bool published_xfer_global_store;
@@ -222,6 +236,17 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    launches[launch_count].barrier = barrier;
    launches[launch_count].xfer_global_store =
       cmd->state.xfer_global_store_recording;
+   launches[launch_count].patch_table = 0;
+   launches[launch_count].patch_buf = 0;
+   launches[launch_count].patch_count = 0;
+   if (idx == LIBAGX_GEN1_AS_PATCH_TABLE && data) {
+      struct libagx_gen1_as_patch_table_args args;
+      assert(data_size == sizeof(args));
+      memcpy(&args, data, sizeof(args));
+      launches[launch_count].patch_table = args.table;
+      launches[launch_count].patch_buf = args.patches;
+      launches[launch_count].patch_count = args.count;
+   }
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs) {
       /* Nothing before the first launch may run beside it. */
@@ -241,6 +266,274 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->stats.cmds++;
    }
    launch_count++;
+}
+/* Fixture for GPU-cached AS table patching via hk_gen1_as_table_submit_prepare. */
+static struct {
+   uint64_t shadow_table[4096];
+   uint8_t upload_mem[HK_GEN1_AS_PATCH_RING][65536];
+   uint64_t upload_base[HK_GEN1_AS_PATCH_RING];
+   uint64_t completed_gen;
+   unsigned submits;
+   bool fail_next_submit;
+   VkAccelerationStructureKHR redirty_as_on_fail;
+} patch_mock;
+
+static VkResult
+mock_sync_wait(struct vk_device *device, struct vk_sync *sync,
+               uint64_t wait_value, enum vk_sync_wait_flags flags,
+               uint64_t abs_timeout_ns)
+{
+   (void)device;
+   (void)sync;
+   (void)flags;
+   if (wait_value > patch_mock.completed_gen)
+      return abs_timeout_ns == 0 ? VK_TIMEOUT : VK_SUCCESS;
+   return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL
+mock_begin_cmd(VkCommandBuffer commandBuffer,
+               const VkCommandBufferBeginInfo *info)
+{
+   (void)info;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->uploader.main.offset = 0;
+   launch_count = 0;
+   return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL
+mock_end_cmd(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   return vk_command_buffer_has_error(&cmd->vk) ? cmd->vk.record_result
+                                                : VK_SUCCESS;
+}
+
+static VkResult
+mock_patch_driver_submit(struct vk_queue *vk_q, struct vk_queue_submit *submit)
+{
+   (void)vk_q;
+   patch_mock.submits++;
+   assert(submit->command_buffer_count == 1);
+   assert(submit->signal_count == 1);
+   const uint64_t sig_val = submit->signals[0].signal_value;
+   assert(sig_val >= 1);
+   if (sig_val == 1) {
+      assert(submit->wait_count == 0);
+   } else {
+      assert(submit->wait_count == 1);
+      assert(submit->waits[0].sync == dev.gen1_as_patch.sync);
+      assert(submit->waits[0].wait_value == sig_val - 1);
+   }
+   if (patch_mock.fail_next_submit) {
+      patch_mock.fail_next_submit = false;
+      if (patch_mock.redirty_as_on_fail != VK_NULL_HANDLE) {
+         /* Simulate another thread destroying a slot while this submit is
+          * failing, exercising rollback's superseded counter. */
+         destroy(patch_mock.redirty_as_on_fail);
+         patch_mock.redirty_as_on_fail = VK_NULL_HANDLE;
+      }
+      return VK_ERROR_DEVICE_LOST;
+   }
+   assert(launch_count == 1);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_PATCH_TABLE);
+   assert(launches[0].barrier == AGX_BARRIER_ALL);
+   assert(launches[0].xfer_global_store);
+   assert(launches[0].patch_table == dev.gen1_as_table_pages.va->addr);
+   const struct hk_cmd_buffer *cmd =
+      container_of(submit->command_buffers[0], struct hk_cmd_buffer, vk);
+   const uint64_t off = launches[0].patch_buf - cmd->uploader.main.base;
+   const struct libagx_gen1_as_table_patch *patches =
+      (const void *)((const uint8_t *)cmd->uploader.main.map + off);
+   for (uint32_t i = 0; i < launches[0].patch_count; ++i) {
+      assert(patches[i].resource_id < ARRAY_SIZE(patch_mock.shadow_table));
+      patch_mock.shadow_table[patches[i].resource_id] = patches[i].base;
+   }
+   return VK_SUCCESS;
+}
+
+static void
+gpu_patched_table(void)
+{
+   /* Swap in GPU-cached table & metadata sparse tables (CPU _map == NULL). */
+   struct hk_gen1_sparse_table saved_table = dev.gen1_as_table_pages;
+   struct hk_gen1_sparse_table saved_meta = dev.gen1_as_metadata_pages;
+   static struct agx_va cached_table_va = {.addr = 0x3100000000ull};
+   static struct agx_va cached_meta_va = {.addr = 0x3200000000ull};
+   dev.gen1_as_table_pages = (struct hk_gen1_sparse_table){
+      .va = &cached_table_va,
+      .entry_bytes = 16,
+      .bo_flags = AGX_BO_GPU_CACHED,
+      .bind_flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
+   };
+   dev.gen1_as_metadata_pages = (struct hk_gen1_sparse_table){
+      .va = &cached_meta_va,
+      .entry_bytes = 64,
+      .bo_flags = AGX_BO_GPU_CACHED,
+      .bind_flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
+   };
+   util_dynarray_init(&dev.gen1_as_table_pages.pages, NULL);
+   util_dynarray_init(&dev.gen1_as_metadata_pages.pages, NULL);
+
+   memset(&patch_mock, 0, sizeof(patch_mock));
+   cached_bind_count = 0;
+   dev.gen1_as_table_gpu_patched = true;
+   simple_mtx_init(&dev.gen1_as_patch.lock, mtx_plain);
+   dev.gen1_as_patch.lock_ready = true;
+   util_dynarray_init(&dev.gen1_as_table_dirty_ids, NULL);
+   __atomic_store_n(&dev.gen1_as_table_dirty_count, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&dev.gen1_as_table_patch_gen, 0, __ATOMIC_RELAXED);
+
+   struct hk_queue patch_q = {0}, q1 = {0}, q2 = {0};
+   vk_object_base_init(&dev.vk, &patch_q.vk.base, VK_OBJECT_TYPE_QUEUE);
+   vk_object_base_init(&dev.vk, &q1.vk.base, VK_OBJECT_TYPE_QUEUE);
+   vk_object_base_init(&dev.vk, &q2.vk.base, VK_OBJECT_TYPE_QUEUE);
+   patch_q.vk.driver_submit = mock_patch_driver_submit;
+   static const struct vk_sync_type mock_sync_type = {
+      .size = sizeof(struct vk_sync),
+      .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
+                  VK_SYNC_FEATURE_CPU_WAIT,
+      .wait = mock_sync_wait,
+   };
+   struct vk_sync mock_sync = {
+      .type = &mock_sync_type,
+      .flags = VK_SYNC_IS_TIMELINE,
+   };
+   struct hk_cmd_buffer patch_cmds[HK_GEN1_AS_PATCH_RING];
+   memset(patch_cmds, 0, sizeof(patch_cmds));
+   for (unsigned i = 0; i < HK_GEN1_AS_PATCH_RING; ++i) {
+      vk_object_base_init(&dev.vk, &patch_cmds[i].vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      patch_cmds[i].uploader.main.map = patch_mock.upload_mem[i];
+      patch_cmds[i].uploader.main.capacity = sizeof(patch_mock.upload_mem[i]);
+      patch_cmds[i].uploader.main.base = UINT64_C(0x60000000) + i * 0x100000ull;
+      dev.gen1_as_patch.cmds[i] = hk_cmd_buffer_to_handle(&patch_cmds[i]);
+   }
+   dev.gen1_as_patch.queue = &patch_q;
+   dev.gen1_as_patch.sync = &mock_sync;
+   dev.gen1_as_patch.gen = 0;
+   dev.gen1_as_patch.ring_cursor = 0;
+   dev.vk.dispatch_table.BeginCommandBuffer = mock_begin_cmd;
+   dev.vk.dispatch_table.EndCommandBuffer = mock_end_cmd;
+
+   /* Reset free list so fresh slots start cleanly on this table. */
+   struct util_dynarray saved_ases = dev.gen1_ases;
+   uint32_t saved_free_head = dev.gen1_as_free_head;
+   util_dynarray_init(&dev.gen1_ases, NULL);
+   dev.gen1_as_free_head = UINT32_MAX;
+
+   /* 1. Create, destroy, and reuse slot 0: must deduplicate to 1 dirty slot. */
+   VkAccelerationStructureKHR a0, a1, a2;
+   assert(create_at(&a0, 0x2000000000ull, 256) == VK_SUCCESS);
+   const unsigned id0 = id(a0);
+   destroy(a0);
+   assert(create_at(&a0, 0x2000100000ull, 768) == VK_SUCCESS);
+   assert(id(a0) == id0);
+   const uint64_t expected_a0_base =
+      util_dynarray_element(&dev.gen1_ases, struct hk_gen1_as_slot, 0)->base;
+   assert(expected_a0_base != 0 && (expected_a0_base % 16384) == 0);
+   assert(create_at(&a1, 0x2000200000ull, 0) == VK_SUCCESS);
+   const unsigned id1 = id(a1);
+   assert(cached_bind_count == 2); /* 1 table page + 1 metadata page */
+   assert(__atomic_load_n(&dev.gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) == 2);
+
+   /* 2. Submit on q1 flushes both dirty slots and appends (mock_sync, 1). */
+   struct vk_command_buffer dummy_cb = {0};
+   struct vk_command_buffer *dummy_cbs[1] = {&dummy_cb};
+   struct vk_queue_submit sub = {
+      .command_buffers = dummy_cbs,
+      .command_buffer_count = 1,
+   };
+   struct hk_gen1_as_table_submit_ctx ctx;
+   struct vk_queue_submit *eff = NULL;
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q1, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(patch_mock.submits == 1);
+   assert(ctx.wait_added && ctx.target_gen == 1);
+   assert(eff->wait_count == 1 && eff->waits[0].sync == &mock_sync &&
+          eff->waits[0].wait_value == 1);
+   assert(patch_mock.shadow_table[id0] == expected_a0_base);
+   assert(patch_mock.shadow_table[id1] == 0x2000200000ull);
+   assert(__atomic_load_n(&dev.gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) == 0);
+   hk_gen1_as_table_submit_retire(&dev, &q1, &ctx, VK_SUCCESS);
+   assert(q1.gen1_as_table_seen_gen == 1);
+
+   /* 3. Steady-state fast path on q1: zero submits, zero waits. */
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q1, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(patch_mock.submits == 1 && !ctx.wait_added && eff == &sub);
+   hk_gen1_as_table_submit_retire(&dev, &q1, &ctx, VK_SUCCESS);
+
+   /* 4. Multi-queue visibility on q2 before and after patch completion. */
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q2, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(patch_mock.submits == 1 && ctx.wait_added && ctx.target_gen == 1);
+   /* If q2's submit fails, seen_gen must NOT advance. */
+   hk_gen1_as_table_submit_retire(&dev, &q2, &ctx, VK_ERROR_DEVICE_LOST);
+   assert(q2.gen1_as_table_seen_gen == 0);
+   /* Once GPU completes gen 1, q2 skips the wait and advances seen_gen. */
+   patch_mock.completed_gen = 1;
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q2, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(!ctx.wait_added && q2.gen1_as_table_seen_gen == 1);
+   hk_gen1_as_table_submit_retire(&dev, &q2, &ctx, VK_SUCCESS);
+
+   /* 5. Submit failure rollback with concurrent re-dirty on a slot already in
+    *    the failing batch (exercises rollback's superseded counter and
+    *    synced_base invalidation). */
+   assert(create_at(&a2, 0x2000300000ull, 512) == VK_SUCCESS);
+   const unsigned id2 = id(a2);
+   destroy(a0);
+   assert(__atomic_load_n(&dev.gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) == 2);
+   patch_mock.fail_next_submit = true;
+   patch_mock.redirty_as_on_fail = a2; /* destroys in-flight a2 during failure */
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q1, &sub, &ctx, &eff) ==
+          VK_ERROR_DEVICE_LOST);
+   /* Both slots (a0=0, a2=0) must remain dirty once without double-counting. */
+   assert(__atomic_load_n(&dev.gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) == 2);
+   assert(util_dynarray_num_elements(&dev.gen1_as_table_dirty_ids, uint32_t) == 2);
+   /* Retry succeeds and converges both entries to 0 while leaving a1 intact. */
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q1, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(ctx.wait_added && ctx.target_gen == 2);
+   assert(patch_mock.shadow_table[id0] == 0);
+   assert(patch_mock.shadow_table[id1] == 0x2000200000ull);
+   assert(patch_mock.shadow_table[id2] == 0);
+   assert(__atomic_load_n(&dev.gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) == 0);
+   hk_gen1_as_table_submit_retire(&dev, &q1, &ctx, VK_SUCCESS);
+   /* 6. Back-to-back patch submit while gen 2 is still in flight chains onto
+    *    (mock_sync, 2) -> (mock_sync, 3) (verified in mock_patch_driver_submit). */
+   destroy(a1);
+   assert(hk_gen1_as_table_submit_prepare(&dev, &q1, &sub, &ctx, &eff) ==
+          VK_SUCCESS);
+   assert(ctx.wait_added && ctx.target_gen == 3);
+   assert(patch_mock.shadow_table[id1] == 0);
+   hk_gen1_as_table_submit_retire(&dev, &q1, &ctx, VK_SUCCESS);
+
+   /* Tear down GPU-patched fixture and restore CPU-written tables. */
+   for (unsigned i = 0; i < HK_GEN1_AS_PATCH_RING; ++i)
+      vk_object_base_finish(&patch_cmds[i].vk.base);
+   vk_object_base_finish(&q2.vk.base);
+   vk_object_base_finish(&q1.vk.base);
+   vk_object_base_finish(&patch_q.vk.base);
+   dev.gen1_as_patch.queue = NULL;
+   dev.gen1_as_patch.sync = NULL;
+   memset(dev.gen1_as_patch.cmds, 0, sizeof(dev.gen1_as_patch.cmds));
+   dev.vk.dispatch_table.BeginCommandBuffer = NULL;
+   dev.vk.dispatch_table.EndCommandBuffer = NULL;
+   dev.gen1_as_table_gpu_patched = false;
+   util_dynarray_fini(&dev.gen1_as_table_dirty_ids);
+   simple_mtx_destroy(&dev.gen1_as_patch.lock);
+   dev.gen1_as_patch.lock_ready = false;
+   util_dynarray_fini(&dev.gen1_ases);
+   dev.gen1_ases = saved_ases;
+   dev.gen1_as_free_head = saved_free_head;
+   finish_table(&dev.gen1_as_table_pages);
+   finish_table(&dev.gen1_as_metadata_pages);
+   dev.gen1_as_table_pages = saved_table;
+   dev.gen1_as_metadata_pages = saved_meta;
+   printf("PASS: GPU-cached AS table patching, dedup, multi-queue sync, and failure rollback\n");
 }
 void __wrap_hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd,
                                    struct hk_cs **target, uint64_t address,
@@ -742,6 +1035,7 @@ int main(void)
       }
    }
    windows();
+   gpu_patched_table();
    meta_launches();
    m5_capture_replay();
    util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {

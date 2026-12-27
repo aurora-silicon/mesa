@@ -10,11 +10,36 @@
 #include "hk_bvh.h"
 
 #include "vk_acceleration_structure.h"
+#include "vk_queue.h"
+#include "vk_sync.h"
 
 struct hk_device;
 struct hk_cmd_buffer;
+struct hk_queue;
 struct agx_scs_layout_gen2;
 struct vk_buffer;
+
+#define HK_GEN1_AS_TABLE_STACK_WAITS 16u
+
+struct hk_gen1_as_table_submit_ctx {
+   bool active;
+   bool wait_added;
+   uint64_t target_gen;
+   struct vk_queue_submit wrapped_submit;
+   struct vk_sync_wait stack_waits[HK_GEN1_AS_TABLE_STACK_WAITS];
+   struct vk_sync_wait *heap_waits;
+};
+
+VkResult hk_gen1_as_table_submit_prepare(
+   struct hk_device *dev, struct hk_queue *queue,
+   struct vk_queue_submit *submit,
+   struct hk_gen1_as_table_submit_ctx *ctx,
+   struct vk_queue_submit **effective_out);
+void hk_gen1_as_table_submit_retire(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    struct hk_gen1_as_table_submit_ctx *ctx,
+                                    VkResult submit_result);
+
 bool hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
                                          const struct vk_buffer *buffer);
 uint64_t hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd);

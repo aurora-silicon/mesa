@@ -373,6 +373,9 @@ struct hk_queue {
     * (hk_gpu_waits.h). */
    uint64_t gpu_wait_generation;
 
+   /* Highest Gen1 AS table patch generation this queue has ordered after. */
+   uint64_t gen1_as_table_seen_gen;
+
    /* Transient per-submit cache valid only during hk_queue_submit() under
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
     * host-qreset, and submit-body wait checks for the same submit wait list. */

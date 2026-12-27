@@ -19282,8 +19282,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (unlikely(prep_res != VK_SUCCESS))
       return prep_res;
 
-   const uint32_t effective_submit_flags =
-      (effective_submit == submit) ? submit_flags : 0;
+   const bool storage_wrapped = (effective_submit != submit);
+   struct hk_gen1_as_table_submit_ctx gen1_as_prep_ctx;
+   prep_res = hk_gen1_as_table_submit_prepare(
+      dev, queue, effective_submit, &gen1_as_prep_ctx, &effective_submit);
+   if (unlikely(prep_res != VK_SUCCESS)) {
+      hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, prep_res,
+                                    queue->drm.timeline_value);
+      return prep_res;
+   }
+
+   const uint32_t effective_submit_flags = !storage_wrapped ? submit_flags : 0;
    const bool has_compute =
       queue->kick.watched &&
       ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
@@ -19292,12 +19301,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
-   queue->waits_classified_active = (effective_submit == submit);
+   const bool gen1_as_wait_added = gen1_as_prep_ctx.wait_added;
+   uint64_t effective_waits_internal_mask = waits_internal_mask;
+   if (gen1_as_wait_added && !storage_wrapped && submit->wait_count < 64)
+      effective_waits_internal_mask |= BITFIELD64_BIT(submit->wait_count);
+   queue->waits_classified_active =
+      !storage_wrapped && (!gen1_as_wait_added || submit->wait_count < 64);
    queue->waits_known_internal_active =
-      (effective_submit == submit) && !submit_has_external_wait;
-   queue->waits_internal_mask = waits_internal_mask;
-   queue->waits_known_internal_waits = submit->waits;
-   queue->waits_known_internal_wait_count = submit->wait_count;
+      !storage_wrapped && !submit_has_external_wait;
+   queue->waits_internal_mask = effective_waits_internal_mask;
+   queue->waits_known_internal_waits = effective_submit->waits;
+   queue->waits_known_internal_wait_count = effective_submit->wait_count;
    /* The host-event and semaphore checks that protect lazy twins exclude late
     * host writes to draw inputs. The proof also reads those inputs now, so
     * unlike the twins it cannot run ahead of any external wait that has yet
@@ -19314,7 +19328,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    const bool check_bindings =
       dev->vk.enabled_features.sparseBinding &&
       (submit_flags & (HK_CMD_SUBMIT_HAS_CCLEAR | HK_CMD_SUBMIT_HAS_ZCLEAR));
-   const bool ready = (cover || check_bindings) && effective_submit == submit &&
+   const bool ready = (cover || check_bindings) && !storage_wrapped &&
                       !force_full_lazy_twins && !submit_has_external_wait &&
                       !hk_device_has_unsignalled_wait(dev, queue);
    queue->cover_inputs_ready = cover && ready;
@@ -19357,6 +19371,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->waits_internal_mask = 0;
    queue->waits_known_internal_waits = NULL;
    queue->waits_known_internal_wait_count = 0;
+   hk_gen1_as_table_submit_retire(dev, queue, &gen1_as_prep_ctx, result);
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
                                  queue->drm.timeline_value);
    if (unlikely(submit_has_host_wait)) {

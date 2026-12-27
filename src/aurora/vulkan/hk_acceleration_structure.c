@@ -308,42 +308,58 @@ hk_gen1_sparse_finish(struct hk_device *dev, struct hk_gen1_sparse_table *t)
    t->va = NULL;
 }
 
-static void *
-hk_gen1_sparse_entry(struct hk_device *dev, struct hk_gen1_sparse_table *t,
-                     uint32_t id)
+static bool
+hk_gen1_sparse_ensure(struct hk_device *dev, struct hk_gen1_sparse_table *t,
+                      uint32_t id)
 {
    if (!t->va || id >= HK_GEN1_AS_ID_LIMIT)
-      return NULL;
+      return false;
    const uint32_t per_page = HK_GEN1_SPARSE_PAGE_BYTES / t->entry_bytes;
    const uint32_t page = id / per_page;
+   const bool gpu_only = (t->bo_flags & AGX_BO_GPU_CACHED) != 0;
    while (util_dynarray_num_elements(&t->pages, struct agx_bo *) <= page) {
       const unsigned next = util_dynarray_num_elements(&t->pages, struct agx_bo *);
       struct agx_bo *bo = agx_bo_create(&dev->dev, HK_GEN1_SPARSE_PAGE_BYTES,
-                                      HK_GEN1_SPARSE_PAGE_BYTES, t->bo_flags,
-                                      t->label);
+                                        HK_GEN1_SPARSE_PAGE_BYTES,
+                                        t->bo_flags | AGX_BO_ZERO_ON_REUSE,
+                                        t->label);
       if (!bo)
-         return NULL;
-      void *map = agx_bo_map(bo);
-      if (!map) {
-         agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
+      if (!gpu_only) {
+         void *map = agx_bo_map(bo);
+         if (!map) {
+            agx_bo_unreference(&dev->dev, bo);
+            return false;
+         }
+         memset(map, 0, HK_GEN1_SPARSE_PAGE_BYTES);
+         util_post_flush_fence();
       }
-      memset(map, 0, HK_GEN1_SPARSE_PAGE_BYTES);
-      util_post_flush_fence();
       struct agx_bo **slot = util_dynarray_grow(&t->pages, struct agx_bo *, 1);
       if (!slot) {
          agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
       }
       if (agx_bo_bind(&dev->dev, bo,
                       t->va->addr + (uint64_t)next * HK_GEN1_SPARSE_PAGE_BYTES,
                       HK_GEN1_SPARSE_PAGE_BYTES, 0, t->bind_flags)) {
          (void)util_dynarray_pop_ptr(&t->pages, struct agx_bo *);
          agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
       }
       *slot = bo;
    }
+   return true;
+}
+
+static void *
+hk_gen1_sparse_entry(struct hk_device *dev, struct hk_gen1_sparse_table *t,
+                     uint32_t id)
+{
+   assert(!(t->bo_flags & AGX_BO_GPU_CACHED));
+   if (!hk_gen1_sparse_ensure(dev, t, id))
+      return NULL;
+   const uint32_t per_page = HK_GEN1_SPARSE_PAGE_BYTES / t->entry_bytes;
+   const uint32_t page = id / per_page;
    struct agx_bo *bo = *util_dynarray_element(&t->pages, struct agx_bo *, page);
    uint8_t *map = agx_bo_map(bo);
    return map ? map + (uint64_t)(id % per_page) * t->entry_bytes : NULL;
@@ -367,13 +383,13 @@ static uint64_t
 hk_gen1_as_metadata_addr_for_id(struct hk_cmd_buffer *cmd, uint32_t id)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   void *entry = NULL;
+   bool ready = false;
    if (dev->gen1_as_lock_ready && id) {
       simple_mtx_lock(&dev->gen1_as_lock);
-      entry = hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, id);
+      ready = hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, id);
       simple_mtx_unlock(&dev->gen1_as_lock);
    }
-   if (!entry) {
+   if (!ready) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
    }
@@ -389,16 +405,32 @@ hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
       hk_gen1_as_id(hk_cmd_buffer_device(cmd), as));
 }
 
-/* address is the structure's own address (also its Vulkan device address);
- * base is the traversal base the AS table hands to the hardware. */
+/* Caller holds gen1_as_lock. address is the structure's own address (also its
+ * Vulkan device address); base is the traversal base the AS table hands to the
+ * hardware. When gen1_as_table_gpu_patched is enabled, dirty slot indices are
+ * deduplicated via slot->table_dirty and flushed by libagx_gen1_as_patch_table
+ * on a dedicated wait-free internal queue before the next queue submission. */
 static void
-hk_gen1_as_publish_address(struct hk_device *dev, uint32_t id, uint64_t address,
-                           uint64_t base)
+hk_gen1_as_publish_address(struct hk_device *dev, uint32_t index, uint32_t id,
+                           uint64_t address, uint64_t base)
 {
+   struct hk_gen1_as_slot *as_slot =
+      util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index);
+   as_slot->base = base;
    uint64_t *slot = hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, id);
-   uint64_t *table = hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id);
    if (slot)
       __atomic_store_n(slot, address, __ATOMIC_RELEASE);
+   if (dev->gen1_as_table_gpu_patched) {
+      util_post_flush_fence();
+      if (!as_slot->table_dirty && base != as_slot->synced_base) {
+         as_slot->table_dirty = true;
+         util_dynarray_append(&dev->gen1_as_table_dirty_ids, index);
+         __atomic_fetch_add(&dev->gen1_as_table_dirty_count, 1u,
+                            __ATOMIC_RELEASE);
+      }
+      return;
+   }
+   uint64_t *table = hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id);
    if (table)
       __atomic_store_n(table, base, __ATOMIC_RELEASE);
    util_post_flush_fence();
@@ -644,14 +676,387 @@ hk_gen1_as_publish_slot(struct hk_device *dev, uint32_t index,
                         struct hk_gen1_as_slot *slot)
 {
    const uint64_t address = hk_gen1_as_bound_va(slot->as);
-   if (address && !slot->base) {
-      slot->base = hk_gen1_as_window_assign(dev, slot, address);
-      if (!slot->base)
+   uint64_t base = slot->base;
+   if (address && !base) {
+      base = hk_gen1_as_window_assign(dev, slot, address);
+      if (!base)
          return false;
    }
-   hk_gen1_as_publish_address(dev, hk_gen1_as_index_to_id(index), address,
-                              slot->base);
+   hk_gen1_as_publish_address(dev, index, hk_gen1_as_index_to_id(index),
+                              address, base);
    return true;
+}
+
+#define HK_GEN1_AS_PATCH_STACK_BATCH 128u
+#define HK_GEN1_AS_PATCH_MAX_BATCH   4096u
+
+static void
+hk_gen1_as_table_patch_release_resources(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.queue) {
+      hk_queue_finish(dev, dev->gen1_as_patch.queue);
+      dev->gen1_as_patch.queue = NULL;
+   }
+   if (dev->gen1_as_patch.pool) {
+      const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+      VkDevice d = hk_device_to_handle(dev);
+      disp->DestroyCommandPool(d, dev->gen1_as_patch.pool, NULL);
+      dev->gen1_as_patch.pool = VK_NULL_HANDLE;
+   }
+   memset(dev->gen1_as_patch.cmds, 0, sizeof(dev->gen1_as_patch.cmds));
+   memset(dev->gen1_as_patch.slot_gen, 0, sizeof(dev->gen1_as_patch.slot_gen));
+   if (dev->gen1_as_patch.sync) {
+      vk_sync_destroy(&dev->vk, dev->gen1_as_patch.sync);
+      dev->gen1_as_patch.sync = NULL;
+   }
+   dev->gen1_as_patch.ring_cursor = 0;
+}
+
+static VkResult
+hk_gen1_as_table_patch_lazy_init(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.queue)
+      return VK_SUCCESS;
+
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkDevice d = hk_device_to_handle(dev);
+
+   struct hk_queue *patch_queue = NULL;
+   VkResult result = hk_queue_init_kick(dev, DRM_ASAHI_PRIORITY_MEDIUM,
+                                        &patch_queue);
+   if (result != VK_SUCCESS)
+      goto fail;
+   __atomic_store_n(&dev->gen1_as_patch.queue, patch_queue, __ATOMIC_RELEASE);
+
+   result = vk_sync_create(&dev->vk, &pdev->syncobj_sync_type,
+                           VK_SYNC_IS_TIMELINE, 0, &dev->gen1_as_patch.sync);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   result = disp->CreateCommandPool(d, &pool_info, NULL,
+                                    &dev->gen1_as_patch.pool);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   const VkCommandBufferAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = dev->gen1_as_patch.pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = HK_GEN1_AS_PATCH_RING,
+   };
+   result = disp->AllocateCommandBuffers(d, &alloc_info,
+                                         dev->gen1_as_patch.cmds);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   return VK_SUCCESS;
+
+fail:
+   hk_gen1_as_table_patch_release_resources(dev);
+   return result;
+}
+
+/* Re-queues a failed batch under gen1_as_lock while preserving the exact
+ * dirty_count invariant: dirty_count == in_flight_batch + dirty_ids.len. */
+static void
+hk_gen1_as_table_patch_rollback(struct hk_device *dev, const uint32_t *indices,
+                                uint32_t batch_count)
+{
+   uint32_t superseded = 0;
+   simple_mtx_lock(&dev->gen1_as_lock);
+   for (uint32_t i = 0; i < batch_count; ++i) {
+      const uint32_t index = indices[i];
+      struct hk_gen1_as_slot *slot =
+         util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index);
+      /* The GPU never received our patch; force future writes to treat the
+       * table entry as unknown until a patch actually submits. */
+      slot->synced_base = UINT64_MAX;
+      if (slot->table_dirty) {
+         /* Another thread already re-dirtied this slot and incremented
+          * dirty_count for it; drop our superseded count. */
+         ++superseded;
+      } else {
+         slot->table_dirty = true;
+         util_dynarray_append(&dev->gen1_as_table_dirty_ids, index);
+      }
+   }
+   simple_mtx_unlock(&dev->gen1_as_lock);
+   if (superseded)
+      __atomic_fetch_sub(&dev->gen1_as_table_dirty_count, superseded,
+                         __ATOMIC_RELEASE);
+}
+
+static void
+hk_gen1_as_table_patch_finish(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.sync && dev->gen1_as_patch.gen) {
+      const uint64_t timeout =
+         vk_device_is_lost_no_report(&dev->vk) ? 0 : UINT64_MAX;
+      UNUSED VkResult wait_res = vk_sync_wait(
+         &dev->vk, dev->gen1_as_patch.sync, dev->gen1_as_patch.gen,
+         VK_SYNC_WAIT_COMPLETE, timeout);
+   }
+   hk_gen1_as_table_patch_release_resources(dev);
+   dev->gen1_as_patch.gen = 0;
+   __atomic_store_n(&dev->gen1_as_table_patch_gen, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&dev->gen1_as_table_dirty_count, 0, __ATOMIC_RELAXED);
+   util_dynarray_fini(&dev->gen1_as_table_dirty_ids);
+   dev->gen1_as_table_gpu_patched = false;
+   if (dev->gen1_as_patch.lock_ready) {
+      simple_mtx_destroy(&dev->gen1_as_patch.lock);
+      dev->gen1_as_patch.lock_ready = false;
+   }
+}
+
+VkResult
+hk_gen1_as_table_submit_prepare(
+   struct hk_device *dev, struct hk_queue *queue,
+   struct vk_queue_submit *submit,
+   struct hk_gen1_as_table_submit_ctx *ctx,
+   struct vk_queue_submit **effective_out)
+{
+   ctx->active = false;
+   ctx->wait_added = false;
+   ctx->target_gen = 0;
+   ctx->heap_waits = NULL;
+   *effective_out = submit;
+
+   if (!dev->gen1_as_table_gpu_patched || !submit ||
+       submit->command_buffer_count == 0 ||
+       queue == __atomic_load_n(&dev->gen1_as_patch.queue, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+
+   const uint32_t dirty =
+      __atomic_load_n(&dev->gen1_as_table_dirty_count, __ATOMIC_ACQUIRE);
+   const uint64_t seen_patch_gen =
+      __atomic_load_n(&dev->gen1_as_table_patch_gen, __ATOMIC_ACQUIRE);
+   if (likely(!dirty && queue->gen1_as_table_seen_gen >= seen_patch_gen))
+      return VK_SUCCESS;
+
+   simple_mtx_lock(&dev->gen1_as_patch.lock);
+   bool flushed_here = false;
+   VkResult res = VK_SUCCESS;
+
+   uint32_t stack_indices[HK_GEN1_AS_PATCH_STACK_BATCH];
+   struct libagx_gen1_as_table_patch stack_patches[HK_GEN1_AS_PATCH_STACK_BATCH];
+   uint32_t *heap_indices = NULL;
+   struct libagx_gen1_as_table_patch *heap_patches = NULL;
+   uint32_t heap_cap = 0;
+
+   while (__atomic_load_n(&dev->gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) != 0) {
+      uint32_t batch_count = 0;
+      uint32_t *indices = stack_indices;
+      struct libagx_gen1_as_table_patch *patches = stack_patches;
+
+      simple_mtx_lock(&dev->gen1_as_lock);
+      const uint32_t avail =
+         util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+      if (!avail) {
+         simple_mtx_unlock(&dev->gen1_as_lock);
+         break;
+      }
+      batch_count = MIN2(avail, HK_GEN1_AS_PATCH_MAX_BATCH);
+      if (batch_count > HK_GEN1_AS_PATCH_STACK_BATCH && batch_count > heap_cap) {
+         simple_mtx_unlock(&dev->gen1_as_lock);
+         uint32_t *new_idx =
+            realloc(heap_indices, batch_count * sizeof(*new_idx));
+         struct libagx_gen1_as_table_patch *new_pat =
+            realloc(heap_patches, batch_count * sizeof(*new_pat));
+         if (!new_idx || !new_pat) {
+            if (new_idx)
+               heap_indices = new_idx;
+            if (new_pat)
+               heap_patches = new_pat;
+            res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         heap_indices = new_idx;
+         heap_patches = new_pat;
+         heap_cap = batch_count;
+         simple_mtx_lock(&dev->gen1_as_lock);
+         const uint32_t cur_avail =
+            util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+         if (!cur_avail) {
+            simple_mtx_unlock(&dev->gen1_as_lock);
+            break;
+         }
+         batch_count = MIN2(cur_avail, heap_cap);
+      }
+      if (batch_count > HK_GEN1_AS_PATCH_STACK_BATCH) {
+         indices = heap_indices;
+         patches = heap_patches;
+      }
+      const uint32_t total =
+         util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+      const uint32_t start = total - batch_count;
+      const uint32_t *src_ids =
+         (const uint32_t *)dev->gen1_as_table_dirty_ids.data + start;
+      for (uint32_t i = 0; i < batch_count; ++i) {
+         const uint32_t index = src_ids[i];
+         struct hk_gen1_as_slot *slot = util_dynarray_element(
+            &dev->gen1_ases, struct hk_gen1_as_slot, index);
+         indices[i] = index;
+         patches[i] = (struct libagx_gen1_as_table_patch){
+            .resource_id = hk_gen1_as_index_to_id(index),
+            .base = slot->base,
+         };
+         slot->synced_base = slot->base;
+         slot->table_dirty = false;
+      }
+      dev->gen1_as_table_dirty_ids.size = start * sizeof(uint32_t);
+      simple_mtx_unlock(&dev->gen1_as_lock);
+
+      res = hk_gen1_as_table_patch_lazy_init(dev);
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      const uint32_t slot_idx =
+         dev->gen1_as_patch.ring_cursor % HK_GEN1_AS_PATCH_RING;
+      if (dev->gen1_as_patch.slot_gen[slot_idx]) {
+         res = vk_sync_wait(&dev->vk, dev->gen1_as_patch.sync,
+                            dev->gen1_as_patch.slot_gen[slot_idx],
+                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         if (res != VK_SUCCESS) {
+            hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+            break;
+         }
+      }
+
+      VkCommandBuffer cmd_handle = dev->gen1_as_patch.cmds[slot_idx];
+      VK_FROM_HANDLE(hk_cmd_buffer, hk_cmd, cmd_handle);
+      const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+      const VkCommandBufferBeginInfo begin_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      res = disp->BeginCommandBuffer(cmd_handle, &begin_info);
+      if (res == VK_SUCCESS) {
+         const uint64_t patches_gpu = hk_pool_upload(
+            hk_cmd, patches, batch_count * sizeof(*patches), 16);
+         if (!patches_gpu) {
+            vk_command_buffer_set_error(&hk_cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         } else {
+            const bool was_xfer = hk_cmd->state.xfer_global_store_recording;
+            hk_cmd->state.xfer_global_store_recording = true;
+            libagx_gen1_as_patch_table(
+               hk_cmd, agx_1d(batch_count), AGX_BARRIER_ALL,
+               dev->gen1_as_table_pages.va->addr, patches_gpu, batch_count);
+            hk_cmd->state.xfer_global_store_recording = was_xfer;
+         }
+         res = disp->EndCommandBuffer(cmd_handle);
+      }
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      const uint64_t prev_gen = dev->gen1_as_patch.gen;
+      const uint64_t next_gen = prev_gen + 1;
+      struct vk_command_buffer *cmd_vk = &hk_cmd->vk;
+      /* Chain consecutive patch jobs so back-to-back table updates execute in
+       * submission order even if a slot is freed and reused between submits. */
+      struct vk_sync_wait prev_wait = {
+         .sync = dev->gen1_as_patch.sync,
+         .wait_value = prev_gen,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_sync_signal sig = {
+         .sync = dev->gen1_as_patch.sync,
+         .signal_value = next_gen,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_queue_submit patch_submit = {
+         .command_buffers = &cmd_vk,
+         .command_buffer_count = 1,
+         .waits = prev_gen ? &prev_wait : NULL,
+         .wait_count = prev_gen ? 1 : 0,
+         .signals = &sig,
+         .signal_count = 1,
+      };
+      res = dev->gen1_as_patch.queue->vk.driver_submit(
+         &dev->gen1_as_patch.queue->vk, &patch_submit);
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      dev->gen1_as_patch.gen = next_gen;
+      dev->gen1_as_patch.slot_gen[slot_idx] = next_gen;
+      dev->gen1_as_patch.ring_cursor++;
+      __atomic_store_n(&dev->gen1_as_table_patch_gen, next_gen,
+                       __ATOMIC_RELEASE);
+      __atomic_fetch_sub(&dev->gen1_as_table_dirty_count, batch_count,
+                         __ATOMIC_RELEASE);
+      flushed_here = true;
+   }
+
+   free(heap_indices);
+   free(heap_patches);
+
+   const uint64_t target_gen = dev->gen1_as_patch.gen;
+   struct vk_sync *patch_sync = dev->gen1_as_patch.sync;
+   simple_mtx_unlock(&dev->gen1_as_patch.lock);
+
+   if (res != VK_SUCCESS)
+      return res;
+   if (!patch_sync || queue->gen1_as_table_seen_gen >= target_gen)
+      return VK_SUCCESS;
+
+   if (!flushed_here &&
+       vk_sync_wait(&dev->vk, patch_sync, target_gen, VK_SYNC_WAIT_COMPLETE,
+                    0) == VK_SUCCESS) {
+      queue->gen1_as_table_seen_gen = target_gen;
+      return VK_SUCCESS;
+   }
+
+   const uint32_t new_wait_count = submit->wait_count + 1;
+   struct vk_sync_wait *waits = ctx->stack_waits;
+   if (new_wait_count > HK_GEN1_AS_TABLE_STACK_WAITS) {
+      ctx->heap_waits = malloc(new_wait_count * sizeof(*waits));
+      if (!ctx->heap_waits)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      waits = ctx->heap_waits;
+   }
+   if (submit->wait_count)
+      memcpy(waits, submit->waits, submit->wait_count * sizeof(*waits));
+   waits[submit->wait_count] = (struct vk_sync_wait){
+      .sync = patch_sync,
+      .wait_value = target_gen,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   ctx->wrapped_submit = *submit;
+   ctx->wrapped_submit.waits = waits;
+   ctx->wrapped_submit.wait_count = new_wait_count;
+   ctx->active = true;
+   ctx->wait_added = true;
+   ctx->target_gen = target_gen;
+   *effective_out = &ctx->wrapped_submit;
+   return VK_SUCCESS;
+}
+
+void
+hk_gen1_as_table_submit_retire(struct hk_device *dev,
+                               struct hk_queue *queue,
+                               struct hk_gen1_as_table_submit_ctx *ctx,
+                               VkResult submit_result)
+{
+   (void)dev;
+   free(ctx->heap_waits);
+   ctx->heap_waits = NULL;
+   if (ctx->active && submit_result == VK_SUCCESS &&
+       ctx->target_gen > queue->gen1_as_table_seen_gen)
+      queue->gen1_as_table_seen_gen = ctx->target_gen;
+   ctx->active = false;
+   ctx->wait_added = false;
 }
 
 /* Publish the address of every acceleration structure placed in buffer, now
@@ -746,16 +1151,26 @@ hk_gen1_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot);
    const uint32_t id = hk_gen1_as_index_to_id(index);
    if (id < HK_GEN1_AS_ID_LIMIT &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, id) &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id) &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, id)) {
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_address_pages, id) &&
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_table_pages, id) &&
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, id) &&
+       (!dev->gen1_as_table_gpu_patched || reuse ||
+        util_dynarray_ensure_cap(&dev->gen1_as_table_dirty_ids,
+                                 (size_t)(index + 1) * sizeof(uint32_t)))) {
       struct hk_gen1_as_slot *slot = reuse ?
          util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index) :
          util_dynarray_grow(&dev->gen1_ases, struct hk_gen1_as_slot, 1);
       if (slot) {
+         const bool was_dirty = reuse ? slot->table_dirty : false;
+         const uint64_t synced_base = reuse ? slot->synced_base : 0;
          if (reuse)
             dev->gen1_as_free_head = slot->next_free;
-         *slot = (struct hk_gen1_as_slot){.as = as, .window = UINT32_MAX};
+         *slot = (struct hk_gen1_as_slot){
+            .as = as,
+            .window = UINT32_MAX,
+            .table_dirty = was_dirty,
+            .synced_base = synced_base,
+         };
          inserted = true;
       }
    }
@@ -803,7 +1218,7 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
          struct hk_gen1_as_slot *slot = util_dynarray_element(&dev->gen1_ases,
                      struct hk_gen1_as_slot, index);
          assert(slot->as == as);
-         hk_gen1_as_publish_address(dev, id, 0, 0);
+         hk_gen1_as_publish_address(dev, index, id, 0, 0);
          hk_gen1_as_window_release(dev, slot);
          hk_gen1_as_free_slot(dev, index);
          _mesa_hash_table_remove(dev->gen1_as_ids, entry);
@@ -2026,8 +2441,8 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             if (entry) {
                resource_id = (uint32_t)(uintptr_t)entry->data;
                if (resource_id &&
-                   hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages,
-                                        resource_id)) {
+                   hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages,
+                                         resource_id)) {
                   metadata = dev->gen1_as_metadata_pages.va->addr +
                              (uint64_t)resource_id *
                                 LIBAGX_GEN1_AS_METADATA_STRIDE;
@@ -2584,9 +2999,9 @@ hk_gen1_refit_resolve_items(struct hk_cmd_buffer *cmd, struct hk_device *dev,
          src_id = src_entry ? (uint32_t)(uintptr_t)src_entry->data : 0;
       }
       if (!dst_id || !src_id ||
-          !hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, dst_id) ||
+          !hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, dst_id) ||
           (src_id != dst_id &&
-           !hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, src_id))) {
+           !hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, src_id))) {
          ok = false;
          break;
       }
@@ -3842,6 +4257,7 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_rq_code_alias=NULL;dev->gen1_rq_bound_maps=0;
    dev->gen1_native_rq=false;
    hk_host_as_device_finish(dev);
+   hk_gen1_as_table_patch_finish(dev);
    if (dev->gen1_as_lock_ready) {
       util_dynarray_fini(&dev->gen1_ases);
       if (dev->gen1_as_ids) {
@@ -3892,14 +4308,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
    if (!dev->gen1_rq_code_alias) goto fail;
-   /* Nothing writes the programs after this function, so like the shader heaps
-    * they are GPU-cached on drm/aurora. The fixed binds below alias this BO's
-    * own mapping and must have the same memory attribute. */
+   /* Nothing writes the programs or IFT after this function, so like the
+    * shader heaps they are GPU-cached on drm/aurora after flushing our initial
+    * writes. AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE prevents recycling an IFT
+    * BO through the userspace BO cache. */
+   const enum agx_bo_flags ro_gpu_cached =
+      dev->dev.aurora_v2
+         ? (AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE)
+         : 0;
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP | AGX_BO_WRITEBACK,
       "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
-      AGX_BO_WRITEBACK, "Gen1 intersection table");
+      AGX_BO_READONLY | AGX_BO_WRITEBACK | ro_gpu_cached,
+      "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
    uint8_t *code = agx_bo_map(dev->gen1_rq_code);
    uint8_t *ift = agx_bo_map(dev->gen1_rq_ift);
@@ -4026,6 +4448,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (util_has_cache_ops()) {
       util_flush_inval_range(code, 11108352);
       util_flush_inval_range(ift, 0x4000);
+   } else {
+      util_post_flush_fence();
    }
    const uint32_t code_bind_flags =
       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
@@ -4087,6 +4511,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
        * allocated per kick by the kernel, and hk_gen1_upload_as_table() owns
        * the writable AS query bank. */
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+      const enum agx_bo_flags ro_gpu_cached =
+         dev->dev.aurora_v2
+            ? (AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE)
+            : 0;
       struct agx_bo **targets[2] = {
          &dev->gen1_rq_state,
          &dev->gen1_rq_compact_state,
@@ -4105,7 +4533,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          const uint64_t size = MAX2(UINT64_C(0x60000),
                                    ALIGN_POT((uint64_t)scs.end[12], 0x4000));
          struct agx_bo *bo = agx_bo_create(&dev->dev, size, 0x4000,
-            AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0), labels[p]);
+            AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0) | ro_gpu_cached,
+            labels[p]);
          if (!bo) {
             hk_gen1_rq_finish(dev);
             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -4122,6 +4551,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
             memset(state + 0x60000, 0, size - 0x60000);
          if (cached)
             util_flush_inval_range(state, size);
+         else
+            util_post_flush_fence();
       }
    }
    if (dev->g17p_native_as) {
@@ -4129,25 +4560,35 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       util_dynarray_init(&dev->gen1_ases, NULL);
       util_dynarray_init(&dev->gen1_as_windows, NULL);
       dev->gen1_as_free_head = UINT32_MAX;
-      dev->gen1_as_lock_ready=true;
+      dev->gen1_as_lock_ready = true;
       dev->gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
-      /* GPU-only live metadata: builds/copies initialize all64 bytes. */
+      const bool gpu_cached_tables = agx_has_gpu_cached_binds(&dev->dev);
+      const enum agx_bo_flags table_bo_flags =
+         gpu_cached_tables ? AGX_BO_GPU_CACHED : 0;
+      const uint32_t table_bind_flags =
+         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+         (gpu_cached_tables ? AGX_BIND_CACHED : 0);
+      dev->gen1_as_table_gpu_patched = gpu_cached_tables;
+      simple_mtx_init(&dev->gen1_as_patch.lock, mtx_plain);
+      dev->gen1_as_patch.lock_ready = true;
+      util_dynarray_init(&dev->gen1_as_table_dirty_ids, NULL);
+      /* GPU-only live metadata and GPU-patched AS table: both stay GPU-cached
+       * when the kernel supports cached binds, avoiding uncached memory reads
+       * on every ray launch and BLAS instance push. */
       const bool tables_ok =
          hk_gen1_sparse_init(dev, &dev->gen1_as_metadata_pages,
-                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, 0,
-                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                             "Gen1 AS live metadata") &&
+                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, table_bo_flags,
+                             table_bind_flags, "Gen1 AS live metadata") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_address_pages, sizeof(uint64_t),
                              0, 0, DRM_ASAHI_BIND_READ,
                              "Gen1 AS creation addresses") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_table_pages,
-                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, 0,
-                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                             "Gen1 AS table") &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, 0) &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, 0) &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages,
-                              HK_GEN1_AS_TABLE_ENTRIES - 1);
+                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, table_bo_flags,
+                             table_bind_flags, "Gen1 AS table") &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, 0) &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_address_pages, 0) &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_table_pages,
+                               HK_GEN1_AS_TABLE_ENTRIES - 1);
       if (!tables_ok || !dev->gen1_as_ids) {
          hk_gen1_rq_finish(dev);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
