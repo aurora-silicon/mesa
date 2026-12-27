@@ -14653,6 +14653,188 @@ test_agx2_copy_pending_and_hoist(void)
    fixture_fini(&f);
 }
 
+static void
+test_agx3_copy_hoist_tracked_alias_image_attachments(void)
+{
+   struct fixture f;
+   struct hk_physical_device pdev = {0};
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   pdev.vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.dev.vk.physical = &pdev.vk;
+   for (unsigned i = 0; i < ARRAY_SIZE(f.dev.meta.buffer_access.optimal_wg_size);
+        ++i)
+      f.dev.meta.buffer_access.optimal_wg_size[i] = 64;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   simple_mtx_init(&f.dev.image_va_binds_lock, mtx_plain);
+   list_inithead(&f.cmd.control_streams);
+
+   struct hk_device_memory mem = {0};
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+   rb_tree_init(&mem.image_va_binds);
+
+   struct hk_buffer src_buf = {0};
+   src_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   src_buf.vk.size = 0x10000;
+   src_buf.vk.device_address = UINT64_C(0x10000000);
+   src_buf.storage_backing_handle = 1;
+   src_buf.va_bind_tracked = true;
+   src_buf.va_bind_mem = &mem;
+   src_buf.va_bind_lo = src_buf.vk.device_address;
+   src_buf.va_bind_hi = src_buf.vk.device_address + src_buf.vk.size;
+
+   struct hk_buffer dst_buf = {0};
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 0x10000;
+   dst_buf.vk.device_address = UINT64_C(0x20000000);
+   dst_buf.storage_backing_handle = 2;
+   dst_buf.va_bind_tracked = true;
+   dst_buf.va_bind_mem = &mem;
+   dst_buf.va_bind_lo = dst_buf.vk.device_address;
+   dst_buf.va_bind_hi = dst_buf.vk.device_address + dst_buf.vk.size;
+
+   struct hk_image att_img = {0};
+   att_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   att_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   att_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   att_img.plane_count = 1;
+   att_img.planes[0].mem = &mem;
+   att_img.planes[0].addr = UINT64_C(0x40000000);
+   att_img.planes[0].layout.size_B = 0x100000;
+   att_img.va_bind_tracked = true;
+   att_img.va_bind_mem = &mem;
+   att_img.va_bind_lo = att_img.planes[0].addr;
+   att_img.va_bind_hi = att_img.planes[0].addr + att_img.planes[0].layout.size_B;
+   att_img.va_bind_node.interval =
+      hk_va_bind_units(att_img.va_bind_lo, att_img.va_bind_hi);
+   uinterval_tree_insert(&mem.image_va_binds, &att_img.va_bind_node);
+
+   struct hk_image_view att_view = {0};
+   att_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   att_view.vk.image = &att_img.vk;
+
+   struct hk_cs vdm_cs = {0};
+   vdm_cs.type = HK_CS_VDM;
+   vdm_cs.stats.cmds = 1;
+   vdm_cs.pass_merge_buf_tracked_cmds = 1;
+   vdm_cs.pass_merge_buf_read_count = 1;
+   vdm_cs.pass_merge_buf_reads[0].lo = UINT64_C(0x30000000);
+   vdm_cs.pass_merge_buf_reads[0].hi = UINT64_C(0x30001000);
+   list_addtail(&vdm_cs.node, &f.cmd.control_streams);
+
+   f.cmd.current_cs.cs = NULL;
+   f.cmd.pass_merge.valid = true;
+   f.cmd.pass_merge.cs = &vdm_cs;
+   f.cmd.pass_merge.next_seq = f.cmd.sync.next_seq;
+   f.cmd.pass_merge.sync_epoch = f.cmd.sync.epoch;
+   f.cmd.pass_merge.render.color_att_count = 1;
+   f.cmd.pass_merge.render.color_att[0].iview = &att_view;
+   f.cmd.pass_merge.render.m5_attachments_alias_image = true;
+   f.cmd.pass_merge.render.m5_attachments_reach_memory = false;
+
+   const VkBufferCopy2 reg = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+      .srcOffset = 0,
+      .dstOffset = 0,
+      .size = 256,
+   };
+   const VkCopyBufferInfo2 copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBuffer = hk_buffer_to_handle(&dst_buf),
+      .regionCount = 1,
+      .pRegions = &reg,
+   };
+
+   /* 1. Tracked private ALIAS_BIT attachment (m5_attachments_alias_image=true,
+    *    m5_attachments_reach_memory=false) allows disjoint vkCmdCopyBuffer2
+    *    to hoist (hoist_unsafe == false). */
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(!f.cmd.copy_pending.hoist_unsafe);
+
+   /* 2. m5_attachments_reach_memory=true still fails closed (hoist_unsafe). */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   f.cmd.pass_merge.render.m5_attachments_reach_memory = true;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+   f.cmd.pass_merge.render.m5_attachments_reach_memory = false;
+
+   /* 3. Untracked ALIAS_BIT attachment (va_bind_tracked=false) fails closed. */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   att_img.va_bind_tracked = false;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+   att_img.va_bind_tracked = true;
+
+   /* 4. Sparse attachment still fails closed even when va_bind_tracked=true. */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   att_img.vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+   att_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+
+   /* 5. Buffer overlapping an image in mem.image_va_binds fails closed. */
+   struct hk_image alias_img = {0};
+   alias_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   alias_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   alias_img.va_bind_tracked = true;
+   alias_img.va_bind_mem = &mem;
+   alias_img.va_bind_lo = dst_buf.va_bind_lo;
+   alias_img.va_bind_hi = dst_buf.va_bind_lo + 4096;
+   alias_img.va_bind_node.interval =
+      hk_va_bind_units(alias_img.va_bind_lo, alias_img.va_bind_hi);
+   uinterval_tree_insert(&mem.image_va_binds, &alias_img.va_bind_node);
+
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+   uinterval_tree_remove(&mem.image_va_binds, &alias_img.va_bind_node);
+
+   /* 6. Buffer overlapping a tracked ALIAS_BIT attachment plane VA directly
+    *    fails closed via hk_hoist_image_overlaps_va(), and WAR overlap against
+    *    VDM buffer reads also fails closed. */
+   struct hk_device_memory mem2 = {0};
+   simple_mtx_init(&mem2.shader_reach.lock, mtx_plain);
+   rb_tree_init(&mem2.image_va_binds);
+
+   struct hk_buffer overlap_att_buf = dst_buf;
+   overlap_att_buf.va_bind_mem = &mem2;
+   overlap_att_buf.vk.device_address = att_img.planes[0].addr;
+   overlap_att_buf.va_bind_lo = att_img.planes[0].addr;
+   overlap_att_buf.va_bind_hi = att_img.planes[0].addr + dst_buf.vk.size;
+   const VkCopyBufferInfo2 copy_overlap_att = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBuffer = hk_buffer_to_handle(&overlap_att_buf),
+      .regionCount = 1,
+      .pRegions = &reg,
+   };
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy_overlap_att);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+   simple_mtx_destroy(&mem2.shader_reach.lock);
+
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   vdm_cs.pass_merge_buf_reads[0].lo = dst_buf.vk.device_address;
+   vdm_cs.pass_merge_buf_reads[0].hi = dst_buf.vk.device_address + 512;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+
+   uinterval_tree_remove(&mem.image_va_binds, &att_img.va_bind_node);
+   free(f.cmd.copy_regions);
+   f.cmd.copy_regions = NULL;
+   simple_mtx_destroy(&mem.shader_reach.lock);
+   simple_mtx_destroy(&f.dev.image_va_binds_lock);
+   fixture_fini(&f);
+}
+
 /* AGX2 (M1/M2): non-sparse VA-aliasing resources (capture-and-replay buffers,
  * imported fd/dma-buf memory, aliasing host imports) tracked in
  * dev->va_alias_resources must upgrade AGX2 CDM barriers to the full word
@@ -17104,6 +17286,7 @@ main(void)
    test_fs2cs_preserves_optimal_images_only();
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
+   test_agx3_copy_hoist_tracked_alias_image_attachments();
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();

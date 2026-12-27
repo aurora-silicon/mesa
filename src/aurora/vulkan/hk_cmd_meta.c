@@ -15326,7 +15326,11 @@ hk_hoist_image_overlaps_va(const struct hk_image *image, uint64_t lo,
 {
    if (!image || hk_image_va_unknown_or_external(image) ||
        (image->vk.create_flags &
-        (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
+        (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
+       ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+        !image->va_bind_tracked))
       return true;
    for (unsigned p = 0; p < image->plane_count; ++p) {
       const uint64_t base = image->planes[p].addr;
@@ -15437,8 +15441,7 @@ hk_copy_hoist_candidate_ok(const struct hk_cmd_buffer *cmd,
       return false;
 
    if (a->m5_shader_writes_memory || (a->sync.kind & HK_SYNC_GFX_MEM) ||
-       m->render.m5_attachments_reach_memory ||
-       m->render.m5_attachments_alias_image)
+       m->render.m5_attachments_reach_memory)
       return false;
 
    if (a->pass_merge_buf_reads_unsafe || a->stats.cmds == 0 ||
