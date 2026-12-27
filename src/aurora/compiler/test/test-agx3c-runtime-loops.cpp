@@ -4245,3 +4245,204 @@ TEST(M5RuntimeLoops, Agx3cUnrollSpillFallsBackToCompact)
    ralloc_free(compact_ref_nir);
    ralloc_free(b.shader);
 }
+
+TEST(M5RuntimeLoops, EqualityExitCountedLoops)
+{
+   /* 1. Guarded bottom-tested ieq (unit step +1): enclosing if (n != 0)
+    *    proves 0 < n so i_next = i + 1 reaches n without wrapping. */
+   {
+      nir_builder b = compute_shader("ieq-guarded-bottom-tested");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_if(&b, nir_ine_imm(&b, n, 0));
+      {
+         nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i = nir_load_var(&b, iv);
+            nir_def *v = nir_load_global(
+               &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+            nir_def *next = nir_iadd_imm(&b, i, 1);
+            nir_store_var(&b, iv, next, 1);
+            nir_break_if(&b, nir_ieq(&b, next, n));
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ieq-guarded-bottom-tested");
+      EXPECT_EQ(count_loops(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Unguarded bottom-tested ieq: n == 0 would wrap 1..0xffffffff -> 0,
+    *    so runtime unrolling must refuse it. */
+   {
+      nir_builder b = compute_shader("ieq-unguarded-bottom-tested");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_def *v = nir_load_global(
+            &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_def *next = nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next, 1);
+         nir_break_if(&b, nir_ieq(&b, next, n));
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ieq-unguarded-bottom-tested");
+      EXPECT_EQ(count_loops(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Guarded bottom-tested ine (break in else arm of if (next != n)). */
+   {
+      nir_builder b = compute_shader("ine-guarded-bottom-tested");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 0), n));
+      {
+         nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i = nir_load_var(&b, iv);
+            nir_def *v = nir_load_global(
+               &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+            nir_def *next = nir_iadd_imm(&b, i, 1);
+            nir_store_var(&b, iv, next, 1);
+            nir_if *cont = nir_push_if(&b, nir_ine(&b, next, n));
+            nir_push_else(&b, cont);
+            {
+               nir_jump(&b, nir_jump_break);
+            }
+            nir_pop_if(&b, cont);
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ine-guarded-bottom-tested");
+      EXPECT_EQ(count_loops(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Top-tested ieq from iv0 = 0 (unsigned tautology 0 <= n). */
+   {
+      nir_builder b = compute_shader("ieq-top-tested-zero-init");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_ieq(&b, i, n));
+         nir_def *v = nir_load_global(
+            &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ieq-top-tested-zero-init");
+      EXPECT_EQ(count_loops(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Non-unit step (+2) with ieq can skip past n and must be refused. */
+   {
+      nir_builder b = compute_shader("ieq-nonunit-step-refused");
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_ieq(&b, i, n));
+         nir_def *v = nir_load_global(
+            &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 2), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ieq-nonunit-step-refused");
+      EXPECT_EQ(count_loops(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Guarded bottom-tested countdown (step = -1) with ieq unrolls cleanly. */
+   {
+      nir_builder b = compute_shader("ieq-guarded-countdown");
+      nir_def *start = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *limit = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_push_if(&b, nir_ult(&b, limit, start));
+      {
+         nir_store_var(&b, iv, start, 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i = nir_load_var(&b, iv);
+            nir_def *v = nir_load_global(
+               &b, 1, 32, buffer_address(&b, nir_ishl_imm(&b, i, 2)), .align_mul = 4);
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+            nir_def *next = nir_iadd_imm(&b, i, -1);
+            nir_store_var(&b, iv, next, 1);
+            nir_break_if(&b, nir_ieq(&b, next, limit));
+         }
+         nir_pop_loop(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 4, 320, NULL));
+      nir_validate_shader(b.shader, "ieq-guarded-countdown");
+      EXPECT_EQ(count_loops(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+}

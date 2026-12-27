@@ -379,6 +379,10 @@ shared_read_body(nir_block *header)
 }
 
 static bool
+enclosing_if_proves_rel(nir_loop *loop, nir_scalar bound_s, nir_scalar iv0_s,
+                        enum cont_rel rel, bool u);
+
+static bool
 analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
                   bool allow_runtime_step, bool allow_nested,
                   bool shared_bounds)
@@ -464,7 +468,8 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
       return false;
 
    nir_op op = nir_scalar_alu_op(cond);
-   if (op != nir_op_ilt && op != nir_op_ige && op != nir_op_ult &&
+   const bool is_eq = op == nir_op_ieq || op == nir_op_ine;
+   if (!is_eq && op != nir_op_ilt && op != nir_op_ige && op != nir_op_ult &&
        op != nir_op_uge)
       return false;
 
@@ -573,27 +578,72 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
     * "iv REL bound". The break condition is cond (or !cond when negated)
     * when the break is in the then-branch, the opposite otherwise. */
    bool break_on_true = break_in_then != negate;
-   /* cond is (a < b) for ilt/ult and (a >= b) for ige/uge. */
-   bool less = op == nir_op_ilt || op == nir_op_ult;
-   /* Continue condition on (a, b): */
-   bool cont_less = break_on_true ? !less : less;
-   /* cont_less: a < b; otherwise a >= b. */
    enum cont_rel rel;
-   if (iv_left)
-      rel = cont_less ? REL_LT : REL_GE;
-   else
-      rel = cont_less ? REL_GT : REL_LE; /* bound < iv / bound >= iv */
-
-   if (step_def.def) {
-      if (rel != REL_LT && rel != REL_LE)
+   bool is_unsigned;
+   if (is_eq) {
+      /* An equality-exit loop (breaking iff iv + offset == bound) with unit
+       * step is equivalent to an ordered loop only when we can prove that
+       * starting from iv0 it reaches bound without wrapping. */
+      const bool break_on_eq = (op == nir_op_ieq) == break_on_true;
+      if (!break_on_eq || step_def.def || offset_is_step ||
+          (step != 1 && step != -1) ||
+          (!bottom ? offset != 0 : offset != step))
          return false;
-   } else if ((rel == REL_LT || rel == REL_LE) != (step > 0)) {
-      return false;
-   }
 
-   if (b.def->num_components != 1 &&
-       (!iv_left || step != 1 || offset != 1 || offset_is_step))
-      return false;
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_src *init = nir_phi_get_src_from_block(phi, pre);
+      if (!init || init->src.ssa->bit_size != 32 ||
+          init->src.ssa->num_components != 1)
+         return false;
+
+      const nir_scalar iv0_s = nir_scalar_resolved(init->src.ssa, 0);
+      if (step == 1) {
+         const enum cont_rel need = bottom ? REL_LT : REL_LE;
+         if (enclosing_if_proves_rel(loop, bound, iv0_s, need, true)) {
+            rel = REL_LT;
+            is_unsigned = true;
+         } else if (enclosing_if_proves_rel(loop, bound, iv0_s, need, false)) {
+            rel = REL_LT;
+            is_unsigned = false;
+         } else {
+            return false;
+         }
+      } else {
+         const enum cont_rel need = bottom ? REL_GT : REL_GE;
+         if (enclosing_if_proves_rel(loop, bound, iv0_s, need, true)) {
+            rel = REL_GT;
+            is_unsigned = true;
+         } else if (enclosing_if_proves_rel(loop, bound, iv0_s, need, false)) {
+            rel = REL_GT;
+            is_unsigned = false;
+         } else {
+            return false;
+         }
+      }
+   } else {
+      /* cond is (a < b) for ilt/ult and (a >= b) for ige/uge. */
+      bool less = op == nir_op_ilt || op == nir_op_ult;
+      /* Continue condition on (a, b): */
+      bool cont_less = break_on_true ? !less : less;
+      /* cont_less: a < b; otherwise a >= b. */
+      if (iv_left)
+         rel = cont_less ? REL_LT : REL_GE;
+      else
+         rel = cont_less ? REL_GT : REL_LE; /* bound < iv / bound >= iv */
+
+      if (step_def.def) {
+         if (rel != REL_LT && rel != REL_LE)
+            return false;
+      } else if ((rel == REL_LT || rel == REL_LE) != (step > 0)) {
+         return false;
+      }
+
+      if (b.def->num_components != 1 &&
+          (!iv_left || step != 1 || offset != 1 || offset_is_step))
+         return false;
+
+      is_unsigned = op == nir_op_ult || op == nir_op_uge;
+   }
 
    *out = (struct counted_loop){
       .loop = loop,
@@ -607,7 +657,7 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
       .step = step,
       .step_def = step_def,
       .rel = rel,
-      .is_unsigned = op == nir_op_ult || op == nir_op_uge,
+      .is_unsigned = is_unsigned,
    };
    return true;
 }
@@ -677,23 +727,20 @@ enclosing_if_proves_bound(const struct counted_loop *cl, nir_def *bound,
    return false;
 }
 
-/* An enclosing condition around the loop can prove that the loop's own
- * continuation predicate already holds for the initial induction value `iv0`.
- * Because `bound` is loop-invariant, whenever `loop_continue(cl, iv0, bound)`
- * is true, `(v == iv0) || loop_continue(cl, v, bound)` is logically identical
- * to `loop_continue(cl, v, bound)`, so an exact tail can elide `v == iv0`. */
+/* Check whether constant bounds or an enclosing condition around `loop`
+ * proves `iv0_s rel bound_s` under unsigned (`u`) or signed (`!u`) ordering. */
 static bool
-enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
-                               nir_def *iv0)
+enclosing_if_proves_rel(nir_loop *loop, nir_scalar bound_s, nir_scalar iv0_s,
+                        enum cont_rel rel, bool u)
 {
-   if (!iv0 || bound->bit_size != 32 || iv0->bit_size != 32)
+   if (!bound_s.def || !iv0_s.def || bound_s.def->bit_size != 32 ||
+       iv0_s.def->bit_size != 32)
       return false;
 
-   const bool u = cl->is_unsigned;
    const nir_op lt = u ? nir_op_ult : nir_op_ilt;
    const nir_op ge = u ? nir_op_uge : nir_op_ige;
-   const nir_scalar bound_s = nir_scalar_resolved(bound, 0);
-   const nir_scalar iv0_s = nir_scalar_resolved(iv0, 0);
+   bound_s = nir_scalar_resolved(bound_s.def, bound_s.comp);
+   iv0_s = nir_scalar_resolved(iv0_s.def, iv0_s.comp);
    const bool iv0_const = nir_scalar_is_const(iv0_s);
    const int64_t iv0_val =
       iv0_const ? (u ? (int64_t)nir_scalar_as_uint(iv0_s)
@@ -706,7 +753,7 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
                   : 0;
 
    if (iv0_const && bound_const) {
-      switch (cl->rel) {
+      switch (rel) {
       case REL_LT: return iv0_val < bound_val;
       case REL_LE: return iv0_val <= bound_val;
       case REL_GT: return iv0_val > bound_val;
@@ -714,7 +761,18 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
       }
    }
 
-   for (nir_cf_node *node = &cl->loop->cf_node; node->parent; node = node->parent) {
+   const int64_t min_val = u ? 0 : INT32_MIN;
+   const int64_t max_val = u ? (int64_t)UINT32_MAX : INT32_MAX;
+   if (rel == REL_LE &&
+       ((iv0_const && iv0_val == min_val) ||
+        (bound_const && bound_val == max_val)))
+      return true;
+   if (rel == REL_GE &&
+       ((iv0_const && iv0_val == max_val) ||
+        (bound_const && bound_val == min_val)))
+      return true;
+
+   for (nir_cf_node *node = &loop->cf_node; node->parent; node = node->parent) {
       if (node->parent->type != nir_cf_node_if)
          continue;
 
@@ -740,25 +798,59 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
       const nir_op op = nir_scalar_alu_op(cond);
       if (op == nir_op_ine || op == nir_op_ieq) {
          const bool not_equal = (op == nir_op_ine) == truth;
-         if (!not_equal || !u || !iv0_const || iv0_val != 0 ||
-             (cl->rel != REL_LT && cl->rel != REL_LE))
+         if (!not_equal)
             continue;
          nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
          nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
          if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
             continue;
-         if ((nir_scalar_equal(s0, bound_s) && nir_scalar_is_const(s1) &&
-              nir_scalar_as_uint(s1) == 0) ||
-             (nir_scalar_equal(s1, bound_s) && nir_scalar_is_const(s0) &&
-              nir_scalar_as_uint(s0) == 0))
-            return true;
+         if (iv0_const && iv0_val == min_val &&
+             (rel == REL_LT || rel == REL_LE)) {
+            if ((nir_scalar_equal(s0, bound_s) && nir_scalar_is_const(s1) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s1)
+                    : nir_scalar_as_int(s1)) == min_val) ||
+                (nir_scalar_equal(s1, bound_s) && nir_scalar_is_const(s0) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s0)
+                    : nir_scalar_as_int(s0)) == min_val))
+               return true;
+         }
+         if (iv0_const && iv0_val == max_val &&
+             (rel == REL_GT || rel == REL_GE)) {
+            if ((nir_scalar_equal(s0, bound_s) && nir_scalar_is_const(s1) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s1)
+                    : nir_scalar_as_int(s1)) == max_val) ||
+                (nir_scalar_equal(s1, bound_s) && nir_scalar_is_const(s0) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s0)
+                    : nir_scalar_as_int(s0)) == max_val))
+               return true;
+         }
+         if (bound_const && bound_val == min_val &&
+             (rel == REL_GT || rel == REL_GE)) {
+            if ((nir_scalar_equal(s0, iv0_s) && nir_scalar_is_const(s1) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s1)
+                    : nir_scalar_as_int(s1)) == min_val) ||
+                (nir_scalar_equal(s1, iv0_s) && nir_scalar_is_const(s0) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s0)
+                    : nir_scalar_as_int(s0)) == min_val))
+               return true;
+         }
+         if (bound_const && bound_val == max_val &&
+             (rel == REL_LT || rel == REL_LE)) {
+            if ((nir_scalar_equal(s0, iv0_s) && nir_scalar_is_const(s1) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s1)
+                    : nir_scalar_as_int(s1)) == max_val) ||
+                (nir_scalar_equal(s1, iv0_s) && nir_scalar_is_const(s0) &&
+                 (u ? (int64_t)nir_scalar_as_uint(s0)
+                    : nir_scalar_as_int(s0)) == max_val))
+               return true;
+         }
          continue;
       }
 
       if (op != lt && op != ge)
          continue;
 
-      /* Normalize the taken relation (same signedness as `cl`) to
+      /* Normalize the taken relation (same signedness as `u`) to
        * lhs < rhs (strict) or lhs <= rhs (!strict). */
       const bool strict = (op == lt) == truth;
       const nir_scalar lhs = nir_scalar_chase_alu_src(cond, strict ? 0 : 1);
@@ -766,8 +858,8 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
       if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32)
          continue;
 
-      if (cl->rel == REL_LT || cl->rel == REL_LE) {
-         const bool need_strict = cl->rel == REL_LT;
+      if (rel == REL_LT || rel == REL_LE) {
+         const bool need_strict = rel == REL_LT;
          if (nir_scalar_equal(rhs, bound_s)) {
             if (nir_scalar_equal(lhs, iv0_s) && (strict || !need_strict))
                return true;
@@ -788,7 +880,7 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
                return true;
          }
       } else {
-         const bool need_strict = cl->rel == REL_GT;
+         const bool need_strict = rel == REL_GT;
          if (nir_scalar_equal(lhs, bound_s)) {
             if (nir_scalar_equal(rhs, iv0_s) && (strict || !need_strict))
                return true;
@@ -812,6 +904,22 @@ enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
    }
 
    return false;
+}
+
+/* An enclosing condition around the loop can prove that the loop's own
+ * continuation predicate already holds for the initial induction value `iv0`.
+ * Because `bound` is loop-invariant, whenever `loop_continue(cl, iv0, bound)`
+ * is true, `(v == iv0) || loop_continue(cl, v, bound)` is logically identical
+ * to `loop_continue(cl, v, bound)`, so an exact tail can elide `v == iv0`. */
+static bool
+enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
+                               nir_def *iv0)
+{
+   if (!bound || !iv0)
+      return false;
+   return enclosing_if_proves_rel(cl->loop, nir_scalar_resolved(bound, 0),
+                                  nir_scalar_resolved(iv0, 0), cl->rel,
+                                  cl->is_unsigned);
 }
 
 /* The loop-invariant value G such that "iv < G" (REL_LT, REL_LE) or
