@@ -237,15 +237,16 @@ has_independent_load_candidate(agx_block *block)
 static bool
 is_early_vary_barrier(const agx_context *ctx, const agx_instr *I)
 {
-   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
    switch (I->op) {
    case AGX_OPCODE_TEXTURE_SAMPLE:
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_IMAGE_LOAD:
-      /* On AGX3C, vertex output staging is either disjoint from texture reads
-       * (G18G output base >= 80) or tracked in staging_banks (G17G), so early
-       * vertex stores may precede texture reads in the same block. */
-      return !agx3c;
+      /* On AGX3, vertex output staging is either disjoint from texture reads
+       * (G18G output base >= 80, relocatable VS texture reads above
+       * fixed_gradient_staging) or tracked in staging_banks (AGX3B and G17G),
+       * so early vertex stores may precede texture reads in the same block. */
+      return !agx3;
    case AGX_OPCODE_IMAGE_WRITE:
    case AGX_OPCODE_ZS_EMIT:
    case AGX_OPCODE_ZS_EMIT_AGX3:
@@ -254,11 +255,11 @@ is_early_vary_barrier(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_SCOPED_BARRIER_AGX3:
       return true;
    case AGX_OPCODE_GET_SR:
-      return !agx3c && I->sr != AGX_SR_VERTEX_ID &&
+      return !agx3 && I->sr != AGX_SR_VERTEX_ID &&
              I->sr != AGX_SR_INSTANCE_ID;
    case AGX_OPCODE_DEVICE_STORE:
    case AGX_OPCODE_ATOMIC:
-      return !agx3c;
+      return !agx3;
    case AGX_OPCODE_STOP:
       return false;
    default:

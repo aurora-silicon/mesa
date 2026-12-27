@@ -21186,83 +21186,7 @@ agx3_sink_vertex_outputs(agx_context *ctx)
 }
 
 static bool
-agx3_is_spine_cf_op(enum agx_opcode op)
-{
-   switch (op) {
-   case AGX_OPCODE_BEGIN_CF:
-   case AGX_OPCODE_IF_ICMP:
-   case AGX_OPCODE_IF_FCMP:
-   case AGX_OPCODE_ELSE_ICMP:
-   case AGX_OPCODE_ELSE_FCMP:
-   case AGX_OPCODE_POP_EXEC:
-   case AGX_OPCODE_JMP_EXEC_NONE:
-   case AGX_OPCODE_JMP_EXEC_NONE_AFTER:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
-agx3_is_block_terminator_for_hoist(enum agx_opcode op)
-{
-   switch (op) {
-   case AGX_OPCODE_BEGIN_CF:
-   case AGX_OPCODE_IF_ICMP:
-   case AGX_OPCODE_IF_FCMP:
-   case AGX_OPCODE_JMP_EXEC_NONE:
-   case AGX_OPCODE_JMP_EXEC_ANY:
-   case AGX_OPCODE_JMP_EXEC_NONE_AFTER:
-   case AGX_OPCODE_STOP:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
-agx3_is_hoist_vary_barrier(const agx_instr *I)
-{
-   switch (I->op) {
-   case AGX_OPCODE_TEXTURE_SAMPLE:
-   case AGX_OPCODE_TEXTURE_LOAD:
-   case AGX_OPCODE_IMAGE_LOAD:
-   case AGX_OPCODE_IMAGE_WRITE:
-   case AGX_OPCODE_ZS_EMIT:
-   case AGX_OPCODE_ZS_EMIT_AGX3:
-   case AGX_OPCODE_SAMPLE_MASK:
-   case AGX_OPCODE_SAMPLE_MASK_AGX3:
-   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
-      return true;
-   case AGX_OPCODE_GET_SR:
-      return I->sr != AGX_SR_VERTEX_ID && I->sr != AGX_SR_INSTANCE_ID;
-   case AGX_OPCODE_PHI:
-   case AGX_OPCODE_STOP:
-      return false;
-   default:
-      return !agx_is_vertex_store(I) && !agx3_is_spine_cf_op(I->op) &&
-             !agx_opcodes_info[I->op].can_eliminate;
-   }
-}
-
-static bool
-agx3_is_pure_hoist_vary_alu(const agx_instr *P)
-{
-   switch (P->op) {
-   case AGX_OPCODE_FADD:
-   case AGX_OPCODE_FMUL:
-   case AGX_OPCODE_FFMA:
-   case AGX_OPCODE_MOV:
-   case AGX_OPCODE_CONVERT:
-      return P->nr_dests == 1 && P->dest[0].type == AGX_INDEX_NORMAL &&
-             agx_channels(P->dest[0]) == 1;
-   default:
-      return false;
-   }
-}
-
-static bool
-agx3_is_pure_hoist_vary_alu_agx3c(const agx_instr *P, bool immutable_uniforms)
+agx3_is_pure_hoist_vary_alu(const agx_instr *P, bool immutable_uniforms)
 {
    switch (P->op) {
    case AGX_OPCODE_FADD:
@@ -21323,7 +21247,7 @@ agx3_is_pure_hoist_vary_alu_agx3c(const agx_instr *P, bool immutable_uniforms)
 }
 
 static bool
-agx3_is_agx3c_hoist_vary_barrier(const agx_instr *I)
+agx3_is_hoist_vary_barrier(const agx_instr *I)
 {
    switch (I->op) {
    case AGX_OPCODE_IMAGE_WRITE:
@@ -21338,9 +21262,10 @@ agx3_is_agx3c_hoist_vary_barrier(const agx_instr *I)
 }
 
 static bool
-agx3_is_agx3c_block_terminator_for_hoist(enum agx_opcode op)
+agx3_is_block_terminator_for_hoist(enum agx_opcode op)
 {
    switch (op) {
+   case AGX_OPCODE_BEGIN_CF:
    case AGX_OPCODE_IF_ICMP:
    case AGX_OPCODE_IF_FCMP:
    case AGX_OPCODE_JMP_EXEC_NONE:
@@ -21353,13 +21278,21 @@ agx3_is_agx3c_block_terminator_for_hoist(enum agx_opcode op)
    }
 }
 
-/* Under AGX3C early vertex output writeout, hoist ready ST_VARY instructions
+/* Under AGX3 early vertex output writeout, hoist ready ST_VARY instructions
  * (and bounded pure scalar ALU cones in the output block feeding them) into
  * the earliest safe unconditional (cf_depth == 0, non-loop) spine block so
- * their GPRs die before subsequent branches, loops, and texture reads. */
+ * their GPRs die before subsequent branches, loops, and texture reads;
+ * agx3_pack_binary retires in-flight UVSWs before any CF boundary via
+ * retire_before_cf. */
 static bool
-agx3_hoist_early_vertex_outputs_agx3c(agx_context *ctx)
+agx3_hoist_early_vertex_outputs(agx_context *ctx)
 {
+   if (!ctx->early_vertex_outputs || ctx->stage != MESA_SHADER_VERTEX ||
+       ctx->is_preamble || !ctx->key ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+       list_length(&ctx->blocks) <= 1)
+      return false;
+
    unsigned num_blocks = 0, max_bidx = 0;
    agx_foreach_block(ctx, block) {
       num_blocks++;
@@ -21466,7 +21399,7 @@ agx3_hoist_early_vertex_outputs_agx3c(agx_context *ctx)
              I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3)
             immutable_uniforms = false;
 
-         if (!saw_term && agx3_is_agx3c_block_terminator_for_hoist(I->op)) {
+         if (!saw_term && agx3_is_block_terminator_for_hoist(I->op)) {
             term[ord] = I;
             saw_term = true;
          }
@@ -21490,7 +21423,7 @@ agx3_hoist_early_vertex_outputs_agx3c(agx_context *ctx)
                break;
             }
             cf_depth -= I->nest;
-         } else if (agx3_is_agx3c_hoist_vary_barrier(I)) {
+         } else if (agx3_is_hoist_vary_barrier(I)) {
             if (saw_term)
                last_barrier_block = MAX2(last_barrier_block, ord + 1u);
             else
@@ -21561,7 +21494,7 @@ agx3_hoist_early_vertex_outputs_agx3c(agx_context *ctx)
 
       while (work_len && ok) {
          agx_instr *P = work[--work_len];
-         if (!agx3_is_pure_hoist_vary_alu_agx3c(P, immutable_uniforms) ||
+         if (!agx3_is_pure_hoist_vary_alu(P, immutable_uniforms) ||
              cone_len >= MAX_CONE) {
             ok = false;
             break;
@@ -21682,214 +21615,6 @@ out:
    free(def_instr);
    free(uses);
    free(out_non_vary_uses);
-   return progress;
-}
-
-/* Under AGX3 early vertex output writeout, values already computed in an
- * earlier unconditional (cf_depth == 0) spine block before subsequent control
- * flow would otherwise stay live across the entire region until the final
- * block's st_vary. Hoist those ready st_vary instructions (and pure scalar
- * ALU producers feeding them) into the earliest safe spine block so their GPRs
- * die early; agx3_pack_binary retires them before the following CF boundary
- * via retire_before_cf. */
-static bool
-agx3_hoist_early_vertex_outputs(agx_context *ctx)
-{
-   if (!ctx->early_vertex_outputs || ctx->stage != MESA_SHADER_VERTEX ||
-       ctx->is_preamble || !ctx->key ||
-       !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       list_length(&ctx->blocks) <= 1)
-      return false;
-
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
-      return agx3_hoist_early_vertex_outputs_agx3c(ctx);
-
-   unsigned num_blocks = 0, max_bidx = 0;
-   agx_foreach_block(ctx, block) {
-      num_blocks++;
-      max_bidx = MAX2(max_bidx, block->index);
-   }
-   if (num_blocks <= 1)
-      return false;
-
-   agx_block **block_by_ord = calloc(num_blocks, sizeof(*block_by_ord));
-   unsigned *ord_of_idx = calloc(max_bidx + 1u, sizeof(*ord_of_idx));
-   bool *spine = calloc(num_blocks, sizeof(*spine));
-   agx_instr **term = calloc(num_blocks, sizeof(*term));
-   unsigned *def_ord = malloc(ctx->alloc * sizeof(*def_ord));
-   agx_instr **def_instr = calloc(ctx->alloc, sizeof(*def_instr));
-   uint32_t *uses = calloc(ctx->alloc, sizeof(*uses));
-   bool progress = false;
-
-   if (!block_by_ord || !ord_of_idx || !spine || !term || !def_ord ||
-       !def_instr || !uses)
-      goto out;
-
-   for (unsigned i = 0; i < ctx->alloc; ++i)
-      def_ord[i] = UINT_MAX;
-
-   {
-      unsigned ord = 0;
-      agx_foreach_block(ctx, block) {
-         block_by_ord[ord] = block;
-         ord_of_idx[block->index] = ord;
-         ord++;
-      }
-   }
-
-   const unsigned output_ord = num_blocks - 1u;
-   agx_block *output_block = block_by_ord[output_ord];
-   unsigned cf_depth = 0;
-   unsigned last_barrier_block = 0;
-   bool balanced = true;
-
-   for (unsigned ord = 0; ord < num_blocks && balanced; ++ord) {
-      agx_block *block = block_by_ord[ord];
-      bool is_loop_block = block->loop_header;
-      const bool entry_depth0 = cf_depth == 0;
-      bool saw_term = false;
-
-      agx_foreach_instr_in_block(block, I) {
-         if (!saw_term && agx3_is_block_terminator_for_hoist(I->op)) {
-            term[ord] = I;
-            saw_term = true;
-         }
-
-         if (I->op == AGX_OPCODE_STOP && block != output_block) {
-            balanced = false;
-            break;
-         }
-
-         if (I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP) {
-            if (!I->target)
-               is_loop_block = true;
-            cf_depth++;
-         } else if (I->op == AGX_OPCODE_ELSE_ICMP ||
-                    I->op == AGX_OPCODE_ELSE_FCMP) {
-            if (cf_depth == 0) {
-               balanced = false;
-               break;
-            }
-         } else if (I->op == AGX_OPCODE_POP_EXEC) {
-            if (I->nest > cf_depth) {
-               balanced = false;
-               break;
-            }
-            cf_depth -= I->nest;
-         } else if (I->op == AGX_OPCODE_WHILE_ICMP ||
-                    I->op == AGX_OPCODE_WHILE_FCMP ||
-                    I->op == AGX_OPCODE_BREAK_IF_ICMP ||
-                    I->op == AGX_OPCODE_BREAK_IF_FCMP ||
-                    I->op == AGX_OPCODE_JMP_EXEC_ANY) {
-            is_loop_block = true;
-         } else if (I->op == AGX_OPCODE_JMP_EXEC_NONE) {
-            if (I->target && ord_of_idx[I->target->index] <= ord)
-               is_loop_block = true;
-         } else if (I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) {
-            if (I->target && ord_of_idx[I->target->index] < ord)
-               is_loop_block = true;
-         } else if (agx3_is_hoist_vary_barrier(I)) {
-            if (saw_term)
-               last_barrier_block = MAX2(last_barrier_block, ord + 1u);
-            else
-               last_barrier_block = MAX2(last_barrier_block, ord);
-         }
-
-         agx_foreach_ssa_dest(I, d) {
-            def_ord[I->dest[d].value] = ord;
-            def_instr[I->dest[d].value] = I;
-         }
-         agx_foreach_ssa_src(I, s) {
-            uses[I->src[s].value]++;
-         }
-      }
-
-      if (is_loop_block)
-         last_barrier_block = MAX2(last_barrier_block, ord + 1u);
-      spine[ord] = entry_depth0 && !is_loop_block;
-   }
-
-   if (!balanced || cf_depth != 0 || !spine[output_ord] ||
-       last_barrier_block >= output_ord)
-      goto out;
-
-   agx_foreach_instr_in_block_safe(output_block, I) {
-      if (I->op != AGX_OPCODE_ST_VARY || I->nr_dests != 0 || I->nr_srcs != 2 ||
-          I->src[0].type != AGX_INDEX_IMMEDIATE ||
-          I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
-          I->src[1].type != AGX_INDEX_NORMAL)
-         continue;
-
-      const unsigned val = I->src[1].value;
-      if (def_ord[val] < output_ord) {
-         if (uses[val] != 1 || !spine[def_ord[val]])
-            continue;
-         unsigned t_ord = MAX2(def_ord[val], last_barrier_block);
-         while (t_ord < output_ord && !spine[t_ord])
-            t_ord++;
-         if (t_ord >= output_ord)
-            continue;
-
-         list_del(&I->link);
-         if (term[t_ord])
-            list_addtail(&I->link, &term[t_ord]->link);
-         else
-            list_addtail(&I->link, &block_by_ord[t_ord]->instructions);
-         progress = true;
-         continue;
-      }
-
-      if (def_ord[val] != output_ord || uses[val] != 1)
-         continue;
-
-      agx_instr *P = def_instr[val];
-      if (!P || !agx3_is_pure_hoist_vary_alu(P))
-         continue;
-
-      unsigned min_ord = 0;
-      unsigned nr_ssa_srcs = 0;
-      bool kills_one = false;
-      bool ok = true;
-      agx_foreach_ssa_src(P, s) {
-         const unsigned sv = P->src[s].value;
-         if (def_ord[sv] >= output_ord || !spine[def_ord[sv]]) {
-            ok = false;
-            break;
-         }
-         nr_ssa_srcs++;
-         min_ord = MAX2(min_ord, def_ord[sv]);
-         if (uses[sv] == 1)
-            kills_one = true;
-      }
-      if (!ok || !nr_ssa_srcs || !kills_one)
-         continue;
-
-      unsigned t_ord = MAX2(min_ord, last_barrier_block);
-      while (t_ord < output_ord && !spine[t_ord])
-         t_ord++;
-      if (t_ord >= output_ord)
-         continue;
-
-      list_del(&P->link);
-      list_del(&I->link);
-      if (term[t_ord]) {
-         list_addtail(&P->link, &term[t_ord]->link);
-         list_addtail(&I->link, &term[t_ord]->link);
-      } else {
-         list_addtail(&P->link, &block_by_ord[t_ord]->instructions);
-         list_addtail(&I->link, &block_by_ord[t_ord]->instructions);
-      }
-      progress = true;
-   }
-
-out:
-   free(block_by_ord);
-   free(ord_of_idx);
-   free(spine);
-   free(term);
-   free(def_ord);
-   free(def_instr);
-   free(uses);
    return progress;
 }
 
@@ -33283,7 +33008,7 @@ agx3_can_early_vertex_outputs(agx_context *ctx, const nir_shader *nir)
    agx_block *stop_block =
       list_last_entry(&ctx->blocks, agx_block, link);
    agx_block *output_block = stop_block;
-   if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
        list_length(&ctx->blocks) > 1) {
       bool final_has_store = false;
       agx_foreach_instr_in_block(stop_block, I)
@@ -33389,13 +33114,54 @@ agx3_early_vertex_outputs_better(unsigned regfile,
                     : MAX2(8u, base_native / 32u);
 
    if (is_192h) {
-      if (cand->stats.cf_drains > base->stats.cf_drains)
+      const bool multi_tier_192 = cand_tier >= base_tier + 2u;
+      const bool net_multi_tier_192 = cand_tier >= orig_tier + 2u;
+      const unsigned orig_threads =
+         agx_occupancy_for_register_count(orig->nr_gprs).max_threads;
+      const unsigned base_threads =
+         agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+      const unsigned cand_threads =
+         agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+      const bool multi_thread_lift = cand_threads >= base_threads + 128u;
+      const bool net_multi_thread_lift = cand_threads >= orig_threads + 128u;
+      const bool step_big_lift = crosses_cliff || multi_thread_lift;
+      const bool net_crosses_cliff =
+         (orig->nr_gprs > 72u && cand->nr_gprs <= 72u) ||
+         (orig->nr_gprs > 104u && cand->nr_gprs <= 104u);
+      const bool net_big_lift = net_crosses_cliff || net_multi_thread_lift;
+
+      const unsigned orig_instrs = agx_pre_dead_copy_instrs(orig);
+      const unsigned orig_native = agx_pre_dead_copy_native(orig);
+      const unsigned step_air_slack =
+         step_big_lift ? MAX2(12u, base_instrs / 16u)
+                       : MAX2(8u, base_instrs / 32u);
+      const unsigned step_native_slack =
+         step_big_lift ? MAX2(12u, base_native / 16u)
+                       : MAX2(8u, base_native / 32u);
+      const unsigned orig_air_slack =
+         net_big_lift ? MAX2(12u, orig_instrs / 16u)
+                      : MAX2(8u, orig_instrs / 32u);
+      const unsigned orig_native_slack =
+         net_big_lift ? MAX2(12u, orig_native / 16u)
+                      : MAX2(8u, orig_native / 32u);
+
+      /* Allow at most +1 non-loop CF drain (total vs pre-retry baseline)
+       * when eliminating spills or jumping >= 2 hardware occupancy tiers
+       * (>= +128 threads). */
+      const bool allow_cf_drain =
+         (base_spills && cand_spills < base_spills) ||
+         (!base_spills && !base_scratch && multi_thread_lift);
+      if (cand->stats.cf_drains >
+             base->stats.cf_drains + (allow_cf_drain ? 1u : 0u) ||
+          cand->stats.cf_drains >
+             orig->stats.cf_drains + (allow_cf_drain ? 1u : 0u))
          return false;
 
       if (base_spills || base_scratch) {
          if (cand_tier < base_tier || cand_spills > base_spills ||
              cand_scratch > base_scratch ||
-             cand->stats.carriers > base->stats.carriers + 2u)
+             cand->stats.carriers > base->stats.carriers + 2u ||
+             cand->stats.carriers > orig->stats.carriers + 2u)
             return false;
          return cand_spills < base_spills || cand_scratch < base_scratch ||
                 cand_tier > base_tier;
@@ -33404,20 +33170,58 @@ agx3_early_vertex_outputs_better(unsigned regfile,
       if (cand_spills || cand_scratch || cand_tier <= base_tier)
          return false;
 
-      if (cand->stats.carriers > base->stats.carriers)
+      const unsigned cand_instrs = agx_pre_dead_copy_instrs(cand);
+      const unsigned cand_native = agx_pre_dead_copy_native(cand);
+      if (cand_instrs > base_instrs + step_air_slack ||
+          cand_native > base_native + step_native_slack ||
+          cand_instrs > orig_instrs + orig_air_slack ||
+          cand_native > orig_native + orig_native_slack)
          return false;
 
-      /* Intermediate granule drops that do not cross the 72-half or 104-half
-       * occupancy cliffs must not trade away memory or texture overlap. */
-      if (!crosses_cliff &&
-          (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
-           cand->loop_sample_overlaps < base->loop_sample_overlaps ||
-           cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
-           cand->loop_mem_overlaps < base->loop_mem_overlaps))
+      /* Retiring hoisted UVSWs at a CF boundary or interleaved wait mask can
+       * add 1-2 wait carriers when crossing a Dynamic Caching cliff or lifting
+       * occupancy tiers. Keep carriers tightly capped per step and relative to
+       * the pre-retry baseline. */
+      const bool allow_carrier =
+         crosses_cliff || multi_tier_192 || cand_threads > base_threads ||
+         cand->stats.native <= base->stats.native;
+      const unsigned carrier_slack =
+         allow_carrier ? (multi_tier_192 ? 2u : 1u) : 0u;
+      const bool allow_orig_carrier =
+         net_crosses_cliff || net_multi_tier_192 ||
+         cand_threads > orig_threads ||
+         cand->stats.native <= orig->stats.native;
+      const unsigned total_carrier_slack =
+         allow_orig_carrier ? (net_multi_tier_192 ? 2u : 1u) : 0u;
+      if (cand->stats.carriers > base->stats.carriers + carrier_slack ||
+          cand->stats.carriers > orig->stats.carriers + total_carrier_slack)
          return false;
 
-      return agx_pre_dead_copy_instrs(cand) <= base_instrs + air_slack &&
-             agx_pre_dead_copy_native(cand) <= base_native + native_slack;
+      /* Preserve texture and loop memory overlap strictly on non-cliff drops,
+       * and allow at most a 10% non-loop memory-overlap margin on multi-tier
+       * (>= +128-thread) lifts so unhoisted fallback trials cannot trade away
+       * latency hiding. */
+      if (!crosses_cliff) {
+         if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+             cand->nonloop_sample_overlaps < orig->nonloop_sample_overlaps ||
+             cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+             cand->loop_sample_overlaps < orig->loop_sample_overlaps ||
+             cand->loop_mem_overlaps < base->loop_mem_overlaps ||
+             cand->loop_mem_overlaps < orig->loop_mem_overlaps)
+            return false;
+         if (multi_thread_lift) {
+            if (cand->nonloop_mem_overlaps * 10u <
+                   base->nonloop_mem_overlaps * 9u ||
+                cand->nonloop_mem_overlaps * 10u <
+                   orig->nonloop_mem_overlaps * 9u)
+               return false;
+         } else if (cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps ||
+                    cand->nonloop_mem_overlaps < orig->nonloop_mem_overlaps) {
+            return false;
+         }
+      }
+
+      return true;
    }
 
    /* 252-half register files: allow at most +1 non-loop CF drain (total vs
@@ -37169,7 +36973,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_hoist ? MAX2(hoist_window, AGX_HOIST_WINDOW) : hoist_window;
       const struct agx_shader_info orig_out = *out;
       const bool is_192h = early_regfile == AGX3B_NUM_REGS;
-      const unsigned max_steps = is_192h ? 2u : 3u;
+      const unsigned max_steps = 3u;
       bool early_active = false;
       for (unsigned step = 0; step < max_steps; ++step) {
          const bool base_spilling = agx_spill_ops(&out->stats) > 0 ||
@@ -37183,13 +36987,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                                                          out->nr_gprs);
          if (!base_spilling && !prev_tier)
             break;
-         /* On 192-half files, aim straight for the 72-half cliff after trying
-          * uncapped hoisting first. On 252-half files, target the next lower
-          * hardware occupancy tier (prev_tier) after trying uncapped hoisting
-          * so multi-tier drops win uncapped without over-clamping load
-          * hoisting. */
+         /* On 192-half files, aim straight for the 72-half Dynamic Caching
+          * cliff once within <= 104 halves, and target prev_tier above 104
+          * halves so higher-pressure shaders step cleanly down occupancy tiers
+          * instead of failing RA at 72 halves. On 252-half files, always target
+          * the next lower hardware occupancy tier (prev_tier). */
          const unsigned aim =
-            base_spilling ? 0u : (is_192h ? 72u : prev_tier);
+            base_spilling
+               ? 0u
+               : ((is_192h && out->nr_gprs <= 104u) ? 72u : prev_tier);
          const struct {
             unsigned remat_cap;
             unsigned hw;

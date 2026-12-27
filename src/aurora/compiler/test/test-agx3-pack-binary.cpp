@@ -34131,9 +34131,9 @@ TEST_F(AGX3PackBinary, EarlyVertexOutputsInterleaveWithoutCarriers)
 }
 
 /* Spine-hoisted early vertex outputs on AGX3B may live in a cf_depth == 0
- * block ahead of a forward if/else diamond and retire cleanly on if_icmp
- * without wait carriers, while remaining rejected when early_vertex_outputs is
- * off or when a staged texture op appears after the first ST_VARY. */
+ * block ahead of a forward if/else diamond (including one containing a staged
+ * texture sample) and retire cleanly on if_icmp without wait carriers, while
+ * remaining rejected when early_vertex_outputs is off. */
 TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineAcrossDiamond)
 {
    auto build_diamond = [&](bool early, bool texture_in_arm) -> agx_builder * {
@@ -34196,10 +34196,12 @@ TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineAcrossDiamond)
       return b;
    };
 
-   /* Positive: early_vertex_outputs packs cleanly across the diamond with
-    * zero band-r0 carriers and valid UVS relocations for all 9 outputs. */
-   {
-      agx_builder *b = build_diamond(true, false);
+   /* Positive: early_vertex_outputs packs cleanly across the diamond (both
+    * without and with a staged texture sample in the arm) with zero band-r0
+    * carriers and valid UVS relocations for all 9 outputs. */
+   for (bool texture_in_arm : {false, true}) {
+      SCOPED_TRACE(texture_in_arm);
+      agx_builder *b = build_diamond(true, texture_in_arm);
       std::vector<uint8_t> code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
@@ -34230,18 +34232,308 @@ TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineAcrossDiamond)
                                           code.size(), relocs,
                                           b->shader->agx3_uvs_reloc_count,
                                           NULL));
-   }
-
-   /* Negative: staging texture sample in arm after spine ST_VARY refuses. */
-   {
-      agx_builder *b = build_diamond(true, true);
-      EXPECT_TRUE(pack(b, false).empty());
+      uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+      for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+         map[i] = (uint8_t)(i + 8u);
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          map));
    }
 
    /* Negative: without early_vertex_outputs, split-block outputs refuse. */
    {
       agx_builder *b = build_diamond(false, false);
       EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+/* On AGX3B (G15S/G16G), spine-hoisted early vertex outputs may precede a
+ * diamond containing a texture sample and a subsequent loop with valid UVS
+ * relocations and batched UVSWs, while conditional stores, in-loop stores, and
+ * image writes after the first store are rejected. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsSpineTextureLoopAndHazardsAGX3B)
+{
+   auto count_agx3b_uvsw = [](const std::vector<uint8_t> &code,
+                              unsigned *uvsw_out, unsigned *adj_uvsw_out) {
+      unsigned uvsw = 0, adj = 0;
+      bool prev_uvsw = false;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         const bool is_uvsw =
+            form >= 0 && agx3b_table.forms[form].mnemonic == AGX3_MN_uvsw;
+         if (is_uvsw) {
+            uvsw++;
+            if (prev_uvsw)
+               adj++;
+         }
+         prev_uvsw = is_uvsw;
+         at += len;
+      }
+      *uvsw_out = uvsw;
+      *adj_uvsw_out = adj;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      key.g17p_uvs_reloc_base = 0;
+      key.g17p_uvs_reloc_size = 16;
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+      agx_block *loop_hdr = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      loop_hdr->loop_header = true;
+
+      for (unsigned c = 0; c < 4; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2 + 2 * c, AGX_SIZE_32));
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, else_blk);
+      agx_jmp_exec_none(b, else_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coord = agx_register(16, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_instr *S = agx_texture_sample_to(
+         &tb, dst, coord, agx_immediate(0), agx_immediate(0),
+         agx_uniform(0, AGX_SIZE_64), agx_uniform(4, AGX_SIZE_64), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      S->mask = 15;
+      agx_block_add_successor(then_blk, else_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(else_blk));
+      agx_else_fcmp(&eb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    merge_blk);
+      agx_jmp_exec_none(&eb, merge_blk);
+      agx_fadd_to(&eb, agx_register(32, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32), agx_register(14, AGX_SIZE_32));
+      agx_block_add_successor(else_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      agx_if_fcmp(&mb, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, NULL);
+      agx_block_add_successor(merge_blk, loop_hdr);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(loop_hdr));
+      agx_fadd_to(&lb, agx_register(32, AGX_SIZE_32),
+                  agx_register(32, AGX_SIZE_32), agx_register(12, AGX_SIZE_32));
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, exit_blk);
+      agx_jmp_exec_any(&lb, loop_hdr);
+      agx_pop_exec(&lb, 1);
+      agx_block_add_successor(loop_hdr, loop_hdr);
+      agx_block_add_successor(loop_hdr, exit_blk);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      for (unsigned c = 4; c < 9; ++c)
+         agx_st_vary(&xb, agx_immediate(c), agx_register(32, AGX_SIZE_32));
+      agx_stop(&xb);
+
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 9u);
+
+      unsigned uvsw = 0, adj = 0;
+      count_agx3b_uvsw(code, &uvsw, &adj);
+      EXPECT_EQ(uvsw, 9u);
+      /* Batched early UVSW flush places 4 then 5 UVSWs back-to-back. */
+      EXPECT_EQ(adj, 7u);
+
+      const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          NULL));
+      uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+      for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+         map[i] = (uint8_t)(i + 12u);
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          map));
+   }
+
+   /* Guard 1: conditional ST_VARY (cf_depth > 0) refuses on AGX3B. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *merge_blk = agx_test_block(b->shader);
+
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, merge_blk);
+      agx_jmp_exec_none(b, merge_blk);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, merge_blk);
+
+      agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+      agx_st_vary(&tb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_block_add_successor(then_blk, merge_blk);
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(merge_blk));
+      agx_pop_exec(&mb, 1);
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&mb, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(&mb);
+
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* Guard 2: ST_VARY inside a loop refuses on AGX3B. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop_hdr = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      loop_hdr->loop_header = true;
+
+      agx_begin_cf(b);
+      agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, NULL);
+      agx_block_add_successor(entry, loop_hdr);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(loop_hdr));
+      agx_st_vary(&lb, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, exit_blk);
+      agx_jmp_exec_any(&lb, loop_hdr);
+      agx_pop_exec(&lb, 1);
+      agx_block_add_successor(loop_hdr, loop_hdr);
+      agx_block_add_successor(loop_hdr, exit_blk);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(&xb, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(&xb);
+
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* Guard 3: IMAGE_WRITE after early ST_VARY refuses on AGX3B. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = true;
+
+      agx_st_vary(b, agx_immediate(0), agx_register(2, AGX_SIZE_32));
+      agx_index data = agx_register(16, AGX_SIZE_32);
+      data.channels_m1 = 3;
+      agx_index coord = agx_register(8, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_image_write(b, data, coord, agx_immediate(0),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_DIM_2D, false);
+      for (unsigned c = 1; c < 5; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(4, AGX_SIZE_32));
+      agx_stop(b);
+
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+/* Six single-source ST_VARY stores split across a texture sample on AGX3B must
+ * never engage the legacy 6-output deferred protocol (which does not track
+ * staging_banks and would let the texture sample clobber staging halves). With
+ * early_vertex_outputs enabled, the first batch flushes UVSWs ahead of the
+ * sample; with early_vertex_outputs disabled, packing refuses cleanly. */
+TEST_F(AGX3PackBinary, EarlyVertexOutputsSixSingleSourceAcrossTextureAGX3B)
+{
+   auto build_prog = [&](enum agx_chip chip, bool early) -> agx_builder * {
+      agx_device_key_set_target(&key.dev, chip);
+      key.g17p_uvs_reloc_base = 0;
+      key.g17p_uvs_reloc_size = 6;
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->early_vertex_outputs = early;
+
+      for (unsigned c = 0; c < 3; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2, AGX_SIZE_32));
+
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coord = agx_register(16, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0),
+         agx_uniform(0, AGX_SIZE_64), agx_uniform(4, AGX_SIZE_64), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      S->mask = 15;
+
+      for (unsigned c = 3; c < 6; ++c)
+         agx_st_vary(b, agx_immediate(c), agx_register(2, AGX_SIZE_32));
+      agx_stop(b);
+      return b;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G}) {
+      SCOPED_TRACE(chip);
+      agx_builder *b = build_prog(chip, true);
+      std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_uvs_reloc_count, 6u);
+
+      unsigned uvsw = 0, uvsw_before_tex = 0;
+      bool saw_tex = false;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3b_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_uvsw) {
+               uvsw++;
+               if (!saw_tex)
+                  uvsw_before_tex++;
+            } else if (mn == AGX3_MN_smp || mn == AGX3_MN_pack_smpir) {
+               saw_tex = true;
+            }
+         }
+         at += len;
+      }
+      EXPECT_TRUE(saw_tex);
+      EXPECT_EQ(uvsw, 6u);
+      EXPECT_EQ(uvsw_before_tex, 3u);
+
+      const uint8_t *relocs = (const uint8_t *)b->shader->agx3_uvs_relocs.data;
+      EXPECT_TRUE(agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                          code.size(), relocs,
+                                          b->shader->agx3_uvs_reloc_count,
+                                          NULL));
+
+      agx_builder *neg = build_prog(chip, false);
+      EXPECT_TRUE(pack(neg, false).empty());
    }
 }
 

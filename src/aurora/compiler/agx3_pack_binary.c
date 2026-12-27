@@ -11170,19 +11170,20 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
    return stopped && cf_depth == 0 && (dense_wide || sparse_high) ? output_count : 0;
 }
 
-/* Validate early interleaved vertex output writeout on AGX3C (G17G/M5 and
- * G18G/M6): every vertex store must target a unique immediate output slot at
- * cf_depth == 0 outside any loop, STOP must sit only in the final block at
+/* Validate early interleaved vertex output writeout on AGX3 (AGX3B and
+ * AGX3C/AGX3D): every vertex store must target a unique immediate output slot
+ * at cf_depth == 0 outside any loop, STOP must sit only in the final block at
  * cf_depth == 0, CF nesting must be balanced, and no image write, ZS emit, or
  * sample-mask write may follow the first store. Texture reads and subsequent
  * loops remain valid: on G18G vertex outputs occupy a disjoint staging region
- * above all texture reads, on G17G staging_banks tracks every live UVSW slot
- * against overlapping staging users, and retire_before_cf retires in-flight
- * UVSWs before any CF/loop entry. */
+ * above all texture reads, on AGX3B and G17G fixed_gradient_staging keeps
+ * relocatable VS texture reads above the UVSW slots while staging_banks tracks
+ * every live UVSW slot against overlapping staging users, and retire_before_cf
+ * retires in-flight UVSWs before any CF/loop entry. */
 static bool
-agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
+agx3_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3C || !ctx->early_vertex_outputs ||
+   if (!agx_isa_is_agx3(enc) || !ctx->early_vertex_outputs ||
        ctx->stage != MESA_SHADER_VERTEX || ctx->is_preamble ||
        list_is_empty(&ctx->blocks))
       return false;
@@ -17671,11 +17672,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    unsigned g17p_positions_staged = 0;
    const unsigned g17p_output_count = agx3_g17p_vertex_output_count(ctx, enc);
    uint8_t g17p_output_order[AGX3_MAX_VERTEX_OUTPUTS] = {0};
+   const bool outputs_leave_staging_alone =
+      agx3_outputs_leave_staging_alone(ctx);
    /* The original six-output/single-source protocol has an exact per-COPY
     * retirement contract even when its stores are terminal. Other terminal
     * six-output programs need batching to preserve distinct values through
-    * RA, just like wider programs. */
+    * RA, just like wider programs. Never engage the legacy deferred protocol
+    * when early vertex outputs are active or when a texture/image/ZS op
+    * follows the first store and would overwrite staging halves. */
    const bool g17p_legacy_single_source =
+      !ctx->early_vertex_outputs && outputs_leave_staging_alone &&
       g17p_output_count == nslots && agx3_vertex_outputs_share_source(ctx);
    const bool g17p_terminal_outputs = g17p_output_count &&
       !g17p_legacy_single_source &&
@@ -17687,23 +17693,28 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    const bool g17p_firefox_dense_outputs =
       agx3_is_firefox_dense_output_suffix(ctx, g17p_output_count);
    const bool g17p_user_output_protocol = g17p_terminal_outputs ||
-      g17p_output_count == 6 ||
-      (g17p_output_count >= 5 &&
-       (g17p_terminal_outputs || agx3_outputs_leave_staging_alone(ctx))) ||
+      (g17p_output_count >= 5 && outputs_leave_staging_alone) ||
       (ctx->key->g17p_sparse_vertex_outputs && g17p_output_count > 0 &&
-       agx3_outputs_leave_staging_alone(ctx)) ||
+       outputs_leave_staging_alone) ||
       g17p_firefox_dense_outputs;
-   /* Nonterminal AGX3 vertex outputs interleaved with loads/ALU: pipeline
-    * each contiguous run of up to nslots stores into distinct staging halves
-    * and flush their UVSWs before the next non-store instruction, retiring
-    * every staging COPY's GPR read on the UVSW wait without band r0 carriers
-    * or unrelated load drains. Legacy single-source and the exact Firefox
-    * suffix keep their existing wire shapes. */
+   /* Nonterminal AGX3 vertex outputs interleaved with loads/ALU/textures/loops:
+    * pipeline each contiguous run of up to nslots stores into distinct staging
+    * halves and flush their UVSWs before the next non-store instruction,
+    * retiring every staging COPY's GPR read on the UVSW wait without band r0
+    * carriers or unrelated load drains. Legacy single-source, float2 position,
+    * terminal bundles, and the exact Firefox suffix keep their existing wire
+    * shapes. */
    const bool early_vertex_outputs =
-      (ctx->early_vertex_outputs && g17p_user_output_protocol &&
-       !g17p_terminal_outputs && !g17p_legacy_single_source &&
-       !g17p_firefox_dense_outputs && agx3_outputs_leave_staging_alone(ctx)) ||
-      agx3_agx3c_early_vertex_outputs_ok(ctx, enc);
+      !g17p_position_protocol && !g17p_terminal_outputs &&
+      !g17p_legacy_single_source && !g17p_firefox_dense_outputs &&
+      agx3_early_vertex_outputs_ok(ctx, enc);
+   /* Keep compact slot-indexed UVSW staging (0 .. 2*nslots - 1) under early
+    * writeout whenever texture operations are present so relocatable VS
+    * texture reads stay disjoint above fixed_gradient_staging without
+    * reserving the full 2*AGX3_G17P_STAGING_OUTPUTS span. */
+   const bool use_g17p_output_staging =
+      g17p_user_output_protocol &&
+      (!early_vertex_outputs || !texture_ops_left);
    unsigned g17p_outputs_staged = 0;
    agx3_early_uvsw_batch early_uvsw_batch = {{0}};
    unsigned early_uvsw_batch_len = 0;
@@ -17726,7 +17737,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (agx_is_vertex_store(I) && I->nr_srcs >= 1 &&
                 I->src[0].type == AGX_INDEX_IMMEDIATE &&
                 I->src[0].value >= 4 && !g17p_user_output_protocol &&
-                !runtime_output_index)
+                !early_vertex_outputs && !runtime_output_index)
                AGX3_REFUSE(I);
          }
       }
@@ -19298,7 +19309,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
        * live samples never force st_vary staging-conflict wait carriers. */
       if (ctx->stage == MESA_SHADER_VERTEX && has_vertex_stores &&
           !g18g_output_staging_base) {
-         const unsigned uvsw_end = g17p_user_output_protocol
+         const unsigned uvsw_end = use_g17p_output_staging
             ? 2u * AGX3_G17P_STAGING_OUTPUTS
             : 2u * nslots;
          fixed_gradient_staging = MAX2(fixed_gradient_staging,
@@ -19315,7 +19326,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const uint16_t next_slot_bit =
                   (uint16_t)(1u << (res[k].slot - 1));
                const uint16_t next_half =
-                  g17p_user_output_protocol
+                  use_g17p_output_staging
                      ? agx3_g17p_output_staging_half(I->src[0].value)
                      : (uint16_t)(g18g_output_staging_base +
                                   2 * (res[k].slot - 1));
@@ -20881,7 +20892,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   : (g17p_position_protocol || g17p_user_output_protocol)
                      ? I->src[0].value % nslots + 1 : next_uvs_slot;
             const uint16_t staging_half =
-               g17p_user_output_protocol
+               use_g17p_output_staging
                   ? agx3_g17p_output_staging_half(I->src[0].value)
                   : (uint16_t)(g18g_output_staging_base +
                                2 * (stage_slot - 1));
