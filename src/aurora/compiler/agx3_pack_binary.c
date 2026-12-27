@@ -3437,8 +3437,7 @@ agx3_image_write_alloc_bank_slot_max(struct util_dynarray *emission,
       if (retire) {
          const uint16_t slot_bit = (uint16_t)(1u << (slot - 1));
          if (folded_wait_out &&
-             (enc == AGX_ISA_ENCODING_AGX3B || m5) &&
-             !(retire & slot_bit)) {
+             (m5 || (enc == AGX_ISA_ENCODING_AGX3B && !(retire & slot_bit)))) {
             folded = retire;
             retire = 0;
          } else if (!agx3_retire_slots_noop(emission, enc, retire)) {
@@ -3888,9 +3887,9 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
       slot = (uint8_t)(banks->next_write_slot % AGX3_IMAGE_WRITE_G18G_MAX_SLOT + 1);
       slot_bit = (uint16_t)(1u << (slot - 1));
       if (*outstanding & ~copy_wait & slot_bit)
-         retire |= slot_bit;
+         copy_wait |= slot_bit;
       /* The write's own slot also names the bank it now holds. */
-      agx3_staging_forget(banks, (uint16_t)(retire | slot_bit));
+      agx3_staging_forget(banks, slot_bit);
 
       bool placed = false;
       for (unsigned start = bank_floor;
@@ -3903,11 +3902,7 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
       }
       if (!placed) {
          const uint16_t held = agx3_staging_conflicts(banks, bank, bank_span);
-         if (!retire && !(held & slot_bit)) {
-            copy_wait |= held;
-         } else {
-            retire |= held;
-         }
+         copy_wait |= held;
          agx3_staging_forget(banks, held);
       }
    }
@@ -3993,8 +3988,8 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
          util_dynarray_fini(&staged);
          return false;
       }
-      *outstanding &= (uint16_t)~retire;
    }
+   *outstanding &= (uint16_t)~(retire | copy_wait);
    ok = agx3_append(emission, staged.data, staged.size) &&
         (preallocated_inline ||
          agx3_staging_hold(banks, bank, bank_span, slot));
@@ -20855,11 +20850,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      if ((outstanding_here | wait) & slot_bit)
                         staging_wait |= slot_bit;
                      const bool fold_inline_wait =
-                        (enc == AGX_ISA_ENCODING_AGX3C ||
-                         (enc == AGX_ISA_ENCODING_AGX3B &&
-                          I->op != AGX_OPCODE_FCMPSEL &&
-                          I->op != AGX_OPCODE_ICMPSEL)) &&
-                        staging_wait != 0 && !(staging_wait & slot_bit);
+                        enc == AGX_ISA_ENCODING_AGX3C
+                           ? staging_wait != 0
+                           : (enc == AGX_ISA_ENCODING_AGX3B &&
+                              I->op != AGX_OPCODE_FCMPSEL &&
+                              I->op != AGX_OPCODE_ICMPSEL &&
+                              staging_wait != 0 && !(staging_wait & slot_bit));
                      if (staging_wait && !fold_inline_wait) {
                         if (!agx3_retire_slots_noop(emission, enc,
                                                     staging_wait))
@@ -21006,13 +21002,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
                if (!inline_consumer || !inline_slot)
                   AGX3_REFUSE(I);
-               if (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
+               if (inline_consumer->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                   inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
                    inline_consumer->op == AGX_OPCODE_IMAGE_LOAD) {
                   /* When this is the last inline producer before a fully
-                   * inline-staged fetch (no remaining unfused staging op to
-                   * absorb fetch_wait) and no intervening async producer sits
-                   * before the fetch, fold the fetch's already-outstanding
-                   * wait bits onto this producer to avoid an extra carrier. */
+                   * inline-staged sample or fetch (no remaining unfused
+                   * staging op to absorb the consumer's wait) and no
+                   * intervening async producer sits before it, fold the
+                   * consumer's already-outstanding wait bits onto this
+                   * producer to avoid an extra wait carrier. */
                   bool last_inline = true;
                   bool async_between = false;
                   for (unsigned j = instr_index + 1; j < inline_consumer_idx;
@@ -21030,17 +21028,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      (uint8_t)BITFIELD_BIT(I->agx3_tex_coord_component);
                   const uint8_t full_coord_mask =
                      inline_consumer->dim == AGX_DIM_3D ? 0x7u : 0x3u;
-                  const bool c_reg_lod =
-                     inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
-                     inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-                     inline_consumer->src[1].type == AGX_INDEX_REGISTER;
+                  const bool c_extra_stage =
+                     inline_consumer->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                     (inline_consumer->dim == AGX_DIM_2D_ARRAY ||
+                      (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
+                       inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                       inline_consumer->src[1].type == AGX_INDEX_REGISTER));
                   const bool can_fold_c_wait =
                      enc == AGX_ISA_ENCODING_AGX3C ||
                      (enc == AGX_ISA_ENCODING_AGX3B &&
                       I->op != AGX_OPCODE_FCMPSEL &&
                       I->op != AGX_OPCODE_ICMPSEL);
-                  if (last_inline && !async_between && !c_reg_lod &&
-                      inline_consumer->dim != AGX_DIM_2D_ARRAY &&
+                  if (last_inline && !async_between && !c_extra_stage &&
                       (next_mask & full_coord_mask) == full_coord_mask &&
                       can_fold_c_wait) {
                      const uint16_t slot_bit =
@@ -21132,11 +21131,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                if (staging_war) {
                   const uint16_t coord_slot_bit =
                      (uint16_t)(1u << (native_coord_slot - 1));
-                  if ((enc == AGX_ISA_ENCODING_AGX3C ||
-                       (enc == AGX_ISA_ENCODING_AGX3B &&
-                        I->op != AGX_OPCODE_FCMPSEL &&
-                        I->op != AGX_OPCODE_ICMPSEL)) &&
-                      !(staging_war & coord_slot_bit)) {
+                  if ((enc == AGX_ISA_ENCODING_AGX3C &&
+                       (I->agx3_tex_coord_start ||
+                        !(staging_war & coord_slot_bit))) ||
+                      (enc == AGX_ISA_ENCODING_AGX3B &&
+                       I->op != AGX_OPCODE_FCMPSEL &&
+                       I->op != AGX_OPCODE_ICMPSEL &&
+                       !(staging_war & coord_slot_bit))) {
                      wait |= staging_war;
                   } else if (!agx3_retire_slots_noop(emission, enc,
                                                      staging_war)) {

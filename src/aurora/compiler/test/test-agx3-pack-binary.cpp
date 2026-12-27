@@ -8683,12 +8683,13 @@ TEST_F(AGX3PackBinary, M5SampleXYRGBGathersKeepIndependentReaders)
    }
    EXPECT_EQ(samples[3].kill, 1u);
    EXPECT_NE(samples[3].wait, 0u);
-   uint8_t wait[AGX3_ALU_MAX_LENGTH], len;
-   ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0x7, wait, &len));
-   ASSERT_LE(samples[2].end + len, code.size());
-   EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
-   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    EXPECT_EQ(agx3_native_stats.staging_copies, 10u);
+   uint8_t stage[AGX3_TEX_COPY_MAX_LENGTH], len;
+   ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 8, 1, 0x7, true, false, stage,
+                                         &len));
+   ASSERT_LE(samples[2].end + len, code.size());
+   EXPECT_EQ(memcmp(code.data() + samples[2].end, stage, len), 0);
 }
 
 static agx_instr *
@@ -10434,11 +10435,14 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
             (1u << (samples[0].slot - 1)) | (1u << (samples[2].slot - 1));
          /* The intervening sample's result is never consumed. It is a
           * sampled read, which the image write does not wait for, so only
-          * the bank lifetime retires slots here. */
-         uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
-         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, grad_slots, wait, &len));
+          * the bank lifetime retires slots here, folded directly onto the
+          * write's first staging COPY with zero wait carriers. */
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         uint8_t stage[AGX3_TEX_COPY_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 8, 1, grad_slots, true,
+                                               false, stage, &len));
          ASSERT_LE(samples[2].end + len, code.size());
-         EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
+         EXPECT_EQ(memcmp(code.data() + samples[2].end, stage, len), 0);
       } else if (mode == 1 || mode == 2) {
          ASSERT_EQ(samples.size(), 2u);
          EXPECT_EQ(samples[0].coord, 0u);
@@ -33075,7 +33079,8 @@ TEST_F(AGX3PackBinary, InlineSamplePartialCoordAttachesSingleWaitWithoutCarrier)
       }
 
       /* Full inline fusion (both X and Y inline-staged) with a WAW wait on
-       * dest[0] still retires via wait carrier before SMP. */
+       * dest[0] folds the wait onto the last inline producer with zero wait
+       * carriers. */
       {
          agx_builder *b = builder(enc);
          b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -33122,7 +33127,63 @@ TEST_F(AGX3PackBinary, InlineSamplePartialCoordAttachesSingleWaitWithoutCarrier)
 
          agx3_native_stats.wait_carriers = 0;
          EXPECT_FALSE(pack(b).empty());
-         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      }
+
+      /* Nine consecutive inline-staged samples on AGX3C/AGX3D wrap all 8
+       * scoreboard slots and fold self-slot waits directly onto the first
+       * inline producer with zero wait carriers. */
+      if (enc == AGX_ISA_ENCODING_AGX3C) {
+         for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+            SCOPED_TRACE(chip);
+            agx_device_key_set_target(&key.dev, chip);
+            agx_builder *b = builder(enc);
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            for (unsigned i = 0; i < 9; ++i) {
+               agx_instr *px = agx_fadd_to(b, agx_null(),
+                                           agx_register(0, AGX_SIZE_32),
+                                           agx_register(2, AGX_SIZE_32));
+               px->dest[0].size = AGX_SIZE_32;
+               px->agx3_tex_coord_stage = true;
+               px->agx3_tex_coord_start = true;
+               px->agx3_tex_coord_component = 0;
+               px->agx3_inline_stage = true;
+
+               agx_instr *py = agx_fadd_to(b, agx_null(),
+                                           agx_register(4, AGX_SIZE_32),
+                                           agx_register(6, AGX_SIZE_32));
+               py->dest[0].size = AGX_SIZE_32;
+               py->agx3_tex_coord_stage = true;
+               py->agx3_tex_coord_component = 1;
+               py->agx3_inline_stage = true;
+
+               agx_index sdest = agx_register(16 + 8 * i, AGX_SIZE_32);
+               sdest.channels_m1 = 3;
+               agx_instr *sample =
+                  agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+               sample->dest[0] = sdest;
+               sample->src[0] = agx_null();
+               sample->src[1] = agx_immediate(0);
+               sample->src[2] = agx_immediate(0);
+               sample->src[3] = agx_immediate(0);
+               sample->src[4] = agx_immediate(0);
+               sample->src[5] = agx_null();
+               sample->src[6] = agx_null();
+               sample->src[7] = agx_null();
+               sample->dim = AGX_DIM_2D;
+               sample->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+               sample->mask = 15;
+               sample->agx3_split_coords = true;
+               sample->agx3_inline_stage = true;
+               agx_builder_insert(&b->cursor, sample);
+            }
+            agx_stop(b);
+
+            agx3_native_stats.wait_carriers = 0;
+            const auto code = pack(b);
+            ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+            EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         }
       }
    }
 }
