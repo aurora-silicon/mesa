@@ -414,7 +414,8 @@ enum agx_chip_quirk {
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
-   X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
+   X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
+     AGX_RECORDS_M5 | AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY,                    \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                  \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \

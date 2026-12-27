@@ -1688,7 +1688,8 @@ hk_device_may_alias_memory(const struct hk_device *dev,
        f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
-   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
+   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf ||
+       ext->KHR_external_memory_win32)
       return true;
 
    return ext->EXT_external_memory_host &&
