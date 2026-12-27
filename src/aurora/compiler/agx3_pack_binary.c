@@ -15951,6 +15951,8 @@ agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
       b->carriers + b->folded_cf_drains + b->folded_war_waits;
    if (a_waits != b_waits)
       return a_waits < b_waits;
+   if (a->folded_cf_drains != b->folded_cf_drains)
+      return a->folded_cf_drains < b->folded_cf_drains;
    if (a->drains != b->drains)
       return a->drains < b->drains;
    return a->size < b->size;

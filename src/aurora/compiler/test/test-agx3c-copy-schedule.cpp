@@ -7,6 +7,7 @@
 #include "agx_test_check.h"
 extern "C" {
 #include "agx_debug.h"
+#include "agx3_native_stats.h"
 }
 
 #include <gtest/gtest.h>
@@ -947,16 +948,17 @@ TEST(M5CopySchedule, AGX3BFragmentImageLoadsHoist)
 
 /* Non-relocatable AGX3B fragment samples stay pinned to staging bank 0 in
  * agx3_pack_binary.c, so hoisting them would only inflate GPRs and emit
- * serializing wait barriers. Keep them in pressure order. */
+ * serializing wait barriers. Keep them in pressure order, while bindless
+ * register-descriptor 2D_ARRAY samples allocate disjoint banks and hoist. */
 TEST(M5CopySchedule, AGX3BFragmentNonRelocatableSamplesStayInOrder)
 {
    /* Register-descriptor 2D_ARRAY samples (e.g. G16G without preamble or
-    * bindless 2D_ARRAY) are non-relocatable on AGX3B. */
+    * bindless 2D_ARRAY) allocate disjoint staging banks on AGX3B and hoist. */
    EXPECT_EQ(emit_frag_samples_and_count(
                 AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, AGX_DIM_2D_ARRAY,
                 FRAG_SAMPLE_TEX, FRAG_DESC_REG, AGX_LOD_MODE_AUTO_LOD, false,
                 false, 0),
-             1u);
+             5u);
    /* 3D, cube-array, gradient-LOD samples, and register-LOD texture loads
     * also keep staging bank 0 on AGX3B. */
    EXPECT_EQ(emit_frag_samples_and_count(
@@ -6639,5 +6641,400 @@ TEST(M5CopySchedule, Agx3bFlatVertexChainedZeroGrowthRespectsGranule)
    agx_ra(b->shader);
    ASSERT_FALSE(b->shader->ra_failed);
    EXPECT_LE(b->shader->max_reg, 47u);
+   ralloc_free(s.mem);
+}
+
+/* Bindless (register-descriptor) 2D_ARRAY texture samples allocate disjoint
+ * staging banks on AGX3B in agx3_pack_binary.c and hoist/overlap on both
+ * fragment and compute stages. */
+TEST(M5CopySchedule, AGX3BBindless2DArrayComputeAndFragmentOverlap)
+{
+   /* Fragment: both AUTO_LOD and register-LOD bindless 2D_ARRAY hoist. */
+   EXPECT_EQ(emit_frag_samples_and_count(
+                AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, AGX_DIM_2D_ARRAY,
+                FRAG_SAMPLE_TEX, FRAG_DESC_REG, AGX_LOD_MODE_AUTO_LOD, false,
+                false, 0),
+             5u);
+   EXPECT_EQ(emit_frag_samples_and_count(
+                AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, AGX_DIM_2D_ARRAY,
+                FRAG_SAMPLE_TEX, FRAG_DESC_REG, AGX_LOD_MODE_LOD_MIN, true,
+                false, 0),
+             5u);
+
+   /* Compute: 5 bindless 2D_ARRAY samples overlap in flight. */
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   s.key.dev.chip = AGX_CHIP_G15S;
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index uv = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index reg_desc = agx_preload(b, agx_register(6, AGX_SIZE_64));
+   agx_index reg_smp = agx_preload(b, agx_register(10, AGX_SIZE_64));
+   agx_index acc = agx_mov_imm(b, 32, 0);
+
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_index c1 = agx_mov_imm(b, 32, i + 1);
+      agx_index c2 = agx_mov_imm(b, 32, i + 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *cc = agx_collect_to(b, coords, 3);
+      cc->src[0] = uv;
+      cc->src[1] = c1;
+      cc->src[2] = c2;
+
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, texel, coords, agx_immediate(0), agx_immediate(0), reg_desc,
+         reg_smp, agx_null(), AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN, 0xf,
+         false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned k = 0; k < 4; ++k) {
+         sp->dest[k] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[k]);
+      }
+   }
+   agx_unit_test(b, acc);
+   agx_validate(b->shader, "before agx3b bindless 2d_array cs");
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after agx3b bindless 2d_array cs");
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_GE(ov.nonloop_overlaps, 3u);
+   ralloc_free(s.mem);
+}
+
+/* On AGX3B fragment shaders, a non-loop block with a 3-tap shared-(coord, grad)
+ * LOD_GRAD cluster, chained bindless descriptor + buffer device_loads, and a
+ * co-located lone distinct-grad LOD_GRAD sample must:
+ *  - batch all 3 shared-grad taps and co-located device_loads without the lone
+ *    distinct-grad sample poisoning the block;
+ *  - reduce packed binary staging_copies via bank-0 grad cache hits;
+ *  - keep register allocation within the 104-half 1024-thread tier. */
+TEST(M5CopySchedule, AGX3BSharedGradClusterOverlapAndCoLocatedDeviceLoads)
+{
+   auto build_and_pack = [](bool run_ilp, struct agx_sample_overlap_stats *ov,
+                            uint32_t *out_staging, unsigned *out_max_reg) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G15S);
+      agx_builder *b = s.b;
+
+      agx_block *entry = s.body;
+      s.body = agx_test_block(b->shader);
+      agx_block_add_successor(entry, s.body);
+
+      b->cursor = agx_after_block(entry);
+      agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index layer = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index gx0 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index gx1 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index gy0 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+      agx_index gy1 = agx_preload(b, agx_register(12, AGX_SIZE_32));
+      agx_index lx0 = agx_preload(b, agx_register(14, AGX_SIZE_32));
+      agx_index desc_base = agx_preload(b, agx_register(16, AGX_SIZE_64));
+      agx_index mat_base = agx_preload(b, agx_register(20, AGX_SIZE_64));
+      agx_index out_base = agx_preload(b, agx_register(24, AGX_SIZE_64));
+
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *cc = agx_collect_to(b, coords, 3);
+      cc->src[0] = u;
+      cc->src[1] = v;
+      cc->src[2] = layer;
+
+      agx_index grad_shared = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *gs = agx_collect_to(b, grad_shared, 4);
+      gs->src[0] = gx0;
+      gs->src[1] = gx1;
+      gs->src[2] = gy0;
+      gs->src[3] = gy1;
+
+      agx_index grad_lone = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *gl = agx_collect_to(b, grad_lone, 4);
+      gl->src[0] = lx0;
+      gl->src[1] = gx1;
+      gl->src[2] = gy0;
+      gl->src[3] = gy1;
+
+      /* Entry-block pressure in the 49..104 half granule so s.body batches
+       * inside the 104-half 1024-thread tier. */
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      agx_index held[16];
+      for (unsigned i = 0; i < ARRAY_SIZE(held); ++i)
+         held[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      for (unsigned i = 0; i < ARRAY_SIZE(held); ++i)
+         sum = agx_fadd(b, sum, held[i]);
+
+      b->cursor = agx_after_block(s.body);
+      agx_index hi_zero = agx_mov_imm(b, 32, 0);
+      auto emit_shared_tap = [&](unsigned i) {
+         agx_index desc_lo = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, desc_lo, desc_base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0x1, 0, false);
+         agx_index desc = agx_temp(b->shader, AGX_SIZE_64);
+         agx_instr *dc = agx_collect_to(b, desc, 2);
+         dc->src[0] = desc_lo;
+         dc->src[1] = hi_zero;
+
+         agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_sample_to(
+            b, texel, coords, grad_shared, agx_immediate(0), desc,
+            agx_uniform(0, AGX_SIZE_64), agx_null(), AGX_DIM_2D_ARRAY,
+            AGX_LOD_MODE_LOD_GRAD, 0xf, false, false, false, AGX_GATHER_NONE,
+            false);
+         agx_index mat = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, mat, mat_base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0x1, 0, false);
+         agx_instr *sp = agx_split(b, 4, texel);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         sum = agx_fadd(b, sum, agx_fadd(b, sp->dest[0], mat));
+      };
+
+      emit_shared_tap(0);
+
+      /* Co-located lone distinct-grad LOD_GRAD tap splitting the shared-grad
+       * cluster in source order (mirroring CP2077 multilayer shaders). */
+      agx_index lone_lo = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, lone_lo, desc_base, agx_immediate(12),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+      agx_index lone_desc = agx_temp(b->shader, AGX_SIZE_64);
+      agx_instr *ldc = agx_collect_to(b, lone_desc, 2);
+      ldc->src[0] = lone_lo;
+      ldc->src[1] = hi_zero;
+      agx_index lone_tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, lone_tex, coords, grad_lone, agx_immediate(0), lone_desc,
+         agx_uniform(0, AGX_SIZE_64), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_LOD_GRAD, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_instr *lsp = agx_split(b, 4, lone_tex);
+      for (unsigned c = 0; c < 4; ++c)
+         lsp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      sum = agx_fadd(b, sum, lsp->dest[0]);
+
+      emit_shared_tap(1);
+      emit_shared_tap(2);
+
+      agx_device_store(b, sum, out_base, agx_zero(), AGX_FORMAT_I32, 0x1, 0,
+                       false);
+      agx_stop(b);
+
+      agx_validate(b->shader, "before shared-grad cluster test");
+      if (run_ilp) {
+         agx_ilp_schedule(b->shader);
+         agx_validate(b->shader, "after shared-grad cluster test");
+      }
+      *ov = {};
+      agx_measure_sample_overlaps(b->shader, ov);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      *out_max_reg = b->shader->max_reg;
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      *out_staging = agx3_native_stats.staging_copies;
+      util_dynarray_fini(&bin);
+      ralloc_free(s.mem);
+   };
+
+   struct agx_sample_overlap_stats ov_base = {}, ov_ilp = {};
+   uint32_t stg_base = 0, stg_ilp = 0;
+   unsigned reg_base = 0, reg_ilp = 0;
+   build_and_pack(false, &ov_base, &stg_base, &reg_base);
+   build_and_pack(true, &ov_ilp, &stg_ilp, &reg_ilp);
+
+   EXPECT_EQ(ov_base.nonloop_overlaps, 0u);
+   EXPECT_GE(ov_ilp.nonloop_overlaps, 2u);
+   EXPECT_GE(ov_ilp.nonloop_mem_overlaps, 4u);
+   EXPECT_LT(stg_ilp, stg_base);
+   EXPECT_LE(reg_ilp + 1u, 104u);
+}
+
+/* Interleaved shared-grad clusters (A, B, A, B) on AGX3B must group
+ * contiguously into (A, A, B, B) so agx_measure_sample_overlaps() models the
+ * bank-0 drain on A->B switches accurately (0 -> 2 overlaps) and packed
+ * staging_copies drop when both clusters reuse bank 0. */
+TEST(M5CopySchedule, AGX3BSharedGradInterleavedClustersGroupContiguously)
+{
+   auto build_and_pack = [](bool run_ilp, struct agx_sample_overlap_stats *ov,
+                            uint32_t *out_staging,
+                            std::vector<unsigned> *order) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G15S);
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index layer = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ga0 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index ga1 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index ga2 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+      agx_index ga3 = agx_preload(b, agx_register(12, AGX_SIZE_32));
+      agx_index gb0 = agx_preload(b, agx_register(14, AGX_SIZE_32));
+      agx_index out_base = agx_preload(b, agx_register(16, AGX_SIZE_64));
+
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *cc = agx_collect_to(b, coords, 3);
+      cc->src[0] = u;
+      cc->src[1] = v;
+      cc->src[2] = layer;
+
+      agx_index grad_a = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *ca = agx_collect_to(b, grad_a, 4);
+      ca->src[0] = ga0;
+      ca->src[1] = ga1;
+      ca->src[2] = ga2;
+      ca->src[3] = ga3;
+
+      agx_index grad_b = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *cb = agx_collect_to(b, grad_b, 4);
+      cb->src[0] = gb0;
+      cb->src[1] = ga1;
+      cb->src[2] = ga2;
+      cb->src[3] = ga3;
+
+      /* Interleaved source order: A, B, A, B. */
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      agx_index grads[4] = {grad_a, grad_b, grad_a, grad_b};
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_sample_to(
+            b, texel, coords, grads[i], agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+            AGX_LOD_MODE_LOD_GRAD, 0xf, false, false, false, AGX_GATHER_NONE,
+            false);
+         agx_instr *sp = agx_split(b, 4, texel);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+      }
+      agx_device_store(b, acc, out_base, agx_zero(), AGX_FORMAT_I32, 0x1, 0,
+                       false);
+      agx_stop(b);
+
+      agx_validate(b->shader, "before interleaved grad cluster test");
+      if (run_ilp) {
+         agx_ilp_schedule(b->shader);
+         agx_validate(b->shader, "after interleaved grad cluster test");
+      }
+
+      order->clear();
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+            order->push_back(agx_is_equiv(I->src[1], grad_a) ? 0u : 1u);
+      }
+      *ov = {};
+      agx_measure_sample_overlaps(b->shader, ov);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      *out_staging = agx3_native_stats.staging_copies;
+      util_dynarray_fini(&bin);
+      ralloc_free(s.mem);
+   };
+
+   struct agx_sample_overlap_stats ov_base = {}, ov_ilp = {};
+   uint32_t stg_base = 0, stg_ilp = 0;
+   std::vector<unsigned> ord_base, ord_ilp;
+   build_and_pack(false, &ov_base, &stg_base, &ord_base);
+   build_and_pack(true, &ov_ilp, &stg_ilp, &ord_ilp);
+
+   /* Before clustering: A, B, A, B drains bank 0 on every switch -> 0 overlaps. */
+   ASSERT_EQ(ord_base.size(), 4u);
+   EXPECT_EQ(ov_base.nonloop_overlaps, 0u);
+
+   /* After clustering: contiguous (A, A, B, B) -> 2 overlaps (1 per cluster)
+    * and fewer packed staging copies from bank-0 cache reuse. */
+   ASSERT_EQ(ord_ilp.size(), 4u);
+   EXPECT_EQ(ord_ilp[0], ord_ilp[1]);
+   EXPECT_EQ(ord_ilp[2], ord_ilp[3]);
+   EXPECT_NE(ord_ilp[0], ord_ilp[2]);
+   EXPECT_EQ(ov_ilp.nonloop_overlaps, 2u);
+   EXPECT_LT(stg_ilp, stg_base);
+}
+
+/* Distinct-grad negative control: LOD_GRAD taps sharing the same coordinates
+ * (src[0]) but distinct gradients (src[1]) cannot share bank 0 on AGX3B, so
+ * they must remain unhoisted in pressure order with zero modeled overlaps. */
+TEST(M5CopySchedule, AGX3BSharedGradDistinctGradNegativeControl)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   s.key.dev.chip = AGX_CHIP_G15S;
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index layer = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index g0 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index g1 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index g2 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   agx_index g3 = agx_preload(b, agx_register(12, AGX_SIZE_32));
+
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *cc = agx_collect_to(b, coords, 3);
+   cc->src[0] = u;
+   cc->src[1] = v;
+   cc->src[2] = layer;
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index g0_i = agx_iadd(b, g0, agx_immediate(i + 1), 0);
+      agx_index grad = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *gc = agx_collect_to(b, grad, 4);
+      gc->src[0] = g0_i;
+      gc->src[1] = g1;
+      gc->src[2] = g2;
+      gc->src[3] = g3;
+
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, texel, coords, grad, agx_immediate(0), agx_immediate(i),
+         agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_LOD_GRAD, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+   }
+   agx_unit_test(b, acc);
+   agx_validate(b->shader, "before distinct-grad negative control");
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after distinct-grad negative control");
+
+   unsigned samples_before_fadd = 0;
+   agx_foreach_instr_in_block(s.body, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         break;
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+         samples_before_fadd++;
+   }
+   EXPECT_EQ(samples_before_fadd, 1u);
+
+   struct agx_sample_overlap_stats ov = {};
+   agx_measure_sample_overlaps(b->shader, &ov);
+   EXPECT_EQ(ov.nonloop_overlaps, 0u);
    ralloc_free(s.mem);
 }

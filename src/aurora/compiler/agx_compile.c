@@ -35813,6 +35813,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * blocks rely on overlap, as above. */
       const bool agx3b_texture_cliff_pf =
          agx3b_main && m5_compute && remat_cap != 0;
+      /* When agx3b_compute_occ_preserves_sample_overlap() rejects an
+       * above-104-half pressure-first step (e.g., 136->128 or 128->112)
+       * because it traded away non-loop sample overlap, allow a direct
+       * 104-half (1,024-thread) cliff jump trial on near-cliff, low-overlap
+       * shaders (<= 136 halves, <= 16 tex ops, <= 24 overlaps) so they are
+       * not trapped above 104 halves by single-tier stepping while keeping
+       * heavy multi-tap texture filters untouched. */
+      const bool agx3b_104_cliff_jump =
+         agx3b_main && m5_compute && gprs <= 136u && remat_cap > 104u &&
+         !spilling && !out->uses_ray_traversal && !has_loop &&
+         out->has_dense_sample_block &&
+         out->stats.texture_operations >= 8u &&
+         out->stats.texture_operations <= 16u &&
+         out->nonloop_sample_overlaps <= 24u &&
+         !agx_effective_scratch_B(out);
       const struct {
          unsigned cap;
          bool split_remat;
@@ -35822,6 +35837,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool cliff_rescue;
          bool gfx_split_remat;
          bool texture_cliffs;
+         bool cliff_104_fallback;
       } trials[] = {
          {remat_cap, false,
           remat_cap != 0 && (!spilling || (m5_rt_fixed_frame && !had_ra_spills)),
@@ -35865,10 +35881,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           true},
          {remat_cap, true, agx3b_texture_cliff_pf && hoist_window != 0, true,
           true, false, false, true},
+         {104u, true, agx3b_104_cliff_jump, true, false, false, false, false,
+          true},
+         {104u, true, agx3b_104_cliff_jump, true, false, false, false, true,
+          true},
       };
 
       bool lifted_tier = false;
       bool skipped_texture_cliff = false;
+      bool blocked_above_104_overlap = false;
       bool skip_unhoisted[ARRAY_SIZE(trials)] = {false};
       bool has_pending_split_pair = false;
       struct util_dynarray pending_binary = {0};
@@ -35885,7 +35906,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
          const unsigned target = trials[i].cap;
          const bool split_remat = trials[i].split_remat;
-         if (!trials[i].enabled || (target && gprs <= target)) {
+         if (!trials[i].enabled || (target && gprs <= target) ||
+             (trials[i].cliff_104_fallback && !blocked_above_104_overlap)) {
             if (has_pending_split_pair)
                break;
             continue;
@@ -36010,8 +36032,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             (g18g_unhoist_occ_fallback ||
              info.stats.cf_drains <= out->stats.cf_drains) &&
             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-            info.device_loads <=
-               out->device_loads + MAX2(2u, out->device_loads / 32u) &&
+            (trials[i].cliff_104_fallback ||
+             info.device_loads <=
+                out->device_loads + MAX2(2u, out->device_loads / 32u)) &&
             info.shared_loads <= out->shared_loads;
          const unsigned base_instrs = agx_pre_dead_copy_instrs(out);
          const unsigned base_native = agx_pre_dead_copy_native(out);
@@ -36119,7 +36142,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               !out->uses_ray_traversal && !has_loop &&
               out->has_dense_sample_block &&
               (trials[i].pressure_first || trials[i].unhoist)) ||
-            agx3b_compute_occ_preserves_sample_overlap(out, &info);
+            (agx3b_compute_occ_preserves_sample_overlap(out, &info) &&
+             (!trials[i].cliff_104_fallback ||
+              info.nonloop_sample_overlaps * 2u >=
+                 out->nonloop_sample_overlaps));
+         if (!agx3b_sample_overlap_ok && ok && fits && ssbo_loads_ok &&
+             vertex_remat_ok &&
+             agx_pre_dead_copy_instrs(&info) <= base_instrs + air_slack &&
+             agx_pre_dead_copy_native(&info) <= base_native + native_slack &&
+             remat_better) {
+            blocked_above_104_overlap = true;
+         }
 
          const bool accepted =
             ok && fits && ssbo_loads_ok && vertex_remat_ok &&

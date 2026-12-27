@@ -2202,11 +2202,10 @@ agx_pressure_schedule(agx_context *ctx)
 
 /* Whether an AGX3B sample or texel fetch can allocate disjoint
  * staging banks in agx3_pack_binary.c and genuinely overlap in flight.
- * Non-relocatable forms (register-descriptor 2D_ARRAY samples, 3D or cube
- * samples, gradient/min-lod/dynamic-offset samples, and multisample or
- * register-LOD fetches) stay pinned to staging bank 0, where hoisting only
- * inflates GPR pressure and forces serializing result-wait barriers between
- * consecutive samples. */
+ * Non-relocatable forms (3D or cube samples, unclustered gradient/min-lod/
+ * dynamic-offset samples, and multisample or register-LOD fetches) stay pinned
+ * to staging bank 0, where hoisting only inflates GPR pressure and forces
+ * serializing result-wait barriers between consecutive samples. */
 static bool
 ilp_agx3b_sample_relocatable(const agx_instr *I)
 {
@@ -2222,17 +2221,7 @@ ilp_agx3b_sample_relocatable(const agx_instr *I)
       if (!lod_ok)
          return false;
 
-      if (I->dim == AGX_DIM_2D)
-         return true;
-
-      if (I->dim == AGX_DIM_2D_ARRAY) {
-         return (I->src[3].type == AGX_INDEX_UNIFORM ||
-                 I->src[3].type == AGX_INDEX_IMMEDIATE) &&
-                (I->src[4].type == AGX_INDEX_UNIFORM ||
-                 I->src[4].type == AGX_INDEX_IMMEDIATE);
-      }
-
-      return false;
+      return I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
    }
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_IMAGE_LOAD:
@@ -2247,6 +2236,237 @@ ilp_agx3b_sample_relocatable(const agx_instr *I)
    default:
       return false;
    }
+}
+
+/* On AGX3B fragment/compute non-preamble shaders, agx3_pack_binary.c enables
+ * the staging cache at bank 0 for LOD_GRAD samples matching m5_grad_sample().
+ * Consecutive taps sharing (dim, coords, gradients) in a barrier-free segment
+ * reuse the already-staged bank-0 payload with zero staging copies and zero
+ * bank-conflict waits, so a cluster of >= 2 matching taps can genuinely
+ * overlap across distinct scoreboard slots while lone distinct-grad taps stay
+ * serialized at bank 0. */
+static bool
+ilp_agx3b_grad_cache_enabled(const agx_context *ctx)
+{
+   return ctx->key &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          !ctx->is_preamble &&
+          (ctx->stage == MESA_SHADER_FRAGMENT ||
+           ctx->stage == MESA_SHADER_COMPUTE);
+}
+
+static bool
+ilp_same_index(agx_index a, agx_index b)
+{
+   return agx_is_equiv(a, b) && a.size == b.size &&
+          a.channels_m1 == b.channels_m1 && a.memory == b.memory &&
+          a.abs == b.abs && a.neg == b.neg;
+}
+
+static bool
+ilp_agx3b_shared_grad_candidate(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          I->nr_srcs >= 5 && I->nr_dests == 1 &&
+          !I->shadow && !I->offset && !I->query_lod && !I->sparse &&
+          I->gather == AGX_GATHER_NONE &&
+          !agx_texture_resource(I) &&
+          !I->agx3_tex_coords_staged && !I->agx3_inline_stage &&
+          !agx_is_null(I->src[0]) && !agx_is_null(I->src[1]);
+}
+
+static bool
+ilp_agx3b_same_grad_key(const agx_instr *a, const agx_instr *b)
+{
+   if (a->dim != b->dim || a->agx3_split_coords != b->agx3_split_coords)
+      return false;
+   if (!ilp_same_index(a->src[0], b->src[0]) ||
+       !ilp_same_index(a->src[1], b->src[1]))
+      return false;
+   if (a->agx3_split_coords &&
+       (a->nr_srcs < 8 || b->nr_srcs < 8 ||
+        !ilp_same_index(a->src[6], b->src[6]) ||
+        !ilp_same_index(a->src[7], b->src[7])))
+      return false;
+   return true;
+}
+
+/* SSA-IR analogue of m5_preserves_staging() in agx3_lower_texture_publications.c:
+ * instructions that cannot be crossed by a bank-0 gradient stage-cache segment.
+ * Other texture samples/loads do not break a segment during cluster detection
+ * so the scheduler can group interleaved clusters (A, B, A, B -> A, A, B, B). */
+static bool
+ilp_agx3b_grad_segment_barrier(const agx_instr *I)
+{
+   if (instr_after_logical_end(I))
+      return true;
+   if (I->op == AGX_OPCODE_PHI || I->op == AGX_OPCODE_SPLIT ||
+       I->op == AGX_OPCODE_COLLECT)
+      return false;
+   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->op == AGX_OPCODE_TEXTURE_LOAD ||
+       I->op == AGX_OPCODE_IMAGE_LOAD)
+      return agx_texture_resource(I) || I->agx3_tex_coords_staged ||
+             I->agx3_inline_stage;
+   if (I->op == AGX_OPCODE_DEVICE_LOAD ||
+       I->op == AGX_OPCODE_LOCAL_LOAD ||
+       I->op == AGX_OPCODE_STACK_LOAD)
+      return I->nr_dests != 1 || I->dest[0].memory;
+   if (I->op == AGX_OPCODE_DEVICE_STORE ||
+       I->op == AGX_OPCODE_LOCAL_STORE ||
+       I->op == AGX_OPCODE_STACK_STORE)
+      return false;
+   if (agx_texture_resource(I) || agx_is_texture_publication(I) ||
+       I->agx3_tex_coord_start || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coords_staged || I->agx3_inline_stage)
+      return true;
+   const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
+   if (!info->can_eliminate || !info->can_reorder ||
+       info->schedule_class != AGX_SCHEDULE_CLASS_NONE)
+      return true;
+   switch (I->op) {
+   case AGX_OPCODE_INTERP_AGX3:
+   case AGX_OPCODE_ITRCOORDS_AGX3:
+   case AGX_OPCODE_RHW_INTERP_AGX3:
+   case AGX_OPCODE_LDCF:
+      return true;
+   default:
+      return false;
+   }
+}
+
+#define ILP_GRAD_CLUSTER_INLINE 32
+
+struct ilp_agx3b_grad_clusters {
+   const agx_instr *inline_instrs[ILP_GRAD_CLUSTER_INLINE];
+   uint32_t inline_ids[ILP_GRAD_CLUSTER_INLINE];
+   const agx_instr **instrs;
+   uint32_t *cluster_id; /* >= 1 for shared cluster (size >= 2); 0 = lone */
+   unsigned count;
+   unsigned capacity;
+   bool heap;
+   bool has_shared;
+};
+
+static void
+ilp_agx3b_grad_clusters_init(const agx_context *ctx, const agx_block *block,
+                             struct ilp_agx3b_grad_clusters *gc, void *memctx)
+{
+   gc->instrs = gc->inline_instrs;
+   gc->cluster_id = gc->inline_ids;
+   gc->count = 0;
+   gc->capacity = ILP_GRAD_CLUSTER_INLINE;
+   gc->heap = false;
+   gc->has_shared = false;
+
+   if (!ilp_agx3b_grad_cache_enabled(ctx))
+      return;
+
+   uint32_t inline_segs[ILP_GRAD_CLUSTER_INLINE];
+   uint32_t *segs = inline_segs;
+   bool segs_heap = false;
+   unsigned segment = 0;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (ilp_agx3b_grad_segment_barrier(I)) {
+         segment++;
+         continue;
+      }
+      if (!ilp_agx3b_shared_grad_candidate(I))
+         continue;
+
+      if (gc->count == gc->capacity) {
+         const unsigned new_cap = gc->capacity * 2;
+         const agx_instr **new_instrs =
+            memctx ? ralloc_array(memctx, const agx_instr *, new_cap)
+                   : malloc(new_cap * sizeof(*new_instrs));
+         uint32_t *new_ids =
+            memctx ? ralloc_array(memctx, uint32_t, new_cap)
+                   : malloc(new_cap * sizeof(*new_ids));
+         uint32_t *new_segs = malloc(new_cap * sizeof(*new_segs));
+         if (!new_instrs || !new_ids || !new_segs) {
+            if (!memctx) {
+               free(new_instrs);
+               free(new_ids);
+            }
+            free(new_segs);
+            break;
+         }
+         memcpy(new_instrs, gc->instrs, gc->count * sizeof(*new_instrs));
+         memcpy(new_ids, gc->cluster_id, gc->count * sizeof(*new_ids));
+         memcpy(new_segs, segs, gc->count * sizeof(*new_segs));
+         if (gc->heap) {
+            free(gc->instrs);
+            free(gc->cluster_id);
+         }
+         if (segs_heap)
+            free(segs);
+         gc->instrs = new_instrs;
+         gc->cluster_id = new_ids;
+         gc->capacity = new_cap;
+         gc->heap = !memctx;
+         segs = new_segs;
+         segs_heap = true;
+      }
+
+      gc->instrs[gc->count] = I;
+      gc->cluster_id[gc->count] = 0;
+      segs[gc->count] = segment;
+      gc->count++;
+   }
+
+   if (gc->count >= 2) {
+      uint32_t next_cid = 0;
+      for (unsigned i = 0; i < gc->count; ++i) {
+         if (gc->cluster_id[i] != 0)
+            continue;
+         bool matched = false;
+         for (unsigned j = i + 1; j < gc->count; ++j) {
+            if (segs[j] == segs[i] && gc->cluster_id[j] == 0 &&
+                ilp_agx3b_same_grad_key(gc->instrs[i], gc->instrs[j])) {
+               if (!matched) {
+                  next_cid++;
+                  gc->cluster_id[i] = next_cid;
+                  matched = true;
+               }
+               gc->cluster_id[j] = next_cid;
+            }
+         }
+         if (matched)
+            gc->has_shared = true;
+      }
+   }
+
+   if (segs_heap)
+      free(segs);
+}
+
+static void
+ilp_agx3b_grad_clusters_fini(struct ilp_agx3b_grad_clusters *gc)
+{
+   if (gc->heap) {
+      free(gc->instrs);
+      free(gc->cluster_id);
+      gc->heap = false;
+   }
+}
+
+static uint32_t
+ilp_agx3b_grad_cluster_id(const struct ilp_agx3b_grad_clusters *gc,
+                          const agx_instr *I)
+{
+   if (!gc || !gc->has_shared || I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->lod_mode != AGX_LOD_MODE_LOD_GRAD)
+      return 0;
+   for (unsigned i = 0; i < gc->count; ++i) {
+      if (gc->instrs[i] == I)
+         return gc->cluster_id[i];
+   }
+   return 0;
 }
 
 /* Traversal pressure affects the amount of work in flight. Fragment
@@ -2297,12 +2517,16 @@ ilp_g18g_sample_relocatable(const agx_instr *I)
  * the same native SMP as a texture fetch (Apple's texture.read), so it has
  * the same latency to hide and is batched the same way. */
 static bool
-ilp_is_sample(const agx_context *ctx, const agx_instr *I)
+ilp_is_sample_in_block(const agx_context *ctx,
+                       const struct ilp_agx3b_grad_clusters *gc,
+                       const agx_instr *I)
 {
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        (ctx->stage == MESA_SHADER_FRAGMENT || ilp_dynamic_caching(ctx) ||
-        ctx->m5_dense_sample_cap > 0))
-      return ilp_agx3b_sample_relocatable(I);
+        ctx->m5_dense_sample_cap > 0)) {
+      return ilp_agx3b_sample_relocatable(I) ||
+             ilp_agx3b_grad_cluster_id(gc, I) != 0;
+   }
    if (ctx->key->dev.emit_agx3d &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ((ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -2316,12 +2540,27 @@ ilp_is_sample(const agx_context *ctx, const agx_instr *I)
            I->op == AGX_OPCODE_IMAGE_LOAD);
 }
 
+static bool
+ilp_is_nonrelocatable_sample(const agx_context *ctx,
+                             const struct ilp_agx3b_grad_clusters *gc,
+                             const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+       I->op != AGX_OPCODE_TEXTURE_LOAD &&
+       !(agx_isa_is_agx3(ctx->key->dev.encoding) &&
+         I->op == AGX_OPCODE_IMAGE_LOAD))
+      return false;
+   return !ilp_is_sample_in_block(ctx, gc, I);
+}
+
 /* What the sample-issue schedule moves up: samples, and with `loads` device
  * and threadgroup local loads too (see agx_ilp_schedule). */
 static bool
-ilp_is_hoisted(const agx_context *ctx, const agx_instr *I, bool loads)
+ilp_is_hoisted_in_block(const agx_context *ctx,
+                        const struct ilp_agx3b_grad_clusters *gc,
+                        const agx_instr *I, bool loads)
 {
-   return ilp_is_sample(ctx, I) ||
+   return ilp_is_sample_in_block(ctx, gc, I) ||
           (loads && (I->op == AGX_OPCODE_DEVICE_LOAD ||
                      I->op == AGX_OPCODE_LOCAL_LOAD));
 }
@@ -3404,6 +3643,39 @@ ilp_mark_consumed_with_dist(unsigned v, const int *load_id,
    }
 }
 
+static void
+ilp_drain_bank0_in_flight(unsigned sid, unsigned mid,
+                          const bool *s_bank0, bool *s_consumed,
+                          unsigned *s_in_flight, const unsigned *s_issue,
+                          uint32_t *s_dist_out,
+                          const bool *m_bank0, bool *m_consumed,
+                          unsigned *m_in_flight, const unsigned *m_issue,
+                          uint32_t *m_dist_out, unsigned pos)
+{
+   for (unsigned s = 0; s < sid; ++s) {
+      if (s_bank0[s] && !s_consumed[s]) {
+         s_consumed[s] = true;
+         if (*s_in_flight > 0)
+            (*s_in_flight)--;
+         if (s_dist_out) {
+            const unsigned dist = pos > s_issue[s] ? pos - s_issue[s] : 0u;
+            *s_dist_out += MIN2(dist, 64u);
+         }
+      }
+   }
+   for (unsigned m = 0; m < mid; ++m) {
+      if (m_bank0[m] && !m_consumed[m]) {
+         m_consumed[m] = true;
+         if (*m_in_flight > 0)
+            (*m_in_flight)--;
+         if (m_dist_out) {
+            const unsigned dist = pos > m_issue[m] ? pos - m_issue[m] : 0u;
+            *m_dist_out += MIN2(dist, 64u);
+         }
+      }
+   }
+}
+
 /* Measure simultaneous in-flight sample overlap and issue-to-use distance
  * across non-loop and loop blocks (ignoring SPLIT/COLLECT plumbing). */
 void
@@ -3437,13 +3709,17 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       }
    }
 
+   const bool agx3b_grad_cache = ilp_agx3b_grad_cache_enabled(ctx);
+
    agx_foreach_block(ctx, block) {
       const bool loop = block->index < nr_blocks && in_loop[block->index];
+      struct ilp_agx3b_grad_clusters gc;
+      ilp_agx3b_grad_clusters_init(ctx, block, &gc, memctx);
       unsigned nsamples = 0, nmem = 0;
       agx_foreach_instr_in_block(block, I) {
          if (instr_after_logical_end(I))
             break;
-         if (ilp_is_sample(ctx, I)) {
+         if (ilp_is_sample_in_block(ctx, &gc, I)) {
             nsamples++;
             nmem++;
          } else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
@@ -3461,7 +3737,14 @@ agx_measure_sample_overlaps(const agx_context *ctx,
       unsigned *s_issue = rzalloc_array(memctx, unsigned, MAX2(nsamples, 1));
       bool *m_consumed = rzalloc_array(memctx, bool, MAX2(nmem, 1));
       unsigned *m_issue = rzalloc_array(memctx, unsigned, MAX2(nmem, 1));
-      if (!s_consumed || !s_issue || !m_consumed || !m_issue)
+      bool *s_bank0 = agx3b_grad_cache && gc.has_shared
+                         ? rzalloc_array(memctx, bool, MAX2(nsamples, 1))
+                         : NULL;
+      bool *m_bank0 = agx3b_grad_cache && gc.has_shared
+                         ? rzalloc_array(memctx, bool, MAX2(nmem, 1))
+                         : NULL;
+      if (!s_consumed || !s_issue || !m_consumed || !m_issue ||
+          (agx3b_grad_cache && gc.has_shared && (!s_bank0 || !m_bank0)))
          continue;
 
       for (unsigned v = 0; v < ctx->alloc; ++v) {
@@ -3473,7 +3756,11 @@ agx_measure_sample_overlaps(const agx_context *ctx,
 
       unsigned sid = 0, mid = 0;
       unsigned s_in_flight = 0, m_in_flight = 0;
+      uint32_t active_bank0_cluster = 0;
       unsigned pos = 0;
+      uint32_t *s_dist_out = loop ? NULL : &out->nonloop_issue_dist;
+      uint32_t *mem_dist_out =
+         loop ? &out->loop_mem_issue_dist : &out->nonloop_mem_issue_dist;
       agx_foreach_instr_in_block(block, I) {
          if (instr_after_logical_end(I))
             break;
@@ -3529,17 +3816,45 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             if (sv < ctx->alloc) {
                ilp_mark_consumed_with_dist(sv, sample_id, sample_collect,
                                            s_consumed, &s_in_flight, s_issue,
-                                           pos,
-                                           loop ? NULL : &out->nonloop_issue_dist);
+                                           pos, s_dist_out);
                ilp_mark_consumed_with_dist(sv, mem_id, mem_collect,
                                            m_consumed, &m_in_flight, m_issue,
-                                           pos,
-                                           loop ? &out->loop_mem_issue_dist
-                                                : &out->nonloop_mem_issue_dist);
+                                           pos, mem_dist_out);
             }
          }
 
-         if (ilp_is_sample(ctx, I)) {
+         const bool is_sample = ilp_is_sample_in_block(ctx, &gc, I);
+         const uint32_t grad_cid =
+            (s_bank0 && is_sample) ? ilp_agx3b_grad_cluster_id(&gc, I) : 0;
+
+         /* Model AGX3B bank-0 stage-cache drains honestly: switching between
+          * distinct LOD_GRAD clusters or issuing a non-relocatable bank-0
+          * sample retires any in-flight bank-0 LOD_GRAD readers before the
+          * new bank-0 payload can be staged. */
+         if (s_bank0) {
+            if (ilp_agx3b_grad_segment_barrier(I)) {
+               active_bank0_cluster = 0;
+            } else if (grad_cid != 0) {
+               if (grad_cid != active_bank0_cluster) {
+                  ilp_drain_bank0_in_flight(sid, mid, s_bank0, s_consumed,
+                                            &s_in_flight, s_issue, s_dist_out,
+                                            m_bank0, m_consumed, &m_in_flight,
+                                            m_issue, mem_dist_out, pos);
+                  active_bank0_cluster = grad_cid;
+               }
+            } else if (is_sample) {
+               if (ctx->stage == MESA_SHADER_FRAGMENT)
+                  active_bank0_cluster = 0;
+            } else if (ilp_is_nonrelocatable_sample(ctx, &gc, I)) {
+               ilp_drain_bank0_in_flight(sid, mid, s_bank0, s_consumed,
+                                         &s_in_flight, s_issue, s_dist_out,
+                                         m_bank0, m_consumed, &m_in_flight,
+                                         m_issue, mem_dist_out, pos);
+               active_bank0_cluster = 0;
+            }
+         }
+
+         if (is_sample) {
             const uint32_t s_ov = MIN2(s_in_flight, 8u);
             const uint32_t m_ov = MIN2(m_in_flight, 8u);
             if (!loop) {
@@ -3551,6 +3866,10 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             }
             s_issue[sid] = pos;
             m_issue[mid] = pos;
+            if (grad_cid != 0) {
+               s_bank0[sid] = true;
+               m_bank0[mid] = true;
+            }
             s_in_flight++;
             m_in_flight++;
             agx_foreach_ssa_dest(I, d) {
@@ -3583,8 +3902,6 @@ agx_measure_sample_overlaps(const agx_context *ctx,
             }
          }
       }
-      uint32_t *mem_dist_out =
-         loop ? &out->loop_mem_issue_dist : &out->nonloop_mem_issue_dist;
       for (unsigned m = 0; m < mid; ++m) {
          if (!m_consumed[m]) {
             const unsigned dist = pos > m_issue[m] ? pos - m_issue[m] : 0u;
@@ -3854,8 +4171,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
    bool *sample_is_vec = NULL;
    bool *sample_is_wide = NULL;
    bool *sample_has_consumer = NULL;
+   struct ilp_agx3b_grad_clusters grad_clusters;
+   ilp_agx3b_grad_clusters_init(ctx, block, &grad_clusters, memctx);
    unsigned num_samples = 0;
    bool chained_depth_order = false;
+   bool grad_clustered = false;
    unsigned num_streams = 0;
    unsigned last_vec_ord = ~0u;
    int prev_vec_node = -1;
@@ -3904,7 +4224,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             load_dep_if && agx3_instr_is_async_load(I) &&
             agx3_load_is_independent_live_out(I, branch_cone_ssa,
                                               consumed_in_block);
-         if (!skip_indep && ilp_is_hoisted(ctx, I, hoist_loads)) {
+         if (!skip_indep &&
+             ilp_is_hoisted_in_block(ctx, &grad_clusters, I, hoist_loads)) {
             if (width_mode) {
                unsigned raw_h = 0, ra_h = 0;
                agx_foreach_ssa_dest(I, d) {
@@ -3935,6 +4256,103 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          }
       }
       num_samples = ordinal;
+      if (grad_clusters.has_shared && !width_mode && num_samples > 1) {
+         /* On AGX3B, group interleaved shared-(coord, grad) LOD_GRAD clusters
+          * into contiguous ordinals (e.g. A, B, A, B -> A, A, B, B) so each
+          * cluster reuses bank 0 without thrashing, while respecting DAG
+          * dependencies through any intervening texture operation. */
+         uint32_t max_cid = 0;
+         for (unsigned k = 0; k < grad_clusters.count; ++k)
+            max_cid = MAX2(max_cid, grad_clusters.cluster_id[k]);
+
+         bool *closed_cid = rzalloc_array(memctx, bool, max_cid + 1);
+         if (closed_cid) {
+            uint32_t cur_cid = 0;
+            bool split_cluster = false;
+            for (unsigned i = 0; i < n; ++i) {
+               const agx_instr *I = nodes[i]->instr;
+               if (first_sample[i] == ~0u ||
+                   !ilp_is_sample_in_block(ctx, &grad_clusters, I))
+                  continue;
+               const uint32_t cid =
+                  ilp_agx3b_grad_cluster_id(&grad_clusters, I);
+               if (cid != cur_cid) {
+                  if (cur_cid != 0)
+                     closed_cid[cur_cid] = true;
+                  if (cid != 0 && closed_cid[cid]) {
+                     split_cluster = true;
+                     break;
+                  }
+                  cur_cid = cid;
+               }
+            }
+
+            if (split_cluster) {
+               unsigned *cid_anchor =
+                  ralloc_array(memctx, unsigned, max_cid + 1);
+               unsigned *min_anchor = rzalloc_array(memctx, unsigned, n);
+               unsigned *node_anchor = rzalloc_array(memctx, unsigned, n);
+               unsigned *hoist_nodes =
+                  ralloc_array(memctx, unsigned, num_samples);
+               if (cid_anchor && min_anchor && node_anchor && hoist_nodes) {
+                  for (unsigned c = 0; c <= max_cid; ++c)
+                     cid_anchor[c] = ~0u;
+                  unsigned nh = 0;
+                  for (unsigned i = 0; i < n; ++i) {
+                     if (first_sample[i] == ~0u)
+                        continue;
+                     hoist_nodes[nh++] = i;
+                     const uint32_t cid =
+                        ilp_agx3b_grad_cluster_id(&grad_clusters,
+                                                  nodes[i]->instr);
+                     if (cid != 0 && cid_anchor[cid] == ~0u)
+                        cid_anchor[cid] = i;
+                  }
+                  for (unsigned i = 0; i < n; ++i) {
+                     const agx_instr *I = nodes[i]->instr;
+                     const bool is_tex =
+                        I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                        I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                        (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+                         I->op == AGX_OPCODE_IMAGE_LOAD);
+                     unsigned prop = min_anchor[i];
+                     if (first_sample[i] != ~0u) {
+                        const uint32_t cid =
+                           ilp_agx3b_grad_cluster_id(&grad_clusters, I);
+                        const unsigned want = (cid != 0) ? cid_anchor[cid] : i;
+                        const unsigned a = MAX2(min_anchor[i], want);
+                        node_anchor[i] = a;
+                        if (is_tex)
+                           prop = MAX2(prop, a);
+                     } else if (is_tex) {
+                        prop = MAX2(prop, i);
+                     }
+                     if (prop > 0) {
+                        util_dynarray_foreach(&dependents[i], unsigned, d)
+                           min_anchor[*d] = MAX2(min_anchor[*d], prop);
+                     }
+                  }
+                  for (unsigned a = 0; a < nh; ++a) {
+                     unsigned best_idx = a;
+                     for (unsigned b = a + 1; b < nh; ++b) {
+                        const unsigned na = hoist_nodes[best_idx];
+                        const unsigned nb = hoist_nodes[b];
+                        if (node_anchor[nb] < node_anchor[na] ||
+                            (node_anchor[nb] == node_anchor[na] && nb < na))
+                           best_idx = b;
+                     }
+                     if (best_idx != a) {
+                        unsigned tmp = hoist_nodes[a];
+                        hoist_nodes[a] = hoist_nodes[best_idx];
+                        hoist_nodes[best_idx] = tmp;
+                     }
+                     first_sample[hoist_nodes[a]] = a;
+                  }
+                  grad_clustered = true;
+               }
+            }
+         }
+      }
       if (ctx->stage == MESA_SHADER_VERTEX && in_flight && chained_loads &&
           !width_mode && num_samples > 1) {
          /* For pure device/local load chains (no texture samples, whose
@@ -3949,7 +4367,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
           * so ascending-offset bursts stay grouped in original order. */
          bool any_tex_sample = false;
          for (unsigned i = 0; i < n; ++i) {
-            if (first_sample[i] != ~0u && ilp_is_sample(ctx, nodes[i]->instr)) {
+            if (first_sample[i] != ~0u &&
+                ilp_is_sample_in_block(ctx, &grad_clusters, nodes[i]->instr)) {
                any_tex_sample = true;
                break;
             }
@@ -4152,7 +4571,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       for (unsigned v = 0; v < ctx->alloc; ++v)
          load_node[v] = -1;
       for (unsigned i = 0; i < n; ++i) {
-         if (ilp_is_hoisted(ctx, nodes[i]->instr, hoist_loads)) {
+         if (ilp_is_hoisted_in_block(ctx, &grad_clusters, nodes[i]->instr,
+                                     hoist_loads)) {
             agx_foreach_ssa_dest(nodes[i]->instr, d) {
                const unsigned dv = nodes[i]->instr->dest[d].value;
                load_node[dv] = i;
@@ -4283,7 +4703,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
           * destination lifetimes (disjoint from load_live_halves). */
          for (unsigned i = 0; i < n; ++i) {
             const agx_instr *I = nodes[i]->instr;
-            if (ilp_is_hoisted(ctx, I, hoist_loads) ||
+            if (ilp_is_hoisted_in_block(ctx, &grad_clusters, I, hoist_loads) ||
                 first_sample[i] >= num_samples || I->op == AGX_OPCODE_PHI)
                continue;
             agx_foreach_ssa_dest(I, d) {
@@ -4385,7 +4805,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                   !(ord_i == last_vec_ord && prev_vec_node >= 0 &&
                     !consumed[prev_vec_node]);
                signed addr_killed_i = 0;
-               if (ilp_is_hoisted(ctx, nodes[i]->instr, hoist_loads)) {
+               if (ilp_is_hoisted_in_block(ctx, &grad_clusters, nodes[i]->instr,
+                                           hoist_loads)) {
                   const agx_instr *Ii = nodes[i]->instr;
                   agx_foreach_ssa_src(Ii, si) {
                      const unsigned sv = Ii->src[si].value;
@@ -4426,7 +4847,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                   !(ord_b == last_vec_ord && prev_vec_node >= 0 &&
                     !consumed[prev_vec_node]);
                signed addr_killed_b = 0;
-               if (ilp_is_hoisted(ctx, nodes[best]->instr, hoist_loads)) {
+               if (ilp_is_hoisted_in_block(ctx, &grad_clusters,
+                                           nodes[best]->instr, hoist_loads)) {
                   const agx_instr *Ib = nodes[best]->instr;
                   agx_foreach_ssa_src(Ib, si) {
                      const unsigned sv = Ib->src[si].value;
@@ -4539,6 +4961,10 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             const bool hoist_b = first_sample[best] < window;
             const bool alu_i = first_sample[i] == ~0u;
             const bool alu_b = first_sample[best] == ~0u;
+            const bool nonreloc_i = ilp_is_nonrelocatable_sample(
+               ctx, &grad_clusters, nodes[i]->instr);
+            const bool nonreloc_b = ilp_is_nonrelocatable_sample(
+               ctx, &grad_clusters, nodes[best]->instr);
             if (chained_depth_order && interleave_in_flight && in_flight &&
                 chained_loads) {
                if (hoist_i && hoist_b) {
@@ -4612,19 +5038,31 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                }
             } else if (hoist_i != hoist_b)
                better = hoist_i;
-            else if (hoist_i && in_flight && !chained_loads &&
+            else if (hoist_i &&
+                     ((in_flight && !chained_loads) ||
+                      (grad_clustered &&
+                       (!in_flight || !chained_loads ||
+                        (t <= best_t + alu_latency &&
+                         best_t <= t + alu_latency) ||
+                        (ilp_agx3b_grad_cluster_id(&grad_clusters,
+                                                   nodes[i]->instr) != 0 &&
+                         ilp_agx3b_grad_cluster_id(&grad_clusters,
+                                                   nodes[best]->instr) != 0)))) &&
                      first_sample[i] != first_sample[best])
-               /* Within a flat in-flight load window, prefer issuing the
-                * earlier load ordinal ahead of downstream consumers whose
-                * memory-ordering edges also place them inside the window. */
+               /* Within a flat in-flight load window (or an AGX3B shared-grad
+                * clustered window), prefer issuing the earlier ordinal ahead
+                * of downstream consumers or interleaved clusters. */
                better = first_sample[i] < first_sample[best];
             else if (interleave_in_flight && t != best_t &&
                      ((in_flight && chained_loads && hoist_i) ||
-                      (!hoist_i && alu_i && alu_b)))
+                      (!hoist_i && alu_i && alu_b &&
+                       (!hoist_loads || (!nonreloc_i && !nonreloc_b)))))
                /* Among ready work inside the hoist window of a two-level
                 * indirect load chain (such as an independent outer load vs an
                 * ALU consumer stalled on an earlier load) or ready work that
-                * consumes no load, prefer what is ready earlier. */
+                * consumes no load, prefer what is ready earlier without
+                * pulling non-relocatable samples ahead of earlier work when
+                * hoisting loads. */
                better = t < best_t;
             else
                better = false;
@@ -4732,8 +5170,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
 
       order[step] = nodes[best];
-      const bool best_is_hoisted =
-         ilp_is_hoisted(ctx, nodes[best]->instr, hoist_loads);
+      const bool best_is_hoisted = ilp_is_hoisted_in_block(
+         ctx, &grad_clusters, nodes[best]->instr, hoist_loads);
       issued_samples += best_is_hoisted;
       if (width_mode) {
          const unsigned ord = first_sample[best];
@@ -4947,9 +5385,12 @@ ilp_block_writes_memory(const agx_block *block)
 static unsigned
 ilp_block_samples(const agx_context *ctx, const agx_block *block)
 {
+   struct ilp_agx3b_grad_clusters gc;
+   ilp_agx3b_grad_clusters_init(ctx, block, &gc, NULL);
    unsigned samples = 0;
    agx_foreach_instr_in_block(block, I)
-      samples += ilp_is_sample(ctx, I);
+      samples += ilp_is_sample_in_block(ctx, &gc, I);
+   ilp_agx3b_grad_clusters_fini(&gc);
    return samples;
 }
 
@@ -5014,6 +5455,12 @@ ilp_block_has_chained_loads(const agx_context *ctx, const agx_block *block,
    if (!from_load)
       return false;
 
+   struct ilp_agx3b_grad_clusters gc;
+   if (include_samples)
+      ilp_agx3b_grad_clusters_init(ctx, block, &gc, memctx);
+   else
+      gc.has_shared = false;
+
    bool chained = false;
    agx_foreach_instr_in_block(block, I) {
       if (instr_after_logical_end(I))
@@ -5029,7 +5476,8 @@ ilp_block_has_chained_loads(const agx_context *ctx, const agx_block *block,
 
       const bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD ||
                            I->op == AGX_OPCODE_LOCAL_LOAD;
-      if ((is_load || (include_samples && ilp_is_sample(ctx, I))) &&
+      if ((is_load ||
+           (include_samples && ilp_is_sample_in_block(ctx, &gc, I))) &&
           reads_load) {
          chained = true;
          break;
@@ -5051,13 +5499,16 @@ ilp_block_has_chained_loads(const agx_context *ctx, const agx_block *block,
 static unsigned
 ilp_block_sample_halves(const agx_context *ctx, const agx_block *block)
 {
+   struct ilp_agx3b_grad_clusters gc;
+   ilp_agx3b_grad_clusters_init(ctx, block, &gc, NULL);
    unsigned halves = 0;
    agx_foreach_instr_in_block(block, I) {
-      if (!ilp_is_sample(ctx, I))
+      if (!ilp_is_sample_in_block(ctx, &gc, I))
          continue;
       agx_foreach_ssa_dest(I, d)
          halves += agx_index_size_16(I->dest[d]);
    }
+   ilp_agx3b_grad_clusters_fini(&gc);
    return halves;
 }
 
@@ -5544,19 +5995,6 @@ ilp_block_has_g18g_nonrelocatable_sample(const agx_block *block)
    return false;
 }
 
-static bool
-ilp_block_has_agx3b_nonrelocatable_sample(const agx_block *block)
-{
-   agx_foreach_instr_in_block(block, I) {
-      if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-           I->op == AGX_OPCODE_TEXTURE_LOAD ||
-           I->op == AGX_OPCODE_IMAGE_LOAD) &&
-          !ilp_agx3b_sample_relocatable(I))
-         return true;
-   }
-   return false;
-}
-
 static signed
 agx_ilp_agx3b_frag_granule_cap(signed cap, signed peak, signed margin)
 {
@@ -5807,9 +6245,8 @@ ilp_schedule_agx3_frag_dense_sample_block(
       AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
    };
    const bool nonreloc =
-      ctx->key->dev.emit_agx3d
-         ? ilp_block_has_g18g_nonrelocatable_sample(block)
-         : ilp_block_has_agx3b_nonrelocatable_sample(block);
+      ctx->key->dev.emit_agx3d &&
+      ilp_block_has_g18g_nonrelocatable_sample(block);
    bool scheduled = false;
    if (samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
       /* Batch dense texture samples without hoisting device loads first so
@@ -5923,8 +6360,9 @@ agx_ilp_schedule(agx_context *ctx)
       /* Qualify spill-free multi-sample compute shaders directly by >= 4
        * relocatable texture/image reads on AGX3B, M5, and G18G. */
       unsigned total_samples = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (ilp_is_sample(ctx, I) && ++total_samples >= 4)
+      agx_foreach_block(ctx, block) {
+         total_samples += ilp_block_samples(ctx, block);
+         if (total_samples >= 4)
             break;
       }
       m5_dense_sample_trial = total_samples >= 4;
@@ -5940,11 +6378,12 @@ agx_ilp_schedule(agx_context *ctx)
        !(ctx->out && ctx->out->uses_ray_traversal) && !ctx->any_interlock) {
       unsigned total_samples = 0;
       unsigned total_dev_loads = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (ilp_is_sample(ctx, I))
-            total_samples++;
-         else if (I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
-            total_dev_loads++;
+      agx_foreach_block(ctx, block) {
+         total_samples += ilp_block_samples(ctx, block);
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
+               total_dev_loads++;
+         }
       }
       agx3_gfx_dense_trial = total_samples >= 2 || total_dev_loads >= 4;
    }
@@ -6087,12 +6526,16 @@ agx_ilp_schedule(agx_context *ctx)
       bool *is_vec4_tex = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
       if (frag_step_ra_size16 && is_vec4_tex) {
          memcpy(frag_step_ra_size16, ra_size16, MAX2(ctx->alloc, 1));
-         agx_foreach_instr_global(ctx, I) {
-            if (ilp_is_sample(ctx, I) && I->nr_dests >= 1 &&
-                I->dest[0].type == AGX_INDEX_NORMAL &&
-                agx_index_size_16(I->dest[0]) == 8 &&
-                I->dest[0].value < ctx->alloc) {
-               is_vec4_tex[I->dest[0].value] = true;
+         agx_foreach_block(ctx, block) {
+            struct ilp_agx3b_grad_clusters gc;
+            ilp_agx3b_grad_clusters_init(ctx, block, &gc, memctx);
+            agx_foreach_instr_in_block(block, I) {
+               if (ilp_is_sample_in_block(ctx, &gc, I) && I->nr_dests >= 1 &&
+                   I->dest[0].type == AGX_INDEX_NORMAL &&
+                   agx_index_size_16(I->dest[0]) == 8 &&
+                   I->dest[0].value < ctx->alloc) {
+                  is_vec4_tex[I->dest[0].value] = true;
+               }
             }
          }
          agx_foreach_instr_global(ctx, I) {
@@ -7501,19 +7944,17 @@ agx_ilp_schedule(agx_context *ctx)
                   AGX_ILP_M5_LOAD_HEADROOM);
             }
          }
-         const bool agx3b_nonreloc_sample =
-            agx3b_fragment_ilp &&
-            ilp_block_has_agx3b_nonrelocatable_sample(block);
          /* Spilling fragment shaders keep positive sub-peak register growth
           * strictly below a tighter straight-line ceiling so global RA
           * interference in near-budget blocks does not add spills, while loop
           * bodies keep the wider margin and higher sub-peak blocks fall
-          * through to zero-growth batching below. */
+          * through to zero-growth batching below. Non-relocatable AGX3B
+          * samples remain pinned in pressure order inside ilp_schedule_block()
+          * without blocking co-located device_load batching. */
          const bool gfx_fs_subpeak_spill =
             ((m5_frag_spilling && !dynamic) ||
              (agx3b_frag_spilling && in_loop[block->index])) &&
             gfx_device_loads >= 2 && samples == 0 &&
-            !agx3b_nonreloc_sample &&
             !ctx->any_interlock &&
             !ilp_block_has_wait_pix_before_sample(block) &&
             !ilp_block_writes_memory(block);
@@ -7524,8 +7965,7 @@ agx_ilp_schedule(agx_context *ctx)
               !agx3b_frag_spilling && agx3b_subpeak_cap > 0) ||
              (agx2_fragment_ilp && agx2_step_cap == 0 &&
               agx2_subpeak_cap > 0)) &&
-            gfx_device_loads >= 2 && samples == 0 &&
-            !agx3b_nonreloc_sample;
+            gfx_device_loads >= 2 && samples == 0;
          const bool gfx_fs_need_chained =
             (m5_fragment_ilp &&
              ((occupancy_cap == 0 && !gfx_fs_subpeak_spill &&
@@ -7540,10 +7980,11 @@ agx_ilp_schedule(agx_context *ctx)
               (!in_loop[block->index] && samples >= AGX_ILP_FS_MIN_SAMPLES)));
          const bool gfx_fs_chained =
             ((m5_fragment_ilp && !dynamic &&
-              (samples <= 6 || (samples <= 16 && !m5_frag_has_headroom))) ||
+              (samples <= 6 || (samples <= 16 && !m5_frag_has_headroom)) &&
+              samples >= AGX_ILP_FS_MIN_SAMPLES) ||
              (agx3b_fragment_ilp &&
-              (samples <= 6 || (samples <= 16 && !agx3b_frag_has_headroom)))) &&
-            samples >= AGX_ILP_FS_MIN_SAMPLES &&
+              (samples <= 6 || (samples <= 16 && !agx3b_frag_has_headroom)) &&
+              samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES)) &&
             gfx_device_loads >= 4 &&
             ilp_block_has_chained_loads(ctx, block, memctx, true);
          const bool flat_vertex_chained =
@@ -8454,14 +8895,16 @@ agx_ilp_schedule(agx_context *ctx)
                   ilp_block_compute_loads(block, &zg_device_loads);
                   if (zg_device_loads >= 2 &&
                       !ilp_block_writes_memory(block)) {
+                     const bool zg_chained =
+                        ilp_block_has_chained_loads(ctx, block, memctx, true);
                      for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
                           ++w) {
                         scheduled = ilp_schedule_block(
                            ctx, block, memctx, native_uniforms, alu_latency,
                            16 * alu_latency, 0, step_ra_peak, step_sizes, false,
                            true, agx3b_fwd, windows[w], false, true, true,
-                           false, false, true, false, false, false, true, false,
-                           &dag_state);
+                           false, false, true, zg_chained, false, false, true,
+                           false, &dag_state);
                      }
                   }
                   for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
