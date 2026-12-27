@@ -597,7 +597,7 @@ calc_drawn_area(struct vl_compositor_state *s, struct vl_compositor_layer *layer
    return result;
 }
 
-static void
+static bool
 gen_vertex_data(struct vl_compositor *c, struct vl_compositor_state *s, struct u_rect *dirty, struct pipe_resource **releasebuf)
 {
    struct vertex2f *vb;
@@ -612,6 +612,8 @@ gen_vertex_data(struct vl_compositor *c, struct vl_compositor_state *s, struct u
                   &c->vertex_buf.buffer_offset, &c->vertex_buf.buffer.resource,
                   releasebuf,
                   (void **)&vb);
+   if (!vb)
+      return false;
 
    for (i = 0; i < VL_COMPOSITOR_MAX_LAYERS; i++) {
       if (s->used_layers & (1 << i)) {
@@ -643,6 +645,7 @@ gen_vertex_data(struct vl_compositor *c, struct vl_compositor_state *s, struct u
    }
 
    u_upload_unmap(c->pipe->stream_uploader);
+   return true;
 }
 
 static void
@@ -725,7 +728,8 @@ vl_compositor_gfx_render(struct vl_compositor_state *s,
    c->pipe->set_scissor_states(c->pipe, 0, 1, &s->scissor);
 
    struct pipe_resource *releasebuf = NULL;
-   gen_vertex_data(c, s, dirty_area, &releasebuf);
+   if (!gen_vertex_data(c, s, dirty_area, &releasebuf))
+      return;
    set_csc_matrix(s);
 
    if (clear_dirty && dirty_area &&

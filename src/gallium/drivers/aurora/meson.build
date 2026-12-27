@@ -2146,6 +2146,33 @@ if with_tests and with_tools.contains('drm-shim')
     endforeach
   endforeach
 
+  asahi_upload_oom_test = executable(
+    'asahi-upload-oom',
+    files('tests/test-agx-upload-oom.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g17p']
+    test(
+      'asahi-' + chip + '-upload-oom',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_upload_oom_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_point_coord_test = executable(
     'asahi-point-coord',
     files('tests/test-agx-point-coord.c'),

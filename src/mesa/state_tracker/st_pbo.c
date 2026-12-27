@@ -267,7 +267,11 @@ st_pbo_draw(struct st_context *st, const struct st_pbo_addresses *addr,
       cb.buffer_offset = 0;
       cb.buffer_size = sizeof(addr->constants);
 
-      pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_FRAGMENT, &cb, &cb_releasebuf);
+      if (!pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_FRAGMENT, &cb,
+                                        &cb_releasebuf)) {
+         pipe_resource_release(st->pipe, vb_releasebuf);
+         return false;
+      }
    }
 
    /* Rasterizer state */
