@@ -318,7 +318,7 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    assert(hk_agx3_as_plan_tail(format) == 48);
    if (!leaves) {
       assert(l->slot_bound == 3 && l->encode_bytes == 0);
-      assert(l->as_bytes == 192 + (align == 16384 ? 0 : 16 + align - 1));
+      assert(l->as_bytes == 192 + (align == 16384 ? 0 : 16) + align - 1);
       return;
    }
    const uint64_t nodes = (uint64_t)leaves + (leaves > 1 ? leaves : 2) - 1;
@@ -339,8 +339,7 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    assert(l->encode_bytes == refit_grids +
           (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0));
    assert(l->as_bytes == slots * HK_AGX3_AS_SLOT_B + 184 +
-          (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) +
-                            (align == 16384 ? 0 : align - 1));
+          (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) + align - 1);
 }
 
 static struct vk_build_config m5_build_config_probe;
@@ -2022,11 +2021,16 @@ main(void)
    assert(hk_agx3_refit_uses_direct_grid(2, 2));
    check_mixed_direct_refits();
 
-   /* The layouts differ exactly where the formats do. */
+   /* The layouts differ exactly where the formats do: M5 adds 16 B metadata +
+    * 1023 B (1 KiB) alignment slack; GEN1 adds 16383 B (16 KiB) slack. */
    struct hk_agx3_as_layout g, m;
    assert(hk_gen1_as_layout_init(64, &g) && hk_agx3_as_layout_init(64, &m));
    assert(g.state == m.state && g.node_status == m.node_status);
-   assert(m.as_bytes == g.as_bytes + 16 + 1023);
+   assert(m.as_bytes - 1023 == g.as_bytes - 16383 + 16);
+   /* Also verify empty layouts include the full alignment slack. */
+   struct hk_agx3_as_layout g0, m0;
+   assert(hk_gen1_as_layout_init(0, &g0) && hk_agx3_as_layout_init(0, &m0));
+   assert(m0.as_bytes - 1023 == g0.as_bytes - 16383 + 16);
 
    printf("hk_agx3_as_format: %u M5 and %u GEN1 chips, each with its own "
           "layout, encoder and refit\n", m5, gen1);

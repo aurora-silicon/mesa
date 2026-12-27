@@ -376,9 +376,17 @@ hk_cmd_write_as_properties_batch(
                cs->overlap_precomp_end = NULL;
                pre_flushed = true;
             }
+            const uint64_t va = vk_acceleration_structure_get_va(as);
+            const uint64_t native_va =
+               va <= UINT64_MAX - LIBAGX_GEN1_AS_SLACK
+                  ? ALIGN_POT(va, (uint64_t)LIBAGX_GEN1_AS_BASE_ALIGNMENT)
+                  : va;
+            const uint64_t padding = native_va - va;
+            const uint64_t image_bytes =
+               as->size > padding ? as->size - padding : 0;
             libagx_gen1_as_property(
                cmd, agx_1d(1), barrier,
-               vk_acceleration_structure_get_va(as), metadata,
+               native_va, metadata,
                hk_query_report_addr(dev, w->pool, w->query),
                w->query_type ==
                      VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
@@ -390,7 +398,7 @@ hk_cmd_write_as_properties_batch(
                      VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
                   ? 2
                   : 3,
-               0, as->size);
+               0, image_bytes);
          } else {
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);

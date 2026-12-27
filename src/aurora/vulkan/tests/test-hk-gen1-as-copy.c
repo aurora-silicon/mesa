@@ -6,7 +6,7 @@
  *
  * Their launches do not grow with the acceleration structure object, so every
  * thread goes over a share of the live data. Check that the shares of all
- * threads together copy and rebase all of a structure and write nothing else,
+ * threads together copy all of a structure and write nothing else,
  * for launches from a single thread to one with nothing to do for most.
  */
 #include "util/macros.h"
@@ -128,10 +128,10 @@ make_source(struct object *o, bool instances, uint32_t slots, bool retained,
    }
 }
 
-/* What a copy with a rebase by delta must leave in the destination. */
+/* What a copy must leave in the destination. */
 static void
 expect_copy(struct object *e, const struct object *src, uint8_t *address,
-            bool compact, uint32_t delta)
+            bool compact)
 {
    const struct libagx_gen1_as_metadata *live = &src->live;
    uint64_t *words = (uint64_t *)e->data;
@@ -140,21 +140,6 @@ expect_copy(struct object *e, const struct object *src, uint8_t *address,
    memcpy(e->data, src->data, live->image_bytes);
    words[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)(uintptr_t)address;
    ((uint32_t *)&words[LIBAGX_GEN1_AS_ID_WORD])[0] = DEST_ID;
-
-   const uint64_t slots = words[LIBAGX_GEN1_AS_TAIL_WORD] / SLOT;
-   for (uint64_t s = 0; delta && s < slots; ++s) {
-      uint32_t *node = (uint32_t *)(e->data + s * SLOT);
-      if (s == 1 || s == 2)
-         continue;
-      if ((node[0] & 0xff) == RECORD_MARK) {
-         ++s; /* its second slot is no node, whatever it looks like */
-      } else if (libagx_gen1_as_is_node(node[0])) {
-         const uint32_t child =
-            ((node[10] << 16) | (node[12] & 0xffff)) + delta;
-         node[10] = (node[10] & 0xffff0000u) | (child >> 16);
-         node[12] = (node[12] & 0xffff0000u) | (child & 0xffff);
-      }
-   }
 
    e->live = *live;
    e->live.native_base = (uint64_t)(uintptr_t)address;
@@ -199,13 +184,11 @@ expect_copy(struct object *e, const struct object *src, uint8_t *address,
 
 static void
 check(struct object *src, struct object *dst, struct object *expected,
-      bool compact, uint32_t delta, uint32_t max_threads)
+      bool compact, uint32_t max_threads)
 {
    uint64_t *image = (uint64_t *)dst->data, *source = (uint64_t *)src->data;
    uint64_t *metadata = (uint64_t *)&src->live;
    const uint32_t pieces = DIV_ROUND_UP(src->size, 16);
-   const uint32_t slots = DIV_ROUND_UP(src->size, SLOT);
-   const uint32_t records = src->size / 128;
 
    memset(dst->data, UNTOUCHED, dst->size);
    memset(dst->entry, UNTOUCHED, sizeof(dst->entry));
@@ -214,14 +197,8 @@ check(struct object *src, struct object *dst, struct object *expected,
    LAUNCH(MIN2(pieces, max_threads), libagx_gen1_as_copy, image, source,
           (uint64_t *)&dst->live, metadata, DEST_ID, compact, dst->entry,
           src->entry, dst->size, src->size);
-   if (delta) {
-      LAUNCH(MIN2(slots, max_threads), libagx_gen1_as_rebase, image, 0, delta,
-             slots);
-      LAUNCH(MIN2(records, max_threads), libagx_gen1_as_restore_records, image,
-             0, source, 0, metadata, records);
-   }
 
-   expect_copy(expected, src, dst->data, compact, delta);
+   expect_copy(expected, src, dst->data, compact);
    assert(!memcmp(dst->data, expected->data, dst->size));
    assert(!memcmp(&dst->live, &expected->live, sizeof(dst->live)));
    assert(!memcmp(dst->entry, expected->entry, sizeof(dst->entry)));
@@ -232,6 +209,30 @@ alloc_object(struct object *o)
 {
    *o = (struct object){.data = aligned_alloc(16384, OBJECT_MAX)};
    return o->data != NULL;
+}
+
+static void
+check_properties(void)
+{
+   /* Verify compacted and storage-span size queries include 16 KiB slack. */
+   struct object src;
+   assert(alloc_object(&src));
+   src.size = 64 * 1024;
+   make_source(&src, false, 16, true, false);
+   uint64_t out_compacted = 0, out_storage = 0, out_serialized = 0;
+   cl_global_id.x = 0;
+   libagx_gen1_as_property((uint64_t *)src.data, (uint64_t *)&src.live,
+                           &out_compacted, 0, src.entry, src.size);
+   libagx_gen1_as_property((uint64_t *)src.data, (uint64_t *)&src.live,
+                           &out_storage, 1, src.entry, src.size);
+   libagx_gen1_as_property((uint64_t *)src.data, (uint64_t *)&src.live,
+                           &out_serialized, 2, src.entry, src.size);
+   const uint64_t compact_payload =
+      ALIGN_POT(src.live.image_bytes, 8) + src.live.retained_bytes;
+   assert(out_compacted == compact_payload + LIBAGX_GEN1_AS_SLACK);
+   assert(out_storage == src.live.storage_bytes + LIBAGX_GEN1_AS_SLACK);
+   assert(out_serialized == libagx_gen1_as_serial_size(&src.live, 0));
+   free(src.data);
 }
 
 int
@@ -256,16 +257,17 @@ main(void)
 
       for (unsigned t = 0; t < ARRAY_SIZE(max_threads); ++t) {
          for (unsigned compact = 0; compact < 2; ++compact) {
-            const uint32_t delta = rnd(3) ? rnd(256) : 0;
-            check(&src, &dst, &expected, compact, delta, max_threads[t]);
+            check(&src, &dst, &expected, compact, max_threads[t]);
             checks++;
          }
       }
    }
 
+   check_properties();
+
    free(src.data);
    free(dst.data);
    free(expected.data);
-   printf("hk_gen1_as_copy: ok (%u copies)\n", checks);
+   printf("hk_gen1_as_copy: ok (%u copies + properties)\n", checks);
    return 0;
 }

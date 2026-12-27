@@ -3,7 +3,14 @@
 #include "vk_bvh_defines.h"
 #define VK_USED_BUILD_FLAGS VK_LEAF_BUILD_FLAGS
 #define VK_BATCH_LEAVES 1
-#if !defined(HK_GEN1_BATCH_LEAVES) && !defined(HK_SOFT_BATCH_LEAVES)
+#if defined(HK_GEN1_BATCH_LEAVES)
+/* A GEN1 image starts at the reference rounded up to its 16 KiB alignment
+ * (hk_as_native_va()): the reference itself is the structure's buffer
+ * address, which may be 256-byte aligned. The IR keeps the reference for
+ * serialization, and the encoder resolves it to the image. */
+#include "../../libagx/gen1_as.h"
+#define VK_BVH_AS_ADDRESS(reference) LIBAGX_GEN1_AS_IMAGE_ADDRESS(reference)
+#elif !defined(HK_SOFT_BATCH_LEAVES)
 /* An M5 image starts at the reference rounded up to its 1 KiB alignment
  * (hk_as_native_va()): the reference itself is the structure's buffer
  * address, which may be 256-byte aligned. The IR keeps the reference for

@@ -502,7 +502,7 @@ propagate(uint id)
          for (uint t = 0; t < 8u; ++t) {
             bool word_ok = true;
             uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
-                                      job.child_slot, args.slot_bias,
+                                      job.child_slot,
                                       base, exponent, child_lo[t], child_hi[t],
                                       word_ok);
             store_word64(node + uint64_t(t) * 8ul, word);
@@ -553,7 +553,7 @@ inner(uint id)
              fit_root(lo, hi, base, exponent);
    uint64_t word = 0ul;
    if (ok)
-      word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot, args.slot_bias,
+      word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot,
                        base, exponent, my_lo, my_hi, ok);
    uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
    bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
@@ -875,7 +875,7 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
  * running all inner levels in one workgroup. */
 void
 propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
-              uint64_t bounds, uint64_t output_bvh, uint slot_bias)
+              uint64_t bounds, uint64_t output_bvh)
 {
    uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    uint64_t counters = TOP_ARG(counters);
@@ -932,7 +932,7 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
                }
                bool word_ok = true;
                uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
-                                         job.child_slot, slot_bias,
+                                         job.child_slot,
                                          base, exponent, c_lo, c_hi, word_ok);
                store_word64(node + uint64_t(t) * 8ul, word);
             }
@@ -961,7 +961,6 @@ main()
 
    uint64_t bounds = TOP_ARG(bounds);
    uint64_t output_bvh = TOP_ARG(output_bvh);
-   uint slot_bias = TOP_ARG(slot_bias);
    uint top_levels = TOP_ARG(top_levels);
 
    uint64_t retained = 0ul;
@@ -1011,8 +1010,7 @@ main()
          uint leaves = leaf_jobs;
          if (leaves > jobs || leaves + inner_jobs != jobs)
             leaves = jobs;
-         propagate_top(tid, retained, jobs, leaves, bounds, output_bvh,
-                       slot_bias);
+         propagate_top(tid, retained, jobs, leaves, bounds, output_bvh);
       }
 
       uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
@@ -1056,7 +1054,7 @@ main()
             uint64_t word = 0ul;
             if (ok)
                word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot,
-                                slot_bias, base, exponent, my_lo, my_hi, ok);
+                                base, exponent, my_lo, my_hi, ok);
             uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
             bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
             if (live) {

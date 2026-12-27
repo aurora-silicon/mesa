@@ -9,7 +9,7 @@
  *   - empty, single-WG (<= 4 leaves), medium, deep skewed (> 16 levels), and
  *     large (> 8192 leaves) trees,
  *   - mixed-size multi-BLAS batches with multi-slice indirect grids,
- *   - non-zero slot_bias and production status == 0,
+ *   - production status == 0,
  *   - back-to-back refits with NaN inactive triangles, huge surface areas, and
  *     overflowing/refused bounds followed by clean recovery,
  *   - exact bit-for-bit image and metadata parity plus zeroed retained arrival
@@ -483,7 +483,6 @@ struct gen1_as {
    uint32_t next_slot;
    uint32_t depth;
    uint32_t root_offset;
-   uint32_t slot_bias;
    uint32_t resource_id;
    uint32_t geometry_count;
    bool skewed;
@@ -605,13 +604,12 @@ populate_ir_from_geoms(const struct gen1_as *as)
 static void
 setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
          uint32_t active, uint32_t capacity, bool multiple, bool skewed,
-         uint32_t slot_bias, uint32_t resource_id, bool records_first)
+         uint32_t resource_id, bool records_first)
 {
    memset(as, 0, sizeof(*as));
    as->active = active;
    as->capacity = capacity;
    as->skewed = skewed;
-   as->slot_bias = slot_bias;
    as->resource_id = resource_id;
    as->clusters = DIV_ROUND_UP(active, 8u);
    as->jobs = as->clusters ? as->clusters * 2u - 1u : 0u;
@@ -767,7 +765,6 @@ setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
          .job_count = as->jobs,
          .counts = va(ctx, as->plan_state),
          .leaf_bound = capacity,
-         .slot_bias = slot_bias,
       };
       bind_push(ctx, ctx->leaf[records_first], &leaf_args, sizeof(leaf_args));
       vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(as->jobs, HK_AGX3_NODE_JOBS_PER_GROUP), 1, 1);
@@ -850,7 +847,6 @@ run_reference_build(struct context *ctx, struct gen1_as *as, bool records_first)
          .job_count = as->jobs,
          .counts = va(ctx, as->plan_state),
          .leaf_bound = as->capacity,
-         .slot_bias = as->slot_bias,
       };
       bind_push(ctx, ctx->leaf[records_first], &leaf_args, sizeof(leaf_args));
       vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(as->jobs, HK_AGX3_NODE_JOBS_PER_GROUP), 1, 1);
@@ -955,7 +951,6 @@ run_batch_refit(struct context *ctx, struct gen1_as *ases, uint32_t count,
          .envelope_status = va(ctx, as->env_status),
          .geometries = va(ctx, as->geoms),
          .geometry_count = as->geometry_count,
-         .slot_bias = as->slot_bias,
          .leaf_bound = as->capacity,
          .node_bound = as->nodes,
          .resource_id = as->resource_id,
@@ -1045,7 +1040,7 @@ test_single_tiny_no_grid(struct context *ctx, enum refit_mode mode,
 {
    ctx->used = 0;
    struct gen1_as as;
-   setup_as(ctx, &as, mode, 4, 4, false, false, 7, 11, records_first);
+   setup_as(ctx, &as, mode, 4, 4, false, false, 11, records_first);
    for (uint32_t phase = 1; phase <= 3; ++phase) {
       update_vertices(&as, phase, 1.0f, phase == 2);
       run_reference_build(ctx, &as, records_first);
@@ -1064,19 +1059,19 @@ test_mixed_size_batch(struct context *ctx, enum refit_mode mode,
    ctx->used = 0;
    enum { NUM = 5 };
    static const struct {
-      uint32_t active, capacity, slot_bias, res_id;
+      uint32_t active, capacity, res_id;
       bool multiple, skewed;
    } specs[NUM] = {
-      {    0,    8,  0,  3, false, false },
-      {    1,    1,  5,  4, false, false },
-      {   13,   13, 13,  5, true,  false },
-      {  257,  257,  9,  6, true,  true  }, /* depth 33 (> 16 levels!) */
-      { 8500, 8500, 21,  7, true,  false }, /* > 8192 leaves! */
+      {    0,    8,  3, false, false },
+      {    1,    1,  4, false, false },
+      {   13,   13,  5, true,  false },
+      {  257,  257,  6, true,  true  }, /* depth 33 (> 16 levels!) */
+      { 8500, 8500,  7, true,  false }, /* > 8192 leaves! */
    };
    struct gen1_as ases[NUM];
    for (unsigned i = 0; i < NUM; ++i) {
       setup_as(ctx, &ases[i], mode, specs[i].active, specs[i].capacity,
-               specs[i].multiple, specs[i].skewed, specs[i].slot_bias,
+               specs[i].multiple, specs[i].skewed,
                specs[i].res_id, records_first);
    }
 
@@ -1107,7 +1102,7 @@ test_refused_and_recovery(struct context *ctx, bool records_first)
 {
    ctx->used = 0;
    struct gen1_as as;
-   setup_as(ctx, &as, MODE_F32, 257, 257, true, true, 3, 19, records_first);
+   setup_as(ctx, &as, MODE_F32, 257, 257, true, true, 19, records_first);
 
    /* Huge surface area (area overflows f32 -> clamped reciprocal). */
    update_vertices(&as, 1, 1e19f, false);

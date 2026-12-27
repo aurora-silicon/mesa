@@ -4885,6 +4885,69 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    destroy_env(e);
 }
 
+static void
+test_gen1_as_16k_alignment(enum agx_chip chip)
+{
+   struct test_env *e = create_env(chip, false);
+   e->dev.g17p_native_as = true;
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, &binding, 1, NULL);
+   struct hk_descriptor_set set;
+   uint8_t mem[256];
+   memset(mem, 0xaa, sizeof(mem));
+   init_set(&set, layout, mem, sizeof(mem));
+
+   const uint64_t raw = UINT64_C(0x1234560100);
+   const uint64_t aligned = ALIGN_POT(raw, UINT64_C(16384));
+   e->accels[0].addr = raw;
+   VkAccelerationStructureKHR handle =
+      vk_acceleration_structure_to_handle(&e->accels[0]);
+   const VkWriteDescriptorSetAccelerationStructureKHR as_w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+      .accelerationStructureCount = 1,
+      .pAccelerationStructures = &handle,
+   };
+   const VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .pNext = &as_w,
+      .dstSet = hk_descriptor_set_to_handle(&set),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+   };
+   hk_UpdateDescriptorSets(hk_device_to_handle(&e->dev), 1, &w, 0, NULL);
+   uint64_t got = 0;
+   memcpy(&got, mem + layout->binding[0].offset, sizeof(got));
+   assert(got == aligned);
+
+   VkDescriptorGetInfoEXT get_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      .data.accelerationStructure = raw,
+   };
+   got = 0;
+   hk_GetDescriptorEXT(hk_device_to_handle(&e->dev), &get_info, sizeof(got),
+                       &got);
+   assert(got == aligned);
+
+   /* Zero address stays zero. */
+   get_info.data.accelerationStructure = 0;
+   got = 0xdeadbeefull;
+   hk_GetDescriptorEXT(hk_device_to_handle(&e->dev), &get_info, sizeof(got),
+                       &got);
+   assert(got == 0);
+
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4977,6 +5040,8 @@ main(int argc, char **argv)
    test_cached_descriptor_pool_dc_civac();
    test_fused_array_metadata_and_copy_batch();
    test_lazy_reset_uab_rollback_and_recycle_guards();
+   test_gen1_as_16k_alignment(AGX_CHIP_G15S);
+   test_gen1_as_16k_alignment(AGX_CHIP_G17P);
    printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

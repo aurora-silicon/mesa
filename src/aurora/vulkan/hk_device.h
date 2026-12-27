@@ -140,23 +140,12 @@ struct hk_gen1_sparse_table {
 };
 
 /* G17P AS IDs index this registry directly, with a free list in vacant slots.
- * base is the traversal base published in the AS table: the structure's own
- * address when that is 16 KiB-aligned, otherwise base page window_base of
- * window `window` (UINT32_MAX for none). */
+ * base is the 16 KiB-aligned in-place traversal base published in the AS table
+ * (ALIGN_POT(va, LIBAGX_GEN1_AS_BASE_ALIGNMENT)). */
 struct hk_gen1_as_slot {
    struct vk_acceleration_structure *as;
    uint32_t next_free;
-   uint32_t window;
-   uint32_t window_base;
    uint64_t base;
-};
-
-/* 256 consecutive 16 KiB base pages; see hk_gen1_as_window_assign(). */
-struct hk_gen1_as_window {
-   struct agx_va *va;
-   struct agx_bo *trampolines;
-   uint32_t used[8];
-   uint32_t live;
 };
 struct hk_frame_anatomy;
 struct hk_compute_kick;
@@ -556,9 +545,6 @@ struct hk_device {
    struct hk_gen1_sparse_table gen1_as_address_pages;
    struct agx_bo *gen1_as_metadata;
    struct agx_bo *gen1_as_addresses;
-   struct agx_bo *gen1_as_window_roots;
-   struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
-   uint32_t gen1_as_window_hint;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
    /* Immutable generated user images, shared by candidate (304 B/thread) and
     * compact (88 B/thread) query launches. */

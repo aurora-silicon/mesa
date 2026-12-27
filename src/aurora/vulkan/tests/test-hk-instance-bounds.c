@@ -15,6 +15,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <float.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -24,6 +25,7 @@
 #include <string.h>
 
 #include "libagx/agx3c_as_metadata.h"
+#include "libagx/gen1_as.h"
 #include "util/macros.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 #include <vulkan/vulkan.h>
@@ -120,11 +122,30 @@ static const struct {
    [SORT_PACKED64] = {"packed sort", sort_packed64_spv, sizeof(sort_packed64_spv)},
 };
 
+/* Native image alignment that a leaf shader rounds BLAS references up to
+ * (0 when the shader reads the reference directly). */
+static uint32_t
+blas_image_align(enum pipe pipe)
+{
+   switch (pipe) {
+   case GEN1_LEAF_MORTON:
+   case GEN1_LEAF:
+   case GEN1_RANGE_LEAF:
+      return LIBAGX_GEN1_AS_BASE_ALIGNMENT;
+   case M5_LEAF_MORTON:
+   case M5_LEAF:
+   case M5_RANGE_LEAF:
+      return LIBAGX_M5_AS_IMAGE_ALIGN;
+   default:
+      return 0;
+   }
+}
+
 enum {
    LEAVES = 64, /* a multiple of every subgroup size */
    BLAS_BYTES = LIBAGX_M5_AS_IMAGE_ALIGN,
    BLAS_BOUNDS = 0x50,
-   ARENA_BYTES = 1024 * 1024,
+   ARENA_BYTES = 2 * 1024 * 1024,
 };
 
 struct leaf_task { /* hk_leaf_task */
@@ -612,9 +633,11 @@ test_instances(struct context *ctx, enum pipe pipe, uint32_t build_flags)
    const bool finite = build_flags & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
    char name[64];
    name_build(name, sizeof(name), pipe, build_flags);
+   const uint32_t align = blas_image_align(pipe);
+   const size_t blas_bytes = align ? align : BLAS_BYTES;
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu, ir_gpu, header_gpu, ids_gpu;
-   uint8_t *blas = alloc_arena(ctx, LEAVES * BLAS_BYTES, BLAS_BYTES, &blas_gpu);
+   uint8_t *blas = alloc_arena(ctx, LEAVES * blas_bytes, blas_bytes, &blas_gpu);
    VkAccelerationStructureInstanceKHR *instances =
       alloc_arena(ctx, LEAVES * sizeof(*instances), 16, &instances_gpu);
    struct vk_ir_instance_node *ir = alloc_arena(ctx, LEAVES * sizeof(*ir), 8, &ir_gpu);
@@ -622,11 +645,13 @@ test_instances(struct context *ctx, enum pipe pipe, uint32_t build_flags)
    struct key32_id_pair *ids = alloc_arena(ctx, LEAVES * sizeof(*ids), 8, &ids_gpu);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(rows); ++i) {
-      memcpy(blas + i * BLAS_BYTES + BLAS_BOUNDS, rows[i].lo, 12);
-      memcpy(blas + i * BLAS_BYTES + BLAS_BOUNDS + 12, rows[i].hi, 12);
+      memcpy(blas + i * blas_bytes + BLAS_BOUNDS, rows[i].lo, 12);
+      memcpy(blas + i * blas_bytes + BLAS_BOUNDS + 12, rows[i].hi, 12);
+      const uint64_t image = blas_gpu + (uint64_t)i * blas_bytes;
+      const uint32_t slack = align ? (i % (align / 256)) * 256 : 0;
       instances[i] = (VkAccelerationStructureInstanceKHR){
          .transform = rows[i].transform, .mask = rows[i].masked ? 0 : 0xff,
-         .accelerationStructureReference = rows[i].null ? 0 : blas_gpu + i * BLAS_BYTES,
+         .accelerationStructureReference = rows[i].null ? 0 : image - slack,
       };
    }
    init_scene_bounds(header);
@@ -666,6 +691,9 @@ test_instances(struct context *ctx, enum pipe pipe, uint32_t build_flags)
       const uint32_t mask = ir[i].custom_instance_and_mask >> 24;
       const uint32_t want_mask = out_of_range || row->masked ? 0 : 0xff;
       check(mask == want_mask, "%s: %s has mask %#x, not %#x", name, row->name, mask, want_mask);
+      check(ir[i].base_ptr == instances[i].accelerationStructureReference,
+            "%s: %s has reference %#" PRIx64 ", not %#" PRIx64, name, row->name,
+            ir[i].base_ptr, instances[i].accelerationStructureReference);
       for (unsigned a = 0; a < 3; ++a) {
          scene[a] = fminf(scene[a], bounds[a]);
          scene[a + 3] = fmaxf(scene[a + 3], bounds[a + 3]);
@@ -691,14 +719,16 @@ test_scaled_neighbor(struct context *ctx, enum pipe pipe, uint32_t build_flags,
    const bool finite = build_flags & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
    char name[64];
    name_build(name, sizeof(name), pipe, build_flags);
+   const uint32_t align = blas_image_align(pipe);
+   const size_t blas_bytes = align ? align : BLAS_BYTES;
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu;
-   uint8_t *blas = alloc_arena(ctx, 2 * BLAS_BYTES, BLAS_BYTES, &blas_gpu);
+   uint8_t *blas = alloc_arena(ctx, 2 * blas_bytes, blas_bytes, &blas_gpu);
    VkAccelerationStructureInstanceKHR *instances =
       alloc_arena(ctx, LEAVES * sizeof(*instances), 16, &instances_gpu);
    const float boxes[2][6] = {{0, 0, 0, 1, 1, 1}, {lo, 0, 0, hi, 1, 1}};
    for (uint32_t i = 0; i < 2; ++i)
-      memcpy(blas + i * BLAS_BYTES + BLAS_BOUNDS, boxes[i], sizeof(boxes[i]));
+      memcpy(blas + i * blas_bytes + BLAS_BOUNDS, boxes[i], sizeof(boxes[i]));
    const VkTransformMatrixKHR move = {MOVE(3)}, stretch = {STRETCH(scale, 0)};
    const struct vk_bvh_geometry_data geom = {
       .data = instances_gpu, .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
@@ -714,7 +744,8 @@ test_scaled_neighbor(struct context *ctx, enum pipe pipe, uint32_t build_flags,
       instances[1] = instances[0];
       if (scaled) {
          instances[1].transform = stretch;
-         instances[1].accelerationStructureReference = blas_gpu + BLAS_BYTES;
+         instances[1].accelerationStructureReference =
+            blas_gpu + blas_bytes - (align ? 256 : 0);
       }
 
       uint64_t ir_gpu, header_gpu, ids_gpu;
@@ -747,9 +778,13 @@ test_turned_children(struct context *ctx, enum pipe pipe, float scale)
 {
    char name[64];
    snprintf(name, sizeof(name), "%s, scaled by %g", shaders[pipe].name, scale);
+   const uint32_t align = blas_image_align(pipe);
+   const size_t blas_bytes = align ? align : BLAS_BYTES;
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu, ir_gpu, header_gpu, ids_gpu;
-   uint8_t *blas = alloc_arena(ctx, BLAS_BYTES, BLAS_BYTES, &blas_gpu);
+   uint8_t *blas = alloc_arena(ctx, 2 * blas_bytes, blas_bytes, &blas_gpu);
+   uint8_t *image = blas + blas_bytes;
+   const uint64_t image_gpu = blas_gpu + blas_bytes;
    VkAccelerationStructureInstanceKHR *instances =
       alloc_arena(ctx, LEAVES * sizeof(*instances), 16, &instances_gpu);
    struct vk_ir_instance_node *ir = alloc_arena(ctx, LEAVES * sizeof(*ir), 8, &ir_gpu);
@@ -758,7 +793,7 @@ test_turned_children(struct context *ctx, enum pipe pipe, float scale)
    uint32_t *ids = alloc_arena(ctx, LEAVES * sizeof(struct key32_id_pair), 8, &ids_gpu);
 
    /* Steps of 2^121 from 2^127 along x, and of 2^-10 from 0 along y and z. */
-   uint32_t(*word)[2] = (void *)blas;
+   uint32_t(*word)[2] = (void *)image;
    word[0][0] = 248 << 8;
    word[1][0] = 0x7f00;
    word[4][0] = 117 << 8 | 117;
@@ -770,12 +805,12 @@ test_turned_children(struct context *ctx, enum pipe pipe, float scale)
       word[c][0] |= (q[4] & 7) << 29 | q[5] << 22;
    }
    const float bounds[6] = {FAR, 0, 0, FLT_MAX, 0x1p-10f, 6 * 0x1p-10f};
-   memcpy(blas + BLAS_BOUNDS, bounds, sizeof(bounds));
+   memcpy(image + BLAS_BOUNDS, bounds, sizeof(bounds));
 
    const float turn = 0.70710678f * scale;
    instances[0] = (VkAccelerationStructureInstanceKHR){
       .transform = {TURN(turn, turn)}, .mask = 0xff,
-      .accelerationStructureReference = blas_gpu,
+      .accelerationStructureReference = image_gpu - (align ? align - 256 : 0),
    };
    const struct vk_bvh_geometry_data geom = {
       .data = instances_gpu, .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,

@@ -223,18 +223,17 @@ test_gen1_as_barriers(void)
    dev.gen1_as_lock_ready = true;
    simple_mtx_init(&dev.gen1_as_lock, mtx_plain);
    util_dynarray_init(&dev.gen1_ases, NULL);
-   util_dynarray_init(&dev.gen1_as_windows, NULL);
    dev.gen1_as_free_head = UINT32_MAX;
    dev.gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
    init_sparse_table(&dev.gen1_as_address_pages, &addr_va, 8);
    init_sparse_table(&dev.gen1_as_table_pages, &table_va, 16);
    init_sparse_table(&dev.gen1_as_metadata_pages, &meta_va, 64);
 
-   /* Aligned AS (slot bias == 0) and unaligned ASes (slot bias != 0). */
-   VkAccelerationStructureKHR aligned_as = create_as(0x2000000000ull, 0, 20000);
-   VkAccelerationStructureKHR biased_as[3];
-   for (unsigned i = 0; i < ARRAY_SIZE(biased_as); ++i)
-      biased_as[i] = create_as(0x2000000000ull, 256 + i * 512, 20000);
+   /* Aligned and unaligned ASes all resolve in-place to 16 KiB. */
+   VkAccelerationStructureKHR aligned_as = create_as(0x2000000000ull, 0, 32768);
+   VkAccelerationStructureKHR unaligned_as[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(unaligned_as); ++i)
+      unaligned_as[i] = create_as(0x2000000000ull, 256 + i * 512, 32768);
 
    struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
    assert(cmd);
@@ -261,7 +260,7 @@ test_gen1_as_barriers(void)
                   VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
                .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-               .dstAccelerationStructure = biased_as[i],
+               .dstAccelerationStructure = unaligned_as[i],
             };
             ranges[i] = (VkAccelerationStructureBuildRangeInfoKHR){0};
             range_ptrs[i] = &ranges[i];
@@ -299,31 +298,29 @@ test_gen1_as_barriers(void)
                ? AGX_BARRIER_ALL
                : AGX_BARRIER_NONE;
 
-         /* Serialize with non-zero slot bias: serialize -> rebase -> restore. */
+         /* Serialize with unaligned Vulkan offset: in-place 16 KiB alignment
+          * keeps serialize a single launch with no rebase or record-restore
+          * passes. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
-         const VkCopyAccelerationStructureToMemoryInfoKHR ser_biased = {
+         const VkCopyAccelerationStructureToMemoryInfoKHR ser_unaligned = {
             .sType =
                VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR,
-            .src = biased_as[0],
+            .src = unaligned_as[0],
             .dst = {.deviceAddress = 0x3000000000ull},
             .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR,
          };
-         hk_CmdCopyAccelerationStructureToMemoryKHR(cb, &ser_biased);
+         hk_CmdCopyAccelerationStructureToMemoryKHR(cb, &ser_unaligned);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
-         assert(launch_count == 3);
+         assert(launch_count == 1);
          assert(launches[0].idx == LIBAGX_GEN1_AS_SERIALIZE &&
-                launches[0].barrier == chain && launches[0].xfer_global_store);
-         assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE &&
-                launches[1].barrier == chain && launches[1].xfer_global_store);
-         assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-                launches[2].barrier == AGX_BARRIER_ALL &&
-                launches[2].xfer_global_store);
+                launches[0].barrier == AGX_BARRIER_ALL &&
+                launches[0].xfer_global_store);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Serialize with zero slot bias: single launch keeps AGX_BARRIER_ALL. */
+         /* Serialize with aligned Vulkan offset: also single launch. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -343,34 +340,30 @@ test_gen1_as_barriers(void)
                 launches[0].xfer_global_store);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Deserialize with non-zero slot bias:
-          * deserialize -> refs -> rebase -> restore_records. */
+         /* Deserialize with unaligned Vulkan offset:
+          * deserialize (chain) -> refs (final AGX_BARRIER_ALL), no rebase. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
-         const VkCopyMemoryToAccelerationStructureInfoKHR deser_biased = {
+         const VkCopyMemoryToAccelerationStructureInfoKHR deser_unaligned = {
             .sType =
                VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
             .src = {.deviceAddress = 0x3000000000ull},
-            .dst = biased_as[0],
+            .dst = unaligned_as[0],
             .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR,
          };
-         hk_CmdCopyMemoryToAccelerationStructureKHR(cb, &deser_biased);
+         hk_CmdCopyMemoryToAccelerationStructureKHR(cb, &deser_unaligned);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
-         assert(launch_count == 4);
+         assert(launch_count == 2);
          assert(launches[0].idx == LIBAGX_GEN1_AS_DESERIALIZE &&
                 launches[0].barrier == chain && launches[0].xfer_global_store);
          assert(launches[1].idx == LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES &&
-                launches[1].barrier == chain && launches[1].xfer_global_store);
-         assert(launches[2].idx == LIBAGX_GEN1_AS_REBASE &&
-                launches[2].barrier == chain && launches[2].xfer_global_store);
-         assert(launches[3].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-                launches[3].barrier == AGX_BARRIER_ALL &&
-                launches[3].xfer_global_store);
+                launches[1].barrier == AGX_BARRIER_ALL &&
+                launches[1].xfer_global_store);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Deserialize with zero slot bias:
+         /* Deserialize with aligned Vulkan offset:
           * deserialize (chain) -> refs (final AGX_BARRIER_ALL). */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
@@ -399,19 +392,8 @@ test_gen1_as_barriers(void)
 
    free(cmd);
    destroy_as(aligned_as);
-   for (unsigned i = 0; i < ARRAY_SIZE(biased_as); ++i)
-      destroy_as(biased_as[i]);
-   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
-      free(win->trampolines->_map);
-      free(win->trampolines);
-      free(win->va);
-   }
-   util_dynarray_fini(&dev.gen1_as_windows);
-   if (dev.gen1_as_window_roots) {
-      free(dev.gen1_as_window_roots->_map);
-      free(dev.gen1_as_window_roots);
-      dev.gen1_as_window_roots = NULL;
-   }
+   for (unsigned i = 0; i < ARRAY_SIZE(unaligned_as); ++i)
+      destroy_as(unaligned_as[i]);
    finish_sparse_table(&dev.gen1_as_metadata_pages);
    finish_sparse_table(&dev.gen1_as_table_pages);
    finish_sparse_table(&dev.gen1_as_address_pages);

@@ -11,6 +11,8 @@ hk_bvh_includes = files(
   'hk_build_interface.h',
   '../hk_bvh.h',
   '../../libagx/agx3c_as_metadata.h',
+  '../../libagx/gen1_as.h',
+  '../../libagx/gen1_as_metadata.h',
 )
 
 # Reassigning bvh_spv follows the same pattern turnip uses: src/vulkan is

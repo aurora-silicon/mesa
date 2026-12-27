@@ -2,8 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Verify that every Gen1 acceleration-structure precompiled kernel (including
- * rebase and instance-record restore used by compaction/clone/serialization)
+ * Verify that every Gen1 acceleration-structure precompiled kernel
  * is compiled for all native AGX3 Gen1 RT chips (G15G, G15S, G16G, G17P) with valid launch metadata and zero
  * scratch spills.
  */
@@ -41,8 +40,6 @@ main(void)
    } kernels[] = {
       {LIBAGX_GEN1_AS_PROPERTY, "libagx_gen1_as_property", 1},
       {LIBAGX_GEN1_AS_COPY, "libagx_gen1_as_copy", 32},
-      {LIBAGX_GEN1_AS_REBASE, "libagx_gen1_as_rebase", 32},
-      {LIBAGX_GEN1_AS_RESTORE_RECORDS, "libagx_gen1_as_restore_records", 32},
       {LIBAGX_GEN1_AS_SERIALIZE, "libagx_gen1_as_serialize", 32},
       {LIBAGX_GEN1_AS_DESERIALIZE, "libagx_gen1_as_deserialize", 32},
       {LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES, "libagx_gen1_as_deserialize_references", 32},

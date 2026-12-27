@@ -183,6 +183,64 @@ check_as_header(unsigned nan, unsigned slot)
    ralloc_free(b.shader);
 }
 
+/* An integer-converted TLAS address may be 256-byte aligned; the lowering
+ * rounds it up in-place to 16 KiB so header loads hit the native image. */
+static void
+check_unaligned_as_address(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unaligned Gen1 TLAS VA");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+   nir_variable *q =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   q->data.ray_query = true;
+   nir_def *deref = &nir_build_deref_var(&b, q)->def;
+   const uint64_t raw_va = UINT64_C(0x2000000100);
+   const uint64_t aligned_va = UINT64_C(0x2000004000);
+   nir_rq_initialize(&b, deref, nir_imm_int64(&b, raw_va),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 255),
+                     nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0),
+                     nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 9));
+   nir_def *more = nir_rq_proceed(&b, 1, deref);
+   nir_store_global(&b, nir_b2i32(&b, more), nir_imm_int64(&b, 0x10008000000ull),
+                    .align_mul = 4);
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118,
+      .bvh_uniform = 96,
+      .status_uniform = 128,
+      .context_uniform = 160,
+      .as_table_uniform = 164,
+      .candidates = true,
+      .launch_header = 0x210000,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+   optimize(b.shader);
+
+   bool saw_slot = false, saw_bounds0 = false, saw_bounds1 = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_global_constant)
+            continue;
+         CHECK(nir_src_is_const(load->src[0]));
+         const uint64_t addr = nir_src_as_uint(load->src[0]);
+         if (load->def.num_components == 1 && addr == aligned_va + 176)
+            saw_slot = true;
+         else if (load->def.num_components == 4 && addr == aligned_va + 0x50)
+            saw_bounds0 = true;
+         else if (load->def.num_components == 2 && addr == aligned_va + 0x60)
+            saw_bounds1 = true;
+      }
+   }
+   CHECK(saw_slot && saw_bounds0 && saw_bounds1);
+   nir_validate_shader(b.shader, "unaligned Gen1 TLAS VA");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -194,8 +252,10 @@ main(void)
    for (unsigned nan = 0; nan <= 6; ++nan)
       check_as_header(nan, 1);
    check_as_header(6, 0);
+   check_unaligned_as_address();
    glsl_type_singleton_decref();
    puts("PASS: a NaN root bound or slot 0 skips the launch after optimization (8 controls)");
    puts(
       "PASS: null descriptors skip native context and traversal; application store remains 1 (4 controls)");
+   puts("PASS: unaligned integer-converted Gen1 TLAS address rounds up to 16 KiB");
 }

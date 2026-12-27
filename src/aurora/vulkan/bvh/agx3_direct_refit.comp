@@ -137,7 +137,7 @@ quantize_vertex(vec3 value, vec3 base, vec3 inv_step_v)
 
 uint64_t
 direct_root_word(uint t, uint count, uint kind, uint triangle_type0,
-                 uint child_slot, uint slot_bias, uvec3 fit, vec3 lo, vec3 hi,
+                 uint child_slot, uvec3 fit, vec3 lo, vec3 hi,
                  inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF;
@@ -150,9 +150,9 @@ direct_root_word(uint t, uint count, uint kind, uint triangle_type0,
    else if (t == 4u)
       word = ((fit.y & 255u) << 8) | (fit.z & 255u);
    else if (t == 5u)
-      word = (child_slot + slot_bias) >> 16;
+      word = child_slot >> 16;
    else if (t == 6u)
-      word = (child_slot + slot_bias) & 65535u;
+      word = child_slot & 65535u;
    else
       word = leaf ? (0x40c0u | (triangle_type0 << 8) |
                      (count == 8u ? 0x3fu : count << 3))
@@ -519,7 +519,6 @@ main()
       REF(uint32_t) status = DEREF(task_ref).status;
       REF(vk_bvh_geometry_data) geometries = DEREF(task_ref).geometries;
       uint geometry_count = DEREF(task_ref).geometry_count;
-      uint slot_bias = DEREF(task_ref).slot_bias;
       uint leaf_bound = DEREF(task_ref).leaf_bound;
 
       vk_bvh_geometry_data single_geom;
@@ -666,7 +665,7 @@ main()
          vec3 leaf_hi = lane < count ? bounds_hi[tid] : vec3(0.0);
          my_root = direct_root_word(lane, count, HK_AGX3_NODE_LEAF,
                                     (root_fit.x >> 8) & 255u,
-                                    record.child_slot, slot_bias, root_fit,
+                                    record.child_slot, root_fit,
                                     my_lo, leaf_hi, root_ok);
       }
       uint qroot_bad = subgroupClusteredOr(root_ok ? 0u : 1u, 4u);
@@ -770,7 +769,7 @@ main()
              all(notEqual(ifit & 255u, uvec3(255u)))) {
             bool iok = true;
             iroot = direct_root_word(lane, icount, HK_AGX3_NODE_INNER, 0u,
-                                     ijob.child_slot, slot_bias, ifit,
+                                     ijob.child_slot, ifit,
                                      ilo, ihi, iok);
             if (!iok)
                ibad |= HK_AGX3_LEAF_RANGE;

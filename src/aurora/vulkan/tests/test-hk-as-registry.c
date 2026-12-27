@@ -3,7 +3,7 @@
  * Production AS entrypoints with host-backed sparse-page/bind fixtures.
  * A million distinct objects exercise the reserved-ID gap, free-list reuse,
  * allocation rollback and teardown without DRM or native GPU execution.
- * Structures at unaligned offsets exercise traversal-base windows.
+ * Structures at unaligned offsets exercise in-place 16 KiB alignment.
  */
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
@@ -32,7 +32,7 @@ static struct vk_instance instance;
 static bool fail_insert;
 static unsigned fail_page;
 static unsigned pages;
-static struct agx_aurora_v2_state aurora;
+static unsigned va_alloc_count;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
                                     enum agx_bo_flags, const char *);
@@ -66,13 +66,12 @@ struct agx_va *
 __wrap_agx_va_alloc(struct agx_device *d, uint64_t size, uint64_t align,
                     enum agx_va_flags flags, uint64_t fixed)
 {
-   /* Only traversal-base windows allocate address space here. */
-   assert((flags & AGX_VA_LOW) && !fixed && align == 16384);
+   va_alloc_count++;
    struct agx_va *va = calloc(1, sizeof(*va));
    assert(va);
    va->addr = next_va;
    va->size_B = size;
-   next_va += ALIGN_POT(size, align);
+   next_va += ALIGN_POT(size, MAX2(align, UINT64_C(4096)));
    return va;
 }
 void __wrap_agx_va_free(struct agx_device *, struct agx_va *, bool);
@@ -143,60 +142,37 @@ static uint64_t table_entry(unsigned as_id)
                                               struct agx_bo *, as_id / per_page);
    return *(uint64_t *)((uint8_t *)bo->_map + (as_id % per_page) * 16);
 }
-static uint64_t forward(const void *node, uint64_t base)
+static uint64_t address_entry(unsigned as_id)
 {
-   const uint32_t *w = node;
-   assert(libagx_gen1_as_is_node(w[0]) && (w[14] & 0xffff) == 0x1f01);
-   return base + (uint64_t)libagx_gen1_as_child_slot(w[10], w[12]) * 64;
+   const unsigned per_page = 16384 / 8;
+   struct agx_bo *bo = *util_dynarray_element(&dev.gen1_as_address_pages.pages,
+                                              struct agx_bo *, as_id / per_page);
+   return *(uint64_t *)((uint8_t *)bo->_map + (as_id % per_page) * 8);
 }
-/* Follows base -> shared root -> trampoline -> structure as traversal does. */
-static void windows(void)
+/* Unaligned Vulkan offsets resolve in-place to 16 KiB without trampoline
+ * windows or extra VA allocations. */
+static void in_place_alignment(void)
 {
    enum { COUNT = 300, PAGE = 16384 };
-   const uint64_t buffer = 0x2000000000, first_window = next_va;
+   const uint64_t buffer = 0x2000000000ull;
    VkAccelerationStructureKHR handles[COUNT];
-   dev.dev.aurora_v2 = &aurora;
+   va_alloc_count = 0;
    for (unsigned i = 0; i < COUNT; ++i) {
-      const uint64_t offset = 256 + (uint64_t)i * 512;
+      const uint64_t offset = (uint64_t)i * 256;
       assert(create_at(&handles[i], buffer, offset) == VK_SUCCESS);
-      const unsigned w = i / 255, j = i % 255;
-      const uint64_t window = first_window + (uint64_t)w * 256 * PAGE;
-      const uint64_t base = table_entry(id(handles[i]));
-      assert(base == window + (uint64_t)j * PAGE);
-      const struct hk_gen1_as_window *win = util_dynarray_element(
-         &dev.gen1_as_windows, struct hk_gen1_as_window, w);
-      assert(win->va->addr == window);
-      const uint8_t *roots = dev.gen1_as_window_roots->_map;
-      const uint64_t trampoline = forward(roots + (uint64_t)j * PAGE, base);
-      assert(trampoline == window + 255 * PAGE + j * 64);
-      assert(forward((uint8_t *)win->trampolines->_map + j * 64, base) ==
-             buffer + offset);
+      const unsigned as_id = id(handles[i]);
+      assert(address_entry(as_id) == buffer + offset);
+      assert(table_entry(as_id) == ALIGN_POT(buffer + offset, PAGE));
    }
-   assert(util_dynarray_num_elements(&dev.gen1_as_windows,
-                                     struct hk_gen1_as_window) == 2);
-   dev.dev.aurora_v2 = NULL;
-   assert(!agx_aurora_cache_mapping(dev.gen1_as_window_roots->flags));
-   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win)
-      assert(!agx_aurora_cache_mapping(win->trampolines->flags));
-   /* An aligned structure is its own base; one below every window has none. */
-   VkAccelerationStructureKHR aligned, below;
-   assert(create_at(&aligned, buffer, 3 * PAGE) == VK_SUCCESS);
-   assert(table_entry(id(aligned)) == buffer + 3 * PAGE);
-   assert(create_at(&below, first_window - 4 * PAGE, 256) ==
+   assert(va_alloc_count == 0);
+   /* Overflow near UINT64_MAX must fail cleanly without leaking a slot. */
+   VkAccelerationStructureKHR bad = VK_NULL_HANDLE;
+   assert(create_at(&bad, UINT64_MAX - 8192 + 1, 0) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   destroy(aligned);
    for (unsigned i = 0; i < COUNT; ++i)
       destroy(handles[i]);
-   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
-      assert(win->live == 0);
-      for (unsigned j = 0; j < 255 * 64; ++j)
-         assert(!((uint8_t *)win->trampolines->_map)[j]);
-   }
-   /* Freed bases are reused before any new window. */
-   assert(create_at(&handles[0], buffer, 256) == VK_SUCCESS);
-   assert(table_entry(id(handles[0])) % (256 * PAGE) == first_window % (256 * PAGE));
-   destroy(handles[0]);
-   printf("PASS: %u windowed structures over 2 windows, forwarding chain, reuse\n", COUNT);
+   printf("PASS: %u structures across all 256 B residues resolve in-place to 16 KiB (0 VA allocs)\n",
+          COUNT);
 }
 /* The launches of a copy and of a property batch, and the record each ends
  * in. */
@@ -255,7 +231,7 @@ __wrap_hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
    published_xfer_global_store = cmd->state.xfer_global_store_recording;
 }
 static void check_copy(VkAccelerationStructureKHR src,
-                       VkAccelerationStructureKHR dst, enum agx_barrier chain)
+                       VkAccelerationStructureKHR dst)
 {
    struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
    assert(cmd);
@@ -270,13 +246,12 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(!vk_command_buffer_has_error(&cmd->vk));
    /* The copy may write a buffer that a coverage proof reads. */
    assert(dev.cover_physical_writes);
-   assert(launch_count == 3);
-   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
-   assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
-   /* Whatever uses the copy relies on the flush of its last launch. */
-   assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-          launches[2].barrier == AGX_BARRIER_ALL);
-   /* Without a rebase, that is the copy itself. */
+   /* In-place 16 KiB alignment needs no rebase or record-restore launch and
+    * flushes directly on its single launch. */
+   assert(launch_count == 1);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
+          launches[0].barrier == AGX_BARRIER_ALL);
+   /* Cloning in place is identical: single launch with AGX_BARRIER_ALL. */
    const VkCopyAccelerationStructureInfoKHR same = {
       .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
       .src = src, .dst = src, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
@@ -543,15 +518,14 @@ static void meta_launches(void)
    const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       dev.dev.chip = chips[i];
-      check_copy(as[0], as[1], AGX_BARRIER_NONE);
+      check_copy(as[0], as[1]);
       dev.perftest = HK_PERF_FULLCDMBARRIER;
-      check_copy(as[0], as[1], AGX_BARRIER_ALL);
+      check_copy(as[0], as[1]);
       dev.perftest = 0;
       /* Memory with a second address needs the flushes where the caches are
        * tagged by address. */
       dev.may_alias_memory = true;
-      check_copy(as[0], as[1], hk_va_tagged_caches(chips[i]) ? AGX_BARRIER_ALL
-                                                             : AGX_BARRIER_NONE);
+      check_copy(as[0], as[1]);
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
       dev.may_alias_memory = false;
@@ -741,15 +715,9 @@ int main(void)
          dev.gen1_as_free_head = UINT32_MAX;
       }
    }
-   windows();
+   in_place_alignment();
    meta_launches();
    m5_capture_replay();
-   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
-      free_fake_bo(win->trampolines);
-      free(win->va);
-   }
-   util_dynarray_fini(&dev.gen1_as_windows);
-   free_fake_bo(dev.gen1_as_window_roots);
    finish_table(&dev.gen1_as_address_pages);
    finish_table(&dev.gen1_as_table_pages);
    finish_table(&dev.gen1_as_metadata_pages);

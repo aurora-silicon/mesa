@@ -26,6 +26,7 @@
 #include "hk_sampler.h"
 #include "hk_sync.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/libagx/gen1_as.h"
 
 #include "util/cache_ops.h"
 #include "util/log.h"
@@ -139,6 +140,10 @@ get_accel_struct_addr(VkAccelerationStructureKHR _accel_struct)
                                              struct hk_device, vk);
       if (dev->m5_native_as)
          addr = addr <= UINT64_MAX - 1023 ? ALIGN_POT(addr, UINT64_C(1024)) : 0;
+      else if (dev->g17p_native_as)
+         addr = addr <= UINT64_MAX - LIBAGX_GEN1_AS_SLACK
+                   ? ALIGN_POT(addr, (uint64_t)LIBAGX_GEN1_AS_BASE_ALIGNMENT)
+                   : 0;
    }
    return addr;
 }
@@ -4068,6 +4073,10 @@ hk_get_descriptor(struct hk_device *dev,
       uint64_t addr = pDescriptorInfo->data.accelerationStructure;
       if (addr && dev->m5_native_as)
          addr = addr <= UINT64_MAX - 1023 ? ALIGN_POT(addr, UINT64_C(1024)) : 0;
+      else if (addr && dev->g17p_native_as)
+         addr = addr <= UINT64_MAX - LIBAGX_GEN1_AS_SLACK
+                   ? ALIGN_POT(addr, (uint64_t)LIBAGX_GEN1_AS_BASE_ALIGNMENT)
+                   : 0;
       if (likely(sizeof(addr) <= dataSize)) {
          memcpy(pDescriptor, &addr, sizeof(addr));
          hk_get_descriptor_zero_tail(pDescriptor, sizeof(addr), dataSize);

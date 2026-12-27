@@ -183,7 +183,7 @@ gen1_write_header(uint64_t image, bool live, bool instances, uint version,
  * exponent. Clears `ok` when the bounds do not fit. */
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
-          uint slot_bias, vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
+          vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
@@ -198,9 +198,9 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    else if (t == 4)
       word = (exponent.y << 8) | exponent.z;
    else if (t == 5)
-      word = (child_slot + slot_bias) >> 16;
+      word = child_slot >> 16;
    else if (t == 6)
-      word = (child_slot + slot_bias) & 65535u;
+      word = child_slot & 65535u;
    else
       word = instances ? (0x1a00u | (count == 8u ? 0x3fu : count << 3))
              : aabbs ? (0x18c0u | (count == 8u ? 0x3fu : count << 3))

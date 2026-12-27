@@ -102,7 +102,7 @@ static const uint32_t presplit_triangles_spv[] = {
 #include "vulkan/runtime/bvh/presplit_triangles.spv.h"
 };
 
-enum { ARENA_BYTES = 64 * 1024 * 1024, LEAF_GROUP = 32 };
+enum { ARENA_BYTES = 96 * 1024 * 1024, LEAF_GROUP = 32 };
 /* Morton sort workgroups on M5. */
 enum { SORT_GROUP = 512, SORT_KEYS = 4 };
 enum planner {
@@ -162,11 +162,12 @@ align_up(uint64_t v, uint64_t a)
 static void *
 alloc_arena(struct context *ctx, size_t bytes, size_t align, uint64_t *gpu)
 {
-   size_t off = (size_t)align_up(ctx->used, align);
+   const uint64_t addr = align_up(ctx->address + ctx->used, align);
+   const size_t off = (size_t)(addr - ctx->address);
    assert(off + bytes <= ARENA_BYTES);
    ctx->used = off + bytes;
    if (gpu)
-      *gpu = ctx->address + off;
+      *gpu = addr;
    return ctx->map + off;
 }
 
@@ -2234,8 +2235,8 @@ check_end_to_end_native(struct context *ctx, const char *label,
    free_tree(&t);
 }
 
-/* Copies a GEN1 image to a structure whose traversal base is `delta` slots
- * further from it, as libagx_gen1_as_copy() and libagx_gen1_as_rebase() do. */
+/* Copies a GEN1 image and shifts the root's child slot by `delta` to confirm
+ * that instance-bounds extraction reads only the quantized child boxes. */
 static void
 copy_gen1_image(uint64_t *dst, const uint64_t *src, uint32_t bytes,
                 uint64_t address, uint32_t delta)
@@ -2271,6 +2272,9 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
    };
    static_assert(sizeof(struct task) == 96, "leaf task ABI");
    const bool gen1 = pass != M5_BATCH, fused = pass == GEN1_FUSED;
+   const uint32_t image_align =
+      gen1 ? LIBAGX_GEN1_AS_BASE_ALIGNMENT : LIBAGX_M5_AS_IMAGE_ALIGN;
+   const uint32_t image_slot = MAX2((uint32_t)SLOT, image_align);
    ctx->used = 0;
    uint64_t children_gpu, jobs_gpu, encoded_gpu, images_gpu, status_gpu,
       state_gpu, ir_gpu, headers_gpu, ids_gpu, sorted_gpu, tasks_gpu, instances_gpu;
@@ -2278,7 +2282,8 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
       alloc_arena(ctx, COUNT * 8 * sizeof(*children), 64, &children_gpu);
    struct hk_agx3_leaf_job *jobs = alloc_arena(ctx, COUNT * sizeof(*jobs), 64, &jobs_gpu);
    uint8_t *encoded = alloc_arena(ctx, COUNT * SLOT, SLOT, &encoded_gpu);
-   uint8_t *images = alloc_arena(ctx, COUNT * SLOT, SLOT, &images_gpu);
+   uint8_t *images =
+      alloc_arena(ctx, (size_t)COUNT * image_slot, image_align, &images_gpu);
    uint32_t *status = alloc_arena(ctx, COUNT * 4, 64, &status_gpu);
    struct hk_agx3_plan_state *state =
       alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
@@ -2292,7 +2297,7 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
       alloc_arena(ctx, COUNT * sizeof(*instances), 64, &instances_gpu);
    memset(children, 0, COUNT * 8 * sizeof(*children));
    memset(encoded, 0xee, COUNT * SLOT);
-   memset(images, 0xee, COUNT * SLOT);
+   memset(images, 0xee, (size_t)COUNT * image_slot);
    memset(status, 0xff, COUNT * 4);
    memset(headers, 0, COUNT / FUSED * sizeof(*headers));
    *state = (struct hk_agx3_plan_state){.job_count = COUNT};
@@ -2357,11 +2362,10 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
       }
       memcpy((uint8_t *)source + 0x50, objects[j], sizeof(objects[j]));
 
-      /* A GEN1 reference is the address of the image. An M5 reference is only
-       * 256-byte aligned, and the image starts at the next multiple of 1024. */
-      const uint32_t offset = gen1 ? j % 4 * 256 : 0;
-      const uint64_t image = images_gpu + j * SLOT + offset;
-      uint64_t *root = (uint64_t *)(images + j * SLOT + offset);
+      /* Both GEN1 (16 KiB) and M5 (1 KiB) references are 256-byte aligned,
+       * and the image starts at the next multiple of image_align. */
+      const uint64_t image = images_gpu + (uint64_t)j * image_slot;
+      uint64_t *root = (uint64_t *)(images + (size_t)j * image_slot);
       if (gen1 && hash(j) & 8)
          copy_gen1_image(root, source, IMAGE, image, 0x12345);
       else
@@ -2415,7 +2419,8 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
             {m[2][0], m[2][1], m[2][2], random_float(j * 9 + 6, 8)},
          }},
          .instanceCustomIndex = j, .mask = 0xff,
-         .accelerationStructureReference = gen1 ? image : image - (j % 4) * 256,
+         .accelerationStructureReference =
+            image - (j % (image_align / 256)) * 256,
       };
    }
 

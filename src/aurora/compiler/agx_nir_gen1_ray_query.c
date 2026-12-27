@@ -2,6 +2,7 @@
 #include "agx_nir.h"
 #include "agx_nir_ray_query.h"
 #include "agx_nir_rq_loops.h"
+#include "aurora/libagx/gen1_as.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -3722,6 +3723,10 @@ gen1_rq_load_as_header(nir_builder *b,
                        nir_def **out_lo, nir_def **out_hi,
                        nir_def **out_valid_bounds)
 {
+   /* A descriptor holds the 16 KiB-aligned image address already; an address
+    * converted from an integer is the structure's Vulkan device address. */
+   address = nir_iand_imm(b, nir_iadd_imm(b, address, LIBAGX_GEN1_AS_SLACK),
+                          ~(uint64_t)LIBAGX_GEN1_AS_SLACK);
    nir_def *selector = nir_load_preamble(b, 1, 64, .base = layout->bvh_uniform);
    if (layout->as_table_uniform) {
       selector = nir_u2u64(b, nir_load_global_constant(b, 1, 32,

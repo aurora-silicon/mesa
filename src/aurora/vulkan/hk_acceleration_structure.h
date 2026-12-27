@@ -33,8 +33,7 @@ void hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer);
 VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                                  const struct hk_agx3_plan_args *args,
                                  VkDeviceAddress node_status,
-                                 VkDeviceAddress envelope_status,
-                                 uint32_t slot_bias);
+                                 VkDeviceAddress envelope_status);
 void hk_cmd_build_acceleration_structures(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,

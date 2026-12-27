@@ -32,6 +32,7 @@
 
 #include "hk_build_interface.h"
 #include "agx3_node.h"
+#include "../../libagx/gen1_as.h"
 
 /* Variants for one geometry kind: their jobs are inner nodes or that
  * kind's leaves only, so the other kinds' encoders, and their registers,
@@ -177,7 +178,9 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
                 uint child_slot, uint lane, uint64_t transforms,
                 uint64_t pointers)
 {
-   uint64_t blas = DEREF(src).base_ptr;
+   /* The IR keeps the application's reference (VK_BVH_AS_ADDRESS). */
+   uint64_t reference = DEREF(src).base_ptr;
+   uint64_t blas = LIBAGX_GEN1_AS_IMAGE_ADDRESS(reference);
    uint64_t record_offset = uint64_t(child_slot + 2u * lane) * 64ul;
    uint64_t record = output_bvh + record_offset;
    uint index = DEREF(src).instance_id;
@@ -194,17 +197,26 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
          t[c * 3u + r] = floatBitsToUint(otw[r][c]);
       }
    uint bounds[6];
-   for (uint i = 0; i < 6; ++i)
-      bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
-   /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
-    * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
-    * until an update of the TLAS finds it live. */
-   uint blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
-   uint inst_mask = blas_ready != 0u ? custom_and_mask >> 24 : 0u;
+   uint blas_ready = 0u;
+   uint blas_id = 0u;
+   if (blas != 0ul) {
+      for (uint i = 0; i < 6; ++i)
+         bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+      /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
+       * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
+       * until an update of the TLAS finds it live. */
+      blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
+      if (blas_ready != 0u)
+         blas_id = DEREF(REF(uint32_t)(blas + 176ul));
+   } else {
+      for (uint i = 0; i < 6; ++i)
+         bounds[i] = 0x7fc00000u;
+   }
+   uint inst_mask = blas_id != 0u ? custom_and_mask >> 24 : 0u;
    uvec2 blas_words = unpackUint2x32(blas);
+   uvec2 ref_words = unpackUint2x32(reference);
    uvec2 relative = unpackUint2x32(transform - record_offset);
-   store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
-                          inst_mask));
+   store128(record, uvec4(26u, blas_id, sbt >> 24, inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
@@ -218,12 +230,13 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
                                  relative.x, relative.y));
    store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* Vulkan-only metadata lives outside the native 128-byte instance
-    * record: the transform, then the instance's SBT word at 48. */
+    * record: the transform, then the instance's SBT word at 48 and the
+    * application's BLAS reference at 56 (for serialization/relink). */
    uint64_t transform_address = output_bvh + transform;
    store128(transform_address, uvec4(t[0], t[1], t[2], t[3]));
    store128(transform_address + 16ul, uvec4(t[4], t[5], t[6], t[7]));
    store128(transform_address + 32ul, uvec4(t[8], t[9], t[10], t[11]));
-   store32(transform_address + 48ul, sbt);
+   store128(transform_address + 48ul, uvec4(sbt, 0u, ref_words.x, ref_words.y));
    uvec2 pointer = unpackUint2x32(record_offset + 4ul);
    store128(output_bvh + pointers + 16ul * uint64_t(index),
             uvec4(pointer.x, pointer.y, 1u, 0u));
@@ -530,7 +543,7 @@ main()
          uint cs = DEREF(job).child_slot;
 #endif
          my_root = root_word(lane, count, kind, type0, cs,
-                             args.slot_bias, base, exponent, my_lo, my_hi, ok);
+                             base, exponent, my_lo, my_hi, ok);
       }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;

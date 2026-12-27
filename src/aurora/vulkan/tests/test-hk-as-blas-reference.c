@@ -4,10 +4,10 @@
  *
  * The bottom-level address an application gives an instance survives
  * serialization and TLAS relinking. An M5 image starts at its Vulkan address
- * rounded up to 1 KiB, so an M5 instance record holds the image that
- * traversal enters and its transform entry holds the application's address.
- * A G17P image lives at its Vulkan address, so a G17P record holds the
- * application's address itself.
+ * rounded up to 1 KiB, and a Gen1 image starts at its Vulkan address rounded
+ * up to 16 KiB, so both instance records hold the aligned image address that
+ * traversal enters while their transform entries hold the application's
+ * Vulkan address.
  *
  * Instances are laid out as agx3_m5_legacy_leaf.comp and agx3_leaf.comp
  * encode them. Serialization, relinking and relocation use the helpers that
@@ -32,17 +32,27 @@
 
 static_assert(LIBAGX_M5_AS_IMAGE_ALIGN == HK_AGX3_M5_IMAGE_ALIGN,
               "M5 image alignment");
+static_assert(LIBAGX_GEN1_AS_BASE_ALIGNMENT == HK_AGX3_GEN1_IMAGE_ALIGN,
+              "Gen1 image alignment");
 /* Both encoders write the image at byte 88 of an instance record and the
  * transform entry's offset at 104. */
 static_assert(LIBAGX_M5_AS_INSTANCE_IMAGE_WORD * 8 == 88, "record image");
 static_assert(LIBAGX_M5_AS_INSTANCE_TRANSFORM_WORD * 8 == 104,
               "record transform offset");
-/* The M5 encoder writes the SBT word, a zero word and the reference as one
+static_assert(LIBAGX_GEN1_AS_INSTANCE_IMAGE_WORD * 8 == 88,
+              "Gen1 record image");
+static_assert(LIBAGX_GEN1_AS_INSTANCE_TRANSFORM_WORD * 8 == 104,
+              "Gen1 record transform offset");
+/* Both encoders write the SBT word, a zero word and the reference as one
  * 16-byte store at byte 48 of the transform entry. */
 static_assert(LIBAGX_M5_AS_TRANSFORM_REFERENCE_B == 48 + 2 * 4,
               "reference after the SBT word");
 static_assert(LIBAGX_M5_AS_TRANSFORM_REFERENCE_B + 8 <= TRANSFORM_BYTES,
               "reference in the transform entry");
+static_assert(LIBAGX_GEN1_AS_TRANSFORM_REFERENCE_B == 48 + 2 * 4,
+              "Gen1 reference after the SBT word");
+static_assert(LIBAGX_GEN1_AS_TRANSFORM_REFERENCE_B + 8 <= TRANSFORM_BYTES,
+              "Gen1 reference in the transform entry");
 
 struct instance {
    uint32_t index;
@@ -205,12 +215,108 @@ test_m5_round_trip(void)
    assert(memcmp(reloaded, restored, sizeof(restored)) == 0);
 }
 
-/* G17P: agx3_leaf.comp writes the IR's reference to byte 88 of the record;
- * the shared leaf pass keeps the application's reference there because
- * GEN1 does not define VK_BVH_AS_ADDRESS. Serialization reads that word and
- * deserialization writes the application's handle back to it. Copies and
- * deserialization move the image word by word with
- * libagx_gen1_as_relocate_word(), which leaves instance records alone. */
+/* The stores of encode_instance() in agx3_leaf.comp for Gen1: record byte 88
+ * holds the 16 KiB-aligned image address and transform byte 56 holds the
+ * application's exact Vulkan reference. */
+static void
+encode_gen1_instance(uint64_t *image, const struct instance *in)
+{
+   uint32_t words[RECORD_BYTES / 4];
+   for (unsigned i = 0; i < ARRAY_SIZE(words); ++i)
+      words[i] = 0x6b000000u | (in->index << 8) | i;
+   const uint64_t blas = LIBAGX_GEN1_AS_IMAGE_ADDRESS(in->reference);
+   const uint64_t relative = transform_offset(in) - record_offset(in);
+   words[0] = INSTANCE_MARKER;
+   memcpy(&words[22], &blas, sizeof(blas));
+   words[25] = in->index;
+   memcpy(&words[26], &relative, sizeof(relative));
+   memset(&words[28], 0, 16);
+   memcpy(record(image, in), words, sizeof(words));
+
+   uint32_t entry[TRANSFORM_BYTES / 4];
+   for (unsigned i = 0; i < 12; ++i)
+      entry[i] = 0x3f800000u | (in->index << 8) | i;
+   entry[12] = 0x02000000u | in->index; /* SBT word */
+   entry[13] = 0;
+   memcpy(&entry[14], &in->reference, sizeof(in->reference));
+   memcpy(image + transform_offset(in) / 8, entry, sizeof(entry));
+}
+
+static void
+test_gen1_image_address(void)
+{
+   assert(LIBAGX_GEN1_AS_IMAGE_ADDRESS(0ull) == 0);
+   for (uint64_t base = 0x100000; base < 0x100000 + 65536; base += 16384) {
+      for (uint64_t residue = 0; residue < 16384; residue += 256) {
+         const uint64_t reference = base + residue;
+         const uint64_t image = LIBAGX_GEN1_AS_IMAGE_ADDRESS(reference);
+         assert(image % LIBAGX_GEN1_AS_BASE_ALIGNMENT == 0);
+         assert(image - reference == (16384 - residue) % 16384);
+         assert(LIBAGX_GEN1_AS_IMAGE_ADDRESS(image) == image);
+      }
+   }
+   assert(LIBAGX_GEN1_AS_IMAGE_ADDRESS(0x00007ffff0000100ull) ==
+          0x00007ffff0004000ull);
+}
+
+static void
+test_gen1_round_trip(void)
+{
+   static uint64_t built[IMAGE_WORDS], restored[IMAGE_WORDS],
+      reloaded[IMAGE_WORDS];
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i)
+      encode_gen1_instance(built, &instances[i]);
+
+   uint64_t handles[ARRAY_SIZE(instances)];
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
+      const struct instance *in = &instances[i];
+      handles[i] = *libagx_gen1_as_instance_reference(record(built, in));
+      assert(handles[i] == in->reference);
+      assert(record(built, in)[LIBAGX_GEN1_AS_INSTANCE_IMAGE_WORD] ==
+             LIBAGX_GEN1_AS_IMAGE_ADDRESS(in->reference));
+   }
+   assert(handles[0] != record(built, &instances[0])[11]);
+   assert(handles[1] == record(built, &instances[1])[11]);
+   assert(handles[2] != record(built, &instances[2])[11]);
+
+   memcpy(restored, built, sizeof(built));
+   const uint64_t replacements[] = {
+      0x0000004200000300ull,
+      0,
+      instances[2].reference,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
+      const struct instance *in = &instances[i];
+      const uint64_t image =
+         libagx_gen1_as_relink_instance(record(restored, in), replacements[i]);
+      assert(image == LIBAGX_GEN1_AS_IMAGE_ADDRESS(replacements[i]));
+      assert(record(restored, in)[LIBAGX_GEN1_AS_INSTANCE_IMAGE_WORD] == image);
+   }
+   for (uint64_t w = 0; w < IMAGE_WORDS; ++w) {
+      if (!is_link_word(w))
+         assert(restored[w] == built[w]);
+   }
+   assert(record(restored, &instances[1])[11] == 0);
+   assert(memcmp(record(built, &instances[2]), record(restored, &instances[2]),
+                 RECORD_BYTES) == 0);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i)
+      assert(*libagx_gen1_as_instance_reference(record(restored, &instances[i])) ==
+             replacements[i]);
+
+   memcpy(reloaded, restored, sizeof(restored));
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
+      const struct instance *in = &instances[i];
+      libagx_gen1_as_relink_instance(
+         record(reloaded, in),
+         *libagx_gen1_as_instance_reference(record(restored, in)));
+   }
+   assert(memcmp(reloaded, restored, sizeof(restored)) == 0);
+}
+
+/* Copies and deserialization move the image word by word with
+ * libagx_gen1_as_relocate_word(), which leaves instance records and transform
+ * references alone. */
 static void
 test_gen1_reference_survives_relocation(void)
 {
@@ -220,11 +326,8 @@ test_gen1_reference_survives_relocation(void)
    source[LIBAGX_GEN1_AS_SIZE_WORD] = IMAGE_WORDS * 8;
    source[LIBAGX_GEN1_AS_BASE_WORD] = 0x0000000210000000ull;
    source[LIBAGX_GEN1_AS_ID_WORD] = 0x1234000000000007ull;
-   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
-      uint64_t *r = record(source, &instances[i]);
-      r[0] = INSTANCE_MARKER;
-      r[11] = instances[i].reference;
-   }
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i)
+      encode_gen1_instance(source, &instances[i]);
 
    const uint64_t destination = 0x0000000220004000ull;
    for (uint64_t w = 0; w < IMAGE_WORDS; ++w)
@@ -237,8 +340,12 @@ test_gen1_reference_survives_relocation(void)
       if (w != LIBAGX_GEN1_AS_BASE_WORD && w != LIBAGX_GEN1_AS_ID_WORD)
          assert(moved[w] == source[w]);
    }
-   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i)
-      assert(record(moved, &instances[i])[11] == instances[i].reference);
+   for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
+      assert(record(moved, &instances[i])[11] ==
+             LIBAGX_GEN1_AS_IMAGE_ADDRESS(instances[i].reference));
+      assert(*libagx_gen1_as_instance_reference(record(moved, &instances[i])) ==
+             instances[i].reference);
+   }
 }
 
 int
@@ -246,8 +353,10 @@ main(void)
 {
    test_m5_image_address();
    test_m5_round_trip();
+   test_gen1_image_address();
+   test_gen1_round_trip();
    test_gen1_reference_survives_relocation();
-   printf("hk_as_blas_reference: M5 and G17P instances keep the "
+   printf("hk_as_blas_reference: M5 and Gen1 instances keep the "
           "application's BLAS address\n");
    return 0;
 }

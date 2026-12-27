@@ -227,7 +227,6 @@ struct hk_agx3_refit_top_args {
    uint64_t retained_offset;
    uint32_t leaf_bound;
    uint32_t node_bound;
-   uint32_t slot_bias;
    uint32_t resource_id;
    uint32_t geometry_type;
    uint32_t build_flags;
@@ -235,6 +234,7 @@ struct hk_agx3_refit_top_args {
     * equal to HK_AGX3_REFIT_LEVELS, also handles any deeper levels inline. */
    uint32_t top_levels;
    uint32_t flags;
+   uint32_t padding;
 };
 
 #ifdef VULKAN
@@ -270,8 +270,7 @@ struct hk_agx3_refit_args {
    uint32_t geometry_type;
    /* Prepare: the source is another structure. */
    uint32_t copy;
-   /* Propagate and inner: as for node encoding. */
-   uint32_t slot_bias;
+   uint32_t padding;
    /* Propagate and inner: as for node encoding. Save and numbering: each
     * plan job's first child offset or position, then its retained id, in
     * the node statuses, which node encoding has finished with. */
@@ -516,8 +515,6 @@ struct hk_agx3_refit_encode_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
    REF(uint32_t) status;
-   uint32_t slot_bias;
-   uint32_t padding;
    /* Nonzero when the update's leaf pass left its triangles at their slots
     * instead of generating IR leaves: triangle leaf jobs read their children
     * from these hk_agx3_refit_triangles at their child offsets' indices. */
@@ -548,11 +545,11 @@ struct hk_agx3_refit_direct_task {
    REF(uint32_t) envelope_status;
    REF(vk_bvh_geometry_data) geometries;
    uint32_t geometry_count;
-   uint32_t slot_bias;
    uint32_t leaf_bound;
    uint32_t node_bound;
    uint32_t resource_id;
    uint32_t build_flags;
+   uint32_t padding;
 };
 
 #ifdef VULKAN
@@ -726,10 +723,7 @@ struct hk_agx3_leaf_args {
    REF(hk_agx3_leaf_job) jobs;
    REF(uint32_t) status;
    uint32_t job_count;
-   /* Slots from the traversal base to output_bvh, added to every child
-    * reference (see libagx/gen1_as.h). Zero when output_bvh is the base.
-    * M5 uses this ABI word for its diagnostic bounding-box record stride. */
-   uint32_t slot_bias;
+   uint32_t padding;
    /* When nonzero, the plan state written by planning (job_count at 0,
     * next_slot at 12), which indirect or over-provisioned direct dispatches
     * clamp against and TLAS instance encoding uses for tail offsets. */

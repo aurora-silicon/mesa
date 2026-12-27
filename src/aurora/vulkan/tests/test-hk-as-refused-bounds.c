@@ -26,6 +26,7 @@
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
 #include "libagx/agx3c_as_metadata.h"
+#include "libagx/gen1_as.h"
 #include "libagx/gen1_as_metadata.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -349,17 +350,24 @@ finish(struct context *ctx)
    vkDestroyInstance(ctx->instance, NULL);
 }
 
-/* Zeroed memory at a multiple of the M5 image alignment. */
+/* Zeroed memory at a multiple of `align`. */
 static void *
-reserve(struct context *ctx, size_t bytes)
+reserve_aligned(struct context *ctx, size_t bytes, uint64_t align)
 {
    const uint64_t base = ctx->address + ctx->used;
-   ctx->used += ALIGN_POT(base, (uint64_t)LIBAGX_M5_AS_IMAGE_ALIGN) - base;
+   ctx->used += ALIGN_POT(base, align) - base;
    assert(ctx->used + bytes <= ARENA_BYTES);
    void *ptr = ctx->map + ctx->used;
    ctx->used += bytes;
    memset(ptr, 0, bytes);
    return ptr;
+}
+
+/* Zeroed memory at a multiple of the M5 image alignment. */
+static void *
+reserve(struct context *ctx, size_t bytes)
+{
+   return reserve_aligned(ctx, bytes, LIBAGX_M5_AS_IMAGE_ALIGN);
 }
 
 static uint64_t
@@ -505,9 +513,11 @@ struct as {
 static struct as
 create_as(struct context *ctx, enum family family, VkGeometryTypeKHR type)
 {
+   const uint64_t align =
+      family == GEN1 ? LIBAGX_GEN1_AS_BASE_ALIGNMENT : LIBAGX_M5_AS_IMAGE_ALIGN;
    return (struct as){
       .family = family, .type = type,
-      .image = reserve(ctx, IMAGE_BYTES),
+      .image = reserve_aligned(ctx, IMAGE_BYTES, align),
       .metadata = reserve(ctx, sizeof(struct libagx_gen1_as_metadata)),
    };
 }

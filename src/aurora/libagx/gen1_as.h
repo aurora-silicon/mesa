@@ -4,10 +4,13 @@
 #ifndef LIBAGX_GEN1_AS_H
 #define LIBAGX_GEN1_AS_H
 
+#ifndef VULKAN
 #ifndef __OPENCL_VERSION__
 #include <stdbool.h>
 #endif
 #include <stdint.h>
+#include "compiler/libcl/libcl.h"
+#endif
 #include "gen1_as_metadata.h"
 
 /* agx3_envelope.comp publishes these offsets relative to the native root.
@@ -15,13 +18,35 @@
  * G17P traversal takes a structure's BVH base from its AS table entry with
  * the low 14 address bits ignored, starts at the base's first 64-byte slot
  * and follows child references that are forward 64-byte slot indices from
- * that base. Nothing else in the image is read by traversal. The image itself
- * therefore has no alignment beyond its slots: it lives at the Vulkan address,
- * and a structure that is not 16 KiB-aligned gets a driver-owned base whose
- * first slot forwards to its root (hk_gen1_as_window_*). The child references
- * of every node then carry the slot distance from that base to the image.
+ * that base. Place every native image in-place at its Vulkan address rounded
+ * up to 16 KiB (LIBAGX_GEN1_AS_IMAGE_ADDRESS) and include LIBAGX_GEN1_AS_SLACK
+ * in reported build/compacted/serialized sizes so traversal always enters the
+ * root slot directly with zero trampoline hops and zero slot bias.
  */
 #define LIBAGX_GEN1_AS_BASE_ALIGNMENT 16384u
+#define LIBAGX_GEN1_AS_SLACK          (LIBAGX_GEN1_AS_BASE_ALIGNMENT - 1u)
+/* The mask must be 64-bit: `ul` is only 32-bit in a 32-bit C build (the FEX
+ * guest driver), where it would clear the top half of the address. GLSL and
+ * OpenCL C have a 64-bit `ul` and no 32-bit long.
+ */
+#if defined(__SIZEOF_LONG__) && __SIZEOF_LONG__ < 8
+#define LIBAGX_GEN1_AS_IMAGE_MASK (LIBAGX_GEN1_AS_BASE_ALIGNMENT - 1ull)
+#else
+#define LIBAGX_GEN1_AS_IMAGE_MASK (LIBAGX_GEN1_AS_BASE_ALIGNMENT - 1ul)
+#endif
+#define LIBAGX_GEN1_AS_IMAGE_ADDRESS(reference)                                \
+   (((reference) + LIBAGX_GEN1_AS_IMAGE_MASK) & ~LIBAGX_GEN1_AS_IMAGE_MASK)
+
+/* Word 11 of an instance record is the bottom-level image that traversal
+ * enters. Word 13 is the byte offset from the record to its 64-byte transform
+ * entry: the object-to-world matrix, the SBT word at 48 and, at 56, the
+ * application's reference, which serialization reports as the instance's
+ * bottom-level handle.
+ */
+#define LIBAGX_GEN1_AS_INSTANCE_IMAGE_WORD     11u
+#define LIBAGX_GEN1_AS_INSTANCE_TRANSFORM_WORD 13u
+#define LIBAGX_GEN1_AS_TRANSFORM_REFERENCE_B   56u
+
 #define LIBAGX_GEN1_AS_SLOT_BYTES 64u
 #define LIBAGX_GEN1_AS_EMPTY_BYTES 192u
 #define LIBAGX_GEN1_AS_SIZE_WORD 9u
@@ -30,8 +55,8 @@
 #define LIBAGX_GEN1_AS_BASE_WORD 18u
 #define LIBAGX_GEN1_AS_ID_WORD 22u
 
-/* The most threads that one launch of libagx_gen1_as_copy(),
- * libagx_gen1_as_rebase() or libagx_gen1_as_restore_records() gets. How much
+#ifndef VULKAN
+/* The most threads that one launch of libagx_gen1_as_copy() gets. How much
  * there is to copy is only known on the GPU, and the acceleration structure
  * object can be far larger: vkd3d-proton creates objects that reach to the end
  * of their buffer. So the launch does not grow with the object. Each thread
@@ -72,6 +97,26 @@ struct libagx_gen1_as_address {
    uint32_t reserved;
 };
 
+static inline GLOBAL uint64_t *
+libagx_gen1_as_instance_reference(GLOBAL uint64_t *record)
+{
+   return (GLOBAL uint64_t *)((GLOBAL uint8_t *)record +
+                              record[LIBAGX_GEN1_AS_INSTANCE_TRANSFORM_WORD] +
+                              LIBAGX_GEN1_AS_TRANSFORM_REFERENCE_B);
+}
+
+/* Points an instance at the bottom-level structure the application
+ * references. Returns its 16 KiB-aligned image address.
+ */
+static inline uint64_t
+libagx_gen1_as_relink_instance(GLOBAL uint64_t *record, uint64_t reference)
+{
+   uint64_t image = LIBAGX_GEN1_AS_IMAGE_ADDRESS(reference);
+   *libagx_gen1_as_instance_reference(record) = reference;
+   record[LIBAGX_GEN1_AS_INSTANCE_IMAGE_WORD] = image;
+   return image;
+}
+
 static inline uint64_t
 libagx_gen1_as_serial_image_offset(uint64_t handles)
 {
@@ -97,8 +142,9 @@ libagx_gen1_as_relocate_word(uint64_t value, uint64_t word,
    if (word == LIBAGX_GEN1_AS_BASE_WORD)
       return destination;
    if (word == LIBAGX_GEN1_AS_ID_WORD)
-      return (value & UINT64_C(0xffffffff00000000)) | destination_id;
+      return (value & ~(uint64_t)0xffffffffu) | destination_id;
    return value;
 }
+#endif
 
 #endif
