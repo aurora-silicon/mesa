@@ -2442,12 +2442,12 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
       nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 12),
                                       .align_mul = 4);
 
-      nir_def *sels[12];
+      nir_def *sels[16];
       for (unsigned i = 0; i < ARRAY_SIZE(sels); ++i) {
          nir_def *u_a =
             nir_load_preamble(&b, 1, 32, .base = (int)(16 + 2 * i));
          nir_def *u_b =
-            nir_load_preamble(&b, 1, 32, .base = (int)(48 + 2 * i));
+            nir_load_preamble(&b, 1, 32, .base = (int)(64 + 2 * i));
          sels[i] = nir_bcsel(&b, cond, u_a, u_b);
       }
 
@@ -2469,7 +2469,11 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
             nir_local_variable_create(b.impl, glsl_uint_type(), "ii");
          nir_store_var(&b, ii_var, nir_imm_int(&b, 0), 1);
 
-         nir_push_loop(&b);
+         nir_loop *inner_loop = nir_push_loop(&b);
+         /* Keep the inner loop at its single-iteration form so runtime loop
+          * unrolling / compact fallback does not perturb the tier tested for
+          * m5_loose_tex_remat. */
+         inner_loop->control = nir_loop_control_dont_unroll;
          {
             nir_def *ii = nir_load_var(&b, ii_var);
             nir_push_if(&b, nir_uge(&b, ii, trip));

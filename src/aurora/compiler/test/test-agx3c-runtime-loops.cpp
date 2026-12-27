@@ -4145,6 +4145,191 @@ TEST(M5RuntimeLoops, Agx3cCompactUnrollSpillFallbackPolicy)
       EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_tie));
       EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_no_inner));
    }
+
+   /* 5. Zero-spill occupancy-tier drops accept compact when occupancy strictly
+    *    improves without spilling, keep the unrolled shader when GPRs drop only
+    *    within the same occupancy tier, and reject introducing new spills. */
+   {
+      auto base_832 = make(128, 0, 0, 0);
+      auto cand_1024 = make(104, 0, 0, 0);
+      auto cand_same_tier = make(116, 0, 0, 0);
+      auto cand_spilled = make(104, 2, 0, 8);
+      EXPECT_GT(
+         agx_occupancy_for_register_count(cand_1024.nr_gprs).max_threads,
+         agx_occupancy_for_register_count(base_832.nr_gprs).max_threads);
+      EXPECT_EQ(
+         agx_occupancy_for_register_count(cand_same_tier.nr_gprs).max_threads,
+         agx_occupancy_for_register_count(base_832.nr_gprs).max_threads);
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base_832, &cand_1024));
+      EXPECT_FALSE(
+         agx_agx3c_compact_unroll_preferred(&base_832, &cand_same_tier));
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base_832, &cand_spilled));
+   }
+}
+
+/* Build a compute shader with `nr_outer` live 32-bit values carried across a
+ * runtime-counted loop whose body performs independent memory loads + FMAs
+ * (with `wide_body` increasing per-iteration live state so unrolling crosses
+ * an occupancy tier without spilling). */
+static nir_shader *
+agx3c_occ_test_shader(const char *name, unsigned nr_outer, bool wide_body)
+{
+   nir_builder b = compute_shader(name);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+   nir_def *outer[80];
+   assert(nr_outer <= ARRAY_SIZE(outer));
+   for (unsigned k = 0; k < nr_outer; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 9), 4 * k);
+      outer[k] = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 4);
+   }
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_u2f32(&b, gid), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+      nir_def *off = nir_ishl_imm(&b, i, 5);
+      nir_def *addr = nir_iadd(&b, in_ptr, nir_u2u64(&b, off));
+      nir_def *v0 = nir_load_global(&b, 4, 32, addr, .align_mul = 4);
+      nir_def *dot = nir_load_var(&b, acc);
+      if (wide_body) {
+         nir_def *addr1 = nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_iadd_imm(&b, off, 16)));
+         nir_def *v1 = nir_load_global(&b, 4, 32, addr1, .align_mul = 4);
+         nir_def *addr2 = nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_iadd_imm(&b, off, 32)));
+         nir_def *v2 = nir_load_global(&b, 4, 32, addr2, .align_mul = 4);
+         dot = nir_ffma(&b, nir_channel(&b, v0, 0), nir_channel(&b, v1, 0), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v0, 1), nir_channel(&b, v1, 1), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v0, 2), nir_channel(&b, v2, 0), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v0, 3), nir_channel(&b, v2, 1), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v1, 2), nir_channel(&b, v2, 2), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v1, 3), nir_channel(&b, v2, 3), dot);
+      } else {
+         dot = nir_ffma(&b, nir_channel(&b, v0, 0), nir_channel(&b, v0, 1), dot);
+         dot = nir_ffma(&b, nir_channel(&b, v0, 2), nir_channel(&b, v0, 3), dot);
+      }
+      nir_store_global(&b, dot, nir_iadd(&b, out_ptr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      nir_store_var(&b, acc, dot, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_f2u32(&b, nir_load_var(&b, acc));
+   for (unsigned k = 0; k < nr_outer; ++k)
+      sum = nir_ixor(&b, sum, outer[k]);
+
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
+   return b.shader;
+}
+
+/* End-to-end AGX3C unroll-choice regression test: when runtime loop unrolling
+ * pushes a zero-spill shader across an occupancy tier boundary (> 104 halves /
+ * < 1024 threads) while compact (factor = 1) stays at full occupancy, AGX3C
+ * must fall back to compact instead of silently taking the occupancy hit. */
+TEST(M5RuntimeLoops, Agx3cUnrollOccupancyDropFallsBackToCompact)
+{
+   nir_shader *s = agx3c_occ_test_shader("agx3c_unroll_occ_drop", 34, true);
+
+   /* Verify the loop genuinely unrolls at factor 8 (widest >= 2). */
+   nir_shader *probe = nir_shader_clone(NULL, s);
+   unsigned widest = 0;
+   ASSERT_TRUE(agx_nir_unroll_runtime_loops_ex(probe, 8, 320, &widest, false, true));
+   ASSERT_GE(widest, 2u);
+   ralloc_free(probe);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   /* Confirm compact reference achieves 1024 threads with 0 spills. */
+   nir_shader *compact_ref_nir = nir_shader_clone(NULL, s);
+   struct agx_shader_key fast_key = key;
+   fast_key.fast_compile = true;
+   struct agx_shader_part compact_ref = {};
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(compact_ref_nir, &fast_key,
+                                                 &compact_ref, NULL, NULL));
+   const unsigned compact_occ =
+      agx_occupancy_for_register_count(compact_ref.info.nr_gprs).max_threads;
+   ASSERT_EQ(compact_ref.info.ra_spill_ops, 0u);
+   ASSERT_EQ(compact_occ, 1024u);
+
+   /* Full compile with unroll-choice must fall back to compact (1 loop) to
+    * keep full 1024-thread occupancy with 0 spills. */
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(s, &key, &out, NULL, &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_EQ(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.ra_spill_bytes, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(out.info.nr_gprs).max_threads,
+             compact_occ);
+   EXPECT_EQ(count_loops(post_opt), 1u);
+
+   ralloc_free(post_opt);
+   free(out.binary);
+   free(compact_ref.binary);
+   ralloc_free(compact_ref_nir);
+   ralloc_free(s);
+}
+
+/* Negative test: when a zero-spill AGX3C shader is already below full
+ * occupancy due to outer live values and unrolling stays in the exact same
+ * occupancy tier as compact (factor = 1), keep the unrolled loop. */
+TEST(M5RuntimeLoops, Agx3cUnrollSameOccupancyTierKeepsUnrolled)
+{
+   nir_shader *s = agx3c_occ_test_shader("agx3c_unroll_same_tier", 66, false);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   nir_shader *compact_ref_nir = nir_shader_clone(NULL, s);
+   struct agx_shader_key fast_key = key;
+   fast_key.fast_compile = true;
+   struct agx_shader_part compact_ref = {};
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(compact_ref_nir, &fast_key,
+                                                 &compact_ref, NULL, NULL));
+   const unsigned compact_occ =
+      agx_occupancy_for_register_count(compact_ref.info.nr_gprs).max_threads;
+   ASSERT_LT(compact_occ, 1024u);
+   ASSERT_EQ(compact_ref.info.ra_spill_ops, 0u);
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(s, &key, &out, NULL, &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_EQ(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(out.info.nr_gprs).max_threads,
+             compact_occ);
+   /* Main + remainder loops preserved because occupancy did not drop. */
+   EXPECT_EQ(count_loops(post_opt), 2u);
+
+   ralloc_free(post_opt);
+   free(out.binary);
+   free(compact_ref.binary);
+   ralloc_free(compact_ref_nir);
+   ralloc_free(s);
 }
 
 TEST(M5RuntimeLoops, Agx3cUnrollSpillFallsBackToCompact)

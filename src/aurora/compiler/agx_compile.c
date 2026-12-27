@@ -39496,10 +39496,10 @@ agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
 }
 
 /* On AGX3C, retry with compact (factor = 1) unrolling when wider runtime loop
- * unrolling spilled registers (or failed). Accept the compact compile when it
- * strictly reduces RA spill cost without regressing occupancy, strictly
- * improves occupancy without introducing new spills, or wins the tie-breaker
- * when spills and occupancy match. */
+ * unrolling drops below full occupancy, spills registers, or fails to compile.
+ * Accept the compact compile when it strictly improves occupancy without
+ * introducing new spills, strictly reduces RA spill cost without regressing
+ * occupancy, or wins the tie-breaker when occupancy and spills match. */
 bool
 agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand)
@@ -39532,8 +39532,9 @@ agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
 /* M5 unrolls short run-time-counted loops by up to 8 (see agx_optimize_nir).
  * More iterations per test never pays for fewer resident threads: when the
  * wider unroll leaves the shader below the occupancy of a register-light
- * program, compile it again unrolled by at most 4. pre_preamble_blob then
- * holds the NIR of the compile that is kept. */
+ * program (or spills on AGX3C), compile it again unrolled by at most 4, and
+ * fall back to compact (factor = 1) if occupancy or spills remain regressed.
+ * pre_preamble_blob then holds the NIR of the compile that is kept. */
 static bool
 agx_compile_shader_nir_unroll_choice(nir_shader *nir,
                                      const nir_shader *pre_unroll_clone,
@@ -39608,9 +39609,14 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    const bool agx3b_over_half =
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
-   /* Also when the wider unroll did not compile at all, or exceeded half the
-    * AGX3B register file (try factor 4 before falling back to factor 1). */
-   if (widest > 4 && (first < full || agx3b_over_half)) {
+   const bool agx3c_spilled =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
+   struct agx_shader_key best_key = *key;
+   /* Also when the wider unroll did not compile at all, spilled on AGX3C, or
+    * exceeded half the AGX3B register file (try factor 4 before falling back
+    * to factor 1). */
+   if (widest > 4 && (first < full || agx3b_over_half || agx3c_spilled)) {
       nir_shader *narrow_nir = nir_shader_clone(NULL, clone_src);
       struct agx_shader_part narrow = {0};
       struct blob narrow_blob;
@@ -39629,16 +39635,23 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
          narrow_ok
             ? agx_occupancy_for_register_count(narrow.info.nr_gprs).max_threads
             : 0;
-      if (narrow_ok &&
-          (narrow_occ > first ||
-           (agx3b_over_half && narrow_occ >= first &&
-            (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
-             (narrow.info.nr_gprs == out->info.nr_gprs &&
-              agx_unroll_tie_prefers_narrower(&out->info, &narrow.info)))))) {
+      const bool accept_narrow =
+         narrow_ok &&
+         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C
+             ? (!ok ||
+                agx_agx3c_compact_unroll_preferred(&out->info, &narrow.info))
+             : (narrow_occ > first ||
+                (agx3b_over_half && narrow_occ >= first &&
+                 (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
+                  (narrow.info.nr_gprs == out->info.nr_gprs &&
+                   agx_unroll_tie_prefers_narrower(&out->info,
+                                                   &narrow.info))))));
+      if (accept_narrow) {
          if (ok)
             free(out->binary);
          *out = narrow;
          ok = true;
+         best_key = *key;
          best_shifted = narrow_shifted;
          ralloc_free(best_post_opt);
          best_post_opt = narrow_post_opt;
@@ -39652,7 +39665,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
          /* Keep the first result. */
          if (narrow.binary && narrow.binary != out->binary)
             free(narrow.binary);
-         *key = saved_key;
+         *key = best_key;
       }
       ralloc_free(narrow_post_opt);
       ralloc_free(narrow_nir);
@@ -39662,10 +39675,13 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    /* On a 192-half register file (AGX3B), unrolling an already-wide loop
     * (such as a tiled multi-pixel stencil) can push register usage past half
     * the register file (> 96 halves), reducing Dynamic Caching headroom.
-    * On AGX3C (252-half register file), wider runtime unrolling can still
+    * On AGX3C (252-half register file), wider runtime unrolling (even 2x or
+    * 4x) can still cross an occupancy tier boundary (< full occupancy) or
     * push live pressure into RA spilling (or fail to compile). Fall back to
-    * compact (factor = 1) compilation when it improves register pressure or
-    * reduces RA spills without regressing occupancy. */
+    * compact (factor = 1) compilation when it recovers occupancy without new
+    * spills or reduces RA spills without regressing occupancy. */
+   const unsigned cur_occ =
+      ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
    const bool try_compact_agx3b =
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
@@ -39673,7 +39689,8 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    const bool try_compact_agx3c =
       !agx_compile_should_abort() &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
-      (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
+      (!ok || cur_occ < full || out->info.ra_spill_ops > 0 ||
+       out->info.ra_spill_bytes > 0);
    if (try_compact_agx3b || try_compact_agx3c) {
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
@@ -39703,6 +39720,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
             free(out->binary);
          *out = compact;
          ok = true;
+         best_key = *key;
          best_shifted = compact_shifted;
          ralloc_free(best_post_opt);
          best_post_opt = compact_post_opt;
@@ -39715,7 +39733,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       } else {
          if (compact.binary && compact.binary != out->binary)
             free(compact.binary);
-         *key = saved_key;
+         *key = best_key;
       }
       ralloc_free(compact_post_opt);
       ralloc_free(compact_nir);
