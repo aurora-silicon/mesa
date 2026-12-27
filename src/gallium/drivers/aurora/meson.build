@@ -1121,6 +1121,37 @@ if with_tests and with_tools.contains('drm-shim')
       )
     endforeach
 
+    asahi_upload_oom_repro_test = executable(
+      'asahi-upload-oom-repro',
+      files('tests/test-agx-upload-oom-repro.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl, dep_libdrm],
+      export_dynamic : true,
+    )
+    test(
+      'asahi-g13g-oom-uvbuf-uaf',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_upload_oom_repro_test, 'uvbuf-uaf'],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
+    test(
+      'asahi-g13g-oom-pbo-compute',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_upload_oom_repro_test, 'pbo-compute'],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'MESA_COMPUTE_PBO=1',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
+
     # The state tracker does this for a driver without clip planes, and that
     # is the same on every chip.
     asahi_clip_distance_enable_test = executable(
