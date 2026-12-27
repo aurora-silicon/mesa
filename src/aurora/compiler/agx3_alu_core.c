@@ -1146,20 +1146,20 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
    for (unsigned i = 0; i < 2; ++i) {
       switch (src[i].kind) {
       case AGX3_STAGE_FADD_REGISTER:
-         if ((src[i].value & 1) || src[i].value >= 256 ||
+         if ((!src[i].half && (src[i].value & 1)) || src[i].value >= 256 ||
              (unsigned)src[i].hint > AGX3_ALU_HINT_CACHE)
             return false;
          regs++;
          break;
       case AGX3_STAGE_FADD_UNIFORM:
-         if ((src[i].value & 1) || src[i].value >= 512 ||
+         if ((!src[i].half && (src[i].value & 1)) || src[i].value >= 512 ||
              src[i].hint != AGX3_ALU_HINT_NONE)
             return false;
          uniforms++;
          break;
       case AGX3_STAGE_FADD_IMMEDIATE:
-         if (src[i].value > UINT8_MAX || src[i].abs || src[i].neg ||
-             src[i].hint != AGX3_ALU_HINT_NONE)
+         if (src[i].half || src[i].value > UINT8_MAX || src[i].abs ||
+             src[i].neg || src[i].hint != AGX3_ALU_HINT_NONE)
             return false;
          imms++;
          break;
@@ -1170,10 +1170,10 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
    if (regs == 0 || uniforms > 1 || imms > 1)
       return false;
 
-   struct agx3_field_kv base[6] = {
-      {9, 5}, {10, 2}, {26, 2}, {43, 2},
+   struct agx3_field_kv base[4] = {
+      {9, 5}, {10, 2},
    };
-   unsigned nbase = 4;
+   unsigned nbase = 2;
    if (m5) {
       base[nbase++] = (struct agx3_field_kv){50, 1};
       base[nbase++] = (struct agx3_field_kv){51, 48};
@@ -1198,12 +1198,12 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 19
                                                                    : 18;
-      struct agx3_field_kv fields[32] = {
+      struct agx3_field_kv fields[34] = {
          {5, staging_dest}, {12, staging_slot}, {13, 0},
-         {42, kind_B}, {val_B, sB->value},
-         {25, kind_A}, {val_A, sA->value},
+         {42, kind_B}, {43, sB->half ? 1 : 2}, {val_B, sB->value},
+         {25, kind_A}, {26, sA->half ? 1 : 2}, {val_A, sA->value},
       };
-      unsigned n = 7;
+      unsigned n = 9;
       if (saturate)
          fields[n++] = (struct agx3_field_kv){14, 1};
       if (sB->kind == AGX3_STAGE_FADD_REGISTER) {

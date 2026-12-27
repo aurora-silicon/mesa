@@ -519,6 +519,7 @@ struct agx3_stage_fadd_src {
    bool abs;
    bool neg;
    enum agx3_alu_hint hint;
+   bool half;
 };
 
 /* Full AGX3B staged f32add into the sampler-staging file (f9=5). Admits

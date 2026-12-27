@@ -2987,9 +2987,9 @@ TEST(NativeForms, TextureFmaStagingAdmission)
       }
       const bool progress = agx3_fuse_fma_texture_publications(b->shader);
       const bool full =
-         invalid == 0 || invalid == 3 || invalid == 4 || invalid == 5 ||
-         invalid == 9 || invalid == 10 || invalid == 12 || invalid == 13 ||
-         invalid == 16;
+         invalid == 0 || invalid == 1 || invalid == 3 || invalid == 4 ||
+         invalid == 5 || invalid == 9 || invalid == 10 || invalid == 12 ||
+         invalid == 13 || invalid == 16;
       const bool first_ok = full || invalid == 2;
       const bool second_ok = full || invalid == 5 || invalid == 6;
       const bool any_ok = first_ok || second_ok;

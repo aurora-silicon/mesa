@@ -38670,3 +38670,130 @@ TEST_F(AGX3PackBinary, ImageWriteInlineCoordStagingAcrossDimsAndEncodings)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST_F(AGX3PackBinary, Fp16SourceFloatAluInlineStagingEncodesAndTranscodes)
+{
+   /* Direct encoder checks for f16 sources (including odd half-registers and
+    * odd half-uniforms) plus rejection of half=true on immediates. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      uint8_t bytes[16], len = 0;
+      const struct agx3_stage_fadd_src add_ok[2] = {
+         {.kind = AGX3_STAGE_FADD_REGISTER, .value = 3,
+          .hint = AGX3_ALU_HINT_NONE, .half = true},
+         {.kind = AGX3_STAGE_FADD_IMMEDIATE, .value = 0,
+          .hint = AGX3_ALU_HINT_NONE},
+      };
+      ASSERT_TRUE(agx3_alu_fadd_stage_full_sat(enc, 4, 2, add_ok, false, 0x3,
+                                               bytes, &len));
+      const struct agx3_stage_fadd_src add_bad_imm[2] = {
+         {.kind = AGX3_STAGE_FADD_REGISTER, .value = 3,
+          .hint = AGX3_ALU_HINT_NONE, .half = true},
+         {.kind = AGX3_STAGE_FADD_IMMEDIATE, .value = 0,
+          .hint = AGX3_ALU_HINT_NONE, .half = true},
+      };
+      EXPECT_FALSE(agx3_alu_fadd_stage_full_sat(enc, 4, 2, add_bad_imm, false,
+                                                0, bytes, &len));
+
+      const struct agx3_stage_float_src fma_ok[3] = {
+         {.kind = AGX3_STAGE_FMA_REGISTER, .value = 255, .half = true},
+         {.kind = AGX3_STAGE_FMA_UNIFORM, .value = 511, .half = true},
+         {.kind = AGX3_STAGE_FMA_REGISTER, .value = 5, .half = true},
+      };
+      ASSERT_TRUE(agx3_stage_fma_full_sat(enc, 8, 2, fma_ok, true, 0x5, bytes,
+                                          &len));
+      struct agx3_stage_float_src fma_bad[3] = {fma_ok[0], fma_ok[1], fma_ok[2]};
+      fma_bad[1] = {.kind = AGX3_STAGE_FMA_IMMEDIATE, .value = 0, .half = true};
+      EXPECT_FALSE(agx3_stage_fma_full_sat(enc, 8, 2, fma_bad, false, 0, bytes,
+                                           &len));
+   }
+
+   /* End-to-end SSA fusion, packing, and AGX3D transcoding across all three
+    * AGX3 encodings for mixed f16/f32 FADD, FMUL, and FFMA feeding an
+    * IMAGE_WRITE. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index h0 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index f2 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index cx = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(8, AGX_SIZE_32));
+
+      /* d0: f16->f32 widen via fadd(h0, #0) */
+      agx_index d0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d0, h0, agx_immediate(0));
+      /* d1: f16 reg + odd f16 uniform */
+      agx_index d1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d1, h1, agx_uniform(15, AGX_SIZE_16));
+      /* d2: f16 reg * f32 reg */
+      agx_index d2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, d2, h0, f2);
+      /* d3: f16 reg * odd f16 uniform + f16 reg, saturated */
+      agx_index d3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *fma = agx_ffma_to(b, d3, h0, agx_uniform(17, AGX_SIZE_16), h1);
+      fma->saturate = true;
+
+      agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *dcol = agx_collect_to(b, data, 4);
+      dcol->src[0] = d0;
+      dcol->src[1] = d1;
+      dcol->src[2] = d2;
+      dcol->src[3] = d3;
+
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *ccol = agx_collect_to(b, coords, 2);
+      ccol->src[0] = cx;
+      ccol->src[1] = cy;
+
+      agx_instr *w = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, 5);
+      w->dim = AGX_DIM_2D;
+      w->format = AGX_FORMAT_I8;
+      w->src[0] = data;
+      w->src[1] = coords;
+      w->src[2] = agx_immediate(0);
+      w->src[3] = agx_uniform(20, AGX_SIZE_64);
+      w->src[4] = agx_uniform(24, AGX_SIZE_32);
+      agx_builder_insert(&b->cursor, w);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_split_image_writes(b->shader));
+      agx_dce(b->shader, false);
+      ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+      agx_validate(b->shader, "fp16 falu inline staging");
+
+      unsigned inline_prods = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->agx3_inline_stage && I->agx3_tex_coord_stage)
+            inline_prods++;
+      }
+      EXPECT_EQ(inline_prods, 4u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      agx3_native_stats = {};
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      /* Only the 2 live coords stage via COPY; all 4 f16-source float data
+       * producers stage inline. */
+      EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      if (key.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      util_dynarray_fini(&bin);
+   }
+}

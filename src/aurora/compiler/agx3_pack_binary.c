@@ -21364,24 +21364,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         .hint = AGX3_ALU_HINT_NONE,
                      };
                   } else if (v.type == AGX_INDEX_UNIFORM) {
-                     if (v.size != AGX_SIZE_32 || v.cache || v.discard ||
-                         v.value >= 512 || (v.value & 1))
+                     if ((v.size != AGX_SIZE_32 && v.size != AGX_SIZE_16) ||
+                         v.cache || v.discard || v.value >= 512 ||
+                         (v.size == AGX_SIZE_32 && (v.value & 1)))
                         AGX3_REFUSE(I);
                      src[s] = (struct agx3_stage_fadd_src){
                         .kind = AGX3_STAGE_FADD_UNIFORM,
                         .value = v.value,
+                        .half = v.size == AGX_SIZE_16,
                         .abs = v.abs,
                         .neg = v.neg,
                         .hint = AGX3_ALU_HINT_NONE,
                      };
                   } else {
-                     agx_index base = v;
-                     base.abs = base.neg = false;
-                     if (!agx3_vary_reg32(base) || (v.cache && v.discard))
+                     if (!agx3_src_is_register(v) ||
+                         (v.size != AGX_SIZE_32 && v.size != AGX_SIZE_16) ||
+                         v.value >= 256 ||
+                         (v.size == AGX_SIZE_32 && (v.value & 1)) ||
+                         (v.cache && v.discard))
                         AGX3_REFUSE(I);
                      src[s] = (struct agx3_stage_fadd_src){
                         .kind = AGX3_STAGE_FADD_REGISTER,
                         .value = v.value,
+                        .half = v.size == AGX_SIZE_16,
                         .abs = v.abs,
                         .neg = v.neg,
                         .hint = agx3_post_ra_hint(v),
@@ -21419,23 +21424,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         .value = value.value,
                      };
                   } else if (value.type == AGX_INDEX_UNIFORM) {
-                     if (value.size != AGX_SIZE_32 || value.cache ||
-                         value.discard || value.value >= 512 ||
-                         (value.value & 1))
+                     if ((value.size != AGX_SIZE_32 &&
+                          value.size != AGX_SIZE_16) ||
+                         value.cache || value.discard || value.value >= 512 ||
+                         (value.size == AGX_SIZE_32 && (value.value & 1)))
                         AGX3_REFUSE(I);
                      src[i] = (struct agx3_stage_float_src){
                         .kind = AGX3_STAGE_FMA_UNIFORM,
                         .value = value.value,
+                        .half = value.size == AGX_SIZE_16,
                         .abs = value.abs,
                         .neg = value.neg,
                      };
                   } else if (value.type == AGX_INDEX_REGISTER) {
-                     if (value.size != AGX_SIZE_32 || value.value >= 256 ||
-                         (value.value & 1) || (value.cache && value.discard))
+                     if ((value.size != AGX_SIZE_32 &&
+                          value.size != AGX_SIZE_16) ||
+                         value.value >= 256 ||
+                         (value.size == AGX_SIZE_32 && (value.value & 1)) ||
+                         (value.cache && value.discard))
                         AGX3_REFUSE(I);
                      src[i] = (struct agx3_stage_float_src){
                         .kind = AGX3_STAGE_FMA_REGISTER,
                         .value = value.value,
+                        .half = value.size == AGX_SIZE_16,
                         .abs = value.abs,
                         .neg = value.neg,
                         .live = value.cache,

@@ -1988,13 +1988,15 @@ fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
             return false;
          imms++;
       } else if (src.type == AGX_INDEX_UNIFORM) {
-         /* AGX3B supports 9-bit aligned 32-bit uniforms (0..510) with native
-          * .abs/.neg source modifiers across staged FADD/FMUL/FFMA. */
-         if (!immutable_uniforms || src.size != AGX_SIZE_32 ||
-             src.value >= 512 || (src.value & 1))
+         /* AGX3B/AGX3C support 9-bit uniforms (0..510 even for f32, 0..511 for
+          * f16) with native .abs/.neg source modifiers across staged
+          * FADD/FMUL/FFMA. */
+         if (!immutable_uniforms ||
+             (src.size != AGX_SIZE_32 && src.size != AGX_SIZE_16) ||
+             src.value >= 512 || (src.size == AGX_SIZE_32 && (src.value & 1)))
             return false;
       } else if (src.type == AGX_INDEX_NORMAL) {
-         if (src.size != AGX_SIZE_32)
+         if (src.size != AGX_SIZE_32 && src.size != AGX_SIZE_16)
             return false;
          regs++;
       } else {
