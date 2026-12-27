@@ -25411,9 +25411,7 @@ after_schedule:
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       (ctx->stage != MESA_SHADER_COMPUTE ||
-        ctx->nir->info.ray_queries == 0) &&
-       ctx->alloc <= 32768) {
+       ctx->alloc <= 65536) {
       struct agx_sample_overlap_stats ov = {0};
       agx_measure_sample_overlaps(ctx, &ov);
       out->nonloop_sample_overlaps = ov.nonloop_overlaps;
@@ -36476,6 +36474,127 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   selected_sched_mode = try_mode;
                   hoist_window = trial_hw;
                   selected_hoist_ra_cap = trial_hcap;
+                  hoist_max_dist = trial_hoist_dist;
+                  phase_fit = true;
+                  if (default_phase)
+                     default_accepted = true;
+               } else {
+                  agx_drop_trial(&trial, refusal);
+               }
+            }
+         }
+      }
+   }
+
+   /* When an AGX3 ray-traversal compute shader (spilling or spill-free)
+    * dropped load hoisting or switched to pressure-first scheduling
+    * shader-wide to cut spills or lift occupancy in a peak block, try
+    * restoring sub-peak ILP and sub-peak-only load hoisting strictly below
+    * the achieved register tier / RT register budget so low-pressure material
+    * and G-buffer blocks keep overlapped memory and texture fetches while peak
+    * and traversal blocks remain untouched with zero extra spills, fills, or
+    * scratch and zero occupancy regression. */
+   const bool agx3_rt_compute_recovery_eligible =
+      agx3_main && m5_compute && !g18g_main && retry_remat && m5_hoist &&
+      out->uses_ray_traversal && out->nr_gprs > 0 &&
+      out->stats.instrs <= AGX_MAX_TRIAL_INSTRS && out->has_multi_mem_block &&
+      (hoist_window == 0 ||
+       selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
+   if (agx3_rt_compute_recovery_eligible) {
+      const unsigned max_file = agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
+      const unsigned eff_budget =
+         selected_budget ? MIN2(selected_budget, max_file) : max_file;
+      const struct agx_occupancy base_occ =
+         agx_occupancy_for_register_count(out->nr_gprs);
+      const unsigned cur_spills = agx_spill_ops(&out->stats);
+      const unsigned cur_scratch = agx_effective_scratch_B(out);
+      const unsigned cap_base =
+         cur_spills > 0 ? MIN2(out->nr_gprs, eff_budget)
+                        : MIN2(base_occ.max_registers, eff_budget);
+      if (cap_base >= 40u) {
+         unsigned raw_caps[4];
+         unsigned nraw = 0;
+         static const unsigned cap_margins[4] = {16u, 32u, 48u, 64u};
+         for (unsigned ci = 0; ci < ARRAY_SIZE(cap_margins); ++ci) {
+            if (cap_base >= cap_margins[ci] + 24u)
+               raw_caps[nraw++] = cap_base - cap_margins[ci];
+         }
+         const enum agx_m5_sample_sched_mode init_mode = selected_sched_mode;
+         bool default_accepted = false;
+
+         for (unsigned phase = 0; phase < 2u && nraw > 0; ++phase) {
+            const bool default_phase = phase == 0u;
+            if (default_phase && init_mode == AGX_M5_SAMPLE_SCHED_DEFAULT)
+               continue;
+            if (!default_phase && default_accepted)
+               break;
+            const enum agx_m5_sample_sched_mode try_mode =
+               default_phase ? AGX_M5_SAMPLE_SCHED_DEFAULT : init_mode;
+
+            bool phase_fit = false;
+            const unsigned nsteps = default_phase ? nraw + 1u : nraw;
+            for (unsigned si = 0; si < nsteps && !phase_fit; ++si) {
+               const bool unhoisted_default = default_phase && si == nraw;
+               const unsigned sub_cap =
+                  unhoisted_default ? raw_caps[0] : raw_caps[si];
+               const unsigned trial_hw =
+                  unhoisted_default ? 0u : AGX_HOIST_WINDOW;
+               const unsigned trial_hcap =
+                  unhoisted_default
+                     ? 0u
+                     : (sub_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY);
+               if (try_mode == selected_sched_mode &&
+                   hoist_window == trial_hw &&
+                   selected_hoist_ra_cap == trial_hcap &&
+                   selected_dense_cap == sub_cap)
+                  continue;
+
+               struct util_dynarray trial = {0};
+               char refusal[AGX_REFUSAL_SIZE];
+               bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+               struct agx_shader_info info = initial_out;
+               struct agx_shader_key trial_key = initial_key;
+               unsigned offset = 0;
+               bool shifted = false;
+               unsigned trial_hoist_dist = 0;
+               const struct agx_occupancy cur_occ =
+                  agx_occupancy_for_register_count(out->nr_gprs);
+               struct agx_pack_gate gate = {
+                  .cur_gprs = out->nr_gprs,
+                  .cur_threads = cur_occ.max_threads,
+                  .cur_spills = out->stats.spills,
+                  .cur_fills = out->stats.fills,
+                  .cur_scratch = agx_effective_scratch_B(out),
+                  .max_gprs = cur_occ.max_registers,
+                  .require_zero_spills = cur_spills == 0 && cur_scratch == 0,
+                  .require_no_more_spills = true,
+               };
+               ok = ok && agx_compile_function_nir_ex(
+                  nir, impl, &trial_key, &trial, &info, &offset, 0,
+                  selected_sampled_cap, selected_budget,
+                  opt_select_shifted_half, &shifted, selected_remat_cap,
+                  selected_split_remat, try_mode, trial_hw, trial_hcap, 0, 0,
+                  sub_cap, &trial_hoist_dist, NULL, &snap, &gate);
+               const bool trial_fit =
+                  ok && info.nr_gprs > 0 &&
+                  info.nr_gprs <= cur_occ.max_registers &&
+                  info.stats.spills <= out->stats.spills &&
+                  info.stats.fills <= out->stats.fills &&
+                  agx_effective_scratch_B(&info) <=
+                     agx_effective_scratch_B(out);
+               if (trial_fit &&
+                   agx3_frag_spill_hoist_recovery_better(out, &info)) {
+                  util_dynarray_fini(binary);
+                  *binary = trial;
+                  *key = trial_key;
+                  *out = info;
+                  *offset_out = offset;
+                  if (did_select_shifted_half)
+                     *did_select_shifted_half = shifted;
+                  selected_sched_mode = try_mode;
+                  hoist_window = trial_hw;
+                  selected_hoist_ra_cap = trial_hcap;
+                  selected_dense_cap = sub_cap;
                   hoist_max_dist = trial_hoist_dist;
                   phase_fit = true;
                   if (default_phase)

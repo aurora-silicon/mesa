@@ -887,12 +887,18 @@ TEST(M5CopySchedule, AGX3BFragmentSamplesUseOccupancySlack)
                 FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD, false,
                 false, 0),
              5u);
-   /* Uniform-descriptor 2D_ARRAY samples allocate disjoint staging banks on
-    * AGX3B (relocatable_2d_array) and hoist inside the occupancy bucket. */
+   /* Uniform- and register-descriptor 2D_ARRAY samples allocate disjoint
+    * staging banks on AGX3B (relocatable_2d_array) and hoist inside the
+    * occupancy bucket. */
    EXPECT_EQ(emit_frag_samples_and_count(
                 AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, AGX_DIM_2D_ARRAY,
                 FRAG_SAMPLE_TEX, FRAG_DESC_UNIFORM, AGX_LOD_MODE_AUTO_LOD,
                 false, false, 0),
+             5u);
+   EXPECT_EQ(emit_frag_samples_and_count(
+                AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, AGX_DIM_2D_ARRAY,
+                FRAG_SAMPLE_TEX, FRAG_DESC_REG, AGX_LOD_MODE_AUTO_LOD, false,
+                false, 0),
              5u);
    /* Register-LOD and register-bias 2D and uniform-descriptor 2D_ARRAY samples
     * also allocate disjoint 8-half banks on AGX3B and hoist ahead of consumers. */
@@ -950,13 +956,6 @@ TEST(M5CopySchedule, AGX3BFragmentImageLoadsHoist)
  * serializing wait barriers. Keep them in pressure order. */
 TEST(M5CopySchedule, AGX3BFragmentNonRelocatableSamplesStayInOrder)
 {
-   /* Register-descriptor 2D_ARRAY samples (e.g. G16G without preamble or
-    * bindless 2D_ARRAY) are non-relocatable on AGX3B. */
-   EXPECT_EQ(emit_frag_samples_and_count(
-                AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, AGX_DIM_2D_ARRAY,
-                FRAG_SAMPLE_TEX, FRAG_DESC_REG, AGX_LOD_MODE_AUTO_LOD, false,
-                false, 0),
-             1u);
    /* 3D, cube-array, gradient-LOD samples, and register-LOD texture loads
     * also keep staging bank 0 on AGX3B. */
    EXPECT_EQ(emit_frag_samples_and_count(
