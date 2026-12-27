@@ -262,7 +262,8 @@ m5_plain_fetch(enum agx_isa_encoding enc, const agx_instr *I, bool allow_array)
         I->op != AGX_OPCODE_IMAGE_LOAD) ||
        (I->dim != AGX_DIM_2D && !(allow_array && I->dim == AGX_DIM_2D_ARRAY)) ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
-       agx_texture_resource(I) || I->agx3_tex_coords_staged || I->offset ||
+       agx_texture_resource(I) || I->agx3_tex_coords_staged ||
+       I->agx3_inline_stage || I->offset ||
        I->shadow || I->sparse ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
        I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
@@ -271,7 +272,7 @@ m5_plain_fetch(enum agx_isa_encoding enc, const agx_instr *I, bool allow_array)
          (I->lod_mode == AGX_LOD_MODE_LOD_MIN && I->src[1].value <= 31)))
       return false;
 
-   return m5_staging_coords(enc, I, false);
+   return m5_staging_coords(enc, I, true);
 }
 
 static bool m5_plain_array_sample(enum agx_isa_encoding enc,
@@ -1005,8 +1006,12 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       if ((split_coords_candidate(I) &&
            (!is_g18g || g18g_split_coords_candidate(I)) &&
            (!zero_only || agx3_standalone_layer(I))) ||
-          (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-           ((allow_level_word && agx3b_has_level_word(I) &&
+          (!zero_only &&
+           (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+            I->op == AGX_OPCODE_TEXTURE_LOAD ||
+            I->op == AGX_OPCODE_IMAGE_LOAD) &&
+           ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             allow_level_word && agx3b_has_level_word(I) &&
              I->src[1].type == AGX_INDEX_NORMAL) ||
             (I->agx3_split_coords &&
              (I->src[0].type == AGX_INDEX_NORMAL ||
@@ -1064,9 +1069,12 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
 
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      if (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (allow_level_word && agx3b_has_level_word(I) &&
-             I->src[1].type == AGX_INDEX_NORMAL) {
+      if (!zero_only &&
+          (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD)) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && allow_level_word &&
+             agx3b_has_level_word(I) && I->src[1].type == AGX_INDEX_NORMAL) {
             agx_index level = agx3b_resolve_scalar_pub_source(
                I->src[1], defs, immutable_uniforms);
             if (level.type != I->src[1].type) {
@@ -1110,10 +1118,13 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
             continue;
       }
 
-      const bool direct_sample_coords =
-         I->op == AGX_OPCODE_TEXTURE_SAMPLE && !zero_only;
+      const bool direct_coords =
+         (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) &&
+         !zero_only;
       const unsigned direct_count =
-         direct_sample_coords ? (I->dim == AGX_DIM_3D ? 3u : 2u) : 0u;
+         direct_coords ? (I->dim == AGX_DIM_3D ? 3u : 2u) : 0u;
       bool eligible = true;
       for (unsigned c = 0; c < n; ++c) {
          const agx_index src = collect->src[c];
@@ -1148,11 +1159,12 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
          agx_index component = c < n ? collect->src[c] : agx_null();
          /* Liveness is recomputed by RA; drop the collect's annotations. */
          component.kill = component.cache = component.discard = false;
-         if (direct_sample_coords && c < n) {
+         if (direct_coords && c < n) {
             if (c < 2 || I->dim == AGX_DIM_3D) {
                component = agx3b_resolve_scalar_pub_source(component, defs,
                                                            immutable_uniforms);
-            } else if (c == 2 && !is_g18g && agx3_standalone_layer(I) &&
+            } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && c == 2 &&
+                       !is_g18g && agx3_standalone_layer(I) &&
                        component.type == AGX_INDEX_NORMAL &&
                        defs[component.value] &&
                        defs[component.value]->op == AGX_OPCODE_MOV_IMM &&
@@ -1173,16 +1185,23 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
        * pair hint per tap only constrains where the coordinates may live. */
       if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD) {
-         if (!ctx->collect_split_hints.data)
-            util_dynarray_init(&ctx->collect_split_hints, ctx);
-         /* Only XY needs a placement hint if the layer becomes a literal. */
+         /* Only XY needs a placement hint if the layer becomes a literal;
+          * skip the hint if any hinted component was resolved to a direct
+          * immediate or uniform. */
          const unsigned words = zero_only ? 2 : n;
-         agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, words);
-         hint->dest[0] = collect->dest[0];
-         hint->dest[0].channels_m1 = words - 1;
+         bool all_ssa = true;
          for (unsigned c = 0; c < words; ++c)
-            hint->src[c] = collect->src[c];
-         util_dynarray_append(&ctx->collect_split_hints, hint);
+            all_ssa &= split->src[c ? c + 5 : 0].type == AGX_INDEX_NORMAL;
+         if (all_ssa) {
+            if (!ctx->collect_split_hints.data)
+               util_dynarray_init(&ctx->collect_split_hints, ctx);
+            agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, words);
+            hint->dest[0] = collect->dest[0];
+            hint->dest[0].channels_m1 = words - 1;
+            for (unsigned c = 0; c < words; ++c)
+               hint->src[c] = collect->src[c];
+            util_dynarray_append(&ctx->collect_split_hints, hint);
+         }
       }
 
       agx_builder_insert(&b.cursor, split);
@@ -2525,6 +2544,24 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
               I->dim == AGX_DIM_3D);
    }
 
+   if (I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD) {
+      if (!I->agx3_split_coords || agx_texture_resource(I) ||
+          I->offset || I->shadow || I->query_lod || I->sparse ||
+          I->gather != AGX_GATHER_NONE || I->nr_srcs != 8 || I->nr_dests != 1)
+         return false;
+      if (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY &&
+          I->dim != AGX_DIM_3D)
+         return false;
+      if (I->lod_mode != AGX_LOD_MODE_AUTO_LOD &&
+          I->lod_mode != AGX_LOD_MODE_LOD_MIN)
+         return false;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+          I->src[1].type != AGX_INDEX_IMMEDIATE)
+         return false;
+      return true;
+   }
+
    return false;
 }
 
@@ -2908,5 +2945,125 @@ agx3_fuse_inline_staging(agx_context *ctx)
       free(def_block);
    if (defs != stack_defs)
       free(defs);
+   return progress;
+}
+
+/* Post-RA, agx_spill may rematerialize a bindless handle load or insert
+ * parallel-copy moves between inline-staged ALU coordinate producers and
+ * their consuming TEXTURE_LOAD/IMAGE_LOAD. Because inline producers write
+ * only to the staging file (no GPRs), sinking them back across disjoint
+ * GPR/load/store instructions restores adjacency right before the fetch so
+ * the handle load launches earlier and the last inline producer can fold its
+ * scoreboard wait without emitting a wait carrier. */
+bool
+agx3_sink_inline_staging_producers(agx_context *ctx)
+{
+   const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+       ctx->is_preamble)
+      return false;
+
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, C) {
+         if (!C->agx3_inline_stage || C->agx3_tex_coord_stage ||
+             (C->op != AGX_OPCODE_TEXTURE_LOAD &&
+              C->op != AGX_OPCODE_IMAGE_LOAD))
+            continue;
+
+         agx_instr *rev[4] = {NULL, NULL, NULL, NULL};
+         unsigned n = 0;
+         bool found_start = false;
+         bool saw_intervening = false;
+         bool safe_span = true;
+         for (struct list_head *cur = C->link.prev;
+              cur != &block->instructions; cur = cur->prev) {
+            agx_instr *I = list_entry(cur, agx_instr, link);
+            if (I->agx3_inline_stage && I->agx3_tex_coord_stage) {
+               if (n >= ARRAY_SIZE(rev)) {
+                  safe_span = false;
+                  break;
+               }
+               rev[n++] = I;
+               if (I->agx3_tex_coord_start) {
+                  found_start = true;
+                  break;
+               }
+            } else if (m5_preserves_staging(I)) {
+               saw_intervening = true;
+            } else {
+               safe_span = false;
+               break;
+            }
+         }
+         if (!found_start || !safe_span || !saw_intervening || !n)
+            continue;
+
+         agx_instr *prods[4];
+         for (unsigned i = 0; i < n; ++i)
+            prods[i] = rev[n - 1 - i];
+
+         struct list_head *span_before = prods[0]->link.prev;
+         bool moved_any = false;
+         for (int i = (int)n - 1; i >= 0; --i) {
+            agx_instr *P = prods[i];
+            if (P->nr_dests != 1 || !agx_is_null(P->dest[0]))
+               continue;
+            bool mem_src = false;
+            agx_foreach_src(P, s)
+               mem_src |= P->src[s].memory;
+            if (mem_src)
+               continue;
+
+            struct list_head *stop = P->link.next;
+            bool crossed_non_inline = false;
+            while (stop != &C->link) {
+               agx_instr *M = list_entry(stop, agx_instr, link);
+               if (M->agx3_inline_stage && M->agx3_tex_coord_stage) {
+                  stop = stop->next;
+                  continue;
+               }
+               if (!m5_preserves_staging(M))
+                  break;
+               bool clobbers = false;
+               agx_foreach_dest(M, d) {
+                  agx_foreach_src(P, s) {
+                     if (dest_overlaps_register(M, d, P->src[s])) {
+                        clobbers = true;
+                        break;
+                     }
+                  }
+                  if (clobbers)
+                     break;
+               }
+               if (clobbers)
+                  break;
+               crossed_non_inline = true;
+               stop = stop->next;
+            }
+            if (crossed_non_inline && stop != P->link.next) {
+               if (span_before == &P->link)
+                  span_before = P->link.prev;
+               list_del(&P->link);
+               list_addtail(&P->link, stop);
+               moved_any = true;
+            }
+         }
+
+         if (moved_any) {
+            for (unsigned i = 0; i < n; ++i)
+               prods[i]->agx3_tex_coord_start = false;
+            for (struct list_head *cur = span_before->next; cur != &C->link;
+                 cur = cur->next) {
+               agx_instr *I = list_entry(cur, agx_instr, link);
+               if (I->agx3_inline_stage && I->agx3_tex_coord_stage) {
+                  I->agx3_tex_coord_start = true;
+                  break;
+               }
+            }
+            progress = true;
+         }
+      }
+   }
    return progress;
 }

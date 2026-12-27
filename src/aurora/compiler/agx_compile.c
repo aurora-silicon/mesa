@@ -26126,6 +26126,9 @@ after_schedule:
          agx3_space_vertex_sample(ctx);
    }
 
+   if (!ctx->is_preamble && agx_isa_is_agx3(key->dev.encoding))
+      agx3_sink_inline_staging_producers(ctx);
+
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);
 

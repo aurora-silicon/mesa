@@ -37288,3 +37288,348 @@ TEST_F(AGX3PackBinary, AGX3CNegateUniformDifferenceGuardsNarrowConsumersAndUnifo
       EXPECT_NE(fadd->src[1].type, AGX_INDEX_UNIFORM);
    }
 }
+
+TEST_F(AGX3PackBinary, InlineStagingAndDirectCoordsForTexelFetchAndImageLoad)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   const enum agx_opcode ops[] = {
+      AGX_OPCODE_TEXTURE_LOAD,
+      AGX_OPCODE_IMAGE_LOAD,
+   };
+   const enum agx_dim dims[] = {
+      AGX_DIM_2D,
+      AGX_DIM_2D_ARRAY,
+      AGX_DIM_3D,
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (enum agx_opcode op : ops) {
+         for (enum agx_dim dim : dims) {
+            SCOPED_TRACE(chip);
+            SCOPED_TRACE(op);
+            SCOPED_TRACE(dim);
+
+            /* Case 1: Inline ALU coordinate producers (IADD + BITOP + IADD). */
+            {
+               agx_device_key_set_target(&key.dev, chip);
+               agx_builder *b = builder(key.dev.encoding);
+               b->shader->stage = MESA_SHADER_COMPUTE;
+               b->shader->nir = rzalloc(mem_ctx, nir_shader);
+               b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+               b->shader->nir->info.workgroup_size[0] = 32;
+               b->shader->nir->info.workgroup_size[1] = 1;
+               b->shader->nir->info.workgroup_size[2] = 1;
+
+               agx_index base_x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+               agx_index base_y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+               agx_index base_z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+               agx_index cx = agx_iadd(b, base_x, agx_immediate(1), 0);
+               agx_index cy = agx_bitop(b, base_y, agx_immediate(3), 0x8);
+               agx_index cz =
+                  dim == AGX_DIM_3D ? agx_iadd(b, base_z, agx_immediate(2), 0)
+                                    : base_z;
+
+               const unsigned n = dim == AGX_DIM_2D ? 2u : 3u;
+               agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, n);
+               agx_instr *col = agx_collect_to(b, coords, n);
+               col->src[0] = cx;
+               col->src[1] = cy;
+               if (n == 3)
+                  col->src[2] = cz;
+
+               agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+               agx_instr *fetch = agx_alloc_instr(b, op, 1, 6);
+               fetch->dest[0] = dst;
+               fetch->src[0] = coords;
+               fetch->src[1] = agx_immediate(0);
+               fetch->src[2] = agx_immediate(0);
+               fetch->src[3] = agx_immediate(0);
+               fetch->src[4] = agx_immediate(0);
+               fetch->src[5] = agx_null();
+               fetch->dim = dim;
+               fetch->lod_mode = AGX_LOD_MODE_LOD_MIN;
+               fetch->mask = 0xf;
+               agx_builder_insert(&b->cursor, fetch);
+
+               agx_index ch0 = agx_temp(b->shader, AGX_SIZE_32);
+               agx_instr *sp = agx_split(b, 4, dst);
+               sp->dest[0] = ch0;
+               for (unsigned c = 1; c < 4; ++c)
+                  sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+               agx_export(b, ch0, 8);
+               agx_stop(b);
+
+               ASSERT_TRUE(agx3_split_texture_coordinates(b->shader));
+               agx_dce(b->shader, false);
+               ASSERT_TRUE(agx3_fuse_inline_staging(b->shader));
+               agx_validate(b->shader, "inline fetch");
+
+               bool saw_inline_consumer = false;
+               unsigned inline_producers = 0;
+               agx_foreach_instr_global(b->shader, I) {
+                  if (I->op == op && I->agx3_inline_stage)
+                     saw_inline_consumer = true;
+                  if (I->agx3_inline_stage && I->agx3_tex_coord_stage)
+                     inline_producers++;
+               }
+               EXPECT_TRUE(saw_inline_consumer);
+               EXPECT_EQ(inline_producers, dim == AGX_DIM_3D ? 3u : 2u);
+
+               agx_ra(b->shader);
+               agx_lower_pseudo(b->shader);
+               agx_opt_register_cache(b->shader);
+               util_dynarray bin = UTIL_DYNARRAY_INIT;
+               ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+                  << agx3_last_pack_refusal();
+               if (key.dev.emit_agx3d) {
+                  const char *why = nullptr;
+                  unsigned off = 0;
+                  ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                     << (why ? why : "transcode failed");
+               }
+
+               const auto *tbl =
+                  key.dev.emit_agx3d ? &agx3d_table
+                  : key.dev.encoding == AGX_ISA_ENCODING_AGX3C ? &agx3c_table
+                                                               : &agx3b_table;
+               const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+               unsigned stage_copies = 0, stage_alu = 0;
+               for (size_t at = 0; at < bin.size;) {
+                  const int len =
+                     key.dev.emit_agx3d
+                        ? agx3d_instr_length(code + at, bin.size - at, nullptr)
+                     : key.dev.encoding == AGX_ISA_ENCODING_AGX3C
+                        ? agx3c_instr_length(code + at, bin.size - at, nullptr)
+                        : agx3b_instr_length(code + at, bin.size - at, nullptr);
+                  ASSERT_GT(len, 0);
+                  uint64_t f[AGX3_MAX_FIELDS] = {0};
+                  const int32_t form =
+                     agx3_decode(tbl, code + at, len, AGX3_MN_NONE, f);
+                  if (form >= 0 && f[9] == 5) {
+                     const uint16_t mn = tbl->forms[form].mnemonic;
+                     if (mn == AGX3_MN_copy)
+                        stage_copies++;
+                     else if (mn == AGX3_MN_iadd || mn == AGX3_MN_iadd32 ||
+                              mn == AGX3_MN_bit_and)
+                        stage_alu++;
+                  }
+                  at += (size_t)len;
+               }
+               EXPECT_EQ(stage_copies, 0u);
+               EXPECT_EQ(stage_alu, dim == AGX_DIM_3D ? 3u : 2u);
+               util_dynarray_fini(&bin);
+            }
+
+            /* Case 2: Direct immediate (0 / non-zero) and uniform coords. */
+            {
+               agx_device_key_set_target(&key.dev, chip);
+               agx_builder *b = builder(key.dev.encoding);
+               b->shader->stage = MESA_SHADER_COMPUTE;
+               b->shader->nir = rzalloc(mem_ctx, nir_shader);
+               b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+               b->shader->nir->info.workgroup_size[0] = 32;
+               b->shader->nir->info.workgroup_size[1] = 1;
+               b->shader->nir->info.workgroup_size[2] = 1;
+
+               agx_index z_reg =
+                  dim == AGX_DIM_2D_ARRAY
+                     ? agx_preload(b, agx_register(4, AGX_SIZE_32))
+                     : agx_null();
+               agx_index x_imm = agx_mov_imm(b, 32, 0);
+               agx_index y_uni = agx_uniform(8, AGX_SIZE_32);
+               agx_index z_val =
+                  dim == AGX_DIM_3D ? agx_mov_imm(b, 32, 7) : z_reg;
+
+               const unsigned n = dim == AGX_DIM_2D ? 2u : 3u;
+               agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, n);
+               agx_instr *col = agx_collect_to(b, coords, n);
+               col->src[0] = x_imm;
+               col->src[1] = y_uni;
+               if (n == 3)
+                  col->src[2] = z_val;
+
+               agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+               agx_instr *fetch = agx_alloc_instr(b, op, 1, 6);
+               fetch->dest[0] = dst;
+               fetch->src[0] = coords;
+               fetch->src[1] = agx_immediate(0);
+               fetch->src[2] = agx_immediate(0);
+               fetch->src[3] = agx_immediate(0);
+               fetch->src[4] = agx_immediate(0);
+               fetch->src[5] = agx_null();
+               fetch->dim = dim;
+               fetch->lod_mode = AGX_LOD_MODE_LOD_MIN;
+               fetch->mask = 0xf;
+               agx_builder_insert(&b->cursor, fetch);
+
+               agx_index ch0 = agx_temp(b->shader, AGX_SIZE_32);
+               agx_instr *sp = agx_split(b, 4, dst);
+               sp->dest[0] = ch0;
+               for (unsigned c = 1; c < 4; ++c)
+                  sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+               agx_export(b, ch0, 8);
+               agx_stop(b);
+
+               ASSERT_TRUE(agx3_split_texture_coordinates(b->shader));
+               agx_dce(b->shader, false);
+               agx_validate(b->shader, "direct fetch");
+
+               agx_ra(b->shader);
+               agx_lower_pseudo(b->shader);
+               agx_opt_register_cache(b->shader);
+               util_dynarray bin = UTIL_DYNARRAY_INIT;
+               ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+                  << agx3_last_pack_refusal();
+               if (key.dev.emit_agx3d) {
+                  const char *why = nullptr;
+                  unsigned off = 0;
+                  ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+                     << (why ? why : "transcode failed");
+               }
+               util_dynarray_fini(&bin);
+            }
+         }
+      }
+   }
+
+   /* Case 3: Register-LOD TEXTURE_LOAD inline staging fuses on AGX3C/AGX3D
+    * and stays unfused on AGX3B. */
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index base_x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index lod = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index cx = agx_iadd(b, base_x, agx_immediate(1), 0);
+      agx_index cy = agx_iadd(b, base_y, agx_immediate(2), 0);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = cx;
+      col->src[1] = cy;
+
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *fetch = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 6);
+      fetch->dest[0] = dst;
+      fetch->src[0] = coords;
+      fetch->src[1] = lod;
+      fetch->src[2] = agx_immediate(0);
+      fetch->src[3] = agx_immediate(0);
+      fetch->src[4] = agx_immediate(0);
+      fetch->src[5] = agx_null();
+      fetch->dim = AGX_DIM_2D;
+      fetch->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      fetch->mask = 0xf;
+      agx_builder_insert(&b->cursor, fetch);
+
+      agx_index ch0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, dst);
+      sp->dest[0] = ch0;
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_export(b, ch0, 8);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_split_texture_coordinates(b->shader));
+      agx_dce(b->shader, false);
+      const bool fused = agx3_fuse_inline_staging(b->shader);
+      EXPECT_EQ(fused, key.dev.encoding == AGX_ISA_ENCODING_AGX3C);
+      agx_validate(b->shader, "reg-lod inline fetch");
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      if (key.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      util_dynarray_fini(&bin);
+   }
+
+   /* Case 4: Post-RA sinking restores inline producer adjacency across an
+    * intervening bindless handle device_load and folds its scoreboard wait
+    * onto the last inline producer with zero wait carriers. */
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      agx_device_key_set_target(&key.dev, chip);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_instr *ix =
+         agx_iadd_to(b, agx_null(), agx_register(0, AGX_SIZE_32),
+                     agx_immediate(1), 0);
+      ix->dest[0].size = AGX_SIZE_32;
+      ix->agx3_inline_stage = true;
+      ix->agx3_tex_coord_stage = true;
+      ix->agx3_tex_coord_start = true;
+      ix->agx3_tex_coord_component = 0;
+
+      agx_instr *iy =
+         agx_iadd_to(b, agx_null(), agx_register(2, AGX_SIZE_32),
+                     agx_immediate(2), 0);
+      iy->dest[0].size = AGX_SIZE_32;
+      iy->agx3_inline_stage = true;
+      iy->agx3_tex_coord_stage = true;
+      iy->agx3_tex_coord_component = 1;
+
+      agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                         agx_uniform(8, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+      agx_mov_imm_to(b, agx_register(22, AGX_SIZE_32), 0);
+
+      agx_instr *fetch =
+         agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+      fetch->dest[0] = agx_register(8, AGX_SIZE_32);
+      fetch->dest[0].channels_m1 = 3;
+      fetch->src[0] = agx_null();
+      fetch->src[1] = agx_immediate(0);
+      fetch->src[2] = agx_immediate(0);
+      fetch->src[3] = agx_register(20, AGX_SIZE_64);
+      fetch->src[4] = agx_immediate(0);
+      fetch->src[5] = agx_null();
+      fetch->src[6] = agx_null();
+      fetch->src[7] = agx_null();
+      fetch->dim = AGX_DIM_2D;
+      fetch->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      fetch->mask = 0xf;
+      fetch->agx3_split_coords = true;
+      fetch->agx3_inline_stage = true;
+      agx_builder_insert(&b->cursor, fetch);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_sink_inline_staging_producers(b->shader));
+      agx_opt_register_cache(b->shader);
+      util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      if (key.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+            << (why ? why : "transcode failed");
+      }
+      util_dynarray_fini(&bin);
+   }
+}

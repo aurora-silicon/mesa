@@ -1136,12 +1136,14 @@ TEST(SampledComputeRegisterCap,
 
    /* Dense-texture remat must not serialize the straight-line texture fetches
     * via pressure-first scheduling (which would collapse demand to <= 96
-    * halves / 1024 threads by skipping agx_ilp_schedule). */
+    * halves / 1024 threads by skipping agx_ilp_schedule). With inline staging
+    * on split texel fetches, the ILP-scheduled shader fits in 112 halves
+    * (896 threads), still above the 104-half / 1024-thread serialized floor. */
    EXPECT_TRUE(part_dense.info.sampled_cap_dense);
-   EXPECT_GT(part_dense.info.nr_gprs, 112u);
+   EXPECT_GT(part_dense.info.nr_gprs, 104u);
    EXPECT_LE(part_dense.info.nr_gprs, 136u);
    EXPECT_LT(agx_occupancy_for_register_count(part_dense.info.nr_gprs).max_threads,
-             896u);
+             1024u);
 
    free(part_dense.binary);
    ralloc_free(nir_dense);

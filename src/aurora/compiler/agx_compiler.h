@@ -1855,6 +1855,7 @@ const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_cleanup_single_use_texture_publications(agx_context *ctx);
 bool agx3_fuse_inline_staging(agx_context *ctx);
+bool agx3_sink_inline_staging_producers(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_shrink_pixel_locks(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);

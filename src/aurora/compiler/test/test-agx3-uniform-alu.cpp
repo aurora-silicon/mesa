@@ -390,7 +390,8 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
-   agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32)),
+             y = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index samples[2] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 1)};
    for (unsigned i = 0; i < 2; ++i) {
       agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
@@ -401,16 +402,27 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
       split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords,
                        AGX_DIM_2D_MS);
    }
-   /* A uniform component cannot be staged in place: keep the vector. */
-   agx_index uniform_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-   agx_instr *collect = agx_collect_to(b, uniform_coords, 2);
-   collect->src[0] = x;
-   collect->src[1] = agx_uniform(8, AGX_SIZE_32);
-   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), uniform_coords,
+   /* Direct uniform X/Y coordinates split and stage directly. */
+   agx_index direct_uni = agx_uniform(8, AGX_SIZE_32);
+   agx_index direct_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *direct_collect = agx_collect_to(b, direct_coords, 2);
+   direct_collect->src[0] = x;
+   direct_collect->src[1] = direct_uni;
+   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), direct_coords,
                     AGX_DIM_2D);
 
+   /* A uniform layer component (c=2) cannot be staged in place: keep the
+    * vector. */
+   agx_index uniform_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *collect = agx_collect_to(b, uniform_coords, 3);
+   collect->src[0] = x;
+   collect->src[1] = y;
+   collect->src[2] = direct_uni;
+   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), uniform_coords,
+                    AGX_DIM_2D_ARRAY);
+
    EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
-   unsigned split = 0, vector = 0;
+   unsigned split = 0, split_direct = 0, vector = 0;
    agx_foreach_instr_global(b->shader, I) {
       if (I->op != AGX_OPCODE_TEXTURE_LOAD)
          continue;
@@ -422,12 +434,19 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
       }
       ASSERT_EQ(I->nr_srcs, 8);
       EXPECT_EQ(I->src[0].value, x.value);
-      EXPECT_EQ(I->src[6].value, y.value);
-      EXPECT_EQ(I->src[7].value, samples[split].value);
+      if (I->dim == AGX_DIM_2D) {
+         EXPECT_TRUE(agx_is_equiv(I->src[6], direct_uni));
+         EXPECT_TRUE(agx_is_null(I->src[7]));
+         ++split_direct;
+      } else {
+         EXPECT_EQ(I->src[6].value, y.value);
+         EXPECT_EQ(I->src[7].value, samples[split].value);
+         ++split;
+      }
       EXPECT_EQ(I->src[3].type, AGX_INDEX_IMMEDIATE);
-      ++split;
    }
    EXPECT_EQ(split, 2u);
+   EXPECT_EQ(split_direct, 1u);
    EXPECT_EQ(vector, 1u);
 
    /* Other encodings keep their coordinate vectors. */
@@ -707,9 +726,14 @@ TEST(AGX3FetchBanks, SplitSampleCollectWithDirectUniformAndImmediate)
          AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
          false);
 
-      /* 2: 2D texel fetch with uniform coord stays unsplit. */
+      /* 2: 2D texel fetch with direct uniform coord splits cleanly. */
       split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
                        split_write_vector(b, {x, u12}), AGX_DIM_2D);
+
+      /* 3: 2D_ARRAY texel fetch with uniform layer (c=2 >= direct_count)
+       * stays unsplit. */
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+                       split_write_vector(b, {x, y, u12}), AGX_DIM_2D_ARRAY);
 
       EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
 
@@ -724,12 +748,18 @@ TEST(AGX3FetchBanks, SplitSampleCollectWithDirectUniformAndImmediate)
             EXPECT_TRUE(agx_is_equiv(I->src[0], x));
             EXPECT_TRUE(agx_is_equiv(I->src[6], u12));
             EXPECT_TRUE(agx_is_equiv(I->src[7], half));
+         } else if (idx == 2) {
+            ASSERT_TRUE(I->agx3_split_coords);
+            ASSERT_EQ(I->nr_srcs, 8);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], u12));
+            EXPECT_TRUE(agx_is_null(I->src[7]));
          } else {
             EXPECT_FALSE(I->agx3_split_coords) << idx;
          }
          ++idx;
       }
-      EXPECT_EQ(idx, 3u);
+      EXPECT_EQ(idx, 4u);
       ralloc_free(mem);
    }
 }
@@ -1610,8 +1640,11 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
-                z = agx_mov_imm(b, 32, 2);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32)),
+                y = agx_preload(b, agx_register(2, AGX_SIZE_32)),
+                z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ix = agx_mov_imm(b, 32, 5), iy = agx_mov_imm(b, 32, 7),
+                iz = agx_mov_imm(b, 32, 2);
       agx_index c2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
       agx_instr *col2 = agx_collect_to(b, c2, 2);
       col2->src[0] = x;
@@ -1621,6 +1654,11 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       col3->src[0] = x;
       col3->src[1] = y;
       col3->src[2] = z;
+      agx_index c3_imm = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col3_imm = agx_collect_to(b, c3_imm, 3);
+      col3_imm->src[0] = ix;
+      col3_imm->src[1] = iy;
+      col3_imm->src[2] = iz;
 
       agx_instr *img2d = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
       img2d->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
@@ -1661,6 +1699,19 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       img3d->mask = 0xf;
       agx_builder_insert(&b->cursor, img3d);
 
+      agx_instr *img3d_imm = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
+      img3d_imm->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      img3d_imm->src[0] = c3_imm;
+      img3d_imm->src[1] = agx_immediate(0);
+      img3d_imm->src[2] = agx_immediate(0);
+      img3d_imm->src[3] = agx_immediate(0);
+      img3d_imm->src[4] = agx_immediate(0);
+      img3d_imm->src[5] = agx_null();
+      img3d_imm->dim = AGX_DIM_3D;
+      img3d_imm->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      img3d_imm->mask = 0xf;
+      agx_builder_insert(&b->cursor, img3d_imm);
+
       EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
       unsigned split = 0;
       agx_foreach_instr_global(b->shader, I) {
@@ -1668,15 +1719,21 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
             continue;
          ASSERT_TRUE(I->agx3_split_coords);
          ASSERT_EQ(I->nr_srcs, 8);
-         EXPECT_EQ(I->src[0].value, x.value);
-         EXPECT_EQ(I->src[6].value, y.value);
-         if (I->dim == AGX_DIM_2D)
-            EXPECT_TRUE(agx_is_null(I->src[7]));
-         else
-            EXPECT_EQ(I->src[7].value, z.value);
+         if (split == 3) {
+            EXPECT_TRUE(agx_is_equiv(I->src[0], agx_immediate(5)));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], agx_immediate(7)));
+            EXPECT_TRUE(agx_is_equiv(I->src[7], agx_immediate(2)));
+         } else {
+            EXPECT_EQ(I->src[0].value, x.value);
+            EXPECT_EQ(I->src[6].value, y.value);
+            if (I->dim == AGX_DIM_2D)
+               EXPECT_TRUE(agx_is_null(I->src[7]));
+            else
+               EXPECT_EQ(I->src[7].value, z.value);
+         }
          ++split;
       }
-      EXPECT_EQ(split, 3u);
+      EXPECT_EQ(split, 4u);
       ralloc_free(mem);
    }
 }
