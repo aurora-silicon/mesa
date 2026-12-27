@@ -2121,3 +2121,167 @@ TEST(NirIntegerLICM, AggressivePassBSinksOriginalLeafToSurviveCSE)
    EXPECT_EQ(count_coeffs(late_blk), 1u);
    ralloc_free(b.shader);
 }
+
+TEST(NirIntegerLICM, SinkLcaConnectedComponentMultiRoot)
+{
+   enum {
+      MODE_TOP_LEVEL = 0,
+      MODE_IN_LOOP_ADDS_LIVE_OUT,
+      MODE_IN_LOOP_ZERO_ADDED,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-lca-component");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, idx, 1), 0);
+
+      nir_loop *loop = NULL;
+      if (mode != MODE_TOP_LEVEL)
+         loop = nir_push_loop(&b);
+
+      /* Non-sinkable narrow input (2 halves) feeding two shared intermediates
+       * (mid0, mid1) and three live-out roots (r0, r1, r2 -> 6 halves). Single-
+       * root LCA sinking sees saved=2 < added=4 (mid0 + mid1) for every root,
+       * while connected-component sinking sees saved=6 vs added=2 (or 0 when
+       * packed is already live out). */
+      nir_def *packed = nir_load_global(&b, 1, 32, ptr,
+                                        .access = ACCESS_VOLATILE,
+                                        .align_mul = 4);
+      nir_def *mid0 = nir_fadd_imm(&b, packed, 1.0f);
+      nir_def *mid1 = nir_fmul_imm(&b, packed, 2.0f);
+      nir_def *r0 = nir_fadd(&b, mid0, mid1);
+      nir_def *r1 = nir_fsub(&b, mid0, mid1);
+      nir_def *r2 = nir_fmul(&b, mid0, mid1);
+      nir_block *def_blk = nir_def_block(r0);
+
+      /* Intervening high-pressure region (>= 96 halves). */
+      nir_push_if(&b, cond);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, idx, 52);
+      nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, r0, r1), r2);
+      if (mode == MODE_IN_LOOP_ZERO_ADDED)
+         sum = nir_fadd(&b, sum, packed);
+      nir_block *use_blk = nir_def_block(sum);
+      nir_store_global(&b, sum, nir_iadd_imm(&b, ptr, 8), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      if (loop) {
+         nir_break_if(&b, cond);
+         nir_pop_loop(&b, loop);
+      }
+
+      nir_validate_shader(b.shader, "before component sink");
+      bool progress =
+         agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      nir_validate_shader(b.shader, "after component sink");
+
+      const bool expect_sink = (mode != MODE_IN_LOOP_ADDS_LIVE_OUT);
+      EXPECT_EQ(progress, expect_sink);
+      nir_block *expected = expect_sink ? use_blk : def_blk;
+      EXPECT_EQ(nir_def_block(mid0), expected);
+      EXPECT_EQ(nir_def_block(mid1), expected);
+      EXPECT_EQ(nir_def_block(r0), expected);
+      EXPECT_EQ(nir_def_block(r1), expected);
+      EXPECT_EQ(nir_def_block(r2), expected);
+      EXPECT_EQ(nir_def_block(packed), def_blk);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLICM, SinkSplitPastNestedIfUnpackCone)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-split-past-nested-if");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *cond_outer = nir_ine_imm(&b, nir_iand_imm(&b, idx, 1), 0);
+   nir_def *cond_inner = nir_ine_imm(&b, nir_iand_imm(&b, idx, 2), 0);
+
+   /* Narrow non-sinkable packed word (2 halves) unpacked into 6 pure-ALU
+    * values used both after a nested high-pressure if (after_inner) and after
+    * the outer if (after_outer), plus inner-only and outer-only consumers. */
+   nir_def *packed = nir_load_global(&b, 1, 32, ptr,
+                                     .access = ACCESS_VOLATILE,
+                                     .align_mul = 4);
+   nir_def *mid = nir_iadd_imm(&b, packed, 7);
+   nir_def *u[6];
+   for (unsigned i = 0; i < 6; ++i)
+      u[i] = nir_iadd_imm(&b, nir_ushr_imm(&b, mid, i * 4), i + 1);
+   nir_def *inner_only = nir_iadd(&b, u[0], u[1]);
+   nir_def *outer_only = nir_iadd(&b, u[2], u[3]);
+
+   /* A read-only load shared between after_inner and after_outer must NOT be
+    * duplicated across both targets (only pure ALU is cloned). */
+   nir_def *shared_load = nir_load_agx(
+      &b, 1, 32, ptr, nir_imm_int(&b, 16),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_block *entry_blk = nir_def_block(u[0]);
+
+   nir_push_if(&b, cond_outer);
+   nir_push_if(&b, cond_inner);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, idx, 52);
+   nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_def *in_sum = inner_only;
+   for (unsigned i = 0; i < 6; ++i)
+      in_sum = nir_iadd(&b, in_sum, u[i]);
+   in_sum = nir_iadd(&b, in_sum, shared_load);
+   nir_block *after_inner = nir_def_block(in_sum);
+   nir_store_global(&b, in_sum, nir_iadd_imm(&b, ptr, 8), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_def *out_sum = outer_only;
+   for (unsigned i = 0; i < 6; ++i)
+      out_sum = nir_iadd(&b, out_sum, u[i]);
+   out_sum = nir_iadd(&b, out_sum, shared_load);
+   nir_block *after_outer = nir_def_block(out_sum);
+   nir_store_global(&b, out_sum, nir_iadd_imm(&b, ptr, 12), .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before split past nested if");
+   EXPECT_TRUE(
+      agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true));
+   nir_validate_shader(b.shader, "after split past nested if");
+
+   /* Originals of shared pure-ALU unpacks and outer_only sink to after_outer;
+    * inner_only moves to after_inner; shared_load stays in entry_blk without
+    * being duplicated. */
+   for (unsigned i = 0; i < 6; ++i)
+      EXPECT_EQ(nir_def_block(u[i]), after_outer);
+   EXPECT_EQ(nir_def_block(outer_only), after_outer);
+   EXPECT_EQ(nir_def_block(inner_only), after_inner);
+   EXPECT_EQ(nir_def_block(shared_load), entry_blk);
+
+   unsigned total_agx_loads = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_agx &&
+             (blk == entry_blk || blk == after_inner || blk == after_outer))
+            total_agx_loads++;
+      }
+   }
+   EXPECT_EQ(total_agx_loads, 1u);
+
+   nir_metadata_require(b.impl, nir_metadata_live_defs);
+   for (unsigned i = 0; i < 6; ++i)
+      EXPECT_FALSE(u_sparse_bitset_test(&entry_blk->live_out, u[i]->index));
+   EXPECT_TRUE(u_sparse_bitset_test(&entry_blk->live_out, packed->index));
+   ralloc_free(b.shader);
+}

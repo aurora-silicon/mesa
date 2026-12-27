@@ -3404,3 +3404,96 @@ TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectSta
                 agx_occupancy_for_register_count(before).max_threads);
    }
 }
+
+/* Ray-traversal AGX3 compute shaders run the !dynamic ILP path and enforce a
+ * reduced RT register budget (128 halves on AGX3B with scratch, 144 halves on
+ * AGX3C). occupancy_cap, load_cap, and device_load_cap must clamp against
+ * agx_ilp_effective_register_budget(ctx) so sub-peak load loops do not inflate
+ * live pressure past the RT register budget and force avoidable spills. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3RtComputeClampsIlpCapsToRtBudget)
+{
+   struct rt_case {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      unsigned rt_budget;
+      unsigned loop_held_f32;
+      unsigned peak_extra_f32;
+   };
+   const rt_case cases[] = {
+      /* AGX3B (128h RT budget): peak block sits at ~142h (between 128 and 192)
+       * while the load loop sits at ~122h. Clamping max_halves and
+       * device_load_max_halves to 128 disables hoisting past the RT budget. */
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 128u, 55u, 15u},
+      /* AGX3B (128h RT budget) with shader peak below 128h: load hoisting may
+       * proceed inside the 128h RT budget without inflating past 128h. */
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, 128u, 50u, 0u},
+      /* AGX3C (144h RT budget): peak block sits at ~158h (between 144 and 184)
+       * while the load loop sits at ~136h. Clamping to 144 prevents inflation
+       * past the 144h M5 RT budget. */
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 144u, 62u, 15u},
+   };
+
+   for (const rt_case &tc : cases) {
+      SCOPED_TRACE(tc.chip);
+      agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, tc.encoding, tc.chip, 64);
+      agx_device_key_set_target(&key.dev, tc.chip);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+      ctx->out->uses_ray_traversal = true;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *body = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < tc.loop_held_f32; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                            0xf, 0, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_fadd(b, acc, sp->dest[c]);
+      }
+      agx_unit_test(b, acc);
+
+      b->cursor = agx_after_block(exit);
+      std::vector<agx_index> extra;
+      for (unsigned i = 0; i < tc.peak_extra_f32; ++i)
+         extra.push_back(agx_mov_imm(b, 32, 0x41000000u + i));
+      agx_index out = held[0];
+      for (unsigned i = 1; i < held.size(); ++i)
+         out = agx_fadd(b, out, held[i]);
+      for (agx_index e : extra)
+         out = agx_fadd(b, out, e);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before rt compute ilp");
+      const int body_before = block_peak_halves(ctx, body);
+      ASSERT_LE(body_before, (int)tc.rt_budget);
+      if (tc.peak_extra_f32 > 0) {
+         const int exit_before = block_peak_halves(ctx, exit);
+         ASSERT_GT(exit_before, (int)tc.rt_budget);
+         ASSERT_LE(exit_before, 184);
+      }
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after rt compute ilp");
+
+      const int body_after = block_peak_halves(ctx, body);
+      EXPECT_LE(body_after, (int)tc.rt_budget);
+   }
+}

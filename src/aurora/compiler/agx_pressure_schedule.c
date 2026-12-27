@@ -6169,25 +6169,30 @@ agx_ilp_schedule(agx_context *ctx)
                occupancy_cap = step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
          }
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
-      } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
-                 (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES)) {
-         const int max_halves =
+      } else {
+         int max_halves =
             agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
-         occupancy_cap = MIN2((int)agx_occupancy_for_register_count(
-            program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
-            max_halves) -
-            AGX_ILP_M5_OCCUPANCY_MARGIN;
-         load_cap = agx_ilp_device_load_cap(program_peak, max_halves);
-         if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
-             mesa_shader_stage_is_compute(ctx->stage)) {
-            signed static_cap = ilp_static_compute_cap(ctx);
-            occupancy_cap = MIN2(occupancy_cap, static_cap);
-            if (ctx->key->dev.emit_agx3d &&
-                program_peak + AGX_ILP_M5_LOAD_HEADROOM >
-                   static_cap + AGX_ILP_M5_OCCUPANCY_MARGIN)
-               load_cap = 0;
-            else
-               load_cap = MIN2(load_cap, static_cap);
+         if (is_agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
+             ctx->out && ctx->out->uses_ray_traversal)
+            max_halves = MIN2(max_halves,
+                              (int)agx_ilp_effective_register_budget(ctx));
+         if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= max_halves) {
+            occupancy_cap = MIN2((int)agx_occupancy_for_register_count(
+               program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
+               max_halves) -
+               AGX_ILP_M5_OCCUPANCY_MARGIN;
+            load_cap = agx_ilp_device_load_cap(program_peak, max_halves);
+            if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
+                mesa_shader_stage_is_compute(ctx->stage)) {
+               signed static_cap = ilp_static_compute_cap(ctx);
+               occupancy_cap = MIN2(occupancy_cap, static_cap);
+               if (ctx->key->dev.emit_agx3d &&
+                   program_peak + AGX_ILP_M5_LOAD_HEADROOM >
+                      static_cap + AGX_ILP_M5_OCCUPANCY_MARGIN)
+                  load_cap = 0;
+               else
+                  load_cap = MIN2(load_cap, static_cap);
+            }
          }
       }
    }
@@ -6365,11 +6370,16 @@ agx_ilp_schedule(agx_context *ctx)
       !ctx->key->dev.emit_agx3d ||
       program_peak + AGX_ILP_M5_LOAD_HEADROOM <=
          g18_static_compute_cap + AGX_ILP_M5_OCCUPANCY_MARGIN;
+   int device_load_max_halves =
+      agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
+   if (is_agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
+       ctx->out && ctx->out->uses_ray_traversal)
+      device_load_max_halves =
+         MIN2(device_load_max_halves,
+              (int)agx_ilp_effective_register_budget(ctx));
    const signed device_load_cap =
       shared_compute_loads && g18_static_headroom
-         ? MIN2(agx_ilp_device_load_cap(program_peak,
-                                        agx3b_compute ? AGX3B_NUM_REGS
-                                                      : AGX_ILP_M5_MAX_HALVES),
+         ? MIN2(agx_ilp_device_load_cap(program_peak, device_load_max_halves),
                 g18_static_compute_cap)
          : 0;
    /* Wider windows for two-level indirect load chains stay inside the

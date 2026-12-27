@@ -6784,6 +6784,564 @@ sink_split_hot_readonly_loads(nir_shader *shader,
  * and small pure-ALU `pack_64_2x32_split` cones) and run a 2-iteration fixed
  * point so branch-cloned loads sink past loops and expose their address cones.
  */
+struct lca_comp_scan_ctx {
+   const struct licm_estimate *est;
+   const BITSET_WORD *sinkable;
+   const BITSET_WORD *blk_live_out;
+   const unsigned *cand_idx;
+   unsigned *first_reader;
+   unsigned *uf_parent;
+   unsigned *ext_stamp;
+   unsigned *comp_added;
+   unsigned cur_idx;
+   unsigned cur_root;
+   bool union_ext;
+   bool phase_add;
+};
+
+static bool
+lca_comp_scan_src_cb(nir_src *src, void *state)
+{
+   struct lca_comp_scan_ctx *ctx = state;
+   nir_def *def = src->ssa;
+   if (!def || def->index >= ctx->est->ssa_alloc)
+      return true;
+   if (BITSET_TEST(ctx->sinkable, def->index)) {
+      if (!ctx->phase_add)
+         sink_uf_union(ctx->uf_parent, ctx->cur_idx, ctx->cand_idx[def->index]);
+      return true;
+   }
+   nir_instr *dinstr = nir_def_instr(def);
+   if (dinstr->type == nir_instr_type_load_const ||
+       dinstr->type == nir_instr_type_undef ||
+       is_zero_reg_remat_leaf(dinstr, false) ||
+       ctx->est->halves[def->index] == 0)
+      return true;
+   if (BITSET_TEST(ctx->blk_live_out, def->index))
+      return true;
+
+   if (!ctx->phase_add) {
+      if (ctx->union_ext) {
+         if (ctx->first_reader[def->index] == UINT32_MAX)
+            ctx->first_reader[def->index] = ctx->cur_idx;
+         else
+            sink_uf_union(ctx->uf_parent, ctx->cur_idx,
+                          ctx->first_reader[def->index]);
+      }
+   } else if (ctx->ext_stamp[def->index] != ctx->cur_root) {
+      ctx->ext_stamp[def->index] = ctx->cur_root;
+      ctx->comp_added[ctx->cur_root] += ctx->est->halves[def->index];
+   }
+   return true;
+}
+
+static bool
+lca_comp_mark_live_out_cb(nir_src *src, void *state)
+{
+   struct lca_comp_scan_ctx *ctx = state;
+   nir_def *def = src->ssa;
+   if (!def || def->index >= ctx->est->ssa_alloc)
+      return true;
+   if (BITSET_TEST(ctx->sinkable, def->index))
+      return true;
+   nir_instr *dinstr = nir_def_instr(def);
+   if (dinstr->type == nir_instr_type_load_const ||
+       dinstr->type == nir_instr_type_undef ||
+       is_zero_reg_remat_leaf(dinstr, false))
+      return true;
+   BITSET_SET((BITSET_WORD *)ctx->blk_live_out, def->index);
+   return true;
+}
+
+static bool
+sink_lca_components_for_target(nir_block *blk, nir_block *lca,
+                               const struct licm_estimate *est,
+                               nir_loop *const *block_loop,
+                               const unsigned *block_last_se,
+                               const unsigned *side_effect_prefix,
+                               BITSET_WORD *blk_live_out,
+                               bool sink_loads, bool allow_div_const,
+                               bool split_loop_consts, bool spans_loop,
+                               bool *moved_loop_load, void *mem_ctx)
+{
+   void *tmp_ctx = ralloc_context(mem_ctx);
+   BITSET_WORD *sinkable = BITSET_RZALLOC(tmp_ctx, est->ssa_alloc);
+   unsigned *cand_idx = ralloc_array(tmp_ctx, unsigned, est->ssa_alloc);
+   struct util_dynarray cand_instrs = UTIL_DYNARRAY_INIT;
+
+   /* Avoid sinking reorderable buffer/constant loads across blocks inside an
+    * enclosing loop in multi-root component mode, which can break loop load
+    * batching and increase loop wait carriers. */
+   const bool comp_sink_loads = sink_loads && block_loop[blk->index] == NULL;
+
+   nir_foreach_instr_reverse(instr, blk) {
+      if (instr->type == nir_instr_type_phi ||
+          instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_undef ||
+          is_zero_reg_remat_leaf(instr, false))
+         continue;
+      nir_def *def = nir_instr_def(instr);
+      if (!def || def->index >= est->ssa_alloc ||
+          est->halves[def->index] == 0 || list_is_empty(&def->uses))
+         continue;
+      if (block_loop[blk->index] != NULL &&
+          instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_constant_agx ||
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_agx))
+         continue;
+      if (!sink_lca_instr_ok(instr, blk, lca, block_loop, block_last_se,
+                             side_effect_prefix, comp_sink_loads,
+                             allow_div_const))
+         continue;
+      if (blk->index == 0 && lca->cf_node.parent != blk->cf_node.parent &&
+          frag_start_coeff_must_stay(blk, instr, lca))
+         continue;
+
+      bool all_dom_or_sink = true;
+      nir_foreach_use_including_if(use, def) {
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == blk) {
+               nir_def *udef = nir_instr_def(ui);
+               if (udef && udef->index < est->ssa_alloc &&
+                   BITSET_TEST(sinkable, udef->index))
+                  continue;
+            }
+         }
+         nir_block *ub = src_use_block_for_dom(use);
+         if (nir_block_is_unreachable(ub) || !nir_block_dominates(lca, ub)) {
+            all_dom_or_sink = false;
+            break;
+         }
+      }
+      if (!all_dom_or_sink)
+         continue;
+
+      unsigned idx = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+      BITSET_SET(sinkable, def->index);
+      cand_idx[def->index] = idx;
+      util_dynarray_append(&cand_instrs, instr);
+   }
+
+   unsigned ncand = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+   bool moved_any = false;
+   if (ncand > 0) {
+      nir_instr **cands = util_dynarray_begin(&cand_instrs);
+      unsigned *uf_parent = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *comp_saved = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *comp_added = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *comp_cnt = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *comp_head = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *comp_next = ralloc_array(tmp_ctx, unsigned, ncand);
+      unsigned *first_reader = ralloc_array(tmp_ctx, unsigned, est->ssa_alloc);
+      unsigned *ext_stamp = ralloc_array(tmp_ctx, unsigned, est->ssa_alloc);
+
+      /* Pass 0: internal producer->consumer components only (avoids merging an
+       * unprofitable component onto a profitable one via a shared external
+       * input). Pass 1: if Pass 0 moved nothing, also union components sharing
+       * an external non-live-out input (e.g. a vector load split into scalars).
+       */
+      for (unsigned pass = 0; pass < 2 && !moved_any; ++pass) {
+         for (unsigned i = 0; i < ncand; ++i) {
+            uf_parent[i] = i;
+            comp_saved[i] = 0;
+            comp_added[i] = 0;
+            comp_cnt[i] = 0;
+            comp_head[i] = UINT32_MAX;
+         }
+         memset(first_reader, 0xff, est->ssa_alloc * sizeof(unsigned));
+         memset(ext_stamp, 0xff, est->ssa_alloc * sizeof(unsigned));
+
+         struct lca_comp_scan_ctx sctx = {
+            .est = est,
+            .sinkable = sinkable,
+            .blk_live_out = blk_live_out,
+            .cand_idx = cand_idx,
+            .first_reader = first_reader,
+            .uf_parent = uf_parent,
+            .ext_stamp = ext_stamp,
+            .comp_added = comp_added,
+            .union_ext = (pass == 1),
+            .phase_add = false,
+         };
+         for (unsigned i = 0; i < ncand; ++i) {
+            sctx.cur_idx = i;
+            nir_foreach_src(cands[i], lca_comp_scan_src_cb, &sctx);
+         }
+         for (unsigned i = 0; i < ncand; ++i) {
+            unsigned root = sink_uf_find(uf_parent, i);
+            comp_next[i] = comp_head[root];
+            comp_head[root] = i;
+            comp_cnt[root]++;
+            nir_def *def = nir_instr_def(cands[i]);
+            if (BITSET_TEST(blk_live_out, def->index))
+               comp_saved[root] += est->halves[def->index];
+         }
+         sctx.phase_add = true;
+         for (unsigned r = 0; r < ncand; ++r) {
+            if (comp_head[r] == UINT32_MAX)
+               continue;
+            sctx.cur_root = r;
+            for (unsigned i = comp_head[r]; i != UINT32_MAX; i = comp_next[i]) {
+               sctx.cur_idx = i;
+               nir_foreach_src(cands[i], lca_comp_scan_src_cb, &sctx);
+            }
+         }
+
+         nir_cursor cur = nir_after_phis(lca);
+         const bool in_loop = block_loop[blk->index] != NULL;
+         for (unsigned i = ncand; i-- > 0;) {
+            unsigned root = sink_uf_find(uf_parent, i);
+            if (comp_saved[root] <= comp_added[root])
+               continue;
+            if (in_loop && comp_added[root] > 0)
+               continue;
+            unsigned net = comp_saved[root] - comp_added[root];
+            if (comp_cnt[root] > net * 8u)
+               continue;
+            nir_instr *ci = cands[i];
+            if (split_loop_consts && spans_loop &&
+                ci->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_op op = nir_instr_as_intrinsic(ci)->intrinsic;
+               if (op == nir_intrinsic_load_constant_agx ||
+                   op == nir_intrinsic_load_global_constant)
+                  *moved_loop_load = true;
+            }
+            nir_instr_remove(ci);
+            nir_instr_insert(cur, ci);
+            cur = nir_after_instr(ci);
+            nir_def *cd = nir_instr_def(ci);
+            if (cd && cd->index < est->ssa_alloc)
+               BITSET_CLEAR(blk_live_out, cd->index);
+            moved_any = true;
+         }
+
+         if (moved_any) {
+            for (unsigned i = 0; i < ncand; ++i) {
+               unsigned root = sink_uf_find(uf_parent, i);
+               if (comp_saved[root] <= comp_added[root] ||
+                   (in_loop && comp_added[root] > 0) ||
+                   comp_cnt[root] > (comp_saved[root] - comp_added[root]) * 8u)
+                  continue;
+               nir_foreach_src(cands[i], lca_comp_mark_live_out_cb, &sctx);
+            }
+         }
+      }
+   }
+
+   util_dynarray_fini(&cand_instrs);
+   ralloc_free(tmp_ctx);
+   return moved_any;
+}
+
+struct nested_if_remap_ctx {
+   nir_def **clone_map;
+   unsigned ssa_alloc;
+};
+
+static bool
+nested_if_remap_src_cb(nir_src *src, void *state)
+{
+   struct nested_if_remap_ctx *r = state;
+   if (src->ssa && src->ssa->index < r->ssa_alloc &&
+       r->clone_map[src->ssa->index])
+      nir_src_rewrite(src, r->clone_map[src->ssa->index]);
+   return true;
+}
+
+/*
+ * Sink and split narrow-root pure-ALU unpacking cones past a nested
+ * high-pressure CF node inside one arm of a following `if`:
+ *
+ *   blk:
+ *     unpacked = alu_unpack(packed)      // e.g. 20-40h from 2-4h
+ *     outer_only = f(unpacked, consts)   // used only after outer_if
+ *     if (cond) {
+ *        if/loop (high_pressure_inner)   // zero uses of unpacked/outer_only
+ *        after_inner: use(unpacked)
+ *     }
+ *     after_outer: use(unpacked, outer_only)
+ *
+ * Neither pure LCA sinking (lca(after_inner, after_outer) == blk) nor single-CF
+ * loop sinking (after_inner lies inside outer_if) can move `unpacked`. Cloning
+ * only cheap pure-ALU instructions shared between `after_inner` and
+ * `after_outer` at `after_inner`, moving their originals and `after_outer`-only
+ * consumers 1:1 to `after_outer`, and moving `after_inner`-only instructions
+ * 1:1 to `after_inner` preserves exact SSA dominance with zero PHIs and zero
+ * duplicated loads/SFU ops while shedding live halves across the inner peak.
+ */
+static bool
+sink_split_past_nested_if(nir_shader *shader, nir_block *blk,
+                          const struct licm_estimate *est,
+                          const unsigned *block_peaks,
+                          nir_loop *const *block_loop,
+                          const unsigned *block_last_se,
+                          const unsigned *side_effect_prefix,
+                          BITSET_WORD *blk_live_out,
+                          bool sink_loads, void *mem_ctx)
+{
+   if (block_loop[blk->index] != NULL)
+      return false;
+
+   nir_cf_node *next_cf = nir_cf_node_next(&blk->cf_node);
+   if (!next_cf || next_cf->type != nir_cf_node_if)
+      return false;
+
+   nir_if *outer_if = nir_cf_node_as_if(next_cf);
+   nir_cf_node *after_outer_cf = nir_cf_node_next(&outer_if->cf_node);
+   if (!after_outer_cf || after_outer_cf->type != nir_cf_node_block)
+      return false;
+   nir_block *after_outer = nir_cf_node_as_block(after_outer_cf);
+   if (nir_block_is_unreachable(after_outer) ||
+       !nir_block_dominates(blk, after_outer) ||
+       !loop_is_same_or_enclosing(block_loop[blk->index],
+                                  block_loop[after_outer->index]))
+      return false;
+
+   bool progress = false;
+   struct exec_list *arms[2] = { &outer_if->then_list, &outer_if->else_list };
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      nir_block *after_inner = NULL;
+      foreach_list_typed(nir_cf_node, child, node, arms[arm]) {
+         if (child->type != nir_cf_node_if && child->type != nir_cf_node_loop)
+            continue;
+         nir_cf_node *cn = nir_cf_node_next(child);
+         if (!cn || cn->type != nir_cf_node_block)
+            continue;
+         nir_block *ab = nir_cf_node_as_block(cn);
+         if (nir_block_is_unreachable(ab) || !nir_block_dominates(blk, ab) ||
+             block_loop[ab->index] != block_loop[blk->index])
+            continue;
+         nir_block *first_b =
+            child->type == nir_cf_node_if
+               ? nir_if_first_then_block(nir_cf_node_as_if(child))
+               : nir_loop_first_block(nir_cf_node_as_loop(child));
+         bool hot = false;
+         for (unsigned k = first_b->index; k < ab->index; ++k) {
+            if (block_peaks[k] >= 96) {
+               hot = true;
+               break;
+            }
+         }
+         if (hot)
+            after_inner = ab;
+      }
+      if (!after_inner || nir_block_dominates(after_inner, after_outer))
+         continue;
+
+      void *tmp_ctx = ralloc_context(mem_ctx);
+      BITSET_WORD *sinkable = BITSET_RZALLOC(tmp_ctx, est->ssa_alloc);
+      unsigned *cand_idx = ralloc_array(tmp_ctx, unsigned, est->ssa_alloc);
+      struct util_dynarray cand_instrs = UTIL_DYNARRAY_INIT;
+      struct util_dynarray cand_flags = UTIL_DYNARRAY_INIT;
+
+      nir_foreach_instr_reverse(instr, blk) {
+         if (instr->type == nir_instr_type_phi ||
+             instr->type == nir_instr_type_load_const ||
+             instr->type == nir_instr_type_undef ||
+             is_zero_reg_remat_leaf(instr, false))
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         if (!def || def->index >= est->ssa_alloc ||
+             est->halves[def->index] == 0 || list_is_empty(&def->uses))
+            continue;
+
+         uint8_t flags = 0;
+         bool ok_uses = true;
+         nir_foreach_use_including_if(use, def) {
+            if (!nir_src_is_if(use)) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->block == blk) {
+                  nir_def *udef = nir_instr_def(ui);
+                  if (udef && udef->index < est->ssa_alloc &&
+                      BITSET_TEST(sinkable, udef->index)) {
+                     flags |= *util_dynarray_element(
+                        &cand_flags, uint8_t, cand_idx[udef->index]);
+                     continue;
+                  }
+               }
+            }
+            nir_block *ub = src_use_block_for_dom(use);
+            if (nir_block_is_unreachable(ub)) {
+               ok_uses = false;
+               break;
+            }
+            if (nir_block_dominates(after_inner, ub)) {
+               flags |= 1u;
+            } else if (nir_block_dominates(after_outer, ub)) {
+               flags |= 2u;
+            } else {
+               ok_uses = false;
+               break;
+            }
+         }
+         if (!ok_uses || flags == 0)
+            continue;
+
+         bool ok_instr = false;
+         if (flags == 3u) {
+            /* Shared between after_inner and after_outer: clone cheap pure ALU
+             * only (zero loads, zero SFU, zero div/tex). */
+            ok_instr = instr->type == nir_instr_type_alu &&
+                       sink_lca_eligible(instr, false);
+         } else {
+            nir_block *dst = (flags == 1u) ? after_inner : after_outer;
+            ok_instr = sink_lca_instr_ok(instr, blk, dst, block_loop,
+                                         block_last_se, side_effect_prefix,
+                                         sink_loads, false);
+         }
+         if (!ok_instr)
+            continue;
+         if (blk->index == 0 &&
+             (((flags & 1u) &&
+               after_inner->cf_node.parent != blk->cf_node.parent &&
+               frag_start_coeff_must_stay(blk, instr, after_inner)) ||
+              ((flags & 2u) &&
+               after_outer->cf_node.parent != blk->cf_node.parent &&
+               frag_start_coeff_must_stay(blk, instr, after_outer))))
+            continue;
+
+         unsigned idx = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+         BITSET_SET(sinkable, def->index);
+         cand_idx[def->index] = idx;
+         util_dynarray_append(&cand_instrs, instr);
+         util_dynarray_append(&cand_flags, flags);
+      }
+
+      unsigned ncand = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+      if (ncand > 0) {
+         nir_instr **cands = util_dynarray_begin(&cand_instrs);
+         uint8_t *cflags = util_dynarray_begin(&cand_flags);
+         unsigned *uf_parent = ralloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *comp_saved = rzalloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *comp_added = rzalloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *comp_cloned = rzalloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *comp_head = ralloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *comp_next = ralloc_array(tmp_ctx, unsigned, ncand);
+         unsigned *ext_stamp = ralloc_array(tmp_ctx, unsigned, est->ssa_alloc);
+         for (unsigned i = 0; i < ncand; ++i) {
+            uf_parent[i] = i;
+            comp_head[i] = UINT32_MAX;
+         }
+         memset(ext_stamp, 0xff, est->ssa_alloc * sizeof(unsigned));
+
+         struct lca_comp_scan_ctx sctx = {
+            .est = est,
+            .sinkable = sinkable,
+            .blk_live_out = blk_live_out,
+            .cand_idx = cand_idx,
+            .uf_parent = uf_parent,
+            .ext_stamp = ext_stamp,
+            .comp_added = comp_added,
+            .union_ext = false,
+            .phase_add = false,
+         };
+         for (unsigned i = 0; i < ncand; ++i) {
+            sctx.cur_idx = i;
+            nir_foreach_src(cands[i], lca_comp_scan_src_cb, &sctx);
+         }
+         for (unsigned i = 0; i < ncand; ++i) {
+            unsigned root = sink_uf_find(uf_parent, i);
+            comp_next[i] = comp_head[root];
+            comp_head[root] = i;
+            nir_def *def = nir_instr_def(cands[i]);
+            if (BITSET_TEST(blk_live_out, def->index))
+               comp_saved[root] += est->halves[def->index];
+            if (cflags[i] == 3u)
+               comp_cloned[root]++;
+         }
+         sctx.phase_add = true;
+         for (unsigned r = 0; r < ncand; ++r) {
+            if (comp_head[r] == UINT32_MAX)
+               continue;
+            sctx.cur_root = r;
+            for (unsigned i = comp_head[r]; i != UINT32_MAX; i = comp_next[i]) {
+               sctx.cur_idx = i;
+               nir_foreach_src(cands[i], lca_comp_scan_src_cb, &sctx);
+            }
+         }
+
+         bool *comp_win = rzalloc_array(tmp_ctx, bool, ncand);
+         bool any_win = false;
+         for (unsigned r = 0; r < ncand; ++r) {
+            if (comp_head[r] == UINT32_MAX || comp_saved[r] <= comp_added[r])
+               continue;
+            unsigned net = comp_saved[r] - comp_added[r];
+            if (comp_cloned[r] > 0) {
+               if (net < 4 || comp_cloned[r] > 48 || comp_cloned[r] > net * 3)
+                  continue;
+            }
+            comp_win[r] = true;
+            any_win = true;
+         }
+
+         if (any_win) {
+            nir_def **clone_map =
+               rzalloc_array(tmp_ctx, nir_def *, est->ssa_alloc);
+            struct nested_if_remap_ctx rctx = {
+               .clone_map = clone_map,
+               .ssa_alloc = est->ssa_alloc,
+            };
+            nir_cursor cur_inner = nir_after_phis(after_inner);
+            nir_cursor cur_outer = nir_after_phis(after_outer);
+
+            for (unsigned i = ncand; i-- > 0;) {
+               unsigned root = sink_uf_find(uf_parent, i);
+               if (!comp_win[root])
+                  continue;
+               nir_instr *ci = cands[i];
+               nir_def *cd = nir_instr_def(ci);
+               uint8_t fl = cflags[i];
+
+               if (fl == 1u) {
+                  nir_instr_remove(ci);
+                  nir_instr_insert(cur_inner, ci);
+                  nir_foreach_src(ci, nested_if_remap_src_cb, &rctx);
+                  cur_inner = nir_after_instr(ci);
+               } else if (fl == 2u) {
+                  nir_instr_remove(ci);
+                  nir_instr_insert(cur_outer, ci);
+                  cur_outer = nir_after_instr(ci);
+               } else {
+                  nir_instr *cl = nir_instr_clone(shader, ci);
+                  nir_instr_insert(cur_inner, cl);
+                  nir_foreach_src(cl, nested_if_remap_src_cb, &rctx);
+                  cur_inner = nir_after_instr(cl);
+                  nir_def *cl_def = nir_instr_def(cl);
+                  clone_map[cd->index] = cl_def;
+                  nir_foreach_use_including_if_safe(use, cd) {
+                     nir_block *ub = src_use_block_for_dom(use);
+                     if (!nir_block_is_unreachable(ub) &&
+                         nir_block_dominates(after_inner, ub))
+                        nir_src_rewrite(use, cl_def);
+                  }
+                  nir_instr_remove(ci);
+                  nir_instr_insert(cur_outer, ci);
+                  cur_outer = nir_after_instr(ci);
+               }
+               if (cd && cd->index < est->ssa_alloc)
+                  BITSET_CLEAR(blk_live_out, cd->index);
+            }
+
+            for (unsigned i = 0; i < ncand; ++i) {
+               unsigned root = sink_uf_find(uf_parent, i);
+               if (!comp_win[root])
+                  continue;
+               nir_foreach_src(cands[i], lca_comp_mark_live_out_cb, &sctx);
+            }
+            progress = true;
+         }
+      }
+
+      util_dynarray_fini(&cand_instrs);
+      util_dynarray_fini(&cand_flags);
+      ralloc_free(tmp_ctx);
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                               enum agx_isa_encoding encoding, bool sink_loads,
@@ -6911,7 +7469,8 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                       is_zero_reg_remat_leaf(instr, false))
                      continue;
 
-                  const bool ok_pure = sink_lca_eligible(instr, iter_sink_loads);
+                  const bool ok_pure =
+                     sink_lca_eligible(instr, iter_sink_loads);
                   const bool ok_div_const = !ok_pure && split_loop_consts &&
                                             is_speculatable_const_load(instr);
                   const bool ok_tex =
@@ -7066,7 +7625,119 @@ agx_nir_opt_sink_to_lca_split(nir_shader *shader,
                   blk_changed = true;
                   break;
                }
+               if (!blk_changed) {
+                  /* Connected-component multi-root sinking: collect distinct
+                   * valid target LCAs for remaining eligible live-out defs in
+                   * `blk`, ordered deepest (largest block index) first, and
+                   * sink entire shared-intermediate components atomically. */
+                  struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+                  nir_foreach_instr_reverse(instr, blk) {
+                     nir_def *def = nir_instr_def(instr);
+                     if (!def || def->index >= est.ssa_alloc ||
+                         est.halves[def->index] == 0 ||
+                         !BITSET_TEST(blk_live_out, def->index) ||
+                         instr->type == nir_instr_type_load_const ||
+                         instr->type == nir_instr_type_undef ||
+                         is_zero_reg_remat_leaf(instr, false))
+                        continue;
+
+                     const bool ok_pure =
+                        sink_lca_eligible(instr, iter_sink_loads);
+                     const bool ok_div_const = !ok_pure && split_loop_consts &&
+                                               is_speculatable_const_load(instr);
+                     const bool ok_tex =
+                        !ok_pure && !ok_div_const &&
+                        sink_tex_is_safe_readonly(instr) &&
+                        (block_last_se[blk->index] == UINT32_MAX ||
+                         instr->index > block_last_se[blk->index]);
+                     if (!ok_pure && !ok_div_const && !ok_tex)
+                        continue;
+
+                     nir_block *lca = NULL;
+                     bool dom_ok = true;
+                     nir_foreach_use_including_if(use, def) {
+                        nir_block *ub = src_use_block_for_dom(use);
+                        if (nir_block_is_unreachable(ub) ||
+                            !nir_block_dominates(blk, ub)) {
+                           dom_ok = false;
+                           break;
+                        }
+                        lca = lca ? nir_dominance_lca(lca, ub) : ub;
+                     }
+                     if (!dom_ok || !lca || lca == blk ||
+                         lca->index <= blk->index ||
+                         !nir_block_dominates(blk, lca) ||
+                         !loop_is_same_or_enclosing(block_loop[blk->index],
+                                                    block_loop[lca->index]))
+                        continue;
+
+                     bool seen = false;
+                     util_dynarray_foreach(&targets, nir_block *, tp) {
+                        if (*tp == lca) {
+                           seen = true;
+                           break;
+                        }
+                     }
+                     if (!seen)
+                        util_dynarray_append(&targets, lca);
+                  }
+
+                  unsigned ntargets =
+                     util_dynarray_num_elements(&targets, nir_block *);
+                  nir_block **tarr = util_dynarray_begin(&targets);
+                  for (unsigned i = 1; i < ntargets; ++i) {
+                     nir_block *key = tarr[i];
+                     unsigned j = i;
+                     while (j > 0 && tarr[j - 1]->index < key->index) {
+                        tarr[j] = tarr[j - 1];
+                        j--;
+                     }
+                     tarr[j] = key;
+                  }
+
+                  for (unsigned ti = 0; ti < ntargets; ++ti) {
+                     nir_block *lca = tarr[ti];
+                     bool spans_hot = block_peaks[blk->index] >= 96;
+                     bool spans_loop = false;
+                     for (unsigned k = blk->index + 1;
+                          k < lca->index &&
+                          (split_loop_consts ? !spans_loop : !spans_hot);
+                          ++k) {
+                        if (block_peaks[k] >= 96) {
+                           spans_hot = true;
+                           if (split_loop_consts &&
+                               block_loop[k] != block_loop[blk->index]) {
+                              spans_loop = true;
+                              break;
+                           }
+                        }
+                     }
+                     if (!spans_hot)
+                        continue;
+
+                     const bool allow_div_const =
+                        split_loop_consts && spans_loop;
+                     if (sink_lca_components_for_target(
+                            blk, lca, &est, block_loop, block_last_se,
+                            side_effect_prefix, blk_live_out, iter_sink_loads,
+                            allow_div_const, split_loop_consts, spans_loop,
+                            &moved_loop_load, mem_ctx)) {
+                        impl_progress = true;
+                        blk_changed = true;
+                        break;
+                     }
+                  }
+                  util_dynarray_fini(&targets);
+               }
             } while (blk_changed);
+
+            if (iter_sink_loads &&
+                sink_split_past_nested_if(shader, blk, &est, block_peaks,
+                                          block_loop, block_last_se,
+                                          side_effect_prefix, blk_live_out,
+                                          iter_sink_loads, mem_ctx)) {
+               impl_progress = true;
+            }
 
             if (sink_conv_if_const_loads(shader, blk, &est, block_peaks,
                                          blk_live_out, mem_ctx,
