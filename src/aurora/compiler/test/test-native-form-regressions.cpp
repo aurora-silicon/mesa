@@ -15070,3 +15070,397 @@ TEST(AGX3NativeFormRegressions, SaturatedAbsoluteValuesCompileOnEveryAgx3)
       }
    }
 }
+
+TEST(NativeForms, SampledStorageStorePreservesSrcTypeAndRangeBase)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sampled storage src_type");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *coord2 = nir_vec2(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)),
+                              nir_u2f32(&b, nir_channel(&b, gid, 1)));
+   nir_def *texture =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+   nir_def *sampler = nir_bindless_sampler_agx(
+      &b, nir_imm_int(&b, 32), nir_imm_intN_t(&b, 28, 16), .desc_set = 0);
+   nir_tex_instr *sample = nir_tex_instr_create(b.shader, 4);
+   sample->op = nir_texop_txl;
+   sample->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   sample->dest_type = nir_type_float32;
+   sample->coord_components = 2;
+   sample->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord2);
+   sample->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+   sample->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+   sample->src[3] =
+      nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&sample->instr, &sample->def, 4, 32);
+   nir_builder_instr_insert(&b, &sample->instr);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *coord4 = nir_vec4(&b, nir_channel(&b, gid, 0),
+                              nir_channel(&b, gid, 1), zero, zero);
+   nir_def *pbe =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 32), .desc_set = 1);
+   nir_bindless_image_store(
+      &b, pbe, coord4, zero, &sample->def, zero,
+      .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .access = ACCESS_RESTRICT,
+      .src_type = nir_type_float32);
+
+   struct agx_g17p_sampled_storage_binding binding = {};
+   ASSERT_TRUE(agx_nir_lower_g17p_sampled_storage(b.shader, &binding));
+   nir_validate_shader(b.shader, "sampled storage store metadata");
+
+   unsigned stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_image_store)
+            continue;
+         stores++;
+         EXPECT_EQ(nir_intrinsic_src_type(intr), nir_type_float32);
+         EXPECT_EQ(nir_intrinsic_range_base(intr), 0);
+         EXPECT_EQ(nir_intrinsic_format(intr), PIPE_FORMAT_R8G8B8A8_UNORM);
+         EXPECT_EQ(nir_intrinsic_image_dim(intr), GLSL_SAMPLER_DIM_2D);
+         EXPECT_FALSE(nir_intrinsic_image_array(intr));
+         EXPECT_EQ(nir_intrinsic_access(intr), ACCESS_RESTRICT);
+      }
+   }
+   EXPECT_EQ(stores, 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(NativeForms, FragSidefxEmulatesDepthNeverWithDepthStencilOrSampleMask)
+{
+   auto count_op = [](nir_shader *s, nir_intrinsic_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == op)
+                  n++;
+            }
+         }
+      }
+      return n;
+   };
+
+   for (bool g17p : {false, true}) {
+      for (unsigned mode = 0; mode < 4; ++mode) {
+         if (mode == 2 && !g17p)
+            continue;
+         SCOPED_TRACE(::testing::Message()
+                      << "g17p=" << g17p << " mode=" << mode);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "sidefx depth never");
+         nir_store_global(&b, nir_imm_int(&b, 1),
+                          nir_imm_int64(&b, UINT64_C(0x700000000)),
+                          .write_mask = 1, .access = ACCESS_COHERENT,
+                          .align_mul = 4);
+         if (mode == 0) {
+            nir_store_output(
+               &b, nir_imm_float(&b, 0.5f), nir_imm_int(&b, 0),
+               .src_type = nir_type_float32,
+               .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
+            b.shader->info.outputs_written |=
+               BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+         } else if (mode == 1) {
+            nir_store_output(
+               &b, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
+               .src_type = nir_type_uint32,
+               .io_semantics = {.location = FRAG_RESULT_STENCIL,
+                                .num_slots = 1});
+            b.shader->info.outputs_written |=
+               BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+         } else if (mode == 2) {
+            nir_def *mask = nir_imm_intN_t(&b, 0xFF, 16);
+            nir_sample_mask_agx(&b, mask, mask);
+         } else {
+            b.shader->info.fs.early_fragment_tests = true;
+         }
+         b.shader->info.writes_memory = true;
+         b.shader->info.io_lowered = true;
+
+         agx_nir_lower_frag_sidefx(b.shader, g17p);
+         nir_validate_shader(b.shader, "sidefx depth never first");
+         if (mode == 3) {
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_load_depth_never_agx),
+                      0u);
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_demote_if), 0u);
+         } else {
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_load_depth_never_agx),
+                      1u);
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_demote_if), 1u);
+            if (mode == 2) {
+               EXPECT_EQ(count_op(b.shader, nir_intrinsic_sample_mask_agx), 1u);
+               EXPECT_FALSE(b.shader->info.outputs_written &
+                            BITFIELD64_BIT(FRAG_RESULT_DEPTH));
+            }
+            /* Repeated call must stay idempotent. */
+            EXPECT_FALSE(agx_nir_lower_frag_sidefx(b.shader, g17p));
+            nir_validate_shader(b.shader, "sidefx depth never second");
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_load_depth_never_agx),
+                      1u);
+            EXPECT_EQ(count_op(b.shader, nir_intrinsic_demote_if), 1u);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(NativeForms, M5MeshPhysicalThreadsIncludesPrimitiveIndexWords)
+{
+   struct Case {
+      unsigned wg;
+      unsigned max_v;
+      unsigned max_p;
+      unsigned expect_wg;
+   };
+   const Case cases[] = {
+      /* 8 triangles = 6 index words > 4 threads and > 4 vertices;
+       * export_lanes = max(4, 8, 6) = 8. */
+      {4, 4, 8, 8},
+      /* 64 triangles = 48 index words; capped to one 32-lane SIMD group. */
+      {4, 4, 64, 32},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.max_p);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &agx_nir_options, "m5 mesh prim words");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = c.wg;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.max_vertices_out = c.max_v;
+      b.shader->info.mesh.max_primitives_out = c.max_p;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+      b.shader->info.outputs_written =
+         VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+      b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, c.max_v),
+                                         nir_imm_int(&b, c.max_p),
+                                         nir_imm_int(&b, 0));
+      nir_store_per_vertex_output(
+         &b, nir_imm_vec4(&b, 0, 0, 0, 1), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_imm_ivec3(&b, 0, 1, 2), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .write_mask = 0x7, .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+
+      struct agx_m5_mesh_varyings v = {};
+      ASSERT_TRUE(agx_m5_mesh_gather_varyings(b.shader, &v));
+      ASSERT_TRUE(agx_nir_lower_m5_mesh(b.shader, &v));
+      nir_validate_shader(b.shader, "m5 mesh physical_threads");
+      EXPECT_EQ(b.shader->info.workgroup_size[0], c.expect_wg);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NativeForms, M5MeshClipM11EpilogueFencesWorkgroupSharedMemory)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "m5 mesh clip_m1_1 fence");
+   b.shader->info.io_lowered = true;
+   /* Multi-subgroup workgroup: an execution_scope=SCOPE_WORKGROUP barrier
+    * inside the subgroup_id==0 epilogue would deadlock. */
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 4;
+   b.shader->info.mesh.max_primitives_out = 2;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3),
+                                      nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+   nir_store_per_vertex_output(
+      &b, nir_imm_vec4(&b, 0, 0, 0, 1), nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_primitive_output(
+      &b, nir_imm_ivec3(&b, 0, 1, 2), nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+      .write_mask = 0x7, .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                       .num_slots = 1});
+
+   struct agx_m5_mesh_varyings v = {};
+   ASSERT_TRUE(agx_m5_mesh_gather_varyings(b.shader, &v));
+   v.clip_m1_1 = true;
+   ASSERT_TRUE(agx_nir_lower_m5_mesh(b.shader, &v));
+   nir_validate_shader(b.shader, "m5 mesh clip_m1_1");
+
+   bool saw_clip_coeff = false, saw_uvb_store = false;
+   unsigned clip_fences = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(in);
+         if (intr->intrinsic == nir_intrinsic_load_clip_z_coeff)
+            saw_clip_coeff = true;
+         else if (intr->intrinsic == nir_intrinsic_store_mesh_uvb_agx)
+            saw_uvb_store = true;
+         else if (saw_clip_coeff && !saw_uvb_store &&
+                  intr->intrinsic == nir_intrinsic_barrier) {
+            EXPECT_EQ(nir_intrinsic_execution_scope(intr), SCOPE_SUBGROUP);
+            EXPECT_EQ(nir_intrinsic_memory_scope(intr), SCOPE_WORKGROUP);
+            EXPECT_EQ(nir_intrinsic_memory_semantics(intr),
+                      NIR_MEMORY_ACQ_REL);
+            EXPECT_TRUE(nir_intrinsic_memory_modes(intr) & nir_var_mem_shared);
+            clip_fences++;
+         }
+      }
+   }
+   EXPECT_TRUE(saw_clip_coeff);
+   EXPECT_TRUE(saw_uvb_store);
+   EXPECT_EQ(clip_fences, 1u);
+
+   /* Lower load_clip_z_coeff as Borealis descriptor lowering does, then verify
+    * AGX3C emits AGX3_BARRIER_SCOPE_THREADGROUP_FENCE. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(in);
+         if (intr->intrinsic == nir_intrinsic_load_clip_z_coeff) {
+            b.cursor = nir_before_instr(in);
+            nir_def_replace(&intr->def,
+                            nir_load_preamble(&b, 1, 32, .base = 0));
+         }
+      }
+   }
+   agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   key.reserved_preamble = 2;
+   key.no_preamble = true;
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   const uint8_t tg_fence[6] = {0x27, 0x13, 0x00, 0x06, 0x00, 0x00};
+   const uint8_t *code = (const uint8_t *)part.binary;
+   unsigned fences = 0;
+   for (unsigned off = 0; off + sizeof(tg_fence) <= part.info.main_size;
+        off += 2) {
+      if (memcmp(code + off, tg_fence, sizeof(tg_fence)) == 0)
+         fences++;
+   }
+   EXPECT_GE(fences, 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(NativeForms, MeshLineStippleRequiresUnweldedVertices)
+{
+   auto build_line_mesh = [](unsigned max_v, unsigned max_p, unsigned var_vecs,
+                             unsigned shared_B) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &agx_nir_options, "line stipple mesh");
+      b.shader->info.io_lowered = true;
+      b.shader->info.shared_size = shared_B;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.max_vertices_out = max_v;
+      b.shader->info.mesh.max_primitives_out = max_p;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_LINES;
+      b.shader->info.outputs_written =
+         VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+      b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, max_v),
+                                         nir_imm_int(&b, max_p),
+                                         nir_imm_int(&b, 0));
+      nir_store_per_vertex_output(
+         &b, nir_imm_vec4(&b, 0, 0, 0, 1), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      for (unsigned k = 0; k < var_vecs; ++k) {
+         b.shader->info.outputs_written |= VARYING_BIT_VAR(k);
+         nir_store_per_vertex_output(
+            &b, nir_imm_vec4(&b, 1, 2, 3, 4), nir_imm_int(&b, 0),
+            nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0 + k,
+                             .num_slots = 1});
+      }
+      nir_store_per_primitive_output(
+         &b, nir_imm_ivec2(&b, 0, 1), nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .write_mask = 0x3, .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      return b.shader;
+   };
+
+   for (bool m5 : {false, true}) {
+      SCOPED_TRACE(m5 ? "m5" : "gen1");
+
+      /* 1. 128 lines -> 256 unwelded vertices fits cleanly. */
+      {
+         nir_shader *s = build_line_mesh(4, 128, 0, 0);
+         struct agx_m5_mesh_varyings v = {};
+         ASSERT_TRUE(m5 ? agx_m5_mesh_gather_varyings(s, &v)
+                        : agx_gen1_mesh_gather_varyings(s, &v, 0));
+         agx_mesh_reserve_line_stipple(&v, m5, 64);
+         ASSERT_TRUE(m5 ? agx_nir_lower_m5_mesh(s, &v)
+                        : agx_nir_lower_gen1_mesh(s, &v));
+         nir_validate_shader(s, "line stipple 128 lines");
+         if (!m5) {
+            EXPECT_EQ(s->info.mesh.max_vertices_out, 256u);
+         }
+         ralloc_free(s);
+      }
+
+      /* 2. 129 lines -> 258 unwelded vertices exceeds 256; must refuse rather
+       *    than falling back to shared/provoking vertices. */
+      {
+         nir_shader *s = build_line_mesh(4, 129, 0, 0);
+         struct agx_m5_mesh_varyings v = {};
+         ASSERT_TRUE(m5 ? agx_m5_mesh_gather_varyings(s, &v)
+                        : agx_gen1_mesh_gather_varyings(s, &v, 0));
+         agx_mesh_reserve_line_stipple(&v, m5, 64);
+         EXPECT_FALSE(m5 ? agx_nir_lower_m5_mesh(s, &v)
+                         : agx_nir_lower_gen1_mesh(s, &v));
+         ralloc_free(s);
+      }
+
+      /* 3. Unwelded arena > 32 KiB without spill must refuse rather than
+       *    dropping unwelding. */
+      {
+         nir_shader *s = build_line_mesh(32, 128, 8, 0);
+         struct agx_m5_mesh_varyings v = {};
+         ASSERT_TRUE(m5 ? agx_m5_mesh_gather_varyings(s, &v)
+                        : agx_gen1_mesh_gather_varyings(s, &v, 0));
+         agx_mesh_reserve_line_stipple(&v, m5, 64);
+         EXPECT_FALSE(m5 ? agx_nir_lower_m5_mesh(s, &v)
+                         : agx_nir_lower_gen1_mesh(s, &v));
+         ralloc_free(s);
+      }
+   }
+
+   /* 4. Gen1 with API shared memory + spill_root_B: layout alone (26000 + ~1.2K)
+    *    fits 32 KiB, but layout + unweld arena (~7.2K) exceeds 32 KiB, so it
+    *    must spill to make room for the unwelded line-stipple arena instead of
+    *    refusing or sharing. */
+   {
+      nir_shader *s = build_line_mesh(16, 64, 2, 26000);
+      struct agx_m5_mesh_varyings v = {};
+      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(s, &v, 0));
+      agx_mesh_reserve_line_stipple(&v, false, 64);
+      v.spill_root_B = 128;
+      ASSERT_TRUE(agx_nir_lower_gen1_mesh(s, &v));
+      nir_validate_shader(s, "gen1 line stipple spilled unweld");
+      EXPECT_GT(v.spill_B, 0u);
+      EXPECT_EQ(s->info.mesh.max_vertices_out, 128u);
+      ralloc_free(s);
+   }
+}

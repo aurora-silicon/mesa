@@ -67,6 +67,25 @@ has_sample_mask(nir_shader *s)
    return false;
 }
 
+static bool
+has_depth_never(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_depth_never_agx)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 /*
  * The hardware skips a fragment shader with side effects outright when the
  * depth test is NEVER, so the driver does not program NEVER at all: hk forces
@@ -210,7 +229,7 @@ mark_helper_write_guarded(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * lowered image/SSBO ops), so mark wrapped writes ACCESS_INCLUDE_HELPERS to
  * avoid emitting a duplicate load_helper_invocation and nested guard branch on
  * the second run while still guarding newly synthesized writes. */
-static void
+static bool
 lower_helper_writes_once(nir_shader *s, bool lower_plain_stores)
 {
    bool progress = false;
@@ -219,6 +238,7 @@ lower_helper_writes_once(nir_shader *s, bool lower_plain_stores)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, mark_helper_write_guarded,
                nir_metadata_all, &lower_plain_stores);
    }
+   return progress;
 }
 
 static bool
@@ -234,7 +254,8 @@ legacy_frag_sidefx(nir_shader *s)
     * will predicate simple writes for us, but that fails with sample shading so
     * we do that in software too.
     */
-   lower_helper_writes_once(s, s->info.fs.uses_sample_shading);
+   bool progress =
+      lower_helper_writes_once(s, s->info.fs.uses_sample_shading);
 
    bool writes_zs =
       s->info.outputs_written &
@@ -245,13 +266,21 @@ legacy_frag_sidefx(nir_shader *s)
     * use a Passthrough punch type, instead of Opaque which may result in the
     * shader getting skipped incorrectly and then the side effects not kicking
     * in. But this happens there to avoid it happening twice with a discard.
+    * The driver does not override VK_COMPARE_OP_NEVER for early_fragment_tests.
     */
    if (s->info.fs.early_fragment_tests)
-      return false;
+      return progress;
 
-   /* If depth/stencil feedback is already used, we're done */
-   if (writes_zs)
-      return false;
+   /* If depth/stencil feedback is already used, late Z/S is already active,
+    * but VK_COMPARE_OP_NEVER emulation is still required if not yet emitted.
+    */
+   if (writes_zs) {
+      if (!has_depth_never(s)) {
+         emulate_depth_never(s);
+         progress = true;
+      }
+      return progress;
+   }
 
    bool done = false;
    nir_shader_intrinsics_pass(s, legacy_pass, nir_metadata_control_flow, &done);
@@ -262,6 +291,7 @@ legacy_frag_sidefx(nir_shader *s)
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
       legacy_insert_z_write(&b);
+      nir_progress(true, impl, nir_metadata_control_flow);
    }
 
    return true;
@@ -284,7 +314,8 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
     * will predicate simple writes for us, but that fails with sample shading so
     * we do that in software too.
     */
-   lower_helper_writes_once(s, s->info.fs.uses_sample_shading || g17p);
+   bool progress =
+      lower_helper_writes_once(s, s->info.fs.uses_sample_shading || g17p);
 
    bool writes_zs =
       s->info.outputs_written &
@@ -295,33 +326,39 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
     * use a Passthrough punch type, instead of Opaque which may result in the
     * shader getting skipped incorrectly and then the side effects not kicking
     * in. But this happens there to avoid it happening twice with a discard.
+    * The driver does not override VK_COMPARE_OP_NEVER for early_fragment_tests.
     */
    if (s->info.fs.early_fragment_tests)
-      return false;
+      return progress;
 
-   /* If depth/stencil feedback is already used, we're done */
-   if (writes_zs)
-      return false;
-
-   /* If a previous run of this pass already inserted the late test, we're done.
-    * Running it again would test every sample twice.
+   /* Insert the late test once when depth/stencil feedback or an explicit
+    * sample mask is not already present; running sample_mask_agx twice on the
+    * same path would test every sample twice.
     */
-   if (has_sample_mask(s))
-      return false;
+   if (!writes_zs && !has_sample_mask(s)) {
+      struct sidefx_state state = {.g17p = g17p};
+      nir_shader_intrinsics_pass(s, pass, nir_metadata_control_flow, &state);
 
-   struct sidefx_state state = {.g17p = g17p};
-   nir_shader_intrinsics_pass(s, pass, nir_metadata_control_flow, &state);
+      /* If there's no render targets written, just put the write at the end */
+      if (!state.done) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(s);
+         nir_builder b = nir_builder_at(nir_after_impl(impl));
 
-   /* If there's no render targets written, just put the write at the end */
-   if (!state.done) {
-      nir_function_impl *impl = nir_shader_get_entrypoint(s);
-      nir_builder b = nir_builder_at(nir_after_impl(impl));
+         insert_late_test(&b, g17p);
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
 
-      insert_late_test(&b, g17p);
+      progress = true;
    }
 
-   if (g17p)
+   /* Always emulate VK_COMPARE_OP_NEVER for non-early-test side-effecting
+    * shaders (matching draw.force_never_in_shader), including shaders that
+    * already write depth/stencil or carry sample_mask_agx.
+    */
+   if (!has_depth_never(s)) {
       emulate_depth_never(s);
+      progress = true;
+   }
 
-   return true;
+   return progress;
 }

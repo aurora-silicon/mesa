@@ -3792,3 +3792,104 @@ TEST(BufferResidency, NoNullMapPreambleSpeculationAcrossChips)
       }
    }
 }
+
+/* On non-soft-fault targets (sparse_buffer_residency = true), ordinary
+ * bindless_image_load on RAW_LONG_* storage texel buffers must query the
+ * residency bitmap and zero unbound lanes rather than taking the raw fast path
+ * and returning unmasked scratch-page garbage, while non-long RAW_{R32,RGBA32}
+ * views remain zero-overhead. */
+TEST(BufferResidency, NonSoftFaultStorageLongImageLoadMasksUnboundPages)
+{
+   struct Case {
+      enum pipe_format fmt;
+      nir_alu_type dtype;
+      unsigned bits;
+      uint32_t long_mode;
+      uint32_t plain_raw_mode;
+      uint32_t elsize_log2;
+      unsigned words_per_texel;
+   };
+   const Case cases[] = {
+      {PIPE_FORMAT_NONE, nir_type_float32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, 4, 4},
+      {PIPE_FORMAT_R32G32B32A32_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, 4, 4},
+      {PIPE_FORMAT_R32_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_R32, 2, 1},
+      {PIPE_FORMAT_R8_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8,
+       AGX_G17P_BUFFER_TEXTURE_RAW_NONE, 0, 0},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.fmt);
+      const uint32_t texels_per_page = AIL_PAGESIZE >> c.elsize_log2;
+      const uint32_t map =
+         (uint32_t(BufferGraphEvaluator::map_address / AIL_PAGESIZE)
+          << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT) |
+         c.elsize_log2;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "non-sf long imageLoad");
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+      nir_def *res = nir_bindless_image_load(
+         &b, 4, c.bits, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = c.fmt,
+         .access = ACCESS_NON_WRITEABLE, .dest_type = c.dtype);
+      nir_store_global(&b, res, nir_imm_int64(&b, 0x200000));
+      lower_buffer_shader(b.shader, true, false, false);
+
+      /* Guaranteed non-sparse non-long raw views still bypass the bitmap. */
+      if (c.plain_raw_mode != AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
+         BufferGraphEvaluator plain;
+         plain.index = 3;
+         plain.elements = 4 * texels_per_page;
+         plain.tail = 0;
+         plain.rgb32 = c.plain_raw_mode;
+         plain.sparse = 0;
+         plain.list(&nir_shader_get_entrypoint(b.shader)->body);
+         EXPECT_EQ(plain.map_reads, 0u);
+         ASSERT_EQ(plain.outputs.size(), 1u);
+         for (unsigned ch = 0; ch < c.words_per_texel; ++ch)
+            EXPECT_EQ(plain.outputs[0][ch],
+                      BufferGraphEvaluator::raw_word(
+                         uint64_t(plain.index) * c.words_per_texel + ch));
+      }
+
+      /* Sparse RAW_LONG_* views must query the residency bitmap and zero
+       * unbound pages (page 1) while returning raw data on bound pages (0). */
+      for (uint32_t page : {0u, 1u}) {
+         BufferGraphEvaluator eval;
+         eval.index = page * texels_per_page + 4u;
+         eval.elements = 4 * texels_per_page;
+         eval.tail = 0;
+         eval.rgb32 = c.long_mode;
+         eval.sparse = map;
+         eval.bound_pages = 0x5;
+         eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+         EXPECT_EQ(eval.map_reads, 1u);
+         ASSERT_EQ(eval.outputs.size(), 1u);
+         if (page == 1) {
+            for (unsigned ch = 0; ch < 4; ++ch)
+               EXPECT_EQ(eval.outputs[0][ch], 0u);
+         } else if (c.words_per_texel > 0) {
+            for (unsigned ch = 0; ch < c.words_per_texel; ++ch)
+               EXPECT_EQ(eval.outputs[0][ch],
+                         BufferGraphEvaluator::raw_word(
+                            uint64_t(eval.index) * c.words_per_texel + ch));
+         } else {
+            const uint32_t w = BufferGraphEvaluator::raw_word(eval.index / 4);
+            const uint32_t byte = (w >> (8 * (eval.index & 3))) & 0xffu;
+            EXPECT_EQ(eval.outputs[0][0], byte);
+         }
+      }
+
+      ralloc_free(b.shader);
+   }
+}

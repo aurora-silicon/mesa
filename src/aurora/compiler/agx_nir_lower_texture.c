@@ -1621,12 +1621,16 @@ lower_buffer_image_raw(nir_shader *s,
          const uint32_t format_long_kind =
             format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
          /* A > 2^28-element view (RAW_LONG_*) may be backed by a sparse
-          * residency buffer, so sparse image loads must fall through to
-          * lower_buffer_image() to query the software residency bitmap rather
-          * than reporting AGX_RESIDENT here. Non-long RAW_{R32,RG32,RGBA32}
-          * views are guaranteed non-sparse (hk_texel_raw_mode()). */
+          * residency buffer, so sparse loads — and ordinary loads when unbound
+          * pages map a scratch page (sparse_buffer_residency) — must fall
+          * through to lower_buffer_image() to query the software residency
+          * bitmap and mask unbound lanes rather than returning unmasked data
+          * or AGX_RESIDENT here. Non-long RAW_{R32,RG32,RGBA32} views are
+          * guaranteed non-sparse (hk_texel_raw_mode()). */
+         const bool raw_long_needs_residency =
+            !store && (sparse || options->sparse_buffer_residency);
          const bool may_be_long =
-            !sparse && !options->no_long_buffer &&
+            !raw_long_needs_residency && !options->no_long_buffer &&
             agx_texel_buffer_access_may_be_long(data_type, data_bits, format);
          const bool is_float = image_buffer_is_float(intr, store);
          /* 32-bit float formatless accesses and typed R32/RG32/RGBA32_UINT
@@ -1765,12 +1769,10 @@ lower_buffer_image_raw(nir_shader *s,
                   raw4 = nir_if_phi(&b, v, z);
                }
                nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+               assert(!sparse);
                for (unsigned i = 0; i < data_comps; ++i)
                   comps[i] =
                      nir_u2uN(&b, nir_channel(&b, raw4, i), intr->def.bit_size);
-               if (sparse)
-                  comps[data_comps] =
-                     nir_imm_intN_t(&b, AGX_RESIDENT, intr->def.bit_size);
                long_val = nir_vec(&b, comps, intr->def.num_components);
             }
 
@@ -4314,11 +4316,14 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    const bool handled_raw = raw_entry != NULL;
    nir_def *precomputed_size = handled_raw ? raw_entry->data : NULL;
    /* lower_buffer_image_raw() intentionally leaves RAW_LONG_* handling out of
-    * its fast path for bindless_image_sparse_load so long sparse views run
+    * its fast path for bindless_image_sparse_load and (when unbound pages need
+    * software residency masking) bindless_image_load so long sparse views run
     * through lower_buffer_image() and query the residency bitmap. */
-   const bool sparse_load_needs_long =
-      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
-   if ((!handled_raw || sparse_load_needs_long) && buffer_metadata && rw &&
+   const bool raw_long_in_fallback =
+      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load ||
+      (intr->intrinsic == nir_intrinsic_bindless_image_load &&
+       options->sparse_buffer_residency);
+   if ((!handled_raw || raw_long_in_fallback) && buffer_metadata && rw &&
        !(options && options->no_long_buffer) &&
        agx_texel_buffer_access_may_be_long(data_type, data_bits, format)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);

@@ -1341,6 +1341,7 @@ g17p_rewrite_bindless_image_to_indexed(nir_intrinsic_instr *intr, bool load)
    nir_intrinsic_set_image_array(intr, array);
    nir_intrinsic_set_format(intr, format);
    nir_intrinsic_set_access(intr, access);
+   nir_intrinsic_set_range_base(intr, 0);
    if (load)
       nir_intrinsic_set_dest_type(intr, type);
    else
@@ -1751,7 +1752,9 @@ agx_nir_lower_g17p_sampled_storage(
    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
    b.cursor = nir_before_instr(&store->instr);
    nir_src_rewrite(&store->src[0], nir_imm_intN_t(&b, 1, 16));
-   store->intrinsic = nir_intrinsic_image_store;
+   g17p_rewrite_bindless_image_to_indexed(store, false);
+   nir_progress(true, nir_shader_get_entrypoint(shader),
+                nir_metadata_control_flow);
 
    NIR_PASS(_, shader, nir_opt_dce);
    if (g17p_has_bindless_texture_access(shader))

@@ -7283,7 +7283,8 @@ build_cs_sampled_storage(unsigned mode)
       .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
       .format = mode == 1 ? PIPE_FORMAT_R8G8B8A8_UINT
                           : PIPE_FORMAT_R8G8B8A8_UNORM,
-      .access = ACCESS_RESTRICT);
+      .access = ACCESS_RESTRICT,
+      .src_type = nir_type_float32);
    return b.shader;
 }
 
@@ -7301,8 +7302,10 @@ test_sampled_storage_lowering(void)
       };
       const bool lowered =
          agx_nir_lower_g17p_sampled_storage(nir, &binding);
+      nir_validate_shader(nir, "sampled storage lowered");
       unsigned bindless_handles = 0, bindless_stores = 0;
       unsigned ordinary_stores = 0, samples = 0;
+      bool store_meta_ok = true;
       nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex) {
@@ -7315,18 +7318,28 @@ test_sampled_storage_lowering(void)
                                             nir_tex_src_sampler_handle) >= 0))
                   samples += 100;
             } else if (instr->type == nir_instr_type_intrinsic) {
-               const nir_intrinsic_op op =
-                  nir_instr_as_intrinsic(instr)->intrinsic;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               const nir_intrinsic_op op = intr->intrinsic;
                bindless_handles += op == nir_intrinsic_bindless_image_agx ||
                                    op == nir_intrinsic_bindless_sampler_agx;
                bindless_stores += op == nir_intrinsic_bindless_image_store;
-               ordinary_stores += op == nir_intrinsic_image_store;
+               if (op == nir_intrinsic_image_store) {
+                  ordinary_stores++;
+                  store_meta_ok &=
+                     nir_intrinsic_src_type(intr) == nir_type_float32 &&
+                     nir_intrinsic_range_base(intr) == 0 &&
+                     nir_intrinsic_format(intr) == PIPE_FORMAT_R8G8B8A8_UNORM &&
+                     nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+                     !nir_intrinsic_image_array(intr) &&
+                     nir_intrinsic_access(intr) == ACCESS_RESTRICT;
+               }
             }
          }
       }
 
       const bool ok = mode == 0
-         ? lowered && binding.texture_set == 0 && binding.pbe_set == 1 &&
+         ? lowered && store_meta_ok && binding.texture_set == 0 &&
+              binding.pbe_set == 1 &&
               binding.texture_offset_B == 0 &&
               binding.sampler_index_offset_B == 40 &&
               binding.pbe_offset_B == 32 && bindless_handles == 0 &&

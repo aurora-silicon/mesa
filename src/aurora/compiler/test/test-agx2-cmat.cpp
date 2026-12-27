@@ -1368,3 +1368,104 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
 
    glsl_type_singleton_decref();
 }
+
+/* wg_offset_cmat_ptr() must handle 64-bit Stride without NIR bit-size
+ * validation failures and compute element offsets in 64 bits so large strides
+ * or wide vector deref scaling cannot wrap in 32-bit arithmetic. */
+TEST(AGX2Cmat, WorkgroupOffsetCmatPtr64BitStrideAndNoWrap)
+{
+   glsl_type_singleton_init_or_ref();
+
+   struct Case {
+      const char *name;
+      const struct glsl_type *ptr_type;
+      unsigned ptr_stride_B;
+      unsigned stride_bits;
+      uint64_t stride_val;
+      uint64_t expect_stride_elems;
+   };
+   const Case cases[] = {
+      {"f16_ptr_u64_stride", glsl_float16_t_type(), 2, 64,
+       UINT64_C(0x100000020), UINT64_C(0x100000020)},
+      {"uvec4_ptr_u64_stride", glsl_uvec4_type(), 16, 64,
+       UINT64_C(0x40000004), UINT64_C(0x200000020)},
+      {"uvec4_ptr_u32_stride_overflows_u32_when_scaled", glsl_uvec4_type(),
+       16, 32, UINT64_C(0x20000001), UINT64_C(0x100000008)},
+   };
+
+   const struct glsl_cmat_description wg_desc = {
+      .rows = 32,
+      .cols = 32,
+      .element_type = GLSL_TYPE_FLOAT16,
+      .scope = SCOPE_WORKGROUP,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *mat = nir_local_variable_create(
+         b.impl, glsl_cmat_type(&wg_desc), "wg_mat");
+      nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+      nir_def *base = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      nir_deref_instr *in_ptr = nir_build_deref_cast(
+         &b, base, nir_var_mem_global, c.ptr_type, c.ptr_stride_B);
+      nir_deref_instr *out_ptr = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, base, 0x1000), nir_var_mem_global, c.ptr_type,
+         c.ptr_stride_B);
+      nir_def *stride = nir_imm_intN_t(&b, c.stride_val, c.stride_bits);
+
+      nir_cmat_load(&b, &dmat->def, &in_ptr->def, stride,
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &out_ptr->def, &dmat->def, stride,
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                     .access = ACCESS_COHERENT);
+
+      unsigned sg_m = 1, sg_n = 1;
+      bool pairing = false;
+      ASSERT_TRUE(agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n,
+                                                &pairing, false));
+      EXPECT_EQ(sg_m * sg_n, 2u);
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat_dimensions");
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      nir_validate_shader(b.shader, "after constant folding wg cmat");
+
+      unsigned loads = 0, stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_cmat_load ||
+                intr->intrinsic == nir_intrinsic_cmat_store) {
+               const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
+               loads += is_load;
+               stores += !is_load;
+               if (!is_load) {
+                  EXPECT_EQ(nir_intrinsic_access(intr), ACCESS_COHERENT);
+               }
+               nir_def *sdef = intr->src[2].ssa;
+               EXPECT_EQ(sdef->bit_size, 64u);
+               ASSERT_TRUE(nir_src_is_const(intr->src[2]));
+               EXPECT_EQ(nir_src_as_uint(intr->src[2]), c.expect_stride_elems);
+            }
+         }
+      }
+      EXPECT_GT(loads, 0u);
+      EXPECT_GT(stores, 0u);
+
+      /* Must also lower cleanly all the way through agx_nir_lower_cmat. */
+      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, false, false));
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat");
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}

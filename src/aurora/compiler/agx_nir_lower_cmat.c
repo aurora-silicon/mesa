@@ -4002,19 +4002,35 @@ wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
       else
          deref_bytes_size = elem_size;
    }
-   nir_def *stride_elems =
-      deref_bytes_size == elem_size
-         ? stride
-         : nir_udiv_imm(b, nir_imul_imm(b, stride, deref_bytes_size), elem_size);
-   nir_def *major_off = layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? row_off : col_off;
-   nir_def *minor_off = layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? col_off : row_off;
-   nir_def *elem_off = nir_iadd(b, nir_imul(b, major_off, stride_elems), minor_off);
+   nir_def *stride64 = nir_u2u64(b, stride);
+   nir_def *stride_elems64;
+   if (deref_bytes_size == elem_size) {
+      stride_elems64 = stride64;
+   } else if (deref_bytes_size % elem_size == 0) {
+      stride_elems64 = nir_imul_imm(b, stride64, deref_bytes_size / elem_size);
+   } else if (elem_size % deref_bytes_size == 0) {
+      stride_elems64 = nir_udiv_imm(b, stride64, elem_size / deref_bytes_size);
+   } else {
+      stride_elems64 =
+         nir_udiv_imm(b, nir_imul_imm(b, stride64, deref_bytes_size), elem_size);
+   }
+   nir_def *major_off =
+      nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? row_off : col_off);
+   nir_def *minor_off =
+      nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? col_off : row_off);
+   nir_def *elem_off =
+      nir_iadd(b, nir_imul(b, major_off, stride_elems64), minor_off);
 
    nir_deref_instr *ptr = nir_build_deref_cast(
       b, &addr_deref->def, addr_deref->modes, scalar_type, elem_size);
    ptr = nir_build_deref_ptr_as_array(
       b, ptr, nir_u2uN(b, elem_off, ptr->def.bit_size));
-   *stride_out = stride_elems;
+   /* Preserve 64-bit stride when the pointer or input stride is 64-bit, or
+    * when scaling from a wider deref type can overflow 32 bits. */
+   *stride_out = (ptr->def.bit_size == 64 || stride->bit_size > 32 ||
+                  deref_bytes_size > elem_size)
+                    ? stride_elems64
+                    : nir_u2u32(b, stride_elems64);
    return ptr;
 }
 
@@ -4457,7 +4473,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                   } else {
                      nir_if *guard = wg_push_store_guard(&b, orig, sg_m, sg_n);
                      nir_cmat_store(&b, &ptr->def, intr->src[1].ssa, stride_elems,
-                                    .matrix_layout = nir_intrinsic_matrix_layout(intr));
+                                    .matrix_layout = nir_intrinsic_matrix_layout(intr),
+                                    .access = nir_intrinsic_access(intr));
                      if (guard)
                         nir_pop_if(&b, guard);
                      nir_instr_remove(instr);
