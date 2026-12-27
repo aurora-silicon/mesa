@@ -876,6 +876,119 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    return agx_calc_register_demand_per_block(ctx, remat, NULL, 0);
 }
 
+/* Compute overall register demand just like agx_calc_register_demand(), and
+ * when an AGX3C unroll-pressure tracker is active on a shader with tagged
+ * unrolled loops, split per-block demand between unrolled-loop bodies and the
+ * rest of the shader in the same single pass over already-live liveness sets.
+ * Whenever an unrolled loop reaches or exceeds non-unrolled demand
+ * (u_dem >= o_dem), record the lowest non-unrolled demand observed so
+ * agx_compile_shader_nir_unroll_choice() can prune futile narrow/compact
+ * retries when non-unrolled code already caps occupancy. */
+static unsigned
+agx_calc_register_demand_and_record_unroll(agx_context *ctx, bool remat)
+{
+   struct agx_unroll_pressure *up = ctx->unroll_pressure;
+   if (!up || !ctx->has_unrolled_loops || ctx->is_preamble)
+      return agx_calc_register_demand(ctx, remat);
+
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, b)
+      nr_blocks = MAX2(nr_blocks, b->index + 1);
+   if (!nr_blocks)
+      return agx_calc_register_demand(ctx, remat);
+
+   unsigned loop_last_stack[256];
+   bool has_backedge_stack[256];
+   bool in_unrolled_stack[256];
+   unsigned *loop_last =
+      nr_blocks <= ARRAY_SIZE(loop_last_stack)
+         ? loop_last_stack
+         : calloc(nr_blocks, sizeof(*loop_last));
+   bool *has_unrolled_backedge =
+      nr_blocks <= ARRAY_SIZE(has_backedge_stack)
+         ? has_backedge_stack
+         : calloc(nr_blocks, sizeof(*has_unrolled_backedge));
+   bool *in_unrolled =
+      nr_blocks <= ARRAY_SIZE(in_unrolled_stack)
+         ? in_unrolled_stack
+         : calloc(nr_blocks, sizeof(*in_unrolled));
+   if (!loop_last || !has_unrolled_backedge || !in_unrolled) {
+      if (loop_last != loop_last_stack)
+         free(loop_last);
+      if (has_unrolled_backedge != has_backedge_stack)
+         free(has_unrolled_backedge);
+      if (in_unrolled != in_unrolled_stack)
+         free(in_unrolled);
+      return agx_calc_register_demand(ctx, remat);
+   }
+   if (loop_last == loop_last_stack) {
+      memset(loop_last_stack, 0, nr_blocks * sizeof(*loop_last));
+      memset(has_backedge_stack, 0, nr_blocks * sizeof(*has_unrolled_backedge));
+      memset(in_unrolled_stack, 0, nr_blocks * sizeof(*in_unrolled));
+   }
+
+   bool any_unrolled_backedge = false;
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header || !header->unrolled_loop)
+         continue;
+      unsigned last = header->index;
+      bool has_backedge = false;
+      agx_foreach_predecessor(header, pred) {
+         if ((*pred)->index >= header->index) {
+            last = MAX2(last, (*pred)->index);
+            has_backedge = true;
+         }
+      }
+      if (has_backedge) {
+         loop_last[header->index] = last;
+         has_unrolled_backedge[header->index] = true;
+         any_unrolled_backedge = true;
+      }
+   }
+
+   unsigned end = 0;
+   for (unsigned bi = 0; bi < nr_blocks; ++bi) {
+      if (has_unrolled_backedge[bi])
+         end = MAX2(end, loop_last[bi] + 1);
+      in_unrolled[bi] = bi < end;
+   }
+
+   struct agx_demand_info info;
+   agx_demand_info_init(&info, ctx, remat);
+
+   unsigned max_demand = 0;
+   unsigned u_dem = 0;
+   unsigned o_dem = 0;
+   agx_foreach_block(ctx, block) {
+      const unsigned block_max =
+         agx_calc_block_register_demand(ctx, block, &info);
+      max_demand = MAX2(block_max, max_demand);
+      if (any_unrolled_backedge && block->index < nr_blocks &&
+          in_unrolled[block->index])
+         u_dem = MAX2(u_dem, block_max);
+      else
+         o_dem = MAX2(o_dem, block_max);
+   }
+
+   agx_demand_info_fini(&info);
+   if (loop_last != loop_last_stack)
+      free(loop_last);
+   if (has_unrolled_backedge != has_backedge_stack)
+      free(has_unrolled_backedge);
+   if (in_unrolled != in_unrolled_stack)
+      free(in_unrolled);
+
+   if (any_unrolled_backedge) {
+      up->has_tracked_unroll = true;
+      if (u_dem >= o_dem) {
+         up->min_other_demand_when_unrolled_peak =
+            MIN2(up->min_other_demand_when_unrolled_peak, o_dem);
+      }
+   }
+
+   return max_demand;
+}
+
 bool
 agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                         unsigned align, unsigned minimum, unsigned limit,
@@ -5643,7 +5756,9 @@ agx_ra(agx_context *ctx)
       const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
       const unsigned remat_slack_headroom =
          AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
-      const unsigned dem_remat = agx_calc_register_demand(ctx, true);
+      const unsigned dem_remat =
+         !spilling ? agx_calc_register_demand_and_record_unroll(ctx, true)
+                   : agx_calc_register_demand(ctx, true);
       const bool reject_spilling =
          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;
       if (reject_spilling || (effective_demand > target &&
@@ -5657,7 +5772,8 @@ agx_ra(agx_context *ctx)
       max_possible_regs = target;
    } else if (try_remat_occupancy &&
               effective_demand > agx_round_registers(1) && !spilling) {
-      unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
+      unsigned effective_demand_remat =
+         agx_calc_register_demand_and_record_unroll(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
        * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
@@ -5687,6 +5803,9 @@ agx_ra(agx_context *ctx)
             max_possible_regs = MIN2(l, max_possible_regs);
          }
       }
+   } else if (!spilling && ctx->unroll_pressure && ctx->has_unrolled_loops &&
+              !ctx->is_preamble) {
+      (void)agx_calc_register_demand_and_record_unroll(ctx, true);
    }
 
    const bool ssa_renumbered = spilling || remat;
@@ -5794,7 +5913,10 @@ agx_ra(agx_context *ctx)
        * result before deciding whether the optional wave-saving budget held.
        */
       agx_compute_liveness(ctx);
-      effective_demand = agx_calc_register_demand(ctx, false);
+      effective_demand =
+         (remat && !ctx->remat_fallback_spilled)
+            ? agx_calc_register_demand_and_record_unroll(ctx, false)
+            : agx_calc_register_demand(ctx, false);
 
       if (remat && (ctx->remat_fallback_spilled ||
                     effective_demand > max_possible_regs)) {

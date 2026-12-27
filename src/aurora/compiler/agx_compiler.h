@@ -847,6 +847,12 @@ typedef struct agx_block {
     */
    bool loop_header;
 
+   /* Set on loop headers emitted from loops transformed by AGX's partial
+    * unrollers so RA can separate unrolled-loop register demand from the rest
+    * of the shader.
+    */
+   bool unrolled_loop;
+
    /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
     * live-width or pressure/sample load budget so agx_hoist_loads() preserves it. */
    bool no_hoist_loads;
@@ -1176,6 +1182,10 @@ typedef struct {
     * that has no legal region left at all leaves RA through it (a
     * jmp_buf *), see find_best_region_to_evict(). */
    void *ra_abort;
+   /* True if emit_loop() tagged at least one block with unrolled_loop. */
+   bool has_unrolled_loops;
+   /* Optional AGX3C unroll-pressure tracker for the active compile attempt. */
+   struct agx_unroll_pressure *unroll_pressure;
    /* nir_alu_instr * (bcsel) already folded onto packed raw word(s) before
     * AGX3 normflt/unpack in agx_emit_load(). */
    struct set *folded_norm_bcsels;
@@ -2100,10 +2110,26 @@ unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                             const struct agx_shader_info *cand,
                                             unsigned base_threads,
                                             unsigned cand_threads);
+struct agx_unroll_pressure {
+   /* At least one tagged unrolled loop with a backedge was measured in RA. */
+   bool has_tracked_unroll;
+   /* An unroller emitted straight-line / specialized code outside tagged
+    * unrolled loops, so non-unrolled demand cannot safely rule out a tier lift. */
+   bool has_untracked_unroll;
+   /* Minimum register demand (in 16-bit halves) observed outside tagged
+    * unrolled loops across zero-spill RA trials where a tagged unrolled loop
+    * reached or exceeded non-unrolled demand (u_dem >= o_dem).
+    * UINT32_MAX when no trial had an unrolled loop at peak demand. */
+   unsigned min_other_demand_when_unrolled_peak;
+};
+
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
                                         const struct agx_shader_info *cand);
+bool agx_agx3c_unroll_retry_useful(const struct agx_unroll_pressure *up,
+                                   bool compiled_ok,
+                                   const struct agx_shader_info *info);
 bool agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
                                             const struct agx_shader_info *expanded);
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,

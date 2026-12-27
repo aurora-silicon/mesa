@@ -668,6 +668,11 @@ bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
 bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,
                                      unsigned max_instrs, unsigned *widest,
                                      bool rotate_main, bool shared_bounds);
+bool agx_nir_unroll_runtime_loops_tracked(struct nir_shader *shader,
+                                          unsigned factor, unsigned max_instrs,
+                                          unsigned *widest, bool rotate_main,
+                                          bool shared_bounds,
+                                          bool *untracked_unroll);
 bool agx_nir_unroll_and_jam(struct nir_shader *shader, unsigned factor,
                             unsigned *widest);
 bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);
