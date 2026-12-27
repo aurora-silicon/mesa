@@ -4465,7 +4465,15 @@ aurora_d3d12_CreatePipelineLibrary(
       const struct aurora_pipe_lib_hdr *hdr = NULL;
       if (!validate_pipe_blob_hdr(dev, pArgs->pInitialData,
                                   pArgs->InitialDataSize, &hdr)) {
-         return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+         /* Per the D3D12 UMD DDI contract (D3D12Core CPipelineLibrary::FinalConstruct),
+          * pfnCreatePipelineLibrary must return E_INVALIDARG when pInitialData is
+          * incompatible or from a different driver version. D3D12Core itself
+          * translates E_INVALIDARG (with InitialDataSize != 0) into
+          * D3D12_ERROR_DRIVER_VERSION_MISMATCH without removing the device;
+          * returning D3D12_ERROR_DRIVER_VERSION_MISMATCH directly fails the
+          * runtime's DDI HRESULT check and removes the device with
+          * DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020). */
+         return E_INVALIDARG;
       }
       const uint8_t *base = (const uint8_t *)pArgs->pInitialData + sizeof(*hdr);
       vk_init_data = base;
