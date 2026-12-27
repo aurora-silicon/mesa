@@ -1099,6 +1099,28 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
 
+    # Its drmIoctl() takes the place of libdrm's in the driver.
+    asahi_clear_oom_test = executable(
+      'asahi-clear-oom',
+      files('tests/test-agx-clear-oom.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl, dep_libdrm],
+      export_dynamic : true,
+    )
+    foreach operation : ['clear', 'upload']
+      test(
+        'asahi-g13g-oom-' + operation,
+        prog_python,
+        args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_clear_oom_test, operation],
+        env : [
+          'ASAHI_SHIM_CHIP=g13g',
+          'MESA_SHADER_CACHE_DISABLE=true',
+          '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+        ],
+        suite : ['asahi'],
+      )
+    endforeach
+
     # The state tracker does this for a driver without clip planes, and that
     # is the same on every chip.
     asahi_clip_distance_enable_test = executable(
