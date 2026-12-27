@@ -1040,6 +1040,8 @@ TEST(SinkFragSampleUses, SplitNestedTexIfAndHoistIndependentTexProducer)
 
       EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
       nir_validate_shader(b.shader, "after split_and_hoist");
+      nir_validate_ssa_dominance(b.shader, "after split_and_hoist");
+      assert_all_phis_scalar(b.shader);
 
       /* Both texture `if`s must now appear BEFORE the pure nested consumer `if`
        * in the top-level CF list. */
@@ -1237,6 +1239,8 @@ TEST(SinkFragSampleUses, FissionGuardedBindlessDescriptorLoadsTwoHop)
 
       EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
       nir_validate_shader(b.shader, "after fission_two_hop");
+      nir_validate_ssa_dominance(b.shader, "after fission_two_hop");
+      assert_all_phis_scalar(b.shader);
 
       /* Expected 6 top-level `if`s: 2 `load_agx` + 2 `load_constant_agx` + 2 `tex`. */
       unsigned nr_ifs = 0, nr_ld = 0, nr_ldc = 0, nr_tex = 0;
@@ -1468,6 +1472,7 @@ TEST(SinkFragSampleUses, FissionGuardedLoadsSharedInnerSliceBudget)
       EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
       nir_validate_shader(b.shader, "after shared inner-slice budget");
       nir_validate_ssa_dominance(b.shader, "after shared inner-slice budget");
+      assert_all_phis_scalar(b.shader);
 
       unsigned nr_ifs = 0;
       unsigned nr_p1 = 0;
@@ -1505,5 +1510,257 @@ TEST(SinkFragSampleUses, FissionGuardedLoadsSharedInnerSliceBudget)
       EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
       nir_validate_shader(b.shader, "after second run");
       ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: Phase-3 guarded load fission accepts multi-component loads
+ * up to 4 halves (32x2, 16x2, 16x4). Because this pass runs after
+ * nir_lower_phis_to_scalar(), it must bridge fissioned vector loads with
+ * scalar 1-component merge phis (plus lazy nir_vec reconstruction only for
+ * multi-component consumers) rather than emitting vector nir_phi_instrs that
+ * crash agx_emit_extract() / agx_emit_phi_deferred(). */
+TEST(SinkFragSampleUses, FissionGuardedVectorLoadScalarizesPhisAndCompiles)
+{
+   enum use_mode {
+      USE_SCALAR_ALU_32X2,
+      USE_DIRECT_VEC_32X2,
+      USE_PARTIAL_MASK_16X4,
+      USE_TWO_VEC_LOADS_16X2,
+   };
+
+   struct vec_case {
+      const char *name;
+      enum use_mode mode;
+   };
+
+   const vec_case cases[] = {
+      {"scalar_alu_32x2", USE_SCALAR_ALU_32X2},
+      {"direct_vec_32x2", USE_DIRECT_VEC_32X2},
+      {"partial_mask_16x4", USE_PARTIAL_MASK_16X4},
+      {"two_vec_loads_16x2", USE_TWO_VEC_LOADS_16X2},
+   };
+
+   auto build_case = [](const vec_case &tc) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", tc.name);
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *lane = nir_f2u32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0));
+      nir_def *one = nir_imm_float16(&b, 1.0);
+      nir_def *acc = nir_imm_float16(&b, 0.0);
+
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_push_if(
+            &b, nir_ine_imm(&b, nir_iand_imm(&b, nir_ixor(&b, flags, lane), 1u << i), 0));
+
+         nir_def *coord = nullptr;
+         if (tc.mode == USE_SCALAR_ALU_32X2) {
+            nir_def *ld = nir_load_agx(
+               &b, 2, 32, ptr, nir_iadd_imm(&b, lane, i * 2),
+               .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                    ACCESS_CAN_REORDER),
+               .format = PIPE_FORMAT_R32_UINT);
+            nir_def *u = nir_fadd_imm(&b, nir_channel(&b, ld, 0), 0.25);
+            nir_def *v = nir_fadd_imm(&b, nir_channel(&b, ld, 1), 0.5);
+            coord = nir_vec2(&b, u, v);
+         } else if (tc.mode == USE_DIRECT_VEC_32X2) {
+            nir_def *ld = nir_load_agx(
+               &b, 2, 32, ptr, nir_iadd_imm(&b, lane, i * 2),
+               .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                    ACCESS_CAN_REORDER),
+               .format = PIPE_FORMAT_R32_UINT);
+            coord = ld;
+         } else if (tc.mode == USE_PARTIAL_MASK_16X4) {
+            nir_def *ld = nir_load_constant_agx(
+               &b, 4, 16, ptr, nir_iadd_imm(&b, lane, i * 4),
+               .format = PIPE_FORMAT_R16_UINT);
+            nir_def *u = nir_f2f32(&b, nir_channel(&b, ld, 0));
+            nir_def *v = nir_f2f32(&b, nir_channel(&b, ld, 2));
+            coord = nir_vec2(&b, u, v);
+         } else {
+            nir_def *ld0 = nir_load_agx(
+               &b, 2, 16, ptr, nir_iadd_imm(&b, lane, i * 4),
+               .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                    ACCESS_CAN_REORDER),
+               .format = PIPE_FORMAT_R16_UINT);
+            nir_def *ld1 = nir_load_constant_agx(
+               &b, 2, 16, ptr, nir_iadd_imm(&b, lane, i * 4 + 2),
+               .format = PIPE_FORMAT_R16_UINT);
+            nir_def *sum16 = nir_fadd(&b, ld0, ld1);
+            nir_def *u = nir_f2f32(&b, nir_channel(&b, sum16, 0));
+            nir_def *v = nir_f2f32(&b, nir_channel(&b, sum16, 1));
+            coord = nir_vec2(&b, u, v);
+         }
+
+         nir_def *t = emit_tex2d(&b, coord, 16, i);
+         nir_def *c = nir_channel(&b, t, 0);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *p = nir_if_phi(&b, c, one);
+         acc = nir_fadd(&b, acc, p);
+      }
+
+      emit_frag_out(&b, nir_vec4(&b, acc, acc, acc, acc));
+      return b;
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.name);
+
+      /* NIR-level invariants: fission runs, all phis remain scalar, and a
+       * partial-mask 16x4 load only bridges its 2 read channels. */
+      {
+         nir_builder b = build_case(tc);
+         nir_validate_shader(b.shader, "before vector fission");
+         nir_validate_ssa_dominance(b.shader, "before vector fission");
+
+         EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+         nir_validate_shader(b.shader, "after vector fission");
+         nir_validate_ssa_dominance(b.shader, "after vector fission");
+         assert_all_phis_scalar(b.shader);
+
+         unsigned nr_ifs = 0;
+         unsigned nr_p1_phis = 0;
+         foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+            if (node->type != nir_cf_node_if)
+               continue;
+            nr_ifs++;
+            if (nr_ifs <= 2) {
+               nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(node));
+               nir_foreach_phi(phi, merge) {
+                  EXPECT_EQ(phi->def.num_components, 1u);
+                  nr_p1_phis++;
+               }
+            }
+         }
+         EXPECT_EQ(nr_ifs, 4u);
+         if (tc.mode == USE_TWO_VEC_LOADS_16X2)
+            EXPECT_EQ(nr_p1_phis, 8u);
+         else
+            EXPECT_EQ(nr_p1_phis, 4u);
+
+         NIR_PASS(_, b.shader, nir_opt_copy_prop);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+         ralloc_free(b.shader);
+      }
+
+      /* Full end-to-end AGX3B (G15S, G16G) and AGX3C (G17S) compilation. */
+      const enum agx_chip chips[] = {
+         AGX_CHIP_G15S,
+         AGX_CHIP_G16G,
+         AGX_CHIP_G17S,
+      };
+      for (enum agx_chip chip : chips) {
+         nir_builder e2e = build_case(tc);
+         e2e.shader->info.internal = false;
+         NIR_PASS(_, e2e.shader, agx_nir_lower_texture);
+         agx_preprocess_nir_native(e2e.shader, chip);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.reserved_preamble = 16;
+         key.has_scratch = true;
+         key.no_stop = true;
+         key.fs.nr_samples = 1;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+         EXPECT_EQ(part.info.ra_spill_ops, 0u);
+         free(part.binary);
+         ralloc_free(e2e.shader);
+      }
+   }
+}
+
+/* Regression test: Phase-1a multi-split across two consecutive nested texture
+ * `if`s refreshes dominance/liveness metadata between splits, preserves scalar
+ * phis, and compiles end-to-end on G15S. */
+TEST(SinkFragSampleUses, SplitMultipleNestedTexIfsRefreshesMetadata)
+{
+   auto build_multi_nested = []() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "split_multi_nested");
+      b.shader->info.io_lowered = true;
+
+      nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *uv = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *zero = nir_imm_float16(&b, 0.0);
+      nir_def *one = nir_imm_float16(&b, 1.0);
+      nir_def *d_cond = nir_ine_imm(&b, nir_iand_imm(&b, flags, 4), 0);
+
+      nir_def *acc = zero;
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0));
+         nir_def *t = emit_tex2d(&b, uv, 16, i);
+         nir_def *tx = nir_channel(&b, t, 0);
+         nir_def *ty = nir_channel(&b, t, 1);
+         nir_push_if(&b, d_cond);
+         nir_def *da = nir_fadd(&b, tx, ty);
+         nir_push_else(&b, NULL);
+         nir_def *db = nir_fmul(&b, tx, one);
+         nir_pop_if(&b, NULL);
+         nir_def *dec = nir_if_phi(&b, da, db);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *p = nir_if_phi(&b, dec, zero);
+         acc = nir_fadd(&b, acc, p);
+      }
+
+      emit_frag_out(&b, nir_vec4(&b, acc, acc, acc, acc));
+      return b;
+   };
+
+   {
+      nir_builder b = build_multi_nested();
+      nir_validate_shader(b.shader, "before multi nested");
+      nir_validate_ssa_dominance(b.shader, "before multi nested");
+
+      EXPECT_TRUE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      nir_validate_shader(b.shader, "after multi nested");
+      nir_validate_ssa_dominance(b.shader, "after multi nested");
+      assert_all_phis_scalar(b.shader);
+
+      unsigned flat_tex_ifs = 0;
+      unsigned nested_cons_ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (exec_list_is_singular(&nif->then_list)) {
+            nir_foreach_instr(instr, nir_if_first_then_block(nif)) {
+               if (instr->type == nir_instr_type_tex) {
+                  flat_tex_ifs++;
+                  break;
+               }
+            }
+         } else {
+            nested_cons_ifs++;
+         }
+      }
+      EXPECT_EQ(flat_tex_ifs, 2u);
+      EXPECT_EQ(nested_cons_ifs, 2u);
+      EXPECT_FALSE(agx_nir_opt_sink_frag_sample_uses(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder e2e = build_multi_nested();
+      e2e.shader->info.internal = false;
+      NIR_PASS(_, e2e.shader, agx_nir_lower_texture);
+      agx_preprocess_nir_native(e2e.shader, AGX_CHIP_G15S);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      key.reserved_preamble = 16;
+      key.has_scratch = true;
+      key.no_stop = true;
+      key.fs.nr_samples = 1;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      free(part.binary);
+      ralloc_free(e2e.shader);
    }
 }
